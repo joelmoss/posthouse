@@ -14,6 +14,22 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUSTFLAGS: -D warnings
+      # sqlx-cli doesn't read .cargo/config.toml.
+      DATABASE_URL: postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
+    # The same Postgres as the local stack, on the same port, so the database
+    # settings in .cargo/config.toml work here unchanged.
+    services:
+      postgres:
+        image: postgres:18-trixie
+        env:
+          POSTGRES_USER: posthouse
+          POSTGRES_PASSWORD: posthouse
+          POSTGRES_DB: posthouse_dev
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U posthouse -d posthouse_dev"
+          --health-interval 2s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v7
       # rustup installs the toolchain pinned in rust-toolchain.toml.
@@ -21,4 +37,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo run --package posthouse-server --locked -- migrate
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: sqlx-cli@0.9.1
+      # The committed .sqlx/ query data must match the queries and migrations.
+      - run: cargo sqlx prepare --workspace --check
       - run: cargo test --workspace --locked

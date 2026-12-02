@@ -1,0 +1,620 @@
+//! The rules the database itself enforces, checked on a freshly migrated
+//! database for each test.
+
+use posthouse_server::db::MIGRATOR;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// What a statement the database refused was refused for.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    ForeignKey,
+    Unique,
+    Check,
+}
+
+fn refusal(result: Result<impl std::fmt::Debug, sqlx::Error>) -> Refused {
+    let error = result.expect_err("the database accepted it");
+    let error = error.as_database_error().expect("a database error");
+    if error.is_foreign_key_violation() {
+        Refused::ForeignKey
+    } else if error.is_unique_violation() {
+        Refused::Unique
+    } else if error.is_check_violation() {
+        Refused::Check
+    } else {
+        panic!("refused for another reason: {error}")
+    }
+}
+
+async fn workspace(db: &PgPool) -> Uuid {
+    sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ('example.com') RETURNING id")
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+async fn domain(db: &PgPool, workspace: Uuid, name: &str) -> Uuid {
+    try_domain(db, workspace, name, "verified").await.unwrap()
+}
+
+async fn try_domain(
+    db: &PgPool,
+    workspace: Uuid,
+    name: &str,
+    stage: &str,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO domains (workspace_id, name, stage) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(workspace)
+    .bind(name)
+    .bind(stage)
+    .fetch_one(db)
+    .await
+}
+
+async fn mailbox(db: &PgPool, workspace: Uuid) -> Uuid {
+    sqlx::query_scalar("INSERT INTO mailboxes (workspace_id) VALUES ($1) RETURNING id")
+        .bind(workspace)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+async fn try_address(
+    db: &PgPool,
+    workspace: Uuid,
+    domain: Uuid,
+    mailbox: Uuid,
+    local_part: &str,
+    is_primary: bool,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part, is_primary)
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(workspace)
+    .bind(domain)
+    .bind(mailbox)
+    .bind(local_part)
+    .bind(is_primary)
+    .fetch_one(db)
+    .await
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_address_cannot_deliver_into_a_mailbox_in_another_workspace(db: PgPool) {
+    let home = workspace(&db).await;
+    let away = workspace(&db).await;
+    let domain = domain(&db, home, "example.com").await;
+    let other_mailbox = mailbox(&db, away).await;
+
+    let result = try_address(&db, home, domain, other_mailbox, "joel", true).await;
+
+    assert_eq!(refusal(result), Refused::ForeignKey);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn several_workspaces_can_hold_a_domain_while_it_is_unverified(db: PgPool) {
+    let first = workspace(&db).await;
+    let second = workspace(&db).await;
+
+    try_domain(&db, first, "example.com", "unverified")
+        .await
+        .unwrap();
+    try_domain(&db, second, "example.com", "unverified")
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn only_one_workspace_can_hold_a_domain_past_unverified(db: PgPool) {
+    let first = workspace(&db).await;
+    let second = workspace(&db).await;
+    try_domain(&db, first, "example.com", "verified")
+        .await
+        .unwrap();
+
+    let result = try_domain(&db, second, "example.com", "receiving").await;
+
+    assert_eq!(refusal(result), Refused::Unique);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_domain_stage_must_be_one_of_the_four(db: PgPool) {
+    let workspace = workspace(&db).await;
+
+    let result = try_domain(&db, workspace, "example.com", "live").await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_domain_name_is_stored_lowercased(db: PgPool) {
+    let workspace = workspace(&db).await;
+
+    let result = try_domain(&db, workspace, "Example.com", "unverified").await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_workspace_holds_each_domain_once(db: PgPool) {
+    let workspace = workspace(&db).await;
+    try_domain(&db, workspace, "example.com", "unverified")
+        .await
+        .unwrap();
+
+    let result = try_domain(&db, workspace, "example.com", "unverified").await;
+
+    assert_eq!(refusal(result), Refused::Unique);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_mailbox_has_at_most_one_primary_address(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    let mailbox = mailbox(&db, workspace).await;
+    try_address(&db, workspace, domain, mailbox, "joel", true)
+        .await
+        .unwrap();
+    try_address(&db, workspace, domain, mailbox, "hello", false)
+        .await
+        .unwrap();
+
+    let result = try_address(&db, workspace, domain, mailbox, "post", true).await;
+
+    assert_eq!(refusal(result), Refused::Unique);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_address_exists_once_at_its_domain(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    let first = mailbox(&db, workspace).await;
+    let second = mailbox(&db, workspace).await;
+    try_address(&db, workspace, domain, first, "joel", true)
+        .await
+        .unwrap();
+
+    let result = try_address(&db, workspace, domain, second, "joel", true).await;
+
+    assert_eq!(refusal(result), Refused::Unique);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_address_is_stored_lowercased(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    let mailbox = mailbox(&db, workspace).await;
+
+    let result = try_address(&db, workspace, domain, mailbox, "Joel", true).await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
+async fn user(db: &PgPool, recovery_address: &str) -> Uuid {
+    try_user(db, recovery_address).await.unwrap()
+}
+
+async fn try_user(db: &PgPool, recovery_address: &str) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar("INSERT INTO users (recovery_address) VALUES ($1) RETURNING id")
+        .bind(recovery_address)
+        .fetch_one(db)
+        .await
+}
+
+async fn join(db: &PgPool, workspace: Uuid, user: Uuid) {
+    sqlx::query("INSERT INTO workspace_members (workspace_id, user_id) VALUES ($1, $2)")
+        .bind(workspace)
+        .bind(user)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+async fn try_give_access(
+    db: &PgPool,
+    workspace: Uuid,
+    mailbox: Uuid,
+    user: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO mailbox_access (workspace_id, mailbox_id, user_id) VALUES ($1, $2, $3)",
+    )
+    .bind(workspace)
+    .bind(mailbox)
+    .bind(user)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+async fn count(db: &PgPool, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(db).await.unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_recovery_address_belongs_to_one_user(db: PgPool) {
+    user(&db, "joel@example.net").await;
+
+    let result = try_user(&db, "joel@example.net").await;
+
+    assert_eq!(refusal(result), Refused::Unique);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_recovery_address_is_stored_lowercased(db: PgPool) {
+    let result = try_user(&db, "Joel@example.net").await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_user_opens_mailboxes_only_in_workspaces_they_joined(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    let user = user(&db, "joel@example.net").await;
+
+    let result = try_give_access(&db, workspace, mailbox, user).await;
+
+    assert_eq!(refusal(result), Refused::ForeignKey);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn leaving_a_workspace_removes_access_to_its_mailboxes(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    let user = user(&db, "joel@example.net").await;
+    join(&db, workspace, user).await;
+    try_give_access(&db, workspace, mailbox, user)
+        .await
+        .unwrap();
+
+    sqlx::query("DELETE FROM workspace_members WHERE user_id = $1")
+        .bind(user)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    assert_eq!(count(&db, "SELECT count(*) FROM mailbox_access").await, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_user_still_in_a_workspace_cannot_be_deleted(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let user = user(&db, "joel@example.net").await;
+    join(&db, workspace, user).await;
+
+    let result = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user)
+        .execute(&db)
+        .await;
+
+    assert_eq!(refusal(result), Refused::ForeignKey);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deleting_a_user_signs_out_their_devices_and_website_sessions(db: PgPool) {
+    let user = user(&db, "joel@example.net").await;
+    let device: Uuid = sqlx::query_scalar(
+        "INSERT INTO devices (user_id, name, platform) VALUES ($1, 'MacBook', 'mac') RETURNING id",
+    )
+    .bind(user)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO refresh_tokens (hash, device_id, expires_at)
+         VALUES (sha256('phr_x'), $1, now() + interval '90 days')",
+    )
+    .bind(device)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO web_sessions (token_hash, user_id, expires_at)
+         VALUES (sha256('session'), $1, now() + interval '30 days')",
+    )
+    .bind(user)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    assert_eq!(count(&db, "SELECT count(*) FROM devices").await, 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM refresh_tokens").await, 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM web_sessions").await, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn revoking_a_device_ends_its_tokens(db: PgPool) {
+    let user = user(&db, "joel@example.net").await;
+    let device: Uuid = sqlx::query_scalar(
+        "INSERT INTO devices (user_id, name, platform) VALUES ($1, 'iPhone', 'ios') RETURNING id",
+    )
+    .bind(user)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO access_tokens (hash, device_id, expires_at)
+         VALUES (sha256('pha_x'), $1, now() + interval '1 hour')",
+    )
+    .bind(device)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    sqlx::query("DELETE FROM devices WHERE id = $1")
+        .bind(device)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    assert_eq!(count(&db, "SELECT count(*) FROM access_tokens").await, 0);
+}
+
+async fn try_label(
+    db: &PgPool,
+    mailbox: Uuid,
+    id: Uuid,
+    name: &str,
+    role: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO labels (mailbox_id, id, version, name, role) VALUES ($1, $2, 1, $3, $4)",
+    )
+    .bind(mailbox)
+    .bind(id)
+    .bind(name)
+    .bind(role)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+async fn thread(db: &PgPool, mailbox: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO threads (mailbox_id, subject_key) VALUES ($1, 'lunch') RETURNING id",
+    )
+    .bind(mailbox)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// A Message with the given Message-ID header and raw content, whose hash is
+/// worked out by the database.
+async fn try_message(
+    db: &PgPool,
+    mailbox: Uuid,
+    thread: Uuid,
+    message_id_header: Option<&str>,
+    raw: &str,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO messages (mailbox_id, thread_id, version, raw_hash, size, received_at,
+                               message_id_header)
+         VALUES ($1, $2, 1, sha256(convert_to($4, 'UTF8')), length($4), now(), $3)
+         RETURNING id",
+    )
+    .bind(mailbox)
+    .bind(thread)
+    .bind(message_id_header)
+    .bind(raw)
+    .fetch_one(db)
+    .await
+}
+
+async fn try_put_label(
+    db: &PgPool,
+    mailbox: Uuid,
+    message: Uuid,
+    label: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO message_labels (mailbox_id, message_id, label_id) VALUES ($1, $2, $3)")
+        .bind(mailbox)
+        .bind(message)
+        .bind(label)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn two_mailboxes_can_use_the_same_id(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let first = mailbox(&db, workspace).await;
+    let second = mailbox(&db, workspace).await;
+    let id = Uuid::now_v7();
+
+    try_label(&db, first, id, "Receipts", None).await.unwrap();
+    try_label(&db, second, id, "Receipts", None).await.unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn label_names_are_unique_in_a_mailbox_ignoring_case(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    try_label(&db, mailbox, Uuid::now_v7(), "Receipts", None)
+        .await
+        .unwrap();
+
+    let result = try_label(&db, mailbox, Uuid::now_v7(), "RECEIPTS", None).await;
+
+    assert_eq!(refusal(result), Refused::Unique);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_mailbox_has_one_label_for_each_system_role(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    try_label(&db, mailbox, Uuid::now_v7(), "Inbox", Some("inbox"))
+        .await
+        .unwrap();
+
+    let result = try_label(&db, mailbox, Uuid::now_v7(), "Inbox 2", Some("inbox")).await;
+
+    assert_eq!(refusal(result), Refused::Unique);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_label_role_is_one_of_the_system_labels(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+
+    let result = try_label(&db, mailbox, Uuid::now_v7(), "Archive", Some("archive")).await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_cannot_carry_a_label_from_another_mailbox(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let home = mailbox(&db, workspace).await;
+    let away = mailbox(&db, workspace).await;
+    let thread = thread(&db, home).await;
+    let message = try_message(&db, home, thread, None, "hello").await.unwrap();
+    let label = Uuid::now_v7();
+    try_label(&db, away, label, "Receipts", None).await.unwrap();
+
+    let result = try_put_label(&db, home, message, label).await;
+
+    assert_eq!(refusal(result), Refused::ForeignKey);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_cannot_join_a_thread_in_another_mailbox(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let home = mailbox(&db, workspace).await;
+    let away = mailbox(&db, workspace).await;
+    let other_thread = thread(&db, away).await;
+
+    let result = try_message(&db, home, other_thread, None, "hello").await;
+
+    assert_eq!(refusal(result), Refused::ForeignKey);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_exact_copy_of_a_message_is_stored_once(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    let thread = thread(&db, mailbox).await;
+    try_message(&db, mailbox, thread, Some("<a@example.org>"), "hello")
+        .await
+        .unwrap();
+
+    let result = try_message(&db, mailbox, thread, Some("<a@example.org>"), "hello").await;
+
+    assert_eq!(refusal(result), Refused::Unique);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_copy_that_differs_is_kept_even_with_the_same_message_id(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    let thread = thread(&db, mailbox).await;
+    try_message(&db, mailbox, thread, Some("<a@example.org>"), "hello")
+        .await
+        .unwrap();
+
+    try_message(
+        &db,
+        mailbox,
+        thread,
+        Some("<a@example.org>"),
+        "hello\r\n-- list footer",
+    )
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn messages_without_a_message_id_are_never_merged(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    let thread = thread(&db, mailbox).await;
+    try_message(&db, mailbox, thread, None, "hello")
+        .await
+        .unwrap();
+
+    try_message(&db, mailbox, thread, None, "hello")
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deleting_a_mailbox_deletes_everything_in_it(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    let thread = thread(&db, mailbox).await;
+    let message = try_message(&db, mailbox, thread, None, "hello")
+        .await
+        .unwrap();
+    let label = Uuid::now_v7();
+    try_label(&db, mailbox, label, "Receipts", None)
+        .await
+        .unwrap();
+    try_put_label(&db, mailbox, message, label).await.unwrap();
+    sqlx::query(
+        "INSERT INTO deletion_markers (mailbox_id, kind, id, version) VALUES ($1, 'message', $2, 2)",
+    )
+    .bind(mailbox)
+    .bind(Uuid::now_v7())
+    .execute(&db)
+    .await
+    .unwrap();
+
+    sqlx::query("DELETE FROM mailboxes WHERE id = $1")
+        .bind(mailbox)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    for table in [
+        "SELECT count(*) FROM threads",
+        "SELECT count(*) FROM messages",
+        "SELECT count(*) FROM labels",
+        "SELECT count(*) FROM message_labels",
+        "SELECT count(*) FROM deletion_markers",
+    ] {
+        assert_eq!(count(&db, table).await, 0, "{table}");
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_workspace_with_mailboxes_cannot_be_deleted(db: PgPool) {
+    let workspace = workspace(&db).await;
+    mailbox(&db, workspace).await;
+
+    let result = sqlx::query("DELETE FROM workspaces WHERE id = $1")
+        .bind(workspace)
+        .execute(&db)
+        .await;
+
+    assert_eq!(refusal(result), Refused::ForeignKey);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_mailbox_that_addresses_deliver_into_cannot_be_deleted(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    let mailbox = mailbox(&db, workspace).await;
+    try_address(&db, workspace, domain, mailbox, "joel", true)
+        .await
+        .unwrap();
+
+    let result = sqlx::query("DELETE FROM mailboxes WHERE id = $1")
+        .bind(mailbox)
+        .execute(&db)
+        .await;
+
+    assert_eq!(refusal(result), Refused::ForeignKey);
+}

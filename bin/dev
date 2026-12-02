@@ -3,6 +3,8 @@
 #
 #   bin/dev up       start everything and wait until it is healthy
 #   bin/dev smoke    prove each part works, end to end
+#   bin/dev migrate  bring the local database up to date
+#   bin/dev prepare  migrate, then refresh .sqlx/ after changing a query
 #   bin/dev status   show what is running
 #   bin/dev logs     follow the logs (add a service name to narrow them)
 #   bin/dev mail     list the subjects of mail Postfix delivered locally
@@ -16,6 +18,7 @@ compose=(docker compose -f "$root/infra/local/compose.yml")
 s3_endpoint=http://127.0.0.1:8333
 s3_auth=(--aws-sigv4 "aws:amz:us-east-1:s3" --user "posthouse:posthouse-local-only")
 maildir=/var/mail/vhosts/inbox/new
+database_url=postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
 
 pass() { printf '  \033[32m✓\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31m✗\033[0m %s\n' "$1"; exit 1; }
@@ -100,10 +103,15 @@ mail() {
 case "${1:-}" in
   up) up ;;
   smoke) smoke ;;
+  migrate) cargo run --quiet --package posthouse-server -- migrate ;;
+  prepare)
+    # sqlx-cli migrates here: the server won't compile until .sqlx/ is fresh.
+    DATABASE_URL=$database_url sqlx migrate run --source "$root/migrations"
+    DATABASE_URL=$database_url cargo sqlx prepare --workspace ;;
   status) "${compose[@]}" ps ;;
   logs) shift; "${compose[@]}" logs --follow "$@" ;;
   mail) mail ;;
   down) "${compose[@]}" down ;;
   reset) "${compose[@]}" down --volumes ;;
-  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
