@@ -14,3 +14,5 @@ record instead.
 | [0006](0006-workspaces-own-mailboxes.md) | Workspaces own Domains and Mailboxes; Users join them |
 | [0007](0007-a-change-log-per-mailbox.md) | One change log per Mailbox |
 | [0008](0008-labels-on-messages.md) | Labels on Messages, no folders |
+| [0009](0009-changes-return-latest-state.md) | Changes return each object's latest state, not a log of operations |
+| [0010](0010-outbox-replayed-over-server-state.md) | Devices replay the outbox over the server's state |

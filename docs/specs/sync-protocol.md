@@ -1,0 +1,856 @@
+# Sync protocol
+
+Draft for review, 2026-12-02.
+
+How the Mac and iPhone apps talk to the Posthouse server: how a Device signs
+in, learns which Mailboxes its User can open, keeps a copy of each Mailbox up to
+date, hears that something changed, and sends the Actions a User takes. The
+words used here are defined in [GLOSSARY.md](../../GLOSSARY.md).
+
+Each section is marked with the milestone that builds it. **M1** builds
+sign-in, sync, bodies and nudges. **M2** builds Actions and uploads. The Action
+rules are written now so the protocol doesn't change shape when they arrive.
+
+The decisions behind this spec:
+
+- [ADR 0006](../adr/0006-workspaces-own-mailboxes.md): Workspaces own Domains
+  and Mailboxes; Users join them.
+- [ADR 0007](../adr/0007-a-change-log-per-mailbox.md): one change log per
+  Mailbox.
+- [ADR 0008](../adr/0008-labels-on-messages.md): Labels on Messages, no
+  folders.
+- [ADR 0009](../adr/0009-changes-return-latest-state.md): changes return each
+  object's latest state.
+- [ADR 0010](../adr/0010-outbox-replayed-over-server-state.md): Devices replay
+  the outbox over the server's state.
+
+## Contents
+
+1. [Conventions](#1-conventions) (M1)
+2. [Signing in](#2-signing-in) (M1)
+3. [What a User can open](#3-what-a-user-can-open) (M1)
+4. [Versions and changes](#4-versions-and-changes) (M1)
+5. [First sync and Resync](#5-first-sync-and-resync) (M1)
+6. [Messages and Labels](#6-messages-and-labels) (M1)
+7. [Bodies and uploads](#7-bodies-and-uploads) (M1, uploads M2)
+8. [Nudges](#8-nudges) (M1)
+9. [Actions](#9-actions) (M2)
+10. [Errors and busy servers](#10-errors-and-busy-servers) (M1)
+11. [Not covered](#11-not-covered)
+12. [Testing this spec](#12-testing-this-spec)
+
+## 1. Conventions
+
+- **Transport:** HTTPS only, at `https://posthouse.email/v1/`. Every path
+  starts with `/v1/`; a change that breaks existing apps gets a new prefix.
+- **Format:** JSON, UTF-8. Responses are compressed when the request allows it
+  (`Accept-Encoding: gzip` or `zstd`). The types live in `crates/protocol` and
+  are shared by the server and the engine.
+- **Field names:** `snake_case`. A field with no value is `null`, never left
+  out, except where a section says otherwise.
+- **IDs:** UUIDv7, sent as lowercase strings. A Device may create the ID of
+  anything it creates (an Action, a draft, a Label), and the server keeps that
+  ID.
+- **Times:** RFC 3339, in UTC, with a `Z`: `"2026-12-02T09:14:07Z"`.
+- **Versions:** integers, sent as JSON numbers. They stay below 2⁵³.
+- **Content hashes:** SHA-256 of the raw bytes, as 64 lowercase hex characters.
+- **App version:** every request carries a `Posthouse-App` header naming the
+  app and its version, such as `Posthouse-App: mac 1.4.0 (212)`. If the server
+  no longer supports that version, it answers `426 Upgrade Required` (see
+  [section 10](#10-errors-and-busy-servers)) and the app asks the person to
+  update.
+- **Signing requests:** every request after sign-in carries
+  `Authorization: Bearer <access token>`.
+
+## 2. Signing in
+
+A Device is one installed app signed in as one User. It has its own refresh
+token, and the User can revoke it from the website. A Device is signed in as
+one User at a time; switching User means signing out.
+
+### Passkey (the default)
+
+The app signs in with a passkey for the `posthouse.email` domain, so the same
+passkey works on the website and in the apps.
+
+```
+POST /v1/auth/passkey/begin
+```
+
+Response:
+
+```json
+{
+  "challenge_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d01",
+  "public_key": {
+    "challenge": "q83vEjRWeJA",
+    "rp_id": "posthouse.email",
+    "timeout_ms": 120000,
+    "user_verification": "preferred"
+  }
+}
+```
+
+`public_key` holds the WebAuthn request options the operating system's passkey
+sheet needs. The challenge is used once and expires after its timeout.
+
+```
+POST /v1/auth/passkey/finish
+```
+
+```json
+{
+  "challenge_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d01",
+  "credential": {
+    "id": "AbCdEf",
+    "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0",
+    "authenticator_data": "SZYN5YgOjGh0NBcPZHZgW4",
+    "signature": "MEUCIQ",
+    "user_handle": "AZOk8nwe"
+  },
+  "device": {
+    "name": "Joel's MacBook Pro",
+    "platform": "mac"
+  }
+}
+```
+
+The `credential` fields are the WebAuthn assertion, each base64url without
+padding. `device.name` is shown on the website's list of Devices; `platform`
+is `mac` or `ios`. The response is a [token pair](#token-pair).
+
+### Password (the fallback)
+
+For a User without a passkey on this Device, the app offers the same password
+the website uses. The User signs in with their recovery address, the one
+address that is theirs alone: Addresses belong to a Workspace's Mailboxes,
+which several Users may open.
+
+```
+POST /v1/auth/password
+```
+
+```json
+{
+  "recovery_address": "joel@example.net",
+  "password": "correct horse battery staple",
+  "device": {
+    "name": "Joel's MacBook Pro",
+    "platform": "mac"
+  }
+}
+```
+
+The response is a [token pair](#token-pair). A wrong recovery address or
+password gets the same `401` either way, so the answer never says which
+recovery addresses exist.
+
+### Token pair
+
+Every successful sign-in and refresh returns:
+
+```json
+{
+  "device_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d02",
+  "access_token": "pha_3q2Z8x1VbN7kLm4Rt6Yw9Pd0",
+  "access_expires_at": "2026-12-02T10:14:07Z",
+  "refresh_token": "phr_7Hj2Kd9Ls1Qw5Er8Ty3Uo6Ip4",
+  "refresh_expires_at": "2027-03-02T09:14:07Z"
+}
+```
+
+- **Access tokens** are random strings the server stores (as a hash). Each
+  lasts one hour.
+- **Refresh tokens** belong to one Device. Each one is used once: a refresh
+  returns a new pair and the old refresh token stops working. A refresh token
+  expires after 90 days without use.
+- If an old refresh token is used again, someone has a copy of it. The server
+  revokes the Device, and both copies stop working.
+- The app keeps both tokens in the Keychain, and passes them to the engine.
+
+### Refreshing and signing out
+
+```
+POST /v1/auth/refresh
+```
+
+```json
+{ "refresh_token": "phr_7Hj2Kd9Ls1Qw5Er8Ty3Uo6Ip4" }
+```
+
+The response is a new [token pair](#token-pair). The engine refreshes a few
+minutes before the access token expires, and again after any `401`.
+
+```
+POST /v1/auth/sign-out
+```
+
+No body. Revokes the Device that sent it. The app then deletes its local
+store, outbox included, and its tokens.
+
+## 3. What a User can open
+
+Workspaces, Mailboxes and settings are fetched with an ordinary call, not
+synced through a change log.
+
+```
+GET /v1/me
+```
+
+```json
+{
+  "user": {
+    "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d03"
+  },
+  "workspaces": [
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d04",
+      "name": "Moss household"
+    }
+  ],
+  "mailboxes": [
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d05",
+      "workspace_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d04",
+      "primary_address": "joel@example.com",
+      "version": 1042
+    }
+  ]
+}
+```
+
+- `mailboxes` lists every Mailbox the User can open, with its current version.
+  The app syncs each one separately.
+- The app fetches `/v1/me` after signing in, whenever it gets a
+  [`me` nudge](#8-nudges), and each time it connects to `/v1/live`.
+- **A Mailbox that has gone from the list** (the User lost access to it, or it
+  was deleted): the Device deletes its local copy of that Mailbox, drops that
+  Mailbox's outbox entries, and tells the person if any Actions were dropped.
+- **A new Mailbox in the list:** the Device runs a
+  [first sync](#5-first-sync-and-resync) for it.
+
+## 4. Versions and changes
+
+### Versions
+
+Each Mailbox has one Version, a counter that only goes up.
+
+- Every Message and Label records the version at which it last changed.
+- Everything one database transaction changes in a Mailbox shares one version.
+- The server takes a lock on the Mailbox's row for every write to that
+  Mailbox, so versions are used in the order their transactions commit. A
+  Device that has seen version 6 can't later be missing a change made at
+  version 5.
+- A Message or Label removed from a Mailbox leaves a deletion marker, recording
+  the version at which it went. Deletion markers are kept for 30 days.
+
+### Asking for changes
+
+```
+GET /v1/mailboxes/{mailbox_id}/changes?since={N}&cursor={cursor}
+```
+
+`since` is the last version the Device finished syncing. `cursor` is left out
+for the first page.
+
+The answer holds the latest state of every Message and Label whose version is
+above `N`, sent whole, plus every deletion marker above `N`
+([ADR 0009](../adr/0009-changes-return-latest-state.md)). A Message that
+changed five times since `N` appears once.
+
+A page that is not the last:
+
+```json
+{
+  "labels": [],
+  "messages": [
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d10",
+      "thread_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d11",
+      "version": 1040,
+      "raw": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "size": 48213,
+      "received_at": "2026-12-02T09:14:07Z",
+      "date": "2026-12-02T09:14:02Z",
+      "from": [{ "name": "Ada Lovelace", "address": "ada@example.org" }],
+      "to": [{ "name": null, "address": "joel@example.com" }],
+      "cc": [],
+      "reply_to": [],
+      "subject": "Plans for Thursday",
+      "message_id": "<CAF3x9@mail.example.org>",
+      "snippet": "Are we still on for Thursday? I've booked the room from two.",
+      "attachments": [
+        {
+          "part": "2",
+          "filename": "agenda.pdf",
+          "type": "application/pdf",
+          "size": 120394
+        }
+      ],
+      "labels": ["0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d20"],
+      "flags": ["read"]
+    }
+  ],
+  "deleted": [],
+  "next_cursor": "djEwNDA6MDE5M2E0ZjI",
+  "version": null
+}
+```
+
+The last page:
+
+```json
+{
+  "labels": [
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d21",
+      "version": 1041,
+      "name": "Work/Clients",
+      "role": null
+    }
+  ],
+  "messages": [],
+  "deleted": [
+    {
+      "kind": "message",
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d12",
+      "version": 1042
+    }
+  ],
+  "next_cursor": null,
+  "version": 1042
+}
+```
+
+- **Order:** everything comes in version order, then by ID within a version,
+  across Labels, Messages and deletion markers alike. A Label is always sent
+  no later than the first Message that refers to it.
+- **Pages** hold up to 500 objects in all. `next_cursor` is opaque; the Device
+  passes it back unchanged with the same `since`.
+- **Only the last page carries the new version.** On every other page
+  `version` is `null` and `next_cursor` is not. The Device saves the new
+  version only after the last page, so a Device stopped part-way through
+  starts again from its old `N`. Seeing some objects twice is harmless (see
+  below).
+- **Nothing changed:** a single last page with empty lists and
+  `version` equal to `N`.
+- **Too far behind:** if `N` is older than the Mailbox's oldest kept deletion
+  marker, the answer is `410 Gone` with the
+  [`changes-expired` problem](#10-errors-and-busy-servers), and the Device does
+  a [Resync](#resync).
+
+### Applying changes
+
+**The higher version wins.** A Device keeps, for each Message and Label, the
+copy with the highest version it has seen, wherever that copy came from: a
+page of changes, a first-sync page, or an Action's result. It ignores any copy
+with a lower version than the one it holds. A deletion marker removes the
+object if the marker's version is higher than the copy the Device holds.
+
+Applying changes updates the Device's copy of the server state only. What the
+app shows is that state with the outbox's Actions laid on top (see
+[section 9](#9-actions)).
+
+## 5. First sync and Resync
+
+A Device keeps the metadata of every Message in each Mailbox it syncs. Only
+bodies and attachments are limited by its storage budget. (How much the
+iPhone keeps is decided in M4.)
+
+### First sync
+
+1. **Labels, and the version to start from.**
+
+   ```
+   GET /v1/mailboxes/{mailbox_id}/labels
+   ```
+
+   ```json
+   {
+     "labels": [
+       {
+         "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d20",
+         "version": 1,
+         "name": "Inbox",
+         "role": "inbox"
+       },
+       {
+         "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d21",
+         "version": 1041,
+         "name": "Work/Clients",
+         "role": null
+       }
+     ],
+     "version": 1042
+   }
+   ```
+
+   Every Label, unpaged, read together with the Mailbox's current version `V`.
+
+2. **Messages, newest first.**
+
+   ```
+   GET /v1/mailboxes/{mailbox_id}/messages?cursor={cursor}
+   ```
+
+   ```json
+   {
+     "messages": [],
+     "next_cursor": "cjE3MzMxMzA4NDc6MDE5M2E0ZjI"
+   }
+   ```
+
+   Pages of up to 500 Messages, newest `received_at` first, with the same
+   Message fields as changes. The inbox is usable after the first page. Bodies
+   follow in the background. `next_cursor` is `null` on the last page.
+
+3. **Changes since `V`.** Once the last page is in, the Device pulls
+   [changes](#asking-for-changes) since `V` and from then on syncs as normal.
+
+The Messages pages are not frozen at `V`. Mail that arrives, changes or is
+deleted while they download may show up both in a page and in the changes
+after `V`. The [higher-version rule](#applying-changes) makes that harmless:
+the Device ends up with the newest copy of everything.
+
+### Resync
+
+When a Device gets `410 Gone` for changes, it has been away longer than the
+Mailbox's deletion markers are kept. It runs first sync again, then removes
+any local Message or Label that the new first sync didn't return.
+
+Bodies and attachments already on the Device are kept: they are stored by
+content hash and never change, so none is downloaded twice. The outbox is kept
+too, and replays over the new state as usual.
+
+## 6. Messages and Labels
+
+Only Messages and Labels travel in a Mailbox's changes. A Thread is not an
+object of its own: it is the `thread_id` on each Message, and the Device works
+out each Thread's subject, people, Labels and Flags from its Messages. When
+the server joins or splits Threads (a late-arriving message links two of
+them), each affected Message gets the new `thread_id` and a new version.
+
+### Message fields
+
+| Field | Meaning |
+| --- | --- |
+| `id` | The Message's ID |
+| `thread_id` | The Thread it belongs to |
+| `version` | The version at which it last changed |
+| `raw` | Content hash of its raw message (see [section 7](#7-bodies-and-uploads)) |
+| `size` | Size of the raw message, in bytes |
+| `received_at` | When Posthouse received or stored it |
+| `date` | Its `Date` header, or `null` if missing or unreadable |
+| `from`, `to`, `cc`, `reply_to` | Lists of `{name, address}`; `name` may be `null` |
+| `subject` | Its `Subject` header, decoded; `""` if missing |
+| `message_id` | Its `Message-ID` header, or `null` |
+| `snippet` | Up to about 200 characters of its text, for the message list |
+| `attachments` | For each attachment: `part`, `filename`, `type` (MIME type) and `size` in bytes |
+| `labels` | IDs of the Labels it carries |
+| `flags` | The Flags set on it: any of `read`, `starred`, `answered` |
+
+The server parses every message when it arrives, so the snippet and the
+attachment list cost it nothing extra, and the list can show them without
+downloading a body. A draft is a Message carrying the Drafts label.
+
+### Labels
+
+| Field | Meaning |
+| --- | --- |
+| `id` | The Label's ID |
+| `version` | The version at which it last changed |
+| `name` | Its name, unique within the Mailbox (ignoring case) |
+| `role` | `inbox`, `sent`, `drafts`, `junk` or `trash` for a system label; `null` for others |
+
+- Messages refer to Labels by ID, so renaming a Label changes one object.
+- Apps find system labels by `role`, whatever their name or language. A
+  system label can't be renamed or deleted.
+- **Nesting** comes from `/` in the name: `Work/Clients` sits under `Work`.
+  There is no parent field. Folders from imported providers arrive this way.
+- **Deleting a Label** removes it from every Message that carries it, in the
+  same transaction, so each of those Messages gets the new version.
+
+### Flags
+
+Flags are yes-or-no facts about a Message: `read`, `starred` and `answered`.
+Unlike Labels, they say nothing about where a Message shows.
+
+## 7. Bodies and uploads
+
+Bodies are not part of changes. A Message's `raw` field is the content hash
+of its raw message (RFC 5322 bytes). A received Message's hash never changes;
+a draft gets a new one each time it is saved.
+
+Raw messages are stored per Workspace and encrypted with the Workspace's key,
+so every path names a Mailbox. The server answers only for content held in
+that Mailbox; it never says whether a hash exists anywhere else.
+
+### Downloading (M1)
+
+```
+GET /v1/mailboxes/{mailbox_id}/raw/{hash}
+```
+
+The raw message, as `message/rfc822`. The Device parses it with the shared
+`mime` crate. The response may be cached for good: the bytes behind a hash
+never change.
+
+```
+GET /v1/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}
+```
+
+One attachment, decoded, with its own `Content-Type`. `part` is the value from
+the Message's `attachments` list. Large attachments are fetched this way, so
+opening a message never downloads them.
+
+Both support `Range` requests, so a broken download resumes.
+
+### Uploading (M2)
+
+Before a send or a draft save, the Device uploads the raw message it built,
+then the Action refers to it only by hash. Action batches stay small, a large
+attachment never holds up other Actions, and a retried upload is harmless.
+
+```
+HEAD /v1/mailboxes/{mailbox_id}/raw/{hash}
+```
+
+`200` if the Mailbox already has the complete raw message (skip the upload).
+Otherwise `404`, with an `Upload-Offset` header giving how many bytes of an
+unfinished upload the server holds.
+
+```
+PUT /v1/mailboxes/{mailbox_id}/raw/{hash}
+Content-Range: bytes 1048576-2097151/5242880
+```
+
+Sends the raw message, whole or from `Upload-Offset` onwards. When the last
+byte arrives, the server checks the bytes match the hash. If they don't, it
+discards the upload and answers `422` with the
+[`hash-mismatch` problem](#10-errors-and-busy-servers). Unfinished uploads are
+discarded after 24 hours.
+
+## 8. Nudges
+
+A Nudge tells an app that something it syncs has changed, so it fetches it
+now. A Nudge never carries mail content.
+
+### The live connection
+
+While the app is open, each Device keeps one WebSocket open:
+
+```
+GET /v1/live
+Authorization: Bearer <access token>
+```
+
+The server sends two kinds of message:
+
+```json
+{ "type": "mailbox", "mailbox_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d05", "version": 1043 }
+```
+
+The Mailbox now has this version. If the Device's own version is lower, it
+pulls changes.
+
+```json
+{ "type": "me" }
+```
+
+The User's Workspaces, Mailboxes or settings changed. The app fetches
+[`/v1/me`](#3-what-a-user-can-open) again.
+
+- The server nudges every connected Device of every User who can open the
+  Mailbox, including the Device whose Action caused the change. That Device
+  already has the version from the Action's result, so it does nothing.
+- **Token expiry:** the server closes the socket with code `4001` when its
+  access token expires. The app refreshes the token and reconnects.
+- **Reconnecting:** each time the socket opens, the app fetches `/v1/me` and
+  compares each Mailbox's version with its own, so a Nudge missed while
+  disconnected doesn't matter.
+- **Keeping it alive:** the server sends a WebSocket ping every 30 seconds. An
+  app that hears nothing for 75 seconds reconnects.
+- The app sends nothing on the socket.
+
+### Silent push
+
+When the app isn't connected, the same nudges arrive as silent pushes through
+APNs. The payload carries exactly the same JSON under a `posthouse` key, with
+no alert and no content:
+
+```json
+{
+  "aps": { "content-available": 1 },
+  "posthouse": { "type": "mailbox", "mailbox_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d05", "version": 1043 }
+}
+```
+
+The visible new-mail alert is a separate push, outside this spec.
+
+## 9. Actions
+
+**M2.** An Action is something a User does to mail on a Device. It is applied
+there at once and sent to the server later.
+
+### The outbox
+
+A Device keeps its copy of the server state apart from its outbox
+([ADR 0010](../adr/0010-outbox-replayed-over-server-state.md)):
+
+1. An Action joins the outbox with an ID the Device creates. The ID is also
+   its idempotency key.
+2. What the app shows is the server state with every Action in the outbox
+   applied on top, in order. So the UI changes at once.
+3. When new changes arrive, the Device updates its copy of the server state
+   and replays the outbox on top of it.
+4. An Action leaves the outbox when its result arrives and the Device's
+   version has reached the version in that result.
+5. A rejected Action is dropped from the outbox, and its effect disappears at
+   the next replay. The app says why.
+
+Every Action must therefore be replayable on the Device: applying it to a state
+depends only on that state and the Action.
+
+### Sending the outbox
+
+```
+POST /v1/mailboxes/{mailbox_id}/actions
+```
+
+```json
+{
+  "actions": [
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d30",
+      "type": "change_labels",
+      "message_ids": ["0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d10"],
+      "add": ["0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d21"],
+      "remove": []
+    },
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d31",
+      "type": "change_flags",
+      "message_ids": ["0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d10"],
+      "add": ["starred"],
+      "remove": []
+    },
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d32",
+      "type": "rename_label",
+      "label_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d20",
+      "name": "Everything"
+    }
+  ]
+}
+```
+
+```json
+{
+  "results": [
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d30",
+      "status": "applied",
+      "version": 1044
+    },
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d31",
+      "status": "duplicate",
+      "original": {
+        "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d31",
+        "status": "applied",
+        "version": 1039
+      }
+    },
+    {
+      "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d32",
+      "status": "rejected",
+      "problem": {
+        "type": "https://posthouse.email/problems/system-label",
+        "title": "System labels can't be renamed",
+        "status": 422
+      }
+    }
+  ]
+}
+```
+
+- **Order:** the server applies a batch's Actions in order, each in its own
+  transaction. A rejected Action doesn't stop the rest: later Actions apply to
+  whatever the server's state is then.
+- **One result per Action,** in the same order:
+  - `applied`, with the version it produced;
+  - `duplicate`: the server had already seen this ID, and `original` is the
+    result it gave then;
+  - `rejected`, with a [problem](#10-errors-and-busy-servers) saying why.
+- **Batches** hold up to 100 Actions.
+- **One batch at a time per Mailbox.** The engine sends each Mailbox's outbox
+  in order and waits for a batch's results before sending the next.
+  Mailboxes are sent independently, so one failing doesn't hold up another.
+- **If the request fails** (no connection, a timeout, `5xx`), the engine sends
+  the same Actions again with the same IDs. The server applies each ID once.
+- **Remembering Action IDs:** the server keeps each Action's ID and result for
+  90 days, the time a refresh token lasts without use. A Device away longer
+  than that must sign in again, and the engine clears an outbox older than 90
+  days instead of replaying it, telling the person what was dropped.
+
+### The Actions
+
+| `type` | Fields | Does |
+| --- | --- | --- |
+| `change_labels` | `message_ids`, `add`, `remove` (Label IDs) | Adds and removes Labels on each Message |
+| `change_flags` | `message_ids`, `add`, `remove` (Flags) | Sets and clears Flags on each Message |
+| `delete_forever` | `message_ids` | Removes Messages for good, leaving deletion markers |
+| `save_draft` | `message_id`, `base_version`, `raw` | Creates or updates a draft (see [Drafts](#drafts)) |
+| `send` | `message_id`, `raw` | Sends a message (see [Sending](#sending)) |
+| `create_label` | `label_id`, `name` | Creates a Label with the ID the Device chose |
+| `rename_label` | `label_id`, `name` | Renames a Label |
+| `delete_label` | `label_id` | Deletes a Label and removes it from every Message |
+
+Archiving is not an Action yet. How it works is decided with the Mac app's
+design, and it will be added either as its own Action or as a Label change.
+Snooze and send-later arrive in M5.
+
+### Conflict rules
+
+- **Labels and Flags merge.** They travel as add and remove operations, never
+  whole lists, so changes from two Devices both take effect.
+- **Other fields:** the last change the server receives wins (a Label renamed
+  on two Devices keeps the name that arrived last).
+- **Delete beats edit.** An Action on a Message or Label that no longer exists
+  is `applied` and changes nothing, so the app shows no error for mail
+  someone else already deleted. Saving a draft is the one exception (see
+  [Drafts](#drafts)).
+- **New mail arrives with Inbox,** so its Thread shows in the inbox again,
+  whatever happened to the Thread's earlier Messages.
+- **Drafts:** if two Devices edit one draft, both copies are kept (see
+  [Drafts](#drafts)).
+
+### Drafts
+
+A draft is a Message carrying the Drafts label. Each `save_draft` uploads the
+new raw message first, then names it:
+
+```json
+{
+  "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d33",
+  "type": "save_draft",
+  "message_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d13",
+  "base_version": 1044,
+  "raw": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+}
+```
+
+- `base_version` is the draft's `version` as the Device last saw it, or `null`
+  for a new draft (the Device chose `message_id`).
+- If the draft's version on the server still equals `base_version`, the save
+  replaces it.
+- If another Device saved it since, the server keeps both: this save becomes a
+  new draft with an ID the server creates, and the result names it:
+
+  ```json
+  {
+    "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d33",
+    "status": "applied",
+    "version": 1046,
+    "saved_as": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d14"
+  }
+  ```
+
+  `saved_as` appears only in this case. On replay, the Device moves any later
+  outbox Actions for that draft to the new ID.
+- The same happens if the draft is gone (deleted, or sent from another
+  Device): the save becomes a new draft rather than being lost. This is the
+  one exception to "delete beats edit".
+
+### Sending
+
+```json
+{
+  "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d34",
+  "type": "send",
+  "message_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d13",
+  "raw": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+}
+```
+
+- `raw` is the complete message the engine built, already uploaded.
+- If `message_id` is a draft, the draft becomes the sent Message: it loses
+  Drafts and gains Sent. Otherwise a new Message with that ID is created with
+  Sent.
+- The app shows "Waiting to send" until the Action is `applied`. `applied`
+  means the server has accepted the message for delivery, not that it has
+  been delivered; a later bounce reaches the Mailbox as new mail.
+- The Action's ID means a retry over a flaky connection never sends twice.
+
+## 10. Errors and busy servers
+
+Every error is a problem document (RFC 9457), as
+`application/problem+json`:
+
+```json
+{
+  "type": "https://posthouse.email/problems/changes-expired",
+  "title": "Too far behind to sync changes",
+  "status": 410,
+  "detail": "This Mailbox keeps changes back to version 812; resync it."
+}
+```
+
+The engine acts on `type`; `title` and `detail` are for people and logs.
+
+| Status | `type` (after `/problems/`) | Meaning, and what the engine does |
+| --- | --- | --- |
+| 400 | `bad-request` | The request doesn't match this spec. A bug: report it, don't retry. |
+| 401 | `unauthorized` | Access token missing or expired. Refresh, then retry once. |
+| 401 | `sign-in-failed` | Wrong recovery address, password or passkey. Show the sign-in screen. |
+| 401 | `device-revoked` | The Device was revoked or signed out. Delete the local store and tokens; show the sign-in screen. |
+| 404 | `not-found` | No such Mailbox for this User, or no such raw message in it. A Mailbox the User can't open also answers `404`. Fetch `/v1/me`. |
+| 410 | `changes-expired` | `since` is older than the oldest kept deletion marker. [Resync](#resync). |
+| 413 | `too-large` | The upload or request is over the size limit. Show the person. |
+| 422 | `hash-mismatch` | The uploaded bytes don't match the hash. Rebuild and upload again. |
+| 422 | (Action rejections) | Inside an Action result only. See below. |
+| 426 | `upgrade-required` | This app version is no longer supported. Ask the person to update. |
+| 429 | `rate-limited` | Too many requests. Wait for `Retry-After`. |
+| 503 | `unavailable` | The server is busy or down for maintenance. Wait for `Retry-After`. |
+
+**Action rejections** carry a problem with one of these types:
+`label-name-taken`, `system-label`,
+`raw-not-uploaded`, `sending-not-allowed` (the Workspace can't send, for example
+during the receive-only trial) and `too-large`.
+
+**Backing off.** On `429` or `503` the engine waits for `Retry-After`. With no
+`Retry-After`, and after network errors and other `5xx`, it waits
+exponentially longer between tries (from 1 second, doubling, up to 5 minutes),
+each wait randomised by up to half its length so Devices don't retry in step.
+A Nudge or the person pulling to refresh resets the wait. The real rate limits
+are server config kept outside this repository, so this spec names the
+responses and no numbers.
+
+## 11. Not covered
+
+These are deliberately left out of this spec, and will be added when their
+time comes:
+
+- **Search on the server** (M5). Devices search their own copy until then.
+- **Snooze and send-later** (M5). They will be Actions that become scheduled
+  jobs on the server.
+- **Archiving**, decided with the Mac app's design.
+- **Shared Mailboxes:** how they behave once a Workspace has several Users.
+  The protocol already syncs a Mailbox to everyone who can open it.
+- **Import**, which runs on the server; imported mail reaches Devices as
+  ordinary changes.
+- **The website:** sign-up, Domains, Addresses, billing and the Device list are
+  web pages served by the same binary, not part of this API.
+- **The visible new-mail alert** and its notification service extension.
+- **Several Users on one Device.** Tokens already belong to a Device, so this
+  can be added later without changing the protocol.
+
+## 12. Testing this spec
+
+Every JSON example in this document is also a test fixture in
+`crates/protocol`: each is read into the shared types and written back out,
+and must come out the same. A change to this spec or to those types that
+breaks an example fails the build, so the two can't drift apart.
+
+How the server and the engine behave (versions, paging, conflict rules,
+replaying the outbox) is tested in those crates, where the behaviour lives.

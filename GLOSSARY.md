@@ -15,9 +15,15 @@ A person who signs in to Posthouse, with their own passkeys and devices. A
 User can be a member of several Workspaces.
 _Avoid_: Member, account, login
 
+**Device**:
+One installed app signed in as one User, with its own refresh token, which can
+be revoked from the website.
+_Avoid_: Client, session, install
+
 **Recovery address**:
-An email address outside all of a User's Workspaces, used to get back in when
-they can't sign in.
+An email address outside all of a User's Workspaces, and theirs alone. They
+sign in with it when using a password, and it gets them back in when they
+can't sign in.
 
 ## Domains and addresses
 
@@ -74,6 +80,11 @@ _Avoid_: Folder, tag, category
 A label every Mailbox has and no one can delete: Inbox, Sent, Drafts, Junk and
 Trash.
 
+**Flag**:
+A yes-or-no fact about a Message: Read, Starred or Answered. Unlike a Label, it
+says nothing about where the Message shows.
+_Avoid_: Label (for these), status
+
 **Junk**:
 The system label for mail judged to be spam.
 _Avoid_: Spam folder
@@ -92,8 +103,19 @@ from it until the switch-over ends.
 ## Sync
 
 **Version**:
-A Mailbox's change counter. It only goes up; every change to the Mailbox
-records the version at which it happened.
+A Mailbox's change counter. It only goes up; every Message and Label records
+the version at which it last changed.
+
+**Deletion marker**:
+A record that something was removed from a Mailbox, and at which version, so
+devices that have been away learn of it. Kept for a limited time.
+_Avoid_: Tombstone
+
+**Resync**:
+Fetching a Mailbox's metadata again in full, because a device has been away
+longer than its deletion markers are kept. Bodies already on the device are
+kept.
+_Avoid_: Reset, full sync
 
 **Action**:
 Something a User does to mail on a device (archive, label, delete, send),
@@ -104,5 +126,5 @@ The queue of a device's Actions waiting to reach the server.
 _Avoid_: Queue (alone), pending changes
 
 **Nudge**:
-A signal to an app that a Mailbox has a new version, so it syncs now.
+A signal to an app that something it syncs has changed, so it fetches it now.
 _Avoid_: Notification (that means an alert the person sees), ping

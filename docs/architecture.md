@@ -108,42 +108,60 @@ batches, not one call per row.
 The server is the source of truth. Every change to a Mailbox bumps its
 version number, and devices ask "what changed since version N?". Actions taken
 offline apply on the device at once and replay to the server later, safely.
+The wire-level detail is in the
+[sync protocol spec](specs/sync-protocol.md).
 
 **Pulling changes**
 
-1. Each Mailbox has one counter that only goes up. Every change to a message,
-   thread or label in it records the counter value at which it happened
+1. Each Mailbox has one counter that only goes up. Every Message and Label in
+   it records the version at which it last changed
    ([ADR 0007](adr/0007-a-change-log-per-mailbox.md)). An app syncs every
    Mailbox its User can open, each on its own. Settings, Workspaces, Domains
    and Addresses are not synced this way: the app fetches them with ordinary
-   API calls.
-2. `GET /sync?since=N` returns the changed objects, deletion markers and the
-   new version, in pages.
-3. Deletion markers are kept for 30 days. A device further behind than that
-   refetches its metadata in full; bodies already downloaded are kept.
-4. Nudges carry only the new version number. They come over a WebSocket while
+   API calls (`GET /v1/me`).
+2. `GET /v1/mailboxes/{id}/changes?since=N` returns, in pages, the latest
+   state of every Message and Label changed since N, plus deletion markers;
+   the last page gives the new version
+   ([ADR 0009](adr/0009-changes-return-latest-state.md)). Threads aren't sent:
+   each Message carries its thread ID, and the device works out the rest.
+3. A device keeps whichever copy of an object has the higher version, so
+   seeing something twice is harmless.
+4. Deletion markers are kept for 30 days. A device further behind than that
+   does a Resync: it refetches the Mailbox's metadata in full, keeping the
+   bodies it already has.
+5. Nudges carry only the new version number. They come over a WebSocket while
    the app is open, and as a silent push through APNs otherwise. The device
    then calls sync itself.
 
 **What lives on the device**
 
-- **Metadata:** recent mail under every label, plus everything in the inbox and
-  starred. The iPhone keeps a shorter window than the Mac.
-- **Bodies:** recent messages and everything opened.
-- **Attachments:** downloaded on demand, within the storage budget.
-- **First sync:** newest first, a page of metadata at a time, so the inbox is
-  usable after the first page. Bodies follow in the background.
+- **Metadata:** every Message in each Mailbox, on the Mac. How much the
+  iPhone keeps is decided in M4.
+- **Bodies:** recent messages and everything opened, fetched as raw messages
+  by content hash and parsed on the device. They never change, so they are
+  cached for good.
+- **Attachments:** downloaded on demand, one part at a time, within the
+  storage budget.
+- **First sync:** the device notes the Mailbox's version, downloads its
+  Labels, then Message metadata newest first, a page at a time, so the inbox
+  is usable after the first page. It then pulls changes since the version it
+  noted. Bodies follow in the background.
 
 **Offline queue**
 
-1. An action (archive, label, mark read, delete, send) updates the local
-   database at once, so the UI changes instantly.
-2. It joins the outbox with a device-generated ID, which doubles as its
-   idempotency key.
-3. When online, the engine posts outbox entries in order (`POST /actions`).
-   The server applies each once, even if it arrives twice, and returns results
-   with the new version.
-4. A rejected action rolls back its local change, and the app says why.
+1. An action (archive, label, mark read, delete, send) joins the outbox with a
+   device-generated ID, which doubles as its idempotency key.
+2. The device keeps its copy of the server's state apart from the outbox, and
+   shows the server state with the outbox's actions applied on top, so the UI
+   changes instantly ([ADR 0010](adr/0010-outbox-replayed-over-server-state.md)).
+   New changes from the server update that copy, and the outbox replays over
+   it.
+3. When online, the engine posts each Mailbox's outbox in order
+   (`POST /v1/mailboxes/{id}/actions`), one batch at a time. The server applies
+   each action once, even if it arrives twice, and returns a result per
+   action with the new version. It remembers action IDs for 90 days.
+4. A rejected action is dropped from the outbox, so its effect disappears at
+   the next replay, and the app says why.
 
 **Conflict rules**
 
@@ -158,8 +176,8 @@ offline apply on the device at once and replay to the server later, safely.
 
 **Sending, snooze and send-later are outbox actions too.**
 
-- A send carries the built message. The ID stops a retry over a flaky
-  connection from sending twice.
+- A send uploads the built message first, then names it by content hash. The
+  action's ID stops a retry over a flaky connection from sending twice.
 - The app shows "Waiting to send" until the server accepts the message.
 - Snooze and send-later become scheduled jobs on the server, so they fire with
   every device off.

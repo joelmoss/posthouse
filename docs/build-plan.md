@@ -56,7 +56,8 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    tokens.
 4. **Sign-up on posthouse.email.** Enter the domain; create the User with a
    passkey or password, and a recovery address outside that domain confirmed
-   by a code; this creates the Workspace; then create the Mailbox and its
+   by a code (refused if another User already has it, since Users sign in
+   with it when using a password); this creates the Workspace; then create the Mailbox and its
    Addresses.
    The recovery code is the first mail Posthouse sends, so this step needs the
    sending setup (see
