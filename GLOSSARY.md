@@ -20,6 +20,11 @@ One installed app signed in as one User, with its own refresh token, which can
 be revoked from the website.
 _Avoid_: Client, session, install
 
+**Website session**:
+A User signed in to posthouse.email in a browser. It can be signed out from
+the website, like a Device, but it is not one.
+_Avoid_: Web Device
+
 **Recovery address**:
 An email address outside all of a User's Workspaces, and theirs alone. They
 sign in with it when using a password, and it gets them back in when they
@@ -31,6 +36,11 @@ can't sign in.
 A domain name a Workspace brings to Posthouse, such as `example.com`. It
 belongs to exactly one Workspace; a Workspace can have several.
 _Avoid_: Custom domain (every domain is one), site
+
+**Unverified** (Domain stage):
+A Domain just brought to Posthouse, whose ownership isn't proven yet. Nothing
+can be done with it until it is.
+_Avoid_: Pending
 
 **Verified** (Domain stage):
 The Domain's ownership is proven. Addresses can be created and old mail
