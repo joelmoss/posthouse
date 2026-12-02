@@ -39,8 +39,8 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    architecture. One command starts Postgres, Postfix, Rspamd and an S3
    stand-in on the Mac, so every later step is built and tested locally
    first. Checks run on every push.
-2. **Sync protocol spec.** Written and agreed before any server or app code,
-   in `docs/specs/`. It covers:
+2. **Sync protocol spec.** Written and agreed before any server or app code:
+   [`docs/specs/sync-protocol.md`](specs/sync-protocol.md). It covers:
    - the API resources and how a client signs in, gets short-lived access
      tokens and refreshes them;
    - the change log: how every change gets a version, and how a client asks
@@ -255,6 +255,7 @@ Each item is listed under the first milestone that needs it.
 | Secrets and private config | Google Secret Manager, read at deploy time; a private `posthouse-ops` repository for private config ([ADR 0005](adr/0005-secrets-and-private-config.md)) |
 | The model | Workspaces, Users, Domains with stages, Mailboxes with a primary Address, Addresses; built in full, one of each in M1 ([ADR 0006](adr/0006-workspaces-own-mailboxes.md)) |
 | Sync | One change log per Mailbox ([ADR 0007](adr/0007-a-change-log-per-mailbox.md)) |
+| Sync protocol | [The spec](specs/sync-protocol.md); changes return each object's latest state ([ADR 0009](adr/0009-changes-return-latest-state.md)), and Devices replay the outbox over the server's state ([ADR 0010](adr/0010-outbox-replayed-over-server-state.md)) |
 | Organising mail | Labels on Messages, no folders ([ADR 0008](adr/0008-labels-on-messages.md)); archiving decided with the Mac app's design |
 | Unknown recipients | Refused during SMTP; catch-all later, as an opt-in Domain setting |
 
@@ -268,7 +269,8 @@ Each item is listed under the first milestone that needs it.
 - [ ] Storage limits per plan (switch-over and import).
 - [ ] Whether the iPhone list needs UICollectionView instead of SwiftUI at 100k
   messages.
-- [ ] How much mail each device keeps by default.
+- [ ] How much body and attachment storage each Device keeps by default, and
+  how much metadata the iPhone keeps. The Mac keeps every Message's metadata.
 - [ ] Mac distribution: the Mac App Store, or Developer ID outside it.
 - [ ] Whether Apple accepts an iPhone app whose Workspaces can only be bought
   on the website.

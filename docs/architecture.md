@@ -709,7 +709,9 @@ rushed.
 - [ ] Mac distribution: Mac App Store, or Developer ID outside the store?
 - [ ] Billing: on the web only, or also through Apple's in-app purchase? It
   decides how the iPhone app handles sign-up.
-- [ ] How much mail each device keeps by default, on Mac and on iPhone.
+- [ ] How much body and attachment storage each device keeps by default, and
+  how much metadata the iPhone keeps. The Mac keeps every Message's metadata
+  (see [Sync and offline queue](#sync-and-offline-queue)).
 - [ ] Is the iPhone list fast enough at 100k rows in SwiftUI, or does it need
   `UICollectionView`?
 - [ ] Manual checks on the Mac: a VoiceOver read-through and Japanese input.
