@@ -18,3 +18,4 @@ record instead.
 | [0010](0010-outbox-replayed-over-server-state.md) | Devices replay the outbox over the server's state |
 | [0011](0011-sqlx-and-plain-sql.md) | sqlx and plain SQL migrations |
 | [0012](0012-mailbox-scoped-keys.md) | Objects in a Mailbox are keyed by Mailbox and ID |
+| [0013](0013-passkey-sign-in-without-an-address.md) | Passkey sign-in without an address first |

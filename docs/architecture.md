@@ -254,6 +254,10 @@ writes Postgres ([ADR 0002](adr/0002-only-the-server-touches-postgres.md)).
   device gets short-lived access tokens and a revocable refresh token. The
   website and the apps share the posthouse.email domain, so one passkey works
   in both.
+- **HTTPS:** Caddy, on the same server, gets and renews certificates and
+  passes requests to the server on `127.0.0.1`. The server trusts
+  `X-Forwarded-For` only from Caddy. Cloudflare serves DNS only: its proxy
+  would see every request decrypted.
 - **Custom domains:** the website lists the exact DNS records to add and checks
   them, moving the Domain through its stages (see [Custom domains](#custom-domains)).
 
@@ -715,5 +719,8 @@ rushed.
 - [ ] Is the iPhone list fast enough at 100k rows in SwiftUI, or does it need
   `UICollectionView`?
 - [ ] Manual checks on the Mac: a VoiceOver read-through and Japanese input.
+- [ ] Cloudflare's proxy in front of the website and API, once the backend's
+  IP is no longer public (before beta): DDoS protection, against Cloudflare
+  seeing passwords, tokens and mail decrypted.
 - [ ] Custom domains: product decisions, listed in
   [Custom domains](#custom-domains).
