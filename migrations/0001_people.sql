@@ -12,6 +12,7 @@ CREATE TABLE users (
     -- is entered, so an unconfirmed address never blocks its real owner.
     recovery_address text        NOT NULL UNIQUE
                                  CHECK (recovery_address = lower(recovery_address)
+                                        AND length(recovery_address) <= 254
                                         AND position('@' IN recovery_address) > 1),
     -- Argon2id, in PHC string form. Null for a User with passkeys only.
     password_hash    text,

@@ -8,6 +8,9 @@ services:
       POSTGRES_USER: posthouse
       POSTGRES_PASSWORD: posthouse
       POSTGRES_DB: posthouse_dev
+      # Postgres's own text rules, which OS upgrades can't change under the
+      # indexes. Production uses the same.
+      POSTGRES_INITDB_ARGS: --locale-provider=builtin --builtin-locale=C.UTF-8
     ports: ["127.0.0.1:55432:5432"]
     volumes: [postgres:/var/lib/postgresql]
     healthcheck:
