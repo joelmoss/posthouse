@@ -86,13 +86,15 @@ Response:
     "challenge": "q83vEjRWeJA",
     "rp_id": "posthouse.email",
     "timeout_ms": 120000,
-    "user_verification": "preferred"
+    "user_verification": "required"
   }
 }
 ```
 
 `public_key` holds the WebAuthn request options the operating system's passkey
-sheet needs. The challenge is used once and expires after its timeout.
+sheet needs. The challenge is used once and expires after its timeout. A
+passkey is all it takes to sign in, so the person must be verified (Face ID,
+Touch ID or a PIN), not just present.
 
 ```
 POST /v1/auth/passkey/finish
@@ -166,6 +168,10 @@ Every successful sign-in and refresh returns:
   expires after 90 days without use.
 - If an old refresh token is used again, someone has a copy of it. The server
   revokes the Device, and both copies stop working.
+- **Except a retry:** a refresh whose answer was lost (a weak signal) is sent
+  again with the same token. If that token was first used under 60 seconds
+  ago, and the refresh token it produced hasn't been used yet, the server
+  returns a fresh pair and discards the pair the lost answer carried.
 - The app keeps both tokens in the Keychain, and passes them to the engine.
 
 ### Refreshing and signing out
@@ -180,6 +186,15 @@ POST /v1/auth/refresh
 
 The response is a new [token pair](#token-pair). The engine refreshes a few
 minutes before the access token expires, and again after any `401`.
+
+- **One refresh at a time:** the engine never sends two refreshes at once; a
+  second caller waits for the first one's result. The server also takes a lock
+  while it refreshes, so two refreshes with one token can't both find it
+  unused.
+- **The old access token** keeps working until it expires, so requests already
+  on their way don't fail during a refresh.
+- **A Device whose refresh token has expired** (90 days unused) is removed, and
+  drops off the website's list of Devices.
 
 ```
 POST /v1/auth/sign-out
