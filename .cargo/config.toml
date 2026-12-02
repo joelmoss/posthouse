@@ -1,0 +1,9 @@
+# The local stack's Postgres (bin/dev up). sqlx's tests create a database of
+# their own for each test on this server. CI sets its own DATABASE_URL.
+#
+# Query macros check against the committed `.sqlx/` data, so the code builds
+# without a database. After changing a query or a migration, run
+# `bin/dev prepare` (needs `cargo install sqlx-cli`).
+[env]
+DATABASE_URL = "postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev"
+SQLX_OFFLINE = "true"

@@ -1,0 +1,8 @@
+//! The Posthouse server: the API, the website, and the ingest, delivery and
+//! scheduler workers.
+//!
+//! Only this crate reads or writes Postgres (see docs/adr/0002).
+
+pub mod db;
+pub mod http;
+pub mod mailbox;

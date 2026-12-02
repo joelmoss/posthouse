@@ -2,9 +2,9 @@
 
 Accepted, 2026-12-02.
 
-Messages, Threads, Labels and deletion markers have the primary key
-`(mailbox_id, id)`, not `id` alone; Workspaces, Users, Domains, Addresses,
-Mailboxes and Devices keep a plain `id`. A Device may choose the ID of a Label
+Messages, Threads and Labels have the primary key `(mailbox_id, id)`, not
+`id` alone, and deletion markers `(mailbox_id, kind, id)`; Workspaces, Users,
+Domains, Addresses, Mailboxes and Devices keep a plain `id`. A Device may choose the ID of a Label
 or draft it creates, so with a global key a Device could send an ID it had
 seen in another Mailbox, and the collision would tell it that the ID exists
 elsewhere. Keyed by Mailbox, IDs in one Mailbox can't touch another's.
