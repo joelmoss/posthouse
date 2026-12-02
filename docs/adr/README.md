@@ -1,0 +1,16 @@
+# Decision records
+
+Short records of decisions that shape the code: what was decided, and why.
+Number them in order and never rewrite an accepted one; supersede it with a new
+record instead.
+
+| # | Decision |
+| --- | --- |
+| [0001](0001-one-repository.md) | One repository for the server, engine, apps and mail edge |
+| [0002](0002-only-the-server-touches-postgres.md) | Only the server touches Postgres; it also serves the website |
+| [0003](0003-public-repository-and-licence.md) | A public repository under FSL-1.1-ALv2, with no secrets in it |
+| [0004](0004-local-stack.md) | The local stack, sharing the mail edge config with production |
+| [0005](0005-secrets-and-private-config.md) | Secrets in Google Secret Manager, private config in a private repo |
+| [0006](0006-workspaces-own-mailboxes.md) | Workspaces own Domains and Mailboxes; Users join them |
+| [0007](0007-a-change-log-per-mailbox.md) | One change log per Mailbox |
+| [0008](0008-labels-on-messages.md) | Labels on Messages, no folders |

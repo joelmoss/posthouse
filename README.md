@@ -1,0 +1,39 @@
+# Posthouse
+
+Email for your own domain, with native apps. Posthouse runs its own mail
+servers, which receive, store and send mail, and fast, offline-first apps for
+Mac and iPhone that sit on one shared Rust engine.
+
+Work in progress: nothing here is usable yet.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `crates/` | Rust: `protocol` and `mime` (shared, no I/O), `engine` (the apps' core), `server` (API, website, workers) |
+| `apple/` | The Mac app, and later the iPhone app, on a shared Swift package |
+| `edge/` | Postfix and Rspamd config |
+| `infra/` | Deployment, monitoring and the local stack |
+| `GLOSSARY.md` | [The words we use](GLOSSARY.md), and the ones we avoid |
+| `docs/` | The [architecture](docs/architecture.md), the [build plan](docs/build-plan.md), [decision records](docs/adr/) and specs |
+
+## Running it locally
+
+You need Docker, Rust (the version in `rust-toolchain.toml` installs itself)
+and, for the Mac app, Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+
+```sh
+bin/dev up      # Postgres, Postfix, Rspamd and an S3 stand-in
+bin/dev smoke   # check each part works
+cargo test --workspace
+
+cd apple && xcodegen && open Posthouse.xcodeproj
+```
+
+`bin/dev` with no arguments lists every command.
+
+## Licence
+
+[FSL-1.1-ALv2](LICENSE.md): use, change and self-host the code for anything
+except a competing service. Each release becomes Apache 2.0 two years after it
+is published.

@@ -1,0 +1,16 @@
+// swift-tools-version: 6.2
+// Code shared by the Mac and iPhone apps: the engine wrapper and models, the
+// reader setup, composer logic, and settings screens. The compiled Rust engine
+// joins it as an XCFramework.
+import PackageDescription
+
+let package = Package(
+    name: "PosthouseShared",
+    platforms: [.macOS(.v26), .iOS(.v26)],
+    products: [
+        .library(name: "PosthouseShared", targets: ["PosthouseShared"]),
+    ],
+    targets: [
+        .target(name: "PosthouseShared"),
+    ]
+)

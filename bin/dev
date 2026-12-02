@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# The local stack: Postgres, Postfix, Rspamd and an S3 stand-in.
+#
+#   bin/dev up       start everything and wait until it is healthy
+#   bin/dev smoke    prove each part works, end to end
+#   bin/dev status   show what is running
+#   bin/dev logs     follow the logs (add a service name to narrow them)
+#   bin/dev mail     list the subjects of mail Postfix delivered locally
+#   bin/dev down     stop everything (data is kept)
+#   bin/dev reset    stop everything and delete all local data
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+compose=(docker compose -f "$root/infra/local/compose.yml")
+
+s3_endpoint=http://127.0.0.1:8333
+s3_auth=(--aws-sigv4 "aws:amz:us-east-1:s3" --user "posthouse:posthouse-local-only")
+maildir=/var/mail/vhosts/inbox/new
+
+pass() { printf '  \033[32m✓\033[0m %s\n' "$1"; }
+fail() { printf '  \033[31m✗\033[0m %s\n' "$1"; exit 1; }
+
+up() {
+  "${compose[@]}" up --detach --build --wait --wait-timeout 180
+  cat <<INFO
+
+Local stack is up:
+  Postgres  postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
+  SMTP      127.0.0.1:2525  (accepts any address @posthouse.test)
+  Rspamd    http://127.0.0.1:11334
+  S3        $s3_endpoint  (key posthouse, secret posthouse-local-only)
+INFO
+}
+
+# Send a message file over SMTP. Succeeds only if Postfix accepts it.
+send() { # recipient, message-file
+  curl -s --url smtp://127.0.0.1:2525 --mail-from smoke@example.org \
+    --mail-rcpt "$1" --upload-file "$2" >/dev/null 2>&1
+}
+
+message() { # subject, body
+  printf 'From: Smoke Test <smoke@example.org>\r\nTo: hello@posthouse.test\r\nSubject: %s\r\nMessage-ID: <%s@example.org>\r\nDate: %s\r\n\r\n%s\r\n' \
+    "$1" "$(uuidgen)" "$(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "$2"
+}
+
+# Path of the delivered message with this subject, if it has arrived.
+delivered() { # subject
+  "${compose[@]}" exec -T postfix sh -c \
+    "grep -l -F 'Subject: $1' $maildir/* 2>/dev/null | head -n 1" || true
+}
+
+smoke() {
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  echo "Smoke test:"
+
+  [ "$("${compose[@]}" exec -T postgres psql -U posthouse -d posthouse_dev -tAc 'select 1')" = 1 ] \
+    && pass "Postgres answers queries" || fail "Postgres did not answer"
+
+  local key="smoke-$(date +%s)"
+  curl -sf "${s3_auth[@]}" -X PUT "$s3_endpoint/smoke" >/dev/null || true
+  echo "hello from bin/dev smoke" > "$tmp/object"
+  curl -sf "${s3_auth[@]}" -T "$tmp/object" "$s3_endpoint/smoke/$key" >/dev/null \
+    && [ "$(curl -sf "${s3_auth[@]}" "$s3_endpoint/smoke/$key")" = "hello from bin/dev smoke" ] \
+    && pass "S3 stores and returns an object" || fail "S3 put or get failed"
+  curl -sf "${s3_auth[@]}" -X DELETE "$s3_endpoint/smoke/$key" >/dev/null || true
+  curl -sf "${s3_auth[@]}" "$s3_endpoint/smoke/$key" >/dev/null 2>&1 \
+    && fail "S3 kept a deleted object" || pass "S3 deletes an object"
+
+  local subject="smoke $(uuidgen)"
+  message "$subject" "An ordinary message." > "$tmp/ok.eml"
+  send hello@posthouse.test "$tmp/ok.eml" \
+    && pass "Postfix accepts mail for posthouse.test" || fail "Postfix refused an ordinary message"
+
+  # Postfix delivers asynchronously; give it a few seconds.
+  local found="" tries=0
+  until [ -n "$found" ] || [ $tries -ge 20 ]; do
+    found=$(delivered "$subject")
+    [ -n "$found" ] || { tries=$((tries + 1)); sleep 0.5; }
+  done
+  [ -n "$found" ] && pass "The message was delivered" || fail "The message never arrived"
+  "${compose[@]}" exec -T postfix grep -q '^X-Spamd-Result:' "$found" \
+    && pass "Rspamd scanned it (X-Spamd-Result header)" || fail "No Rspamd verdict on the message"
+
+  message "GTUBE" 'XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X' > "$tmp/gtube.eml"
+  send hello@posthouse.test "$tmp/gtube.eml" \
+    && fail "The GTUBE spam test message was accepted" || pass "Rspamd refuses the GTUBE spam test message"
+
+  send someone@example.com "$tmp/ok.eml" \
+    && fail "Postfix relayed mail for another domain" || pass "Postfix refuses to relay for other domains"
+
+  echo "All good."
+}
+
+mail() {
+  "${compose[@]}" exec -T postfix sh -c \
+    "for f in $maildir/*; do [ -e \"\$f\" ] && grep -m 1 '^Subject:' \"\$f\"; done" || true
+}
+
+case "${1:-}" in
+  up) up ;;
+  smoke) smoke ;;
+  status) "${compose[@]}" ps ;;
+  logs) shift; "${compose[@]}" logs --follow "$@" ;;
+  mail) mail ;;
+  down) "${compose[@]}" down ;;
+  reset) "${compose[@]}" down --volumes ;;
+  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

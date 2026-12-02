@@ -1,0 +1,21 @@
+name: Local stack
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: bin/dev up
+      - run: bin/dev smoke
+      - if: failure()
+        run: docker compose -f infra/local/compose.yml logs
+      - if: always()
+        run: bin/dev reset

@@ -1,0 +1,699 @@
+# Architecture
+
+Posthouse is an email service we run end to end. Our servers receive, store
+and send the mail; native Mac and iPhone apps read and write it. Both apps sit
+on one shared Rust engine.
+
+The order of work is in the [build plan](build-plan.md). Decisions are in the
+[decision records](adr/), and the words used for things are defined in the
+[glossary](../GLOSSARY.md).
+
+## Overview
+
+| Area | Decision | Why |
+| --- | --- | --- |
+| Product | Our own mail service for people with their own domain, used only through our apps. No IMAP. Every Workspace brings its own domains; there are no addresses at our domain and no free tier. | Full control of sync, features and speed |
+| Engine | One Rust core in every app, also shared with the server, connected through UniFFI | Sync, offline and search written and tested once |
+| Apps now | Mac (AppKit) and iPhone | Focus; both proven in spikes |
+| Reading | System web view (WKWebView), scripts off, remote content blocked by default | Pixel-faithful email; screen readers work |
+| Writing | System text view (NSTextView, UITextView); the quoted original is shown read-only underneath | Spellcheck, other-language input and accessibility come free; importing HTML into the editor mangles it |
+| Sending | Our own outbound mail servers, no relay | Full control |
+| Deferred | Windows, Linux, Android, web mail app | Mac and iPhone first; the Rust core keeps them possible |
+| Rejected | GPUI; SwiftUI `List` for the Mac mail list | GPUI lacked a web view outside macOS, a text editor and accessibility; SwiftUI `List` missed most refreshes at 100k rows |
+
+```mermaid
+flowchart LR
+  world(["Other mail servers"]) <-->|SMTP| edge["Mail edge<br/>Postfix + Rspamd"]
+  edge <-->|LMTP in, SMTP out| server["Posthouse server<br/>API, website, workers"]
+  server --- pg[("Postgres")]
+  server --- blobs[("Object storage")]
+  apps["Mac and iPhone apps<br/>on the Rust engine"] <-->|HTTPS API + WebSocket| server
+  server -.->|silent push via APNs| apps
+  browser["Web browser"] -->|HTTPS| server
+```
+
+Mail from the outside world enters through the edge and is stored by the
+server. Devices sync it through one API, nudged by push. Sending runs the same
+path in reverse.
+
+## Repo layout
+
+One repository holds the Rust workspace, the Apple apps, the website and the
+mail edge, so a single change can update the sync protocol, the engine, the
+server and both apps together ([ADR 0001](adr/0001-one-repository.md)).
+
+```text
+posthouse/
+  Cargo.toml           Rust workspace
+  crates/
+    protocol/          sync and API types shared by engine and server, versioned
+    mime/              parse and build email, threading keys, HTML sanitising (no I/O)
+    engine/            on-device core: store, search, sync client, outbox, UniFFI exports
+    server/            API, website, and the ingest, delivery and scheduler workers
+  migrations/          Postgres migrations, owned by the server
+  web/                 the website's templates and assets
+  apple/
+    project.yml        xcodegen project definition
+    Shared/            Swift package used by both apps
+    Mac/               AppKit app
+    iOS/               iPhone app
+  edge/                Postfix and Rspamd config, DNS records as code
+  infra/               deployment, monitoring, alerting; local/ is the local stack
+  docs/                this document, the build plan, decision records and specs
+```
+
+- `protocol` and `mime` are plain libraries with no I/O. That lets the engine
+  and the server share them, and tests run fast.
+- A build script compiles `engine` for macOS, iOS and the iOS simulator. It
+  packs them into one XCFramework, with the generated Swift bindings, inside
+  `apple/Shared`.
+- The server starts as one binary with modules for the API, the website,
+  ingest, delivery and scheduling. Those split into separate processes only
+  when load says so.
+
+## Rust engine
+
+The engine owns everything that isn't UI: the device's copy of the mailbox,
+search, sync and the outbox. The apps call a small UniFFI API and draw what it
+returns. In the spike, a row fetched from Rust cost about 1 µs, on both the Mac
+and the iPhone simulator.
+
+| Module | Does | Notes |
+| --- | --- | --- |
+| store | SQLite database: messages, threads, labels, bodies, attachment metadata, sync state, outbox | WAL mode; one writer thread and a pool of readers, so UI reads never wait on sync |
+| search | Full-text search over subject, people and body text | SQLite FTS5 gives instant local results; the server covers mail not on the device |
+| mime | Reads incoming email, builds outgoing email, works out threads (see "Threads and labels") | Shared with the server |
+| sanitise | Turns email HTML into safe HTML for the web view | Forces an HTML parse, strips scripts, forms and event handlers, puts a CSP in `<head>`, and blocks remote URLs until allowed |
+| sync | Change-log client: pulls changes since a version, applies them | See "Sync and offline queue" |
+| outbox | Queue of actions taken offline, replayed in order | See "Sync and offline queue" |
+| files | Attachment cache under a size budget, oldest evicted first | Large downloads are handed to the OS on iOS |
+
+**The API is coarse and asynchronous.** Calls are `rows(view, range)`,
+`message(id)`, `search(query)`, `apply(action)` and `sync_now()`. UniFFI maps
+the async functions to Swift `async`.
+
+**Change notices.** An observer callback tells the app which views changed, so
+it reloads only the affected rows. The list asks for rows in visible-window
+batches, not one call per row.
+
+**What stays out of the engine:**
+
+- the Keychain (the app passes tokens in);
+- notifications and background scheduling;
+- web views and text editing;
+- anything the OS must own on iOS.
+
+## Sync and offline queue
+
+The server is the source of truth. Every change to a Mailbox bumps its
+version number, and devices ask "what changed since version N?". Actions taken
+offline apply on the device at once and replay to the server later, safely.
+
+**Pulling changes**
+
+1. Each Mailbox has one counter that only goes up. Every change to a message,
+   thread or label in it records the counter value at which it happened
+   ([ADR 0007](adr/0007-a-change-log-per-mailbox.md)). An app syncs every
+   Mailbox its User can open, each on its own. Settings, Workspaces, Domains
+   and Addresses are not synced this way: the app fetches them with ordinary
+   API calls.
+2. `GET /sync?since=N` returns the changed objects, deletion markers and the
+   new version, in pages.
+3. Deletion markers are kept for 30 days. A device further behind than that
+   refetches its metadata in full; bodies already downloaded are kept.
+4. Nudges carry only the new version number. They come over a WebSocket while
+   the app is open, and as a silent push through APNs otherwise. The device
+   then calls sync itself.
+
+**What lives on the device**
+
+- **Metadata:** recent mail under every label, plus everything in the inbox and
+  starred. The iPhone keeps a shorter window than the Mac.
+- **Bodies:** recent messages and everything opened.
+- **Attachments:** downloaded on demand, within the storage budget.
+- **First sync:** newest first, a page of metadata at a time, so the inbox is
+  usable after the first page. Bodies follow in the background.
+
+**Offline queue**
+
+1. An action (archive, label, mark read, delete, send) updates the local
+   database at once, so the UI changes instantly.
+2. It joins the outbox with a device-generated ID, which doubles as its
+   idempotency key.
+3. When online, the engine posts outbox entries in order (`POST /actions`).
+   The server applies each once, even if it arrives twice, and returns results
+   with the new version.
+4. A rejected action rolls back its local change, and the app says why.
+
+**Conflict rules**
+
+- Flags and labels travel as add and remove operations, not whole lists, so
+  changes from two devices merge.
+- Other fields: the last change the server receives wins.
+- Delete beats edit.
+- A new message arrives with the Inbox label, so its thread shows in the
+  inbox again, whatever happened to the earlier messages.
+- Drafts: if two devices edit one draft, both copies are kept rather than one
+  being lost.
+
+**Sending, snooze and send-later are outbox actions too.**
+
+- A send carries the built message. The ID stops a retry over a flaky
+  connection from sending twice.
+- The app shows "Waiting to send" until the server accepts the message.
+- Snooze and send-later become scheduled jobs on the server, so they fire with
+  every device off.
+
+## Workspaces, Mailboxes and Addresses
+
+A Workspace owns everything: its Domains, its Mailboxes and the bill. Users
+exist outside Workspaces and join them, so one sign-in covers a family
+Workspace and a work one ([ADR 0006](adr/0006-workspaces-own-mailboxes.md)).
+
+```mermaid
+flowchart LR
+  user["User"] -->|member of| ws["Workspace"]
+  ws -->|owns| domain["Domain"]
+  ws -->|owns| mailbox["Mailbox"]
+  domain -->|has| address["Address"]
+  address -->|delivers into| mailbox
+  user -->|has access to| mailbox
+```
+
+- **Workspace:** the unit that owns Domains and Mailboxes and is billed.
+- **User:** a person, with their own passkeys, devices and recovery address.
+  A User can belong to several Workspaces. The recovery address must be at a
+  domain outside all of them, so a locked-out User can still receive it.
+- **Domain:** belongs to exactly one Workspace; a Workspace can have several.
+- **Mailbox:** belongs to the Workspace. Users are given access to it: one for
+  a personal Mailbox, several for a shared one. Each Mailbox has a primary
+  Address, its default From address, and that Address's Domain is the
+  Mailbox's home: the website lists it there. When a User leaves a Workspace,
+  their Mailbox stays with the Workspace.
+- **Address:** delivers into exactly one Mailbox in the same Workspace. Most
+  deliver into a Mailbox at their own Domain; an Address at another of the
+  Workspace's Domains can be pointed at it deliberately, such as
+  `help@acme.co.uk` into the Support Mailbox at `acme.com`.
+
+M1 builds this whole model into the database and the sync protocol, but its
+website and Mac app allow one Workspace, one Domain and one Mailbox.
+
+## Threads and labels
+
+**Labels, not folders.** Mail is organised with labels only. Every Mailbox has
+the system labels Inbox, Sent, Drafts, Junk and Trash; users add their own.
+Labels sit on individual Messages, and a Thread shows the labels of all its
+Messages, so marking one reply as Junk doesn't move the whole conversation
+([ADR 0008](adr/0008-labels-on-messages.md)). How archiving works is decided
+when the Mac app is designed.
+
+**Threads.** Within one Mailbox, Messages are grouped by their `References`
+and `In-Reply-To` headers. A reply whose subject, with "Re:" and "Fwd:"
+stripped, differs from the thread's starts a new Thread, so replying to an old
+message to raise something new doesn't bury it in an old conversation. The
+cost is that a reply whose subject was edited on purpose splits off.
+
+## Server
+
+One Rust binary sits in front of Postgres and object storage, with workers that
+receive, send and schedule mail. Everything the apps need goes through one
+HTTPS API, plus a WebSocket for live nudges. It is the only thing that reads or
+writes Postgres ([ADR 0002](adr/0002-only-the-server-touches-postgres.md)).
+
+| Part | Built with | Job |
+| --- | --- | --- |
+| API | Rust, axum | Sign-in, sync, actions, attachment upload and download, WebSocket nudges |
+| Website | Rust, served by the same binary | posthouse.email: the marketing pages and the pages for managing a Workspace (sign-up, billing, custom domain setup with DNS records to copy, export) as one site |
+| Database | Postgres | Workspaces, Users, Domains, Addresses, Mailboxes, message metadata, the change logs, outbox results, scheduled jobs |
+| Blob storage | S3-compatible object storage | Raw messages and attachments, content-addressed, encrypted per Workspace |
+| Ingest worker | Rust | Takes mail from the edge over LMTP; parses, dedupes, threads and stores it; bumps the version; pushes a nudge |
+| Delivery worker | Rust | Queues outbound mail to the edge; reads bounces; keeps the suppression list |
+| Scheduler | Rust, Postgres job queue (`SKIP LOCKED`) | Snooze wake-ups, send-later, reminders, daily DNS checks |
+| Search | Postgres full-text search for v1 | Mail not on the device; Tantivy if quality or speed need it |
+| Push | APNs | Silent pushes for sync; visible alerts for new mail |
+
+- **Sign-in:** passkeys, with a password fallback hashed with Argon2id. Each
+  device gets short-lived access tokens and a revocable refresh token. The
+  website and the apps share the posthouse.email domain, so one passkey works
+  in both.
+- **Custom domains:** the website lists the exact DNS records to add and checks
+  them, moving the Domain through its stages (see [Custom domains](#custom-domains)).
+
+## Mail server and deliverability
+
+Mail enters and leaves through an edge we run on proven open-source software:
+Postfix for SMTP, Rspamd for spam filtering and signing. Everything behind it
+is ours.
+
+Inbox placement is the hardest ongoing job, so outbound sending goes live
+months before launch.
+
+**Inbound**
+
+1. Our MX hosts run Postfix: TLS, size limits, and a recipient check against
+   our API.
+2. Rspamd scores spam and checks SPF, DKIM, DMARC and ARC. Very high scores are
+   refused during SMTP; the rest are tagged.
+3. Postfix hands the message to the ingest worker over LMTP, and spam lands
+   under the Junk label.
+
+**Outbound**
+
+1. The delivery worker hands each message to an internal Postfix.
+2. Rspamd DKIM-signs it and scores it for spam.
+3. It leaves from an IP pool chosen by the Workspace's standing.
+4. Bounce notices are parsed; failing addresses go on a suppression list, and
+   complaint feedback loops feed the same list.
+
+**Hosting**
+
+- **Hosts:** Hetzner for the first mail-edge servers and Vultr as the second
+  provider.
+  - Both open port 25 on request. Vultr also supports bringing our own IP
+    range from a /24.
+  - Ruled out:
+    - DigitalOcean: port 25 never opens;
+    - Google Cloud: blocked by default, with no request route;
+    - Azure: enterprise contracts only;
+    - Fly.io and Railway: no proper port 25 or reverse-DNS control.
+
+**Dedicated IPs and resilience**
+
+Our sending reputation lives on our IPs, so outbound mail uses dedicated IPs
+that only we use and that outlive any one server. Inbound needs no reputation;
+it relies on several MX hosts and on senders retrying.
+
+| Concern | Plan |
+| --- | --- |
+| Sending IPs | Reserved IPs that attach to a server and survive its loss: Hetzner Primary or Floating IPs, Vultr Reserved IPs. Each is checked against blocklists before first use. |
+| Losing a server | Move its reserved IP to a replacement; warm-up and reputation carry over |
+| An IP gets blocklisted | Queued mail goes out through another already-warmed IP in the same pool while we delist |
+| A provider outage | Sending IPs on both Hetzner and Vultr; the delivery worker routes to whichever is healthy |
+| How many IPs | 2–3 per pool to start; more only as volume grows. Too many IPs at low volume never build reputation and look like filter evasion. |
+| Pools | System mail, established domains, new domains, each on its own IPs, so one bad sign-up can't hurt everyone |
+| Inbound | Two or more MX hosts on different providers. Senders retry for days, so a short outage loses no mail. Ordinary server IPs with stable reverse DNS. |
+| Domain reputation | DKIM-signed per domain; Gmail judges the domain as well as the IP, so changing IPs never wipes the slate |
+| Later: our own IP range | Register a /24 (256 addresses) with RIPE or ARIN and have Vultr or OVH announce it. The reputation then belongs to us and moves between providers. Worth it once volume is real. |
+
+**Starting setup:**
+
+- two reserved sending IPs on Hetzner and one or two on Vultr, for system mail
+  and our own Workspaces during warm-up;
+- MX hosts on both providers;
+- the new-domain pool and our own IP range added later.
+
+**DNS and authentication, from day one**
+
+- **SPF and DKIM:** 2048-bit keys, rotated.
+- **DMARC:** starts at `p=none` with aggregate reports, then moves to
+  quarantine and reject.
+- **Transport and identity:** MTA-STS and TLS-RPT, reverse DNS on every
+  sending IP, BIMI later.
+- **Custom domains:** the same records, checked by the website.
+
+**Warm-up and monitoring**
+
+- **Warm-up:** send our own mail first, then raise volume per IP gradually over
+  weeks.
+- **Watch:**
+  - Google Postmaster Tools;
+  - Microsoft SNDS and JMRP;
+  - Yahoo's complaint feedback loop;
+  - blocklists such as Spamhaus;
+  - DMARC reports.
+- **Target:** complaint rate under 0.1%. Gmail and Yahoo's hard limit is 0.3%.
+
+**Abuse controls**
+
+- **Sending limits per Workspace** and per Domain, lower for new ones.
+- **Outbound spam scoring.**
+- **Automatic holds on anomalies:** sudden volume, many new recipients,
+  sign-ins from new places.
+- **Human attention:** `abuse@` and `postmaster@` mailboxes that a person
+  reads.
+
+The thresholds behind these controls are kept out of this public repository
+([ADR 0003](adr/0003-public-repository-and-licence.md)).
+
+## Domains
+
+The service is called **Posthouse**. It uses two domains, each with one job:
+
+| Domain | Job |
+| --- | --- |
+| `posthouse.email` | The brand, the website and our system mail (receipts, password resets). System mail goes out from posthouse.email itself; no subdomain. |
+| `posthousemail.net` | Infrastructure only: the MX hosts (`mx1`, `mx2`), the SPF include (`_spf.posthousemail.net`), DKIM CNAME targets, MTA-STS, and reverse DNS for every sending IP. |
+
+The infrastructure domain is kept apart from the brand for three reasons.
+Customers' DNS records point at it forever, so a rebrand or a website move
+never asks them to change anything. If a compromised customer sends spam, the
+reputation damage lands on the infrastructure domain, not the brand. And the
+mail servers' DNS, certificates and access stay separate from the website's.
+
+## Custom domains
+
+Every Workspace is built on its own domains (`you@example.com`). There are no
+addresses at our domain, no usernames to claim and no free tier. Our own
+domains carry only the brand, the website, our mail servers and our system
+mail (see [Domains](#domains)). Custom domains are still our biggest abuse
+risk, because every domain sends from our shared IPs, so the guards below apply
+from day one.
+
+**Setup, on the website**
+
+1. The user adds their domain.
+2. We show the DNS records to add, with steps for their DNS provider where we
+   can detect it, and one-click setup through Domain Connect where the
+   provider supports it:
+   - a TXT record proving they own the domain;
+   - MX pointing at our MX hosts;
+   - SPF including ours (`include:_spf.posthousemail.net`);
+   - DKIM as CNAMEs to keys we host, so we can rotate keys without asking the
+     user;
+   - DMARC, starting at `p=none` if they have none;
+   - optionally MTA-STS and TLS-RPT, as CNAMEs to our policy host.
+3. The server checks the records and moves the Domain through three stages,
+   in order:
+   1. **Verified:** the TXT record proves ownership. Addresses can be created
+      and old mail imported.
+   2. **Sending-ready:** SPF and DKIM pass. Sending is allowed once the
+      Workspace has paid.
+   3. **Receiving:** MX points at us, so mail arrives directly. This is the
+      last step of the staged switch-over, never a condition for using
+      Posthouse before it.
+
+**How it fits the system**
+
+- A Domain belongs to exactly one Workspace, and a Workspace can have several.
+  Each Domain records its stage, DKIM selectors and the last DNS check.
+- Postfix asks the server whether the exact Address exists, and refuses mail
+  for unknown Addresses during the SMTP conversation.
+- Outgoing mail from a custom domain is DKIM-signed with that domain, so it
+  passes DMARC even when the domain is set to reject.
+- New domains send through the new-domain IP pool until they build a clean
+  record.
+
+**Guards**
+
+- No mail is accepted or sent for a domain until ownership is proven.
+- When a domain is added, it is checked against Spamhaus's domain blocklist
+  (DBL); listed domains are refused. Newly registered domains wait for a
+  review before they can send.
+- Every Workspace pays before any of its mail is sent. New domains get sending caps,
+  raised as they build a clean record.
+- A scheduler job checks every domain's DNS daily. If the records stop
+  pointing at us or the domain expires, the Domain drops back a stage, sending
+  stops for it and the Workspace is told.
+- When a Domain is removed, its Addresses are deleted and new mail for it is
+  refused. Mailboxes and the mail in them stay; a Mailbox whose primary Address
+  was on that Domain needs a new one, or becomes read-only.
+
+**Later (v2): buy a domain during sign-up**
+
+For people without a domain: "Don't have one? Pick one." We register it
+through a registrar's reseller service and create every DNS record ourselves,
+so there is nothing for the user to edit. It widens the market back out and is
+the easiest setup of all.
+
+**Open questions**
+
+- [ ] Catch-all addresses, as an opt-in Domain setting? Cheap to build and
+  popular.
+- [ ] How shared Mailboxes behave once a Workspace has several Users: who sees
+  whose read state, and roles.
+- [ ] Bringing old mail: see [Import and migration](#import-and-migration).
+
+## Import and migration
+
+Nobody switches if their old mail stays behind, so moving in is part of v1.
+This fits the "no IMAP" decision: that rule covers how our apps talk to our
+server. During an import our server is the IMAP client, logging in to the
+user's old provider, and nothing connects to us over IMAP.
+
+A move has two parts: a staged switch-over, so the user can try us fully
+before anything changes, and an import of their old mail.
+
+**Staged switch-over**
+
+Nothing changes for the user until the last step, so they can try us fully and
+walk away at any point before it.
+
+1. **Send from us.** They add the verification, SPF and DKIM records. During
+   the switch, SPF lists both us and their old provider. Their mail still
+   arrives at the old provider.
+2. **Bring the mail in.** The import copies their old mail and keeps fetching
+   new mail from the old provider, so the app shows everything.
+3. **Use it for real,** for as long as they like.
+4. **Point MX at us.** New mail now arrives directly. The import keeps fetching
+   for a few more days, to catch mail still on its way to the old provider,
+   then stops.
+
+If they leave before step 4, their mail never stopped arriving where it always
+did.
+
+**Old mail**
+
+| Method | Works for | Notes |
+| --- | --- | --- |
+| Server-side IMAP fetch | Nearly every provider | Best experience. Can keep fetching new mail until MX is switched, so nothing falls in the gap. |
+| mbox upload | Google Takeout, Apple Mail and Thunderbird exports | No login, but slow for the user: Takeout can take hours or days to prepare. |
+| Outlook .pst upload | Outlook desktop users | Needs a PST parser. Later. |
+
+**Logging in to the old provider**
+
+- **Gmail:**
+  - Full sign-in through Google (OAuth) needs a "restricted" scope. Google
+    then requires app verification plus a yearly independent security
+    assessment (CASA).
+  - App passwords avoid that, but the user has to create one.
+- **Microsoft (Outlook.com, Microsoft 365):** password login is switched off,
+  so it has to be OAuth. Microsoft's app verification is lighter than
+  Google's.
+- **iCloud, Yahoo, Fastmail:** app passwords.
+
+**How it works on our side**
+
+- **Import worker.** A server job that resumes where it stopped and stays under
+  each provider's download limits; Gmail caps IMAP downloads per day.
+- **No duplicates.** Messages are deduplicated by Message-ID plus a content
+  hash, so re-running an import is safe.
+- **Labels.** Gmail labels become our labels; IMAP gives them through
+  Gmail's extension, and Takeout through the `X-Gmail-Labels` header. Other
+  providers' folders become labels. Read and starred states carry over.
+- **No alerts for imported mail.** It skips spam filtering, push notifications
+  and the normal ingest path; it is stored in bulk and indexed for search.
+- **Devices sync it gently.** Headers first, bodies fetched on open, so years
+  of mail don't flood a phone. This ties into the device storage budget.
+- **Storage.** A 15 GB Gmail account becomes 15 GB with us, so plan limits must
+  account for imports.
+- **No effect on deliverability.** Nothing is sent during an import.
+
+**Plan**
+
+- **v1:**
+  - server-side IMAP import with app passwords (Gmail, iCloud, Yahoo,
+    Fastmail);
+  - mbox upload;
+  - Microsoft OAuth;
+  - the "keep fetching until you switch" mode.
+- **Later:** full Gmail sign-in, once there are enough users to justify the
+  yearly assessment.
+
+**Open questions**
+
+- [ ] Spike: can the Mac app import straight from Apple Mail's local store,
+  with no provider login? macOS protects that folder, so it may need Full Disk
+  Access.
+- [ ] When to start Google's verification and the yearly CASA assessment for
+  full Gmail sign-in.
+- [ ] Storage limits per plan, including imported mail.
+
+## Connected accounts (possible, post-launch)
+
+Most people have a work account they can't move. Connected accounts let the
+Mac and iPhone apps show a Gmail account next to the user's Posthouse Mailboxes,
+and Microsoft 365 later, so nobody needs two mail apps. Not part of v1; a
+candidate for the first release after launch.
+
+**Design: in the apps, not on our server**
+
+- The apps talk to Gmail directly through Google's Gmail API, with the user's
+  own Google sign-in (OAuth). Work mail goes between Google and the device and
+  never reaches our servers.
+- It is the same model as Apple Mail, so company admins are more likely to
+  allow it. Workspace admins can still block third-party apps.
+- No server-side connection. That would put company mail on our servers and
+  bring Google's yearly security assessment (CASA).
+
+**In the engine**
+
+- A Gmail connector in the Rust engine syncs into the same local SQLite store,
+  search index and offline queue, so the UI treats both kinds of account the
+  same. Written once for Mac and iPhone.
+- Sync uses Gmail's history API ("changes since history ID N"), close to our
+  own "changes since version N". When a history ID expires, the connector does
+  a full resync.
+- Gmail labels map one-to-one to ours. Actions (archive, read, label, delete)
+  go through the offline queue and replay against the Gmail API.
+- Sending goes through the Gmail API, so Google sends the mail as the user.
+  Our IP pools and sending guards are not involved.
+- Each account keeps its own labels; a unified inbox is optional.
+
+**Notifications**
+
+- Gmail announces changes through Google Cloud Pub/Sub, which needs a server
+  endpoint. The device registers the watch with its own token; each ping
+  carries only the email address and a history ID, never mail.
+- Option A: a small push relay on our server turns each ping into a silent
+  APNs push to that user's devices.
+- Option B: no relay. The Mac checks while running, and the iPhone relies on
+  background refresh, so alerts can be late.
+
+**Google's rules**
+
+- Reading Gmail is a "restricted" scope, so the app needs Google's
+  verification.
+- Google's policy may exempt apps that keep the data on the device from the
+  yearly security assessment. To be confirmed before we commit.
+- If a Workspace admin blocks the app, sign-in says so plainly instead of
+  failing silently.
+
+**Later: Microsoft 365 and Outlook.com**, through Microsoft Graph, with the
+same pattern and Graph's change notifications for push.
+
+**Open questions**
+
+- [ ] Does Google's security assessment apply to an app that keeps Gmail data
+  only on the device?
+- [ ] Notifications: run the push relay (option A), or accept late alerts on
+  iPhone (option B)?
+- [ ] Unified inbox by default, or separate accounts?
+
+## Mac app
+
+AppKit drives the window, the list and the editor; SwiftUI handles settings
+and smaller panels. Everything else comes from the engine. The native spike
+matched GPUI's speed (0 missed refreshes over 600 key presses), and screen
+readers saw the list, the email and the editor with no patches. The app
+supports macOS 26 and later.
+
+| Part | Built with | Notes |
+| --- | --- | --- |
+| Mail list | `NSTableView` | Fixed row height, reused cells, rows fetched in visible-window batches. SwiftUI `List` missed most refreshes at 100k rows. |
+| Reader | `WKWebView` | Scripts off, CSP from the engine's sanitiser, remote images blocked until allowed per sender, links open in the browser |
+| Composer | `NSTextView` | Rich text, spellcheck, grammar, the system's Japanese and other input methods, undo |
+| Quoted original | Read-only `WKWebView` under the editor | Never imported into the editor: the spike showed import breaks layout and takes up to 270 ms |
+| Sending | Engine | The editor exports HTML, the engine inlines its CSS, appends the quote and builds the message |
+| Search | `NSSearchField` + engine | Local results as you type; server results fill in |
+
+- **Keyboard first.**
+  - `j`/`k` move, `e` archives, `#` deletes, `r` replies, `/` searches, `⌘K`
+    opens a command palette.
+  - Keys travel the normal responder chain. Keys the email view doesn't use
+    reach the list (shown in the spike).
+- **Windows.** One main window; drafts open in their own window or tab.
+- **Accessibility.** It comes from the native controls. A VoiceOver
+  read-through by a person is still pending.
+
+## iOS app
+
+The iPhone app has its own screens on the same shared Swift package and Rust
+engine. Its extra work is living within iOS's background and storage limits.
+In the simulator spike, the unchanged engine built 100,000 messages in 31 ms
+and searched them in under 2 ms; the app binary was 180 KB.
+
+**Shared with the Mac** (the `apple/Shared` package)
+
+- the engine wrapper and models;
+- the reader web-view setup and sanitising;
+- composer logic: HTML export, CSS inlining, quoting;
+- settings and sign-in screens.
+
+**iPhone-specific**
+
+- **Screens:** SwiftUI, with UIKit where it earns it. The list's speed at 100k
+  rows on iOS still needs measuring; `UICollectionView` is the fallback.
+- **Composer:** `UITextView` rich text, with the quoted original below in a
+  read-only web view, as on the Mac.
+- **Background sync:**
+  - silent push (APNs) wakes the app for a short sync;
+  - `BGAppRefreshTask` covers the gaps;
+  - the engine must stop cleanly mid-sync and resume.
+- **Large attachments:** a background `URLSession`, so downloads continue while
+  the app is suspended.
+- **Storage:** a budget setting, with old bodies and attachments evicted first.
+  The database uses the "until first unlock" data protection class, so push
+  sync works while the phone is locked.
+- **Notifications:** the server sends a new-mail alert. A notification service
+  extension fetches the sender and subject, so the content isn't in the push
+  payload.
+- **Testing:** in the simulator, which can also send fake pushes
+  (`simctl push`).
+
+## Security and privacy
+
+Two things are treated as hostile until proven otherwise: email content and
+the network. The design keeps both away from users' data.
+
+- **Email content:**
+  - scripts never run;
+  - the engine sanitises every body before display, under a CSP;
+  - remote images and tracking pixels stay blocked until the user allows a
+    sender;
+  - a link shows its real address before it opens.
+- **Credentials:**
+  - tokens live in the Keychain on Apple devices;
+  - the server stores Argon2id password hashes and passkeys;
+  - every device's access can be revoked from the website.
+- **Encryption:**
+  - TLS on every connection, including server to server where the other side
+    supports it (MTA-STS);
+  - at rest, per-Workspace keys wrap the stored messages and attachments;
+  - on devices, iOS data protection and FileVault cover the database.
+- **Data handling:**
+  - users can export a Mailbox as mbox, and delete their User or a Workspace;
+  - logs, metrics and error reports never contain message content.
+- **Later features that send content elsewhere** (for example AI triage) are
+  opt-in, and say where the data goes.
+
+## Build order and open questions
+
+The order of work, milestone by milestone, is in the [build plan](build-plan.md).
+Build the engine and the server's sync path first. Start outbound sending as
+early as possible, because IP reputation takes weeks to build and can't be
+rushed.
+
+1. **Foundations.** Set up the repo, the `protocol` and `mime` crates, and the
+   engine's SQLite store. Compile the engine into the shared Swift package; the
+   Mac app shows local test data.
+2. **Receive and sync.** Add Workspaces, Users and Domains (verification and
+   daily DNS checks) and the API, Postgres and the change log, and
+   Postfix-to-ingest. The engine's sync client means the Mac app reads real
+   mail.
+3. **Outbound edge, started early.** Set up hosts with port 25 open, DKIM and
+   DNS, and IP pools. Warm up by sending our own mail.
+4. **Offline queue and sending.** Add actions (archive, delete, labels, read),
+   the composer with the quoted original, send with retry safety, and drafts.
+5. **iPhone app.** Build it on the shared package, with silent-push sync,
+   background tasks and the storage budget.
+6. **Search and time features.** Add search (device plus server), snooze,
+   send-later and reminders.
+7. **Ready for others.** Add the staged switch-over and import, billing (every
+   Workspace pays), abuse controls and monitoring; then a private beta. Domain
+   sales during sign-up come in v2.
+8. **Possible, post-launch.** Connected accounts: Gmail first, then Microsoft
+   365. See [Connected accounts](#connected-accounts-possible-post-launch).
+
+**Open questions**
+
+- [ ] Written confirmation from each host that hosting other people's
+  mailboxes is allowed.
+- [ ] Mac distribution: Mac App Store, or Developer ID outside the store?
+- [ ] Billing: on the web only, or also through Apple's in-app purchase? It
+  decides how the iPhone app handles sign-up.
+- [ ] How much mail each device keeps by default, on Mac and on iPhone.
+- [ ] Is the iPhone list fast enough at 100k rows in SwiftUI, or does it need
+  `UICollectionView`?
+- [ ] Manual checks on the Mac: a VoiceOver read-through and Japanese input.
+- [ ] Custom domains: product decisions, listed in
+  [Custom domains](#custom-domains).

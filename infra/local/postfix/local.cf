@@ -1,0 +1,20 @@
+# Local settings, applied on top of edge/postfix/main.cf with `postconf -e`.
+
+myhostname = mx.posthouse.test
+maillog_file = /dev/stdout
+
+# Rspamd runs in its own container.
+smtpd_milters = inet:rspamd:11332
+
+# Stand-in for the ingest worker, until it exists: accept every address at
+# posthouse.test and drop the mail into one Maildir. Mail for any other domain
+# is refused as relaying.
+virtual_mailbox_domains = posthouse.test
+virtual_mailbox_base = /var/mail/vhosts
+virtual_mailbox_maps = static:inbox/
+virtual_transport = virtual
+virtual_minimum_uid = 100
+virtual_uid_maps = static:5000
+virtual_gid_maps = static:5000
+# No per-mailbox cap on the stand-in (it must be at least message_size_limit).
+virtual_mailbox_limit = 0

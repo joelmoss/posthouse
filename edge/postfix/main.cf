@@ -1,0 +1,39 @@
+# Postfix main.cf: the shared base for every environment.
+#
+# Environment settings (hostname, TLS, which domains we accept and where mail
+# is delivered) are applied on top of this file, never edited into it. See
+# edge/README.md.
+
+compatibility_level = 3.9
+smtpd_banner = $myhostname ESMTP
+biff = no
+append_dot_mydomain = no
+readme_directory = no
+
+# We never deliver to local Unix users or relay for anyone.
+mydestination =
+local_recipient_maps =
+mynetworks = 127.0.0.0/8 [::1]/128
+relayhost =
+
+# Limits.
+message_size_limit = 52428800
+mailbox_size_limit = 0
+smtpd_helo_required = yes
+disable_vrfy_command = yes
+smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
+smtpd_recipient_restrictions =
+    reject_non_fqdn_recipient,
+    reject_unauth_destination
+
+# Every message passes through Rspamd. If Rspamd is down, ask the sender to
+# retry later rather than accept mail unscanned.
+smtpd_milters = inet:127.0.0.1:11332
+non_smtpd_milters = $smtpd_milters
+milter_protocol = 6
+milter_default_action = tempfail
+milter_mail_macros = i {mail_addr} {client_addr} {client_name} {auth_authen}
+
+# Accepted mail is delivered to the server's ingest worker (production) or a
+# stand-in (local). Set per environment:
+#   virtual_mailbox_domains, virtual_mailbox_maps, virtual_transport

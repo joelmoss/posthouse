@@ -1,0 +1,38 @@
+name: Apple
+
+# macOS runners are slow, so this only runs when the apps or the code they
+# build on change.
+on:
+  push:
+    paths:
+      - "apple/**"
+      - "crates/engine/**"
+      - "crates/protocol/**"
+      - "crates/mime/**"
+      - ".github/workflows/apple.yml"
+  pull_request:
+    paths:
+      - "apple/**"
+      - "crates/engine/**"
+      - "crates/protocol/**"
+      - "crates/mime/**"
+      - ".github/workflows/apple.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install xcodegen
+      - run: xcodegen
+        working-directory: apple
+      - run: >-
+          xcodebuild build
+          -project Posthouse.xcodeproj -scheme Posthouse
+          -destination 'platform=macOS'
+          CODE_SIGNING_ALLOWED=NO
+        working-directory: apple

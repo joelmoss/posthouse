@@ -1,0 +1,32 @@
+# xcodegen project definition. Generate the Xcode project with:
+#   cd apple && xcodegen
+name: Posthouse
+options:
+  bundleIdPrefix: email.posthouse
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+packages:
+  PosthouseShared:
+    path: Shared
+targets:
+  Posthouse:
+    type: application
+    platform: macOS
+    sources: [Mac]
+    dependencies:
+      - package: PosthouseShared
+    settings:
+      base:
+        PRODUCT_NAME: Posthouse
+        PRODUCT_BUNDLE_IDENTIFIER: email.posthouse.mac
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSPrincipalClass: NSApplication
+        INFOPLIST_KEY_CFBundleDisplayName: Posthouse
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_IDENTITY: "-"
