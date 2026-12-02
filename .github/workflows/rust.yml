@@ -25,6 +25,7 @@ jobs:
           POSTGRES_USER: posthouse
           POSTGRES_PASSWORD: posthouse
           POSTGRES_DB: posthouse_dev
+          POSTGRES_INITDB_ARGS: --locale-provider=builtin --builtin-locale=C.UTF-8
         ports: ["55432:5432"]
         options: >-
           --health-cmd "pg_isready -U posthouse -d posthouse_dev"

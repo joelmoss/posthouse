@@ -81,7 +81,9 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    a web view, and new mail appearing live.
 9. **Production.** The new server set up by Ansible, the first deploy, database
    archiving and alerts in place (see
-   [Servers and running it](#servers-and-running-it)).
+   [Servers and running it](#servers-and-running-it)). Postgres is created with
+   its `builtin` locale (`C.UTF-8`), as locally, so operating system upgrades
+   can't change how text sorts under the indexes.
 
 **Done when**
 

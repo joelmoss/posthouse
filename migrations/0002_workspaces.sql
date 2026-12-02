@@ -10,7 +10,8 @@ CREATE TABLE workspaces (
 CREATE TABLE domains (
     id           uuid        PRIMARY KEY DEFAULT uuidv7(),
     workspace_id uuid        NOT NULL REFERENCES workspaces,
-    name         text        NOT NULL CHECK (name <> '' AND name = lower(name)),
+    name         text        NOT NULL
+                             CHECK (name <> '' AND name = lower(name) AND length(name) <= 253),
     stage        text        NOT NULL DEFAULT 'unverified'
                              CHECK (stage IN ('unverified', 'verified', 'sending_ready', 'receiving')),
     created_at   timestamptz NOT NULL DEFAULT now(),
@@ -31,9 +32,6 @@ CREATE TABLE mailboxes (
     workspace_id   uuid        NOT NULL REFERENCES workspaces,
     version        bigint      NOT NULL DEFAULT 0
                                CHECK (version >= 0 AND version < 9007199254740992),
-    -- The transaction that took the current version: it may ask again and
-    -- gets the same one, since everything a transaction writes shares one.
-    version_xact   xid8,
     -- The highest version of any deletion marker cleaned out. A Device asking
     -- for changes since an older version must Resync.
     pruned_through bigint      NOT NULL DEFAULT 0
@@ -53,6 +51,7 @@ CREATE TABLE addresses (
     -- provider does, so it is stored lowercased.
     local_part   text        NOT NULL
                              CHECK (local_part <> '' AND local_part = lower(local_part)
+                                    AND length(local_part) <= 64
                                     AND position('@' IN local_part) = 0),
     -- The Address the Mailbox sends from by default.
     is_primary   boolean     NOT NULL DEFAULT false,
@@ -63,6 +62,7 @@ CREATE TABLE addresses (
 );
 
 CREATE UNIQUE INDEX addresses_one_primary ON addresses (mailbox_id) WHERE is_primary;
+CREATE INDEX addresses_mailbox ON addresses (mailbox_id);
 
 -- A User may only be a member: removing them from the Workspace is explicit,
 -- and a User still in one can't be deleted.

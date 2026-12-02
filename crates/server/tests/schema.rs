@@ -618,3 +618,99 @@ async fn a_mailbox_that_addresses_deliver_into_cannot_be_deleted(db: PgPool) {
 
     assert_eq!(refusal(result), Refused::ForeignKey);
 }
+
+/// A Message-ID header far longer than anything Postgres can index directly,
+/// and random enough that it doesn't compress small.
+fn huge_message_id() -> String {
+    let id: String = (0..300)
+        .map(|_| Uuid::now_v7().simple().to_string())
+        .collect();
+    format!("<{id}@example.org>")
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_with_a_huge_message_id_is_stored(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    let thread = thread(&db, mailbox).await;
+
+    try_message(&db, mailbox, thread, Some(&huge_message_id()), "hello")
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_exact_copy_with_a_huge_message_id_is_stored_once(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    let thread = thread(&db, mailbox).await;
+    let message_id = huge_message_id();
+    try_message(&db, mailbox, thread, Some(&message_id), "hello")
+        .await
+        .unwrap();
+
+    let result = try_message(&db, mailbox, thread, Some(&message_id), "hello").await;
+
+    assert_eq!(refusal(result), Refused::Unique);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_label_name_is_at_most_255_characters(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    try_label(&db, mailbox, Uuid::now_v7(), &"é".repeat(255), None)
+        .await
+        .unwrap();
+
+    let result = try_label(&db, mailbox, Uuid::now_v7(), &"a".repeat(256), None).await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_domain_name_is_at_most_253_characters(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let name = format!("{}.com", "a".repeat(250));
+
+    let result = try_domain(&db, workspace, &name, "unverified").await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_part_of_an_address_before_the_at_is_at_most_64_characters(db: PgPool) {
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    let mailbox = mailbox(&db, workspace).await;
+
+    let result = try_address(&db, workspace, domain, mailbox, &"a".repeat(65), true).await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_recovery_address_is_at_most_254_characters(db: PgPool) {
+    let address = format!("joel@{}.com", "a".repeat(246));
+
+    let result = try_user(&db, &address).await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
+/// Unique text indexes depend on how text sorts and lowercases. Postgres's own
+/// `builtin` locale fixes those rules; the operating system's locale can change
+/// them in an upgrade and quietly corrupt the indexes.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn text_rules_come_from_postgres_not_the_operating_system(db: PgPool) {
+    let (provider, locale): (String, Option<String>) = sqlx::query_as(
+        "SELECT datlocprovider::text, datlocale FROM pg_database WHERE datname = current_database()",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        (provider.as_str(), locale.as_deref()),
+        ("b", Some("C.UTF-8"))
+    );
+}

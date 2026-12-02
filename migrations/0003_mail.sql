@@ -4,6 +4,13 @@
 -- Mailbox does. `version` is the Mailbox version at which a row last changed
 -- (docs/adr/0009).
 
+-- SHA-256 of a text's UTF-8 bytes, for indexing values too long to index
+-- whole. convert_to is only marked stable, because it takes any encoding;
+-- with UTF-8 named, the result never changes.
+CREATE FUNCTION utf8_sha256(value text) RETURNS bytea
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+    RETURN sha256(convert_to(value, 'UTF8'));
+
 -- Not synced: Devices see only each Message's thread_id. The row holds the
 -- subject that new replies are compared against, so a reply that changes the
 -- subject starts a new Thread.
@@ -19,7 +26,7 @@ CREATE TABLE labels (
     mailbox_id uuid        NOT NULL REFERENCES mailboxes ON DELETE CASCADE,
     id         uuid        NOT NULL DEFAULT uuidv7(),
     version    bigint      NOT NULL,
-    name       text        NOT NULL CHECK (name <> ''),
+    name       text        NOT NULL CHECK (name <> '' AND length(name) <= 255),
     -- Set on the five system labels. Creating them with each Mailbox, and
     -- refusing to rename or delete them, is up to the server's code.
     role       text        CHECK (role IN ('inbox', 'sent', 'drafts', 'junk', 'trash')),
@@ -62,9 +69,14 @@ CREATE TABLE messages (
 
 -- Copies of a message merge only when they are byte for byte the same: a
 -- mailing list's copy, with its footer, is kept beside the direct one. A
--- Message with no Message-ID is never merged (nulls are distinct). Threading
--- looks Messages up by Message-ID through this index too.
-CREATE UNIQUE INDEX messages_copies ON messages (mailbox_id, message_id_header, raw_hash);
+-- Message with no Message-ID is never merged (nulls are distinct).
+--
+-- The sender writes the Message-ID, at any length, so the index holds its
+-- hash: a header too long to index whole must not stop a message being
+-- stored. Threading finds Messages by Message-ID through this index too,
+-- with `utf8_sha256(message_id_header) = utf8_sha256($1)`.
+CREATE UNIQUE INDEX messages_copies
+    ON messages (mailbox_id, utf8_sha256(message_id_header), raw_hash);
 CREATE INDEX messages_changes ON messages (mailbox_id, version, id);
 CREATE INDEX messages_newest ON messages (mailbox_id, received_at DESC, id);
 CREATE INDEX messages_thread ON messages (mailbox_id, thread_id);
