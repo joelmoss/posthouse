@@ -16,3 +16,5 @@ record instead.
 | [0008](0008-labels-on-messages.md) | Labels on Messages, no folders |
 | [0009](0009-changes-return-latest-state.md) | Changes return each object's latest state, not a log of operations |
 | [0010](0010-outbox-replayed-over-server-state.md) | Devices replay the outbox over the server's state |
+| [0011](0011-sqlx-and-plain-sql.md) | sqlx and plain SQL migrations |
+| [0012](0012-mailbox-scoped-keys.md) | Objects in a Mailbox are keyed by Mailbox and ID |
