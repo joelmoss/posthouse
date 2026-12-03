@@ -294,3 +294,20 @@ async fn too_many_passkey_sign_ins_begun_make_the_caller_wait(db: PgPool) {
 
     assert_eq!(response.problem(), "rate-limited");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn finishing_a_registration_needs_only_one_database_connection(db: PgPool) {
+    let user = user(&db, ADDRESS, None).await;
+    // With every connection in use, a second one would never come.
+    let one_connection = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with(db.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let state = AppState::new(one_connection, Settings::default()).unwrap();
+
+    let result = register(&state, &mut SoftPasskey::new(true), user, Some(true)).await;
+
+    assert!(result.is_ok(), "{result:?}");
+}
