@@ -39,6 +39,12 @@ Domain's next check.
   Every job must be safe to run twice.
 - Queueing a job is an insert, so it commits or rolls back with the
   transaction that queues it.
+- Queueing a job whose key belongs to a job that is running waits until
+  that job's transaction ends, since its deleted row isn't gone until then.
+  A transaction that queues a keyed job does so before it locks any row
+  that job locks, such as its Domain, so the two can't deadlock.
+- A job that runs for more than 5 minutes counts as failed, so a stuck job
+  can't hold its connection and its key, or hold up a shutdown, for good.
 - A job's writes are audited as `job: <kind> <id>`, which it names before
   it runs (ADR 0015).
 - The `jobs` table holds only pending and dead jobs. A finished job leaves

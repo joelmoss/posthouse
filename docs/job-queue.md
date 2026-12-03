@@ -19,6 +19,10 @@ recorded, and it runs again after 1 minute, then 2, 4, 8, 16 and 32 minutes,
 then 1 hour. After 8 failed attempts it is dead: it never runs again, it is
 logged as an error, and the hourly clean-up deletes it 30 days later.
 
+A job that runs for more than 5 minutes counts as failed, as does one that
+panics, or one that carries on after a database error aborted its
+transaction.
+
 On shutdown, each worker finishes the job it is running and stops.
 
 ## What a row holds

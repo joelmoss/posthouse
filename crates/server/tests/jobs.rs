@@ -402,3 +402,139 @@ async fn on_shutdown_a_worker_finishes_its_job_and_stops(db: PgPool) {
 
     assert_eq!(job_rows(&db).await.len(), 1, "not one job finished");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_that_ignores_a_database_error_fails(db: PgPool) {
+    let kinds = Kinds::default().add("ignores-errors", |conn: &mut PgConnection, _: &Job| {
+        Box::pin(async move {
+            // Postgres aborts the transaction, so nothing after this can
+            // be saved, the deletion of the job's row included.
+            let _ = sqlx::query("SELECT 1 / 0").execute(&mut *conn).await;
+            Ok(())
+        })
+    });
+    let id = queue(&db, NewJob::new("ignores-errors")).await.unwrap();
+
+    let ran = jobs::run_next(&db, &kinds).await.unwrap();
+
+    assert_eq!(
+        ran,
+        Some(Ran::Failed {
+            id,
+            attempts: 1,
+            dead: false
+        })
+    );
+    let error = job_rows(&db).await[0]["last_error"].to_string();
+    assert!(error.contains("aborted"), "{error}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_that_panics_before_it_starts_fails_like_any_other(db: PgPool) {
+    let kinds = Kinds::default().add(
+        "panics-early",
+        |_: &mut PgConnection, _: &Job| -> jobs::Running<'_> { panic!("bad payload") },
+    );
+    let id = queue(&db, NewJob::new("panics-early")).await.unwrap();
+
+    let ran = jobs::run_next(&db, &kinds).await.unwrap();
+
+    assert_eq!(
+        ran,
+        Some(Ran::Failed {
+            id,
+            attempts: 1,
+            dead: false
+        })
+    );
+    assert_eq!(
+        job_rows(&db).await[0]["last_error"],
+        "panicked: bad payload"
+    );
+}
+
+/// A kind that fails with the error in its payload.
+fn fails_with() -> Kinds {
+    Kinds::default().add("fails-with", |_: &mut PgConnection, job: &Job| {
+        let error = job.payload["error"].as_str().unwrap().to_owned();
+        Box::pin(async move { Err(error.into()) })
+    })
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_error_postgres_cannot_store_as_text_is_still_recorded(db: PgPool) {
+    // Not in the payload, since jsonb can't hold a NUL either.
+    let kinds = Kinds::default().add("fails-with-nul", |_: &mut PgConnection, _: &Job| {
+        Box::pin(async move { Err("TXT \u{0} record".into()) })
+    });
+    let id = queue(&db, NewJob::new("fails-with-nul")).await.unwrap();
+
+    let ran = jobs::run_next(&db, &kinds).await.unwrap();
+
+    assert_eq!(
+        ran,
+        Some(Ran::Failed {
+            id,
+            attempts: 1,
+            dead: false
+        })
+    );
+    assert_eq!(job_rows(&db).await[0]["last_error"], "TXT \\0 record");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_long_error_is_shortened(db: PgPool) {
+    let job = NewJob::new("fails-with").payload(json!({ "error": "é".repeat(5000) }));
+    queue(&db, job).await;
+
+    jobs::run_next(&db, &fails_with()).await.unwrap();
+
+    let error = job_rows(&db).await[0]["last_error"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(error.chars().count(), 2000);
+    assert!(error.ends_with('…'));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_that_runs_too_long_fails(db: PgPool) {
+    let kinds = Kinds::default()
+        .add("slow", |_: &mut PgConnection, _: &Job| {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok(())
+            })
+        })
+        .time_limit(std::time::Duration::from_millis(100));
+    let id = queue(&db, NewJob::new("slow")).await.unwrap();
+
+    let ran = jobs::run_next(&db, &kinds).await.unwrap();
+
+    assert_eq!(
+        ran,
+        Some(Ran::Failed {
+            id,
+            attempts: 1,
+            dead: false
+        })
+    );
+    assert_eq!(
+        job_rows(&db).await[0]["last_error"],
+        "took longer than its time limit of 0.1 seconds"
+    );
+}
+
+#[test]
+#[should_panic(expected = "a job's kind")]
+fn a_kind_that_the_audit_trail_cannot_name_is_refused_when_queued() {
+    NewJob::new("domainCheck2");
+}
+
+#[test]
+#[should_panic(expected = "a job's kind")]
+fn a_kind_that_the_audit_trail_cannot_name_is_refused_when_added() {
+    let _ = Kinds::default().add("domain check", |_: &mut PgConnection, _: &Job| {
+        Box::pin(async move { Ok(()) })
+    });
+}
