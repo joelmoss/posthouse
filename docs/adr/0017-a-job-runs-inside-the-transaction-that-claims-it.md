@@ -45,6 +45,8 @@ Domain's next check.
   that job locks, such as its Domain, so the two can't deadlock.
 - A job that runs for more than 5 minutes counts as failed, so a stuck job
   can't hold its connection and its key, or hold up a shutdown, for good.
+  Each statement it runs is held to the same limit, so a statement still
+  running when the job is stopped ends within 5 minutes too.
 - A job's writes are audited as `job: <kind> <id>`, which it names before
   it runs (ADR 0015).
 - The `jobs` table holds only pending and dead jobs. A finished job leaves

@@ -538,3 +538,35 @@ fn a_kind_that_the_audit_trail_cannot_name_is_refused_when_added() {
         Box::pin(async move { Ok(()) })
     });
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_stuck_in_the_database_is_stopped_at_its_time_limit(db: PgPool) {
+    let kinds = Kinds::default()
+        .add("slow-query", |conn: &mut PgConnection, _: &Job| {
+            Box::pin(async move {
+                sqlx::query("SELECT pg_sleep(60)")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .time_limit(std::time::Duration::from_millis(500));
+    let id = queue(&db, NewJob::new("slow-query")).await.unwrap();
+
+    let ran = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        jobs::run_next(&db, &kinds),
+    )
+    .await
+    .expect("still waiting on the database long after the time limit")
+    .unwrap();
+
+    assert_eq!(
+        ran,
+        Some(Ran::Failed {
+            id,
+            attempts: 1,
+            dead: false
+        })
+    );
+}

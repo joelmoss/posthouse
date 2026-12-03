@@ -327,6 +327,15 @@ impl Kinds {
         let Some(run) = self.runs.get(job.kind.as_str()) else {
             return Err(format!("no kind of job called {}", job.kind).into());
         };
+        // Stopping the job here doesn't stop a statement it left running in
+        // Postgres, which its rollback would wait for. Holding each
+        // statement to the same limit stops that one within the limit too.
+        sqlx::query!(
+            "SELECT set_config('statement_timeout', $1, true) AS limit",
+            self.time_limit.as_millis().to_string()
+        )
+        .fetch_one(&mut *conn)
+        .await?;
         // Called inside the block, so a panic before the kind's own future
         // starts is caught too.
         let running = AssertUnwindSafe(async { run(conn, job).await }).catch_unwind();
