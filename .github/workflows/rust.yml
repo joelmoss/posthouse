@@ -18,9 +18,10 @@ jobs:
       CARGO_TERM_COLOR: always
       RUSTFLAGS: -D warnings
       # sqlx-cli doesn't read .cargo/config.toml.
-      DATABASE_URL: postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
-    # The same Postgres as the local stack, on the same port, so the database
-    # settings in .cargo/config.toml work here unchanged.
+      # On Postgres's standard port. It overrides the local stack's address in
+      # .cargo/config.toml, which only sets variables that aren't set already.
+      DATABASE_URL: postgres://posthouse:posthouse@127.0.0.1:5432/posthouse_dev
+    # The same Postgres as the local stack.
     services:
       postgres:
         image: postgres:18-trixie
@@ -29,7 +30,7 @@ jobs:
           POSTGRES_PASSWORD: posthouse
           POSTGRES_DB: posthouse_dev
           POSTGRES_INITDB_ARGS: --locale-provider=builtin --builtin-locale=C.UTF-8
-        ports: ["55432:5432"]
+        ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U posthouse -d posthouse_dev"
           --health-interval 2s
