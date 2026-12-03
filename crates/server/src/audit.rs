@@ -244,19 +244,34 @@ pub fn record_failed_sign_in(db: &PgPool, caller: &Caller, user_id: Uuid) {
     });
 }
 
-/// Records every Device and Website session of these Users as signed out, by
-/// the transaction's actor, before the Users are deleted and they go with
-/// them. Fails if the transaction names no actor.
-pub async fn sign_out_everywhere(conn: &mut PgConnection, user_ids: &[Uuid]) -> sqlx::Result<()> {
+/// Ends every Device and Website session of these Users, and records each
+/// as signed out by the transaction's actor, before the Users are deleted.
+/// Their rows are locked first, so no Device or session can be added for
+/// them meanwhile, and only the ones this transaction deletes are recorded:
+/// one another request ended first was recorded there. Fails if the
+/// transaction names no actor.
+pub async fn end_every_session(conn: &mut PgConnection, user_ids: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query!(
-        "INSERT INTO audit_entries (actor, user_id, table_name, row_id, action, ip, user_agent)
+        "SELECT id FROM users WHERE id = ANY($1) FOR UPDATE",
+        user_ids
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "WITH devices_ended AS (
+             DELETE FROM devices WHERE user_id = ANY($1) RETURNING user_id, id
+         ),
+         sessions_ended AS (
+             DELETE FROM web_sessions WHERE user_id = ANY($1) RETURNING user_id, id
+         )
+         INSERT INTO audit_entries (actor, user_id, table_name, row_id, action, ip, user_agent)
          SELECT current_setting('posthouse.actor'), ended.user_id, ended.table_name,
                 ended.id::text, 'sign_out',
                 nullif(current_setting('posthouse.ip', true), '')::inet,
                 nullif(current_setting('posthouse.user_agent', true), '')
-         FROM (SELECT user_id, id, 'devices' AS table_name FROM devices WHERE user_id = ANY($1)
+         FROM (SELECT user_id, id, 'devices' AS table_name FROM devices_ended
                UNION ALL
-               SELECT user_id, id, 'web_sessions' FROM web_sessions WHERE user_id = ANY($1)) ended",
+               SELECT user_id, id, 'web_sessions' FROM sessions_ended) ended",
         user_ids
     )
     .execute(conn)

@@ -182,8 +182,9 @@ async fn replace(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<()> {
     for workspace_id in workspaces {
         delete_workspace(conn, workspace_id).await?;
     }
-    // Their Devices, passkeys and Website sessions go with them.
-    audit::sign_out_everywhere(conn, &[user_id]).await?;
+    // Their Devices and Website sessions are ended first, so each is
+    // recorded; their passkeys go with them.
+    audit::end_every_session(conn, &[user_id]).await?;
     sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
         .execute(&mut *conn)
         .await?;
@@ -245,7 +246,7 @@ async fn delete_if_unverified(db: &PgPool, workspace_id: Uuid) -> sqlx::Result<(
     )
     .fetch_all(&mut *tx)
     .await?;
-    audit::sign_out_everywhere(&mut tx, &leaving).await?;
+    audit::end_every_session(&mut tx, &leaving).await?;
     sqlx::query!("DELETE FROM users WHERE id = ANY($1)", &leaving)
         .execute(&mut *tx)
         .await?;
