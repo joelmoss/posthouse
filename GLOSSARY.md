@@ -61,10 +61,18 @@ step of a switch-over.
 _Avoid_: Live, active
 
 **Ownership record**:
-The DNS record that proves a Workspace controls a Domain. It is needed only
-once: when it is found, the Domain becomes Verified, and removing it later
-changes nothing.
+The DNS record that proves a Workspace controls a Domain: a TXT record at
+`_posthouse.<domain>`, whose value holds a code that is that Domain's own.
+It is needed only once: when it is found, the Domain becomes Verified, and
+removing it later changes nothing.
 _Avoid_: Verification record
+
+**Check**:
+One look at a Domain's DNS records, asking its own nameservers, which moves
+the Domain to the stage its records earn, or back after records stop being
+right. Run when the records page loads, on "Check now", and by a Job hourly
+then daily. Only the Job's Checks move a Domain back.
+_Avoid_: Verification, scan, poll
 
 **Review**:
 Something the domain checks found about a Domain that a person should look

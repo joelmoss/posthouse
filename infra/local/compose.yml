@@ -61,7 +61,8 @@ services:
       start_interval: 1s
 
   dns:
-    # A fake Spamhaus domain blocklist, for the domain checks at sign-up. The
+    # A fake Spamhaus domain blocklist, for the domain checks at sign-up, and
+    # the records of test domains, for the Checks of a Domain's records. The
     # image has no shell to run a health check with; bin/dev smoke asks it.
     image: coredns/coredns:1.13.1
     command: -conf /etc/coredns/Corefile

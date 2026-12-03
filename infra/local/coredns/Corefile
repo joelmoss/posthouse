@@ -15,3 +15,15 @@ dbl.posthouse.test:5354 {
     log
     errors
 }
+
+# The DNS records of test domains, which `bin/dev serve` sends every Check
+# of a Domain's records to (docs/domain-checks.md). Add a domain's records
+# to records.zone, raise its serial, and CoreDNS picks them up within 2
+# seconds.
+.:5354 {
+    file /etc/coredns/records.zone . {
+        reload 2s
+    }
+    log
+    errors
+}
