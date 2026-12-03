@@ -105,7 +105,7 @@ pub async fn sign_out(
 ) -> Result<Response, PageError> {
     if let Some(session) = session {
         let mut tx = state.db.begin().await?;
-        session::end(&mut tx, &session.actor(), &caller, &session).await?;
+        session::end(&mut tx, &session.actor().by(&caller), &session).await?;
         tx.commit().await?;
     }
     Ok(([(SET_COOKIE, session::cleared())], Redirect::to("/sign-in")).into_response())

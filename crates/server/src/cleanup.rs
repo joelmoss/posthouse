@@ -53,7 +53,7 @@ pub async fn run(db: &PgPool) -> sqlx::Result<()> {
 /// would miss those deletions, so it must Resync. Holds the Mailbox's row, as
 /// every write to it does.
 async fn prune_deletion_markers(db: &PgPool, mailbox_id: Uuid) -> sqlx::Result<()> {
-    let mut tx = audit::begin(db, &Actor::CleanUp, None).await?;
+    let mut tx = audit::begin(db, &Actor::CleanUp.into()).await?;
     sqlx::query!(
         "SELECT id FROM mailboxes WHERE id = $1 FOR UPDATE",
         mailbox_id
@@ -80,7 +80,7 @@ async fn prune_deletion_markers(db: &PgPool, mailbox_id: Uuid) -> sqlx::Result<(
 /// Cleans one Device, holding it first, in the order signing out and
 /// refreshing take their locks, so none of them waits on another.
 async fn clean_device(db: &PgPool, device_id: Uuid) -> sqlx::Result<()> {
-    let mut tx = audit::begin(db, &Actor::CleanUp, None).await?;
+    let mut tx = audit::begin(db, &Actor::CleanUp.into()).await?;
     let held = sqlx::query_scalar!(
         "SELECT user_id FROM devices WHERE id = $1 FOR UPDATE",
         device_id
@@ -119,7 +119,7 @@ async fn clean_device(db: &PgPool, device_id: Uuid) -> sqlx::Result<()> {
             user_id,
             via: Via::Device(device_id),
         };
-        audit::record(&mut tx, &Actor::CleanUp, None, event).await?;
+        audit::record(&mut tx, &Actor::CleanUp.into(), event).await?;
     }
     tx.commit().await
 }

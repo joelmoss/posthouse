@@ -206,6 +206,13 @@ payment, the iPhone app, search, import, actions such as archive and labels.
      their own seam, with in-memory stand-ins in tests. The local stack adds
      CoreDNS with an editable zone file, and a setting sends every checker
      query to it; publishing keys locally only logs them.
+   - **The audit trail** (step 5) covers each new table from the start:
+     - each job acts as `job: <kind> <id>`, through a new `Actor::Job`; the
+       database already accepts that form;
+     - a table that holds DKIM private keys lists those columns as secret in
+       its audit trigger;
+     - a test fails if any column on a list of known secret columns is
+       copied into an entry as anything but `"[secret]"`.
 7. **Receiving mail.** Postfix on the server accepts mail only for addresses
    that exist, asking the API. Rspamd scores spam and checks SPF, DKIM and
    DMARC. Postfix hands each message to the ingest worker, which parses it,

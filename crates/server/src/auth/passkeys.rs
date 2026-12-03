@@ -174,7 +174,7 @@ pub async fn finish_registration(
         .map_err(|_| RegistrationError::Failed)?;
     let stored = serde_json::to_value(&passkey).map_err(|_| RegistrationError::Failed)?;
     let mut tx = conn.begin().await?;
-    audit::act(&mut tx, &Actor::User { user_id, via }, Some(caller)).await?;
+    audit::act(&mut tx, &Actor::user(user_id, via).by(caller)).await?;
     let id = sqlx::query_scalar!(
         "INSERT INTO passkeys (user_id, credential_id, credential, name)
          VALUES ($1, $2, $3, $4) RETURNING id",
@@ -310,7 +310,11 @@ pub(crate) async fn sign_in(
     let attempt = state.limiter.attempt(&[Key::ip(caller.ip)])?;
     let (user_id, passkey_id, passkey) =
         match verify_assertion(state, challenge_id, assertion).await? {
-            Verified::Yes(user_id, passkey_id, passkey) => (user_id, passkey_id, *passkey),
+            Verified::Yes {
+                user_id,
+                passkey_id,
+                passkey,
+            } => (user_id, passkey_id, *passkey),
             Verified::No { passkey_of } => {
                 attempt.keep();
                 if let Some(user_id) = passkey_of {
@@ -320,7 +324,7 @@ pub(crate) async fn sign_in(
             }
         };
     let stored = serde_json::to_value(&passkey).map_err(Problem::internal)?;
-    let mut tx = audit::begin(&state.db, &Actor::User { user_id, via }, Some(caller)).await?;
+    let mut tx = audit::begin(&state.db, &Actor::user(user_id, via).by(caller)).await?;
     sqlx::query!(
         "UPDATE passkeys SET credential = $2, last_used_at = now() WHERE id = $1",
         passkey_id,
@@ -334,15 +338,20 @@ pub(crate) async fn sign_in(
 
 /// Whether a sign-in answer verified.
 enum Verified {
-    /// The User, and their passkey with its use recorded.
-    Yes(Uuid, Uuid, Box<Passkey>),
+    /// It did: the User, and their passkey with its use recorded.
+    Yes {
+        user_id: Uuid,
+        passkey_id: Uuid,
+        passkey: Box<Passkey>,
+    },
     /// It didn't. `passkey_of` is the User whose passkey it named, if it
     /// named a real one.
     No { passkey_of: Option<Uuid> },
 }
 
 impl Verified {
-    const NOT_ANYONES: Self = Self::No { passkey_of: None };
+    /// It didn't, and named no real passkey.
+    const UNKNOWN: Self = Self::No { passkey_of: None };
 }
 
 /// Checks a sign-in answer against its challenge. The challenge is used up at
@@ -356,23 +365,23 @@ async fn verify_assertion(
     let mut conn = state.db.acquire().await?;
     let Some(SignInState { authentication }) = take_challenge(&mut conn, challenge_id).await?
     else {
-        return Ok(Verified::NOT_ANYONES);
+        return Ok(Verified::UNKNOWN);
     };
     let Some(credential) = assertion.into_credential() else {
-        return Ok(Verified::NOT_ANYONES);
+        return Ok(Verified::UNKNOWN);
     };
     let Ok((user_id, credential_id)) = state
         .webauthn
         .identify_discoverable_authentication(&credential)
     else {
-        return Ok(Verified::NOT_ANYONES);
+        return Ok(Verified::UNKNOWN);
     };
     let Some((passkey_id, passkey)) = passkeys_of(&mut conn, user_id)
         .await?
         .into_iter()
         .find(|(_, passkey)| passkey.cred_id().as_slice() == credential_id)
     else {
-        return Ok(Verified::NOT_ANYONES);
+        return Ok(Verified::UNKNOWN);
     };
     let failed = Verified::No {
         passkey_of: Some(user_id),
@@ -391,7 +400,11 @@ async fn verify_assertion(
         return Ok(failed);
     };
     passkey.update_credential(&result);
-    Ok(Verified::Yes(user_id, passkey_id, Box::new(passkey)))
+    Ok(Verified::Yes {
+        user_id,
+        passkey_id,
+        passkey: Box::new(passkey),
+    })
 }
 
 fn with_use_count_zeroed(passkey: &Passkey) -> Option<Passkey> {

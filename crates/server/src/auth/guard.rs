@@ -43,7 +43,7 @@ impl FromRequestParts<AppState> for SignedIn {
         // Most requests have nothing to write.
         if signed_in.stale {
             let actor = Actor::device(signed_in.user_id, signed_in.device_id);
-            let mut tx = audit::begin(&state.db, &actor, None).await?;
+            let mut tx = audit::begin(&state.db, &actor.into()).await?;
             super::tokens::mark_seen(&mut *tx, signed_in.device_id).await?;
             tx.commit().await?;
         }

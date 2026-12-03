@@ -67,9 +67,9 @@ pub async fn with_password(
         }
     };
     let session_id = Uuid::now_v7();
-    let actor = Actor::web_session(user_id, session_id);
+    let acting = Actor::web_session(user_id, session_id).by(&caller);
     let mut tx = state.db.begin().await?;
-    let cookie = session::start(&mut tx, &actor, &caller, session_id, user_id, earlier).await?;
+    let cookie = session::start(&mut tx, &acting, session_id, user_id, earlier).await?;
     tx.commit().await?;
     Ok(([(SET_COOKIE, cookie)], Redirect::to("/")).into_response())
 }

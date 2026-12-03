@@ -142,9 +142,9 @@ pub async fn sign_in(
             };
         }
     };
-    let actor = Actor::User { user_id, via };
+    let acting = Actor::user(user_id, via).by(&caller);
     let mut tx = state.db.begin().await?;
-    let cookie = session::start(&mut tx, &actor, &caller, session_id, user_id, earlier).await?;
+    let cookie = session::start(&mut tx, &acting, session_id, user_id, earlier).await?;
     tx.commit().await?;
     Ok(([(SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response())
 }

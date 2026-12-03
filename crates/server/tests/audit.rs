@@ -115,7 +115,7 @@ async fn a_write_with_no_actor_is_refused(db: PgPool) {
     assert!(error.to_string().contains("no actor"), "{error}");
 
     // Nor is an actor kept past its transaction.
-    let mut tx = audit::begin(&db, &Actor::Operator("a fix".into()), None)
+    let mut tx = audit::begin(&db, &Actor::Operator("a fix".into()).into())
         .await
         .unwrap();
     sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
@@ -151,7 +151,7 @@ async fn a_change_records_who_made_it_and_the_changed_columns(db: PgPool) {
         user_agent: Some("Safari".into()),
     };
     let actor = Actor::Operator("testing".into());
-    let mut tx = audit::begin(&db, &actor, Some(&caller)).await.unwrap();
+    let mut tx = audit::begin(&db, &actor.by(&caller)).await.unwrap();
     let user: Uuid = sqlx::query_scalar(
         "INSERT INTO users (sign_in_address, password_hash) VALUES ('a@example.com', 'hash')
          RETURNING id",
@@ -208,7 +208,7 @@ async fn a_change_to_bookkeeping_columns_alone_records_nothing(db: PgPool) {
     let (app, _, token) = signed_in_user(&db).await;
     let before = entries(&db, "devices").await.len();
     let actor = Actor::Operator("testing".into());
-    let mut tx = audit::begin(&db, &actor, None).await.unwrap();
+    let mut tx = audit::begin(&db, &actor.into()).await.unwrap();
     sqlx::query("UPDATE devices SET last_seen_at = now() - interval '1 day'")
         .execute(&mut *tx)
         .await
@@ -342,7 +342,7 @@ async fn keeping_months_adds_this_month_and_the_three_after(db: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn entries_outlive_what_they_are_about(db: PgPool) {
     let user = user(&db, ADDRESS, None).await;
-    let mut tx = audit::begin(&db, &Actor::Operator("testing".into()), None)
+    let mut tx = audit::begin(&db, &Actor::Operator("testing".into()).into())
         .await
         .unwrap();
     sqlx::query("DELETE FROM users WHERE id = $1")
@@ -521,7 +521,7 @@ async fn the_clean_up_signs_out_devices_and_sessions_it_removes(db: PgPool) {
         None,
     )
     .await;
-    let mut tx = audit::begin(&db, &Actor::Operator("testing".into()), None)
+    let mut tx = audit::begin(&db, &Actor::Operator("testing".into()).into())
         .await
         .unwrap();
     sqlx::query("UPDATE refresh_tokens SET expires_at = now() - interval '1 second'")
@@ -654,7 +654,7 @@ async fn a_session_ended_twice_is_recorded_once(db: PgPool) {
             user_id: user,
         };
         let mut tx = db.begin().await.unwrap();
-        session::end(&mut tx, &session.actor(), &caller, &session)
+        session::end(&mut tx, &session.actor().by(&caller), &session)
             .await
             .unwrap();
         tx.commit().await.unwrap();
