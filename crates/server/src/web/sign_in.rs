@@ -9,7 +9,7 @@ use axum::http::header::SET_COOKIE;
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
-use super::session;
+use super::session::{self, WebSession};
 use super::{PageError, render};
 use crate::auth::limits::ClientIp;
 use crate::auth::password;
@@ -37,6 +37,7 @@ pub struct PasswordSignIn {
 pub async fn with_password(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    earlier: Option<WebSession>,
     Form(form): Form<PasswordSignIn>,
 ) -> Result<Response, PageError> {
     let user_id = match password::check(&state, ip, &form.address, &form.password).await {
@@ -64,6 +65,6 @@ pub async fn with_password(
             return Ok((status, render(&page)).into_response());
         }
     };
-    let cookie = session::start(&state.db, user_id).await?;
+    let cookie = session::start(&state.db, user_id, earlier).await?;
     Ok(([(SET_COOKIE, cookie)], Redirect::to("/")).into_response())
 }

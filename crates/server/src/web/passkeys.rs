@@ -110,6 +110,7 @@ pub struct PasskeySignIn {
 pub async fn sign_in(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    earlier: Option<WebSession>,
     Json(request): Json<PasskeySignIn>,
 ) -> Result<Response, PageError> {
     let user_id =
@@ -129,6 +130,6 @@ pub async fn sign_in(
                 };
             }
         };
-    let cookie = session::start(&state.db, user_id).await?;
+    let cookie = session::start(&state.db, user_id, earlier).await?;
     Ok(([(SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response())
 }

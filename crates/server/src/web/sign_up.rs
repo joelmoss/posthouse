@@ -37,6 +37,7 @@ pub struct SignUp {
 pub async fn submit(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    earlier: Option<WebSession>,
     Form(form): Form<SignUp>,
 ) -> Result<Response, PageError> {
     match state.limiter.attempt(&[Key::sign_up(ip)]) {
@@ -77,7 +78,7 @@ pub async fn submit(
             return Ok((StatusCode::CONFLICT, render(&page)).into_response());
         }
     };
-    let cookie = session::start_in(&mut tx, user_id).await?;
+    let cookie = session::start_in(&mut tx, user_id, earlier).await?;
     tx.commit().await?;
     Ok(([(SET_COOKIE, cookie)], Redirect::to("/sign-up/passkey")).into_response())
 }

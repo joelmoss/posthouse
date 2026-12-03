@@ -63,7 +63,7 @@ async fn a_passkey_added_after_signing_up_signs_in_on_the_website(db: PgPool) {
         &app,
         "/sign-in/passkey/finish",
         json!({ "challenge_id": begun["challenge_id"], "credential": credential }),
-        None,
+        Some(&session),
     )
     .await;
 
@@ -71,6 +71,8 @@ async fn a_passkey_added_after_signing_up_signs_in_on_the_website(db: PgPool) {
     let new_session = finished.session().expect("a session cookie");
     let home = get_page(&app, "/", Some(&new_session)).await;
     assert!(home.text.contains(NEW_ADDRESS), "{}", home.text);
+    let earlier = get_page(&app, "/", Some(&session)).await;
+    assert_eq!(earlier.location(), "/sign-in", "the earlier session ends");
 }
 
 #[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]

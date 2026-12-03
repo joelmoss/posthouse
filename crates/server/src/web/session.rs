@@ -38,16 +38,28 @@ pub struct WebSession {
     pub user_id: Uuid,
 }
 
-/// Starts a session for the User. The `Set-Cookie` value that hands it to
-/// the browser.
-pub async fn start(db: &PgPool, user_id: Uuid) -> sqlx::Result<HeaderValue> {
+/// Starts a session for the User, ending the browser's earlier one, so a
+/// shared browser keeps no session from whoever used it before. The
+/// `Set-Cookie` value that hands it to the browser.
+pub async fn start(
+    db: &PgPool,
+    user_id: Uuid,
+    earlier: Option<WebSession>,
+) -> sqlx::Result<HeaderValue> {
     let mut conn = db.acquire().await?;
-    start_in(&mut conn, user_id).await
+    start_in(&mut conn, user_id, earlier).await
 }
 
-/// Starts a session for the User on the connection's transaction, so it
-/// only exists if everything else the transaction does is kept.
-pub async fn start_in(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<HeaderValue> {
+/// [`start`] on the connection's transaction, so the session only exists if
+/// everything else the transaction does is kept.
+pub async fn start_in(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    earlier: Option<WebSession>,
+) -> sqlx::Result<HeaderValue> {
+    if let Some(earlier) = earlier {
+        end(&mut *conn, earlier.id).await?;
+    }
     let token = Token::new(PREFIX);
     sqlx::query!(
         "INSERT INTO web_sessions (token_hash, user_id, expires_at, last_seen_at)

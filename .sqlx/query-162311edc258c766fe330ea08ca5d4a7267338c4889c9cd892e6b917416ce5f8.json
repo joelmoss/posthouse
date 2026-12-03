@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT w.id FROM workspaces w\n         WHERE w.created_at < now() - make_interval(days => $1)\n           AND EXISTS (SELECT 1 FROM domains d WHERE d.workspace_id = w.id)\n           AND NOT EXISTS (SELECT 1 FROM domains d\n                           WHERE d.workspace_id = w.id AND d.stage <> 'unverified')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "workspaces",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "162311edc258c766fe330ea08ca5d4a7267338c4889c9cd892e6b917416ce5f8"
+}

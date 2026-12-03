@@ -208,3 +208,15 @@ async fn expired_website_sessions_are_removed(db: PgPool) {
 
     assert_eq!(count(&db, "SELECT count(*) FROM web_sessions").await, 1);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_old_workspace_with_no_domain_is_kept(db: PgPool) {
+    sqlx::query("INSERT INTO workspaces (name, created_at) VALUES ('No domain', now() - interval '15 days')")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    cleanup::run(&db).await.unwrap();
+
+    assert_eq!(count(&db, "SELECT count(*) FROM workspaces").await, 1);
+}

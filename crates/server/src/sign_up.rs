@@ -191,6 +191,7 @@ pub async fn delete_unverified(db: &PgPool) -> sqlx::Result<()> {
     let workspaces = sqlx::query_scalar!(
         "SELECT w.id FROM workspaces w
          WHERE w.created_at < now() - make_interval(days => $1)
+           AND EXISTS (SELECT 1 FROM domains d WHERE d.workspace_id = w.id)
            AND NOT EXISTS (SELECT 1 FROM domains d
                            WHERE d.workspace_id = w.id AND d.stage <> 'unverified')",
         UNVERIFIED_DAYS
@@ -198,34 +199,42 @@ pub async fn delete_unverified(db: &PgPool) -> sqlx::Result<()> {
     .fetch_all(db)
     .await?;
     for workspace_id in workspaces {
-        let mut tx = db.begin().await?;
-        // Holding its Domains, check again: one may have been verified since.
-        let proven = sqlx::query_scalar!(
-            "SELECT stage <> 'unverified' AS proven FROM domains WHERE workspace_id = $1 FOR UPDATE",
-            workspace_id
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        if proven.into_iter().any(|proven| proven == Some(true)) {
-            continue;
+        // One Workspace that can't be deleted now, say because a sign-up is
+        // replacing it, mustn't stop the rest of the clean-up.
+        if let Err(error) = delete_if_unverified(db, workspace_id).await {
+            tracing::warn!(%workspace_id, %error, "couldn't delete an unverified sign-up");
         }
-        let members = sqlx::query_scalar!(
-            "SELECT user_id FROM workspace_members WHERE workspace_id = $1",
-            workspace_id
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        delete_workspace(&mut tx, workspace_id).await?;
-        sqlx::query!(
-            "DELETE FROM users u WHERE u.id = ANY($1)
-             AND NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.user_id = u.id)",
-            &members
-        )
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
     }
     Ok(())
+}
+
+async fn delete_if_unverified(db: &PgPool, workspace_id: Uuid) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    // Holding its Domains, check again: one may have been verified since.
+    let proven = sqlx::query_scalar!(
+        "SELECT stage <> 'unverified' AS proven FROM domains WHERE workspace_id = $1 FOR UPDATE",
+        workspace_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    if proven.is_empty() || proven.into_iter().any(|proven| proven == Some(true)) {
+        return Ok(());
+    }
+    let members = sqlx::query_scalar!(
+        "SELECT user_id FROM workspace_members WHERE workspace_id = $1",
+        workspace_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    delete_workspace(&mut tx, workspace_id).await?;
+    sqlx::query!(
+        "DELETE FROM users u WHERE u.id = ANY($1)
+         AND NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.user_id = u.id)",
+        &members
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Deletes a Workspace and everything it owns: its Addresses, Mailboxes and
@@ -234,6 +243,14 @@ pub(crate) async fn delete_workspace(
     conn: &mut PgConnection,
     workspace_id: Uuid,
 ) -> sqlx::Result<()> {
+    // Its Domains are locked first, as the clean-up locks them, so the two
+    // can't each hold rows the other is waiting for.
+    sqlx::query!(
+        "SELECT id FROM domains WHERE workspace_id = $1 FOR UPDATE",
+        workspace_id
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     sqlx::query!(
         "DELETE FROM addresses WHERE workspace_id = $1",
         workspace_id
