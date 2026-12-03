@@ -10,5 +10,7 @@ pub mod http;
 pub mod mailbox;
 pub mod me;
 pub mod problem;
+pub mod sign_up;
 pub mod state;
 pub mod sync;
+pub mod web;

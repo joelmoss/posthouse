@@ -8,8 +8,7 @@ mod common;
 
 use axum::Router;
 use axum::http::StatusCode;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use common::passkey::{answer_sign_in, b64, origin};
 use common::*;
 use posthouse_server::auth::limits::Limits;
 use posthouse_server::auth::passkeys::{self, RegistrationError};
@@ -17,22 +16,11 @@ use posthouse_server::db::MIGRATOR;
 use posthouse_server::state::{AppState, Settings};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use url::Url;
 use uuid::Uuid;
 use webauthn_authenticator_rs::WebauthnAuthenticator;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
-use webauthn_rs::prelude::{RegisterPublicKeyCredential, RequestChallengeResponse};
+use webauthn_rs::prelude::RegisterPublicKeyCredential;
 
-fn origin() -> Url {
-    Settings::default().origin
-}
-
-fn b64(bytes: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// Registers a passkey for the User, with the browser reporting whether the
-/// passkey is discoverable (`credProps.rk`), as Safari and Chrome do.
 /// Begins registering a passkey for the User, and answers as the phone or
 /// Mac would, before the browser adds whether it is discoverable.
 async fn answer_registration(
@@ -87,33 +75,10 @@ async fn sign_in_body(
     assert_eq!(begin.status, StatusCode::OK, "{}", begin.body);
     let options = &begin.body["public_key"];
     assert_eq!(options["user_verification"], "required");
-    let credential_id: Vec<u8> =
-        sqlx::query_scalar("SELECT credential_id FROM passkeys WHERE user_id = $1")
-            .bind(user)
-            .fetch_one(db)
-            .await
-            .unwrap();
-    let request: RequestChallengeResponse = serde_json::from_value(json!({
-        "publicKey": {
-            "challenge": options["challenge"],
-            "timeout": options["timeout_ms"],
-            "rpId": options["rp_id"],
-            "allowCredentials": [{ "type": "public-key", "id": b64(&credential_id) }],
-            "userVerification": options["user_verification"],
-        },
-        "mediation": null,
-    }))
-    .unwrap();
-    let assertion = authenticator.do_authentication(origin(), request).unwrap();
+    let credential = answer_sign_in(authenticator, db, options, user).await;
     json!({
         "challenge_id": begin.body["challenge_id"],
-        "credential": {
-            "id": assertion.id,
-            "client_data_json": b64(&assertion.response.client_data_json),
-            "authenticator_data": b64(&assertion.response.authenticator_data),
-            "signature": b64(&assertion.response.signature),
-            "user_handle": b64(user.as_bytes()),
-        },
+        "credential": credential,
         "device": device(),
     })
 }

@@ -1,0 +1,3 @@
+[general]
+# The website's templates live with its assets, outside the crate.
+dirs = ["../../web/templates"]

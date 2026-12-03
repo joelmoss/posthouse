@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block head %}<script type="module" src="/assets/passkeys.js"></script>{% endblock %}
+{% block content %}
+<h1>Sign in to Posthouse</h1>
+<p class="lede">Use your passkey, or the address you signed up with and your password.</p>
+{% if let Some(error) = error %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
+<div data-passkey="sign-in">
+  <button type="button" class="wide" data-passkey-start>Sign in with a passkey</button>
+  <p class="status" role="status" aria-live="polite" data-passkey-status></p>
+</div>
+<p class="divider">or</p>
+<form method="post" action="/sign-in">
+  <div class="field">
+    <label for="address">Address</label>
+    <input id="address" name="address" type="email" value="{{ address }}" placeholder="you@example.com"
+           autocomplete="username" autocapitalize="off" spellcheck="false" required>
+  </div>
+  <div class="field">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+  </div>
+  <button type="submit" class="secondary">Sign in with a password</button>
+</form>
+<p class="aside">New to Posthouse? <a href="/sign-up">Sign up</a></p>
+{% endblock %}

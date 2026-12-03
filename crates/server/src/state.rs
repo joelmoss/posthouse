@@ -18,11 +18,11 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-    /// The local stack.
+    /// The local stack, behind the Mac's Caddy at `posthouse.localhost`.
     fn default() -> Self {
         Self {
-            rp_id: "localhost".into(),
-            origin: Url::parse("http://localhost:8080").expect("a valid URL"),
+            rp_id: "posthouse.localhost".into(),
+            origin: Url::parse("https://posthouse.localhost").expect("a valid URL"),
             limits: Limits::default(),
         }
     }
@@ -63,6 +63,9 @@ pub struct AppState {
     pub db: PgPool,
     pub webauthn: Arc<Webauthn>,
     pub limiter: Arc<Limiter>,
+    /// The website's origin, such as `https://posthouse.email`, which its own
+    /// pages send with every post.
+    pub origin: Arc<str>,
 }
 
 impl AppState {
@@ -75,6 +78,7 @@ impl AppState {
             db,
             webauthn: Arc::new(webauthn),
             limiter: Arc::new(Limiter::new(settings.limits)),
+            origin: settings.origin.origin().ascii_serialization().into(),
         })
     }
 }

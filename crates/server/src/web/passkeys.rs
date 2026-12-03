@@ -1,0 +1,135 @@
+//! Passkeys on the website, through its script: adding one for the signed-in
+//! User, and signing in with one. The script shows `message` from a failed
+//! answer.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::http::header::SET_COOKIE;
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+use webauthn_rs::prelude::RegisterPublicKeyCredential;
+
+use super::session::{self, WebSession};
+use super::{AddPasskeyPage, PageError, render};
+use crate::auth::limits::ClientIp;
+use crate::auth::passkeys::{self, Assertion, RegistrationError};
+use crate::problem::Problem;
+use crate::state::AppState;
+
+/// How a passkey added on the website is listed until its User renames it.
+const PASSKEY_NAME: &str = "Added on the website";
+
+fn failed(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "message": message }))).into_response()
+}
+
+/// The page for adding a passkey later.
+pub async fn add_page(_session: WebSession) -> Response {
+    render(&AddPasskeyPage {
+        after_sign_up: false,
+    })
+}
+
+/// Begins adding a passkey: the options for `navigator.credentials.create`.
+pub async fn begin(
+    State(state): State<AppState>,
+    session: Option<WebSession>,
+) -> Result<Response, Problem> {
+    let Some(session) = session else {
+        return Err(Problem::unauthorized());
+    };
+    let address = sqlx::query_scalar!(
+        "SELECT sign_in_address FROM users WHERE id = $1",
+        session.user_id
+    )
+    .fetch_one(&state.db)
+    .await?;
+    let (challenge_id, options) = passkeys::begin_registration(&state, session.user_id, &address)
+        .await
+        .map_err(registration_problem)?;
+    Ok(
+        Json(json!({ "challenge_id": challenge_id, "public_key": options.public_key }))
+            .into_response(),
+    )
+}
+
+fn registration_problem(error: RegistrationError) -> Problem {
+    match error {
+        RegistrationError::Database(error) => Problem::internal(error),
+        _ => Problem::internal("couldn't begin registering a passkey"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NewPasskey {
+    challenge_id: Uuid,
+    credential: RegisterPublicKeyCredential,
+}
+
+/// Finishes adding a passkey, with the browser's answer in its JSON form.
+pub async fn finish(
+    State(state): State<AppState>,
+    session: Option<WebSession>,
+    Json(request): Json<NewPasskey>,
+) -> Result<Response, Problem> {
+    let Some(session) = session else {
+        return Err(Problem::unauthorized());
+    };
+    let result = passkeys::finish_registration(
+        &state,
+        request.challenge_id,
+        session.user_id,
+        PASSKEY_NAME,
+        &request.credential,
+    )
+    .await;
+    Ok(match result {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(RegistrationError::NotDiscoverable) => failed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "That passkey can't sign in on its own. Save one in iCloud Keychain or a password manager instead.",
+        ),
+        Err(RegistrationError::Failed) => failed(
+            StatusCode::BAD_REQUEST,
+            "That didn't work. Try adding the passkey again.",
+        ),
+        Err(RegistrationError::Database(error)) => return Err(Problem::internal(error)),
+    })
+}
+
+#[derive(Deserialize)]
+pub struct PasskeySignIn {
+    challenge_id: Uuid,
+    credential: Assertion,
+}
+
+/// Signs in with a passkey, and starts a session for this browser.
+pub async fn sign_in(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(request): Json<PasskeySignIn>,
+) -> Result<Response, PageError> {
+    let user_id =
+        match passkeys::sign_in(&state, ip, request.challenge_id, request.credential).await {
+            Ok(user_id) => user_id,
+            Err(problem) if problem.kind() == Some("rate-limited") => {
+                return Ok(failed(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many tries. Wait a few minutes, then try again.",
+                ));
+            }
+            Err(problem) if problem.kind() == Some("sign-in-failed") => {
+                return Ok(failed(
+                    StatusCode::UNAUTHORIZED,
+                    "That passkey didn't sign you in. Try again, or use your password.",
+                ));
+            }
+            Err(_) => return Err(PageError::internal("passkey sign-in failed on our side")),
+        };
+    let mut conn = state.db.acquire().await?;
+    let cookie = session::start(&mut conn, user_id).await?;
+    Ok(([(SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response())
+}

@@ -122,6 +122,18 @@ impl Problem {
     }
 }
 
+impl Problem {
+    /// The type, after `https://posthouse.email/problems/`, if it has one.
+    pub fn kind(&self) -> Option<&'static str> {
+        self.kind
+    }
+
+    /// How long to wait, for `rate-limited`.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        self.retry_after_seconds
+    }
+}
+
 impl From<sqlx::Error> for Problem {
     fn from(error: sqlx::Error) -> Self {
         Self::internal(error)

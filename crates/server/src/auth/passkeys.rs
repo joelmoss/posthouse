@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
+use std::net::IpAddr;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
     CreationChallengeResponse, DiscoverableAuthentication, Passkey, PasskeyRegistration,
@@ -270,25 +271,38 @@ pub async fn finish_sign_in(
     ApiJson(request): ApiJson<PasskeySignIn>,
 ) -> Result<Json<TokenPair>, Problem> {
     request.device.check()?;
-    let attempt = state.limiter.attempt(&[Key::ip(ip)])?;
+    let user_id = sign_in(&state, ip, request.challenge_id, request.credential).await?;
+    let mut tx = state.db.begin().await?;
+    let pair = request.device.sign_in(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(Json(pair))
+}
 
-    let signed_in = verify_assertion(&state, request.challenge_id, request.credential).await?;
+/// Checks a passkey sign-in, for the app or the website, and records the
+/// passkey's use. The User it signs in;
+/// otherwise `sign-in-failed`, or `rate-limited` after too many from the
+/// caller.
+pub(crate) async fn sign_in(
+    state: &AppState,
+    ip: IpAddr,
+    challenge_id: Uuid,
+    assertion: Assertion,
+) -> Result<Uuid, Problem> {
+    let attempt = state.limiter.attempt(&[Key::ip(ip)])?;
+    let signed_in = verify_assertion(state, challenge_id, assertion).await?;
     let Some((user_id, passkey_id, passkey)) = signed_in else {
         attempt.keep();
         return Err(Problem::sign_in_failed());
     };
     let stored = serde_json::to_value(&passkey).map_err(Problem::internal)?;
-    let mut tx = state.db.begin().await?;
     sqlx::query!(
         "UPDATE passkeys SET credential = $2, last_used_at = now() WHERE id = $1",
         passkey_id,
         stored
     )
-    .execute(&mut *tx)
+    .execute(&state.db)
     .await?;
-    let pair = request.device.sign_in(&mut tx, user_id).await?;
-    tx.commit().await?;
-    Ok(Json(pair))
+    Ok(user_id)
 }
 
 /// Checks a sign-in answer against its challenge. The User, and their passkey

@@ -1,0 +1,332 @@
+//! Signing up: the Address someone wants and a password make their User,
+//! Workspace, Domain, Mailbox and Address in one go (docs/build-plan.md,
+//! step 4).
+//!
+//! Nothing is sent: the new Address can't receive mail until its MX record
+//! points at Posthouse, so the Domain starts Unverified and its TXT record
+//! proves ownership later.
+
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+/// The shortest and longest passwords allowed, in characters.
+pub const PASSWORD_LENGTHS: std::ops::RangeInclusive<usize> = 12..=256;
+
+/// The domains that are Posthouse's own, which no one can sign up at.
+const OWN_DOMAINS: [&str; 2] = ["posthouse.email", "posthousemail.net"];
+
+/// An Address someone asked for, lowercased and checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WantedAddress {
+    pub local_part: String,
+    pub domain: String,
+}
+
+impl WantedAddress {
+    /// Reads an Address as typed. The error says what is wrong with it, for
+    /// the person who typed it.
+    pub fn parse(typed: &str) -> Result<Self, &'static str> {
+        let address = typed.trim().to_lowercase();
+        let Some((local_part, domain)) = address.rsplit_once('@') else {
+            return Err("Enter the whole address, such as you@example.com.");
+        };
+        if !is_local_part(local_part) {
+            return Err(
+                "The part before the @ can use letters, digits, dots, hyphens, underscores and plus signs, and can't start or end with a dot.",
+            );
+        }
+        if !is_domain(domain) {
+            return Err("The part after the @ isn't a domain name, such as example.com.");
+        }
+        if OWN_DOMAINS
+            .iter()
+            .any(|own| domain == *own || domain.ends_with(&format!(".{own}")))
+        {
+            return Err("Use an address at your own domain.");
+        }
+        Ok(Self {
+            local_part: local_part.to_owned(),
+            domain: domain.to_owned(),
+        })
+    }
+
+    pub fn address(&self) -> String {
+        format!("{}@{}", self.local_part, self.domain)
+    }
+}
+
+fn is_local_part(part: &str) -> bool {
+    (1..=64).contains(&part.len())
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        && !part.starts_with('.')
+        && !part.ends_with('.')
+        && !part.contains("..")
+}
+
+/// A domain name of two or more labels, in letters, digits and hyphens.
+/// International names wait until later.
+fn is_domain(domain: &str) -> bool {
+    let labels: Vec<&str> = domain.split('.').collect();
+    domain.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|label| {
+            (1..=63).contains(&label.len())
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+        // A top-level domain is never all digits, so this isn't an IP address.
+        && !labels[labels.len() - 1].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Checks a password's length, the only rule (NIST SP 800-63B).
+pub fn check_password(password: &str) -> Result<(), &'static str> {
+    let length = password.chars().count();
+    if length < *PASSWORD_LENGTHS.start() {
+        return Err("Use at least 12 characters.");
+    }
+    if length > *PASSWORD_LENGTHS.end() {
+        return Err("Use at most 256 characters.");
+    }
+    Ok(())
+}
+
+/// The labels every Mailbox has (docs/specs/sync-protocol.md, section 3).
+const SYSTEM_LABELS: [(&str, &str); 5] = [
+    ("Inbox", "inbox"),
+    ("Sent", "sent"),
+    ("Drafts", "drafts"),
+    ("Junk", "junk"),
+    ("Trash", "trash"),
+];
+
+/// Why a sign-up can't go ahead.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The domain is Verified in a Workspace already, so its Addresses are
+    /// its owner's to give.
+    DomainTaken,
+}
+
+/// Signs someone up, on the connection's transaction: the User and
+/// everything their sign-up makes. Returns the User.
+///
+/// An Unverified Domain claims nothing, so a sign-up for an address someone
+/// else already signed up with replaces their User, and the Workspaces they
+/// belong to, while those hold no Domain past Unverified. That way, someone
+/// who signs up with another person's address can't keep its real owner out.
+pub async fn sign_up(
+    conn: &mut PgConnection,
+    address: &WantedAddress,
+    password_hash: &str,
+) -> sqlx::Result<Result<Uuid, Refused>> {
+    let wanted = address.address();
+    // Sign-ups for one address take turns, so two can't both replace the
+    // same User, or both find no User and collide.
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        wanted
+    )
+    .execute(&mut *conn)
+    .await?;
+    let verified = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM domains WHERE name = $1 AND stage <> 'unverified') AS "verified!""#,
+        address.domain
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if verified {
+        return Ok(Err(Refused::DomainTaken));
+    }
+    let earlier = sqlx::query!(
+        r#"SELECT u.id,
+                  EXISTS (SELECT 1 FROM workspace_members m
+                          JOIN domains d ON d.workspace_id = m.workspace_id
+                          WHERE m.user_id = u.id AND d.stage <> 'unverified') AS "proven!"
+           FROM users u WHERE u.sign_in_address = $1"#,
+        wanted
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(earlier) = earlier {
+        if earlier.proven {
+            return Ok(Err(Refused::DomainTaken));
+        }
+        replace(conn, earlier.id).await?;
+    }
+    create(conn, address, password_hash).await.map(Ok)
+}
+
+/// Deletes a User and every Workspace they belong to. Only for a User whose
+/// Workspaces have no Domain past Unverified, so hold no mail.
+async fn replace(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<()> {
+    let workspaces = sqlx::query_scalar!(
+        "SELECT workspace_id FROM workspace_members WHERE user_id = $1",
+        user_id
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for workspace_id in workspaces {
+        delete_workspace(conn, workspace_id).await?;
+    }
+    // Their Devices, passkeys and Website sessions go with them.
+    sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// How long a sign-up's Domain can stay Unverified before the sign-up is
+/// deleted.
+pub const UNVERIFIED_DAYS: i32 = 14;
+
+/// Deletes the Workspaces whose Domains are all still Unverified 14 days
+/// after they were made, and the Users who belong to no Workspace once they
+/// go.
+pub async fn delete_unverified(db: &PgPool) -> sqlx::Result<()> {
+    let workspaces = sqlx::query_scalar!(
+        "SELECT w.id FROM workspaces w
+         WHERE w.created_at < now() - make_interval(days => $1)
+           AND NOT EXISTS (SELECT 1 FROM domains d
+                           WHERE d.workspace_id = w.id AND d.stage <> 'unverified')",
+        UNVERIFIED_DAYS
+    )
+    .fetch_all(db)
+    .await?;
+    for workspace_id in workspaces {
+        let mut tx = db.begin().await?;
+        // Holding its Domains, check again: one may have been verified since.
+        let proven = sqlx::query_scalar!(
+            "SELECT stage <> 'unverified' AS proven FROM domains WHERE workspace_id = $1 FOR UPDATE",
+            workspace_id
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        if proven.into_iter().any(|proven| proven == Some(true)) {
+            continue;
+        }
+        let members = sqlx::query_scalar!(
+            "SELECT user_id FROM workspace_members WHERE workspace_id = $1",
+            workspace_id
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        delete_workspace(&mut tx, workspace_id).await?;
+        sqlx::query!(
+            "DELETE FROM users u WHERE u.id = ANY($1)
+             AND NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.user_id = u.id)",
+            &members
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// Deletes a Workspace and everything it owns: its Addresses, Mailboxes and
+/// the mail in them, Domains and memberships. Its Users stay.
+pub(crate) async fn delete_workspace(
+    conn: &mut PgConnection,
+    workspace_id: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query!(
+        "DELETE FROM addresses WHERE workspace_id = $1",
+        workspace_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    // Their labels, messages, threads and access go with them.
+    sqlx::query!(
+        "DELETE FROM mailboxes WHERE workspace_id = $1",
+        workspace_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM workspace_members WHERE workspace_id = $1",
+        workspace_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!("DELETE FROM domains WHERE workspace_id = $1", workspace_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query!("DELETE FROM workspaces WHERE id = $1", workspace_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Creates the User and everything their sign-up makes.
+async fn create(
+    conn: &mut PgConnection,
+    address: &WantedAddress,
+    password_hash: &str,
+) -> sqlx::Result<Uuid> {
+    let workspace_id = sqlx::query_scalar!(
+        "INSERT INTO workspaces (name) VALUES ($1) RETURNING id",
+        address.domain
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let domain_id = sqlx::query_scalar!(
+        "INSERT INTO domains (workspace_id, name) VALUES ($1, $2) RETURNING id",
+        workspace_id,
+        address.domain
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    // Its system labels are its first change, at version 1.
+    let mailbox_id = sqlx::query_scalar!(
+        "INSERT INTO mailboxes (workspace_id, version) VALUES ($1, 1) RETURNING id",
+        workspace_id
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let (names, roles): (Vec<&str>, Vec<&str>) = SYSTEM_LABELS.iter().copied().unzip();
+    sqlx::query!(
+        "INSERT INTO labels (mailbox_id, version, name, role)
+         SELECT $1, 1, name, role FROM unnest($2::text[], $3::text[]) AS l(name, role)",
+        mailbox_id,
+        &names as &[&str],
+        &roles as &[&str]
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part, is_primary)
+         VALUES ($1, $2, $3, $4, true)",
+        workspace_id,
+        domain_id,
+        mailbox_id,
+        address.local_part
+    )
+    .execute(&mut *conn)
+    .await?;
+    let user_id = sqlx::query_scalar!(
+        "INSERT INTO users (sign_in_address, password_hash) VALUES ($1, $2) RETURNING id",
+        address.address(),
+        password_hash
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO workspace_members (workspace_id, user_id) VALUES ($1, $2)",
+        workspace_id,
+        user_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO mailbox_access (workspace_id, mailbox_id, user_id) VALUES ($1, $2, $3)",
+        workspace_id,
+        mailbox_id,
+        user_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(user_id)
+}

@@ -7,18 +7,23 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::Json;
 use axum::extract::State;
 use serde::Deserialize;
+use std::net::IpAddr;
 use std::sync::OnceLock;
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 use super::limits::{ClientIp, Key};
 use super::tokens::{NewDevice, TokenPair};
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
-/// How many password checks may run at once. Each takes about 19 MiB and a
+/// How many passwords may be hashed or checked at once. Each takes about 19 MiB and a
 /// core for a moment, so a burst of sign-ins waits its turn rather than
 /// exhausting the server.
 const CHECKS_AT_ONCE: usize = 4;
+
+/// Turns at hashing or checking a password, shared by every request.
+static CHECKS: Semaphore = Semaphore::const_new(CHECKS_AT_ONCE);
 
 /// The longest sign-in address the database allows.
 const MAX_ADDRESS_LENGTH: usize = 254;
@@ -32,10 +37,18 @@ fn argon2_hash(password: &[u8]) -> String {
 
 /// Hashes a password, in PHC string form, for storing on a User.
 pub async fn hash_password(password: &str) -> String {
-    let password = password.to_owned();
-    tokio::task::spawn_blocking(move || argon2_hash(password.as_bytes()))
+    let turn = CHECKS
+        .acquire()
         .await
-        .expect("the hashing task")
+        .expect("the semaphore is never closed");
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || {
+        // Held until the hash is made, even if the caller has gone.
+        let _turn = turn;
+        argon2_hash(password.as_bytes())
+    })
+    .await
+    .expect("the hashing task")
 }
 
 /// What a password is checked against when there is no real hash.
@@ -55,7 +68,6 @@ pub fn prepare() {
 /// one without a password) it checks against a dummy one, so the time taken
 /// never tells a caller which sign-in addresses exist.
 async fn verify_password(password: &str, stored: Option<String>) -> bool {
-    static CHECKS: Semaphore = Semaphore::const_new(CHECKS_AT_ONCE);
     let turn = CHECKS
         .acquire()
         .await
@@ -90,7 +102,24 @@ pub async fn sign_in(
     ApiJson(request): ApiJson<PasswordSignIn>,
 ) -> Result<Json<TokenPair>, Problem> {
     request.device.check()?;
-    let address = request.sign_in_address.trim().to_lowercase();
+    let user_id = check(&state, ip, &request.sign_in_address, &request.password).await?;
+    let mut tx = state.db.begin().await?;
+    let pair = request.device.sign_in(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(Json(pair))
+}
+
+/// Checks a sign-in address and password, for the app or the website, and
+/// counts a wrong guess against both the address and the caller. The User
+/// they belong to; otherwise `sign-in-failed`, `rate-limited`, or
+/// `bad-request` for an address too long to be anyone's.
+pub(crate) async fn check(
+    state: &AppState,
+    ip: IpAddr,
+    typed_address: &str,
+    password: &str,
+) -> Result<Uuid, Problem> {
+    let address = typed_address.trim().to_lowercase();
     // No User's address is longer, and the limiter keeps what it is given.
     if address.chars().count() > MAX_ADDRESS_LENGTH {
         return Err(Problem::bad_request());
@@ -107,17 +136,12 @@ pub async fn sign_in(
     // Always verify, against a dummy hash if need be, before looking at
     // whether there is a User: the time taken must not say.
     let stored = user.as_ref().and_then(|user| user.password_hash.clone());
-    let verified = verify_password(&request.password, stored).await;
-    let user = match user {
-        Some(user) if verified => user,
+    let verified = verify_password(password, stored).await;
+    match user {
+        Some(user) if verified => Ok(user.id),
         _ => {
             attempt.keep();
-            return Err(Problem::sign_in_failed());
+            Err(Problem::sign_in_failed())
         }
-    };
-
-    let mut tx = state.db.begin().await?;
-    let pair = request.device.sign_in(&mut tx, user.id).await?;
-    tx.commit().await?;
-    Ok(Json(pair))
+    }
 }

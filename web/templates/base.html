@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% block title %}{% endblock %} · Posthouse</title>
+  <link rel="stylesheet" href="/assets/site.css">
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/">Posthouse</a>
+    {% block nav %}{% endblock %}
+  </header>
+  <main class="panel">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

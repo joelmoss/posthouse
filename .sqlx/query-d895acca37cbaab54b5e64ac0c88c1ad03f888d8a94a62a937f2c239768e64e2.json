@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part, is_primary)\n         VALUES ($1, $2, $3, $4, true)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d895acca37cbaab54b5e64ac0c88c1ad03f888d8a94a62a937f2c239768e64e2"
+}

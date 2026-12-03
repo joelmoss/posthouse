@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.id,\n                  EXISTS (SELECT 1 FROM workspace_members m\n                          JOIN domains d ON d.workspace_id = m.workspace_id\n                          WHERE m.user_id = u.id AND d.stage <> 'unverified') AS \"proven!\"\n           FROM users u WHERE u.sign_in_address = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "proven!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "a7615caac006e29897ce8fd1aecb0520f0f1b08d545ddfe73de6d3b27f62a56b"
+}

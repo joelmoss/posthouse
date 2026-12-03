@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 pub mod mail;
+pub mod passkey;
+pub mod web;
 
 use axum::Router;
 use axum::body::Body;

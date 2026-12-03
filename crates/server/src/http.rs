@@ -1,5 +1,4 @@
-//! The HTTP routes: the API under `/v1`, the health check and, later, the
-//! website.
+//! The HTTP routes: the API under `/v1`, the health check and the website.
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -14,7 +13,7 @@ use tracing::Level;
 
 use crate::problem::Problem;
 use crate::state::AppState;
-use crate::{auth, me, sync};
+use crate::{auth, me, sync, web};
 
 /// Requests to the API are small: bodies of uploads will get their own limit.
 const API_BODY_LIMIT: usize = 64 * 1024;
@@ -36,6 +35,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .nest("/v1", api)
+        .merge(web::routes(state.clone()))
         .with_state(state)
         .layer(
             // One line per request: method, path, status and duration. Never
