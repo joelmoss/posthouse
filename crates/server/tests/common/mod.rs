@@ -14,7 +14,7 @@ use posthouse_server::auth::password;
 use posthouse_server::http::router;
 use posthouse_server::state::{AppState, Settings};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::net::SocketAddr;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -120,6 +120,18 @@ pub fn device() -> Value {
     json!({ "name": "Joel's MacBook Pro", "platform": "mac" })
 }
 
+/// A connection of its own for a test's setup, acting as an operator would
+/// in a fix made by hand. It never goes back to the pool, so the server's
+/// own writes still have to name who is acting.
+pub async fn setup(db: &PgPool) -> PgConnection {
+    let mut conn = db.acquire().await.unwrap().detach();
+    sqlx::query("SET posthouse.actor = 'operator: test setup'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn
+}
+
 pub async fn user(db: &PgPool, sign_in_address: &str, password: Option<&str>) -> Uuid {
     let hash = match password {
         Some(password) => Some(password::hash_password(password).await),
@@ -130,7 +142,7 @@ pub async fn user(db: &PgPool, sign_in_address: &str, password: Option<&str>) ->
     )
     .bind(sign_in_address)
     .bind(hash)
-    .fetch_one(db)
+    .fetch_one(&mut setup(db).await)
     .await
     .unwrap()
 }

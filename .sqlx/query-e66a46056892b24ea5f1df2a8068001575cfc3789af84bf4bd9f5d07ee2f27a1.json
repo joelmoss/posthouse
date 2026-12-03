@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO audit_entries (actor, user_id, table_name, row_id, action, ip, user_agent)\n         VALUES ($1, $2, $3, $4, $5, $6::text::inet, $7)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e66a46056892b24ea5f1df2a8068001575cfc3789af84bf4bd9f5d07ee2f27a1"
+}

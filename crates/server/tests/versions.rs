@@ -1,5 +1,8 @@
 //! Each write to a Mailbox takes the next version under the Mailbox's lock.
 
+mod common;
+
+use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::mailbox::MailboxWrite;
 use sqlx::PgPool;
@@ -11,13 +14,17 @@ async fn mailbox(db: &PgPool) -> Uuid {
         "WITH workspace AS (INSERT INTO workspaces (name) VALUES ('example.com') RETURNING id)
          INSERT INTO mailboxes (workspace_id) SELECT id FROM workspace RETURNING id",
     )
-    .fetch_one(db)
+    .fetch_one(&mut common::setup(db).await)
     .await
     .unwrap()
 }
 
+fn tester() -> Actor {
+    Actor::Operator("test".into())
+}
+
 async fn begin(db: &PgPool, mailbox: Uuid) -> MailboxWrite {
-    MailboxWrite::begin(db, mailbox)
+    MailboxWrite::begin(db, mailbox, &tester())
         .await
         .unwrap()
         .expect("the Mailbox exists")
@@ -36,7 +43,9 @@ async fn each_write_takes_the_next_version(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_mailbox_that_does_not_exist_cannot_be_written(db: PgPool) {
-    let write = MailboxWrite::begin(&db, Uuid::now_v7()).await.unwrap();
+    let write = MailboxWrite::begin(&db, Uuid::now_v7(), &tester())
+        .await
+        .unwrap();
 
     assert!(write.is_none());
 }

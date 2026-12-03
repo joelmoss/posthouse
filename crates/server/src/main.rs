@@ -4,7 +4,8 @@
 //!     posthouse-server migrate   bring the database up to date, then exit
 //!     posthouse-server serve     serve HTTP until stopped
 //!
-//! Both read `DATABASE_URL`; `serve` listens on `POSTHOUSE_LISTEN`
+//! Both read `DATABASE_URL`; `serve` also reads `POSTHOUSE_AUDIT_DATABASE_URL`
+//! for the audit trail's own role, and listens on `POSTHOUSE_LISTEN`
 //! (default `127.0.0.1:8080`, behind Caddy), and reads its passkey settings
 //! from `POSTHOUSE_RP_ID` and `POSTHOUSE_ORIGIN`. Logs go to standard error,
 //! filtered by `RUST_LOG` (default `info`). The server never migrates on its
@@ -54,7 +55,9 @@ async fn migrate() -> Result<(), Box<dyn Error>> {
 
 async fn serve() -> Result<(), Box<dyn Error>> {
     let db = db::connect().await?;
-    let state = AppState::new(db, Settings::from_env()?)?;
+    let audit_db = db::connect_audit(&db).await?;
+    let mut state = AppState::new(db, Settings::from_env()?)?;
+    state.audit_db = audit_db;
     tokio::spawn(cleanup::every_hour(state.clone()));
     let address = std::env::var("POSTHOUSE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;

@@ -2,11 +2,49 @@
 
 The audit trail records who created, changed or removed a Workspace's people
 and setup, and every sign-in and sign-out (build plan, step 5). Until the
-admin pages arrive in M2, it is read with SQL on the server. These are the
-queries most likely to be needed. They assume the table and columns step 5
-plans: `audit_entries` with `at`, `actor`, `workspace_id`, `user_id`,
-`table_name`, `row_id`, `action`, `before`, `after`, `ip` and `user_agent`.
-Correct them here if the built table differs.
+admin pages arrive in M2, it is read with SQL on the server. The table is
+made in `migrations/0004_audit.sql`.
+
+## What an entry holds
+
+`audit_entries` has one row per change or event:
+
+| Column | What |
+| --- | --- |
+| `at` | When. |
+| `actor` | Who acted, in one of the forms below. |
+| `workspace_id`, `user_id` | The Workspace and User it is about, where it is about one. |
+| `table_name`, `row_id` | The row changed. For a sign-in or sign-out, the Device (`devices`) or Website session (`web_sessions`). |
+| `action` | `create`, `update` or `delete` for a row; `sign_in`, `sign_in_failed` or `sign_out` for an event. |
+| `before`, `after` | The changed columns, before and after. A secret column shows only as `"[secret]"`. |
+| `ip`, `user_agent` | Where the request came from, when a request made it. |
+
+`row_id` is the row's primary key. The two tables keyed by two columns join
+them with a comma, in the key's order: `workspace_members` as
+`<workspace id>,<user id>`, and `mailbox_access` as `<mailbox id>,<user id>`.
+
+The actor is one of:
+
+| Actor | Who |
+| --- | --- |
+| `user:<user id> device:<device id>` | A User, through an app |
+| `user:<user id> web-session:<session id>` | A User, through the website |
+| `sign-up: <ip>` | Someone signing up |
+| `sign-in: <ip>` | Someone signing in who isn't known yet: every failed sign-in |
+| `job: <kind> <id>` | A background job |
+| `clean-up` | The hourly clean-up |
+| `migration` | A migration that changes rows |
+| `operator: <reason>` | A fix made by hand |
+
+A failed sign-in is recorded only against a real User: a wrong password for
+their sign-in address, or a passkey of theirs that didn't verify.
+
+Entries are kept in month partitions in the `audit` schema, which the hourly
+clean-up adds three months ahead and drops once they are 12 months old. Only
+`posthouse_audit_prune` can drop them; the server's role, `posthouse_server`,
+can only add and read entries.
+
+## Fixing by hand
 
 Reading needs no actor. Any fix that writes to an audited table does:
 
@@ -17,7 +55,9 @@ SET LOCAL posthouse.actor = 'operator: <the reason for this fix>';
 COMMIT;
 ```
 
-## One Workspace's trail, newest first
+## Queries
+
+### One Workspace's trail, newest first
 
 ```sql
 SELECT at, actor, table_name, action, before, after, ip
@@ -27,7 +67,7 @@ ORDER BY at DESC
 LIMIT 100;
 ```
 
-## One User's sign-ins, failed ones included
+### One User's sign-ins, failed ones included
 
 ```sql
 SELECT at, action, ip, user_agent
@@ -37,7 +77,7 @@ WHERE user_id = '<user id>'
 ORDER BY at DESC;
 ```
 
-## The history of one row
+### The history of one row
 
 For example, a Domain's stage changes, or an Address that went missing:
 
@@ -48,16 +88,16 @@ WHERE table_name = 'domains' AND row_id = '<domain id>'
 ORDER BY at;
 ```
 
-## What one Device or Website session did
+### What one Device or Website session did
 
 ```sql
 SELECT at, workspace_id, table_name, action, after
 FROM audit_entries
-WHERE actor LIKE '%<device or web session id>%'
+WHERE actor LIKE '%:<device or web session id>'
 ORDER BY at DESC;
 ```
 
-## What a sign-up replaced, or the clean-up removed
+### What a sign-up replaced, or the clean-up removed
 
 ```sql
 SELECT at, actor, table_name, row_id, before

@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 
 use super::session::{self, WebSession};
 use super::{PageError, render};
+use crate::audit::Caller;
 use crate::state::AppState;
 
 /// A Domain's stage, as stored.
@@ -99,11 +100,13 @@ pub async fn home(
 /// Ends this browser's session, if it has one, and forgets its cookie.
 pub async fn sign_out(
     State(state): State<AppState>,
+    caller: Caller,
     session: Option<WebSession>,
 ) -> Result<Response, PageError> {
     if let Some(session) = session {
-        let mut conn = state.db.acquire().await?;
-        session::end(&mut conn, session.id).await?;
+        let mut tx = state.db.begin().await?;
+        session::end(&mut tx, &session.actor(), &caller, &session).await?;
+        tx.commit().await?;
     }
     Ok(([(SET_COOKIE, session::cleared())], Redirect::to("/sign-in")).into_response())
 }

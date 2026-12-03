@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SET LOCAL ROLE posthouse_audit_prune",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "6f6917741fd9736f9297d7ed8636a765905d83d65115be4c66c49a99ba1abac6"
+}

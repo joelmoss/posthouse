@@ -1,12 +1,15 @@
 //! The hourly clean-up: expired sign-in records and Website sessions, Devices
 //! that can no longer refresh (docs/specs/sync-protocol.md, section 2),
 //! deletion markers past the 30 days they are kept (section 4), and sign-ups
-//! whose Domain was never verified (docs/build-plan.md, step 4).
+//! whose Domain was never verified (docs/build-plan.md, step 4). It also
+//! adds the audit trail's coming months and drops those past 12 months
+//! (step 5).
 
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
+use crate::audit::{self, Actor};
 use crate::state::AppState;
 
 /// How long deletion markers are kept (docs/specs/sync-protocol.md, section 4).
@@ -52,7 +55,7 @@ pub async fn run(db: &PgPool) -> sqlx::Result<()> {
 /// would miss those deletions, so it must Resync. Holds the Mailbox's row, as
 /// every write to it does.
 async fn prune_deletion_markers(db: &PgPool, mailbox_id: Uuid) -> sqlx::Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = audit::begin(db, &Actor::CleanUp, None).await?;
     sqlx::query!(
         "SELECT id FROM mailboxes WHERE id = $1 FOR UPDATE",
         mailbox_id
@@ -79,7 +82,7 @@ async fn prune_deletion_markers(db: &PgPool, mailbox_id: Uuid) -> sqlx::Result<(
 /// Cleans one Device, holding it first, in the order signing out and
 /// refreshing take their locks, so none of them waits on another.
 async fn clean_device(db: &PgPool, device_id: Uuid) -> sqlx::Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = audit::begin(db, &Actor::CleanUp, None).await?;
     let held = sqlx::query_scalar!("SELECT id FROM devices WHERE id = $1 FOR UPDATE", device_id)
         .fetch_optional(&mut *tx)
         .await?;
@@ -122,6 +125,9 @@ pub async fn every_hour(state: AppState) {
         interval.tick().await;
         if let Err(error) = run(&state.db).await {
             tracing::error!("clean-up failed: {error}");
+        }
+        if let Err(error) = audit::keep_months(&state.audit_db).await {
+            tracing::error!("keeping the audit trail's months failed: {error}");
         }
         state.limiter.prune();
     }

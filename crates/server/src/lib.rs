@@ -3,6 +3,7 @@
 //!
 //! Only this crate reads or writes Postgres (see docs/adr/0002).
 
+pub mod audit;
 pub mod auth;
 pub mod cleanup;
 pub mod db;

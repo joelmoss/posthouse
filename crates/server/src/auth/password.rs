@@ -7,13 +7,13 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::Json;
 use axum::extract::State;
 use serde::Deserialize;
-use std::net::IpAddr;
 use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use super::limits::{ClientIp, Key};
+use super::limits::Key;
 use super::tokens::{NewDevice, TokenPair};
+use crate::audit::{self, Caller, FailedSignIn};
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
@@ -98,24 +98,28 @@ pub struct PasswordSignIn {
 
 pub async fn sign_in(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
+    caller: Caller,
     ApiJson(request): ApiJson<PasswordSignIn>,
 ) -> Result<Json<TokenPair>, Problem> {
     request.device.check()?;
-    let user_id = check(&state, ip, &request.sign_in_address, &request.password).await?;
+    let user_id = check(&state, &caller, &request.sign_in_address, &request.password).await?;
     let mut tx = state.db.begin().await?;
-    let pair = request.device.sign_in(&mut tx, user_id).await?;
+    let pair = request
+        .device
+        .sign_in(&mut tx, user_id, Uuid::now_v7(), &caller)
+        .await?;
     tx.commit().await?;
     Ok(Json(pair))
 }
 
 /// Checks a sign-in address and password, for the app or the website, and
-/// counts a wrong guess against both the address and the caller. Returns the
+/// counts a wrong guess against both the address and the caller, and in the
+/// audit trail of the User with that address, if there is one. Returns the
 /// User they belong to. Refuses with `sign-in-failed`, `rate-limited`, or
 /// `bad-request` for an address too long to be anyone's.
 pub(crate) async fn check(
     state: &AppState,
-    ip: IpAddr,
+    caller: &Caller,
     typed_address: &str,
     password: &str,
 ) -> Result<Uuid, Problem> {
@@ -125,7 +129,7 @@ pub(crate) async fn check(
     if address.chars().count() > MAX_ADDRESS_LENGTH {
         return Err(Problem::bad_request());
     }
-    let keys = [Key::SignInAddress(address.clone()), Key::ip(ip)];
+    let keys = [Key::SignInAddress(address.clone()), Key::ip(caller.ip)];
     let attempt = state.limiter.attempt(&keys)?;
 
     let user = sqlx::query!(
@@ -142,6 +146,8 @@ pub(crate) async fn check(
         Some(user) if verified => Ok(user.id),
         _ => {
             attempt.keep();
+            audit::record_failed_sign_in(&state.db, caller, FailedSignIn::Address(&address))
+                .await?;
             Err(Problem::sign_in_failed())
         }
     }

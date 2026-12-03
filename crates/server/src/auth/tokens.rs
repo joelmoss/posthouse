@@ -11,10 +11,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Executor, PgConnection, Postgres};
+use sqlx::{Executor, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::guard::SignedIn;
+use crate::audit::{self, Actor, Caller, Event, Via};
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
@@ -85,27 +86,33 @@ impl NewDevice {
         Ok(())
     }
 
-    /// Creates the Device, signed in as the User, and issues its first pair.
+    /// Creates the Device `device_id`, signed in as the User, issues its
+    /// first pair, and records the sign-in, all on the connection's
+    /// transaction. The Device's ID is chosen first, so the User can act
+    /// through it before it exists.
     pub(crate) async fn sign_in(
         &self,
-        conn: &mut PgConnection,
+        tx: &mut Transaction<'_, Postgres>,
         user_id: Uuid,
+        device_id: Uuid,
+        caller: &Caller,
     ) -> sqlx::Result<TokenPair> {
-        let device_id = self.create(&mut *conn, user_id).await?;
-        let (pair, _) = issue_pair(conn, device_id).await?;
-        Ok(pair)
-    }
-
-    async fn create(&self, conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<Uuid> {
-        sqlx::query_scalar!(
-            "INSERT INTO devices (user_id, name, platform, last_seen_at)
-             VALUES ($1, $2, $3, now()) RETURNING id",
+        let via = Via::Device(device_id);
+        let actor = Actor::User { user_id, via };
+        audit::act(tx, &actor, Some(caller)).await?;
+        sqlx::query!(
+            "INSERT INTO devices (id, user_id, name, platform, last_seen_at)
+             VALUES ($1, $2, $3, $4, now())",
+            device_id,
             user_id,
             self.name,
             self.platform.as_str()
         )
-        .fetch_one(conn)
-        .await
+        .execute(&mut **tx)
+        .await?;
+        let (pair, _) = issue_pair(tx, device_id).await?;
+        audit::record(tx, &actor, caller, Event::SignIn { user_id, via }).await?;
+        Ok(pair)
     }
 }
 
@@ -156,7 +163,8 @@ pub(crate) async fn issue_pair(
     Ok((pair, refresh.hash))
 }
 
-/// Marks the Device as just seen, writing at most once an hour.
+/// Marks the Device as just seen, writing at most once an hour. The
+/// transaction must name who is acting.
 pub(crate) async fn mark_seen(
     conn: impl Executor<'_, Database = Postgres>,
     device_id: Uuid,
@@ -182,9 +190,15 @@ async fn revoke(conn: impl Executor<'_, Database = Postgres>, device_id: Uuid) -
 /// Revokes the Device that sent the request.
 pub async fn sign_out(
     State(state): State<AppState>,
+    caller: Caller,
     signed_in: SignedIn,
 ) -> Result<StatusCode, Problem> {
-    revoke(&state.db, signed_in.device_id).await?;
+    let (user_id, via) = (signed_in.user_id, Via::Device(signed_in.device_id));
+    let actor = Actor::User { user_id, via };
+    let mut tx = audit::begin(&state.db, &actor, Some(&caller)).await?;
+    revoke(&mut *tx, signed_in.device_id).await?;
+    audit::record(&mut tx, &actor, &caller, Event::SignOut { user_id, via }).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -201,6 +215,7 @@ pub struct Refresh {
 /// used.
 pub async fn refresh(
     State(state): State<AppState>,
+    caller: Caller,
     ApiJson(request): ApiJson<Refresh>,
 ) -> Result<Json<TokenPair>, Problem> {
     if !is_well_formed(&request.refresh_token, REFRESH_PREFIX) {
@@ -210,14 +225,20 @@ pub async fn refresh(
     let mut tx = state.db.begin().await?;
     // The Device first, then its refresh token, in the order signing out
     // takes them, so the two can't each wait for the other.
-    sqlx::query!(
-        "SELECT d.id FROM devices d JOIN refresh_tokens r ON r.device_id = d.id
+    let device = sqlx::query!(
+        "SELECT d.id, d.user_id FROM devices d JOIN refresh_tokens r ON r.device_id = d.id
          WHERE r.hash = $1 FOR UPDATE OF d",
         hash
     )
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(Problem::device_revoked)?;
+    // A reused token revokes the Device, as if it had signed out.
+    let actor = Actor::User {
+        user_id: device.user_id,
+        via: Via::Device(device.id),
+    };
+    audit::act(&mut tx, &actor, Some(&caller)).await?;
     // Locked, so two refreshes with one token can't both find it unused.
     let old = sqlx::query!(
         r#"SELECT device_id, used_at IS NOT NULL AS "used!",

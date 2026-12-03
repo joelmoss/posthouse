@@ -119,8 +119,8 @@ pub enum Refused {
     DomainTaken,
 }
 
-/// Signs someone up, on the connection's transaction: the User and
-/// everything their sign-up makes. Returns the User.
+/// Signs someone up, on the connection's transaction, which acts as their
+/// sign-up: the User and everything their sign-up makes. Returns the User.
 ///
 /// An Unverified Domain claims nothing, so a sign-up for an address someone
 /// else already signed up with replaces their User, and the Workspaces they
@@ -216,7 +216,7 @@ pub async fn delete_unverified(db: &PgPool) -> sqlx::Result<()> {
 }
 
 async fn delete_if_unverified(db: &PgPool, workspace_id: Uuid) -> sqlx::Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = crate::audit::begin(db, &crate::audit::Actor::CleanUp, None).await?;
     // Holding its Domains, check again: one may have been verified since.
     let proven = sqlx::query_scalar!(
         "SELECT stage <> 'unverified' AS proven FROM domains WHERE workspace_id = $1 FOR UPDATE",

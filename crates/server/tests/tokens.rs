@@ -67,7 +67,7 @@ async fn a_request_without_a_valid_access_token_is_unauthorized(db: PgPool) {
 async fn refreshing_marks_when_the_device_was_last_seen(db: PgPool) {
     let (app, pair) = signed_in(&db).await;
     sqlx::query("UPDATE devices SET last_seen_at = now() - interval '2 hours'")
-        .execute(&db)
+        .execute(&mut setup(&db).await)
         .await
         .unwrap();
 

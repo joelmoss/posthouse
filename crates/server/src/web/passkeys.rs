@@ -14,7 +14,7 @@ use webauthn_rs::prelude::RegisterPublicKeyCredential;
 
 use super::session::{self, WebSession};
 use super::{AddPasskeyPage, PageError, render};
-use crate::auth::limits::ClientIp;
+use crate::audit::{Actor, Caller, Via};
 use crate::auth::passkeys::{self, Assertion, RegistrationError};
 use crate::problem::{Problem, SignInRefusal};
 use crate::state::AppState;
@@ -72,6 +72,7 @@ pub struct NewPasskey {
 /// Finishes adding a passkey, with the browser's answer in its JSON form.
 pub async fn finish(
     State(state): State<AppState>,
+    caller: Caller,
     session: Option<WebSession>,
     Json(request): Json<NewPasskey>,
 ) -> Result<Response, Problem> {
@@ -80,8 +81,10 @@ pub async fn finish(
     };
     let result = passkeys::finish_registration(
         &state,
+        &caller,
         request.challenge_id,
         session.user_id,
+        Via::WebSession(session.id),
         PASSKEY_NAME,
         &request.credential,
     )
@@ -109,27 +112,39 @@ pub struct PasskeySignIn {
 /// Signs in with a passkey, and starts a session for this browser.
 pub async fn sign_in(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
+    caller: Caller,
     earlier: Option<WebSession>,
     Json(request): Json<PasskeySignIn>,
 ) -> Result<Response, PageError> {
-    let user_id =
-        match passkeys::sign_in(&state, ip, request.challenge_id, request.credential).await {
-            Ok(user_id) => user_id,
-            Err(problem) => {
-                return match problem.sign_in_refusal() {
-                    Some(SignInRefusal::Wait(_)) => Ok(failed(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "Too many tries. Wait a few minutes, then try again.",
-                    )),
-                    Some(SignInRefusal::Wrong) => Ok(failed(
-                        StatusCode::UNAUTHORIZED,
-                        "That passkey didn't sign you in. Try again, or use your password.",
-                    )),
-                    None => Err(PageError::internal("passkey sign-in failed on our side")),
-                };
-            }
-        };
-    let cookie = session::start(&state.db, user_id, earlier).await?;
+    let session_id = Uuid::now_v7();
+    let via = Via::WebSession(session_id);
+    let signed_in = passkeys::sign_in(
+        &state,
+        &caller,
+        via,
+        request.challenge_id,
+        request.credential,
+    )
+    .await;
+    let user_id = match signed_in {
+        Ok(user_id) => user_id,
+        Err(problem) => {
+            return match problem.sign_in_refusal() {
+                Some(SignInRefusal::Wait(_)) => Ok(failed(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many tries. Wait a few minutes, then try again.",
+                )),
+                Some(SignInRefusal::Wrong) => Ok(failed(
+                    StatusCode::UNAUTHORIZED,
+                    "That passkey didn't sign you in. Try again, or use your password.",
+                )),
+                None => Err(PageError::internal("passkey sign-in failed on our side")),
+            };
+        }
+    };
+    let actor = Actor::User { user_id, via };
+    let mut tx = state.db.begin().await?;
+    let cookie = session::start(&mut tx, &actor, &caller, session_id, user_id, earlier).await?;
+    tx.commit().await?;
     Ok(([(SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response())
 }

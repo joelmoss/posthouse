@@ -61,6 +61,10 @@ impl Settings {
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
+    /// Signed in as `posthouse_audit_prune`, the only role that may add and
+    /// drop the audit trail's month partitions. The same as `db` on the local
+    /// stack, whose role is a superuser.
+    pub audit_db: PgPool,
     pub webauthn: Arc<Webauthn>,
     pub limiter: Arc<Limiter>,
     /// The website's origin, such as `https://posthouse.email`, which its own
@@ -75,6 +79,7 @@ impl AppState {
             .rp_name("Posthouse")
             .build()?;
         Ok(Self {
+            audit_db: db.clone(),
             db,
             webauthn: Arc::new(webauthn),
             limiter: Arc::new(Limiter::new(settings.limits)),

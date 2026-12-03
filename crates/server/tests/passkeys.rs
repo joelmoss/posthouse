@@ -10,6 +10,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use common::passkey::{answer_sign_in, b64, origin};
 use common::*;
+use posthouse_server::audit::{Caller, Via};
 use posthouse_server::auth::limits::Limits;
 use posthouse_server::auth::passkeys::{self, RegistrationError};
 use posthouse_server::db::MIGRATOR;
@@ -61,7 +62,31 @@ async fn register(
 ) -> Result<Uuid, RegistrationError> {
     let (challenge_id, credential) = answer_registration(state, authenticator, user).await;
     let credential = reporting(credential, discoverable);
-    passkeys::finish_registration(state, challenge_id, user, "MacBook Pro", &credential).await
+    finish(state, challenge_id, user, &credential).await
+}
+
+/// Finishes registering, as the User through a Website session.
+async fn finish(
+    state: &AppState,
+    challenge_id: Uuid,
+    user: Uuid,
+    credential: &RegisterPublicKeyCredential,
+) -> Result<Uuid, RegistrationError> {
+    let caller = Caller {
+        ip: "203.0.113.7".parse().unwrap(),
+        user_agent: None,
+    };
+    let via = Via::WebSession(Uuid::now_v7());
+    passkeys::finish_registration(
+        state,
+        &caller,
+        challenge_id,
+        user,
+        via,
+        "MacBook Pro",
+        credential,
+    )
+    .await
 }
 
 /// Begins a passkey sign-in, and answers it as the phone or Mac would.
@@ -190,7 +215,7 @@ async fn a_passkey_whose_use_count_went_backwards_still_signs_in(db: PgPool) {
     sqlx::query(
         "UPDATE passkeys SET credential = jsonb_set(credential, '{cred,counter}', '4000000000')",
     )
-    .execute(&db)
+    .execute(&mut common::setup(&db).await)
     .await
     .unwrap();
 
@@ -205,14 +230,11 @@ async fn a_refused_registration_can_be_finished_with_a_discoverable_passkey(db: 
     let (state, _, mut authenticator, user) = setup(&db).await;
     let (challenge_id, credential) = answer_registration(&state, &mut authenticator, user).await;
     let refused = reporting(credential.clone(), None);
-    let result =
-        passkeys::finish_registration(&state, challenge_id, user, "MacBook Pro", &refused).await;
+    let result = finish(&state, challenge_id, user, &refused).await;
     assert!(matches!(result, Err(RegistrationError::NotDiscoverable)));
 
     let discoverable = reporting(credential, Some(true));
-    let result =
-        passkeys::finish_registration(&state, challenge_id, user, "MacBook Pro", &discoverable)
-            .await;
+    let result = finish(&state, challenge_id, user, &discoverable).await;
 
     assert!(result.is_ok(), "{result:?}");
 }

@@ -12,8 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
-use std::net::IpAddr;
+use sqlx::{Acquire, PgConnection};
 use uuid::Uuid;
 use webauthn_rs::prelude::{
     CreationChallengeResponse, DiscoverableAuthentication, Passkey, PasskeyRegistration,
@@ -26,6 +25,7 @@ use webauthn_rs_proto::{
 
 use super::limits::{ClientIp, Key};
 use super::tokens::{NewDevice, TokenPair};
+use crate::audit::{self, Actor, Caller, FailedSignIn, Via};
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
@@ -137,11 +137,14 @@ pub async fn begin_registration(
 }
 
 /// Finishes registering a passkey for the User, who must be the one it began
-/// for. Refuses a passkey the browser doesn't report as discoverable.
+/// for, and is acting through `via`. Refuses a passkey the browser doesn't
+/// report as discoverable.
 pub async fn finish_registration(
     state: &AppState,
+    caller: &Caller,
     challenge_id: Uuid,
     user_id: Uuid,
+    via: Via,
     name: &str,
     credential: &RegisterPublicKeyCredential,
 ) -> Result<Uuid, RegistrationError> {
@@ -170,6 +173,8 @@ pub async fn finish_registration(
         .finish_passkey_registration(credential, &registration)
         .map_err(|_| RegistrationError::Failed)?;
     let stored = serde_json::to_value(&passkey).map_err(|_| RegistrationError::Failed)?;
+    let mut tx = conn.begin().await?;
+    audit::act(&mut tx, &Actor::User { user_id, via }, Some(caller)).await?;
     let id = sqlx::query_scalar!(
         "INSERT INTO passkeys (user_id, credential_id, credential, name)
          VALUES ($1, $2, $3, $4) RETURNING id",
@@ -178,8 +183,9 @@ pub async fn finish_registration(
         stored,
         name
     )
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -267,89 +273,126 @@ pub struct PasskeySignIn {
 
 pub async fn finish_sign_in(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
+    caller: Caller,
     ApiJson(request): ApiJson<PasskeySignIn>,
 ) -> Result<Json<TokenPair>, Problem> {
     request.device.check()?;
-    let user_id = sign_in(&state, ip, request.challenge_id, request.credential).await?;
+    let device_id = Uuid::now_v7();
+    let user_id = sign_in(
+        &state,
+        &caller,
+        Via::Device(device_id),
+        request.challenge_id,
+        request.credential,
+    )
+    .await?;
     let mut tx = state.db.begin().await?;
-    let pair = request.device.sign_in(&mut tx, user_id).await?;
+    let pair = request
+        .device
+        .sign_in(&mut tx, user_id, device_id, &caller)
+        .await?;
     tx.commit().await?;
     Ok(Json(pair))
 }
 
 /// Checks a passkey sign-in, for the app or the website, and records the
-/// passkey's use. Returns the User it signs in. Refuses with
-/// `sign-in-failed`, or with `rate-limited` after too many failures from the
-/// caller.
+/// passkey's use, by the User acting through `via`, the Device or Website
+/// session the sign-in is about to make. Returns the User it signs in.
+/// Refuses with `sign-in-failed`, or with `rate-limited` after too many
+/// failures from the caller.
 pub(crate) async fn sign_in(
     state: &AppState,
-    ip: IpAddr,
+    caller: &Caller,
+    via: Via,
     challenge_id: Uuid,
     assertion: Assertion,
 ) -> Result<Uuid, Problem> {
-    let attempt = state.limiter.attempt(&[Key::ip(ip)])?;
-    let signed_in = verify_assertion(state, challenge_id, assertion).await?;
-    let Some((user_id, passkey_id, passkey)) = signed_in else {
-        attempt.keep();
-        return Err(Problem::sign_in_failed());
-    };
+    let attempt = state.limiter.attempt(&[Key::ip(caller.ip)])?;
+    let (user_id, passkey_id, passkey) =
+        match verify_assertion(state, challenge_id, assertion).await? {
+            Verified::Yes(user_id, passkey_id, passkey) => (user_id, passkey_id, *passkey),
+            Verified::No { passkey_of } => {
+                attempt.keep();
+                if let Some(user_id) = passkey_of {
+                    audit::record_failed_sign_in(&state.db, caller, FailedSignIn::User(user_id))
+                        .await?;
+                }
+                return Err(Problem::sign_in_failed());
+            }
+        };
     let stored = serde_json::to_value(&passkey).map_err(Problem::internal)?;
+    let mut tx = audit::begin(&state.db, &Actor::User { user_id, via }, Some(caller)).await?;
     sqlx::query!(
         "UPDATE passkeys SET credential = $2, last_used_at = now() WHERE id = $1",
         passkey_id,
         stored
     )
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(user_id)
 }
 
-/// Checks a sign-in answer against its challenge. The User, and their passkey
-/// with its use recorded, or `None` if it doesn't verify. The challenge is
-/// used up at once, outside any transaction, so nothing that fails later can
-/// bring it back for a replay.
+/// Whether a sign-in answer verified.
+enum Verified {
+    /// The User, and their passkey with its use recorded.
+    Yes(Uuid, Uuid, Box<Passkey>),
+    /// It didn't. `passkey_of` is the User whose passkey it named, if it
+    /// named a real one.
+    No { passkey_of: Option<Uuid> },
+}
+
+impl Verified {
+    const NOT_ANYONES: Self = Self::No { passkey_of: None };
+}
+
+/// Checks a sign-in answer against its challenge. The challenge is used up at
+/// once, outside any transaction, so nothing that fails later can bring it
+/// back for a replay.
 async fn verify_assertion(
     state: &AppState,
     challenge_id: Uuid,
     assertion: Assertion,
-) -> Result<Option<(Uuid, Uuid, Passkey)>, Problem> {
+) -> Result<Verified, Problem> {
     let mut conn = state.db.acquire().await?;
     let Some(SignInState { authentication }) = take_challenge(&mut conn, challenge_id).await?
     else {
-        return Ok(None);
+        return Ok(Verified::NOT_ANYONES);
     };
     let Some(credential) = assertion.into_credential() else {
-        return Ok(None);
+        return Ok(Verified::NOT_ANYONES);
     };
     let Ok((user_id, credential_id)) = state
         .webauthn
         .identify_discoverable_authentication(&credential)
     else {
-        return Ok(None);
+        return Ok(Verified::NOT_ANYONES);
     };
     let Some((passkey_id, passkey)) = passkeys_of(&mut conn, user_id)
         .await?
         .into_iter()
         .find(|(_, passkey)| passkey.cred_id().as_slice() == credential_id)
     else {
-        return Ok(None);
+        return Ok(Verified::NOT_ANYONES);
+    };
+    let failed = Verified::No {
+        passkey_of: Some(user_id),
     };
     // webauthn-rs refuses a use count that hasn't gone up, which a synced
     // passkey's copies can't promise. It has no setting to stop that, so the
     // count it checks against is zeroed: the signature is still checked.
     let Some(mut passkey) = with_use_count_zeroed(&passkey) else {
-        return Ok(None);
+        return Ok(failed);
     };
     let Ok(result) =
         state
             .webauthn
             .finish_discoverable_authentication_v2(&credential, authentication, &passkey)
     else {
-        return Ok(None);
+        return Ok(failed);
     };
     passkey.update_credential(&result);
-    Ok(Some((user_id, passkey_id, passkey)))
+    Ok(Verified::Yes(user_id, passkey_id, Box::new(passkey)))
 }
 
 fn with_use_count_zeroed(passkey: &Passkey) -> Option<Passkey> {

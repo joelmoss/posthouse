@@ -10,9 +10,10 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Redirect, Response};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::audit::{self, Actor, Caller, Event, Via};
 use crate::auth::tokens::{Token, digest};
 use crate::problem::Problem;
 use crate::state::AppState;
@@ -38,38 +39,34 @@ pub struct WebSession {
     pub user_id: Uuid,
 }
 
-/// Starts a session for the User, ending the browser's earlier one, so a
-/// shared browser keeps no session from whoever used it before. The
+/// Starts the session `session_id` for the User, on the connection's
+/// transaction, ending the browser's earlier one, so a shared browser keeps no
+/// session from whoever used it before. Records both, by `actor`. The
 /// `Set-Cookie` value that hands it to the browser.
 pub async fn start(
-    db: &PgPool,
-    user_id: Uuid,
-    earlier: Option<WebSession>,
-) -> sqlx::Result<HeaderValue> {
-    let mut conn = db.acquire().await?;
-    start_in(&mut conn, user_id, earlier).await
-}
-
-/// [`start`] on the connection's transaction, so the session only exists if
-/// everything else the transaction does is kept.
-pub async fn start_in(
     conn: &mut PgConnection,
+    actor: &Actor,
+    caller: &Caller,
+    session_id: Uuid,
     user_id: Uuid,
     earlier: Option<WebSession>,
 ) -> sqlx::Result<HeaderValue> {
     if let Some(earlier) = earlier {
-        end(&mut *conn, earlier.id).await?;
+        end(&mut *conn, actor, caller, &earlier).await?;
     }
     let token = Token::new(PREFIX);
     sqlx::query!(
-        "INSERT INTO web_sessions (token_hash, user_id, expires_at, last_seen_at)
-         VALUES ($1, $2, now() + make_interval(days => $3), now())",
+        "INSERT INTO web_sessions (id, token_hash, user_id, expires_at, last_seen_at)
+         VALUES ($1, $2, $3, now() + make_interval(days => $4), now())",
+        session_id,
         token.hash,
         user_id,
         SESSION_DAYS
     )
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    let via = Via::WebSession(session_id);
+    audit::record(conn, actor, caller, Event::SignIn { user_id, via }).await?;
     Ok(cookie(&token.secret, COOKIE_MAX_AGE_SECONDS))
 }
 
@@ -83,12 +80,31 @@ fn cookie(value: &str, max_age_seconds: u32) -> HeaderValue {
     HeaderValue::from_str(&cookie).expect("a token is plain ASCII")
 }
 
-/// Ends the session.
-pub async fn end(conn: &mut PgConnection, session_id: Uuid) -> sqlx::Result<()> {
-    sqlx::query!("DELETE FROM web_sessions WHERE id = $1", session_id)
-        .execute(conn)
+/// Ends the session, and records it, by `actor`.
+pub async fn end(
+    conn: &mut PgConnection,
+    actor: &Actor,
+    caller: &Caller,
+    session: &WebSession,
+) -> sqlx::Result<()> {
+    sqlx::query!("DELETE FROM web_sessions WHERE id = $1", session.id)
+        .execute(&mut *conn)
         .await?;
-    Ok(())
+    let event = Event::SignOut {
+        user_id: session.user_id,
+        via: Via::WebSession(session.id),
+    };
+    audit::record(conn, actor, caller, event).await
+}
+
+impl WebSession {
+    /// The session's User, acting through it.
+    pub fn actor(&self) -> Actor {
+        Actor::User {
+            user_id: self.user_id,
+            via: Via::WebSession(self.id),
+        }
+    }
 }
 
 /// The session cookie's token, if the request carries one.
