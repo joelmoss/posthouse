@@ -130,6 +130,13 @@ time. It never covers mail.
 _Avoid_: Audit log, activity log, change log (that is a Mailbox's history for
 sync)
 
+**Job**:
+A piece of work the server does in the background, such as checking a
+Domain's records, queued to run now or later and tried again if it fails.
+After failing too many times it is dead, and kept for a while so someone can
+see why.
+_Avoid_: Task, cron job, background worker (the worker is what runs a Job)
+
 ## Sync
 
 **Version**:

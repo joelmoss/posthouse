@@ -201,7 +201,8 @@ payment, the iPhone app, search, import, actions such as archive and labels.
      the drop is logged as a warning; email notices come once system mail
      exists.
    - **The job queue.** The Scheduler from the architecture, built first,
-     in its own pull request:
+     in its own pull request
+     ([ADR 0017](adr/0017-a-job-runs-inside-the-transaction-that-claims-it.md)):
      - a `jobs` table in Postgres: the kind, a JSON payload, a key, when it
        runs, its attempts and the last error. A key is unique among pending
        jobs, so queueing a job whose key is already pending does nothing,
@@ -221,7 +222,8 @@ payment, the iPhone app, search, import, actions such as archive and labels.
 
      Checking a Domain is a job that queues its own next run, and publishing
      DKIM keys is a job, so a slow Cloudflare never holds up a request. Until
-     the admin pages arrive in M2, the queue is read with SQL on the server.
+     the admin pages arrive in M2, the queue is read with SQL on the server,
+     with the usual queries in [`docs/job-queue.md`](job-queue.md).
    - **Locally and in tests.** DNS lookups and key publishing each sit behind
      their own seam, with in-memory stand-ins in tests. The local stack adds
      CoreDNS with an editable zone file, and a setting sends every checker
@@ -439,7 +441,7 @@ Each item is listed under the first milestone that needs it.
 | Organising mail | Labels on Messages, no folders ([ADR 0008](adr/0008-labels-on-messages.md)); archiving decided with the Mac app's design |
 | Unknown recipients | Refused during SMTP; catch-all later, as an opt-in Domain setting |
 | Sign-up | The Address they want and a password; no recovery address and no mail sent. The Address is their sign-in address; a later sign-up replaces it while its Domain is Unverified |
-| Domain checks | Spamhaus DBL and RDAP at sign-up, a TXT Ownership record needed only once ([ADR 0014](adr/0014-verified-is-the-floor.md)), DKIM keys we host behind CNAMEs, published through Cloudflare, and a Postgres job queue for checks (step 6) |
+| Domain checks | Spamhaus DBL and RDAP at sign-up, a TXT Ownership record needed only once ([ADR 0014](adr/0014-verified-is-the-floor.md)), DKIM keys we host behind CNAMEs, published through Cloudflare, and a Postgres job queue whose jobs run inside the transaction that claims them ([ADR 0017](adr/0017-a-job-runs-inside-the-transaction-that-claims-it.md)) (step 6) |
 | Audit trail | Every change to people and setup, never mail, written by triggers with an actor on every write ([ADR 0015](adr/0015-audit-by-trigger.md)), kept 12 months ([ADR 0016](adr/0016-audit-entries-kept-12-months.md)) (step 5) |
 
 **M2**

@@ -220,3 +220,24 @@ async fn an_old_workspace_with_no_domain_is_kept(db: PgPool) {
 
     assert_eq!(count(&db, "SELECT count(*) FROM workspaces").await, 1);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn dead_jobs_are_deleted_after_30_days(db: PgPool) {
+    sqlx::query(
+        "INSERT INTO jobs (kind, key, dead_at) VALUES
+         ('old', 'dead 31 days', now() - interval '31 days'),
+         ('young', 'dead 29 days', now() - interval '29 days'),
+         ('waiting', 'pending', NULL)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    cleanup::run(&db).await.unwrap();
+
+    let kept: Vec<String> = sqlx::query_scalar("SELECT key FROM jobs ORDER BY key")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(kept, ["dead 29 days", "pending"]);
+}

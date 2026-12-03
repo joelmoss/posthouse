@@ -12,10 +12,11 @@
 //! own when it starts: the deploy runs `migrate` first (docs/adr/0011).
 
 use posthouse_server::state::{AppState, Settings};
-use posthouse_server::{audit, cleanup, db, http};
+use posthouse_server::{audit, cleanup, db, http, jobs};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "usage: posthouse-server migrate | serve";
@@ -64,13 +65,21 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let mut state = AppState::new(db, Settings::from_env()?)?;
     state.audit_db = audit_db;
     tokio::spawn(cleanup::every_hour(state.clone()));
+    let (stop, stopping) = watch::channel(false);
+    let mut workers = jobs::start(state.db.clone(), jobs::every_kind(), stopping);
     let address = std::env::var("POSTHOUSE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
     tracing::info!("listening on {address}");
     let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            // The workers stop with the website and API, each finishing its
+            // job first.
+            let _ = stop.send(true);
+        })
         .await?;
+    while workers.join_next().await.is_some() {}
     Ok(())
 }
 

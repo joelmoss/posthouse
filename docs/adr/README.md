@@ -22,3 +22,4 @@ record instead.
 | [0014](0014-verified-is-the-floor.md) | Verified is the floor: the Ownership record is needed only once |
 | [0015](0015-audit-by-trigger.md) | Audit by trigger, with an actor on every write |
 | [0016](0016-audit-entries-kept-12-months.md) | Audit entries are kept 12 months, past a deletion |
+| [0017](0017-a-job-runs-inside-the-transaction-that-claims-it.md) | A job runs inside the transaction that claims it |
