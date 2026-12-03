@@ -116,7 +116,11 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    Then the Ownership record, a page listing the exact records to add, a
    checker that shows each one going green and moves the Domain through its
    stages, and a daily recheck. These checks also bring the server its job
-   queue.
+   queue. Step 6 is built in four pull requests, in order: the job queue,
+   the checks at sign-up, the records page and its checker, and DKIM keys.
+   Problems are logged through `tracing` only; Sentry gets its own pull
+   request, before step 10, which sends it the warnings and errors logged
+   here and adds a check-in that catches a stalled queue.
    - **The blocklist.** Spamhaus's domain blocklist (DBL), through its Data
      Query Service with a free account's key, kept in Secret Manager. Both
      the name entered and its registered domain are looked up, so
@@ -125,15 +129,17 @@ payment, the iPhone app, search, import, actions such as archive and labels.
      example.com because it's on Spamhaus's domain blocklist", with a link to
      Spamhaus's lookup page. A listing as an abused legitimate domain is let
      through and flagged for review. If the lookup fails, the sign-up goes
-     ahead, but the Domain can't become Verified until a lookup comes back
-     clean.
+     ahead, a job retries the lookup, and the Domain can't become Verified
+     until a lookup comes back clean.
    - **Newly registered domains.** The registered domain's age comes from its
-     registry's RDAP record, found through the public suffix list. A domain
+     registry's RDAP record, found through the public suffix list, looked up
+     by a job queued at sign-up, so a slow registry never holds up the
+     sign-up. A domain
      younger than 30 days, or whose age the registry won't say, is flagged
      for review. It can still sign up and become Verified; the flag holds
      sending, from M2.
-   - **Reviews in M1.** There is no admin page yet. Each flag is kept on the
-     Domain and sends a Sentry warning.
+   - **Reviews in M1.** There is no admin page yet. Each flag is a Domain
+     review, kept in a table of its own, audited, and logged as a warning.
    - **One name in several Workspaces.** Each Unverified Domain has its own
      Ownership record, and the first Workspace to prove ownership wins. The
      others' records pages then say "This domain has been verified by another
@@ -186,22 +192,36 @@ payment, the iPhone app, search, import, actions such as archive and labels.
      was added or last changed stage, then daily. When a Domain's DKIM keys
      are published, it is checked straight away.
    - **The daily recheck** also looks the domain up in the DBL again. A
-     listing found then only sends a Sentry warning in M1; from M2 it holds
+     listing found then is only logged as a warning in M1; from M2 it holds
      the Domain's sending. A Domain drops back a stage after 3 checks in a row
      with a clear failure: a record missing or wrong, or the domain gone.
      "Couldn't check" doesn't count, except that 7 days of it in a row also
      drops the Domain back, since an expired domain often looks like that. In
      M1 the Workspace is told on the home page and the records page, and
-     Sentry gets a warning; email notices come once system mail exists.
-   - **The job queue.** The Scheduler from the architecture, built now: a
-     `jobs` table in Postgres (the kind, a JSON payload, when it runs,
-     attempts and the last error), and workers that are tokio tasks in the
-     server binary, taking due jobs with `FOR UPDATE SKIP LOCKED`. Failed jobs
-     retry with exponential backoff; a job that fails too often is kept as
-     dead and reported to Sentry, and a Sentry check-in catches a stalled
-     queue. Checking a Domain is a job that queues its own next run, and
-     publishing DKIM keys is a job, so a slow Cloudflare never holds up a
-     request. The hourly clean-up stays as it is.
+     the drop is logged as a warning; email notices come once system mail
+     exists.
+   - **The job queue.** The Scheduler from the architecture, built first,
+     in its own pull request:
+     - a `jobs` table in Postgres: the kind, a JSON payload, a key, when it
+       runs, its attempts and the last error. A key is unique among pending
+       jobs, so queueing a job whose key is already pending does nothing,
+       such as one `domain-check:<id>` per Domain;
+     - 4 workers, tokio tasks in the server binary, look for due jobs every
+       second. A worker takes a job with `FOR UPDATE SKIP LOCKED` and runs
+       it inside that same transaction, so a crash releases the job to run
+       again, and a failed job's writes roll back;
+     - a finished job deletes its own row, before any follow-up it queues,
+       in the same transaction;
+     - a failed job records its attempt and error in a separate transaction
+       and retries after 1 minute, the wait doubling up to 1 hour. After 8
+       attempts it is dead and logged as an error, and the hourly clean-up
+       deletes it 30 days later. The clean-up itself stays as it is;
+     - on shutdown, workers finish their current job and stop;
+     - tests run due jobs by calling a function, not through the workers.
+
+     Checking a Domain is a job that queues its own next run, and publishing
+     DKIM keys is a job, so a slow Cloudflare never holds up a request. Until
+     the admin pages arrive in M2, the queue is read with SQL on the server.
    - **Locally and in tests.** DNS lookups and key publishing each sit behind
      their own seam, with in-memory stand-ins in tests. The local stack adds
      CoreDNS with an editable zone file, and a setting sends every checker
@@ -346,7 +366,8 @@ same detail as M1 when M1 is nearly done.
   payment and sending limits for new Workspaces.
 - **Domain reviews.** An admin page where Domains flagged in M1's domain
   checks (a blocklist listing, a newly registered domain) are reviewed, and
-  the flags start holding sending. The same admin pages show the audit trail.
+  the flags start holding sending. The same admin pages show the audit trail
+  and the job queue: what is waiting, what is failing, and the dead jobs.
 
 **Done when**
 
