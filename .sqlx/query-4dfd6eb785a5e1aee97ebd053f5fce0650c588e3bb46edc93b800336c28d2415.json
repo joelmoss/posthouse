@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, password_hash FROM users WHERE recovery_address = $1",
+  "query": "SELECT id, password_hash FROM users WHERE sign_in_address = $1",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       true
     ]
   },
-  "hash": "25d83d91f051d49640a4e7627e0572c6f18078a98ffc2932847dba40263dbe0b"
+  "hash": "4dfd6eb785a5e1aee97ebd053f5fce0650c588e3bb46edc93b800336c28d2415"
 }

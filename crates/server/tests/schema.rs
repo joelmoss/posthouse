@@ -194,13 +194,13 @@ async fn an_address_is_stored_lowercased(db: PgPool) {
     assert_eq!(refusal(result), Refused::Check);
 }
 
-async fn user(db: &PgPool, recovery_address: &str) -> Uuid {
-    try_user(db, recovery_address).await.unwrap()
+async fn user(db: &PgPool, sign_in_address: &str) -> Uuid {
+    try_user(db, sign_in_address).await.unwrap()
 }
 
-async fn try_user(db: &PgPool, recovery_address: &str) -> Result<Uuid, sqlx::Error> {
-    sqlx::query_scalar("INSERT INTO users (recovery_address) VALUES ($1) RETURNING id")
-        .bind(recovery_address)
+async fn try_user(db: &PgPool, sign_in_address: &str) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar("INSERT INTO users (sign_in_address) VALUES ($1) RETURNING id")
+        .bind(sign_in_address)
         .fetch_one(db)
         .await
 }
@@ -236,7 +236,7 @@ async fn count(db: &PgPool, sql: &'static str) -> i64 {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_recovery_address_belongs_to_one_user(db: PgPool) {
+async fn a_sign_in_address_belongs_to_one_user(db: PgPool) {
     user(&db, "joel@example.net").await;
 
     let result = try_user(&db, "joel@example.net").await;
@@ -245,7 +245,7 @@ async fn a_recovery_address_belongs_to_one_user(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_recovery_address_is_stored_lowercased(db: PgPool) {
+async fn a_sign_in_address_is_stored_lowercased(db: PgPool) {
     let result = try_user(&db, "Joel@example.net").await;
 
     assert_eq!(refusal(result), Refused::Check);
@@ -693,7 +693,7 @@ async fn the_part_of_an_address_before_the_at_is_at_most_64_characters(db: PgPoo
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_recovery_address_is_at_most_254_characters(db: PgPool) {
+async fn a_sign_in_address_is_at_most_254_characters(db: PgPool) {
     let address = format!("joel@{}.com", "a".repeat(246));
 
     let result = try_user(&db, &address).await;

@@ -1,4 +1,4 @@
-//! Signing in with the recovery address and password.
+//! Signing in with the sign-in address and password.
 
 mod common;
 
@@ -36,14 +36,14 @@ async fn the_right_password_gets_a_token_pair_for_a_new_device(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn the_recovery_address_is_matched_ignoring_case(db: PgPool) {
+async fn the_sign_in_address_is_matched_ignoring_case(db: PgPool) {
     user(&db, ADDRESS, Some(PASSWORD)).await;
     let app = app(db);
 
     let response = post(
         &app,
         "/v1/auth/password",
-        json!({ "recovery_address": "Joel@Example.NET", "password": PASSWORD, "device": device() }),
+        json!({ "sign_in_address": "Joel@Example.NET", "password": PASSWORD, "device": device() }),
     )
     .await;
 
@@ -64,7 +64,7 @@ async fn a_wrong_password_unknown_address_or_passkey_only_user_all_fail_alike(db
         let response = post(
             &app,
             "/v1/auth/password",
-            json!({ "recovery_address": address, "password": password, "device": device() }),
+            json!({ "sign_in_address": address, "password": password, "device": device() }),
         )
         .await;
 

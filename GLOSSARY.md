@@ -25,10 +25,15 @@ A User signed in to posthouse.email in a browser. It can be signed out from
 the website, like a Device, but it is not one.
 _Avoid_: Web Device
 
+**Sign-in address**:
+The Address a User signed up with, which they sign in with when using a
+password. It belongs to one User only, and stays theirs if the Address is
+later removed.
+_Avoid_: Username, login, email
+
 **Recovery address**:
-An email address outside all of a User's Workspaces, and theirs alone. They
-sign in with it when using a password, and it gets them back in when they
-can't sign in.
+An optional email address outside all of a User's Workspaces, which gets them
+back in when they can't sign in.
 
 ## Domains and addresses
 

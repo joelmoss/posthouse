@@ -199,9 +199,10 @@ flowchart LR
 ```
 
 - **Workspace:** the unit that owns Domains and Mailboxes and is billed.
-- **User:** a person, with their own passkeys, devices and recovery address.
-  A User can belong to several Workspaces. The recovery address must be at a
-  domain outside all of them, so a locked-out User can still receive it.
+- **User:** a person, with their own passkeys, devices and sign-in address,
+  the Address they signed up with. A User can belong to several Workspaces.
+  A recovery address, added later and optional, must be at a domain outside
+  all of them, so a locked-out User can still receive it.
 - **Domain:** belongs to exactly one Workspace; a Workspace can have several.
 - **Mailbox:** belongs to the Workspace. Users are given access to it: one for
   a personal Mailbox, several for a shared one. Each Mailbox has a primary

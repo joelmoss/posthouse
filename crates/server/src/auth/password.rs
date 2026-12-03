@@ -1,4 +1,4 @@
-//! Signing in with the recovery address and a password, the fallback for a
+//! Signing in with the sign-in address and a password, the fallback for a
 //! Device without a passkey. Passwords are hashed with Argon2id at the
 //! `argon2` crate's defaults (OWASP's current advice), off the request threads.
 
@@ -20,7 +20,7 @@ use crate::state::AppState;
 /// exhausting the server.
 const CHECKS_AT_ONCE: usize = 4;
 
-/// The longest recovery address the database allows.
+/// The longest sign-in address the database allows.
 const MAX_ADDRESS_LENGTH: usize = 254;
 
 fn argon2_hash(password: &[u8]) -> String {
@@ -53,7 +53,7 @@ pub fn prepare() {
 
 /// Checks a password against a stored hash. With no hash (no such User, or
 /// one without a password) it checks against a dummy one, so the time taken
-/// never tells a caller which recovery addresses exist.
+/// never tells a caller which sign-in addresses exist.
 async fn verify_password(password: &str, stored: Option<String>) -> bool {
     static CHECKS: Semaphore = Semaphore::const_new(CHECKS_AT_ONCE);
     let turn = CHECKS
@@ -79,7 +79,7 @@ async fn verify_password(password: &str, stored: Option<String>) -> bool {
 
 #[derive(Deserialize)]
 pub struct PasswordSignIn {
-    recovery_address: String,
+    sign_in_address: String,
     password: String,
     device: NewDevice,
 }
@@ -90,16 +90,16 @@ pub async fn sign_in(
     ApiJson(request): ApiJson<PasswordSignIn>,
 ) -> Result<Json<TokenPair>, Problem> {
     request.device.check()?;
-    let address = request.recovery_address.trim().to_lowercase();
+    let address = request.sign_in_address.trim().to_lowercase();
     // No User's address is longer, and the limiter keeps what it is given.
     if address.chars().count() > MAX_ADDRESS_LENGTH {
         return Err(Problem::bad_request());
     }
-    let keys = [Key::RecoveryAddress(address.clone()), Key::ip(ip)];
+    let keys = [Key::SignInAddress(address.clone()), Key::ip(ip)];
     let attempt = state.limiter.attempt(&keys)?;
 
     let user = sqlx::query!(
-        "SELECT id, password_hash FROM users WHERE recovery_address = $1",
+        "SELECT id, password_hash FROM users WHERE sign_in_address = $1",
         address
     )
     .fetch_optional(&state.db)

@@ -124,9 +124,9 @@ is `mac` or `ios`. The response is a [token pair](#token-pair).
 ### Password (the fallback)
 
 For a User without a passkey on this Device, the app offers the same password
-the website uses. The User signs in with their recovery address, the one
-address that is theirs alone: Addresses belong to a Workspace's Mailboxes,
-which several Users may open.
+the website uses. The User signs in with their sign-in address, the Address
+they signed up with, which belongs to them alone even though several Users
+may open its Mailbox.
 
 ```
 POST /v1/auth/password
@@ -134,7 +134,7 @@ POST /v1/auth/password
 
 ```json
 {
-  "recovery_address": "joel@example.net",
+  "sign_in_address": "joel@example.com",
   "password": "correct horse battery staple",
   "device": {
     "name": "Joel's MacBook Pro",
@@ -143,13 +143,13 @@ POST /v1/auth/password
 }
 ```
 
-The response is a [token pair](#token-pair). A wrong recovery address or
+The response is a [token pair](#token-pair). A wrong sign-in address or
 password gets the same `401` either way, so the answer never says which
-recovery addresses exist.
+sign-in addresses exist.
 
-After too many failed guesses for one recovery address, password sign-in for
+After too many failed guesses for one sign-in address, password sign-in for
 that address answers `429` until the wait ends, even with the right password
-and from anywhere. Someone who knows a User's recovery address can therefore
+and from anywhere. Someone who knows a User's sign-in address can therefore
 keep them out of password sign-in. We accept that, because otherwise guesses
 spread across many IP addresses would never be stopped, and passkey sign-in,
 which asks for no address, is unaffected.
@@ -845,7 +845,7 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 | --- | --- | --- |
 | 400 | `bad-request` | The request doesn't match this spec. A bug: report it, don't retry. |
 | 401 | `unauthorized` | Access token missing or expired. Refresh, then retry once. |
-| 401 | `sign-in-failed` | Wrong recovery address, password or passkey. Show the sign-in screen. |
+| 401 | `sign-in-failed` | Wrong sign-in address, password or passkey. Show the sign-in screen. |
 | 401 | `device-revoked` | The Device was revoked or signed out. Delete the local store and tokens; show the sign-in screen. |
 | 404 | `not-found` | No such Mailbox for this User, or no such raw message in it. A Mailbox the User can't open also answers `404`. Fetch `/v1/me`. |
 | 410 | `changes-expired` | `since` is older than the oldest kept deletion marker. [Resync](#resync). |
