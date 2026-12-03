@@ -31,6 +31,7 @@ On shutdown, each worker finishes the job it is running and stops.
 | --- | --- | --- |
 | `dbl-lookup` | Retries a blocklist lookup that failed at sign-up ([the domain checks](domain-checks.md)), and raises `dbl_unknown` once it is dead. | `dbl-lookup:<domain id>` |
 | `rdap-age` | Looks up a Domain's age, and raises `age_unknown` once it is dead. | `rdap-age:<domain id>` |
+| `domain-check` | Checks a Domain's records ([the records page and its Checks](domain-checks.md#the-records-page-and-its-checks)), and queues its own next run: hourly for 7 days after the Domain was added or changed stage, then daily. It stops for a Domain another Workspace has verified, or the blocklist lists. Once dead, it queues a fresh one a day later. | `domain-check:<domain id>` |
 
 A kind can do something when one of its jobs dies, in the same transaction
 that marks it dead, acting as the job. If that fails, it is logged as an

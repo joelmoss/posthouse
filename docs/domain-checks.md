@@ -1,11 +1,14 @@
-# The domain checks at sign-up
+# The domain checks
 
 Every sign-up's Domain is checked against Spamhaus's domain blocklist, and
 the age of its registered domain is looked up (build plan, step 6). What
 they find that a person should look at becomes a Review. Until M2's review
-page arrives, Reviews are read with SQL on the server. The code is in
-`crates/server/src/checks/`, and the table is made in
-`migrations/0006_domain_reviews.sql`.
+page arrives, Reviews are read with SQL on the server. Then the records
+page lists the DNS records the Domain needs, and Checks of those records
+move it through its stages ([below](#the-records-page-and-its-checks)). The
+code is in `crates/server/src/checks/` and `crates/server/src/web/domains.rs`,
+and the tables are made in `migrations/0006_domain_reviews.sql` and
+`migrations/0007_domain_records.sql`.
 
 ## How they work
 
@@ -34,8 +37,9 @@ Until `dbl_clean_at` is set, the Domain can't become Verified: a check on
 `domains` refuses it. If the retry finds a spam, phishing, malware or botnet
 listing, the Domain gets a `dbl_listed` Review and is never Verified, so the
 14-day clean-up removes it. A retry that keeps failing dies after its 8
-tries, about 2 hours, and raises a `dbl_unknown` Review: the Domain can't
-become Verified until a person looks at it.
+tries, about 2 hours, and raises a `dbl_unknown` Review for a person to look
+at. Each Check of the Domain's records looks the blocklist up again while it
+has had no clean answer, so the Domain becomes Verified only once one comes.
 
 Spamhaus refuses queries that come through public resolvers, so in
 production the server's resolver, from `/etc/resolv.conf`, must be one on
@@ -66,8 +70,10 @@ they hold sending.
 | `POSTHOUSE_DQS_KEY` | Spamhaus's Data Query Service key, from Secret Manager. The server refuses to start without it or `POSTHOUSE_DBL_SERVER`, and with both. |
 | `POSTHOUSE_DBL_SERVER` | In place of Spamhaus, a DNS server with a fake blocklist at `dbl.posthouse.test`, such as the local stack's `127.0.0.1:5354`. |
 | `POSTHOUSE_RDAP` | `registries` (the default) or `stand-in`, the local stack's stand-in for the registries. |
+| `POSTHOUSE_CHECKER_DNS` | A DNS server, such as the local stack's `127.0.0.1:5354`, that every Check asks in place of each domain's own nameservers. Unset in production. |
 
-`bin/dev serve` sets `POSTHOUSE_DBL_SERVER` and `POSTHOUSE_RDAP=stand-in`.
+`bin/dev serve` sets `POSTHOUSE_DBL_SERVER`, `POSTHOUSE_RDAP=stand-in` and
+`POSTHOUSE_CHECKER_DNS`.
 
 ## Trying each check by hand
 
@@ -103,6 +109,122 @@ last try without waiting:
 
 ```sql
 UPDATE jobs SET attempts = 7, run_at = now() WHERE kind IN ('dbl-lookup', 'rdap-age');
+```
+
+## The records page and its Checks
+
+After sign-up and the passkey page, a person lands on their Domain's
+records page, at `/domains/<id>`; the home page links each Domain to it.
+Only the members of the Domain's Workspace can open it. It lists every
+record at once, each with copy buttons, and shows each as found, not found,
+needing a fix (with what was found and what is wrong), or couldn't check:
+
+| Record | Where | What is right |
+| --- | --- | --- |
+| Ownership record | TXT at `_posthouse.<domain>` | `posthouse-verification=<token>`, the token the Domain's own: 128 random bits. Needed once ([ADR 0014](adr/0014-verified-is-the-floor.md)). |
+| SPF | TXT at `<domain>` | One SPF record that includes `_spf.posthousemail.net` with no `-`, `~` or `?` in front, before any `all`, and needs at most 10 DNS lookups with everything it includes. If the domain has one, the page suggests it with ours added. |
+| DKIM | CNAMEs at `ph1._domainkey.<domain>` and `ph2.…` | "Available once the domain is verified": the keys come in the next pull request. |
+| DMARC | TXT at `_dmarc.<domain>` | One valid record, with a policy. On a subdomain, the registered domain's record counts, shown as "inherited from example.com". |
+| MX | MX at `<domain>` | Exactly `10 mx1.posthousemail.net` and `20 mx2.posthousemail.net`. |
+
+**A Check** finds the domain's nameservers through the server's resolver:
+those of the closest name above it, up to its registered domain, that has
+its own, never through a CNAME. It asks up to 4 of their addresses directly,
+with no recursion and no cache, and takes the first answer. A TXT record
+kept at another domain behind a CNAME, as hosted DMARC services do, is
+followed through the resolver. Addresses that aren't public
+(loopback, private, shared, link-local, documentation and the like) are
+never asked; a domain whose nameservers are only at those couldn't be
+checked. Each query has 2 seconds, and the whole Check 8. The domains an
+SPF record includes are looked up through the resolver, since they are
+other domains.
+
+**Stages.** A Check moves the Domain to the highest stage whose records,
+and those of every stage before it, are right:
+
+| Stage | Needs |
+| --- | --- |
+| Verified | The Ownership record, and a clean blocklist lookup (`dbl_clean_at`). |
+| Sending-ready | SPF and DMARC. DKIM joins them once its keys exist. |
+| Receiving | MX. |
+
+If another Workspace proves the name first, the unique index on proven
+names decides, and the Domain's page says "This domain has been verified by
+another Workspace". It is then never checked again. Nor is a Domain with a
+`dbl_listed` Review, whose page says the blocklist lists it.
+
+**Dropping back.** After 3 background Checks in a row with a clear
+failure, a record a stage needs missing or wrong, or the domain gone, the
+Domain drops to the
+highest stage still right, never below Verified. A Check that couldn't
+reach the nameservers doesn't count, but 7 days of only those drop it too.
+A lookup beyond the nameservers that fails, such as a domain an SPF record
+includes, counts as neither.
+A drop is logged as a warning, "a domain dropped back a stage", and shown
+on the home page and the records page until the Domain climbs again.
+Only the `domain-check` job's Checks can drop a Domain. The website's
+Checks can move it up and show what they found, but leave the count of
+failures and the 7 days alone: a page left open re-checks every 15
+seconds, and would otherwise drop a Domain within a minute of a DNS change
+in flight.
+
+**When Checks run.**
+
+- On loading the page, unless the latest result is less than a minute old.
+- On "Check now", at most once every 10 seconds per Domain. Pressed
+  sooner, it shows the latest result, saying that was too soon to check
+  again. The page's script presses it every 15 seconds while any record
+  isn't found, and swaps in the new records.
+- In the background, by a `domain-check` job per Domain, which queues its
+  own next run: hourly for 7 days after the Domain was added or last
+  changed stage, then daily. A stage change from the website brings the
+  next one within the hour.
+
+The first Check each day also looks the domain up in the blocklist again.
+A listing then is only logged as a warning, "a domain is on Spamhaus's
+blocklist"; from M2 it holds sending.
+
+**What is kept.** On `domains`: the latest result as JSON (`last_check`),
+`checked_at`, `failures_in_a_row`, `unreachable_since`, `dbl_checked_at`,
+`stage_changed_at`, `dropped_from` and `dropped_at`. All are bookkeeping, so
+only stage changes reach the audit trail.
+
+### Trying the records page by hand
+
+`bin/dev serve` sends every Check to the local stack's CoreDNS, which
+serves `infra/local/coredns/records.zone`. Any name not in it doesn't
+exist, so its records all show as not found.
+
+| Sign up at | What happens |
+| --- | --- |
+| `records-ready.test` | Every record but the Ownership record is right. Add that, and one Check takes the Domain from Unverified to Receiving. |
+| `mail.records-ready.test` | A subdomain: DMARC is inherited from `records-ready.test`. |
+| `records-wrong.test` | SPF lacks our include and needs too many lookups, MX is someone else's, and the Ownership record has the wrong code. |
+
+To add a Domain's Ownership record, copy its value from the records page
+into `records.zone`, such as
+
+```
+_posthouse.records-ready.test. IN TXT "posthouse-verification=<the token>"
+```
+
+raise the serial on the SOA line, and press "Check now". CoreDNS picks the
+change up within 2 seconds.
+
+To see a Domain drop back, remove its records from the zone, then run its
+background Check three times:
+
+```sql
+UPDATE jobs SET run_at = now() WHERE kind = 'domain-check';
+```
+
+### Domains and their latest Check
+
+```sql
+SELECT name, stage, checked_at, failures_in_a_row, unreachable_since,
+       dropped_from, last_check
+FROM domains
+ORDER BY checked_at DESC NULLS LAST;
 ```
 
 ## Reading Reviews

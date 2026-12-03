@@ -1,0 +1,31 @@
+; The DNS records of test domains, for the local stack's Checks
+; (docs/domain-checks.md). Each Domain has its own Ownership record value:
+; copy it from the records page, add it below, and raise the serial on the
+; SOA line. CoreDNS reloads within 2 seconds. Any name not here doesn't
+; exist.
+$ORIGIN .
+$TTL 5
+@   IN SOA ns.posthouse.test. admin.posthouse.test. 1 60 60 3600 5
+@   IN NS  ns.posthouse.test.
+
+; Our own SPF record, which every domain's SPF record includes.
+_spf.posthousemail.net.        IN TXT "v=spf1 ip4:127.0.0.1 ~all"
+
+; records-ready.test: every record but its Ownership record. Add that, and
+; one Check takes it from Unverified to Receiving.
+records-ready.test.            IN TXT "v=spf1 include:_spf.posthousemail.net ~all"
+_dmarc.records-ready.test.     IN TXT "v=DMARC1; p=none"
+records-ready.test.            IN MX  10 mx1.posthousemail.net.
+records-ready.test.            IN MX  20 mx2.posthousemail.net.
+; _posthouse.records-ready.test. IN TXT "posthouse-verification=<from the records page>"
+
+; records-wrong.test: records found but wrong. Its SPF record is missing
+; our include and needs too many lookups, and its MX is someone else's.
+records-wrong.test.            IN TXT "v=spf1 include:spf1.records-wrong.test include:spf2.records-wrong.test ~all"
+spf1.records-wrong.test.       IN TXT "v=spf1 a mx ptr exists:x.records-wrong.test include:spf2.records-wrong.test ~all"
+spf2.records-wrong.test.       IN TXT "v=spf1 a mx ptr exists:y.records-wrong.test ~all"
+records-wrong.test.            IN MX  1 mail.example.net.
+_posthouse.records-wrong.test. IN TXT "posthouse-verification=00000000000000000000000000000000"
+
+; Sign up at mail.records-ready.test to see a subdomain inherit
+; records-ready.test's DMARC record.

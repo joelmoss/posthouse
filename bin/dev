@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The local stack: Postgres, Postfix, Rspamd, an S3 stand-in and a fake
-# Spamhaus blocklist.
+# The local stack: Postgres, Postfix, Rspamd, an S3 stand-in, and DNS
+# with a fake Spamhaus blocklist and test domains' records.
 #
 #   bin/dev up       start everything and wait until it is healthy
 #   bin/dev smoke    prove each part works, end to end
@@ -36,7 +36,7 @@ Local stack is up:
   SMTP      127.0.0.1:2525  (accepts any address @posthouse.test)
   Rspamd    http://127.0.0.1:11334
   S3        $s3_endpoint  (key posthouse, secret posthouse-local-only)
-  DNS       127.0.0.1:5354  (a fake blocklist at dbl.posthouse.test)
+  DNS       127.0.0.1:5354  (a fake blocklist at dbl.posthouse.test, and test domains' records)
 INFO
 }
 
@@ -109,6 +109,9 @@ smoke() {
   dbl dbl-fails.test | grep -q 'status: SERVFAIL' \
     && pass "The fake blocklist fails for dbl-fails.test" || fail "The fake blocklist answered for dbl-fails.test"
 
+  [ "$(dig @127.0.0.1 -p 5354 +norec +short records-ready.test MX | sort | head -n 1)" = "10 mx1.posthousemail.net." ] \
+    && pass "The local DNS serves records-ready.test's records" || fail "The local DNS didn't serve records-ready.test's MX"
+
   echo "All good."
 }
 
@@ -142,9 +145,9 @@ serve() {
   caddy_route
   cargo run --quiet --package posthouse-server -- migrate
   echo "Serving https://$site_host (Ctrl-C to stop)"
-  # The domain checks use the local stand-ins, not Spamhaus and the
-  # registries (docs/domain-checks.md).
-  POSTHOUSE_DBL_SERVER=127.0.0.1:5354 POSTHOUSE_RDAP=stand-in \
+  # The domain checks use the local stand-ins, not Spamhaus, the registries
+  # and each domain's own nameservers (docs/domain-checks.md).
+  POSTHOUSE_DBL_SERVER=127.0.0.1:5354 POSTHOUSE_RDAP=stand-in POSTHOUSE_CHECKER_DNS=127.0.0.1:5354 \
     cargo run --quiet --package posthouse-server -- serve
 }
 
