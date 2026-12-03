@@ -12,7 +12,7 @@
 //! own when it starts: the deploy runs `migrate` first (docs/adr/0011).
 
 use posthouse_server::state::{AppState, Settings};
-use posthouse_server::{cleanup, db, http};
+use posthouse_server::{audit, cleanup, db, http};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -56,6 +56,11 @@ async fn migrate() -> Result<(), Box<dyn Error>> {
 async fn serve() -> Result<(), Box<dyn Error>> {
     let db = db::connect().await?;
     let audit_db = db::connect_audit(&db).await?;
+    // Without its months every audited write fails, so a role that can't keep
+    // them stops the server now, not months from now.
+    audit::keep_months(&audit_db)
+        .await
+        .map_err(|error| format!("couldn't keep the audit trail's months: {error}"))?;
     let mut state = AppState::new(db, Settings::from_env()?)?;
     state.audit_db = audit_db;
     tokio::spawn(cleanup::every_hour(state.clone()));

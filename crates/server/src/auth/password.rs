@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::limits::Key;
 use super::tokens::{NewDevice, TokenPair};
-use crate::audit::{self, Caller, FailedSignIn};
+use crate::audit::{self, Caller};
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
@@ -146,8 +146,9 @@ pub(crate) async fn check(
         Some(user) if verified => Ok(user.id),
         _ => {
             attempt.keep();
-            audit::record_failed_sign_in(&state.db, caller, FailedSignIn::Address(&address))
-                .await?;
+            if let Some(user) = user {
+                audit::record_failed_sign_in(&state.db, caller, user.id);
+            }
             Err(Problem::sign_in_failed())
         }
     }

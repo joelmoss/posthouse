@@ -39,9 +39,10 @@ pub struct WebSession {
     pub user_id: Uuid,
 }
 
-/// Starts the session `session_id` for the User, on the connection's
-/// transaction, ending the browser's earlier one, so a shared browser keeps no
-/// session from whoever used it before. Records both, by `actor`. The
+/// Starts the session `session_id` for the User, ending the browser's
+/// earlier one, so a shared browser keeps no session from whoever used it
+/// before. Records both, by `actor`. Run it in a transaction, so the session
+/// only exists if everything else the transaction does is kept. Returns the
 /// `Set-Cookie` value that hands it to the browser.
 pub async fn start(
     conn: &mut PgConnection,
@@ -80,16 +81,21 @@ fn cookie(value: &str, max_age_seconds: u32) -> HeaderValue {
     HeaderValue::from_str(&cookie).expect("a token is plain ASCII")
 }
 
-/// Ends the session, and records it, by `actor`.
+/// Ends the session, and records that, by `actor`, if it hadn't ended
+/// already.
 pub async fn end(
     conn: &mut PgConnection,
     actor: &Actor,
     caller: &Caller,
     session: &WebSession,
 ) -> sqlx::Result<()> {
-    sqlx::query!("DELETE FROM web_sessions WHERE id = $1", session.id)
+    let ended = sqlx::query!("DELETE FROM web_sessions WHERE id = $1", session.id)
         .execute(&mut *conn)
         .await?;
+    // Another request may have ended it first, and recorded that.
+    if ended.rows_affected() == 0 {
+        return Ok(());
+    }
     let event = Event::SignOut {
         user_id: session.user_id,
         via: Via::WebSession(session.id),

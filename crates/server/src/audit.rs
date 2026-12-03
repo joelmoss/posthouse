@@ -193,44 +193,53 @@ pub async fn record(
     Ok(())
 }
 
-/// Whose sign-in failed.
-pub enum FailedSignIn<'a> {
-    /// Whoever has this sign-in address, if anyone does.
-    Address(&'a str),
-    /// This User, if they still exist.
-    User(Uuid),
+/// Records a failed sign-in against the User it was for, if they still
+/// exist. Only a real User's failures are recorded, so addresses strangers
+/// type are never kept. The entry is written after the answer goes, so the
+/// time a refusal takes never says whether the address was a User's, and a
+/// failed write is only logged: it can't turn a refusal into an error.
+pub fn record_failed_sign_in(db: &PgPool, caller: &Caller, user_id: Uuid) {
+    let (db, caller) = (db.clone(), caller.clone());
+    tokio::spawn(async move {
+        let written = sqlx::query!(
+            "INSERT INTO audit_entries (actor, user_id, action, ip, user_agent)
+             SELECT $1, id, 'sign_in_failed', $3::text::inet, $4 FROM users WHERE id = $2",
+            Actor::SignIn(caller.ip).to_string(),
+            user_id,
+            caller.ip.to_string(),
+            caller.user_agent
+        )
+        .execute(&db)
+        .await;
+        if let Err(error) = written {
+            tracing::error!(%user_id, %error, "couldn't record a failed sign-in");
+        }
+    });
 }
 
-/// Records a failed sign-in against the User it was for. Nothing is recorded
-/// when there is no such User, so addresses strangers type are never kept.
-/// The same query runs either way, but only a real User's writes a row, so
-/// it takes slightly longer; the password check, far slower, hides that.
-pub async fn record_failed_sign_in(
-    db: &PgPool,
-    caller: &Caller,
-    failed: FailedSignIn<'_>,
-) -> sqlx::Result<()> {
-    let (address, user_id) = match failed {
-        FailedSignIn::Address(address) => (Some(address), None),
-        FailedSignIn::User(user_id) => (None, Some(user_id)),
-    };
+/// Records every Device and Website session of these Users as signed out, by
+/// the transaction's actor, before the Users are deleted and they go with
+/// them. Fails if the transaction names no actor.
+pub async fn sign_out_everywhere(conn: &mut PgConnection, user_ids: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query!(
-        "INSERT INTO audit_entries (actor, user_id, action, ip, user_agent)
-         SELECT $1, id, 'sign_in_failed', $4::text::inet, $5 FROM users
-         WHERE sign_in_address = $2 OR id = $3",
-        Actor::SignIn(caller.ip).to_string(),
-        address,
-        user_id,
-        caller.ip.to_string(),
-        caller.user_agent
+        "INSERT INTO audit_entries (actor, user_id, table_name, row_id, action, ip, user_agent)
+         SELECT current_setting('posthouse.actor'), ended.user_id, ended.table_name,
+                ended.id::text, 'sign_out',
+                nullif(current_setting('posthouse.ip', true), '')::inet,
+                nullif(current_setting('posthouse.user_agent', true), '')
+         FROM (SELECT user_id, id, 'devices' AS table_name FROM devices WHERE user_id = ANY($1)
+               UNION ALL
+               SELECT user_id, id, 'web_sessions' FROM web_sessions WHERE user_id = ANY($1)) ended",
+        user_ids
     )
-    .execute(db)
+    .execute(conn)
     .await?;
     Ok(())
 }
 
 /// Adds the partitions for this month and the next three, and drops those
-/// whose entries are all over 12 months old. `db` signs in as
+/// whose entries are all over 12 months old, by the UTC calendar their
+/// bounds use. `db` signs in as
 /// `posthouse_audit_prune`, or as a superuser on the local stack: no other
 /// role may.
 pub async fn keep_months(db: &PgPool) -> sqlx::Result<()> {
@@ -238,8 +247,11 @@ pub async fn keep_months(db: &PgPool) -> sqlx::Result<()> {
     sqlx::query!("SET LOCAL ROLE posthouse_audit_prune")
         .execute(&mut *tx)
         .await?;
-    sqlx::query!("SELECT audit_add_months(current_date), audit_drop_months(current_date)")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query!(
+        "SELECT audit_add_months(utc_today), audit_drop_months(utc_today)
+         FROM (SELECT (now() AT TIME ZONE 'UTC')::date AS utc_today) today"
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await
 }

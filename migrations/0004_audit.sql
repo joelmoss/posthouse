@@ -84,7 +84,9 @@ REVOKE ALL ON audit_entries FROM PUBLIC;
 GRANT SELECT, INSERT ON audit_entries TO posthouse_server;
 
 -- Makes sure there is a partition for the month of `day` and the three after
--- it. A write with no partition for its month would fail, so the clean-up
+-- it. Partitions are UTC months, so `day` is a UTC date: current_date follows
+-- the session's time zone, and near midnight on the 1st could name the wrong
+-- month. A write with no partition for its month would fail, so the clean-up
 -- runs this every hour.
 CREATE FUNCTION audit_add_months(day date) RETURNS void
     LANGUAGE plpgsql AS $$
@@ -128,7 +130,7 @@ REVOKE ALL ON FUNCTION audit_add_months(date), audit_drop_months(date) FROM PUBL
 
 -- The first months' partitions, owned by the prune role like every later one.
 SET LOCAL ROLE posthouse_audit_prune;
-SELECT audit_add_months(current_date);
+SELECT audit_add_months((now() AT TIME ZONE 'UTC')::date);
 RESET ROLE;
 
 -- Hides a secret column's value.

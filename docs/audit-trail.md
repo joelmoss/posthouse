@@ -36,13 +36,19 @@ The actor is one of:
 | `migration` | A migration that changes rows |
 | `operator: <reason>` | A fix made by hand |
 
-A sign-out is recorded whenever a Device or Website session ends: signed
-out, revoked because a used refresh token came back, or removed by the
-clean-up once it expired. A failed sign-in is recorded only against a real User: a wrong password for
-their sign-in address, or a passkey of theirs that didn't verify.
+A sign-out is recorded whenever a Device or Website session ends: when it is
+signed out, revoked because a used refresh token came back, removed by the
+clean-up once it expired, or deleted with its User when a sign-up replaces
+them or the clean-up removes an unverified one.
+
+A failed sign-in is recorded only against a real User: a wrong password for
+their sign-in address, or a passkey of theirs that didn't verify. An attempt
+the rate limiter refuses is not recorded: it is turned away before any
+password or passkey is checked, so it says nothing about a User.
 
 Entries are kept in month partitions in the `audit` schema, which the hourly
-clean-up adds three months ahead and drops once they are 12 months old. Only
+clean-up adds three months ahead and drops once every entry in them is over
+12 months old, so entries are kept between 12 and 13 months. Only
 `posthouse_audit_prune` can drop them; the server's role, `posthouse_server`,
 can only add and read entries.
 

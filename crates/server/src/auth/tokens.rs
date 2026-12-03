@@ -87,9 +87,9 @@ impl NewDevice {
     }
 
     /// Creates the Device `device_id`, signed in as the User, issues its
-    /// first pair, and records the sign-in, all on the connection's
-    /// transaction. The Device's ID is chosen first, so the User can act
-    /// through it before it exists.
+    /// first pair, and records the sign-in, all in the transaction. The
+    /// Device's ID is chosen first, so the User can act through it before it
+    /// exists.
     pub(crate) async fn sign_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -179,12 +179,16 @@ pub(crate) async fn mark_seen(
     Ok(())
 }
 
-/// Revokes a Device. Its tokens go with it.
-async fn revoke(conn: impl Executor<'_, Database = Postgres>, device_id: Uuid) -> sqlx::Result<()> {
-    sqlx::query!("DELETE FROM devices WHERE id = $1", device_id)
+/// Revokes a Device. Its tokens go with it. Whether it was still there to
+/// revoke.
+async fn revoke(
+    conn: impl Executor<'_, Database = Postgres>,
+    device_id: Uuid,
+) -> sqlx::Result<bool> {
+    let revoked = sqlx::query!("DELETE FROM devices WHERE id = $1", device_id)
         .execute(conn)
         .await?;
-    Ok(())
+    Ok(revoked.rows_affected() > 0)
 }
 
 /// Revokes the Device that sent the request.
@@ -196,14 +200,11 @@ pub async fn sign_out(
     let (user_id, via) = (signed_in.user_id, Via::Device(signed_in.device_id));
     let actor = Actor::User { user_id, via };
     let mut tx = audit::begin(&state.db, &actor, Some(&caller)).await?;
-    revoke(&mut *tx, signed_in.device_id).await?;
-    audit::record(
-        &mut tx,
-        &actor,
-        Some(&caller),
-        Event::SignOut { user_id, via },
-    )
-    .await?;
+    // Another request may have signed it out first, and recorded that.
+    if revoke(&mut *tx, signed_in.device_id).await? {
+        let event = Event::SignOut { user_id, via };
+        audit::record(&mut tx, &actor, Some(&caller), event).await?;
+    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

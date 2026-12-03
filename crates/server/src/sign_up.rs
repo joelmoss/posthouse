@@ -183,6 +183,7 @@ async fn replace(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<()> {
         delete_workspace(conn, workspace_id).await?;
     }
     // Their Devices, passkeys and Website sessions go with them.
+    audit::sign_out_everywhere(conn, &[user_id]).await?;
     sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
         .execute(&mut *conn)
         .await?;
@@ -236,13 +237,18 @@ async fn delete_if_unverified(db: &PgPool, workspace_id: Uuid) -> sqlx::Result<(
     .fetch_all(&mut *tx)
     .await?;
     delete_workspace(&mut tx, workspace_id).await?;
-    sqlx::query!(
-        "DELETE FROM users u WHERE u.id = ANY($1)
-         AND NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.user_id = u.id)",
+    let leaving = sqlx::query_scalar!(
+        "SELECT u.id FROM users u WHERE u.id = ANY($1)
+         AND NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.user_id = u.id)
+         FOR UPDATE",
         &members
     )
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    audit::sign_out_everywhere(&mut tx, &leaving).await?;
+    sqlx::query!("DELETE FROM users WHERE id = ANY($1)", &leaving)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await
 }
 

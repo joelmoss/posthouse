@@ -129,11 +129,13 @@ pub async fn every_hour(state: AppState) {
     let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
     loop {
         interval.tick().await;
-        if let Err(error) = run(&state.db).await {
-            tracing::error!("clean-up failed: {error}");
-        }
+        // First, since every audited write, the clean-up's included, needs
+        // its month's partition.
         if let Err(error) = audit::keep_months(&state.audit_db).await {
             tracing::error!("keeping the audit trail's months failed: {error}");
+        }
+        if let Err(error) = run(&state.db).await {
+            tracing::error!("clean-up failed: {error}");
         }
         state.limiter.prune();
     }
