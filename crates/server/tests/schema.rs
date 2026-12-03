@@ -3,7 +3,26 @@
 
 use posthouse_server::db::MIGRATOR;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
+
+/// The test's database, with every connection acting as an operator, as a
+/// fix made by hand would. These tests check the database's own rules, and
+/// never run the server, which has to name who is acting itself.
+async fn acting(db: PgPool) -> PgPool {
+    PgPoolOptions::new()
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET posthouse.actor = 'operator: schema test'")
+                    .execute(conn)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .connect_with((*db.connect_options()).clone())
+        .await
+        .unwrap()
+}
 
 /// What a statement the database refused was refused for.
 #[derive(Debug, PartialEq)]
@@ -85,6 +104,7 @@ async fn try_address(
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_address_cannot_deliver_into_a_mailbox_in_another_workspace(db: PgPool) {
+    let db = acting(db).await;
     let home = workspace(&db).await;
     let away = workspace(&db).await;
     let domain = domain(&db, home, "example.com").await;
@@ -97,6 +117,7 @@ async fn an_address_cannot_deliver_into_a_mailbox_in_another_workspace(db: PgPoo
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn several_workspaces_can_hold_a_domain_while_it_is_unverified(db: PgPool) {
+    let db = acting(db).await;
     let first = workspace(&db).await;
     let second = workspace(&db).await;
 
@@ -110,6 +131,7 @@ async fn several_workspaces_can_hold_a_domain_while_it_is_unverified(db: PgPool)
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn only_one_workspace_can_hold_a_domain_past_unverified(db: PgPool) {
+    let db = acting(db).await;
     let first = workspace(&db).await;
     let second = workspace(&db).await;
     try_domain(&db, first, "example.com", "verified")
@@ -123,6 +145,7 @@ async fn only_one_workspace_can_hold_a_domain_past_unverified(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_domain_stage_must_be_one_of_the_four(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
 
     let result = try_domain(&db, workspace, "example.com", "live").await;
@@ -132,6 +155,7 @@ async fn a_domain_stage_must_be_one_of_the_four(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_domain_name_is_stored_lowercased(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
 
     let result = try_domain(&db, workspace, "Example.com", "unverified").await;
@@ -141,6 +165,7 @@ async fn a_domain_name_is_stored_lowercased(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_workspace_holds_each_domain_once(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     try_domain(&db, workspace, "example.com", "unverified")
         .await
@@ -153,6 +178,7 @@ async fn a_workspace_holds_each_domain_once(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_mailbox_has_at_most_one_primary_address(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let domain = domain(&db, workspace, "example.com").await;
     let mailbox = mailbox(&db, workspace).await;
@@ -170,6 +196,7 @@ async fn a_mailbox_has_at_most_one_primary_address(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_address_exists_once_at_its_domain(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let domain = domain(&db, workspace, "example.com").await;
     let first = mailbox(&db, workspace).await;
@@ -185,6 +212,7 @@ async fn an_address_exists_once_at_its_domain(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_address_is_stored_lowercased(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let domain = domain(&db, workspace, "example.com").await;
     let mailbox = mailbox(&db, workspace).await;
@@ -237,6 +265,7 @@ async fn count(db: &PgPool, sql: &'static str) -> i64 {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_sign_in_address_belongs_to_one_user(db: PgPool) {
+    let db = acting(db).await;
     user(&db, "joel@example.net").await;
 
     let result = try_user(&db, "joel@example.net").await;
@@ -246,6 +275,7 @@ async fn a_sign_in_address_belongs_to_one_user(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_sign_in_address_is_stored_lowercased(db: PgPool) {
+    let db = acting(db).await;
     let result = try_user(&db, "Joel@example.net").await;
 
     assert_eq!(refusal(result), Refused::Check);
@@ -253,6 +283,7 @@ async fn a_sign_in_address_is_stored_lowercased(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_user_opens_mailboxes_only_in_workspaces_they_joined(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     let user = user(&db, "joel@example.net").await;
@@ -264,6 +295,7 @@ async fn a_user_opens_mailboxes_only_in_workspaces_they_joined(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn leaving_a_workspace_removes_access_to_its_mailboxes(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     let user = user(&db, "joel@example.net").await;
@@ -283,6 +315,7 @@ async fn leaving_a_workspace_removes_access_to_its_mailboxes(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_user_still_in_a_workspace_cannot_be_deleted(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let user = user(&db, "joel@example.net").await;
     join(&db, workspace, user).await;
@@ -297,6 +330,7 @@ async fn a_user_still_in_a_workspace_cannot_be_deleted(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn deleting_a_user_signs_out_their_devices_and_website_sessions(db: PgPool) {
+    let db = acting(db).await;
     let user = user(&db, "joel@example.net").await;
     let device: Uuid = sqlx::query_scalar(
         "INSERT INTO devices (user_id, name, platform) VALUES ($1, 'MacBook', 'mac') RETURNING id",
@@ -335,6 +369,7 @@ async fn deleting_a_user_signs_out_their_devices_and_website_sessions(db: PgPool
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn revoking_a_device_ends_its_tokens(db: PgPool) {
+    let db = acting(db).await;
     let user = user(&db, "joel@example.net").await;
     let device: Uuid = sqlx::query_scalar(
         "INSERT INTO devices (user_id, name, platform) VALUES ($1, 'iPhone', 'ios') RETURNING id",
@@ -434,6 +469,7 @@ async fn try_put_label(
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn two_mailboxes_can_use_the_same_id(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let first = mailbox(&db, workspace).await;
     let second = mailbox(&db, workspace).await;
@@ -445,6 +481,7 @@ async fn two_mailboxes_can_use_the_same_id(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn label_names_are_unique_in_a_mailbox_ignoring_case(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     try_label(&db, mailbox, Uuid::now_v7(), "Receipts", None)
@@ -458,6 +495,7 @@ async fn label_names_are_unique_in_a_mailbox_ignoring_case(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_mailbox_has_one_label_for_each_system_role(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     try_label(&db, mailbox, Uuid::now_v7(), "Inbox", Some("inbox"))
@@ -471,6 +509,7 @@ async fn a_mailbox_has_one_label_for_each_system_role(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_label_role_is_one_of_the_system_labels(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
 
@@ -481,6 +520,7 @@ async fn a_label_role_is_one_of_the_system_labels(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_message_cannot_carry_a_label_from_another_mailbox(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let home = mailbox(&db, workspace).await;
     let away = mailbox(&db, workspace).await;
@@ -496,6 +536,7 @@ async fn a_message_cannot_carry_a_label_from_another_mailbox(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_message_cannot_join_a_thread_in_another_mailbox(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let home = mailbox(&db, workspace).await;
     let away = mailbox(&db, workspace).await;
@@ -508,6 +549,7 @@ async fn a_message_cannot_join_a_thread_in_another_mailbox(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_exact_copy_of_a_message_is_stored_once(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     let thread = thread(&db, mailbox).await;
@@ -522,6 +564,7 @@ async fn an_exact_copy_of_a_message_is_stored_once(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_copy_that_differs_is_kept_even_with_the_same_message_id(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     let thread = thread(&db, mailbox).await;
@@ -542,6 +585,7 @@ async fn a_copy_that_differs_is_kept_even_with_the_same_message_id(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn messages_without_a_message_id_are_never_merged(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     let thread = thread(&db, mailbox).await;
@@ -556,6 +600,7 @@ async fn messages_without_a_message_id_are_never_merged(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn deleting_a_mailbox_deletes_everything_in_it(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     let thread = thread(&db, mailbox).await;
@@ -595,6 +640,7 @@ async fn deleting_a_mailbox_deletes_everything_in_it(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_workspace_with_mailboxes_cannot_be_deleted(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     mailbox(&db, workspace).await;
 
@@ -608,6 +654,7 @@ async fn a_workspace_with_mailboxes_cannot_be_deleted(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_mailbox_that_addresses_deliver_into_cannot_be_deleted(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let domain = domain(&db, workspace, "example.com").await;
     let mailbox = mailbox(&db, workspace).await;
@@ -634,6 +681,7 @@ fn huge_message_id() -> String {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_message_with_a_huge_message_id_is_stored(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     let thread = thread(&db, mailbox).await;
@@ -645,6 +693,7 @@ async fn a_message_with_a_huge_message_id_is_stored(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_exact_copy_with_a_huge_message_id_is_stored_once(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     let thread = thread(&db, mailbox).await;
@@ -660,6 +709,7 @@ async fn an_exact_copy_with_a_huge_message_id_is_stored_once(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_label_name_is_at_most_255_characters(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
     try_label(&db, mailbox, Uuid::now_v7(), &"é".repeat(255), None)
@@ -673,6 +723,7 @@ async fn a_label_name_is_at_most_255_characters(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_domain_name_is_at_most_253_characters(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let name = format!("{}.com", "a".repeat(250));
 
@@ -683,6 +734,7 @@ async fn a_domain_name_is_at_most_253_characters(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn the_part_of_an_address_before_the_at_is_at_most_64_characters(db: PgPool) {
+    let db = acting(db).await;
     let workspace = workspace(&db).await;
     let domain = domain(&db, workspace, "example.com").await;
     let mailbox = mailbox(&db, workspace).await;
@@ -694,6 +746,7 @@ async fn the_part_of_an_address_before_the_at_is_at_most_64_characters(db: PgPoo
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_sign_in_address_is_at_most_254_characters(db: PgPool) {
+    let db = acting(db).await;
     let address = format!("joel@{}.com", "a".repeat(246));
 
     let result = try_user(&db, &address).await;
@@ -706,6 +759,7 @@ async fn a_sign_in_address_is_at_most_254_characters(db: PgPool) {
 /// them in an upgrade and quietly corrupt the indexes.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn text_rules_come_from_postgres_not_the_operating_system(db: PgPool) {
+    let db = acting(db).await;
     let (provider, locale): (String, Option<String>) = sqlx::query_as(
         "SELECT datlocprovider::text, datlocale FROM pg_database WHERE datname = current_database()",
     )

@@ -1,14 +1,17 @@
 //! Mailbox data for the sync tests, written as the ingest worker and Actions
 //! will: each change through a `MailboxWrite`, so it takes the next version.
 
+use posthouse_server::audit::Actor;
 use posthouse_server::mailbox::MailboxWrite;
 use sqlx::PgPool;
+
+use super::setup;
 use uuid::Uuid;
 
 pub async fn workspace(db: &PgPool, name: &str) -> Uuid {
     sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ($1) RETURNING id")
         .bind(name)
-        .fetch_one(db)
+        .fetch_one(&mut setup(db).await)
         .await
         .unwrap()
 }
@@ -17,7 +20,7 @@ pub async fn member(db: &PgPool, workspace: Uuid, user: Uuid) {
     sqlx::query("INSERT INTO workspace_members (workspace_id, user_id) VALUES ($1, $2)")
         .bind(workspace)
         .bind(user)
-        .execute(db)
+        .execute(&mut setup(db).await)
         .await
         .unwrap();
 }
@@ -25,7 +28,7 @@ pub async fn member(db: &PgPool, workspace: Uuid, user: Uuid) {
 pub async fn mailbox(db: &PgPool, workspace: Uuid) -> Uuid {
     sqlx::query_scalar("INSERT INTO mailboxes (workspace_id) VALUES ($1) RETURNING id")
         .bind(workspace)
-        .fetch_one(db)
+        .fetch_one(&mut setup(db).await)
         .await
         .unwrap()
 }
@@ -37,7 +40,7 @@ pub async fn give_access(db: &PgPool, workspace: Uuid, mailbox: Uuid, user: Uuid
     .bind(workspace)
     .bind(mailbox)
     .bind(user)
-    .execute(db)
+    .execute(&mut setup(db).await)
     .await
     .unwrap();
 }
@@ -56,7 +59,7 @@ pub async fn primary_address(db: &PgPool, workspace: Uuid, mailbox: Uuid, addres
     .bind(mailbox)
     .bind(domain)
     .bind(local_part)
-    .execute(db)
+    .execute(&mut setup(db).await)
     .await
     .unwrap();
 }
@@ -71,7 +74,10 @@ pub async fn own_mailbox(db: &PgPool, user: Uuid) -> Uuid {
 }
 
 pub async fn begin(db: &PgPool, mailbox: Uuid) -> MailboxWrite {
-    MailboxWrite::begin(db, mailbox).await.unwrap().unwrap()
+    MailboxWrite::begin(db, mailbox, &Actor::Operator("test setup".into()))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 pub async fn label(db: &PgPool, mailbox: Uuid, name: &str, role: Option<&str>) -> Uuid {

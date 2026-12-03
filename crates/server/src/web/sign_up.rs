@@ -7,10 +7,12 @@ use axum::http::StatusCode;
 use axum::http::header::SET_COOKIE;
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use super::session::{self, WebSession};
 use super::{AddPasskeyPage, PageError, render};
-use crate::auth::limits::{ClientIp, Key};
+use crate::audit::{self, Actor, Caller};
+use crate::auth::limits::Key;
 use crate::auth::password::hash_password;
 use crate::sign_up::{self, Refused, WantedAddress};
 use crate::state::AppState;
@@ -36,11 +38,11 @@ pub struct SignUp {
 /// Signs someone up, and signs them in on this browser.
 pub async fn submit(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
+    caller: Caller,
     earlier: Option<WebSession>,
     Form(form): Form<SignUp>,
 ) -> Result<Response, PageError> {
-    match state.limiter.attempt(&[Key::sign_up(ip)]) {
+    match state.limiter.attempt(&[Key::sign_up(caller.ip)]) {
         Ok(attempt) => attempt.keep(),
         Err(_) => {
             return Err(PageError::new(
@@ -64,7 +66,8 @@ pub async fn submit(
     };
 
     let password_hash = hash_password(&form.password).await;
-    let mut tx = state.db.begin().await?;
+    let actor = Actor::SignUp(caller.ip);
+    let mut tx = audit::begin(&state.db, &actor, Some(&caller)).await?;
     let user_id = match sign_up::sign_up(&mut tx, &address, &password_hash).await? {
         Ok(user_id) => user_id,
         Err(Refused::DomainTaken) => {
@@ -78,7 +81,7 @@ pub async fn submit(
             return Ok((StatusCode::CONFLICT, render(&page)).into_response());
         }
     };
-    let cookie = session::start_in(&mut tx, user_id, earlier).await?;
+    let cookie = session::start(&mut tx, &actor, &caller, Uuid::now_v7(), user_id, earlier).await?;
     tx.commit().await?;
     Ok(([(SET_COOKIE, cookie)], Redirect::to("/sign-up/passkey")).into_response())
 }

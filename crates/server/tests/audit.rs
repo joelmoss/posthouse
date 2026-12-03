@@ -1,0 +1,452 @@
+//! The audit trail (docs/build-plan.md, step 5): what the triggers record,
+//! who may touch the entries, the month partitions, and each place the
+//! server names who is acting or records an event itself.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::web::{sign_up, submit};
+use common::*;
+use posthouse_server::audit::{self, Actor};
+use posthouse_server::cleanup;
+use posthouse_server::db::MIGRATOR;
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, PgPool};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+/// The tables with no audit trigger, and why. Any other table without one
+/// fails `every_table_is_audited_or_exempt`.
+const EXEMPT: &[(&str, &str)] = &[
+    ("_sqlx_migrations", "sqlx's record of the migrations run"),
+    ("audit_entries", "the trail itself"),
+    ("auth_challenges", "short-lived: half of a passkey ceremony"),
+    (
+        "access_tokens",
+        "short-lived: sign-in and sign-out are recorded instead",
+    ),
+    (
+        "refresh_tokens",
+        "short-lived: sign-in and sign-out are recorded instead",
+    ),
+    (
+        "web_sessions",
+        "short-lived: sign-in and sign-out are recorded instead",
+    ),
+    ("threads", "mail: the change log covers it"),
+    ("labels", "mail: the change log covers it"),
+    ("messages", "mail: the change log covers it"),
+    ("message_labels", "mail: the change log covers it"),
+    ("deletion_markers", "mail: they are the record of deletions"),
+];
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn every_table_is_audited_or_exempt(db: PgPool) {
+    let tables: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT c.relname::text, EXISTS (
+             SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND t.tgname = 'audit'
+             AND t.tgfoid = 'audit_row'::regproc
+         )
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let exempt: BTreeSet<&str> = EXEMPT.iter().map(|(table, _)| *table).collect();
+    for (table, audited) in &tables {
+        assert!(
+            audited ^ exempt.contains(table.as_str()),
+            "{table} needs an audit trigger, or a reason on the exempt list (and not both)"
+        );
+    }
+    let all: BTreeSet<&str> = tables.iter().map(|(table, _)| table.as_str()).collect();
+    for table in exempt {
+        assert!(all.contains(table), "{table} is exempt but doesn't exist");
+    }
+}
+
+/// The changes to rows of the table.
+async fn entries(db: &PgPool, table: &str) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(e) - 'id' - 'at' FROM audit_entries e
+         WHERE table_name = $1 AND action IN ('create', 'update', 'delete')
+         ORDER BY at, id",
+    )
+    .bind(table)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+async fn events(db: &PgPool, action: &str) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(e) - 'id' - 'at' FROM audit_entries e
+         WHERE action = $1 ORDER BY at, id",
+    )
+    .bind(action)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_write_with_no_actor_is_refused(db: PgPool) {
+    let error = sqlx::query("INSERT INTO workspaces (name) VALUES ('example.com')")
+        .execute(&db)
+        .await
+        .expect_err("written without an actor");
+    assert!(error.to_string().contains("no actor"), "{error}");
+
+    // Nor is an actor kept past its transaction.
+    let mut tx = audit::begin(&db, &Actor::Operator("a fix".into()), None)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut conn = db.acquire().await.unwrap();
+    sqlx::query("INSERT INTO workspaces (name) VALUES ('example.com')")
+        .execute(&mut *conn)
+        .await
+        .expect_err("written with an earlier transaction's actor");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_actor_in_no_known_form_is_refused(db: PgPool) {
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SET LOCAL posthouse.actor = 'somebody'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let error = sqlx::query("INSERT INTO workspaces (name) VALUES ('example.com')")
+        .execute(&mut *tx)
+        .await
+        .expect_err("written by an unknown kind of actor");
+    assert!(
+        error.as_database_error().unwrap().is_check_violation(),
+        "{error}"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_change_records_who_made_it_and_the_changed_columns(db: PgPool) {
+    let caller = audit::Caller {
+        ip: "203.0.113.7".parse().unwrap(),
+        user_agent: Some("Safari".into()),
+    };
+    let actor = Actor::Operator("testing".into());
+    let mut tx = audit::begin(&db, &actor, Some(&caller)).await.unwrap();
+    let user: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (sign_in_address, password_hash) VALUES ('a@example.com', 'hash')
+         RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE users SET name = 'Joel', password_hash = 'new hash' WHERE id = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Changes nothing, so records nothing.
+    sqlx::query("UPDATE users SET name = 'Joel' WHERE id = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let entries = entries(&db, "users").await;
+    assert_eq!(entries.len(), 3, "{entries:#?}");
+    let (created, updated, deleted) = (&entries[0], &entries[1], &entries[2]);
+    assert_eq!(created["actor"], "operator: testing");
+    assert_eq!(created["action"], "create");
+    assert_eq!(created["user_id"], json!(user));
+    assert_eq!(created["row_id"], json!(user.to_string()));
+    assert_eq!(created["ip"], "203.0.113.7");
+    assert_eq!(created["user_agent"], "Safari");
+    assert_eq!(created["before"], Value::Null);
+    assert_eq!(created["after"]["sign_in_address"], "a@example.com");
+    assert_eq!(created["after"]["password_hash"], "[secret]");
+    assert_eq!(updated["action"], "update");
+    assert_eq!(
+        updated["before"],
+        json!({ "name": null, "password_hash": "[secret]" })
+    );
+    assert_eq!(
+        updated["after"],
+        json!({ "name": "Joel", "password_hash": "[secret]" })
+    );
+    assert_eq!(deleted["action"], "delete");
+    assert_eq!(deleted["before"]["name"], "Joel");
+    assert_eq!(deleted["after"], Value::Null);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_change_to_bookkeeping_columns_alone_records_nothing(db: PgPool) {
+    let (app, _, token) = signed_in_user(&db).await;
+    let before = entries(&db, "devices").await.len();
+    let actor = Actor::Operator("testing".into());
+    let mut tx = audit::begin(&db, &actor, None).await.unwrap();
+    sqlx::query("UPDATE devices SET last_seen_at = now() - interval '1 day'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // The request marks the Device as seen again.
+    let me = get_signed_in(&app, "/v1/me", &token).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert_eq!(entries(&db, "devices").await.len(), before);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_two_column_key_is_recorded_in_order(db: PgPool) {
+    let user = user(&db, ADDRESS, None).await;
+    let workspace = mail::workspace(&db, "Moss household").await;
+    mail::member(&db, workspace, user).await;
+    let entry = &entries(&db, "workspace_members").await[0];
+    assert_eq!(entry["row_id"], format!("{workspace},{user}"));
+    assert_eq!(entry["workspace_id"], json!(workspace));
+    assert_eq!(entry["user_id"], json!(user));
+}
+
+/// Runs `sql` as `role`, in a transaction that is then undone.
+async fn as_role(db: &PgPool, role: &str, sql: &str) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(sql.to_owned()))
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_server_s_role_can_only_add_and_read_entries(db: PgPool) {
+    let add = "INSERT INTO audit_entries (actor, action) VALUES ('clean-up', 'sign_out')";
+    as_role(&db, "posthouse_server", add).await.unwrap();
+    as_role(&db, "posthouse_server", "SELECT * FROM audit_entries")
+        .await
+        .unwrap();
+    let partition: String = sqlx::query_scalar(
+        "SELECT 'audit.' || c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+         WHERE i.inhparent = 'audit_entries'::regclass LIMIT 1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    for sql in [
+        "UPDATE audit_entries SET actor = 'clean-up'".to_owned(),
+        "DELETE FROM audit_entries".to_owned(),
+        "TRUNCATE audit_entries".to_owned(),
+        format!("DELETE FROM {partition}"),
+        format!("DROP TABLE {partition}"),
+        "SELECT audit_drop_months(current_date + 1000)".to_owned(),
+    ] {
+        as_role(&db, "posthouse_server", &sql)
+            .await
+            .expect_err(&format!("the server's role could {sql}"));
+    }
+}
+
+async fn months(db: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+         WHERE i.inhparent = 'audit_entries'::regclass ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn months_are_added_ahead_and_dropped_after_12_months(db: PgPool) {
+    let prune = |sql: &'static str| as_role_kept(&db, "posthouse_audit_prune", sql);
+    prune("SELECT audit_add_months('2025-01-15')").await;
+    let added = months(&db).await;
+    for month in ["2025_01", "2025_02", "2025_03", "2025_04"] {
+        assert!(added.contains(&format!("entries_{month}")), "{added:?}");
+    }
+
+    // On 1 February 2026, January 2025's entries are all over 12 months old;
+    // February's aren't yet.
+    prune("SELECT audit_drop_months('2026-02-01')").await;
+    let kept = months(&db).await;
+    assert!(!kept.contains(&"entries_2025_01".to_owned()), "{kept:?}");
+    assert!(kept.contains(&"entries_2025_02".to_owned()), "{kept:?}");
+}
+
+/// Runs `sql` as `role`, and keeps what it did.
+async fn as_role_kept(db: &PgPool, role: &str, sql: &str) {
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(sql.to_owned()))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn keeping_months_adds_this_month_and_the_three_after(db: PgPool) {
+    sqlx::query(
+        "DO $$ DECLARE t text; BEGIN
+             FOR t IN SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+                      WHERE i.inhparent = 'audit_entries'::regclass LOOP
+                 EXECUTE format('DROP TABLE audit.%I', t);
+             END LOOP;
+         END $$",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    audit::keep_months(&db).await.unwrap();
+
+    let expected: Vec<String> = sqlx::query_scalar(
+        "SELECT 'entries_' || to_char(date_trunc('month', current_date) + make_interval(months => m), 'YYYY_MM')
+         FROM generate_series(0, 3) m ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(months(&db).await, expected);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn entries_outlive_what_they_are_about(db: PgPool) {
+    let user = user(&db, ADDRESS, None).await;
+    let mut tx = audit::begin(&db, &Actor::Operator("testing".into()), None)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entries WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(kept, 2);
+}
+
+// Each place the server acts or records an event.
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_sign_up_is_recorded_as_one_with_its_ip(db: PgPool) {
+    let app = app(db.clone());
+    sign_up(&app, "joel@example.com", PASSWORD).await;
+    let workspace = &entries(&db, "workspaces").await[0];
+    assert_eq!(workspace["actor"], "sign-up: 203.0.113.7");
+    assert_eq!(workspace["ip"], "203.0.113.7");
+    let sign_in = &events(&db, "sign_in").await[0];
+    assert_eq!(sign_in["actor"], "sign-up: 203.0.113.7");
+    assert_eq!(sign_in["table_name"], "web_sessions");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn signing_in_and_out_in_the_app_is_recorded(db: PgPool) {
+    let (app, user, token) = signed_in_user(&db).await;
+    let device = &entries(&db, "devices").await[0];
+    let device_id = device["row_id"].as_str().unwrap().to_owned();
+    let actor = format!("user:{user} device:{device_id}");
+    assert_eq!(device["actor"], actor);
+    let sign_in = &events(&db, "sign_in").await[0];
+    assert_eq!(sign_in["actor"], actor);
+    assert_eq!(sign_in["row_id"], device_id);
+
+    let out = post_signed_in(&app, "/v1/auth/sign-out", &token).await;
+    assert_eq!(out.status, StatusCode::NO_CONTENT);
+    let sign_out = &events(&db, "sign_out").await[0];
+    assert_eq!(sign_out["actor"], actor);
+    let revoked = entries(&db, "devices").await;
+    assert_eq!(revoked.last().unwrap()["action"], "delete");
+    assert_eq!(revoked.last().unwrap()["actor"], actor);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_failed_sign_in_is_recorded_only_for_a_real_user(db: PgPool) {
+    let user = user(&db, ADDRESS, Some(PASSWORD)).await;
+    let app = app(db.clone());
+    for address in [ADDRESS, "stranger@example.org"] {
+        let response = post(
+            &app,
+            "/v1/auth/password",
+            json!({ "sign_in_address": address, "password": "wrong password!", "device": device() }),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    }
+    let failed = events(&db, "sign_in_failed").await;
+    assert_eq!(failed.len(), 1, "{failed:#?}");
+    assert_eq!(failed[0]["user_id"], json!(user));
+    assert_eq!(failed[0]["actor"], "sign-in: 203.0.113.7");
+    let strangers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entries WHERE to_jsonb(audit_entries)::text LIKE '%stranger%'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(strangers, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn signing_in_and_out_on_the_website_is_recorded(db: PgPool) {
+    let user = user(&db, ADDRESS, Some(PASSWORD)).await;
+    let app = app(db.clone());
+    let page = submit(
+        &app,
+        "/sign-in",
+        &[("address", ADDRESS), ("password", PASSWORD)],
+        None,
+    )
+    .await;
+    let session = page.session().expect("a session");
+    let sign_in = &events(&db, "sign_in").await[0];
+    let session_id = sign_in["row_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        sign_in["actor"],
+        format!("user:{user} web-session:{session_id}")
+    );
+    assert_eq!(sign_in["table_name"], "web_sessions");
+
+    let page = submit(&app, "/sign-out", &[], Some(&session)).await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    let sign_out = &events(&db, "sign_out").await[0];
+    assert_eq!(sign_out["row_id"], session_id);
+    assert_eq!(sign_out["user_id"], json!(user));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_clean_up_acts_as_itself(db: PgPool) {
+    user(&db, ADDRESS, Some(PASSWORD)).await;
+    let app = app(db.clone());
+    sign_in_with_password(&app).await;
+    let mut tx = audit::begin(&db, &Actor::Operator("testing".into()), None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE refresh_tokens SET expires_at = now() - interval '1 second'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    cleanup::run(&db).await.unwrap();
+
+    let removed = entries(&db, "devices").await;
+    assert_eq!(removed.last().unwrap()["action"], "delete");
+    assert_eq!(removed.last().unwrap()["actor"], "clean-up");
+}

@@ -8,10 +8,11 @@ use axum::http::StatusCode;
 use axum::http::header::SET_COOKIE;
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use super::session::{self, WebSession};
 use super::{PageError, render};
-use crate::auth::limits::ClientIp;
+use crate::audit::{Actor, Caller, Via};
 use crate::auth::password;
 use crate::problem::SignInRefusal;
 use crate::state::AppState;
@@ -36,11 +37,11 @@ pub struct PasswordSignIn {
 /// Signs in with the sign-in address and password.
 pub async fn with_password(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
+    caller: Caller,
     earlier: Option<WebSession>,
     Form(form): Form<PasswordSignIn>,
 ) -> Result<Response, PageError> {
-    let user_id = match password::check(&state, ip, &form.address, &form.password).await {
+    let user_id = match password::check(&state, &caller, &form.address, &form.password).await {
         Ok(user_id) => user_id,
         Err(problem) => {
             let (status, error) = match problem.sign_in_refusal() {
@@ -65,6 +66,13 @@ pub async fn with_password(
             return Ok((status, render(&page)).into_response());
         }
     };
-    let cookie = session::start(&state.db, user_id, earlier).await?;
+    let session_id = Uuid::now_v7();
+    let actor = Actor::User {
+        user_id,
+        via: Via::WebSession(session_id),
+    };
+    let mut tx = state.db.begin().await?;
+    let cookie = session::start(&mut tx, &actor, &caller, session_id, user_id, earlier).await?;
+    tx.commit().await?;
     Ok(([(SET_COOKIE, cookie)], Redirect::to("/")).into_response())
 }

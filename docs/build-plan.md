@@ -221,7 +221,12 @@ payment, the iPhone app, search, import, actions such as archive and labels.
     archiving and alerts in place (see
     [Servers and running it](#servers-and-running-it)). Postgres is created with
     its `builtin` locale (`C.UTF-8`), as locally, so operating system upgrades
-    can't change how text sorts under the indexes.
+    can't change how text sorts under the indexes. The database roles follow
+    step 5: the deploy migrates as an admin role, since the audit migration
+    creates roles and hands the audit table to `posthouse_audit_prune`; the
+    server signs in as a member of `posthouse_server`, with the rights it
+    needs on every other table; and `posthouse_audit_prune` gets a login,
+    whose address the server reads from `POSTHOUSE_AUDIT_DATABASE_URL`.
 
 **Done when**
 

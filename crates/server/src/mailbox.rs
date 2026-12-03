@@ -1,6 +1,8 @@
 //! Mailboxes and their versions (docs/specs/sync-protocol.md, section 4).
 
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+
+use crate::audit::{self, Actor};
 use std::ops::{Deref, DerefMut};
 use uuid::Uuid;
 
@@ -22,10 +24,10 @@ pub struct MailboxWrite {
 }
 
 impl MailboxWrite {
-    /// Begins a write to the Mailbox, or returns `None` if there is no such
-    /// Mailbox. Waits while another write to the same Mailbox is open.
-    pub async fn begin(db: &PgPool, mailbox_id: Uuid) -> sqlx::Result<Option<Self>> {
-        let mut tx = db.begin().await?;
+    /// Begins a write to the Mailbox by `actor`, or returns `None` if there is
+    /// no such Mailbox. Waits while another write to the same Mailbox is open.
+    pub async fn begin(db: &PgPool, mailbox_id: Uuid, actor: &Actor) -> sqlx::Result<Option<Self>> {
+        let mut tx = audit::begin(db, actor, None).await?;
         let version = sqlx::query_scalar!(
             "UPDATE mailboxes SET version = version + 1 WHERE id = $1 RETURNING version",
             mailbox_id

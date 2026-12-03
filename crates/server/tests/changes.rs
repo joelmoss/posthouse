@@ -129,7 +129,7 @@ async fn a_device_too_far_behind_or_ahead_must_resync(db: PgPool) {
     }
     // Deletion markers up to version 2 have been cleaned out.
     sqlx::query("UPDATE mailboxes SET pruned_through = 2")
-        .execute(&db)
+        .execute(&mut setup(&db).await)
         .await
         .unwrap();
 
@@ -218,7 +218,7 @@ async fn a_device_paging_through_a_restored_mailbox_must_resync(db: PgPool) {
     // Restored from a backup taken before the last write.
     sqlx::query("UPDATE mailboxes SET version = 1 WHERE id = $1")
         .bind(mailbox)
-        .execute(&db)
+        .execute(&mut setup(&db).await)
         .await
         .unwrap();
 

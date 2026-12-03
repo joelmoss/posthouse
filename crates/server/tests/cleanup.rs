@@ -161,7 +161,7 @@ async fn age(db: &PgPool, domain: &str, days: i32) {
     )
     .bind(domain)
     .bind(days)
-    .execute(db)
+    .execute(&mut setup(db).await)
     .await
     .unwrap();
 }
@@ -177,7 +177,7 @@ async fn a_sign_up_whose_domain_is_unverified_after_14_days_is_deleted(db: PgPoo
     age(&db, "proven.example", 15).await;
     // Step 6 proves ownership; until it exists, the test does.
     sqlx::query("UPDATE domains SET stage = 'verified' WHERE name = 'proven.example'")
-        .execute(&db)
+        .execute(&mut setup(&db).await)
         .await
         .unwrap();
 
@@ -212,7 +212,7 @@ async fn expired_website_sessions_are_removed(db: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_old_workspace_with_no_domain_is_kept(db: PgPool) {
     sqlx::query("INSERT INTO workspaces (name, created_at) VALUES ('No domain', now() - interval '15 days')")
-        .execute(&db)
+        .execute(&mut setup(&db).await)
         .await
         .unwrap();
 

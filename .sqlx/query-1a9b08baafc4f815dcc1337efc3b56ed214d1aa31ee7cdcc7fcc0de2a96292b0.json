@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT audit_add_months(current_date), audit_drop_months(current_date)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "audit_add_months",
+        "type_info": "Void",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "audit_drop_months",
+        "type_info": "Void",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "1a9b08baafc4f815dcc1337efc3b56ed214d1aa31ee7cdcc7fcc0de2a96292b0"
+}
