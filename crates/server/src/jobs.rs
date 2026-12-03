@@ -34,6 +34,16 @@ pub struct Job {
     pub attempts: i32,
 }
 
+impl Job {
+    /// Who the job acts as, in the audit trail.
+    pub fn actor(&self) -> Actor {
+        Actor::Job {
+            kind: self.kind.clone(),
+            id: self.id,
+        }
+    }
+}
+
 /// A job to queue.
 #[derive(Clone, Debug)]
 pub struct NewJob {
@@ -117,8 +127,10 @@ impl Kinds {
 /// How many failed tries make a job dead.
 pub const MAX_ATTEMPTS: i32 = 8;
 
-/// The longest a failed job waits to run again: an hour. The first wait is
-/// a minute, and each one after that is twice the last.
+/// How long a job waits to run again after its first failure: a minute.
+/// Each wait after that is twice the last, up to an hour.
+const FIRST_WAIT_SECS: i32 = 60;
+/// The longest wait: an hour.
 const LONGEST_WAIT_SECS: i32 = 60 * 60;
 
 /// How long dead jobs are kept, for someone to see why they failed.
@@ -168,23 +180,12 @@ pub async fn run_next(db: &PgPool, kinds: &Kinds) -> sqlx::Result<Option<Ran>> {
     let Some(job) = claimed else {
         return Ok(None);
     };
-    let actor = Actor::Job {
-        kind: job.kind.clone(),
-        id: job.id,
-    };
-    audit::act(&mut tx, &actor.into()).await?;
+    audit::act(&mut tx, &job.actor().into()).await?;
     // First, so a follow-up the job queues may take its key.
     sqlx::query!("DELETE FROM jobs WHERE id = $1", job.id)
         .execute(&mut *tx)
         .await?;
-    let outcome = match kinds.0.get(job.kind.as_str()) {
-        Some(run) => AssertUnwindSafe(run(&mut tx, &job))
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|panic| Err(panicked(panic).into())),
-        None => Err(format!("no kind of job called {}", job.kind).into()),
-    };
-    let error = match outcome {
+    let error = match kinds.run(&mut tx, &job).await {
         Ok(()) => match tx.commit().await {
             Ok(()) => return Ok(Some(Ran::Finished(job.id))),
             Err(error) => error.to_string(),
@@ -208,29 +209,52 @@ async fn record_failure(db: &PgPool, job: &Job, error: &str) -> sqlx::Result<Ran
         r#"UPDATE jobs SET
                attempts = attempts + 1,
                last_error = $3,
-               run_at = now() + make_interval(secs => least(60 << attempts, $4)),
-               dead_at = CASE WHEN attempts + 1 >= $5 THEN now() END
+               run_at = now() + make_interval(secs => least($4 << attempts, $5)),
+               dead_at = CASE WHEN attempts + 1 >= $6 THEN now() END
            WHERE id = $1 AND attempts = $2
            RETURNING attempts, dead_at IS NOT NULL AS "dead!""#,
         job.id,
         job.attempts,
         error,
+        FIRST_WAIT_SECS,
         LONGEST_WAIT_SECS,
         MAX_ATTEMPTS
     )
     .fetch_optional(db)
     .await?;
-    let (attempts, dead) = match recorded {
-        Some(row) => (row.attempts, row.dead),
-        None => (job.attempts + 1, false),
-    };
     let (id, kind) = (job.id, &job.kind);
+    let Some(row) = recorded else {
+        // Another worker took the job after this try rolled back, and has
+        // recorded its own try since, or finished the job. This try isn't
+        // counted, so the job gets one more.
+        tracing::warn!(%id, kind, error, "a job failed, and another worker has taken it since");
+        return Ok(Ran::Failed {
+            id,
+            attempts: job.attempts + 1,
+            dead: false,
+        });
+    };
+    let (attempts, dead) = (row.attempts, row.dead);
     if dead {
         tracing::error!(%id, kind, attempts, error, "a job failed too often and is dead");
     } else {
         tracing::warn!(%id, kind, attempts, error, "a job failed, and will be tried again");
     }
     Ok(Ran::Failed { id, attempts, dead })
+}
+
+impl Kinds {
+    /// Runs the job as its kind says. A kind that doesn't exist, or a job
+    /// that panics, fails like any other.
+    async fn run(&self, conn: &mut PgConnection, job: &Job) -> Result<(), Error> {
+        let Some(run) = self.0.get(job.kind.as_str()) else {
+            return Err(format!("no kind of job called {}", job.kind).into());
+        };
+        AssertUnwindSafe(run(conn, job))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| Err(panicked(panic).into()))
+    }
 }
 
 /// What a panicking job said.
