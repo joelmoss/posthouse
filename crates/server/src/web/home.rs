@@ -51,6 +51,7 @@ struct HomePage {
     sign_in_address: String,
     domains: Vec<DomainRow>,
     any_unverified: bool,
+    passkeys: i64,
 }
 
 pub async fn home(
@@ -58,8 +59,10 @@ pub async fn home(
     session: WebSession,
 ) -> Result<Response, PageError> {
     let mut conn = state.db.acquire().await?;
-    let sign_in_address = sqlx::query_scalar!(
-        "SELECT sign_in_address FROM users WHERE id = $1",
+    let user = sqlx::query!(
+        r#"SELECT u.sign_in_address,
+                  (SELECT count(*) FROM passkeys p WHERE p.user_id = u.id) AS "passkeys!"
+           FROM users u WHERE u.id = $1"#,
         session.user_id
     )
     .fetch_one(&mut *conn)
@@ -84,7 +87,8 @@ pub async fn home(
     })
     .collect::<Result<Vec<_>, PageError>>()?;
     Ok(render(&HomePage {
-        sign_in_address,
+        sign_in_address: user.sign_in_address,
+        passkeys: user.passkeys,
         any_unverified: domains
             .iter()
             .any(|domain| domain.stage == Stage::Unverified),

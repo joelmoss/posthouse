@@ -142,3 +142,33 @@ async fn a_wrong_passkey_answer_does_not_sign_in(db: PgPool) {
     );
     assert!(finished.session().is_none());
 }
+
+#[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
+async fn the_home_page_says_whether_the_user_has_a_passkey(db: PgPool) {
+    let app = app(db);
+    let session = sign_up(&app, NEW_ADDRESS, PASSWORD).await;
+    let before = get_page(&app, "/", Some(&session)).await;
+    assert!(before.text.contains("None yet"), "{}", before.text);
+    assert!(before.text.contains(">Add a passkey<"), "{}", before.text);
+
+    add_passkey(&app, &session, &mut SoftPasskey::new(true)).await;
+
+    let after = get_page(&app, "/", Some(&session)).await;
+    assert!(after.text.contains("1 passkey"), "{}", after.text);
+    assert!(
+        after.text.contains(">Add another passkey<"),
+        "{}",
+        after.text
+    );
+    assert!(!after.text.contains(">Add a passkey<"), "{}", after.text);
+}
+
+#[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
+async fn the_passkey_pages_offer_signing_out(db: PgPool) {
+    let app = app(db);
+    let session = sign_up(&app, NEW_ADDRESS, PASSWORD).await;
+    for path in ["/sign-up/passkey", "/passkeys/add"] {
+        let page = get_page(&app, path, Some(&session)).await;
+        assert!(page.text.contains(r#"action="/sign-out""#), "{path}");
+    }
+}
