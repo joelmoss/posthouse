@@ -14,11 +14,9 @@
 {% if any_unverified %}
 <p>Next, you'll add a DNS record that proves the domain is yours. Until then, Posthouse can't receive or send mail for it.</p>
 {% endif %}
+{% if passkeys == 0 %}
 <div class="actions">
-  {% if passkeys == 0 %}
   <a class="button" href="/passkeys/add">Add a passkey</a>
-  {% else %}
-  <a class="button secondary" href="/passkeys/add">Add another passkey</a>
-  {% endif %}
 </div>
+{% endif %}
 {% endblock %}

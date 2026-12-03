@@ -155,12 +155,13 @@ async fn the_home_page_says_whether_the_user_has_a_passkey(db: PgPool) {
 
     let after = get_page(&app, "/", Some(&session)).await;
     assert!(after.text.contains("1 passkey"), "{}", after.text);
+    // Until there's a page to see and remove them, one is offered, not more.
+    assert!(!after.text.contains("Add a passkey"), "{}", after.text);
     assert!(
-        after.text.contains(">Add another passkey<"),
+        !after.text.contains("Add another passkey"),
         "{}",
         after.text
     );
-    assert!(!after.text.contains(">Add a passkey<"), "{}", after.text);
 }
 
 #[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
