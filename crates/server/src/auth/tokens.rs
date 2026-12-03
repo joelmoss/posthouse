@@ -42,6 +42,16 @@ pub(crate) fn digest(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
+/// Whether the text has the shape of a token the server issued with that
+/// prefix, so a garbled one isn't mistaken for one that was revoked.
+fn is_well_formed(token: &str, prefix: &str) -> bool {
+    token.strip_prefix(prefix).is_some_and(|secret| {
+        URL_SAFE_NO_PAD
+            .decode(secret)
+            .is_ok_and(|bytes| bytes.len() == 32)
+    })
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
@@ -75,7 +85,18 @@ impl NewDevice {
         Ok(())
     }
 
-    pub async fn create(&self, conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<Uuid> {
+    /// Creates the Device, signed in as the User, and issues its first pair.
+    pub(crate) async fn sign_in(
+        &self,
+        conn: &mut PgConnection,
+        user_id: Uuid,
+    ) -> sqlx::Result<TokenPair> {
+        let device_id = self.create(&mut *conn, user_id).await?;
+        let (pair, _) = issue_pair(conn, device_id).await?;
+        Ok(pair)
+    }
+
+    async fn create(&self, conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<Uuid> {
         sqlx::query_scalar!(
             "INSERT INTO devices (user_id, name, platform, last_seen_at)
              VALUES ($1, $2, $3, now()) RETURNING id",
@@ -136,7 +157,7 @@ pub(crate) async fn issue_pair(
 }
 
 /// Marks the Device as just seen, writing at most once an hour.
-pub(crate) async fn seen(
+pub(crate) async fn mark_seen(
     conn: impl Executor<'_, Database = Postgres>,
     device_id: Uuid,
 ) -> sqlx::Result<()> {
@@ -182,7 +203,21 @@ pub async fn refresh(
     State(state): State<AppState>,
     ApiJson(request): ApiJson<Refresh>,
 ) -> Result<Json<TokenPair>, Problem> {
+    if !is_well_formed(&request.refresh_token, REFRESH_PREFIX) {
+        return Err(Problem::bad_request());
+    }
+    let hash = digest(&request.refresh_token);
     let mut tx = state.db.begin().await?;
+    // The Device first, then its refresh token, in the order signing out
+    // takes them, so the two can't each wait for the other.
+    sqlx::query!(
+        "SELECT d.id FROM devices d JOIN refresh_tokens r ON r.device_id = d.id
+         WHERE r.hash = $1 FOR UPDATE OF d",
+        hash
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Problem::device_revoked)?;
     // Locked, so two refreshes with one token can't both find it unused.
     let old = sqlx::query!(
         r#"SELECT device_id, used_at IS NOT NULL AS "used!",
@@ -191,7 +226,7 @@ pub async fn refresh(
            FROM refresh_tokens
            WHERE hash = $1 AND expires_at > now()
            FOR UPDATE"#,
-        digest(&request.refresh_token)
+        hash
     )
     .fetch_optional(&mut *tx)
     .await?
@@ -234,12 +269,12 @@ pub async fn refresh(
     sqlx::query!(
         "UPDATE refresh_tokens SET used_at = coalesce(used_at, now()), replaced_by = $2
          WHERE hash = $1",
-        digest(&request.refresh_token),
+        hash,
         new_hash
     )
     .execute(&mut *tx)
     .await?;
-    seen(&mut *tx, old.device_id).await?;
+    mark_seen(&mut *tx, old.device_id).await?;
     tx.commit().await?;
     Ok(Json(pair))
 }

@@ -147,6 +147,13 @@ The response is a [token pair](#token-pair). A wrong recovery address or
 password gets the same `401` either way, so the answer never says which
 recovery addresses exist.
 
+After too many failed guesses for one recovery address, password sign-in for
+that address answers `429` until the wait ends, even with the right password
+and from anywhere. Someone who knows a User's recovery address can therefore
+keep them out of password sign-in. We accept that, because otherwise guesses
+spread across many IP addresses would never be stopped, and passkey sign-in,
+which asks for no address, is unaffected.
+
 ### Token pair
 
 Every successful sign-in and refresh returns:

@@ -24,7 +24,10 @@ impl FromRequestParts<AppState> for SignedIn {
             .headers
             .get(AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
+            .and_then(|value| value.split_once(' '))
+            // The scheme's case doesn't matter (RFC 9110, section 11.1).
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token.trim())
             .ok_or_else(Problem::unauthorized)?;
         let signed_in = sqlx::query!(
             "SELECT d.id AS device_id, d.user_id
@@ -35,7 +38,7 @@ impl FromRequestParts<AppState> for SignedIn {
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(Problem::unauthorized)?;
-        super::tokens::seen(&state.db, signed_in.device_id).await?;
+        super::tokens::mark_seen(&state.db, signed_in.device_id).await?;
         Ok(Self {
             user_id: signed_in.user_id,
             device_id: signed_in.device_id,
