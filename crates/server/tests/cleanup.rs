@@ -1,10 +1,15 @@
-//! The hourly clean-up of expired sign-in records.
+//! The hourly clean-up of expired sign-in records, and of sign-ups whose
+//! Domain was never verified.
 
 mod common;
 
+use axum::Router;
+use axum::http::StatusCode;
+use common::web::sign_up;
 use common::*;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
+use serde_json::json;
 use sqlx::PgPool;
 
 async fn count(db: &PgPool, sql: &'static str) -> i64 {
@@ -136,4 +141,70 @@ async fn deletion_markers_are_kept_for_30_days(db: PgPool) {
         "{}",
         in_step.body
     );
+}
+
+async fn signs_in(app: &Router, address: &str) -> bool {
+    let response = post(
+        app,
+        "/v1/auth/password",
+        json!({ "sign_in_address": address, "password": PASSWORD, "device": device() }),
+    )
+    .await;
+    response.status == StatusCode::OK
+}
+
+/// Makes a sign-up look `days` old.
+async fn age(db: &PgPool, domain: &str, days: i32) {
+    sqlx::query(
+        "UPDATE workspaces SET created_at = now() - make_interval(days => $2)
+         WHERE id = (SELECT workspace_id FROM domains WHERE name = $1)",
+    )
+    .bind(domain)
+    .bind(days)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_sign_up_whose_domain_is_unverified_after_14_days_is_deleted(db: PgPool) {
+    let app = app(db.clone());
+    sign_up(&app, "old@old.example", PASSWORD).await;
+    sign_up(&app, "new@new.example", PASSWORD).await;
+    sign_up(&app, "proven@proven.example", PASSWORD).await;
+    age(&db, "old.example", 15).await;
+    age(&db, "new.example", 13).await;
+    age(&db, "proven.example", 15).await;
+    // Step 5 proves ownership; until it exists, the test does.
+    sqlx::query("UPDATE domains SET stage = 'verified' WHERE name = 'proven.example'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    cleanup::run(&db).await.unwrap();
+
+    assert!(!signs_in(&app, "old@old.example").await);
+    assert!(signs_in(&app, "new@new.example").await);
+    assert!(signs_in(&app, "proven@proven.example").await);
+    assert_eq!(count(&db, "SELECT count(*) FROM workspaces").await, 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM mailboxes").await, 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM domains").await, 2);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn expired_website_sessions_are_removed(db: PgPool) {
+    let app = app(db.clone());
+    sign_up(&app, "first@example.com", PASSWORD).await;
+    sign_up(&app, "second@example.com", PASSWORD).await;
+    sqlx::query(
+        "UPDATE web_sessions SET expires_at = now() - interval '1 second'
+         WHERE id = (SELECT id FROM web_sessions ORDER BY created_at, id LIMIT 1)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    cleanup::run(&db).await.unwrap();
+
+    assert_eq!(count(&db, "SELECT count(*) FROM web_sessions").await, 1);
 }

@@ -1,0 +1,18 @@
+{% extends "signed_in.html" %}
+{% block title %}Your Workspace{% endblock %}
+{% block content %}
+<h1>Your Workspace</h1>
+<p class="lede">You're signed in as {{ sign_in_address }}.</p>
+<dl class="facts">
+  {% for domain in domains %}
+  <dt>Domain</dt>
+  <dd>{{ domain.name }} <span class="badge">{{ domain.stage }}</span></dd>
+  {% endfor %}
+</dl>
+{% if any_unverified %}
+<p>Next, you'll add a DNS record that proves the domain is yours. Until then, Posthouse can't receive or send mail for it.</p>
+{% endif %}
+<div class="actions">
+  <a class="button secondary" href="/passkeys/add">Add a passkey</a>
+</div>
+{% endblock %}

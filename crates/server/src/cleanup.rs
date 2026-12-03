@@ -1,6 +1,7 @@
-//! The hourly clean-up: expired sign-in records, Devices that can no longer
-//! refresh (docs/specs/sync-protocol.md, section 2), and deletion markers past
-//! the 30 days they are kept (section 4).
+//! The hourly clean-up: expired sign-in records and Website sessions, Devices
+//! that can no longer refresh (docs/specs/sync-protocol.md, section 2),
+//! deletion markers past the 30 days they are kept (section 4), and sign-ups
+//! whose Domain was never verified (docs/build-plan.md, step 4).
 
 use sqlx::PgPool;
 use std::time::Duration;
@@ -29,6 +30,10 @@ pub async fn run(db: &PgPool) -> sqlx::Result<()> {
     sqlx::query!("DELETE FROM auth_challenges WHERE expires_at <= now()")
         .execute(db)
         .await?;
+    sqlx::query!("DELETE FROM web_sessions WHERE expires_at <= now()")
+        .execute(db)
+        .await?;
+    crate::sign_up::delete_unverified(db).await?;
     let mailboxes = sqlx::query_scalar!(
         "SELECT DISTINCT mailbox_id FROM deletion_markers
          WHERE deleted_at < now() - make_interval(days => $1)",

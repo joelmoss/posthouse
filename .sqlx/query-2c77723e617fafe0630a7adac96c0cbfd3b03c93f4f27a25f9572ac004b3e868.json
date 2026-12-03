@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM users u WHERE u.id = ANY($1)\n             AND NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.user_id = u.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2c77723e617fafe0630a7adac96c0cbfd3b03c93f4f27a25f9572ac004b3e868"
+}

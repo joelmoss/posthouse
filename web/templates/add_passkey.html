@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Add a passkey{% endblock %}
+{% block head %}<script type="module" src="/assets/passkeys.js"></script>{% endblock %}
+{% block content %}
+<h1>{% if after_sign_up %}You're signed up. Add a passkey?{% else %}Add a passkey{% endif %}</h1>
+<p class="lede">A passkey signs you in with Face ID or Touch ID, here and in the Posthouse apps. Nobody can guess it, and it only works on posthouse.email.</p>
+<div class="actions" data-passkey="add">
+  <button type="button" data-passkey-start>Add a passkey</button>
+  <a class="button secondary" href="/">{% if after_sign_up %}Skip for now{% else %}Not now{% endif %}</a>
+</div>
+<p class="status" role="status" aria-live="polite" data-passkey-status></p>
+{% endblock %}

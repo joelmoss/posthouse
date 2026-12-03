@@ -28,7 +28,7 @@ pub(crate) struct Token {
 }
 
 impl Token {
-    fn new(prefix: &str) -> Self {
+    pub(crate) fn new(prefix: &str) -> Self {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).expect("the operating system's random source");
         let secret = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes));

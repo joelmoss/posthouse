@@ -1,0 +1,78 @@
+//! Signing in on the website: with a passkey, or the sign-in address and
+//! password. The same limits on wrong guesses apply as in the apps.
+
+use askama::Template;
+use axum::Form;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::http::header::SET_COOKIE;
+use axum::response::{IntoResponse, Redirect, Response};
+use serde::Deserialize;
+
+use super::session;
+use super::{PageError, render};
+use crate::auth::limits::ClientIp;
+use crate::auth::password;
+use crate::state::AppState;
+
+#[derive(Template, Default)]
+#[template(path = "sign_in.html")]
+struct SignInPage {
+    address: String,
+    error: Option<String>,
+}
+
+pub async fn form() -> Response {
+    render(&SignInPage::default())
+}
+
+#[derive(Deserialize)]
+pub struct PasswordSignIn {
+    address: String,
+    password: String,
+}
+
+/// Signs in with the sign-in address and password.
+pub async fn with_password(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Form(form): Form<PasswordSignIn>,
+) -> Result<Response, PageError> {
+    let user_id = match password::check(&state, ip, &form.address, &form.password).await {
+        Ok(user_id) => user_id,
+        Err(problem) => {
+            let (status, error) = match (problem.kind(), problem.retry_after_seconds()) {
+                (Some("rate-limited"), Some(seconds)) => {
+                    let minutes = seconds.div_ceil(60).max(1);
+                    let unit = if minutes == 1 { "minute" } else { "minutes" };
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!("Too many wrong guesses. Try again in {minutes} {unit}."),
+                    )
+                }
+                (Some("sign-in-failed" | "bad-request"), _) => (
+                    StatusCode::UNAUTHORIZED,
+                    "That address or password isn't right.".to_owned(),
+                ),
+                _ => return Err(PageError::internal("password sign-in failed on our side")),
+            };
+            let page = SignInPage {
+                address: form.address.trim().to_owned(),
+                error: Some(error),
+            };
+            return Ok((status, render(&page)).into_response());
+        }
+    };
+    signed_in(&state, user_id, "/").await
+}
+
+/// Starts a session for the User, and sends the browser on.
+pub(super) async fn signed_in(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    to: &str,
+) -> Result<Response, PageError> {
+    let mut conn = state.db.acquire().await?;
+    let cookie = session::start(&mut conn, user_id).await?;
+    Ok(([(SET_COOKIE, cookie)], Redirect::to(to)).into_response())
+}

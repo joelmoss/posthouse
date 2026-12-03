@@ -19,6 +19,9 @@ pub struct Limits {
     /// Passkey sign-ins begun from one IP address in each window, failed or
     /// not: each one stores a challenge.
     pub passkey_begins_per_ip: u32,
+    /// Sign-ups from one IP address in each window, whatever their outcome:
+    /// each one hashes a password.
+    pub sign_ups_per_ip: u32,
     pub window: Duration,
 }
 
@@ -28,6 +31,7 @@ impl Default for Limits {
             per_sign_in_address: 10,
             per_ip: 30,
             passkey_begins_per_ip: 60,
+            sign_ups_per_ip: 20,
             window: Duration::from_secs(15 * 60),
         }
     }
@@ -39,12 +43,18 @@ pub enum Key {
     SignInAddress(String),
     Ip(IpAddr),
     PasskeyBegin(IpAddr),
+    SignUp(IpAddr),
 }
 
 impl Key {
     /// Failed sign-ins from the caller.
     pub fn ip(ip: IpAddr) -> Self {
         Self::Ip(caller(ip))
+    }
+
+    /// Sign-ups from the caller.
+    pub fn sign_up(ip: IpAddr) -> Self {
+        Self::SignUp(caller(ip))
     }
 
     /// Passkey sign-ins begun by the caller.
@@ -112,6 +122,7 @@ impl Limiter {
             Key::SignInAddress(_) => self.limits.per_sign_in_address,
             Key::Ip(_) => self.limits.per_ip,
             Key::PasskeyBegin(_) => self.limits.passkey_begins_per_ip,
+            Key::SignUp(_) => self.limits.sign_ups_per_ip,
         }
     }
 
