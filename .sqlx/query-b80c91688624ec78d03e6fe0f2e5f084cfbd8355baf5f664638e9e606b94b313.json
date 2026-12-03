@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, version FROM labels\n             WHERE mailbox_id = $1 AND version > $2 AND version <= $3\n               AND ($4::bigint IS NULL OR (version, id) > ($4, $5))\n             ORDER BY version, id LIMIT $6",
+  "query": "SELECT id, version FROM labels\n             WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)\n             ORDER BY version, id LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -30,8 +30,6 @@
       "Left": [
         "Uuid",
         "Int8",
-        "Int8",
-        "Int8",
         "Uuid",
         "Int8"
       ]
@@ -41,5 +39,5 @@
       false
     ]
   },
-  "hash": "1572d7056f3563eb6ea52127049702caaf70eadea9eb634f6e8f725a160ae1c7"
+  "hash": "b80c91688624ec78d03e6fe0f2e5f084cfbd8355baf5f664638e9e606b94b313"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, (extract(epoch FROM received_at) * 1000000)::bigint AS \"micros!\"\n           FROM messages\n           WHERE mailbox_id = $1\n             AND ($2::bigint IS NULL\n                  OR received_at < timestamptz 'epoch' + $2 * interval '1 microsecond'\n                  OR (received_at = timestamptz 'epoch' + $2 * interval '1 microsecond'\n                      AND id > $3))\n           ORDER BY received_at DESC, id\n           LIMIT $4",
+  "query": "WITH after AS (SELECT timestamptz 'epoch' + $2::bigint * interval '1 microsecond' AS at)\n           SELECT id, (extract(epoch FROM received_at) * 1000000)::bigint AS \"micros!\"\n           FROM messages, after\n           WHERE mailbox_id = $1\n             AND received_at <= after.at\n             AND (received_at < after.at OR id > $3)\n           ORDER BY received_at DESC, id\n           LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       null
     ]
   },
-  "hash": "5ac98add615acef869590a36f999fce38c88c1a402f935e03f0175ffd2b16bb6"
+  "hash": "6d1a33af376ba63428f4f0b2a6efc041834f6223efdcda2a8bc6ac78911eae61"
 }

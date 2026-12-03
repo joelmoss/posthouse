@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT m.id, m.thread_id, m.version, m.raw_hash, m.size,\n                  to_char(m.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS \"received_at!\",\n                  to_char(m.date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS date,\n                  m.from_addresses AS \"from_addresses: Jsonb<Vec<Person>>\",\n                  m.to_addresses AS \"to_addresses: Jsonb<Vec<Person>>\",\n                  m.cc_addresses AS \"cc_addresses: Jsonb<Vec<Person>>\",\n                  m.reply_to_addresses AS \"reply_to_addresses: Jsonb<Vec<Person>>\",\n                  m.subject, m.message_id_header, m.snippet,\n                  m.attachments AS \"attachments: Jsonb<Vec<Attachment>>\",\n                  m.read, m.starred, m.answered,\n                  coalesce(array_agg(l.label_id ORDER BY l.label_id)\n                               FILTER (WHERE l.label_id IS NOT NULL), '{}') AS \"labels!\"\n           FROM messages m\n           LEFT JOIN message_labels l ON l.mailbox_id = m.mailbox_id AND l.message_id = m.id\n           WHERE m.mailbox_id = $1 AND m.id = ANY($2)\n           GROUP BY m.mailbox_id, m.id",
+  "query": "SELECT m.id, m.thread_id, m.version, m.raw_hash, m.size,\n                  to_char(m.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS \"received_at!\",\n                  -- RFC 3339 writes only years 1 to 9999; a Date header\n                  -- outside them is left out.\n                  CASE WHEN m.date >= timestamptz '0001-01-01T00:00:00Z'\n                        AND m.date < timestamptz '10000-01-01T00:00:00Z'\n                       THEN to_char(m.date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')\n                  END AS date,\n                  m.from_addresses AS \"from_addresses: Jsonb<Vec<Person>>\",\n                  m.to_addresses AS \"to_addresses: Jsonb<Vec<Person>>\",\n                  m.cc_addresses AS \"cc_addresses: Jsonb<Vec<Person>>\",\n                  m.reply_to_addresses AS \"reply_to_addresses: Jsonb<Vec<Person>>\",\n                  m.subject, m.message_id_header, m.snippet,\n                  m.attachments AS \"attachments: Jsonb<Vec<Attachment>>\",\n                  m.read, m.starred, m.answered,\n                  coalesce(array_agg(l.label_id ORDER BY l.label_id)\n                               FILTER (WHERE l.label_id IS NOT NULL), '{}') AS \"labels!\"\n           FROM messages m\n           LEFT JOIN message_labels l ON l.mailbox_id = m.mailbox_id AND l.message_id = m.id\n           WHERE m.mailbox_id = $1 AND m.id = ANY($2)\n           GROUP BY m.mailbox_id, m.id",
   "describe": {
     "columns": [
       {
@@ -226,5 +226,5 @@
       null
     ]
   },
-  "hash": "f39fbe27beacd7b94f4b42a907d8b2a0f56e4d9fbb8b924494bdcb056154fd79"
+  "hash": "22eb3edbb5611e86078462cbce008200a09ed091c84abd2545eb720fa795c9ab"
 }

@@ -140,7 +140,12 @@ async fn a_device_too_far_behind_or_ahead_must_resync(db: PgPool) {
     for response in [behind, ahead] {
         assert_eq!(response.status, StatusCode::GONE);
         assert_eq!(response.problem(), "changes-expired");
+        assert_eq!(response.body["title"], "Too far behind to sync changes");
     }
+    assert_eq!(
+        changes(&app, &token, mailbox, "since=1").await.body["detail"],
+        "This Mailbox keeps changes back to version 2; resync it."
+    );
     assert_eq!(in_step.status, StatusCode::OK, "{}", in_step.body);
 }
 
@@ -152,17 +157,12 @@ async fn a_bad_since_or_cursor_is_a_bad_request(db: PgPool) {
     let first = changes(&app, &token, mailbox, "since=0").await.body;
     let cursor = first["next_cursor"].as_str().unwrap();
 
-    // A cursor whose pages would end before they start.
-    let backwards = base64::Engine::encode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        "1:0:rest:",
-    );
     for query in [
         "".to_owned(),
+        "since=1&since=2".to_owned(),
         "since=-1".to_owned(),
         "since=%2B1".to_owned(),
         "since=one".to_owned(),
-        format!("since=1&cursor={backwards}"),
         "since=0&cursor=not-ours".to_owned(),
         // A cursor issued for another `since`.
         format!("since=1&cursor={cursor}"),
@@ -172,4 +172,82 @@ async fn a_bad_since_or_cursor_is_a_bad_request(db: PgPool) {
         assert_eq!(response.status, StatusCode::BAD_REQUEST, "{query}");
         assert_eq!(response.problem(), "bad-request", "{query}");
     }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_mailbox_the_user_cannot_open_is_not_found_whatever_the_since(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    own_mailbox(&db, joel).await;
+    let elsewhere = workspace(&db, "Elsewhere").await;
+    let foreign = mailbox(&db, elsewhere).await;
+
+    for path in [
+        format!("/v1/mailboxes/{foreign}/changes"),
+        format!("/v1/mailboxes/{foreign}/changes?since=one"),
+        "/v1/mailboxes/not-a-uuid/changes".to_owned(),
+    ] {
+        let response = get_signed_in(&app, &path, &token).await;
+
+        assert_eq!(response.problem(), "not-found", "{path}");
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_cursor_from_another_mailbox_is_a_bad_request(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let first = own_mailbox(&db, joel).await;
+    let second = own_mailbox(&db, joel).await;
+    many_messages(&db, first, 501).await;
+    many_messages(&db, second, 501).await;
+    let page = changes(&app, &token, first, "since=0").await.body;
+    let cursor = page["next_cursor"].as_str().unwrap();
+
+    let response = changes(&app, &token, second, &format!("since=0&cursor={cursor}")).await;
+
+    assert_eq!(response.problem(), "bad-request");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_device_paging_through_a_restored_mailbox_must_resync(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    many_messages(&db, mailbox, 501).await;
+    many_messages(&db, mailbox, 1).await;
+    let page = changes(&app, &token, mailbox, "since=0").await.body;
+    let cursor = page["next_cursor"].as_str().unwrap();
+    // Restored from a backup taken before the last write.
+    sqlx::query("UPDATE mailboxes SET version = 1 WHERE id = $1")
+        .bind(mailbox)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let response = changes(&app, &token, mailbox, &format!("since=0&cursor={cursor}")).await;
+
+    assert_eq!(response.status, StatusCode::GONE);
+    assert_eq!(response.problem(), "changes-expired");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_label_renamed_while_the_device_pages_through_labels_is_still_sent(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let labels = many_labels(&db, mailbox, 501).await;
+    let mut ordered = labels.clone();
+    ordered.sort();
+    // The Label that falls on the second page.
+    let last = *ordered.last().unwrap();
+    let filed = message(&db, mailbox, "Filed", "2026-12-01T08:00:00Z", &[last]).await;
+    let first = changes(&app, &token, mailbox, "since=0").await.body;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    rename_label(&db, mailbox, last, "Renamed").await;
+
+    let second = changes(&app, &token, mailbox, &format!("since=0&cursor={cursor}"))
+        .await
+        .body;
+
+    assert_eq!(ids(&second, "labels"), [last.to_string()]);
+    assert_eq!(second["labels"][0]["name"], "Renamed");
+    assert_eq!(ids(&second, "messages"), [filed.to_string()]);
+    assert_eq!(second["version"], 2);
 }

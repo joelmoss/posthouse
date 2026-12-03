@@ -348,3 +348,20 @@ async fn responses_are_compressed_when_the_request_allows_it(db: PgPool) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-encoding"], "zstd");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn behind_caddy_on_an_ipv6_socket_failures_count_against_each_ipv4_caller(db: PgPool) {
+    user(&db, ADDRESS, Some(PASSWORD)).await;
+    // Listening on [::], IPv4 addresses arrive written as IPv6.
+    let caddy: SocketAddr = "[::ffff:127.0.0.1]:40000".parse().unwrap();
+    let app = app_with(db, tight_limits(), caddy);
+    for address in ["a@example.net", "b@example.net", "c@example.net"] {
+        send(&app, forwarded("::ffff:198.51.100.1", address)).await;
+    }
+
+    let blocked = send(&app, forwarded("198.51.100.1", "d@example.net")).await;
+    let other_caller = send(&app, forwarded("::ffff:198.51.100.2", "d@example.net")).await;
+
+    assert_eq!(blocked.problem(), "rate-limited");
+    assert_eq!(other_caller.problem(), "sign-in-failed");
+}

@@ -359,7 +359,10 @@ The last page:
   changed above `N` and up to `V`. Anything that changes while the Device
   pages through gets a version above `V`, so its next request, since `V`,
   picks it up. Without this, a Label changed after the Device had passed the
-  Labels would be missed.
+  Labels would be missed. Labels are the exception, because they don't stop at
+  `V`. A Label renamed while the Device pages through the Labels is sent in its
+  latest state, so a Message never names a Label the Device hasn't had. The
+  Device may get that Label again on its next request, which is harmless.
 - **Only the last page carries the new version**, which is `V`. On every
   other page `version` is `null` and `next_cursor` is not. The Device saves
   the new version only after the last page, so a Device stopped part-way
