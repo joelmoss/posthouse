@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE domains SET stage = $2, stage_changed_at = now(),\n                 dropped_from = CASE WHEN $4 THEN $3 END,\n                 dropped_at = CASE WHEN $4 THEN now() END\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "df9bceea7085d2d931254dcb582e622bae5f443dd91988ce69abf50f0a27d7d2"
+}

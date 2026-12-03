@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO jobs (kind, payload, key, run_at)\n         VALUES ($1, $2, $3, now() + make_interval(secs => $4))\n         ON CONFLICT (key) WHERE dead_at IS NULL\n         DO UPDATE SET run_at = least(jobs.run_at, EXCLUDED.run_at)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7ca59b999c5478e55660e02186849dcd0019c91ff366fbe921c1203bbfdb0677"
+}

@@ -120,6 +120,25 @@ pub async fn queue(conn: &mut PgConnection, job: NewJob) -> sqlx::Result<Option<
     .await
 }
 
+/// Queues a job as [`queue`] does, but if one with its key is pending
+/// already, brings that one forward to when this one would be due, if that
+/// is sooner. The same caution about locks applies.
+pub async fn queue_or_bring_forward(conn: &mut PgConnection, job: NewJob) -> sqlx::Result<()> {
+    sqlx::query!(
+        "INSERT INTO jobs (kind, payload, key, run_at)
+         VALUES ($1, $2, $3, now() + make_interval(secs => $4))
+         ON CONFLICT (key) WHERE dead_at IS NULL
+         DO UPDATE SET run_at = least(jobs.run_at, EXCLUDED.run_at)",
+        job.kind,
+        job.payload,
+        job.key,
+        job.after.as_secs_f64()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Why a job failed.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -215,8 +234,8 @@ pub async fn delete_dead(db: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Every kind of job the server runs: the domain checks queued at sign-up
-/// (docs/build-plan.md, step 6).
+/// Every kind of job the server runs: the domain checks (docs/build-plan.md,
+/// step 6).
 pub fn every_kind(checks: &Checks) -> Kinds {
     crate::checks::kinds(Kinds::default(), checks)
 }

@@ -1,0 +1,658 @@
+//! The Checks of a Domain's records (docs/build-plan.md, step 6), run by
+//! the `domain-check` job, with DNS answered by the stand-in.
+
+mod common;
+
+use common::checks::{NAMESERVER, StandIns};
+use common::web::*;
+use common::*;
+use posthouse_server::checks::checker;
+use posthouse_server::checks::dns::Kind;
+use posthouse_server::checks::records::Stage;
+use posthouse_server::db::MIGRATOR;
+use posthouse_server::jobs;
+use serde_json::Value;
+use sqlx::PgPool;
+use std::net::IpAddr;
+use uuid::Uuid;
+
+const DOMAIN: &str = "example.com";
+
+async fn domain_id(db: &PgPool, name: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM domains WHERE name = $1 ORDER BY created_at LIMIT 1")
+        .bind(name)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+async fn token(db: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT ownership_token FROM domains WHERE id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+async fn stage(db: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT stage FROM domains WHERE id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// Sets columns on the Domain by hand, such as to move a time back.
+async fn set(db: &PgPool, id: Uuid, assignments: &str) {
+    // Only ever the fixed text of a test.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE domains SET {assignments} WHERE id = $1"
+    )))
+    .bind(id)
+    .execute(&mut setup(db).await)
+    .await
+    .unwrap();
+}
+
+/// A Domain signed up at `name`, whose zone the stand-in serves.
+async fn signed_up_at(db: &PgPool, stand_ins: &StandIns, name: &str) -> Uuid {
+    let app = app_checked(db.clone(), stand_ins);
+    sign_up(&app, &format!("joel@{name}"), PASSWORD).await;
+    domain_id(db, name).await
+}
+
+/// A Domain signed up at `example.com`, with its nameserver.
+async fn signed_up(db: &PgPool, stand_ins: &StandIns) -> Uuid {
+    stand_ins.records.zone(DOMAIN);
+    signed_up_at(db, stand_ins, DOMAIN).await
+}
+
+/// Adds every record a Domain needs to become Receiving.
+async fn add_every_record(db: &PgPool, stand_ins: &StandIns, name: &str, id: Uuid) {
+    let records = &stand_ins.records;
+    let token = token(db, id).await;
+    records.txt(
+        &format!("_posthouse.{name}"),
+        &format!("posthouse-verification={token}"),
+    );
+    records.txt(name, "v=spf1 include:_spf.posthousemail.net ~all");
+    records.txt(&format!("_dmarc.{name}"), "v=DMARC1; p=none");
+    records.mx(name, 10, "mx1.posthousemail.net");
+    records.mx(name, 20, "mx2.posthousemail.net");
+}
+
+/// Runs the Domain's background Check now, as its job would in time, and
+/// gives what it found.
+async fn check(db: &PgPool, stand_ins: &StandIns, id: Uuid) -> Value {
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE key = 'domain-check:' || $1")
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    let kinds = jobs::every_kind(&stand_ins.checks());
+    while let Some(ran) = jobs::run_next(db, &kinds).await.unwrap() {
+        // Another job due, such as a blocklist retry, may fail as its test
+        // means it to: the Check may not.
+        if let jobs::Ran::Failed { id: job, .. } = ran {
+            let kind: String = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
+                .bind(job)
+                .fetch_one(db)
+                .await
+                .unwrap();
+            assert_ne!(kind, checker::JOB, "{ran:?}");
+        }
+    }
+    found(db, id).await
+}
+
+/// The latest Check's result.
+async fn found(db: &PgPool, id: Uuid) -> Value {
+    sqlx::query_scalar::<_, Option<Value>>("SELECT last_check FROM domains WHERE id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+        .unwrap_or(Value::Null)
+}
+
+/// What a Check found of one record: right, missing, wrong or unknown.
+fn status(found: &Value, key: &str) -> String {
+    found[key]["status"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no {key} in {found}"))
+        .to_owned()
+}
+
+/// A record's problem, in words.
+fn problem(found: &Value, key: &str) -> String {
+    found[key]["problem"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The Domain's waiting `domain-check` job: in how many minutes it is due.
+async fn next_check_in_minutes(db: &PgPool, id: Uuid) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT round(extract(epoch FROM run_at - now()) / 60)::bigint FROM jobs
+         WHERE key = 'domain-check:' || $1 AND dead_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn each_record_is_found_missing_or_wrong_saying_what_is_wrong(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    let records = &stand_ins.records;
+    records.txt("_posthouse.example.com", "posthouse-verification=0000");
+    records.txt("example.com", "v=spf1 include:_spf.google.com ~all");
+    records.txt("_spf.google.com", "v=spf1 ip4:192.0.2.0/24 ~all");
+    records.mx("example.com", 1, "aspmx.l.google.com");
+
+    let found = check(&db, &stand_ins, id).await;
+
+    assert_eq!(status(&found, "ownership"), "wrong");
+    assert_eq!(
+        found["ownership"]["found"][0],
+        "posthouse-verification=0000"
+    );
+    assert!(problem(&found, "ownership").contains("That isn't this domain's code"));
+    assert_eq!(status(&found, "spf"), "wrong");
+    assert!(problem(&found, "spf").contains("doesn't include _spf.posthousemail.net"));
+    // Its own record, with ours added, to replace it.
+    assert_eq!(
+        found["spf"]["suggested"],
+        "v=spf1 include:_spf.google.com include:_spf.posthousemail.net ~all"
+    );
+    assert_eq!(status(&found, "dmarc"), "missing");
+    assert_eq!(found["dmarc"]["suggested"], "v=DMARC1; p=none");
+    assert_eq!(status(&found, "mx"), "wrong");
+    assert_eq!(found["mx"]["found"][0], "1 aspmx.l.google.com");
+    assert_eq!(stage(&db, id).await, "unverified");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn spf_over_ten_lookups_is_wrong(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    let records = &stand_ins.records;
+    records.txt(
+        "example.com",
+        "v=spf1 include:_spf.posthousemail.net include:a.example.net include:b.example.net ~all",
+    );
+    records.txt("a.example.net", "v=spf1 a mx include:c.example.net ~all");
+    records.txt("b.example.net", "v=spf1 a mx exists:x.example.net ~all");
+    records.txt("c.example.net", "v=spf1 a mx ptr ~all");
+
+    let found = check(&db, &stand_ins, id).await;
+    assert_eq!(status(&found, "spf"), "wrong");
+    assert!(
+        problem(&found, "spf").contains("more than 10 DNS lookups"),
+        "{found}"
+    );
+
+    // Ten is within the limit.
+    records.remove("c.example.net", Kind::Txt);
+    records.txt("c.example.net", "v=spf1 a ~all");
+    let found = check(&db, &stand_ins, id).await;
+    assert_eq!(status(&found, "spf"), "right", "{found}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn spf_must_let_our_include_pass_and_mx_must_be_exactly_ours(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    let records = &stand_ins.records;
+    // Ours fails, and after all nothing is read.
+    records.txt("example.com", "v=spf1 -include:_spf.posthousemail.net ~all");
+    records.mx("example.com", 1, "mx1.posthousemail.net");
+    records.mx("example.com", 2, "mx2.posthousemail.net");
+
+    let found = check(&db, &stand_ins, id).await;
+    assert_eq!(status(&found, "spf"), "wrong");
+    assert_eq!(status(&found, "mx"), "wrong");
+    assert!(
+        problem(&found, "mx").contains("10 for mx1, and 20 for mx2"),
+        "{found}"
+    );
+
+    records.remove("example.com", Kind::Txt);
+    records.txt("example.com", "v=spf1 -all include:_spf.posthousemail.net");
+    let found = check(&db, &stand_ins, id).await;
+    assert_eq!(status(&found, "spf"), "wrong");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn spf_without_ours_is_wrong_even_when_its_includes_fail(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    stand_ins
+        .records
+        .txt("example.com", "v=spf1 include:other.example.net ~all");
+    stand_ins.records.fail_lookups("other.example.net");
+    let found = check(&db, &stand_ins, id).await;
+    assert_eq!(status(&found, "spf"), "wrong");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn dns_text_with_a_nul_byte_is_kept(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    stand_ins.records.txt(
+        "example.com",
+        "v=spf1 include:_spf.posthousemail.net\0 ~all",
+    );
+    let found = check(&db, &stand_ins, id).await;
+    assert_eq!(status(&found, "spf"), "right");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_subdomain_inherits_its_parent_s_dmarc_record(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.records.zone(DOMAIN);
+    stand_ins
+        .records
+        .txt("_dmarc.example.com", "v=DMARC1; p=quarantine");
+    let id = signed_up_at(&db, &stand_ins, "mail.example.com").await;
+
+    let found = check(&db, &stand_ins, id).await;
+
+    assert_eq!(status(&found, "dmarc"), "right", "{found}");
+    assert_eq!(found["dmarc"]["inherited_from"], "example.com");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_ownership_record_verifies_the_domain_once_the_blocklist_is_clean(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.fail(DOMAIN);
+    let id = signed_up(&db, &stand_ins).await;
+    let token = token(&db, id).await;
+    stand_ins.records.txt(
+        "_posthouse.example.com",
+        &format!("posthouse-verification={token}"),
+    );
+
+    let found = check(&db, &stand_ins, id).await;
+    assert_eq!(status(&found, "ownership"), "right");
+    assert_eq!(stage(&db, id).await, "unverified");
+
+    // The next Check looks the blocklist up again, and finds it clean.
+    stand_ins.clear(DOMAIN);
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "verified");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_check_moves_a_domain_several_stages_at_once_but_only_in_order(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    // MX is right, but DMARC isn't, so it stays Verified.
+    stand_ins.records.remove("_dmarc.example.com", Kind::Txt);
+
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "verified");
+
+    stand_ins
+        .records
+        .txt("_dmarc.example.com", "v=DMARC1; p=none");
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "receiving");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn three_clear_failures_drop_a_domain_never_below_verified(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "receiving");
+
+    // Every record goes, the Ownership record too.
+    for (name, kind) in [
+        ("_posthouse.example.com", Kind::Txt),
+        ("example.com", Kind::Txt),
+        ("example.com", Kind::Mx),
+    ] {
+        stand_ins.records.remove(name, kind);
+    }
+    check(&db, &stand_ins, id).await;
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "receiving");
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "verified");
+    let dropped_from: Option<String> =
+        sqlx::query_scalar("SELECT dropped_from FROM domains WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(dropped_from.as_deref(), Some("receiving"));
+
+    // It never goes below Verified.
+    for _ in 0..3 {
+        check(&db, &stand_ins, id).await;
+    }
+    assert_eq!(stage(&db, id).await, "verified");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn checks_that_couldn_t_check_drop_a_domain_only_after_seven_days(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "receiving");
+
+    stand_ins.records.silence(true);
+    for _ in 0..4 {
+        check(&db, &stand_ins, id).await;
+    }
+    assert_eq!(stage(&db, id).await, "receiving");
+
+    set(
+        &db,
+        id,
+        "unreachable_since = now() - interval '7 days 1 minute'",
+    )
+    .await;
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "verified");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_lookup_beyond_the_nameservers_failing_is_not_an_outage(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "receiving");
+
+    let records = &stand_ins.records;
+    records.remove("example.com", Kind::Txt);
+    records.txt(
+        "example.com",
+        "v=spf1 include:_spf.posthousemail.net include:other.example.net ~all",
+    );
+    records.fail_lookups("other.example.net");
+    for _ in 0..4 {
+        check(&db, &stand_ins, id).await;
+    }
+    let (stage, timing): (String, bool) =
+        sqlx::query_as("SELECT stage, unreachable_since IS NOT NULL FROM domains WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(stage, "receiving");
+    assert!(!timing, "a failed SPF include started the 7 days");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_domain_gone_from_dns_is_a_clear_failure(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    check(&db, &stand_ins, id).await;
+
+    stand_ins.records.gone(DOMAIN);
+    let mut found = Value::Null;
+    for _ in 0..3 {
+        found = check(&db, &stand_ins, id).await;
+    }
+    assert_eq!(found["gone"], true, "{found}");
+    assert_eq!(stage(&db, id).await, "verified");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn nameservers_at_non_public_addresses_are_never_asked(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let non_public: Vec<IpAddr> = [
+        "127.0.0.1",
+        "10.0.0.53",
+        "172.16.1.1",
+        "192.168.1.1",
+        "169.254.0.1",
+        "100.64.0.1",
+        "0.0.0.0",
+        "::1",
+        "fd00::53",
+        "fe80::1",
+        "::ffff:10.0.0.1",
+    ]
+    .iter()
+    .map(|ip| ip.parse().unwrap())
+    .collect();
+    stand_ins.records.zone_at(DOMAIN, &non_public);
+    let id = signed_up_at(&db, &stand_ins, DOMAIN).await;
+
+    let found = check(&db, &stand_ins, id).await;
+
+    assert!(stand_ins.records.asked().is_empty());
+    assert_eq!(status(&found, "ownership"), "unknown");
+    assert!(
+        found["unreachable"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("non-public addresses"),
+        "{found}"
+    );
+
+    // With one public one among them, only that one is asked.
+    let mut mixed = non_public.clone();
+    mixed.push(NAMESERVER);
+    stand_ins.records.zone_at(DOMAIN, &mixed);
+    check(&db, &stand_ins, id).await;
+    let asked = stand_ins.records.asked();
+    assert!(!asked.is_empty());
+    assert!(asked.iter().all(|ip| *ip == NAMESERVER), "{asked:?}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn once_another_workspace_verifies_the_name_checks_stop(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.records.zone(DOMAIN);
+    let app = app_checked(db.clone(), &stand_ins);
+    sign_up(&app, "joel@example.com", PASSWORD).await;
+    sign_up(&app, "ann@example.com", PASSWORD).await;
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM domains WHERE name = $1 ORDER BY created_at")
+            .bind(DOMAIN)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    let (theirs, ours) = (ids[0], ids[1]);
+    let token = token(&db, theirs).await;
+    stand_ins.records.txt(
+        "_posthouse.example.com",
+        &format!("posthouse-verification={token}"),
+    );
+    check(&db, &stand_ins, theirs).await;
+    assert_eq!(stage(&db, theirs).await, "verified");
+
+    check(&db, &stand_ins, ours).await;
+    let never_checked: bool =
+        sqlx::query_scalar("SELECT checked_at IS NULL FROM domains WHERE id = $1")
+            .bind(ours)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(never_checked);
+    assert_eq!(next_check_in_minutes(&db, ours).await, None);
+    assert!(next_check_in_minutes(&db, theirs).await.is_some());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn two_workspaces_proving_the_name_at_once_leaves_it_with_one(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.records.zone(DOMAIN);
+    let app = app_checked(db.clone(), &stand_ins);
+    sign_up(&app, "joel@example.com", PASSWORD).await;
+    sign_up(&app, "ann@example.com", PASSWORD).await;
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM domains WHERE name = $1 ORDER BY created_at")
+            .bind(DOMAIN)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    let (first, second) = (ids[0], ids[1]);
+    // Both Ownership records are in place, and both Checks look before
+    // either applies.
+    for id in [first, second] {
+        let token = token(&db, id).await;
+        stand_ins.records.txt(
+            "_posthouse.example.com",
+            &format!("posthouse-verification={token}"),
+        );
+    }
+    let checks = stand_ins.checks();
+    let mut looked = Vec::new();
+    for id in [first, second] {
+        let mut conn = db.acquire().await.unwrap();
+        let target = checker::target(&mut conn, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let began = checker::database_now(&mut conn).await.unwrap();
+        looked.push((id, began, checker::look(&checks, &target).await));
+    }
+
+    let mut results = Vec::new();
+    for (id, began, looked) in &looked {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("SET LOCAL posthouse.actor = 'migration'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        results.push(
+            checker::apply(&mut tx, *id, *began, checker::By::Background, looked)
+                .await
+                .unwrap(),
+        );
+        // The transaction is still usable after losing the name.
+        sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    assert!(matches!(
+        results[0],
+        checker::Applied::At {
+            stage: Stage::Verified,
+            ..
+        }
+    ));
+    assert!(matches!(results[1], checker::Applied::Taken));
+    assert_eq!(stage(&db, second).await, "unverified");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn background_checks_run_hourly_for_seven_days_then_daily(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    assert_eq!(next_check_in_minutes(&db, id).await, Some(60));
+
+    check(&db, &stand_ins, id).await;
+    assert_eq!(next_check_in_minutes(&db, id).await, Some(60));
+
+    set(
+        &db,
+        id,
+        "stage_changed_at = now() - interval '7 days 1 minute'",
+    )
+    .await;
+    check(&db, &stand_ins, id).await;
+    assert_eq!(next_check_in_minutes(&db, id).await, Some(24 * 60));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_blocklist_is_looked_up_again_once_a_day_and_a_listing_only_logged(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    let dbl_checked = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT dbl_checked_at > now() - interval '1 minute' FROM domains WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    stand_ins.list(DOMAIN, [127, 0, 1, 2]);
+
+    // Sign-up's lookup counts for the day.
+    set(&db, id, "dbl_checked_at = now() - interval '23 hours'").await;
+    check(&db, &stand_ins, id).await;
+    assert!(!dbl_checked().await);
+    // Then again the next day.
+    set(&db, id, "dbl_checked_at = now() - interval '25 hours'").await;
+    check(&db, &stand_ins, id).await;
+    assert!(dbl_checked().await);
+
+    // A listing found after sign-up's clean lookup only logs a warning.
+    let reviews: i64 = sqlx::query_scalar("SELECT count(*) FROM domain_reviews")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(reviews, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_blocklist_retry_after_a_check_s_clean_answer_changes_nothing(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.fail(DOMAIN);
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    // The Check's own lookup is clean, and verifies it.
+    stand_ins.clear(DOMAIN);
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "receiving");
+
+    // The retry queued at sign-up then finds a listing.
+    stand_ins.list(DOMAIN, [127, 0, 1, 2]);
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'dbl-lookup'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let kinds = jobs::every_kind(&stand_ins.checks());
+    while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
+    let reviews: i64 = sqlx::query_scalar("SELECT count(*) FROM domain_reviews")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(reviews, 0);
+    assert_eq!(stage(&db, id).await, "receiving");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn checks_write_no_audit_entries_but_stage_changes_do(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    let changes = || async {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_build_object('actor', actor, 'after', after) FROM audit_entries
+             WHERE table_name = 'domains' AND action = 'update' ORDER BY at, id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    check(&db, &stand_ins, id).await;
+    assert_eq!(changes().await, Vec::<Value>::new());
+
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    check(&db, &stand_ins, id).await;
+    let changes = changes().await;
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(
+        changes[0]["after"],
+        serde_json::json!({ "stage": "receiving" })
+    );
+    assert!(
+        changes[0]["actor"].as_str().unwrap().contains("job:"),
+        "{changes:?}"
+    );
+}

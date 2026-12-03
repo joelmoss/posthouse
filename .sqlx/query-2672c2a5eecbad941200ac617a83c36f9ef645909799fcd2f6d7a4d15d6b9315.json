@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO domains (workspace_id, name, dbl_clean_at)\n         VALUES ($1, $2, CASE WHEN $3 THEN now() END) RETURNING id",
+  "query": "INSERT INTO domains (workspace_id, name, dbl_clean_at, dbl_checked_at)\n         VALUES ($1, $2, CASE WHEN $3 THEN now() END, CASE WHEN $3 THEN now() END)\n         RETURNING id",
   "describe": {
     "columns": [
       {
@@ -26,5 +26,5 @@
       false
     ]
   },
-  "hash": "98a6af336adf6190bbeb1043f0edfebbc85ad1bed0d47deadeec50a41201d0d1"
+  "hash": "2672c2a5eecbad941200ac617a83c36f9ef645909799fcd2f6d7a4d15d6b9315"
 }

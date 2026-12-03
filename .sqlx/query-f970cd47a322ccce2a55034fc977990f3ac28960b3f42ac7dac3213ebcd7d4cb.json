@@ -1,0 +1,61 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.name, d.ownership_token,\n                  d.dbl_clean_at IS NULL\n                      OR d.dbl_checked_at IS NULL\n                      OR d.dbl_checked_at <= now() - interval '1 day' AS \"dbl_due!\",\n                  d.stage = 'unverified' AND EXISTS (\n                      SELECT 1 FROM domains o\n                      WHERE o.name = d.name AND o.id <> d.id AND o.stage <> 'unverified'\n                  ) AS \"taken!\",\n                  (SELECT r.details ->> 'name' FROM domain_reviews r\n                   WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'\n                   ORDER BY r.raised_at LIMIT 1) AS listed\n           FROM domains d WHERE d.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "ownership_token",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "ownership_token"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "dbl_due!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "taken!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "listed",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "f970cd47a322ccce2a55034fc977990f3ac28960b3f42ac7dac3213ebcd7d4cb"
+}

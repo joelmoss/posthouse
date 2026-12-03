@@ -1,11 +1,13 @@
-//! The domain checks at sign-up (docs/build-plan.md, step 6): Spamhaus's
-//! domain blocklist, looked up during the sign-up, and the registered
-//! domain's age, looked up by a job it queues. What they find that a person
-//! should look at becomes a Review.
+//! The domain checks (docs/build-plan.md, step 6): Spamhaus's domain
+//! blocklist, looked up during the sign-up, the registered domain's age,
+//! looked up by a job it queues, and the Checks of a Domain's DNS records,
+//! which move it through its stages. What they find that a person should
+//! look at becomes a Review.
 //!
 //! DNS and RDAP each sit behind a seam, [`Dns`], [`RecordDns`] and
 //! [`Rdap`], so tests and the local stack can answer for them.
 
+pub mod checker;
 pub mod dbl;
 pub mod dns;
 pub mod rdap;
@@ -31,13 +33,22 @@ pub struct Checks {
     /// `<key>.dbl.dq.spamhaus.net`.
     pub dbl_zone: Arc<str>,
     pub rdap: Arc<dyn Rdap>,
+    /// What a Check of a Domain's records looks up through.
+    pub records: Arc<dyn RecordDns>,
+    /// Where a Check asks for the records.
+    pub nameservers: checker::Nameservers,
 }
 
 /// The kinds of job the checks queue, added to `kinds`.
 pub fn kinds(kinds: Kinds, checks: &Checks) -> Kinds {
     let dbl = checks.clone();
     let rdap = checks.clone();
+    let check = checks.clone();
     kinds
+        .add(checker::JOB, move |conn, job| {
+            let checks = check.clone();
+            Box::pin(async move { checker::run(conn, job, &checks).await })
+        })
         .add(dbl::JOB, move |conn, job| {
             let checks = dbl.clone();
             Box::pin(async move { dbl::retry(conn, job, &checks).await })
@@ -51,6 +62,9 @@ pub fn kinds(kinds: Kinds, checks: &Checks) -> Kinds {
         })
         .on_death(rdap::JOB, |conn, job, error| {
             Box::pin(rdap::gave_up(conn, job, error))
+        })
+        .on_death(checker::JOB, |conn, job, _error| {
+            Box::pin(checker::gave_up(conn, job))
         })
 }
 
