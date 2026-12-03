@@ -7,7 +7,8 @@
   <div class="field{% if address_error.is_some() %} invalid{% endif %}">
     <label for="address">Your new address</label>
     <input id="address" name="address" type="email" value="{{ address }}" placeholder="you@example.com"
-           autocomplete="username" autocapitalize="off" spellcheck="false" required autofocus
+           autocomplete="username" autocapitalize="off" spellcheck="false" required
+           {% if address_error.is_some() || password_error.is_none() %}autofocus{% endif %}
            {% if address_error.is_some() %}aria-describedby="address-error" aria-invalid="true"{% endif %}>
     {% if let Some(error) = address_error %}<p class="error" id="address-error">{{ error }}</p>{% endif %}
   </div>
@@ -15,6 +16,7 @@
     <label for="password">Password</label>
     <input id="password" name="password" type="password" minlength="12" maxlength="256"
            autocomplete="new-password" required
+           {% if address_error.is_none() && password_error.is_some() %}autofocus{% endif %}
            aria-describedby="password-hint{% if password_error.is_some() %} password-error{% endif %}"
            {% if password_error.is_some() %}aria-invalid="true"{% endif %}>
     <p class="hint" id="password-hint">At least 12 characters. A passphrase of a few words is easy to remember.</p>

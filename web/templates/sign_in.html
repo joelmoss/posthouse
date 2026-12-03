@@ -18,7 +18,8 @@
   </div>
   <div class="field">
     <label for="password">Password</label>
-    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <input id="password" name="password" type="password" autocomplete="current-password" required
+           {% if error.is_some() %}autofocus{% endif %}>
   </div>
   <button type="submit" class="secondary">Sign in with a password</button>
 </form>

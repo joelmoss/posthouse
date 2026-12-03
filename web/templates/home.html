@@ -8,11 +8,17 @@
   <dt>Domain</dt>
   <dd>{{ domain.name }} <span class="badge">{{ domain.stage.name() }}</span></dd>
   {% endfor %}
+  <dt>Passkeys</dt>
+  <dd>{% if passkeys == 0 %}None yet{% else if passkeys == 1 %}1 passkey{% else %}{{ passkeys }} passkeys{% endif %}</dd>
 </dl>
 {% if any_unverified %}
 <p>Next, you'll add a DNS record that proves the domain is yours. Until then, Posthouse can't receive or send mail for it.</p>
 {% endif %}
 <div class="actions">
-  <a class="button secondary" href="/passkeys/add">Add a passkey</a>
+  {% if passkeys == 0 %}
+  <a class="button" href="/passkeys/add">Add a passkey</a>
+  {% else %}
+  <a class="button secondary" href="/passkeys/add">Add another passkey</a>
+  {% endif %}
 </div>
 {% endblock %}
