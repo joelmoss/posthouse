@@ -10,7 +10,7 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Redirect, Response};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::auth::tokens::{Token, digest};
@@ -23,8 +23,14 @@ pub const COOKIE_NAME: &str = "__Host-session";
 
 const PREFIX: &str = "phs_";
 
+/// What every session cookie says besides its value.
+const ATTRIBUTES: &str = "Path=/; Secure; HttpOnly; SameSite=Lax";
+
 /// The longest a browser keeps a cookie: Chrome's limit, 400 days.
 const COOKIE_MAX_AGE_SECONDS: u32 = 400 * 24 * 60 * 60;
+
+/// How long a session lasts after the browser's last visit.
+const SESSION_DAYS: i32 = 30;
 
 /// A browser's signed-in session.
 pub struct WebSession {
@@ -32,28 +38,37 @@ pub struct WebSession {
     pub user_id: Uuid,
 }
 
-/// Starts a session for the User, on the connection's transaction. The
-/// `Set-Cookie` value that hands it to the browser.
-pub async fn start(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<HeaderValue> {
+/// Starts a session for the User. The `Set-Cookie` value that hands it to
+/// the browser.
+pub async fn start(db: &PgPool, user_id: Uuid) -> sqlx::Result<HeaderValue> {
+    let mut conn = db.acquire().await?;
+    start_in(&mut conn, user_id).await
+}
+
+/// Starts a session for the User on the connection's transaction, so it
+/// only exists if everything else the transaction does is kept.
+pub async fn start_in(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<HeaderValue> {
     let token = Token::new(PREFIX);
     sqlx::query!(
         "INSERT INTO web_sessions (token_hash, user_id, expires_at, last_seen_at)
-         VALUES ($1, $2, now() + interval '30 days', now())",
+         VALUES ($1, $2, now() + make_interval(days => $3), now())",
         token.hash,
-        user_id
+        user_id,
+        SESSION_DAYS
     )
     .execute(conn)
     .await?;
-    let cookie = format!(
-        "{COOKIE_NAME}={}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={COOKIE_MAX_AGE_SECONDS}",
-        token.secret
-    );
-    Ok(HeaderValue::from_str(&cookie).expect("a token is plain ASCII"))
+    Ok(cookie(&token.secret, COOKIE_MAX_AGE_SECONDS))
 }
 
 /// The `Set-Cookie` value that removes the session cookie.
 pub fn cleared() -> HeaderValue {
-    HeaderValue::from_static("__Host-session=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
+    cookie("", 0)
+}
+
+fn cookie(value: &str, max_age_seconds: u32) -> HeaderValue {
+    let cookie = format!("{COOKIE_NAME}={value}; {ATTRIBUTES}; Max-Age={max_age_seconds}");
+    HeaderValue::from_str(&cookie).expect("a token is plain ASCII")
 }
 
 /// Ends the session.
@@ -99,9 +114,10 @@ impl OptionalFromRequestParts<AppState> for WebSession {
             return Ok(None);
         };
         sqlx::query!(
-            "UPDATE web_sessions SET expires_at = now() + interval '30 days', last_seen_at = now()
+            "UPDATE web_sessions SET expires_at = now() + make_interval(days => $2), last_seen_at = now()
              WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 hour')",
-            session.id
+            session.id,
+            SESSION_DAYS
         )
         .execute(&state.db)
         .await?;

@@ -22,7 +22,27 @@ pub struct Problem {
     retry_after_seconds: Option<u64>,
 }
 
+/// Why a sign-in was refused, for the website, which says so on a page
+/// rather than answering with a problem.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SignInRefusal {
+    /// A wrong address, password or passkey; which, it never says.
+    Wrong,
+    /// Too many wrong guesses: try again after this many seconds.
+    Wait(u64),
+}
+
 impl Problem {
+    /// The refusal this is, if it is one a sign-in gives.
+    pub fn sign_in_refusal(&self) -> Option<SignInRefusal> {
+        match (self.kind, self.retry_after_seconds) {
+            (Some("rate-limited"), Some(seconds)) => Some(SignInRefusal::Wait(seconds)),
+            // An address too long to be anyone's is just a wrong one.
+            (Some("sign-in-failed" | "bad-request"), _) => Some(SignInRefusal::Wrong),
+            _ => None,
+        }
+    }
+
     const fn new(status: StatusCode, kind: &'static str, title: &'static str) -> Self {
         Self {
             status,
@@ -119,18 +139,6 @@ impl Problem {
             detail: None,
             retry_after_seconds: None,
         }
-    }
-}
-
-impl Problem {
-    /// The type, after `https://posthouse.email/problems/`, if it has one.
-    pub fn kind(&self) -> Option<&'static str> {
-        self.kind
-    }
-
-    /// How long to wait, for `rate-limited`.
-    pub fn retry_after_seconds(&self) -> Option<u64> {
-        self.retry_after_seconds
     }
 }
 

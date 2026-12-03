@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE web_sessions SET expires_at = now() + make_interval(days => $2), last_seen_at = now()\n             WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 hour')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "377396a8b34adc143678dd41b52a3e5a7ea8723641a1e34c0e64300801f7f223"
+}

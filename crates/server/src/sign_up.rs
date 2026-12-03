@@ -26,7 +26,9 @@ impl WantedAddress {
     /// Reads an Address as typed. The error says what is wrong with it, for
     /// the person who typed it.
     pub fn parse(typed: &str) -> Result<Self, &'static str> {
-        let address = typed.trim().to_lowercase();
+        // ASCII only: full lowercasing would turn some other letters, such
+        // as the Kelvin sign, into ASCII ones the person never typed.
+        let address = typed.trim().to_ascii_lowercase();
         let Some((local_part, domain)) = address.rsplit_once('@') else {
             return Err("Enter the whole address, such as you@example.com.");
         };

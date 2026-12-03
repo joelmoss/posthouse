@@ -279,8 +279,8 @@ pub async fn finish_sign_in(
 }
 
 /// Checks a passkey sign-in, for the app or the website, and records the
-/// passkey's use. The User it signs in;
-/// otherwise `sign-in-failed`, or `rate-limited` after too many from the
+/// passkey's use. Returns the User it signs in. Refuses with
+/// `sign-in-failed`, or with `rate-limited` after too many failures from the
 /// caller.
 pub(crate) async fn sign_in(
     state: &AppState,
