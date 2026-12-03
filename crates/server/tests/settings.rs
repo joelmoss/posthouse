@@ -45,3 +45,19 @@ fn the_local_stack_uses_its_stand_ins() {
     assert_eq!(local.rdap, RdapSource::StandIn);
     assert!(settings(&[("POSTHOUSE_DQS_KEY", "k"), ("POSTHOUSE_RDAP", "fake")]).is_err());
 }
+
+#[test]
+fn a_dqs_key_and_a_local_blocklist_together_are_refused() {
+    let error = settings(&[
+        ("POSTHOUSE_DQS_KEY", "abc123"),
+        ("POSTHOUSE_DBL_SERVER", "127.0.0.1:5354"),
+    ])
+    .unwrap_err();
+    assert!(error.contains("Both"), "{error}");
+}
+
+#[test]
+fn the_dqs_key_never_shows_in_debug_output() {
+    let settings = settings(&[("POSTHOUSE_DQS_KEY", "abc123")]).unwrap();
+    assert!(!format!("{settings:?}").contains("abc123"));
+}

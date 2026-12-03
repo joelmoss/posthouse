@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use super::reviews::{self, Reason};
-use super::{Checks, registered_domain};
+use super::{Checks, registry_domain};
 use crate::jobs::{self, Job, NewJob};
 
 /// The job that looks up a Domain's age.
@@ -215,8 +215,17 @@ fn registered_on(record: &Record) -> Registration {
         .iter()
         .find(|event| event.action == "registration")
         .and_then(|event| event.date.as_deref())
-        .and_then(|date| date.parse().ok())
+        .and_then(parse_date)
         .map_or(Registration::NoDate, Registration::On)
+}
+
+/// A date as RFC 3339 writes it, or with no time zone, which some
+/// registries leave out, taken as UTC.
+fn parse_date(date: &str) -> Option<Timestamp> {
+    date.parse().ok().or_else(|| {
+        let civil = date.parse::<jiff::civil::DateTime>().ok()?;
+        jiff::tz::TimeZone::UTC.to_timestamp(civil).ok()
+    })
 }
 
 /// The local stack's stand-in for the registries: names to try each answer
@@ -255,9 +264,7 @@ impl Rdap for StandIn {
 }
 
 pub fn job(domain_id: uuid::Uuid) -> NewJob {
-    NewJob::new(JOB)
-        .payload(json!({ "domain_id": domain_id }))
-        .key(format!("{JOB}:{domain_id}"))
+    super::job(JOB, domain_id)
 }
 
 /// The `rdap-age` job: flags a domain younger than 30 days, or one whose age
@@ -268,16 +275,14 @@ pub async fn look_up_age(
     job: &Job,
     checks: &Checks,
 ) -> Result<(), jobs::Error> {
-    let domain_id = super::domain_id(job)?;
-    let name = sqlx::query_scalar!("SELECT name FROM domains WHERE id = $1", domain_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    // Deleted since, so there is nothing to check.
-    let Some(name) = name else {
+    let Some((domain_id, name)) = super::domain(conn, job).await? else {
         return Ok(());
     };
-    let Some(registered) = registered_domain(&name) else {
-        return Err(format!("{name} is a public suffix").into());
+    // Signed up before public suffixes were refused: no registry holds it.
+    let Some(registered) = registry_domain(&name) else {
+        let (reason, details) = unknown(&name, "it is a public suffix, not a registered domain");
+        reviews::raise(conn, domain_id, reason, details).await?;
+        return Ok(());
     };
     let (reason, details) = match checks.rdap.registration(registered).await? {
         Registration::On(at)

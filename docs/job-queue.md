@@ -29,7 +29,7 @@ On shutdown, each worker finishes the job it is running and stops.
 
 | Kind | What | Key |
 | --- | --- | --- |
-| `dbl-lookup` | Retries a blocklist lookup that failed at sign-up ([the domain checks](domain-checks.md)). | `dbl-lookup:<domain id>` |
+| `dbl-lookup` | Retries a blocklist lookup that failed at sign-up ([the domain checks](domain-checks.md)), and raises `dbl_unknown` once it is dead. | `dbl-lookup:<domain id>` |
 | `rdap-age` | Looks up a Domain's age, and raises `age_unknown` once it is dead. | `rdap-age:<domain id>` |
 
 A kind can do something when one of its jobs dies, in the same transaction

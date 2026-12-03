@@ -14,6 +14,9 @@ pub enum Reason {
     /// Listed as spam, phishing, malware or botnet, found by a lookup
     /// retried after sign-up: never Verified.
     DblListed,
+    /// The blocklist lookup kept failing, so the Domain can't become
+    /// Verified until a person looks at it.
+    DblUnknown,
     /// Registered less than 30 days ago.
     NewDomain,
     /// Its registry wouldn't say when it was registered.
@@ -25,6 +28,7 @@ impl Reason {
         match self {
             Self::DblAbused => "dbl_abused",
             Self::DblListed => "dbl_listed",
+            Self::DblUnknown => "dbl_unknown",
             Self::NewDomain => "new_domain",
             Self::AgeUnknown => "age_unknown",
         }
