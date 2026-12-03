@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, version FROM labels\n             WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)\n             ORDER BY version, id LIMIT $4",
+  "query": "SELECT id, version FROM labels\n         WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)\n         ORDER BY version, id LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -39,5 +39,5 @@
       false
     ]
   },
-  "hash": "b80c91688624ec78d03e6fe0f2e5f084cfbd8355baf5f664638e9e606b94b313"
+  "hash": "f0b7ef9d91917f02946abd740b426267d2a09e835762545f61aa55f691acbea5"
 }
