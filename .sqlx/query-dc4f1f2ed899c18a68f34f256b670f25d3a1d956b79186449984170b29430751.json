@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE domains SET last_check = $2, checked_at = to_timestamp($5), failures_in_a_row = $3,\n             unreachable_since = CASE\n                 WHEN $4::bool IS NULL THEN unreachable_since\n                 WHEN $4 THEN coalesce(unreachable_since, now())\n             END\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Int4",
+        "Bool",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dc4f1f2ed899c18a68f34f256b670f25d3a1d956b79186449984170b29430751"
+}

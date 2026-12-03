@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE domains SET dbl_checked_at = now(),\n             dbl_clean_at = CASE WHEN $2 THEN coalesce(dbl_clean_at, now()) END\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9c905f007d08be963bb01acbbc857726f0bf9f6c1e0f8a6b5a7fe7579b9002b0"
+}

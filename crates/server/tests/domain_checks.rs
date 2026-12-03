@@ -37,12 +37,15 @@ async fn reviews(db: &PgPool) -> Vec<(String, Value)> {
         .unwrap()
 }
 
-/// The keys of the jobs waiting to run.
+/// The kinds of the sign-up checks' jobs waiting to run. Each Domain's
+/// `domain-check` job is the records' Checks', tested in records.rs.
 async fn jobs_waiting(db: &PgPool) -> Vec<String> {
-    sqlx::query_scalar("SELECT kind FROM jobs WHERE dead_at IS NULL ORDER BY kind")
-        .fetch_all(db)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT kind FROM jobs WHERE dead_at IS NULL AND kind <> 'domain-check' ORDER BY kind",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap()
 }
 
 /// Whether the Domain has had a clean blocklist lookup.
@@ -173,7 +176,7 @@ async fn a_failed_lookup_signs_up_and_holds_verification_until_a_retry_is_clean(
     assert!(!clean(&db, "example.com").await);
 
     stand_ins.clear("example.com");
-    sqlx::query("UPDATE jobs SET run_at = now()")
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind <> 'domain-check'")
         .execute(&db)
         .await
         .unwrap();
@@ -303,7 +306,7 @@ async fn a_registry_that_keeps_failing_flags_the_age_once_the_job_is_dead(db: Pg
     assert!(reviews(&db).await.is_empty());
 
     // Its last try.
-    sqlx::query("UPDATE jobs SET attempts = $1 - 1, run_at = now()")
+    sqlx::query("UPDATE jobs SET attempts = $1 - 1, run_at = now() WHERE kind <> 'domain-check'")
         .bind(jobs::MAX_ATTEMPTS)
         .execute(&db)
         .await
@@ -432,7 +435,7 @@ async fn a_lookup_that_keeps_failing_raises_a_review_once_its_job_is_dead(db: Pg
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("UPDATE jobs SET attempts = $1 - 1")
+    sqlx::query("UPDATE jobs SET attempts = $1 - 1 WHERE kind <> 'domain-check'")
         .bind(jobs::MAX_ATTEMPTS)
         .execute(&db)
         .await

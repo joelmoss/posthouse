@@ -8,15 +8,15 @@
 //!
 //! The domain checks (step 6) come first: Spamhaus's blocklist is looked up
 //! before the sign-up's transaction, and a listing refuses it. The sign-up
-//! then queues the lookup of its domain's age, and a retry of a blocklist
-//! lookup that failed.
+//! then queues the lookup of its domain's age, a retry of a blocklist
+//! lookup that failed, and the Domain's first background Check.
 
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::audit::{self, Actor};
 use crate::checks::dbl::{self, Dbl};
-use crate::checks::{rdap, registered_domain};
+use crate::checks::{checker, rdap, registered_domain};
 use crate::jobs;
 
 /// The shortest and longest passwords allowed, in characters.
@@ -341,8 +341,9 @@ async fn create(
     .fetch_one(&mut *conn)
     .await?;
     let domain_id = sqlx::query_scalar!(
-        "INSERT INTO domains (workspace_id, name, dbl_clean_at)
-         VALUES ($1, $2, CASE WHEN $3 THEN now() END) RETURNING id",
+        "INSERT INTO domains (workspace_id, name, dbl_clean_at, dbl_checked_at)
+         VALUES ($1, $2, CASE WHEN $3 THEN now() END, CASE WHEN $3 THEN now() END)
+         RETURNING id",
         workspace_id,
         address.domain,
         dbl.clean_enough()
@@ -351,6 +352,7 @@ async fn create(
     .await?;
     dbl::record(&mut *conn, domain_id, dbl).await?;
     jobs::queue(&mut *conn, rdap::job(domain_id)).await?;
+    jobs::queue(&mut *conn, checker::first(domain_id)).await?;
     // Its system labels are its first change, at version 1.
     let mailbox_id = sqlx::query_scalar!(
         "INSERT INTO mailboxes (workspace_id, version) VALUES ($1, 1) RETURNING id",

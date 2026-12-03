@@ -9,7 +9,8 @@
 //! (default `127.0.0.1:8080`, behind Caddy), and reads its passkey settings
 //! from `POSTHOUSE_RP_ID` and `POSTHOUSE_ORIGIN`. Its domain checks need
 //! `POSTHOUSE_DQS_KEY`, Spamhaus's key, or it won't start: the local stack
-//! sets `POSTHOUSE_DBL_SERVER` and `POSTHOUSE_RDAP=stand-in` in its place
+//! sets `POSTHOUSE_DBL_SERVER`, `POSTHOUSE_RDAP=stand-in` and
+//! `POSTHOUSE_CHECKER_DNS` in its place
 //! (see `Settings::from_env`). Logs go to standard error,
 //! filtered by `RUST_LOG` (default `info`). The server never migrates on its
 //! own when it starts: the deploy runs `migrate` first (docs/adr/0011).

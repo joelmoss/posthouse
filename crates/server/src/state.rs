@@ -1,6 +1,7 @@
 //! What every request handler shares, and the settings it is built from.
 
 use crate::auth::limits::{Limiter, Limits};
+use crate::checks::checker::Nameservers;
 use crate::checks::{Checks, dns, rdap};
 use sqlx::PgPool;
 use std::net::SocketAddr;
@@ -52,6 +53,9 @@ pub struct Settings {
     pub limits: Limits,
     pub dbl: DblSource,
     pub rdap: RdapSource,
+    /// A DNS server every Check of a Domain's records asks, in place of the
+    /// domain's own nameservers, such as the local stack's CoreDNS.
+    pub checker_dns: Option<SocketAddr>,
 }
 
 impl Default for Settings {
@@ -63,6 +67,7 @@ impl Default for Settings {
             limits: Limits::default(),
             dbl: DblSource::Local(SocketAddr::from(([127, 0, 0, 1], 5354))),
             rdap: RdapSource::StandIn,
+            checker_dns: Some(SocketAddr::from(([127, 0, 0, 1], 5354))),
         }
     }
 }
@@ -72,7 +77,9 @@ impl Settings {
     /// in 15 minutes, `POSTHOUSE_GUESSES_PER_SIGN_IN_ADDRESS` and
     /// `POSTHOUSE_GUESSES_PER_IP`. Each falls back to the local stack's value.
     ///
-    /// The domain checks don't: the blocklist is Spamhaus's, which needs
+    /// The domain checks don't: Checks ask each domain's own nameservers
+    /// unless `POSTHOUSE_CHECKER_DNS` names a DNS server to ask instead, and
+    /// the blocklist is Spamhaus's, which needs
     /// `POSTHOUSE_DQS_KEY`, unless `POSTHOUSE_DBL_SERVER` names a DNS server
     /// with a fake one, and ages come from the registries unless
     /// `POSTHOUSE_RDAP` is `stand-in`. So a server missing its key refuses
@@ -90,7 +97,7 @@ impl Settings {
             (Some(_), Some(_)) => {
                 return Err("Both POSTHOUSE_DBL_SERVER and POSTHOUSE_DQS_KEY are set. Set POSTHOUSE_DQS_KEY alone for Spamhaus, or POSTHOUSE_DBL_SERVER alone for a local stand-in.".into());
             }
-            (Some(server), None) => DblSource::Local(server.parse()?),
+            (Some(server), None) => DblSource::Local(address("POSTHOUSE_DBL_SERVER", &server)?),
             (None, Some(key)) if !key.trim().is_empty() => DblSource::Spamhaus {
                 key: key.trim().to_owned(),
             },
@@ -107,9 +114,13 @@ impl Settings {
                 );
             }
         };
+        let checker_dns = var("POSTHOUSE_CHECKER_DNS")
+            .map(|server| address("POSTHOUSE_CHECKER_DNS", &server))
+            .transpose()?;
         let mut settings = Self {
             dbl,
             rdap,
+            checker_dns,
             ..Self::default()
         };
         match var("POSTHOUSE_RP_ID") {
@@ -134,6 +145,13 @@ impl Settings {
         }
         Ok(settings)
     }
+}
+
+/// A setting's DNS server address, such as `127.0.0.1:5354`.
+fn address(variable: &str, value: &str) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    value.parse().map_err(|_| {
+        format!("{variable} is {value:?}: give an address and port, such as 127.0.0.1:5354").into()
+    })
 }
 
 #[derive(Clone)]
@@ -187,9 +205,19 @@ fn checks(settings: &Settings) -> Result<Checks, Box<dyn std::error::Error + Sen
         )?),
         RdapSource::StandIn => Arc::new(rdap::StandIn),
     };
+    let (records, nameservers): (Arc<dyn crate::checks::RecordDns>, _) = match settings.checker_dns
+    {
+        Some(server) => (
+            Arc::new(dns::Resolved::at(server)?),
+            Nameservers::Pinned(server),
+        ),
+        None => (Arc::new(dns::Resolved::system()?), Nameservers::Own),
+    };
     Ok(Checks {
         dns,
         dbl_zone: dbl_zone.into(),
         rdap,
+        records,
+        nameservers,
     })
 }

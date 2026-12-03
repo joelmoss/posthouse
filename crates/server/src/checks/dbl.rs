@@ -233,6 +233,11 @@ pub async fn retry(conn: &mut PgConnection, job: &Job, checks: &Checks) -> Resul
     let Some((domain_id, name)) = super::domain(conn, job).await? else {
         return Ok(());
     };
+    // A Check of the Domain's records looked it up since, and had a clean
+    // answer: a listing now is only the daily lookup's to log.
+    if clean(conn, domain_id).await? {
+        return Ok(());
+    }
     let dbl = look_up(checks, &name).await;
     if let Dbl::Failed(error) = dbl {
         return Err(error.into());
@@ -253,7 +258,21 @@ pub async fn retry(conn: &mut PgConnection, job: &Job, checks: &Checks) -> Resul
 /// Domain can't become Verified until a person looks at it.
 pub async fn gave_up(conn: &mut PgConnection, job: &Job, error: &str) -> Result<(), jobs::Error> {
     let domain_id = super::domain_id(job)?;
+    if clean(conn, domain_id).await? {
+        return Ok(());
+    }
     let details = json!({ "why": "the blocklist lookup kept failing", "last_error": error });
     reviews::raise(conn, domain_id, Reason::DblUnknown, details).await?;
     Ok(())
+}
+
+/// Whether the Domain has had a clean lookup.
+async fn clean(conn: &mut PgConnection, domain_id: Uuid) -> sqlx::Result<bool> {
+    let clean = sqlx::query_scalar!(
+        r#"SELECT dbl_clean_at IS NOT NULL AS "clean!" FROM domains WHERE id = $1"#,
+        domain_id
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(clean.unwrap_or(false))
 }
