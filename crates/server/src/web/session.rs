@@ -10,7 +10,7 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Redirect, Response};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::audit::{self, Actor, Caller, Event, Via};
@@ -66,7 +66,7 @@ pub async fn start(
     .execute(&mut *conn)
     .await?;
     let via = Via::WebSession(session_id);
-    audit::record(conn, actor, caller, Event::SignIn { user_id, via }).await?;
+    audit::record(conn, actor, Some(caller), Event::SignIn { user_id, via }).await?;
     Ok(cookie(&token.secret, COOKIE_MAX_AGE_SECONDS))
 }
 
@@ -94,16 +94,31 @@ pub async fn end(
         user_id: session.user_id,
         via: Via::WebSession(session.id),
     };
-    audit::record(conn, actor, caller, event).await
+    audit::record(conn, actor, Some(caller), event).await
+}
+
+/// Deletes the sessions that have expired, recording each as ended by the
+/// clean-up.
+pub async fn end_expired(db: &PgPool) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    let ended =
+        sqlx::query!("DELETE FROM web_sessions WHERE expires_at <= now() RETURNING id, user_id")
+            .fetch_all(&mut *tx)
+            .await?;
+    for session in ended {
+        let event = Event::SignOut {
+            user_id: session.user_id,
+            via: Via::WebSession(session.id),
+        };
+        audit::record(&mut tx, &Actor::CleanUp, None, event).await?;
+    }
+    tx.commit().await
 }
 
 impl WebSession {
     /// The session's User, acting through it.
     pub fn actor(&self) -> Actor {
-        Actor::User {
-            user_id: self.user_id,
-            via: Via::WebSession(self.id),
-        }
+        Actor::web_session(self.user_id, self.id)
     }
 }
 

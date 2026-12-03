@@ -5,7 +5,8 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::web::{sign_up, submit};
+use common::passkey::answer_registration;
+use common::web::{post_script, sign_up, submit};
 use common::*;
 use posthouse_server::audit::{self, Actor};
 use posthouse_server::cleanup;
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
 use std::collections::BTreeSet;
 use uuid::Uuid;
+use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 
 /// The tables with no audit trigger, and why. Any other table without one
 /// fails `every_table_is_audited_or_exempt`.
@@ -431,10 +433,77 @@ async fn signing_in_and_out_on_the_website_is_recorded(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn the_clean_up_acts_as_itself(db: PgPool) {
-    user(&db, ADDRESS, Some(PASSWORD)).await;
+async fn a_passkey_added_on_the_website_is_added_by_the_user_through_their_session(db: PgPool) {
     let app = app(db.clone());
-    sign_in_with_password(&app).await;
+    let session = sign_up(&app, "joel@example.com", PASSWORD).await;
+    let begun = post_script(&app, "/passkeys/begin", json!({}), Some(&session)).await;
+    let begun = begun.json();
+    let credential = answer_registration(&mut SoftPasskey::new(true), &begun["public_key"]);
+    let added = post_script(
+        &app,
+        "/passkeys/finish",
+        json!({ "challenge_id": begun["challenge_id"], "credential": credential }),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::NO_CONTENT, "{}", added.text);
+
+    let session_id = events(&db, "sign_in").await[0]["row_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let passkey = &entries(&db, "passkeys").await[0];
+    let user = passkey["user_id"].as_str().unwrap();
+    assert_eq!(
+        passkey["actor"],
+        format!("user:{user} web-session:{session_id}")
+    );
+    assert_eq!(passkey["after"]["credential"], "[secret]");
+}
+
+/// Refreshes a token pair, as the app does.
+async fn refresh(app: &axum::Router, refresh_token: &Value) -> Value {
+    post(
+        app,
+        "/v1/auth/refresh",
+        json!({ "refresh_token": refresh_token }),
+    )
+    .await
+    .body
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_device_revoked_for_a_reused_refresh_token_is_signed_out(db: PgPool) {
+    let user = user(&db, ADDRESS, Some(PASSWORD)).await;
+    let app = app(db.clone());
+    let first = sign_in_with_password(&app).await.body;
+    let second = refresh(&app, &first["refresh_token"]).await;
+    refresh(&app, &second["refresh_token"]).await;
+    // A copy of the first refresh token, long after it was used.
+    refresh(&app, &first["refresh_token"]).await;
+
+    let device = first["device_id"].as_str().unwrap();
+    let actor = format!("user:{user} device:{device}");
+    let sign_out = &events(&db, "sign_out").await[0];
+    assert_eq!(sign_out["actor"], actor);
+    assert_eq!(sign_out["row_id"], device);
+    let revoked = entries(&db, "devices").await;
+    assert_eq!(revoked.last().unwrap()["action"], "delete");
+    assert_eq!(revoked.last().unwrap()["actor"], actor);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_clean_up_signs_out_devices_and_sessions_it_removes(db: PgPool) {
+    let user = user(&db, ADDRESS, Some(PASSWORD)).await;
+    let app = app(db.clone());
+    let device = sign_in_with_password(&app).await.body["device_id"].clone();
+    submit(
+        &app,
+        "/sign-in",
+        &[("address", ADDRESS), ("password", PASSWORD)],
+        None,
+    )
+    .await;
     let mut tx = audit::begin(&db, &Actor::Operator("testing".into()), None)
         .await
         .unwrap();
@@ -442,10 +511,26 @@ async fn the_clean_up_acts_as_itself(db: PgPool) {
         .execute(&mut *tx)
         .await
         .unwrap();
+    sqlx::query("UPDATE web_sessions SET expires_at = now() - interval '1 second'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 
     cleanup::run(&db).await.unwrap();
 
+    let signed_out = events(&db, "sign_out").await;
+    assert_eq!(signed_out.len(), 2, "{signed_out:#?}");
+    for entry in &signed_out {
+        assert_eq!(entry["actor"], "clean-up");
+        assert_eq!(entry["user_id"], json!(user));
+    }
+    let tables: BTreeSet<&str> = signed_out
+        .iter()
+        .map(|entry| entry["table_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tables, BTreeSet::from(["devices", "web_sessions"]));
+    assert!(signed_out.iter().any(|entry| entry["row_id"] == device));
     let removed = entries(&db, "devices").await;
     assert_eq!(removed.last().unwrap()["action"], "delete");
     assert_eq!(removed.last().unwrap()["actor"], "clean-up");
