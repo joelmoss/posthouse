@@ -488,3 +488,21 @@ async fn a_domain_that_is_a_public_suffix_has_its_age_unknown_at_once(db: PgPool
     assert!(matches!(ran[..], [Ran::Finished(_)]), "{ran:?}");
     assert_eq!(reviews(&db).await[0].0, "age_unknown");
 }
+
+#[test]
+fn the_registry_holds_the_domain_under_the_icann_suffix() {
+    use posthouse_server::checks::registry_domain;
+    // Under a private suffix, the registry holds the suffix itself.
+    assert_eq!(registry_domain("joel.github.io"), Some("github.io"));
+    // A wildcard rule, *.kawasaki.jp, needs the label under it.
+    assert_eq!(
+        registry_domain("example.foo.kawasaki.jp"),
+        Some("example.foo.kawasaki.jp")
+    );
+    // An exception to it, !city.kawasaki.jp, is a domain of its own.
+    assert_eq!(
+        registry_domain("www.city.kawasaki.jp"),
+        Some("city.kawasaki.jp")
+    );
+    assert_eq!(registry_domain("co.uk"), None);
+}

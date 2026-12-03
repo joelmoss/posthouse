@@ -20,16 +20,16 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use tokio::sync::watch;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::{EnvFilter, filter_fn};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 const USAGE: &str = "usage: posthouse-server migrate | serve";
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter())
-        .with_writer(std::io::stderr)
-        .init();
+    start_logging();
     let command = std::env::args().nth(1);
     let result = match command.as_deref() {
         Some("migrate") => migrate().await,
@@ -48,16 +48,21 @@ async fn main() -> ExitCode {
     }
 }
 
-/// What to log: `RUST_LOG`, or `info`. Never the DNS resolver's own logs,
-/// whatever `RUST_LOG` says: they name each query, and a blocklist query
-/// carries Spamhaus's key.
-fn log_filter() -> EnvFilter {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    ["hickory_proto", "hickory_net", "hickory_resolver"]
-        .into_iter()
-        .fold(filter, |filter, target| {
-            filter.add_directive(format!("{target}=off").parse().expect("a valid directive"))
-        })
+/// Logs to standard error what `RUST_LOG` asks for, or `info`, but never
+/// the DNS resolver's own logs: they name each query, and a blocklist query
+/// carries Spamhaus's key. That is a filter of its own, so no `RUST_LOG`
+/// directive, however specific, can turn them back on.
+fn start_logging() {
+    let asked = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let not_resolver = filter_fn(|metadata| !metadata.target().starts_with("hickory"));
+    tracing_subscriber::registry()
+        .with(asked)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(not_resolver),
+        )
+        .init();
 }
 
 async fn migrate() -> Result<(), Box<dyn Error>> {
