@@ -177,7 +177,7 @@ pub async fn finish_registration(
         stored,
         name
     )
-    .fetch_one(&state.db)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(id)
 }
