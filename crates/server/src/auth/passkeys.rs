@@ -97,7 +97,7 @@ impl From<sqlx::Error> for RegistrationError {
 
 /// Begins registering a passkey for the User: the options for the browser,
 /// and the challenge to finish with. `name` is how the passkey sheet shows the
-/// User, such as their recovery address.
+/// User, such as their sign-in address.
 pub async fn begin_registration(
     state: &AppState,
     user_id: Uuid,

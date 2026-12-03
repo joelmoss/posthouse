@@ -30,7 +30,7 @@ impl Default for Settings {
 
 impl Settings {
     /// `POSTHOUSE_RP_ID`, `POSTHOUSE_ORIGIN`, and the failed sign-ins allowed
-    /// in 15 minutes, `POSTHOUSE_GUESSES_PER_RECOVERY_ADDRESS` and
+    /// in 15 minutes, `POSTHOUSE_GUESSES_PER_SIGN_IN_ADDRESS` and
     /// `POSTHOUSE_GUESSES_PER_IP`. Each falls back to the local stack's value.
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
         let mut settings = Self::default();
@@ -48,8 +48,8 @@ impl Settings {
                 settings.origin
             ),
         }
-        if let Ok(count) = std::env::var("POSTHOUSE_GUESSES_PER_RECOVERY_ADDRESS") {
-            settings.limits.per_recovery_address = count.parse()?;
+        if let Ok(count) = std::env::var("POSTHOUSE_GUESSES_PER_SIGN_IN_ADDRESS") {
+            settings.limits.per_sign_in_address = count.parse()?;
         }
         if let Ok(count) = std::env::var("POSTHOUSE_GUESSES_PER_IP") {
             settings.limits.per_ip = count.parse()?;

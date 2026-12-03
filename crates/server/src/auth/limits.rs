@@ -1,5 +1,5 @@
 //! Making callers wait after too many failed sign-ins, counted for each
-//! recovery address and each IP address. Counts live in memory: there is one
+//! sign-in address and each IP address. Counts live in memory: there is one
 //! server, and a restart only forgets them.
 
 use crate::problem::Problem;
@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// Failed sign-ins allowed for one recovery address in each window.
-    pub per_recovery_address: u32,
+    /// Failed sign-ins allowed for one sign-in address in each window.
+    pub per_sign_in_address: u32,
     /// Failed sign-ins allowed from one IP address in each window.
     pub per_ip: u32,
     /// Passkey sign-ins begun from one IP address in each window, failed or
@@ -25,7 +25,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            per_recovery_address: 10,
+            per_sign_in_address: 10,
             per_ip: 30,
             passkey_begins_per_ip: 60,
             window: Duration::from_secs(15 * 60),
@@ -36,7 +36,7 @@ impl Default for Limits {
 /// What attempts are counted against.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
-    RecoveryAddress(String),
+    SignInAddress(String),
     Ip(IpAddr),
     PasskeyBegin(IpAddr),
 }
@@ -109,7 +109,7 @@ impl Limiter {
 
     fn limit(&self, key: &Key) -> u32 {
         match key {
-            Key::RecoveryAddress(_) => self.limits.per_recovery_address,
+            Key::SignInAddress(_) => self.limits.per_sign_in_address,
             Key::Ip(_) => self.limits.per_ip,
             Key::PasskeyBegin(_) => self.limits.passkey_begins_per_ip,
         }

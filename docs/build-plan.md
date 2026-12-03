@@ -54,14 +54,26 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    Domains, Addresses, Mailboxes, messages, the per-Mailbox change log), built
    for many of each even though M1 allows one, the API service, and sign-in: passkeys, an Argon2id-hashed password fallback, access and refresh
    tokens.
-4. **Sign-up on posthouse.email.** Enter the domain; create the User with a
-   passkey or password, and a recovery address outside that domain confirmed
-   by a code (refused if another User already has it, since Users sign in
-   with it when using a password); this creates the Workspace; then create the Mailbox and its
-   Addresses.
-   The recovery code is the first mail Posthouse sends, so this step needs the
-   sending setup (see
-   [Parallel track](#parallel-track-sending-setup-and-warm-up)).
+4. **Sign-up on posthouse.email.** The person enters the Address they want
+   and a password, and nothing else. In one go, that creates the User, with
+   the Address as their sign-in address, their Workspace, the Domain
+   (Unverified), the Mailbox and the Address as its primary Address. The next
+   page offers to add a passkey. Sign-up sends no mail: the new Address
+   can't receive any until MX moves, so ownership is proven in step 5 by the
+   TXT record.
+   - A sign-in address belongs to one User. A sign-up for an address already
+     taken replaces the earlier User, and the Workspace their sign-up made,
+     while that Domain is still Unverified; once it is Verified, the sign-up
+     is refused. An Unverified Workspace holds no mail, so nothing is lost.
+   - A Workspace whose Domain is still Unverified after 14 days is deleted.
+   - The website is pages rendered by the server from askama templates in
+     `web/`, with a small script for passkeys and no JavaScript build step.
+     A Website session is a row in Postgres named by a random token in a
+     Secure, HttpOnly, SameSite=Lax cookie, lasting 30 days from the last
+     visit, and forms are protected against cross-site posts.
+   - There is no recovery yet: a User who forgets their password and has no
+     passkey is locked out. That's acceptable while Joel is the only User;
+     recovery is a beta entry condition.
 5. **Domain checks.** At sign-up: the spam blocklist (Spamhaus DBL), whether
    the domain is already on Posthouse, and newly registered domains flagged
    for review. Then the TXT record that proves ownership, a page listing the
@@ -101,8 +113,8 @@ payment, the iPhone app, search, import, actions such as archive and labels.
 ## Parallel track: sending setup and warm-up
 
 Sending is set up alongside M1, not after it, because an IP's reputation takes
-weeks to build and M1's sign-up codes already need it. By the time M2 adds
-sending to the app, the IP should have weeks of clean history.
+weeks to build. By the time M2 adds sending to the app, the IP should have
+weeks of clean history.
 
 1. **Confirm with the host.** Port 25 open, and hosting other people's
    mailboxes allowed, in writing.
@@ -117,9 +129,8 @@ sending to the app, the IP should have weeks of clean history.
 5. **Register with the mailbox providers.** Google Postmaster Tools, Microsoft
    SNDS and JMRP, and Yahoo's complaint feedback loop, so problems show up
    early.
-6. **Warm up with real mail.** Only mail people expect: sign-up codes, plus
-   Joel's own mail from a `posthouse.email` address once M1 can receive
-   replies. Keep volume low and steady, and raise it slowly over weeks. No
+6. **Warm up with real mail.** Only mail people expect: Joel's own mail from a
+   `posthouse.email` address once M1 can receive replies. Keep volume low and steady, and raise it slowly over weeks. No
    bulk or test blasts.
 
 **Done when**
@@ -237,6 +248,8 @@ flowchart LR
 - [ ] Abuse controls: sending limits, outbound spam scoring, automatic holds,
   and `abuse@` and `postmaster@` read by a person.
 - [ ] Import and switch-over work for someone who isn't Joel.
+- [ ] A way back in for a User who can't sign in: a recovery address, and
+  perhaps a phone number or other ways.
 - [ ] A restore drill passed within the last month.
 - [ ] Business ready: prices, terms, privacy policy, data-processing agreement
   and the company.
@@ -260,6 +273,7 @@ Each item is listed under the first milestone that needs it.
 | Sync protocol | [The spec](specs/sync-protocol.md); changes return each object's latest state ([ADR 0009](adr/0009-changes-return-latest-state.md)), and Devices replay the outbox over the server's state ([ADR 0010](adr/0010-outbox-replayed-over-server-state.md)) |
 | Organising mail | Labels on Messages, no folders ([ADR 0008](adr/0008-labels-on-messages.md)); archiving decided with the Mac app's design |
 | Unknown recipients | Refused during SMTP; catch-all later, as an opt-in Domain setting |
+| Sign-up | The Address they want and a password; no recovery address and no mail sent. The Address is their sign-in address; a later sign-up replaces it while its Domain is Unverified |
 
 **M2**
 
@@ -267,6 +281,9 @@ Each item is listed under the first milestone that needs it.
 - [ ] Trial length, and the sending limits for new Workspaces.
 
 **Later milestones**
+
+- [ ] How a User gets back in when they can't sign in: a recovery address, a
+  phone number, or other ways. Needed before beta.
 
 - [ ] Storage limits per plan (switch-over and import).
 - [ ] Whether the iPhone list needs UICollectionView instead of SwiftUI at 100k

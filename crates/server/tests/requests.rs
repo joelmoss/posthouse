@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 fn sign_in_body(device: Value) -> Value {
-    json!({ "recovery_address": ADDRESS, "password": PASSWORD, "device": device })
+    json!({ "sign_in_address": ADDRESS, "password": PASSWORD, "device": device })
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -115,7 +115,7 @@ async fn a_request_body_over_64_kb_is_too_large(db: PgPool) {
 fn tight_limits() -> Settings {
     Settings {
         limits: Limits {
-            per_recovery_address: 2,
+            per_sign_in_address: 2,
             per_ip: 3,
             window: Duration::from_secs(60),
             ..Limits::default()
@@ -128,7 +128,7 @@ async fn wrong_password(app: &axum::Router, address: &str) -> Response {
     post(
         app,
         "/v1/auth/password",
-        json!({ "recovery_address": address, "password": "wrong", "device": device() }),
+        json!({ "sign_in_address": address, "password": "wrong", "device": device() }),
     )
     .await
 }
@@ -172,7 +172,7 @@ fn forwarded(ip: &str, address: &str) -> Request<Body> {
         .header("content-type", "application/json")
         .header("x-forwarded-for", ip)
         .body(Body::from(
-            json!({ "recovery_address": address, "password": "wrong", "device": device() })
+            json!({ "sign_in_address": address, "password": "wrong", "device": device() })
                 .to_string(),
         ))
         .unwrap()
@@ -208,7 +208,7 @@ async fn a_forwarded_ip_address_from_elsewhere_is_ignored(db: PgPool) {
             .header("content-type", "application/json")
             .header("x-forwarded-for", format!("198.51.100.{n}"))
             .body(Body::from(
-                json!({ "recovery_address": address, "password": "wrong", "device": device() })
+                json!({ "sign_in_address": address, "password": "wrong", "device": device() })
                     .to_string(),
             ))
             .unwrap();
@@ -297,14 +297,14 @@ async fn an_ipv6_caller_is_counted_by_its_64_block(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_recovery_address_too_long_to_exist_is_a_bad_request(db: PgPool) {
+async fn a_sign_in_address_too_long_to_exist_is_a_bad_request(db: PgPool) {
     let app = app(db);
     let address = format!("{}@example.net", "x".repeat(250));
 
     let response = post(
         &app,
         "/v1/auth/password",
-        json!({ "recovery_address": address, "password": "wrong", "device": device() }),
+        json!({ "sign_in_address": address, "password": "wrong", "device": device() }),
     )
     .await;
 

@@ -118,15 +118,15 @@ pub fn device() -> Value {
     json!({ "name": "Joel's MacBook Pro", "platform": "mac" })
 }
 
-pub async fn user(db: &PgPool, recovery_address: &str, password: Option<&str>) -> Uuid {
+pub async fn user(db: &PgPool, sign_in_address: &str, password: Option<&str>) -> Uuid {
     let hash = match password {
         Some(password) => Some(password::hash_password(password).await),
         None => None,
     };
     sqlx::query_scalar(
-        "INSERT INTO users (recovery_address, password_hash) VALUES ($1, $2) RETURNING id",
+        "INSERT INTO users (sign_in_address, password_hash) VALUES ($1, $2) RETURNING id",
     )
-    .bind(recovery_address)
+    .bind(sign_in_address)
     .bind(hash)
     .fetch_one(db)
     .await
@@ -140,7 +140,7 @@ pub async fn sign_in_with_password(app: &Router) -> Response {
     post(
         app,
         "/v1/auth/password",
-        json!({ "recovery_address": ADDRESS, "password": PASSWORD, "device": device() }),
+        json!({ "sign_in_address": ADDRESS, "password": PASSWORD, "device": device() }),
     )
     .await
 }

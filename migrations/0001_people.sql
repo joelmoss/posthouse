@@ -8,9 +8,17 @@ CREATE TABLE users (
     id               uuid        PRIMARY KEY DEFAULT uuidv7(),
     -- Only to greet them on the website.
     name             text,
-    -- Always confirmed: a sign-up in progress lives elsewhere until its code
-    -- is entered, so an unconfirmed address never blocks its real owner.
-    recovery_address text        NOT NULL UNIQUE
+    -- The Address they signed up with, kept here so it survives that
+    -- Address being removed. A later sign-up for the same address replaces
+    -- this User while its Domain is still Unverified (docs/build-plan.md,
+    -- step 4), so an unproven claim never blocks the real owner for long.
+    sign_in_address  text        NOT NULL UNIQUE
+                                 CHECK (sign_in_address = lower(sign_in_address)
+                                        AND length(sign_in_address) <= 254
+                                        AND position('@' IN sign_in_address) > 1),
+    -- Optional, and not yet asked for: how a User who can't sign in gets back
+    -- in. It is at a domain outside all of their Workspaces.
+    recovery_address text        UNIQUE
                                  CHECK (recovery_address = lower(recovery_address)
                                         AND length(recovery_address) <= 254
                                         AND position('@' IN recovery_address) > 1),
