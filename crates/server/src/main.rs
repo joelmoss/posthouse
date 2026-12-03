@@ -5,17 +5,28 @@
 //!     posthouse-server serve     serve HTTP until stopped
 //!
 //! Both read `DATABASE_URL`; `serve` listens on `POSTHOUSE_LISTEN`
-//! (default `127.0.0.1:8080`). The server never migrates on its own when it
-//! starts: the deploy runs `migrate` first (docs/adr/0011).
+//! (default `127.0.0.1:8080`, behind Caddy), and reads its passkey settings
+//! from `POSTHOUSE_RP_ID` and `POSTHOUSE_ORIGIN`. Logs go to standard error,
+//! filtered by `RUST_LOG` (default `info`). The server never migrates on its
+//! own when it starts: the deploy runs `migrate` first (docs/adr/0011).
 
-use posthouse_server::{db, http};
+use posthouse_server::state::{AppState, Settings};
+use posthouse_server::{cleanup, db, http};
 use std::error::Error;
+use std::net::SocketAddr;
 use std::process::ExitCode;
+use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "usage: posthouse-server migrate | serve";
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let command = std::env::args().nth(1);
     let result = match command.as_deref() {
         Some("migrate") => migrate().await,
@@ -43,10 +54,13 @@ async fn migrate() -> Result<(), Box<dyn Error>> {
 
 async fn serve() -> Result<(), Box<dyn Error>> {
     let db = db::connect().await?;
+    let state = AppState::new(db, Settings::from_env()?)?;
+    tokio::spawn(cleanup::every_hour(state.clone()));
     let address = std::env::var("POSTHOUSE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    println!("Listening on {address}");
-    axum::serve(listener, http::router(db))
+    tracing::info!("listening on {address}");
+    let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())

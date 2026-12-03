@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE refresh_tokens SET used_at = coalesce(used_at, now()), replaced_by = $2\n         WHERE hash = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aba379b8198b6bb2cbc70b8df0a852f42a5199ad8d2f0c3d36ed2708f1de3d80"
+}

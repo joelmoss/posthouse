@@ -46,26 +46,34 @@ CREATE TABLE devices (
 
 CREATE INDEX devices_user ON devices (user_id);
 
-CREATE TABLE access_tokens (
-    hash       bytea       PRIMARY KEY CHECK (length(hash) = 32),
-    device_id  uuid        NOT NULL REFERENCES devices ON DELETE CASCADE,
-    expires_at timestamptz NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE INDEX access_tokens_device ON access_tokens (device_id);
-
 -- Each refresh token is used once. A used one is kept until it expires: if it
--- comes back, someone has a copy, and the Device is revoked.
+-- comes back, someone has a copy, and the Device is revoked, unless it is a
+-- retry of a refresh whose answer was lost (docs/specs/sync-protocol.md,
+-- section 2).
 CREATE TABLE refresh_tokens (
-    hash       bytea       PRIMARY KEY CHECK (length(hash) = 32),
-    device_id  uuid        NOT NULL REFERENCES devices ON DELETE CASCADE,
-    expires_at timestamptz NOT NULL,
-    used_at    timestamptz,
-    created_at timestamptz NOT NULL DEFAULT now()
+    hash        bytea       PRIMARY KEY CHECK (length(hash) = 32),
+    device_id   uuid        NOT NULL REFERENCES devices ON DELETE CASCADE,
+    expires_at  timestamptz NOT NULL,
+    used_at     timestamptz,
+    -- The refresh token that using this one produced.
+    replaced_by bytea,
+    created_at  timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE INDEX refresh_tokens_device ON refresh_tokens (device_id);
+
+-- Each access token is issued with a refresh token, and goes if that refresh
+-- token is discarded.
+CREATE TABLE access_tokens (
+    hash               bytea       PRIMARY KEY CHECK (length(hash) = 32),
+    device_id          uuid        NOT NULL REFERENCES devices ON DELETE CASCADE,
+    refresh_token_hash bytea       NOT NULL REFERENCES refresh_tokens ON DELETE CASCADE,
+    expires_at         timestamptz NOT NULL,
+    created_at         timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX access_tokens_device ON access_tokens (device_id);
+CREATE INDEX access_tokens_refresh_token ON access_tokens (refresh_token_hash);
 
 -- A User signed in to posthouse.email in a browser. Not a Device.
 CREATE TABLE web_sessions (

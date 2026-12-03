@@ -1,0 +1,125 @@
+//! What the API tests share: the app as a client sees it, and Users to sign in.
+#![allow(dead_code)]
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::{HeaderMap, Request, StatusCode};
+use http_body_util::BodyExt;
+use posthouse_server::auth::password;
+use posthouse_server::http::router;
+use posthouse_server::state::{AppState, Settings};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use std::net::SocketAddr;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+/// Where requests come from unless a test says otherwise: not this machine,
+/// so the server ignores any X-Forwarded-For.
+pub const CALLER: ([u8; 4], u16) = ([203, 0, 113, 7], 50000);
+
+pub const APP_VERSION: &str = "mac 1.0.0 (1)";
+
+pub fn app(db: PgPool) -> Router {
+    app_with(db, Settings::default(), CALLER.into())
+}
+
+pub fn app_with(db: PgPool, settings: Settings, peer: SocketAddr) -> Router {
+    let state = AppState::new(db, settings).expect("valid settings");
+    router(state).layer(MockConnectInfo(peer))
+}
+
+/// The app for a state a test also uses directly.
+pub fn app_for(state: AppState) -> Router {
+    router(state).layer(MockConnectInfo(SocketAddr::from(CALLER)))
+}
+
+pub struct Response {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Value,
+}
+
+impl Response {
+    /// The problem type, after `/problems/`.
+    pub fn problem(&self) -> &str {
+        self.body["type"]
+            .as_str()
+            .and_then(|t| t.strip_prefix("https://posthouse.email/problems/"))
+            .unwrap_or_else(|| panic!("not a problem: {}", self.body))
+    }
+}
+
+pub async fn send(app: &Router, request: Request<Body>) -> Response {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| panic!("not JSON ({status}): {}", String::from_utf8_lossy(&bytes)))
+    };
+    Response {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// A request as the Mac app sends it.
+pub fn request(method: &str, path: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("posthouse-app", APP_VERSION)
+}
+
+pub async fn post(app: &Router, path: &str, body: Value) -> Response {
+    let request = request("POST", path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    send(app, request).await
+}
+
+pub async fn post_signed_in(app: &Router, path: &str, access_token: &str) -> Response {
+    let request = request("POST", path)
+        .header("authorization", format!("Bearer {access_token}"))
+        .body(Body::empty())
+        .unwrap();
+    send(app, request).await
+}
+
+pub fn device() -> Value {
+    json!({ "name": "Joel's MacBook Pro", "platform": "mac" })
+}
+
+pub async fn user(db: &PgPool, recovery_address: &str, password: Option<&str>) -> Uuid {
+    let hash = match password {
+        Some(password) => Some(password::hash_password(password).await),
+        None => None,
+    };
+    sqlx::query_scalar(
+        "INSERT INTO users (recovery_address, password_hash) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(recovery_address)
+    .bind(hash)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+pub const ADDRESS: &str = "joel@example.net";
+pub const PASSWORD: &str = "correct horse battery staple";
+
+pub async fn sign_in_with_password(app: &Router) -> Response {
+    post(
+        app,
+        "/v1/auth/password",
+        json!({ "recovery_address": ADDRESS, "password": PASSWORD, "device": device() }),
+    )
+    .await
+}

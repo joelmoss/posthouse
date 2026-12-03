@@ -4,13 +4,18 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::http::router;
+use posthouse_server::state::{AppState, Settings};
 use sqlx::PgPool;
 use std::time::Duration;
 use tower::ServiceExt;
 
 async fn health(db: PgPool) -> StatusCode {
     let request = Request::get("/health").body(Body::empty()).unwrap();
-    router(db).oneshot(request).await.unwrap().status()
+    router(AppState::new(db, Settings::default()).unwrap())
+        .oneshot(request)
+        .await
+        .unwrap()
+        .status()
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

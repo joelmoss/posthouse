@@ -1,0 +1,233 @@
+//! Devices and their token pairs (docs/specs/sync-protocol.md, section 2).
+//!
+//! Tokens are 32 random bytes behind a prefix that says which kind they are.
+//! The server stores only their SHA-256: they are too random to need a slow
+//! hash.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{Executor, PgConnection, Postgres};
+use uuid::Uuid;
+
+use super::guard::SignedIn;
+use crate::problem::{ApiJson, Problem};
+use crate::state::AppState;
+
+const ACCESS_PREFIX: &str = "pha_";
+const REFRESH_PREFIX: &str = "phr_";
+
+/// A new token, and the hash the server keeps of it.
+pub(crate) struct Token {
+    pub secret: String,
+    pub hash: Vec<u8>,
+}
+
+impl Token {
+    fn new(prefix: &str) -> Self {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("the operating system's random source");
+        let secret = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes));
+        let hash = digest(&secret);
+        Self { secret, hash }
+    }
+}
+
+/// The SHA-256 the server keeps of a token.
+pub(crate) fn digest(token: &str) -> Vec<u8> {
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Mac,
+    Ios,
+}
+
+impl Platform {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mac => "mac",
+            Self::Ios => "ios",
+        }
+    }
+}
+
+/// The Device a sign-in creates, as the app describes it.
+#[derive(Debug, Deserialize)]
+pub struct NewDevice {
+    pub name: String,
+    pub platform: Platform,
+}
+
+impl NewDevice {
+    /// Checks the request's Device before anything else is done with it.
+    pub fn check(&self) -> Result<(), Problem> {
+        let length = self.name.chars().count();
+        if self.name.trim().is_empty() || length > 100 {
+            return Err(Problem::bad_request());
+        }
+        Ok(())
+    }
+
+    pub async fn create(&self, conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<Uuid> {
+        sqlx::query_scalar!(
+            "INSERT INTO devices (user_id, name, platform, last_seen_at)
+             VALUES ($1, $2, $3, now()) RETURNING id",
+            user_id,
+            self.name,
+            self.platform.as_str()
+        )
+        .fetch_one(conn)
+        .await
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct TokenPair {
+    pub device_id: Uuid,
+    pub access_token: String,
+    pub access_expires_at: String,
+    pub refresh_token: String,
+    pub refresh_expires_at: String,
+}
+
+/// Issues a new pair to the Device: an access token for an hour, and a
+/// refresh token for 90 days.
+pub(crate) async fn issue_pair(
+    conn: &mut PgConnection,
+    device_id: Uuid,
+) -> sqlx::Result<(TokenPair, Vec<u8>)> {
+    let access = Token::new(ACCESS_PREFIX);
+    let refresh = Token::new(REFRESH_PREFIX);
+    let times = sqlx::query!(
+        r#"WITH refresh AS (
+               INSERT INTO refresh_tokens (hash, device_id, expires_at)
+               VALUES ($2, $1, now() + interval '90 days')
+               RETURNING hash, expires_at
+           ),
+           access AS (
+               INSERT INTO access_tokens (hash, device_id, refresh_token_hash, expires_at)
+               SELECT $3, $1, hash, now() + interval '1 hour' FROM refresh
+               RETURNING expires_at
+           )
+           SELECT to_char(access.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "access_expires_at!",
+                  to_char(refresh.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "refresh_expires_at!"
+           FROM access, refresh"#,
+        device_id,
+        refresh.hash,
+        access.hash
+    )
+    .fetch_one(conn)
+    .await?;
+    let pair = TokenPair {
+        device_id,
+        access_token: access.secret,
+        access_expires_at: times.access_expires_at,
+        refresh_token: refresh.secret,
+        refresh_expires_at: times.refresh_expires_at,
+    };
+    Ok((pair, refresh.hash))
+}
+
+/// Marks the Device as just seen, writing at most once an hour.
+pub(crate) async fn seen(
+    conn: impl Executor<'_, Database = Postgres>,
+    device_id: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query!(
+        "UPDATE devices SET last_seen_at = now()
+         WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 hour')",
+        device_id
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Revokes a Device. Its tokens go with it.
+async fn revoke(conn: impl Executor<'_, Database = Postgres>, device_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query!("DELETE FROM devices WHERE id = $1", device_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Revokes the Device that sent the request.
+pub async fn sign_out(
+    State(state): State<AppState>,
+    signed_in: SignedIn,
+) -> Result<StatusCode, Problem> {
+    revoke(&state.db, signed_in.device_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct Refresh {
+    refresh_token: String,
+}
+
+/// Swaps a refresh token for a new pair. Each refresh token is used once: one
+/// that comes back has been copied, and the Device is revoked, unless it is a
+/// retry of a refresh whose answer was lost: first used under a minute ago,
+/// and the refresh token it produced still unused. Then the lost pair is
+/// discarded and a fresh one issued.
+pub async fn refresh(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<Refresh>,
+) -> Result<Json<TokenPair>, Problem> {
+    let mut tx = state.db.begin().await?;
+    // Locked, so two refreshes with one token can't both find it unused.
+    let old = sqlx::query!(
+        r#"SELECT device_id, used_at IS NOT NULL AS "used!",
+                  coalesce(used_at > now() - interval '60 seconds', false) AS "in_grace!",
+                  replaced_by
+           FROM refresh_tokens
+           WHERE hash = $1 AND expires_at > now()
+           FOR UPDATE"#,
+        digest(&request.refresh_token)
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Problem::device_revoked)?;
+
+    if old.used {
+        let lost = match (old.in_grace, old.replaced_by) {
+            (true, Some(successor)) => sqlx::query_scalar!(
+                "SELECT hash FROM refresh_tokens WHERE hash = $1 AND used_at IS NULL FOR UPDATE",
+                successor
+            )
+            .fetch_optional(&mut *tx)
+            .await?,
+            _ => None,
+        };
+        let Some(lost) = lost else {
+            revoke(&mut *tx, old.device_id).await?;
+            tx.commit().await?;
+            tracing::warn!(device_id = %old.device_id, "refresh token reused: device revoked");
+            return Err(Problem::device_revoked());
+        };
+        // Its access token goes with it.
+        sqlx::query!("DELETE FROM refresh_tokens WHERE hash = $1", lost)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let (pair, new_hash) = issue_pair(&mut tx, old.device_id).await?;
+    sqlx::query!(
+        "UPDATE refresh_tokens SET used_at = coalesce(used_at, now()), replaced_by = $2
+         WHERE hash = $1",
+        digest(&request.refresh_token),
+        new_hash
+    )
+    .execute(&mut *tx)
+    .await?;
+    seen(&mut *tx, old.device_id).await?;
+    tx.commit().await?;
+    Ok(Json(pair))
+}
