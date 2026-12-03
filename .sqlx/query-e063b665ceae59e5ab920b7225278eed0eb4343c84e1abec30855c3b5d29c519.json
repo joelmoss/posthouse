@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT audit_add_months(current_date), audit_drop_months(current_date)",
+  "query": "SELECT audit_add_months(utc_today), audit_drop_months(utc_today)\n         FROM (SELECT (now() AT TIME ZONE 'UTC')::date AS utc_today) today",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       null
     ]
   },
-  "hash": "1a9b08baafc4f815dcc1337efc3b56ed214d1aa31ee7cdcc7fcc0de2a96292b0"
+  "hash": "e063b665ceae59e5ab920b7225278eed0eb4343c84e1abec30855c3b5d29c519"
 }

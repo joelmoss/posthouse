@@ -11,6 +11,7 @@ use common::*;
 use posthouse_server::audit::{self, Actor};
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
+use posthouse_server::web::session::{self, WebSession};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
 use std::collections::BTreeSet;
@@ -90,6 +91,19 @@ async fn events(db: &PgPool, action: &str) -> Vec<Value> {
     .fetch_all(db)
     .await
     .unwrap()
+}
+
+/// The entries for the action, once there are some: for those written after
+/// the request has been answered.
+async fn eventually(db: &PgPool, action: &str) -> Vec<Value> {
+    for _ in 0..100 {
+        let found = events(db, action).await;
+        if !found.is_empty() {
+            return found;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("no {action} entry was written");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -316,7 +330,7 @@ async fn keeping_months_adds_this_month_and_the_three_after(db: PgPool) {
     audit::keep_months(&db).await.unwrap();
 
     let expected: Vec<String> = sqlx::query_scalar(
-        "SELECT 'entries_' || to_char(date_trunc('month', current_date) + make_interval(months => m), 'YYYY_MM')
+        "SELECT 'entries_' || to_char(date_trunc('month', (now() AT TIME ZONE 'UTC')::date) + make_interval(months => m), 'YYYY_MM')
          FROM generate_series(0, 3) m ORDER BY 1",
     )
     .fetch_all(&db)
@@ -383,7 +397,9 @@ async fn signing_in_and_out_in_the_app_is_recorded(db: PgPool) {
 async fn a_failed_sign_in_is_recorded_only_for_a_real_user(db: PgPool) {
     let user = user(&db, ADDRESS, Some(PASSWORD)).await;
     let app = app(db.clone());
-    for address in [ADDRESS, "stranger@example.org"] {
+    // The stranger first: their failure writes nothing, so once the real
+    // User's entry is in, the stranger's would be too.
+    for address in ["stranger@example.org", ADDRESS] {
         let response = post(
             &app,
             "/v1/auth/password",
@@ -392,7 +408,8 @@ async fn a_failed_sign_in_is_recorded_only_for_a_real_user(db: PgPool) {
         .await;
         assert_eq!(response.status, StatusCode::UNAUTHORIZED);
     }
-    let failed = events(&db, "sign_in_failed").await;
+    // Written after the answer goes.
+    let failed = eventually(&db, "sign_in_failed").await;
     assert_eq!(failed.len(), 1, "{failed:#?}");
     assert_eq!(failed[0]["user_id"], json!(user));
     assert_eq!(failed[0]["actor"], "sign-in: 203.0.113.7");
@@ -534,4 +551,113 @@ async fn the_clean_up_signs_out_devices_and_sessions_it_removes(db: PgPool) {
     let removed = entries(&db, "devices").await;
     assert_eq!(removed.last().unwrap()["action"], "delete");
     assert_eq!(removed.last().unwrap()["actor"], "clean-up");
+}
+
+/// Signs a User in with their password on the website and in the app.
+async fn signed_in_twice(app: &axum::Router, address: &str) {
+    let page = submit(
+        app,
+        "/sign-in",
+        &[("address", address), ("password", PASSWORD)],
+        None,
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.text);
+    let response = post(
+        app,
+        "/v1/auth/password",
+        json!({ "sign_in_address": address, "password": PASSWORD, "device": device() }),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+}
+
+/// The tables of the sign-outs recorded for the User, and by whom.
+async fn signed_out(db: &PgPool, address: &str) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT e.table_name, e.actor FROM audit_entries e
+         JOIN audit_entries u ON u.table_name = 'users' AND u.action = 'create'
+                             AND u.row_id = e.user_id::text
+         WHERE e.action = 'sign_out' AND u.after ->> 'sign_in_address' = $1
+         ORDER BY e.table_name",
+    )
+    .bind(address)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_user_a_sign_up_replaces_is_signed_out_everywhere(db: PgPool) {
+    let app = app(db.clone());
+    sign_up(&app, "joel@example.com", PASSWORD).await;
+    signed_in_twice(&app, "joel@example.com").await;
+
+    sign_up(&app, "joel@example.com", PASSWORD).await;
+
+    let by = "sign-up: 203.0.113.7".to_owned();
+    // The first sign-up's own session, the website one and the Device.
+    assert_eq!(
+        signed_out(&db, "joel@example.com").await,
+        [
+            ("devices".to_owned(), by.clone()),
+            ("web_sessions".to_owned(), by.clone()),
+            ("web_sessions".to_owned(), by),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_user_the_clean_up_removes_is_signed_out_everywhere(db: PgPool) {
+    let app = app(db.clone());
+    sign_up(&app, "joel@example.com", PASSWORD).await;
+    signed_in_twice(&app, "joel@example.com").await;
+    sqlx::query("UPDATE workspaces SET created_at = now() - interval '15 days'")
+        .execute(&mut setup(&db).await)
+        .await
+        .unwrap();
+
+    cleanup::run(&db).await.unwrap();
+
+    let ended = signed_out(&db, "joel@example.com").await;
+    assert_eq!(ended.len(), 3, "{ended:?}");
+    assert!(
+        ended.iter().all(|(_, actor)| actor == "clean-up"),
+        "{ended:?}"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_session_ended_twice_is_recorded_once(db: PgPool) {
+    let user = user(&db, ADDRESS, Some(PASSWORD)).await;
+    let app = app(db.clone());
+    submit(
+        &app,
+        "/sign-in",
+        &[("address", ADDRESS), ("password", PASSWORD)],
+        None,
+    )
+    .await;
+    let session_id: Uuid = sqlx::query_scalar("SELECT id FROM web_sessions")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let caller = audit::Caller {
+        ip: "203.0.113.7".parse().unwrap(),
+        user_agent: None,
+    };
+    // As two sign-outs at once would: each found the session before either
+    // ended it.
+    for _ in 0..2 {
+        let session = WebSession {
+            id: session_id,
+            user_id: user,
+        };
+        let mut tx = db.begin().await.unwrap();
+        session::end(&mut tx, &session.actor(), &caller, &session)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    assert_eq!(events(&db, "sign_out").await.len(), 1);
 }

@@ -25,7 +25,7 @@ use webauthn_rs_proto::{
 
 use super::limits::{ClientIp, Key};
 use super::tokens::{NewDevice, TokenPair};
-use crate::audit::{self, Actor, Caller, FailedSignIn, Via};
+use crate::audit::{self, Actor, Caller, Via};
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
@@ -314,8 +314,7 @@ pub(crate) async fn sign_in(
             Verified::No { passkey_of } => {
                 attempt.keep();
                 if let Some(user_id) = passkey_of {
-                    audit::record_failed_sign_in(&state.db, caller, FailedSignIn::User(user_id))
-                        .await?;
+                    audit::record_failed_sign_in(&state.db, caller, user_id);
                 }
                 return Err(Problem::sign_in_failed());
             }

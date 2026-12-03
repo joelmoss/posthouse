@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO audit_entries (actor, user_id, action, ip, user_agent)\n             SELECT $1, id, 'sign_in_failed', $3::text::inet, $4 FROM users WHERE id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c21a7cd57ea52ba827a9272c69a1ebde5dc0fbbfdab0325dfd012408a903fe8e"
+}
