@@ -54,6 +54,8 @@ pub enum Actor {
     SignUp(IpAddr),
     /// Someone signing in, not yet known, from this IP.
     SignIn(IpAddr),
+    /// A background job, of this kind.
+    Job { kind: String, id: Uuid },
     /// The hourly clean-up.
     CleanUp,
     /// A fix made by hand, and why.
@@ -127,6 +129,7 @@ impl fmt::Display for Actor {
             } => write!(f, "user:{user_id} web-session:{id}"),
             Self::SignUp(ip) => write!(f, "sign-up: {ip}"),
             Self::SignIn(ip) => write!(f, "sign-in: {ip}"),
+            Self::Job { kind, id } => write!(f, "job: {kind} {id}"),
             Self::CleanUp => f.write_str("clean-up"),
             Self::Operator(reason) => write!(f, "operator: {reason}"),
         }

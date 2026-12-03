@@ -1,0 +1,39 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET\n               attempts = attempts + 1,\n               last_error = $3,\n               run_at = now() + make_interval(secs => least(60 << attempts, $4)),\n               dead_at = CASE WHEN attempts + 1 >= $5 THEN now() END\n           WHERE id = $1 AND attempts = $2\n           RETURNING attempts, dead_at IS NOT NULL AS \"dead!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "dead!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Text",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "2d9956907ab311018473c7328599bf44672999abeb1dbc2a88e6d7063ba5d85f"
+}

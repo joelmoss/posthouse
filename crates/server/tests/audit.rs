@@ -41,6 +41,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ("messages", "mail: the change log covers it"),
     ("message_labels", "mail: the change log covers it"),
     ("deletion_markers", "mail: they are the record of deletions"),
+    (
+        "jobs",
+        "short-lived: work waiting to run; what a job changes is audited as it",
+    ),
 ];
 
 #[sqlx::test(migrator = "MIGRATOR")]

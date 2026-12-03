@@ -8,6 +8,7 @@ pub mod auth;
 pub mod cleanup;
 pub mod db;
 pub mod http;
+pub mod jobs;
 pub mod mailbox;
 pub mod me;
 pub mod problem;
