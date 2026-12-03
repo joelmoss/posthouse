@@ -36,7 +36,9 @@ The actor is one of:
 | `migration` | A migration that changes rows |
 | `operator: <reason>` | A fix made by hand |
 
-A failed sign-in is recorded only against a real User: a wrong password for
+A sign-out is recorded whenever a Device or Website session ends: signed
+out, revoked because a used refresh token came back, or removed by the
+clean-up once it expired. A failed sign-in is recorded only against a real User: a wrong password for
 their sign-in address, or a passkey of theirs that didn't verify.
 
 Entries are kept in month partitions in the `audit` schema, which the hourly

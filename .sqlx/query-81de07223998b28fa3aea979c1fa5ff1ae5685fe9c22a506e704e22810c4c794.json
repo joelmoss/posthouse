@@ -1,16 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM devices WHERE id = $1 FOR UPDATE",
+  "query": "SELECT user_id FROM devices WHERE id = $1 FOR UPDATE",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id",
+        "name": "user_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
             "table": "devices",
-            "name": "id"
+            "name": "user_id"
           }
         }
       }
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "2761ee391026ce2ee5e3c713f821678bfb2922cc54bc96922b77a927152a9edc"
+  "hash": "81de07223998b28fa3aea979c1fa5ff1ae5685fe9c22a506e704e22810c4c794"
 }

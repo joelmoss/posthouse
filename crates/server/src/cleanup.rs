@@ -9,7 +9,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::audit::{self, Actor};
+use crate::audit::{self, Actor, Event, Via};
 use crate::state::AppState;
 
 /// How long deletion markers are kept (docs/specs/sync-protocol.md, section 4).
@@ -33,9 +33,7 @@ pub async fn run(db: &PgPool) -> sqlx::Result<()> {
     sqlx::query!("DELETE FROM auth_challenges WHERE expires_at <= now()")
         .execute(db)
         .await?;
-    sqlx::query!("DELETE FROM web_sessions WHERE expires_at <= now()")
-        .execute(db)
-        .await?;
+    crate::web::session::end_expired(db).await?;
     crate::sign_up::delete_unverified(db).await?;
     let mailboxes = sqlx::query_scalar!(
         "SELECT DISTINCT mailbox_id FROM deletion_markers
@@ -83,12 +81,15 @@ async fn prune_deletion_markers(db: &PgPool, mailbox_id: Uuid) -> sqlx::Result<(
 /// refreshing take their locks, so none of them waits on another.
 async fn clean_device(db: &PgPool, device_id: Uuid) -> sqlx::Result<()> {
     let mut tx = audit::begin(db, &Actor::CleanUp, None).await?;
-    let held = sqlx::query_scalar!("SELECT id FROM devices WHERE id = $1 FOR UPDATE", device_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if held.is_none() {
+    let held = sqlx::query_scalar!(
+        "SELECT user_id FROM devices WHERE id = $1 FOR UPDATE",
+        device_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(user_id) = held else {
         return Ok(());
-    }
+    };
     let can_refresh = sqlx::query_scalar!(
         r#"SELECT EXISTS (
                SELECT 1 FROM refresh_tokens WHERE device_id = $1 AND expires_at > now()
@@ -114,6 +115,11 @@ async fn clean_device(db: &PgPool, device_id: Uuid) -> sqlx::Result<()> {
         sqlx::query!("DELETE FROM devices WHERE id = $1", device_id)
             .execute(&mut *tx)
             .await?;
+        let event = Event::SignOut {
+            user_id,
+            via: Via::Device(device_id),
+        };
+        audit::record(&mut tx, &Actor::CleanUp, None, event).await?;
     }
     tx.commit().await
 }

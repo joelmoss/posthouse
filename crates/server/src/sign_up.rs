@@ -9,6 +9,8 @@
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::audit::{self, Actor};
+
 /// The shortest and longest passwords allowed, in characters.
 pub const PASSWORD_LENGTHS: std::ops::RangeInclusive<usize> = 12..=256;
 
@@ -216,7 +218,7 @@ pub async fn delete_unverified(db: &PgPool) -> sqlx::Result<()> {
 }
 
 async fn delete_if_unverified(db: &PgPool, workspace_id: Uuid) -> sqlx::Result<()> {
-    let mut tx = crate::audit::begin(db, &crate::audit::Actor::CleanUp, None).await?;
+    let mut tx = audit::begin(db, &Actor::CleanUp, None).await?;
     // Holding its Domains, check again: one may have been verified since.
     let proven = sqlx::query_scalar!(
         "SELECT stage <> 'unverified' AS proven FROM domains WHERE workspace_id = $1 FOR UPDATE",

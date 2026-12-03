@@ -60,6 +60,24 @@ pub enum Actor {
     Operator(String),
 }
 
+impl Actor {
+    /// A User, through an app on this Device.
+    pub fn device(user_id: Uuid, device_id: Uuid) -> Self {
+        Self::User {
+            user_id,
+            via: Via::Device(device_id),
+        }
+    }
+
+    /// A User, through the website in this session.
+    pub fn web_session(user_id: Uuid, session_id: Uuid) -> Self {
+        Self::User {
+            user_id,
+            via: Via::WebSession(session_id),
+        }
+    }
+}
+
 impl fmt::Display for Actor {
     /// The forms the `audit_entries.actor` check allows.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -143,16 +161,16 @@ pub async fn begin(
 pub enum Event {
     /// The User signed in: a Device was added, or a Website session started.
     SignIn { user_id: Uuid, via: Via },
-    /// The User signed out: their Device was revoked, or a Website session
-    /// ended.
+    /// The User was signed out: their Device was revoked or removed, or a
+    /// Website session ended or expired.
     SignOut { user_id: Uuid, via: Via },
 }
 
-/// Records an event, by `actor`.
+/// Records an event, by `actor`, and the request that made it, if one did.
 pub async fn record(
     conn: &mut PgConnection,
     actor: &Actor,
-    caller: &Caller,
+    caller: Option<&Caller>,
     event: Event,
 ) -> sqlx::Result<()> {
     let (action, user_id, via) = match event {
@@ -167,8 +185,8 @@ pub async fn record(
         via.table(),
         via.id().to_string(),
         action,
-        caller.ip.to_string(),
-        caller.user_agent
+        caller.map(|caller| caller.ip.to_string()),
+        caller.and_then(|caller| caller.user_agent.as_deref())
     )
     .execute(conn)
     .await?;
@@ -184,8 +202,9 @@ pub enum FailedSignIn<'a> {
 }
 
 /// Records a failed sign-in against the User it was for. Nothing is recorded
-/// when there is no such User, so addresses strangers type are never kept,
-/// but the query is the same either way, so its timing doesn't say which.
+/// when there is no such User, so addresses strangers type are never kept.
+/// The same query runs either way, but only a real User's writes a row, so
+/// it takes slightly longer; the password check, far slower, hides that.
 pub async fn record_failed_sign_in(
     db: &PgPool,
     caller: &Caller,

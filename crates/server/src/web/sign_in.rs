@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::session::{self, WebSession};
 use super::{PageError, render};
-use crate::audit::{Actor, Caller, Via};
+use crate::audit::{Actor, Caller};
 use crate::auth::password;
 use crate::problem::SignInRefusal;
 use crate::state::AppState;
@@ -67,10 +67,7 @@ pub async fn with_password(
         }
     };
     let session_id = Uuid::now_v7();
-    let actor = Actor::User {
-        user_id,
-        via: Via::WebSession(session_id),
-    };
+    let actor = Actor::web_session(user_id, session_id);
     let mut tx = state.db.begin().await?;
     let cookie = session::start(&mut tx, &actor, &caller, session_id, user_id, earlier).await?;
     tx.commit().await?;

@@ -6,7 +6,7 @@ use axum::http::request::Parts;
 use uuid::Uuid;
 
 use super::tokens::digest;
-use crate::audit::{self, Actor, Via};
+use crate::audit::{self, Actor};
 use crate::problem::Problem;
 use crate::state::AppState;
 
@@ -42,10 +42,7 @@ impl FromRequestParts<AppState> for SignedIn {
         .ok_or_else(Problem::unauthorized)?;
         // Most requests have nothing to write.
         if signed_in.stale {
-            let actor = Actor::User {
-                user_id: signed_in.user_id,
-                via: Via::Device(signed_in.device_id),
-            };
+            let actor = Actor::device(signed_in.user_id, signed_in.device_id);
             let mut tx = audit::begin(&state.db, &actor, None).await?;
             super::tokens::mark_seen(&mut *tx, signed_in.device_id).await?;
             tx.commit().await?;
