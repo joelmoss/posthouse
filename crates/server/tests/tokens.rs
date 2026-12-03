@@ -157,12 +157,27 @@ async fn a_retry_within_a_minute_gets_a_fresh_pair_and_the_lost_one_is_discarded
     assert_eq!(devices(&db).await, 1);
     let lost_access = post_signed_in(&app, "/v1/auth/sign-out", token(&lost, "access_token")).await;
     assert_eq!(lost_access.problem(), "unauthorized");
-    assert_eq!(
-        refresh(&app, token(&lost, "refresh_token")).await.problem(),
-        "device-revoked"
-    );
     let next = refresh(&app, token(&retry.body, "refresh_token")).await;
     assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_discarded_refresh_token_that_comes_back_revokes_the_device(db: PgPool) {
+    let (app, first) = signed_in(&db).await;
+    let lost = refresh(&app, token(&first, "refresh_token")).await.body;
+    let retry = refresh(&app, token(&first, "refresh_token")).await.body;
+
+    // Whoever holds the discarded pair, the app or a thief, it comes back.
+    let response = refresh(&app, token(&lost, "refresh_token")).await;
+
+    assert_eq!(response.problem(), "device-revoked");
+    assert_eq!(devices(&db).await, 0);
+    assert_eq!(
+        refresh(&app, token(&retry, "refresh_token"))
+            .await
+            .problem(),
+        "device-revoked"
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

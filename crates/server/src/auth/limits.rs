@@ -61,11 +61,13 @@ impl Limiter {
         }
     }
 
-    /// Refuses, with how long to wait, if any of the keys has used up its
-    /// failures for the current window.
-    pub fn check(&self, keys: &[Key]) -> Result<(), Problem> {
+    /// Starts a sign-in attempt, counting it as a failure until `forgive` says
+    /// it succeeded. Counting it now, under the lock, means guesses sent at
+    /// once can't all slip in before any of them fails. Refuses, with how long
+    /// to wait, if any of the keys has used up its failures for the window.
+    pub fn attempt(&self, keys: &[Key]) -> Result<(), Problem> {
         let now = Instant::now();
-        let windows = self.windows.lock().expect("limiter lock");
+        let mut windows = self.windows.lock().expect("limiter lock");
         let wait = keys
             .iter()
             .filter_map(|key| {
@@ -74,16 +76,10 @@ impl Limiter {
                 (now < ends && window.failures >= self.limit(key)).then(|| ends - now)
             })
             .max();
-        match wait {
+        if let Some(wait) = wait {
             // Round up, so a caller who waits as told is let in.
-            Some(wait) => Err(Problem::rate_limited(wait.as_secs() + 1)),
-            None => Ok(()),
+            return Err(Problem::rate_limited(wait.as_secs() + 1));
         }
-    }
-
-    pub fn record_failure(&self, keys: &[Key]) {
-        let now = Instant::now();
-        let mut windows = self.windows.lock().expect("limiter lock");
         for key in keys {
             let window = windows.entry(key.clone()).or_insert(Window {
                 started: now,
@@ -96,6 +92,17 @@ impl Limiter {
                 };
             }
             window.failures += 1;
+        }
+        Ok(())
+    }
+
+    /// Takes back an attempt that succeeded.
+    pub fn forgive(&self, keys: &[Key]) {
+        let mut windows = self.windows.lock().expect("limiter lock");
+        for key in keys {
+            if let Some(window) = windows.get_mut(key) {
+                window.failures = window.failures.saturating_sub(1);
+            }
         }
     }
 

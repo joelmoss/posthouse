@@ -266,7 +266,7 @@ pub async fn finish_sign_in(
 ) -> Result<Json<TokenPair>, Problem> {
     request.device.check()?;
     let keys = [Key::Ip(ip)];
-    state.limiter.check(&keys)?;
+    state.limiter.attempt(&keys)?;
 
     let mut tx = state.db.begin().await?;
     let signed_in =
@@ -274,9 +274,9 @@ pub async fn finish_sign_in(
     let Some((user_id, passkey_id, passkey)) = signed_in else {
         // The used challenge stays used.
         tx.commit().await?;
-        state.limiter.record_failure(&keys);
         return Err(Problem::sign_in_failed());
     };
+    state.limiter.forgive(&keys);
     let stored = serde_json::to_value(&passkey).map_err(Problem::internal)?;
     sqlx::query!(
         "UPDATE passkeys SET credential = $2, last_used_at = now() WHERE id = $1",

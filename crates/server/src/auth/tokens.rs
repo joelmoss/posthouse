@@ -176,7 +176,8 @@ pub struct Refresh {
 /// that comes back has been copied, and the Device is revoked, unless it is a
 /// retry of a refresh whose answer was lost: first used under a minute ago,
 /// and the refresh token it produced still unused. Then the lost pair is
-/// discarded and a fresh one issued.
+/// discarded and a fresh one issued, and the discarded refresh token counts as
+/// used.
 pub async fn refresh(
     State(state): State<AppState>,
     ApiJson(request): ApiJson<Refresh>,
@@ -212,10 +213,21 @@ pub async fn refresh(
             tracing::warn!(device_id = %old.device_id, "refresh token reused: device revoked");
             return Err(Problem::device_revoked());
         };
-        // Its access token goes with it.
-        sqlx::query!("DELETE FROM refresh_tokens WHERE hash = $1", lost)
-            .execute(&mut *tx)
-            .await?;
+        // The lost pair is discarded: its access token goes, and its refresh
+        // token is kept as used, so if it ever comes back, from the app or a
+        // thief, the Device is revoked.
+        sqlx::query!(
+            "DELETE FROM access_tokens WHERE refresh_token_hash = $1",
+            lost
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            "UPDATE refresh_tokens SET used_at = now() WHERE hash = $1",
+            lost
+        )
+        .execute(&mut *tx)
+        .await?;
     }
 
     let (pair, new_hash) = issue_pair(&mut tx, old.device_id).await?;
