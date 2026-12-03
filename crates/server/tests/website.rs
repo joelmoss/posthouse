@@ -144,6 +144,18 @@ async fn a_post_from_another_site_is_refused(db: PgPool) {
         .unwrap();
     assert_eq!(load(&app, request).await.status, StatusCode::FORBIDDEN);
 
+    let unsigned = Request::builder()
+        .method("POST")
+        .uri("/sign-out")
+        .header(header::COOKIE, &session)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        load(&app, unsigned).await.status,
+        StatusCode::FORBIDDEN,
+        "a post that doesn't say where it came from"
+    );
+
     let sign_up = submit_from(
         &app,
         "/sign-up",

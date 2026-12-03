@@ -65,7 +65,7 @@ pub struct AppState {
     pub limiter: Arc<Limiter>,
     /// The website's origin, such as `https://posthouse.email`, which its own
     /// pages send with every post.
-    pub origin: Arc<str>,
+    pub website_origin: Arc<str>,
 }
 
 impl AppState {
@@ -78,7 +78,7 @@ impl AppState {
             db,
             webauthn: Arc::new(webauthn),
             limiter: Arc::new(Limiter::new(settings.limits)),
-            origin: settings.origin.origin().ascii_serialization().into(),
+            website_origin: settings.origin.origin().ascii_serialization().into(),
         })
     }
 }

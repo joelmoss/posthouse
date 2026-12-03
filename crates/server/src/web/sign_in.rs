@@ -13,6 +13,7 @@ use super::session;
 use super::{PageError, render};
 use crate::auth::limits::ClientIp;
 use crate::auth::password;
+use crate::problem::SignInRefusal;
 use crate::state::AppState;
 
 #[derive(Template, Default)]
@@ -41,8 +42,8 @@ pub async fn with_password(
     let user_id = match password::check(&state, ip, &form.address, &form.password).await {
         Ok(user_id) => user_id,
         Err(problem) => {
-            let (status, error) = match (problem.kind(), problem.retry_after_seconds()) {
-                (Some("rate-limited"), Some(seconds)) => {
+            let (status, error) = match problem.sign_in_refusal() {
+                Some(SignInRefusal::Wait(seconds)) => {
                     let minutes = seconds.div_ceil(60).max(1);
                     let unit = if minutes == 1 { "minute" } else { "minutes" };
                     (
@@ -50,11 +51,11 @@ pub async fn with_password(
                         format!("Too many wrong guesses. Try again in {minutes} {unit}."),
                     )
                 }
-                (Some("sign-in-failed" | "bad-request"), _) => (
+                Some(SignInRefusal::Wrong) => (
                     StatusCode::UNAUTHORIZED,
                     "That address or password isn't right.".to_owned(),
                 ),
-                _ => return Err(PageError::internal("password sign-in failed on our side")),
+                None => return Err(PageError::internal("password sign-in failed on our side")),
             };
             let page = SignInPage {
                 address: form.address.trim().to_owned(),
@@ -63,16 +64,6 @@ pub async fn with_password(
             return Ok((status, render(&page)).into_response());
         }
     };
-    signed_in(&state, user_id, "/").await
-}
-
-/// Starts a session for the User, and sends the browser on.
-pub(super) async fn signed_in(
-    state: &AppState,
-    user_id: uuid::Uuid,
-    to: &str,
-) -> Result<Response, PageError> {
-    let mut conn = state.db.acquire().await?;
-    let cookie = session::start(&mut conn, user_id).await?;
-    Ok(([(SET_COOKIE, cookie)], Redirect::to(to)).into_response())
+    let cookie = session::start(&state.db, user_id).await?;
+    Ok(([(SET_COOKIE, cookie)], Redirect::to("/")).into_response())
 }

@@ -17,9 +17,9 @@ use super::tokens::{NewDevice, TokenPair};
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
-/// How many passwords may be hashed or checked at once. Each takes about 19 MiB and a
-/// core for a moment, so a burst of sign-ins waits its turn rather than
-/// exhausting the server.
+/// How many passwords may be hashed or checked at once. Each takes about
+/// 19 MiB and a core for a moment, so a burst of sign-ins or sign-ups waits
+/// its turn rather than exhausting the server.
 const CHECKS_AT_ONCE: usize = 4;
 
 /// Turns at hashing or checking a password, shared by every request.
@@ -110,8 +110,8 @@ pub async fn sign_in(
 }
 
 /// Checks a sign-in address and password, for the app or the website, and
-/// counts a wrong guess against both the address and the caller. The User
-/// they belong to; otherwise `sign-in-failed`, `rate-limited`, or
+/// counts a wrong guess against both the address and the caller. Returns the
+/// User they belong to. Refuses with `sign-in-failed`, `rate-limited`, or
 /// `bad-request` for an address too long to be anyone's.
 pub(crate) async fn check(
     state: &AppState,
@@ -119,7 +119,8 @@ pub(crate) async fn check(
     typed_address: &str,
     password: &str,
 ) -> Result<Uuid, Problem> {
-    let address = typed_address.trim().to_lowercase();
+    // As sign-up stores it: only ASCII letters are lowercased.
+    let address = typed_address.trim().to_ascii_lowercase();
     // No User's address is longer, and the limiter keeps what it is given.
     if address.chars().count() > MAX_ADDRESS_LENGTH {
         return Err(Problem::bad_request());

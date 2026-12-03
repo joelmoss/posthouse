@@ -16,12 +16,6 @@ CREATE TABLE users (
                                  CHECK (sign_in_address = lower(sign_in_address)
                                         AND length(sign_in_address) <= 254
                                         AND position('@' IN sign_in_address) > 1),
-    -- Optional, and not yet asked for: how a User who can't sign in gets back
-    -- in. It is at a domain outside all of their Workspaces.
-    recovery_address text        UNIQUE
-                                 CHECK (recovery_address = lower(recovery_address)
-                                        AND length(recovery_address) <= 254
-                                        AND position('@' IN recovery_address) > 1),
     -- Argon2id, in PHC string form. Null for a User with passkeys only.
     password_hash    text,
     created_at       timestamptz NOT NULL DEFAULT now()

@@ -16,7 +16,7 @@ use super::session::{self, WebSession};
 use super::{AddPasskeyPage, PageError, render};
 use crate::auth::limits::ClientIp;
 use crate::auth::passkeys::{self, Assertion, RegistrationError};
-use crate::problem::Problem;
+use crate::problem::{Problem, SignInRefusal};
 use crate::state::AppState;
 
 /// How a passkey added on the website is listed until its User renames it.
@@ -115,21 +115,20 @@ pub async fn sign_in(
     let user_id =
         match passkeys::sign_in(&state, ip, request.challenge_id, request.credential).await {
             Ok(user_id) => user_id,
-            Err(problem) if problem.kind() == Some("rate-limited") => {
-                return Ok(failed(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "Too many tries. Wait a few minutes, then try again.",
-                ));
+            Err(problem) => {
+                return match problem.sign_in_refusal() {
+                    Some(SignInRefusal::Wait(_)) => Ok(failed(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many tries. Wait a few minutes, then try again.",
+                    )),
+                    Some(SignInRefusal::Wrong) => Ok(failed(
+                        StatusCode::UNAUTHORIZED,
+                        "That passkey didn't sign you in. Try again, or use your password.",
+                    )),
+                    None => Err(PageError::internal("passkey sign-in failed on our side")),
+                };
             }
-            Err(problem) if problem.kind() == Some("sign-in-failed") => {
-                return Ok(failed(
-                    StatusCode::UNAUTHORIZED,
-                    "That passkey didn't sign you in. Try again, or use your password.",
-                ));
-            }
-            Err(_) => return Err(PageError::internal("passkey sign-in failed on our side")),
         };
-    let mut conn = state.db.acquire().await?;
-    let cookie = session::start(&mut conn, user_id).await?;
+    let cookie = session::start(&state.db, user_id).await?;
     Ok(([(SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response())
 }

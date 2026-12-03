@@ -9,9 +9,40 @@ use super::session::{self, WebSession};
 use super::{PageError, render};
 use crate::state::AppState;
 
+/// A Domain's stage, as stored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Unverified,
+    Verified,
+    SendingReady,
+    Receiving,
+}
+
+impl Stage {
+    fn parse(stored: &str) -> Option<Self> {
+        match stored {
+            "unverified" => Some(Self::Unverified),
+            "verified" => Some(Self::Verified),
+            "sending_ready" => Some(Self::SendingReady),
+            "receiving" => Some(Self::Receiving),
+            _ => None,
+        }
+    }
+
+    /// As the glossary names it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Unverified => "Unverified",
+            Self::Verified => "Verified",
+            Self::SendingReady => "Sending-ready",
+            Self::Receiving => "Receiving",
+        }
+    }
+}
+
 struct DomainRow {
     name: String,
-    stage: &'static str,
+    stage: Stage,
 }
 
 #[derive(Template)]
@@ -20,16 +51,6 @@ struct HomePage {
     sign_in_address: String,
     domains: Vec<DomainRow>,
     any_unverified: bool,
-}
-
-/// A Domain stage, as the glossary names it.
-fn stage_name(stage: &str) -> &'static str {
-    match stage {
-        "verified" => "Verified",
-        "sending_ready" => "Sending-ready",
-        "receiving" => "Receiving",
-        _ => "Unverified",
-    }
 }
 
 pub async fn home(
@@ -52,14 +73,21 @@ pub async fn home(
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
-    .map(|row| DomainRow {
-        stage: stage_name(&row.stage),
-        name: row.name,
+    .map(|row| {
+        // The database allows only the four stages.
+        let stage = Stage::parse(&row.stage)
+            .ok_or_else(|| PageError::internal(format!("unknown Domain stage {}", row.stage)))?;
+        Ok(DomainRow {
+            name: row.name,
+            stage,
+        })
     })
-    .collect::<Vec<_>>();
+    .collect::<Result<Vec<_>, PageError>>()?;
     Ok(render(&HomePage {
         sign_in_address,
-        any_unverified: domains.iter().any(|domain| domain.stage == "Unverified"),
+        any_unverified: domains
+            .iter()
+            .any(|domain| domain.stage == Stage::Unverified),
         domains,
     }))
 }

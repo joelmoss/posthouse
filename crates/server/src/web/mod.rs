@@ -2,8 +2,9 @@
 //! templates in `web/templates`, and a small script for passkeys.
 //!
 //! Every post must come from the website's own pages. Browsers say where a
-//! request comes from in `Origin`, or else `Sec-Fetch-Site`, so a form on
-//! another site can't post here with the visitor's session cookie.
+//! request comes from in `Origin` or `Sec-Fetch-Site`, so a form on another
+//! site can't post here with the visitor's session cookie. A post that says
+//! neither is refused too.
 
 mod home;
 mod passkeys;
@@ -50,7 +51,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
 /// Refuses a post from anywhere but the website's own pages.
 async fn same_origin(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let safe = matches!(*request.method(), Method::GET | Method::HEAD);
-    if !safe && !from_own_page(request.headers(), &state.origin) {
+    if !safe && !from_own_page(request.headers(), &state.website_origin) {
         return PageError::new(StatusCode::FORBIDDEN, "That form came from another site.")
             .into_response();
     }
@@ -61,13 +62,11 @@ fn from_own_page(headers: &HeaderMap, origin: &str) -> bool {
     if let Some(sender) = headers.get(ORIGIN) {
         return sender.as_bytes() == origin.as_bytes();
     }
-    // Browsers send Origin on every post; one that didn't still says where
-    // the request came from here. A request with neither is no browser's,
-    // so no visitor's cookie is being borrowed.
-    match headers.get("sec-fetch-site") {
-        Some(site) => matches!(site.as_bytes(), b"same-origin" | b"none"),
-        None => true,
-    }
+    // Browsers send Origin on every post, and Sec-Fetch-Site too. A post
+    // that says neither is refused, so the check never rests on a guess.
+    headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| matches!(site.as_bytes(), b"same-origin" | b"none"))
 }
 
 async fn stylesheet() -> impl IntoResponse {
