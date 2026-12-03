@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO domain_reviews (workspace_id, domain_id, reason, details)\n         SELECT workspace_id, id, $2, $3 FROM domains WHERE id = $1\n         RETURNING id, (SELECT name FROM domains WHERE id = $1) AS name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domain_reviews",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "6269a1238d73294a77b7f331a99b305c8057484c5c6ef8eacc520eab3155643c"
+}

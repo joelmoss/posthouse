@@ -7,7 +7,10 @@
 //! Both read `DATABASE_URL`; `serve` also reads `POSTHOUSE_AUDIT_DATABASE_URL`
 //! for the audit trail's own role, and listens on `POSTHOUSE_LISTEN`
 //! (default `127.0.0.1:8080`, behind Caddy), and reads its passkey settings
-//! from `POSTHOUSE_RP_ID` and `POSTHOUSE_ORIGIN`. Logs go to standard error,
+//! from `POSTHOUSE_RP_ID` and `POSTHOUSE_ORIGIN`. Its domain checks need
+//! `POSTHOUSE_DQS_KEY`, Spamhaus's key, or it won't start: the local stack
+//! sets `POSTHOUSE_DBL_SERVER` and `POSTHOUSE_RDAP=stand-in` in its place
+//! (see `Settings::from_env`). Logs go to standard error,
 //! filtered by `RUST_LOG` (default `info`). The server never migrates on its
 //! own when it starts: the deploy runs `migrate` first (docs/adr/0011).
 
@@ -62,11 +65,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     audit::keep_months(&audit_db)
         .await
         .map_err(|error| format!("couldn't keep the audit trail's months: {error}"))?;
-    let mut state = AppState::new(db, Settings::from_env()?)?;
+    let mut state = AppState::new(db, Settings::from_env()?).map_err(|error| error.to_string())?;
     state.audit_db = audit_db;
     tokio::spawn(cleanup::every_hour(state.clone()));
     let (stop, stopping) = watch::channel(false);
-    let mut workers = jobs::start(state.db.clone(), jobs::every_kind(), stopping);
+    let mut workers = jobs::start(state.db.clone(), jobs::every_kind(&state.checks), stopping);
     let address = std::env::var("POSTHOUSE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
     tracing::info!("listening on {address}");

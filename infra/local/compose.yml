@@ -60,6 +60,14 @@ services:
       start_period: 60s
       start_interval: 1s
 
+  dns:
+    # A fake Spamhaus domain blocklist, for the domain checks at sign-up. The
+    # image has no shell to run a health check with; bin/dev smoke asks it.
+    image: coredns/coredns:1.13.1
+    command: -conf /etc/coredns/Corefile
+    volumes: [./coredns:/etc/coredns:ro]
+    ports: ["127.0.0.1:5354:5354/udp", "127.0.0.1:5354:5354/tcp"]
+
 volumes:
   postgres:
   mail:

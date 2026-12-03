@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The local stack: Postgres, Postfix, Rspamd and an S3 stand-in.
+# The local stack: Postgres, Postfix, Rspamd, an S3 stand-in and a fake
+# Spamhaus blocklist.
 #
 #   bin/dev up       start everything and wait until it is healthy
 #   bin/dev smoke    prove each part works, end to end
@@ -35,6 +36,7 @@ Local stack is up:
   SMTP      127.0.0.1:2525  (accepts any address @posthouse.test)
   Rspamd    http://127.0.0.1:11334
   S3        $s3_endpoint  (key posthouse, secret posthouse-local-only)
+  DNS       127.0.0.1:5354  (a fake blocklist at dbl.posthouse.test)
 INFO
 }
 
@@ -53,6 +55,11 @@ message() { # subject, body
 delivered() { # subject
   "${compose[@]}" exec -T postfix sh -c \
     "grep -l -F 'Subject: $1' $maildir/* 2>/dev/null | head -n 1" || true
+}
+
+# Ask the fake blocklist about a name.
+dbl() { # name, dig options
+  dig @127.0.0.1 -p 5354 +tries=1 +time=2 "$1.dbl.posthouse.test" A "${@:2}"
 }
 
 smoke() {
@@ -95,6 +102,13 @@ smoke() {
   send someone@example.com "$tmp/ok.eml" \
     && fail "Postfix relayed mail for another domain" || pass "Postfix refuses to relay for other domains"
 
+  [ "$(dbl dbl-spam.test +short)" = 127.0.1.2 ] \
+    && pass "The fake blocklist lists dbl-spam.test" || fail "The fake blocklist didn't list dbl-spam.test"
+  dbl example.com | grep -q 'status: NXDOMAIN' \
+    && pass "The fake blocklist doesn't list example.com" || fail "The fake blocklist listed example.com"
+  dbl dbl-fails.test | grep -q 'status: SERVFAIL' \
+    && pass "The fake blocklist fails for dbl-fails.test" || fail "The fake blocklist answered for dbl-fails.test"
+
   echo "All good."
 }
 
@@ -128,7 +142,10 @@ serve() {
   caddy_route
   cargo run --quiet --package posthouse-server -- migrate
   echo "Serving https://$site_host (Ctrl-C to stop)"
-  cargo run --quiet --package posthouse-server -- serve
+  # The domain checks use the local stand-ins, not Spamhaus and the
+  # registries (docs/domain-checks.md).
+  POSTHOUSE_DBL_SERVER=127.0.0.1:5354 POSTHOUSE_RDAP=stand-in \
+    cargo run --quiet --package posthouse-server -- serve
 }
 
 mail() {

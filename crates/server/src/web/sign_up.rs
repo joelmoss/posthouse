@@ -14,6 +14,7 @@ use super::{AddPasskeyPage, PageError, render};
 use crate::audit::{self, Actor, Caller};
 use crate::auth::limits::Key;
 use crate::auth::password::hash_password;
+use crate::checks::dbl;
 use crate::sign_up::{self, Refused, WantedAddress};
 use crate::state::AppState;
 
@@ -22,7 +23,15 @@ use crate::state::AppState;
 struct SignUpPage {
     address: String,
     address_error: Option<&'static str>,
+    /// The name on Spamhaus's blocklist, when that refused the sign-up.
+    blocklisted: Option<String>,
     password_error: Option<&'static str>,
+}
+
+impl SignUpPage {
+    fn address_invalid(&self) -> bool {
+        self.address_error.is_some() || self.blocklisted.is_some()
+    }
 }
 
 pub async fn form() -> Response {
@@ -59,26 +68,41 @@ pub async fn submit(
             let page = SignUpPage {
                 address: form.address.trim().to_owned(),
                 address_error: address.err(),
+                blocklisted: None,
                 password_error: password.err(),
             };
             return Ok((StatusCode::UNPROCESSABLE_ENTITY, render(&page)).into_response());
         }
     };
 
-    let password_hash = hash_password(&form.password).await;
+    // The blocklist is looked up while the password is hashed, and before
+    // the sign-up's transaction, so a slow lookup holds no lock.
+    let (password_hash, dbl) = tokio::join!(
+        hash_password(&form.password),
+        dbl::look_up(&state.checks, &address.domain)
+    );
     let acting = Actor::SignUp(caller.ip).by(&caller);
     let mut tx = audit::begin(&state.db, &acting).await?;
-    let user_id = match sign_up::sign_up(&mut tx, &address, &password_hash).await? {
+    let user_id = match sign_up::sign_up(&mut tx, &address, &password_hash, &dbl).await? {
         Ok(user_id) => user_id,
-        Err(Refused::DomainTaken) => {
+        Err(refused) => {
+            let (status, address_error, blocklisted) = match refused {
+                Refused::DomainTaken => (
+                    StatusCode::CONFLICT,
+                    Some(
+                        "That domain is already on Posthouse. To get an address there, ask whoever looks after it.",
+                    ),
+                    None,
+                ),
+                Refused::Blocklisted(name) => (StatusCode::UNPROCESSABLE_ENTITY, None, Some(name)),
+            };
             let page = SignUpPage {
                 address: address.address(),
-                address_error: Some(
-                    "That domain is already on Posthouse. To get an address there, ask whoever looks after it.",
-                ),
+                address_error,
+                blocklisted,
                 password_error: None,
             };
-            return Ok((StatusCode::CONFLICT, render(&page)).into_response());
+            return Ok((status, render(&page)).into_response());
         }
     };
     let cookie = session::start(&mut tx, &acting, Uuid::now_v7(), user_id, earlier).await?;

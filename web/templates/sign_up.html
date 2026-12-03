@@ -4,19 +4,20 @@
 <h1>Bring your domain to Posthouse</h1>
 <p class="lede">Choose the address you want, at a domain you own, and a password. You'll prove the domain is yours next, by adding a DNS record.</p>
 <form method="post" action="/sign-up" novalidate>
-  <div class="field{% if address_error.is_some() %} invalid{% endif %}">
+  <div class="field{% if address_invalid() %} invalid{% endif %}">
     <label for="address">Your new address</label>
     <input id="address" name="address" type="email" value="{{ address }}" placeholder="you@example.com"
            autocomplete="username" autocapitalize="off" spellcheck="false" required
-           {% if address_error.is_some() || password_error.is_none() %}autofocus{% endif %}
-           {% if address_error.is_some() %}aria-describedby="address-error" aria-invalid="true"{% endif %}>
+           {% if address_invalid() || password_error.is_none() %}autofocus{% endif %}
+           {% if address_invalid() %}aria-describedby="address-error" aria-invalid="true"{% endif %}>
     {% if let Some(error) = address_error %}<p class="error" id="address-error">{{ error }}</p>{% endif %}
+    {% if let Some(name) = blocklisted %}<p class="error" id="address-error">We can't accept {{ name }} because it's on Spamhaus's domain blocklist. <a href="https://check.spamhaus.org/query/domain/{{ name|urlencode }}" target="_blank" rel="noopener">See why on Spamhaus's site</a>.</p>{% endif %}
   </div>
   <div class="field{% if password_error.is_some() %} invalid{% endif %}">
     <label for="password">Password</label>
     <input id="password" name="password" type="password" minlength="12" maxlength="256"
            autocomplete="new-password" required
-           {% if address_error.is_none() && password_error.is_some() %}autofocus{% endif %}
+           {% if !address_invalid() && password_error.is_some() %}autofocus{% endif %}
            aria-describedby="password-hint{% if password_error.is_some() %} password-error{% endif %}"
            {% if password_error.is_some() %}aria-invalid="true"{% endif %}>
     <p class="hint" id="password-hint">At least 12 characters. A passphrase of a few words is easy to remember.</p>
