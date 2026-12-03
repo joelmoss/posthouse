@@ -236,13 +236,10 @@ async fn a_listing_found_by_the_retry_raises_a_review_and_never_verifies(db: PgP
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_name_that_is_itself_a_public_suffix_is_refused(db: PgPool) {
     let app = app(db);
-    for address in ["joel@co.uk", "joel@github.io"] {
-        let page = try_sign_up(&app, address).await;
-        assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY, "{address}");
-        assert!(page.text.contains("be yours alone"), "{}", page.text);
-    }
-    // A name under one is a registered domain of its own.
-    sign_up(&app, "joel@joel.github.io", PASSWORD).await;
+    // A suffix from the list's private part, so the whole list is used.
+    let page = try_sign_up(&app, "joel@github.io").await;
+    assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.text.contains("be yours alone"), "{}", page.text);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -388,4 +385,106 @@ async fn reviews_are_audited_and_a_clean_lookup_alone_records_nothing(db: PgPool
         .await
         .unwrap();
     assert_eq!(after, before);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_listing_is_refused_even_when_the_other_lookup_never_answers(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.hang("mail.spam.example");
+    stand_ins.list("spam.example", SPAM);
+    let app = app_checked(db.clone(), &stand_ins);
+
+    let page = try_sign_up(&app, "joel@mail.spam.example").await;
+
+    assert_eq!(
+        page.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        page.text
+    );
+    assert!(page.text.contains("We can't accept spam.example"));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_name_too_long_to_look_up_is_checked_through_its_registered_domain(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let label = "a".repeat(63);
+    let registered = format!("{}.com", "b".repeat(49));
+    let name = format!("{label}.{label}.{label}.{registered}");
+    assert_eq!(name.len(), 245);
+    // Under any zone it would be longer than DNS allows.
+    stand_ins.fail(&name);
+    let app = app_checked(db.clone(), &stand_ins);
+
+    sign_up(&app, &format!("joel@{name}"), PASSWORD).await;
+
+    assert!(clean(&db, &name).await);
+    assert_eq!(jobs_waiting(&db).await, ["rdap-age"]);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_lookup_that_keeps_failing_raises_a_review_once_its_job_is_dead(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.fail("example.com");
+    let app = app_checked(db.clone(), &stand_ins);
+    sign_up(&app, "joel@example.com", PASSWORD).await;
+    sqlx::query("DELETE FROM jobs WHERE kind = 'rdap-age'")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET attempts = $1 - 1")
+        .bind(jobs::MAX_ATTEMPTS)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let ran = run_jobs(&db, &stand_ins).await;
+
+    assert!(matches!(ran[..], [Ran::Failed { dead: true, .. }]));
+    assert_eq!(
+        reviews(&db).await,
+        [(
+            "dbl_unknown".to_owned(),
+            json!({ "why": "the blocklist lookup kept failing", "last_error": "the stand-in fails for it" })
+        )]
+    );
+    assert!(verify(&db, "example.com").await.is_err());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_name_under_a_private_suffix_has_its_age_looked_up_at_the_registry(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.registry("github.io", Ok(Registration::NoDate));
+    let app = app_checked(db.clone(), &stand_ins);
+    sign_up(&app, "joel@joel.github.io", PASSWORD).await;
+
+    run_jobs(&db, &stand_ins).await;
+
+    let found = reviews(&db).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["registered_domain"], "github.io");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_domain_that_is_a_public_suffix_has_its_age_unknown_at_once(db: PgPool) {
+    let stand_ins = StandIns::default();
+    // Signed up before public suffixes were refused.
+    let workspace = common::mail::workspace(&db, "co.uk").await;
+    let domain: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO domains (workspace_id, name) VALUES ($1, 'co.uk') RETURNING id",
+    )
+    .bind(workspace)
+    .fetch_one(&mut setup(&db).await)
+    .await
+    .unwrap();
+    let mut conn = db.acquire().await.unwrap();
+    jobs::queue(&mut conn, posthouse_server::checks::rdap::job(domain))
+        .await
+        .unwrap();
+    drop(conn);
+
+    let ran = run_jobs(&db, &stand_ins).await;
+
+    assert!(matches!(ran[..], [Ran::Finished(_)]), "{ran:?}");
+    assert_eq!(reviews(&db).await[0].0, "age_unknown");
 }

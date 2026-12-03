@@ -9,7 +9,7 @@ use url::Url;
 use webauthn_rs::prelude::{Webauthn, WebauthnBuilder};
 
 /// Where Spamhaus's blocklist is looked up.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum DblSource {
     /// Spamhaus's Data Query Service, with this key, through the server's
     /// own resolver.
@@ -17,6 +17,16 @@ pub enum DblSource {
     /// A DNS server serving a fake blocklist at [`LOCAL_DBL_ZONE`], such as
     /// the local stack's CoreDNS.
     Local(SocketAddr),
+}
+
+/// Never shows the key, which is a secret.
+impl std::fmt::Debug for DblSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spamhaus { .. } => f.write_str("Spamhaus { key: [secret] }"),
+            Self::Local(server) => f.debug_tuple("Local").field(server).finish(),
+        }
+    }
 }
 
 /// The zone the local stack's fake blocklist is served at.
@@ -76,7 +86,11 @@ impl Settings {
         var: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let dbl = match (var("POSTHOUSE_DBL_SERVER"), var("POSTHOUSE_DQS_KEY")) {
-            (Some(server), _) => DblSource::Local(server.parse()?),
+            // Both is a mistake that would turn Spamhaus off unseen.
+            (Some(_), Some(_)) => {
+                return Err("Both POSTHOUSE_DBL_SERVER and POSTHOUSE_DQS_KEY are set. Set POSTHOUSE_DQS_KEY alone for Spamhaus, or POSTHOUSE_DBL_SERVER alone for a local stand-in.".into());
+            }
+            (Some(server), None) => DblSource::Local(server.parse()?),
             (None, Some(key)) if !key.trim().is_empty() => DblSource::Spamhaus {
                 key: key.trim().to_owned(),
             },

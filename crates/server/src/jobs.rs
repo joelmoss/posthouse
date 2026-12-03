@@ -339,10 +339,11 @@ async fn record_failure(db: &PgPool, kinds: &Kinds, job: &Job, error: &str) -> s
     Ok(Ran::Failed { id, attempts, dead })
 }
 
-/// Counts the failed try, and runs `died` if the job is now dead. Returns
-/// its attempts and whether it is dead, or nothing when another worker has
-/// taken it since; or, inside, the death's own error, having counted
-/// nothing.
+/// Counts the failed try, and runs `died` if the job is now dead.
+///
+/// It returns the job's attempts and whether it is dead. It returns nothing
+/// when another worker has taken the job since. If `died` fails, the inner
+/// result is its error, and the try is not counted.
 async fn count_failure(
     db: &PgPool,
     job: &Job,

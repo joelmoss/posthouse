@@ -36,10 +36,12 @@ CREATE TABLE domain_reviews (
     -- dbl_abused   listed by Spamhaus as an abused legitimate domain
     -- dbl_listed   listed as spam, phishing, malware or botnet, found by a
     --              lookup retried after sign-up
+    -- dbl_unknown  the retried lookup kept failing, so it can't be Verified
     -- new_domain   registered less than 30 days ago
     -- age_unknown  its registry wouldn't say when it was registered
     reason       text        NOT NULL
-                             CHECK (reason IN ('dbl_abused', 'dbl_listed', 'new_domain', 'age_unknown')),
+                             CHECK (reason IN ('dbl_abused', 'dbl_listed', 'dbl_unknown',
+                                               'new_domain', 'age_unknown')),
     -- What the check found, such as the listing or the registration date.
     details      jsonb       NOT NULL DEFAULT '{}',
     raised_at    timestamptz NOT NULL DEFAULT now(),

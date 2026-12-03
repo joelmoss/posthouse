@@ -48,6 +48,10 @@ async fn registry() -> (Url, Arc<AtomicUsize>) {
                         ]
                     }))
                     .into_response(),
+                    "naive.example" => axum::Json(json!({
+                        "events": [{ "eventAction": "registration", "eventDate": "2003-02-01T00:00:00" }]
+                    }))
+                    .into_response(),
                     "undated.example" => {
                         axum::Json(json!({ "objectClassName": "domain" })).into_response()
                     }
@@ -80,6 +84,11 @@ async fn a_registry_says_when_a_domain_was_registered() {
     assert_eq!(
         registries.registration("example.co.uk").await,
         Ok(Registration::On("2001-01-01T00:00:00Z".parse().unwrap()))
+    );
+    // No time zone: taken as UTC.
+    assert_eq!(
+        registries.registration("naive.example").await,
+        Ok(Registration::On("2003-02-01T00:00:00Z".parse().unwrap()))
     );
     assert_eq!(
         registries.registration("undated.example").await,

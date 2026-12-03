@@ -5,14 +5,18 @@
 //! No such name means it isn't listed. Any other answer, such as the
 //! `127.255.255.x` errors, is a failed lookup, never a clean one.
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde_json::json;
 use sqlx::PgConnection;
 use std::net::Ipv4Addr;
 use std::time::Duration;
+use uuid::Uuid;
 
+use super::dns::DnsFailed;
 use super::reviews::{self, Reason};
 use super::{Checks, registered_domain};
-use crate::jobs::{self, Job, NewJob};
+use crate::jobs::{self, Job};
 
 /// The job that retries a lookup that failed at sign-up.
 pub const JOB: &str = "dbl-lookup";
@@ -104,10 +108,44 @@ impl Dbl {
     }
 }
 
-/// Looks up the name and its registered domain, within [`TIMEOUT`].
+/// The longest name DNS can look up, in characters.
+const LONGEST_NAME: usize = 253;
+
+/// Looks up the name and its registered domain, within [`TIMEOUT`]. A
+/// listing is acted on as soon as it is found, even if the other lookup
+/// never answers.
 pub async fn look_up(checks: &Checks, name: &str) -> Dbl {
-    match tokio::time::timeout(TIMEOUT, look_up_names(checks, name)).await {
-        Ok(dbl) => dbl,
+    let mut names = vec![name];
+    if let Some(registered) = registered_domain(name).filter(|registered| *registered != name) {
+        names.push(registered);
+    }
+    // A name too long to look up under the zone is left to its registered
+    // domain: a listed domain lists every name under it too.
+    let queries: Vec<(&str, String)> = names
+        .into_iter()
+        .map(|name| (name, format!("{name}.{}", checks.dbl_zone)))
+        .filter(|(_, query)| query.len() <= LONGEST_NAME)
+        .collect();
+    if queries.is_empty() {
+        return Dbl::Failed("the name is too long to look up".into());
+    }
+    let mut answers: FuturesUnordered<_> = queries
+        .iter()
+        .map(|(name, query)| async move { (*name, checks.dns.a(query).await) })
+        .collect();
+    let mut found = Found::default();
+    let listed = tokio::time::timeout(TIMEOUT, async {
+        while let Some((name, answer)) = answers.next().await {
+            if let Some(listed) = found.add(name, answer) {
+                return Some(listed);
+            }
+        }
+        None
+    })
+    .await;
+    match listed {
+        Ok(Some(listed)) => listed,
+        Ok(None) => found.outcome(),
         Err(_) => Dbl::Failed(format!(
             "the lookup took longer than {} seconds",
             TIMEOUT.as_secs()
@@ -115,89 +153,84 @@ pub async fn look_up(checks: &Checks, name: &str) -> Dbl {
     }
 }
 
-async fn look_up_names(checks: &Checks, name: &str) -> Dbl {
-    let mut names = vec![name];
-    if let Some(registered) = registered_domain(name).filter(|registered| *registered != name) {
-        names.push(registered);
-    }
-    let queries: Vec<String> = names
-        .iter()
-        .map(|name| format!("{name}.{}", checks.dbl_zone))
-        .collect();
-    let answers =
-        futures_util::future::join_all(queries.iter().map(|query| checks.dns.a(query))).await;
-    let (mut abused, mut failed) = (None, None);
-    for (name, answer) in names.into_iter().zip(answers) {
+/// What the lookups have found so far, short of a listing that refuses.
+#[derive(Default)]
+struct Found<'a> {
+    abused: Option<(&'a str, Listing)>,
+    failed: Option<String>,
+}
+
+impl<'a> Found<'a> {
+    /// Adds one name's answer. Returns the outcome when it is a listing
+    /// that refuses, which no other answer can change.
+    fn add(&mut self, name: &'a str, answer: Result<Vec<Ipv4Addr>, DnsFailed>) -> Option<Dbl> {
         let addresses = match answer {
             Ok(addresses) => addresses,
             Err(error) => {
-                failed = Some(error.to_string());
-                continue;
+                self.failed = Some(error.to_string());
+                return None;
             }
         };
         for address in addresses {
             match Listing::from_answer(address) {
                 Some(listing) if !listing.abused() => {
-                    return Dbl::Listed {
+                    return Some(Dbl::Listed {
                         name: name.to_owned(),
                         listing,
-                    };
+                    });
                 }
                 Some(listing) => {
-                    abused.get_or_insert((name, listing));
+                    self.abused.get_or_insert((name, listing));
                 }
                 // Its own words, never the name: that holds the key.
-                None => failed = Some(format!("the blocklist answered {address}")),
+                None => self.failed = Some(format!("the blocklist answered {address}")),
             }
         }
+        None
     }
-    match (failed, abused) {
-        (Some(error), _) => Dbl::Failed(error),
-        (None, Some((name, listing))) => Dbl::Abused {
-            name: name.to_owned(),
-            listing,
-        },
-        (None, None) => Dbl::Clean,
+
+    /// The outcome once every answer is in.
+    fn outcome(self) -> Dbl {
+        match (self.failed, self.abused) {
+            (Some(error), _) => Dbl::Failed(error),
+            (None, Some((name, listing))) => Dbl::Abused {
+                name: name.to_owned(),
+                listing,
+            },
+            (None, None) => Dbl::Clean,
+        }
     }
+}
+
+/// What a review of a listing says about it.
+fn listed(name: &str, listing: Listing) -> serde_json::Value {
+    json!({ "name": name, "listing": listing.as_str() })
 }
 
 /// Records what a lookup found about a Domain: a review for a listing, and
 /// queues a retry for a failure. The Domain's `dbl_clean_at` is the
 /// caller's to set, when [`Dbl::clean_enough`].
-pub async fn record(conn: &mut PgConnection, domain_id: uuid::Uuid, dbl: &Dbl) -> sqlx::Result<()> {
+pub async fn record(conn: &mut PgConnection, domain_id: Uuid, dbl: &Dbl) -> sqlx::Result<()> {
     match dbl {
         Dbl::Clean => {}
         Dbl::Abused { name, listing } => {
-            let details = json!({ "name": name, "listing": listing.as_str() });
-            reviews::raise(conn, domain_id, Reason::DblAbused, details).await?;
+            reviews::raise(conn, domain_id, Reason::DblAbused, listed(name, *listing)).await?;
         }
         Dbl::Listed { name, listing } => {
-            let details = json!({ "name": name, "listing": listing.as_str() });
-            reviews::raise(conn, domain_id, Reason::DblListed, details).await?;
+            reviews::raise(conn, domain_id, Reason::DblListed, listed(name, *listing)).await?;
         }
         Dbl::Failed(_) => {
-            jobs::queue(conn, retry_job(domain_id)).await?;
+            jobs::queue(conn, super::job(JOB, domain_id)).await?;
         }
     }
     Ok(())
-}
-
-pub fn retry_job(domain_id: uuid::Uuid) -> NewJob {
-    NewJob::new(JOB)
-        .payload(json!({ "domain_id": domain_id }))
-        .key(format!("{JOB}:{domain_id}"))
 }
 
 /// The `dbl-lookup` job: looks the Domain up again, and fails, to be
 /// retried, until the lookup gets an answer. A listing found now raises a
 /// `dbl_listed` review, and the Domain is never Verified.
 pub async fn retry(conn: &mut PgConnection, job: &Job, checks: &Checks) -> Result<(), jobs::Error> {
-    let domain_id = super::domain_id(job)?;
-    let name = sqlx::query_scalar!("SELECT name FROM domains WHERE id = $1", domain_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    // Deleted since, so there is nothing to check.
-    let Some(name) = name else {
+    let Some((domain_id, name)) = super::domain(conn, job).await? else {
         return Ok(());
     };
     let dbl = look_up(checks, &name).await;
@@ -213,5 +246,14 @@ pub async fn retry(conn: &mut PgConnection, job: &Job, checks: &Checks) -> Resul
         .await?;
     }
     record(conn, domain_id, &dbl).await?;
+    Ok(())
+}
+
+/// What a dead `dbl-lookup` job leaves: a `dbl_unknown` review, since the
+/// Domain can't become Verified until a person looks at it.
+pub async fn gave_up(conn: &mut PgConnection, job: &Job, error: &str) -> Result<(), jobs::Error> {
+    let domain_id = super::domain_id(job)?;
+    let details = json!({ "why": "the blocklist lookup kept failing", "last_error": error });
+    reviews::raise(conn, domain_id, Reason::DblUnknown, details).await?;
     Ok(())
 }

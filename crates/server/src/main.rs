@@ -27,9 +27,7 @@ const USAGE: &str = "usage: posthouse-server migrate | serve";
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(log_filter())
         .with_writer(std::io::stderr)
         .init();
     let command = std::env::args().nth(1);
@@ -48,6 +46,18 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What to log: `RUST_LOG`, or `info`. Never the DNS resolver's own logs,
+/// whatever `RUST_LOG` says: they name each query, and a blocklist query
+/// carries Spamhaus's key.
+fn log_filter() -> EnvFilter {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    ["hickory_proto", "hickory_net", "hickory_resolver"]
+        .into_iter()
+        .fold(filter, |filter, target| {
+            filter.add_directive(format!("{target}=off").parse().expect("a valid directive"))
+        })
 }
 
 async fn migrate() -> Result<(), Box<dyn Error>> {

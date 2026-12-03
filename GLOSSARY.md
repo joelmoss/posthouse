@@ -68,10 +68,11 @@ _Avoid_: Verification record
 
 **Review**:
 Something the domain checks found about a Domain that a person should look
-at: a blocklist listing, or a domain registered recently or at a date its
-registry won't say. Raised at sign-up or by a Job, and resolved by Posthouse's
-staff. Only a listing as spam, phishing, malware or botnet stops a Domain
-becoming Verified.
+at: a blocklist listing, a blocklist lookup that kept failing, or a domain
+registered recently or at a date its registry won't say. Raised at sign-up
+or by a Job, and resolved by Posthouse's staff. A listing as an abused
+legitimate domain is let through. A listing as spam, phishing, malware or
+botnet, or a lookup that kept failing, stops a Domain becoming Verified.
 _Avoid_: Flag (that is on Messages), report, alert
 
 **Address**:
