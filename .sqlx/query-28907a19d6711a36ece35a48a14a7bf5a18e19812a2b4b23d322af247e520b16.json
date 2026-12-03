@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id FROM domains d\n         JOIN workspace_members m ON m.workspace_id = d.workspace_id\n         WHERE m.user_id = $1 ORDER BY d.created_at LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "28907a19d6711a36ece35a48a14a7bf5a18e19812a2b4b23d322af247e520b16"
+}

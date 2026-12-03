@@ -5,6 +5,8 @@ use axum::extract::State;
 use axum::http::header::SET_COOKIE;
 use axum::response::{IntoResponse, Redirect, Response};
 
+use uuid::Uuid;
+
 use super::session::{self, WebSession};
 use super::{PageError, render};
 use crate::audit::Caller;
@@ -12,8 +14,19 @@ use crate::checks::records::Stage;
 use crate::state::AppState;
 
 struct DomainRow {
+    id: Uuid,
     name: String,
     stage: Stage,
+    /// Another Workspace has proved the name.
+    taken: bool,
+    /// The stage it last dropped back from, until it climbs again.
+    dropped_from: Option<Stage>,
+}
+
+impl DomainRow {
+    fn stage_name(&self) -> &'static str {
+        self.stage.name()
+    }
 }
 
 #[derive(Template)]
@@ -39,9 +52,14 @@ pub async fn home(
     .fetch_one(&mut *conn)
     .await?;
     let domains = sqlx::query!(
-        "SELECT d.name, d.stage FROM domains d
-         JOIN workspace_members m ON m.workspace_id = d.workspace_id
-         WHERE m.user_id = $1 ORDER BY d.name",
+        r#"SELECT d.id, d.name, d.stage, d.dropped_from,
+                  d.stage = 'unverified' AND EXISTS (
+                      SELECT 1 FROM domains o
+                      WHERE o.name = d.name AND o.id <> d.id AND o.stage <> 'unverified'
+                  ) AS "taken!"
+           FROM domains d
+           JOIN workspace_members m ON m.workspace_id = d.workspace_id
+           WHERE m.user_id = $1 ORDER BY d.name"#,
         session.user_id
     )
     .fetch_all(&mut *conn)
@@ -52,8 +70,11 @@ pub async fn home(
         let stage = Stage::parse(&row.stage)
             .ok_or_else(|| PageError::internal(format!("unknown Domain stage {}", row.stage)))?;
         Ok(DomainRow {
+            id: row.id,
             name: row.name,
             stage,
+            taken: row.taken,
+            dropped_from: row.dropped_from.as_deref().and_then(Stage::parse),
         })
     })
     .collect::<Result<Vec<_>, PageError>>()?;
@@ -62,7 +83,7 @@ pub async fn home(
         passkeys: user.passkeys,
         any_unverified: domains
             .iter()
-            .any(|domain| domain.stage == Stage::Unverified),
+            .any(|domain| domain.stage == Stage::Unverified && !domain.taken),
         domains,
     }))
 }

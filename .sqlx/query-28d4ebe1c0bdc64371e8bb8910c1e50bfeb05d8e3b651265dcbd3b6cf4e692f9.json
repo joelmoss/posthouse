@@ -1,0 +1,71 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id, d.name, d.stage, d.dropped_from,\n                  d.stage = 'unverified' AND EXISTS (\n                      SELECT 1 FROM domains o\n                      WHERE o.name = d.name AND o.id <> d.id AND o.stage <> 'unverified'\n                  ) AS \"taken!\"\n           FROM domains d\n           JOIN workspace_members m ON m.workspace_id = d.workspace_id\n           WHERE m.user_id = $1 ORDER BY d.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "stage",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "stage"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "dropped_from",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "dropped_from"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "taken!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "28d4ebe1c0bdc64371e8bb8910c1e50bfeb05d8e3b651265dcbd3b6cf4e692f9"
+}

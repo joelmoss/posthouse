@@ -1,0 +1,66 @@
+<section class="records" id="records" data-records
+         data-check="/domains/{{ domain.id }}/check?section=records"
+         data-stage="{{ domain.stage.as_str() }}" data-summary="{{ summary }}"{% if !all_right %} data-recheck{% endif %}>
+  {% if let Some(why) = unreachable %}<p class="notice warning">{{ why }}</p>{% endif %}
+  {% for group in groups %}
+  <section class="record-group" aria-labelledby="group-{{ loop.index }}">
+    <h2 id="group-{{ loop.index }}">{{ group.title }}</h2>
+    <p class="group-intro">{{ group.intro }}</p>
+    {% for card in group.cards %}
+    <article class="record {{ card.class() }}" aria-labelledby="{{ card.key }}-title">
+      <header class="record-head">
+        <h3 id="{{ card.key }}-title">{{ card.title }}{% if let Some(flag) = card.flag %} <span class="flag">{{ flag }}</span>{% endif %}</h3>
+        <span class="state"><span class="dot" aria-hidden="true"></span>{{ card.label() }}</span>
+      </header>
+      <p class="why">{{ card.why }}</p>
+      {% if let Some(note) = card.note %}<p class="note">{{ note }}</p>{% endif %}
+      {% if let Some(problem) = card.problem %}
+      <div class="problem">
+        {% if !card.found.is_empty() %}
+        <p>We found:</p>
+        <ul class="found">{% for value in card.found %}<li><code>{{ value }}</code></li>{% endfor %}</ul>
+        {% endif %}
+        <p>{{ problem }}</p>
+      </div>
+      {% endif %}
+      <dl class="entries">
+        {% for entry in card.entries %}
+        {% let n = loop.index %}
+        <div class="entry">
+          <div class="field-row">
+            <dt>Type</dt>
+            <dd><code>{{ entry.kind }}</code></dd>
+          </div>
+          <div class="field-row">
+            <dt>Name</dt>
+            <dd class="copyable">
+              <code id="{{ card.key }}-{{ n }}-name">{{ entry.host }}</code>
+              <span class="copy"><button type="button" class="copy-button" command="--copy" commandfor="{{ card.key }}-{{ n }}-name">Copy<span class="visually-hidden"> the {{ card.record() }}'s name</span></button><span class="tip" role="status"></span></span>
+            </dd>
+          </div>
+          <div class="field-row">
+            <dt>{% if entry.kind == "MX" %}Priority and host{% else %}Value{% endif %}</dt>
+            <dd class="copyable">
+              {% if entry.waiting %}
+              <span class="waiting-value">{{ entry.value }}</span>
+              {% else %}
+              <code id="{{ card.key }}-{{ n }}-value">{{ entry.value }}</code>
+              <span class="copy"><button type="button" class="copy-button" command="--copy" commandfor="{{ card.key }}-{{ n }}-value">Copy<span class="visually-hidden"> the {{ card.record() }}'s value</span></button><span class="tip" role="status"></span></span>
+              {% endif %}
+            </dd>
+          </div>
+        </div>
+        {% endfor %}
+      </dl>
+    </article>
+    {% endfor %}
+  </section>
+  {% endfor %}
+  <form class="check-now" id="check-now" method="post" action="/domains/{{ domain.id }}/check">
+    <p class="checked">{{ checked }}</p>
+    {% if too_soon %}
+    <p class="too-soon" role="status">That was too soon to check again, so this is the latest result. You can check again in a few seconds.</p>
+    {% endif %}
+    <button type="submit" class="secondary">Check now</button>
+  </form>
+</section>

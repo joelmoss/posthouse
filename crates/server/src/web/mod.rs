@@ -6,6 +6,7 @@
 //! site can't post here with the visitor's session cookie. A post that says
 //! neither is refused too.
 
+mod domains;
 mod home;
 mod passkeys;
 pub mod session;
@@ -34,6 +35,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/sign-in", get(sign_in::form).post(sign_in::with_password))
         .route("/sign-up", get(sign_up::form).post(sign_up::submit))
         .route("/sign-up/passkey", get(sign_up::passkey))
+        .route("/domains/{id}", get(domains::page))
+        .route("/domains/{id}/check", post(domains::check_now))
         .route("/passkeys/add", get(passkeys::add_page))
         .route("/passkeys/begin", post(passkeys::begin))
         .route("/passkeys/finish", post(passkeys::finish))
@@ -44,6 +47,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/sign-in/passkey/finish", post(passkeys::sign_in))
         .route("/assets/passkeys.js", get(passkey_script))
         .route("/assets/site.css", get(stylesheet))
+        .route("/assets/records.js", get(records_script))
         .layer(middleware::from_fn_with_state(state, same_origin))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
@@ -89,10 +93,22 @@ async fn passkey_script() -> impl IntoResponse {
     )
 }
 
+async fn records_script() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("../../../../web/assets/records.js"),
+    )
+}
+
 #[derive(Template)]
 #[template(path = "add_passkey.html")]
 struct AddPasskeyPage {
     after_sign_up: bool,
+    /// Where to go once the passkey is added or skipped.
+    next: String,
 }
 
 /// Renders a page, or a plain error if the template can't be rendered.
