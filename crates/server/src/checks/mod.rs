@@ -69,23 +69,29 @@ pub fn registered_domain(name: &str) -> Option<&str> {
 /// `github.io`, that are domains in their own registry. Nothing for a name
 /// that is itself an ICANN suffix, such as `co.uk`.
 pub fn registry_domain(name: &str) -> Option<&str> {
-    // Take one more label from the right each time, until what is taken is
-    // more than an ICANN suffix.
-    let mut end = name.len();
-    loop {
-        let start = name[..end].rfind('.').map_or(0, |dot| dot + 1);
-        let taken = &name[start..];
-        let icann_suffix = psl::suffix(taken.as_bytes()).is_some_and(|suffix| {
-            suffix.as_bytes() == taken.as_bytes() && suffix.typ() != Some(psl::Type::Private)
-        });
-        if !icann_suffix {
-            return Some(taken);
-        }
-        if start == 0 {
-            return None;
-        }
-        end = start - 1;
+    // The longest rule for the whole name, so wildcard and exception rules,
+    // such as `*.kawasaki.jp` and `!city.kawasaki.jp`, see every label.
+    let suffix = psl::suffix(name.as_bytes())?;
+    if suffix.typ() != Some(psl::Type::Private) {
+        return registered_domain(name);
     }
+    // A private suffix is a domain in an ICANN suffix's registry: walk down
+    // its endings, longest first, to the first ICANN suffix, and the ending
+    // one label longer is the registry's domain.
+    let private = &name[name.len() - suffix.as_bytes().len()..];
+    let mut longer = None;
+    for ending in std::iter::successors(Some(private), |ending| {
+        ending.split_once('.').map(|(_, rest)| rest)
+    }) {
+        let icann = psl::suffix(ending.as_bytes()).is_some_and(|suffix| {
+            suffix.as_bytes() == ending.as_bytes() && suffix.typ() != Some(psl::Type::Private)
+        });
+        if icann {
+            return longer;
+        }
+        longer = Some(ending);
+    }
+    None
 }
 
 /// A check job about a Domain, keyed so each Domain has at most one of each
