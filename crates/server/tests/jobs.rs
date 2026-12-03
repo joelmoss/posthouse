@@ -309,57 +309,6 @@ async fn a_job_left_by_a_crashed_worker_runs_again(db: PgPool) {
     assert_eq!(workspaces(&db).await, ["Moss family"]);
 }
 
-/// Everything logged while it lives, as text.
-#[derive(Clone, Default)]
-struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
-#[sqlx::test(migrator = "MIGRATOR")]
-async fn a_dead_job_is_logged_as_an_error(db: PgPool) {
-    let logs = Logs::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer({
-            let logs = logs.clone();
-            move || logs.clone()
-        })
-        .with_ansi(false)
-        .finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
-    let id = queue(&db, failing("Never named")).await.unwrap();
-    sqlx::query("UPDATE jobs SET attempts = 7")
-        .execute(&db)
-        .await
-        .unwrap();
-
-    jobs::run_next(&db, &kinds()).await.unwrap();
-
-    let error = logs
-        .text()
-        .lines()
-        .find(|line| line.contains("ERROR"))
-        .map(str::to_owned)
-        .expect("no error was logged");
-    assert!(error.contains("dead"), "{error}");
-    assert!(error.contains(&id.to_string()), "{error}");
-    assert!(error.contains("it went wrong"), "{error}");
-}
-
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn the_workers_run_jobs_as_they_fall_due(db: PgPool) {
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -569,4 +518,80 @@ async fn a_job_stuck_in_the_database_is_stopped_at_its_time_limit(db: PgPool) {
             dead: false
         })
     );
+}
+
+/// The failing kind, which names a Workspace after the job's last error
+/// when it dies, or fails at that too if the payload says to.
+fn mourned() -> Kinds {
+    kinds().on_death(
+        "name-workspace",
+        |conn: &mut PgConnection, job: &Job, error: &str| {
+            Box::pin(async move {
+                sqlx::query("INSERT INTO workspaces (name) VALUES ($1)")
+                    .bind(format!("died: {error}"))
+                    .execute(&mut *conn)
+                    .await?;
+                if job.payload["death_fails"] == true {
+                    return Err("the death went wrong".into());
+                }
+                Ok(())
+            })
+        },
+    )
+}
+
+/// Fails the job's first tries, leaving it one try from dead.
+async fn one_try_left(db: &PgPool) {
+    sqlx::query("UPDATE jobs SET attempts = $1 - 1")
+        .bind(jobs::MAX_ATTEMPTS)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_that_dies_runs_its_kinds_death_as_itself(db: PgPool) {
+    let id = queue(&db, failing("Never named")).await.unwrap();
+    jobs::run_next(&db, &mourned()).await.unwrap();
+    assert!(workspaces(&db).await.is_empty(), "a failure isn't a death");
+    make_due(&db).await;
+    one_try_left(&db).await;
+
+    let ran = jobs::run_next(&db, &mourned()).await.unwrap();
+
+    assert_eq!(
+        ran,
+        Some(Ran::Failed {
+            id,
+            attempts: jobs::MAX_ATTEMPTS,
+            dead: true
+        })
+    );
+    assert_eq!(workspaces(&db).await, ["died: it went wrong"]);
+    let actors: Vec<String> = sqlx::query_scalar("SELECT actor FROM audit_entries")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(actors, [format!("job: name-workspace {id}")]);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_whose_death_fails_still_dies(db: PgPool) {
+    let job = NewJob::new("name-workspace")
+        .payload(json!({ "name": "Never named", "fail": true, "death_fails": true }));
+    let id = queue(&db, job).await.unwrap();
+    one_try_left(&db).await;
+
+    let ran = jobs::run_next(&db, &mourned()).await.unwrap();
+
+    assert_eq!(
+        ran,
+        Some(Ran::Failed {
+            id,
+            attempts: jobs::MAX_ATTEMPTS,
+            dead: true
+        })
+    );
+    assert!(workspaces(&db).await.is_empty());
+    assert_eq!(job_rows(&db).await[0]["last_error"], "it went wrong");
 }

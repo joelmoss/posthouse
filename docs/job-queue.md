@@ -25,15 +25,26 @@ transaction.
 
 On shutdown, each worker finishes the job it is running and stops.
 
+## The kinds of job
+
+| Kind | What | Key |
+| --- | --- | --- |
+| `dbl-lookup` | Retries a blocklist lookup that failed at sign-up ([the domain checks](domain-checks.md)). | `dbl-lookup:<domain id>` |
+| `rdap-age` | Looks up a Domain's age, and raises `age_unknown` once it is dead. | `rdap-age:<domain id>` |
+
+A kind can do something when one of its jobs dies, in the same transaction
+that marks it dead, acting as the job. If that fails, it is logged as an
+error, and the job dies without it.
+
 ## What a row holds
 
 `jobs` has one row per pending or dead job:
 
 | Column | What |
 | --- | --- |
-| `kind` | What to do, such as `domain-check`. |
+| `kind` | What to do, such as `rdap-age`. |
 | `payload` | What the job needs to know, as JSON, such as the Domain's ID. |
-| `key` | Optional. While a job with a key is pending, queueing another with the same key does nothing, such as a second `domain-check:<domain id>`. |
+| `key` | Optional. While a job with a key is pending, queueing another with the same key does nothing, such as a second `rdap-age:<domain id>`. |
 | `run_at` | When it is next due. |
 | `attempts`, `last_error` | Failed tries so far, and the last one's error. |
 | `dead_at` | When it failed for the last time. Empty while it is pending. |

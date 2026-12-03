@@ -1,6 +1,7 @@
 //! What the API tests share: the app as a client sees it, and Users to sign in.
 #![allow(dead_code)]
 
+pub mod checks;
 pub mod mail;
 pub mod passkey;
 pub mod web;
@@ -29,13 +30,25 @@ pub fn app(db: PgPool) -> Router {
     app_with(db, Settings::default(), CALLER.into())
 }
 
+/// The app, its domain checks answered by stand-ins that find every name
+/// clean.
 pub fn app_with(db: PgPool, settings: Settings, peer: SocketAddr) -> Router {
-    let state = AppState::new(db, settings).expect("valid settings");
+    let mut state = AppState::new(db, settings).expect("valid settings");
+    state.checks = checks::StandIns::default().checks();
     router(state).layer(MockConnectInfo(peer))
 }
 
-/// The app for a state a test also uses directly.
-pub fn app_for(state: AppState) -> Router {
+/// The app, its domain checks answered by these stand-ins.
+pub fn app_checked(db: PgPool, stand_ins: &checks::StandIns) -> Router {
+    let mut state = AppState::new(db, Settings::default()).expect("valid settings");
+    state.checks = stand_ins.checks();
+    router(state).layer(MockConnectInfo(SocketAddr::from(CALLER)))
+}
+
+/// The app for a state a test also uses directly, its domain checks
+/// answered by stand-ins that find every name clean.
+pub fn app_for(mut state: AppState) -> Router {
+    state.checks = checks::StandIns::default().checks();
     router(state).layer(MockConnectInfo(SocketAddr::from(CALLER)))
 }
 

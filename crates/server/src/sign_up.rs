@@ -5,11 +5,19 @@
 //! Nothing is sent: the new Address can't receive mail until its MX record
 //! points at Posthouse, so the Domain starts Unverified and its TXT record
 //! proves ownership later.
+//!
+//! The domain checks (step 6) come first: Spamhaus's blocklist is looked up
+//! before the sign-up's transaction, and a listing refuses it. The sign-up
+//! then queues the lookup of its domain's age, and a retry of a blocklist
+//! lookup that failed.
 
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::audit::{self, Actor};
+use crate::checks::dbl::{self, Dbl};
+use crate::checks::{rdap, registered_domain};
+use crate::jobs;
 
 /// The shortest and longest passwords allowed, in characters.
 pub const PASSWORD_LENGTHS: std::ops::RangeInclusive<usize> = 12..=256;
@@ -54,6 +62,12 @@ impl WantedAddress {
             .any(|own| domain == *own || domain.ends_with(&format!(".{own}")))
         {
             return Err("Use an address at your own domain.");
+        }
+        // Such as co.uk or github.io, under which anyone can register a name.
+        if registered_domain(domain).is_none() {
+            return Err(
+                "Anyone can register a name under that domain, so it can't be yours alone. Use an address at your own domain, such as you@example.co.uk.",
+            );
         }
         Ok(Self {
             local_part: local_part.to_owned(),
@@ -119,10 +133,16 @@ pub enum Refused {
     /// The domain is Verified in a Workspace already, so its Addresses are
     /// its owner's to give.
     DomainTaken,
+    /// This name, the domain or its registered domain, is on Spamhaus's
+    /// domain blocklist as spam, phishing, malware or botnet.
+    Blocklisted(String),
 }
 
 /// Signs someone up, on the connection's transaction, which acts as their
 /// sign-up: the User and everything their sign-up makes. Returns the User.
+///
+/// `dbl` is what the blocklist said about the domain, looked up before the
+/// transaction began.
 ///
 /// An Unverified Domain claims nothing, so a sign-up for an address someone
 /// else already signed up with replaces their User, and the Workspaces they
@@ -132,7 +152,11 @@ pub async fn sign_up(
     conn: &mut PgConnection,
     address: &WantedAddress,
     password_hash: &str,
+    dbl: &Dbl,
 ) -> sqlx::Result<Result<Uuid, Refused>> {
+    if let Dbl::Listed { name, .. } = dbl {
+        return Ok(Err(Refused::Blocklisted(name.clone())));
+    }
     let wanted = address.address();
     // Sign-ups for one address take turns, so two can't both replace the
     // same User, or both find no User and collide.
@@ -167,7 +191,7 @@ pub async fn sign_up(
         }
         replace(conn, earlier.id).await?;
     }
-    create(conn, address, password_hash).await.map(Ok)
+    create(conn, address, password_hash, dbl).await.map(Ok)
 }
 
 /// Deletes a User and every Workspace they belong to. Only for a User whose
@@ -254,7 +278,8 @@ async fn delete_if_unverified(db: &PgPool, workspace_id: Uuid) -> sqlx::Result<(
 }
 
 /// Deletes a Workspace and everything it owns: its Addresses, Mailboxes and
-/// the mail in them, Domains and memberships. Its Users stay.
+/// the mail in them, Domains and their Reviews, and memberships. Its Users
+/// stay.
 pub(crate) async fn delete_workspace(
     conn: &mut PgConnection,
     workspace_id: Uuid,
@@ -286,6 +311,12 @@ pub(crate) async fn delete_workspace(
     )
     .execute(&mut *conn)
     .await?;
+    sqlx::query!(
+        "DELETE FROM domain_reviews WHERE workspace_id = $1",
+        workspace_id
+    )
+    .execute(&mut *conn)
+    .await?;
     sqlx::query!("DELETE FROM domains WHERE workspace_id = $1", workspace_id)
         .execute(&mut *conn)
         .await?;
@@ -295,11 +326,13 @@ pub(crate) async fn delete_workspace(
     Ok(())
 }
 
-/// Creates the User and everything their sign-up makes.
+/// Creates the User and everything their sign-up makes, and queues its
+/// domain's checks.
 async fn create(
     conn: &mut PgConnection,
     address: &WantedAddress,
     password_hash: &str,
+    dbl: &Dbl,
 ) -> sqlx::Result<Uuid> {
     let workspace_id = sqlx::query_scalar!(
         "INSERT INTO workspaces (name) VALUES ($1) RETURNING id",
@@ -308,12 +341,16 @@ async fn create(
     .fetch_one(&mut *conn)
     .await?;
     let domain_id = sqlx::query_scalar!(
-        "INSERT INTO domains (workspace_id, name) VALUES ($1, $2) RETURNING id",
+        "INSERT INTO domains (workspace_id, name, dbl_clean_at)
+         VALUES ($1, $2, CASE WHEN $3 THEN now() END) RETURNING id",
         workspace_id,
-        address.domain
+        address.domain,
+        dbl.clean_enough()
     )
     .fetch_one(&mut *conn)
     .await?;
+    dbl::record(&mut *conn, domain_id, dbl).await?;
+    jobs::queue(&mut *conn, rdap::job(domain_id)).await?;
     // Its system labels are its first change, at version 1.
     let mailbox_id = sqlx::query_scalar!(
         "INSERT INTO mailboxes (workspace_id, version) VALUES ($1, 1) RETURNING id",

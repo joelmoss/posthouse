@@ -23,6 +23,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::audit::{self, Actor};
+use crate::checks::Checks;
 
 /// What a job is given to run.
 #[derive(Clone, Debug)]
@@ -127,11 +128,15 @@ pub type Running<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + '
 
 type Run = Arc<dyn for<'a> Fn(&'a mut PgConnection, &'a Job) -> Running<'a> + Send + Sync>;
 
-/// The kinds of job the workers can run, how to run each, and how long a
-/// job may take.
+type Died =
+    Arc<dyn for<'a> Fn(&'a mut PgConnection, &'a Job, &'a str) -> Running<'a> + Send + Sync>;
+
+/// The kinds of job the workers can run, how to run each, what to do when
+/// one dies, and how long a job may take.
 #[derive(Clone)]
 pub struct Kinds {
     runs: HashMap<&'static str, Run>,
+    deaths: HashMap<&'static str, Died>,
     time_limit: Duration,
 }
 
@@ -145,6 +150,7 @@ impl Default for Kinds {
     fn default() -> Self {
         Self {
             runs: HashMap::new(),
+            deaths: HashMap::new(),
             time_limit: TIME_LIMIT,
         }
     }
@@ -159,6 +165,22 @@ impl Kinds {
     {
         check_kind(kind);
         self.runs.insert(kind, Arc::new(run));
+        self
+    }
+
+    /// What to do when a job of this kind dies, such as record that its
+    /// work never got done. `died` gets a transaction acting as the job, the
+    /// job, and its last error. It commits with the job's death, and if it
+    /// fails, the job dies without it.
+    pub fn on_death<F>(mut self, kind: &'static str, died: F) -> Self
+    where
+        F: for<'a> Fn(&'a mut PgConnection, &'a Job, &'a str) -> Running<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        check_kind(kind);
+        self.deaths.insert(kind, Arc::new(died));
         self
     }
 
@@ -193,10 +215,10 @@ pub async fn delete_dead(db: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Every kind of job the server runs. None yet: the domain checks add the
-/// first (docs/build-plan.md, step 6).
-pub fn every_kind() -> Kinds {
-    Kinds::default()
+/// Every kind of job the server runs: the domain checks queued at sign-up
+/// (docs/build-plan.md, step 6).
+pub fn every_kind(checks: &Checks) -> Kinds {
+    crate::checks::kinds(Kinds::default(), checks)
 }
 
 /// What [`run_next`] did with the job it took.
@@ -252,7 +274,7 @@ pub async fn run_next(db: &PgPool, kinds: &Kinds) -> sqlx::Result<Option<Ran>> {
             error.to_string()
         }
     };
-    record_failure(db, &job, &error).await.map(Some)
+    record_failure(db, kinds, &job, &error).await.map(Some)
 }
 
 /// Fails if an error has aborted the transaction, such as one a job
@@ -279,9 +301,55 @@ fn recordable(error: &str) -> String {
 
 /// Records a failed try, in a transaction of its own since the job's rolled
 /// back, and when to try again. Only the try that claimed the job at
-/// `job.attempts` counts, should another worker have taken it since.
-async fn record_failure(db: &PgPool, job: &Job, error: &str) -> sqlx::Result<Ran> {
+/// `job.attempts` counts, should another worker have taken it since. A job
+/// that dies here has its kind's death run in the same transaction.
+async fn record_failure(db: &PgPool, kinds: &Kinds, job: &Job, error: &str) -> sqlx::Result<Ran> {
     let error = &recordable(error);
+    let (id, kind) = (job.id, &job.kind);
+    let died = kinds.deaths.get(kind.as_str());
+    let recorded = match died {
+        None => count_failure(db, job, error, None).await?,
+        Some(died) => match count_failure(db, job, error, Some((kinds, died))).await? {
+            Ok(recorded) => Ok(recorded),
+            Err(death_error) => {
+                // The death's writes rolled back, and the failure wasn't
+                // counted, so count it again without them: the job still
+                // dies, rather than running again straight away.
+                tracing::error!(%id, kind, error = %death_error, "a dead job's follow-up failed");
+                count_failure(db, job, error, None).await?
+            }
+        },
+    };
+    let Ok(Some((attempts, dead))) = recorded else {
+        // Another worker took the job after this try rolled back, and has
+        // recorded its own try since, or finished the job. This try isn't
+        // counted, so the job gets one more.
+        tracing::warn!(%id, kind, error, "a job failed, and another worker has taken it since");
+        return Ok(Ran::Failed {
+            id,
+            attempts: job.attempts + 1,
+            dead: false,
+        });
+    };
+    if dead {
+        tracing::error!(%id, kind, attempts, error, "a job failed too often and is dead");
+    } else {
+        tracing::warn!(%id, kind, attempts, error, "a job failed, and will be tried again");
+    }
+    Ok(Ran::Failed { id, attempts, dead })
+}
+
+/// Counts the failed try, and runs `died` if the job is now dead. Returns
+/// its attempts and whether it is dead, or nothing when another worker has
+/// taken it since; or, inside, the death's own error, having counted
+/// nothing.
+async fn count_failure(
+    db: &PgPool,
+    job: &Job,
+    error: &str,
+    died: Option<(&Kinds, &Died)>,
+) -> sqlx::Result<Result<Option<(i32, bool)>, Error>> {
+    let mut tx = db.begin().await?;
     let recorded = sqlx::query!(
         r#"UPDATE jobs SET
                attempts = attempts + 1,
@@ -297,27 +365,24 @@ async fn record_failure(db: &PgPool, job: &Job, error: &str) -> sqlx::Result<Ran
         LONGEST_WAIT_SECS,
         MAX_ATTEMPTS
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
-    let (id, kind) = (job.id, &job.kind);
     let Some(row) = recorded else {
-        // Another worker took the job after this try rolled back, and has
-        // recorded its own try since, or finished the job. This try isn't
-        // counted, so the job gets one more.
-        tracing::warn!(%id, kind, error, "a job failed, and another worker has taken it since");
-        return Ok(Ran::Failed {
-            id,
-            attempts: job.attempts + 1,
-            dead: false,
-        });
+        return Ok(Ok(None));
     };
-    let (attempts, dead) = (row.attempts, row.dead);
-    if dead {
-        tracing::error!(%id, kind, attempts, error, "a job failed too often and is dead");
-    } else {
-        tracing::warn!(%id, kind, attempts, error, "a job failed, and will be tried again");
+    if let (true, Some((kinds, died))) = (row.dead, died) {
+        audit::act(&mut tx, &job.actor().into()).await?;
+        let outcome = match kinds.guarded(&mut tx, |conn| died(conn, job, error)).await {
+            Ok(()) => still_open(&mut tx).await.map_err(Error::from),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = outcome {
+            // Dropping the transaction rolls it back.
+            return Ok(Err(error));
+        }
     }
-    Ok(Ran::Failed { id, attempts, dead })
+    tx.commit().await?;
+    Ok(Ok(Some((row.attempts, row.dead))))
 }
 
 impl Kinds {
@@ -327,6 +392,14 @@ impl Kinds {
         let Some(run) = self.runs.get(job.kind.as_str()) else {
             return Err(format!("no kind of job called {}", job.kind).into());
         };
+        self.guarded(conn, |conn| run(conn, job)).await
+    }
+
+    /// Runs `work` within the time limit, as a failure if it panics.
+    async fn guarded<'a, F>(&self, conn: &'a mut PgConnection, work: F) -> Result<(), Error>
+    where
+        F: FnOnce(&'a mut PgConnection) -> Running<'a>,
+    {
         // Stopping the job here doesn't stop a statement it left running in
         // Postgres, which its rollback would wait for. Holding each
         // statement to the same limit stops that one within the limit too.
@@ -338,7 +411,7 @@ impl Kinds {
         .await?;
         // Called inside the block, so a panic before the kind's own future
         // starts is caught too.
-        let running = AssertUnwindSafe(async { run(conn, job).await }).catch_unwind();
+        let running = AssertUnwindSafe(async { work(conn).await }).catch_unwind();
         match tokio::time::timeout(self.time_limit, running).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(panic)) => Err(panicked(panic).into()),

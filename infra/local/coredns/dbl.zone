@@ -1,0 +1,19 @@
+; The local stack's fake blocklist. Each name answers as Spamhaus's would
+; for a listing of that kind; any other name isn't listed. Edit this file to
+; list a name: CoreDNS reloads it within a few seconds, after the serial
+; below goes up.
+$ORIGIN dbl.posthouse.test.
+$TTL 5
+@   IN SOA ns admin 1 60 60 3600 5
+@   IN NS  ns
+ns  IN A   127.0.0.1
+
+; Refused at sign-up.
+dbl-spam.test       IN A 127.0.1.2
+dbl-phish.test      IN A 127.0.1.4
+dbl-malware.test    IN A 127.0.1.5
+dbl-botnet.test     IN A 127.0.1.6
+; Let through, with a dbl_abused review.
+dbl-abused.test     IN A 127.0.1.102
+; An answer Spamhaus gives for an error: a failed lookup.
+dbl-error.test      IN A 127.255.255.254

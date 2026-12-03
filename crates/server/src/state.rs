@@ -1,10 +1,35 @@
 //! What every request handler shares, and the settings it is built from.
 
 use crate::auth::limits::{Limiter, Limits};
+use crate::checks::{Checks, dns, rdap};
 use sqlx::PgPool;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use url::Url;
-use webauthn_rs::prelude::{Webauthn, WebauthnBuilder, WebauthnError};
+use webauthn_rs::prelude::{Webauthn, WebauthnBuilder};
+
+/// Where Spamhaus's blocklist is looked up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DblSource {
+    /// Spamhaus's Data Query Service, with this key, through the server's
+    /// own resolver.
+    Spamhaus { key: String },
+    /// A DNS server serving a fake blocklist at [`LOCAL_DBL_ZONE`], such as
+    /// the local stack's CoreDNS.
+    Local(SocketAddr),
+}
+
+/// The zone the local stack's fake blocklist is served at.
+pub const LOCAL_DBL_ZONE: &str = "dbl.posthouse.test";
+
+/// Where domains' ages are looked up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RdapSource {
+    /// The registries, through IANA's list.
+    Registries,
+    /// The stand-in, with its test names (`checks::rdap::StandIn`).
+    StandIn,
+}
 
 /// Settings that differ between the local stack and production.
 #[derive(Clone, Debug)]
@@ -15,6 +40,8 @@ pub struct Settings {
     pub origin: Url,
     /// How many failed sign-ins are allowed before the server makes callers wait.
     pub limits: Limits,
+    pub dbl: DblSource,
+    pub rdap: RdapSource,
 }
 
 impl Default for Settings {
@@ -24,6 +51,8 @@ impl Default for Settings {
             rp_id: "posthouse.localhost".into(),
             origin: Url::parse("https://posthouse.localhost").expect("a valid URL"),
             limits: Limits::default(),
+            dbl: DblSource::Local(SocketAddr::from(([127, 0, 0, 1], 5354))),
+            rdap: RdapSource::StandIn,
         }
     }
 }
@@ -32,26 +61,61 @@ impl Settings {
     /// `POSTHOUSE_RP_ID`, `POSTHOUSE_ORIGIN`, and the failed sign-ins allowed
     /// in 15 minutes, `POSTHOUSE_GUESSES_PER_SIGN_IN_ADDRESS` and
     /// `POSTHOUSE_GUESSES_PER_IP`. Each falls back to the local stack's value.
+    ///
+    /// The domain checks don't: the blocklist is Spamhaus's, which needs
+    /// `POSTHOUSE_DQS_KEY`, unless `POSTHOUSE_DBL_SERVER` names a DNS server
+    /// with a fake one, and ages come from the registries unless
+    /// `POSTHOUSE_RDAP` is `stand-in`. So a server missing its key refuses
+    /// to start, rather than sign anyone up unchecked.
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
-        let mut settings = Self::default();
-        match std::env::var("POSTHOUSE_RP_ID") {
-            Ok(rp_id) => settings.rp_id = rp_id,
-            Err(_) => tracing::warn!(
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// As [`Settings::from_env`], reading each variable through `var`.
+    pub fn from_vars(
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let dbl = match (var("POSTHOUSE_DBL_SERVER"), var("POSTHOUSE_DQS_KEY")) {
+            (Some(server), _) => DblSource::Local(server.parse()?),
+            (None, Some(key)) if !key.trim().is_empty() => DblSource::Spamhaus {
+                key: key.trim().to_owned(),
+            },
+            (None, _) => {
+                return Err("POSTHOUSE_DQS_KEY is not set, so sign-ups can't be checked against Spamhaus's domain blocklist. Set it, or POSTHOUSE_DBL_SERVER for a local stand-in.".into());
+            }
+        };
+        let rdap = match var("POSTHOUSE_RDAP").as_deref() {
+            None | Some("registries") => RdapSource::Registries,
+            Some("stand-in") => RdapSource::StandIn,
+            Some(other) => {
+                return Err(
+                    format!("POSTHOUSE_RDAP is {other:?}: use registries or stand-in").into(),
+                );
+            }
+        };
+        let mut settings = Self {
+            dbl,
+            rdap,
+            ..Self::default()
+        };
+        match var("POSTHOUSE_RP_ID") {
+            Some(rp_id) => settings.rp_id = rp_id,
+            None => tracing::warn!(
                 "POSTHOUSE_RP_ID is not set: using {}, so passkeys only work locally",
                 settings.rp_id
             ),
         }
-        match std::env::var("POSTHOUSE_ORIGIN") {
-            Ok(origin) => settings.origin = Url::parse(&origin)?,
-            Err(_) => tracing::warn!(
+        match var("POSTHOUSE_ORIGIN") {
+            Some(origin) => settings.origin = Url::parse(&origin)?,
+            None => tracing::warn!(
                 "POSTHOUSE_ORIGIN is not set: using {}, so passkeys only work locally",
                 settings.origin
             ),
         }
-        if let Ok(count) = std::env::var("POSTHOUSE_GUESSES_PER_SIGN_IN_ADDRESS") {
+        if let Some(count) = var("POSTHOUSE_GUESSES_PER_SIGN_IN_ADDRESS") {
             settings.limits.per_sign_in_address = count.parse()?;
         }
-        if let Ok(count) = std::env::var("POSTHOUSE_GUESSES_PER_IP") {
+        if let Some(count) = var("POSTHOUSE_GUESSES_PER_IP") {
             settings.limits.per_ip = count.parse()?;
         }
         Ok(settings)
@@ -70,11 +134,17 @@ pub struct AppState {
     /// The website's origin, such as `https://posthouse.email`, which its own
     /// pages send with every post.
     pub website_origin: Arc<str>,
+    /// What the domain checks look things up through.
+    pub checks: Checks,
 }
 
 impl AppState {
-    pub fn new(db: PgPool, settings: Settings) -> Result<Self, WebauthnError> {
+    pub fn new(
+        db: PgPool,
+        settings: Settings,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         crate::auth::password::prepare();
+        let checks = checks(&settings)?;
         let webauthn = WebauthnBuilder::new(&settings.rp_id, &settings.origin)?
             .rp_name("Posthouse")
             .build()?;
@@ -84,6 +154,28 @@ impl AppState {
             webauthn: Arc::new(webauthn),
             limiter: Arc::new(Limiter::new(settings.limits)),
             website_origin: settings.origin.origin().ascii_serialization().into(),
+            checks,
         })
     }
+}
+
+fn checks(settings: &Settings) -> Result<Checks, Box<dyn std::error::Error + Send + Sync>> {
+    let (dns, dbl_zone): (Arc<dyn crate::checks::Dns>, String) = match &settings.dbl {
+        DblSource::Spamhaus { key } => (
+            Arc::new(dns::Resolved::system()?),
+            format!("{key}.dbl.dq.spamhaus.net"),
+        ),
+        DblSource::Local(server) => (Arc::new(dns::Resolved::at(*server)?), LOCAL_DBL_ZONE.into()),
+    };
+    let rdap: Arc<dyn crate::checks::Rdap> = match settings.rdap {
+        RdapSource::Registries => Arc::new(rdap::Registries::new(
+            Url::parse(rdap::IANA_BOOTSTRAP).expect("a valid URL"),
+        )?),
+        RdapSource::StandIn => Arc::new(rdap::StandIn),
+    };
+    Ok(Checks {
+        dns,
+        dbl_zone: dbl_zone.into(),
+        rdap,
+    })
 }

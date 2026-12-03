@@ -64,7 +64,8 @@ async fn try_domain(
     stage: &str,
 ) -> Result<Uuid, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO domains (workspace_id, name, stage) VALUES ($1, $2, $3) RETURNING id",
+        "INSERT INTO domains (workspace_id, name, stage, dbl_clean_at)
+         VALUES ($1, $2, $3, now()) RETURNING id",
     )
     .bind(workspace)
     .bind(name)

@@ -1,0 +1,17 @@
+# A fake Spamhaus domain blocklist for the local stack, at dbl.posthouse.test
+# (docs/domain-checks.md). The server looks a name up as
+# <name>.dbl.posthouse.test, as it looks one up under its key at Spamhaus.
+dbl.posthouse.test:5354 {
+    # A lookup that always fails, as Spamhaus's servers might.
+    template IN ANY dbl.posthouse.test {
+        match "^(.*\.)?dbl-fails\.test\.dbl\.posthouse\.test\.$"
+        rcode SERVFAIL
+        fallthrough
+    }
+    # Edits to the zone are picked up within 2 seconds of its serial going up.
+    file /etc/coredns/dbl.zone {
+        reload 2s
+    }
+    log
+    errors
+}
