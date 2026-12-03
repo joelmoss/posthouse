@@ -22,6 +22,9 @@ pub struct WantedAddress {
     pub domain: String,
 }
 
+/// The longest Address mail can be delivered to, as `users` also checks.
+const MAX_ADDRESS_LENGTH: usize = 254;
+
 impl WantedAddress {
     /// Reads an Address as typed. The error says what is wrong with it, for
     /// the person who typed it.
@@ -32,6 +35,10 @@ impl WantedAddress {
         let Some((local_part, domain)) = address.rsplit_once('@') else {
             return Err("Enter the whole address, such as you@example.com.");
         };
+        // Mail can't be delivered to a longer one.
+        if address.len() > MAX_ADDRESS_LENGTH {
+            return Err("That address is too long. Use at most 254 characters.");
+        }
         if !is_local_part(local_part) {
             return Err(
                 "The part before the @ can use letters, digits, dots, hyphens, underscores and plus signs, and can't start or end with a dot.",
