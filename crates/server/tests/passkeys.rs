@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
+use posthouse_server::auth::limits::Limits;
 use posthouse_server::auth::passkeys::{self, RegistrationError};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::state::{AppState, Settings};
@@ -32,12 +33,13 @@ fn b64(bytes: &[u8]) -> String {
 
 /// Registers a passkey for the User, with the browser reporting whether the
 /// passkey is discoverable (`credProps.rk`), as Safari and Chrome do.
-async fn register(
+/// Begins registering a passkey for the User, and answers as the phone or
+/// Mac would, before the browser adds whether it is discoverable.
+async fn answer_registration(
     state: &AppState,
     authenticator: &mut SoftPasskey,
     user: Uuid,
-    discoverable: Option<bool>,
-) -> Result<Uuid, RegistrationError> {
+) -> (Uuid, Value) {
     let (challenge_id, mut options) = passkeys::begin_registration(state, user, ADDRESS)
         .await
         .unwrap();
@@ -49,12 +51,28 @@ async fn register(
     selection.require_resident_key = false;
     selection.resident_key = None;
     let credential = authenticator.do_registration(origin(), options).unwrap();
-    let mut credential = serde_json::to_value(&credential).unwrap();
+    (challenge_id, serde_json::to_value(&credential).unwrap())
+}
+
+/// The answer, with the browser reporting whether the passkey is
+/// discoverable (`credProps.rk`), as Safari and Chrome do.
+fn reporting(mut credential: Value, discoverable: Option<bool>) -> RegisterPublicKeyCredential {
     credential["extensions"] = match discoverable {
         Some(rk) => json!({ "credProps": { "rk": rk } }),
         None => json!({}),
     };
-    let credential: RegisterPublicKeyCredential = serde_json::from_value(credential).unwrap();
+    serde_json::from_value(credential).unwrap()
+}
+
+/// Registers a passkey for the User.
+async fn register(
+    state: &AppState,
+    authenticator: &mut SoftPasskey,
+    user: Uuid,
+    discoverable: Option<bool>,
+) -> Result<Uuid, RegistrationError> {
+    let (challenge_id, credential) = answer_registration(state, authenticator, user).await;
+    let credential = reporting(credential, discoverable);
     passkeys::finish_registration(state, challenge_id, user, "MacBook Pro", &credential).await
 }
 
@@ -215,4 +233,64 @@ async fn a_passkey_whose_use_count_went_backwards_still_signs_in(db: PgPool) {
     let response = post(&app, "/v1/auth/passkey/finish", body).await;
 
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_refused_registration_can_be_finished_with_a_discoverable_passkey(db: PgPool) {
+    let (state, _, mut authenticator, user) = setup(&db).await;
+    let (challenge_id, credential) = answer_registration(&state, &mut authenticator, user).await;
+    let refused = reporting(credential.clone(), None);
+    let result =
+        passkeys::finish_registration(&state, challenge_id, user, "MacBook Pro", &refused).await;
+    assert!(matches!(result, Err(RegistrationError::NotDiscoverable)));
+
+    let discoverable = reporting(credential, Some(true));
+    let result =
+        passkeys::finish_registration(&state, challenge_id, user, "MacBook Pro", &discoverable)
+            .await;
+
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_sign_in_that_fails_after_the_passkey_verified_cannot_be_replayed(db: PgPool) {
+    let (state, app, mut authenticator, user) = setup(&db).await;
+    register(&state, &mut authenticator, user, Some(true))
+        .await
+        .unwrap();
+    let body = sign_in_body(&app, &mut authenticator, &db, user).await;
+    sqlx::query("ALTER TABLE devices RENAME TO devices_away")
+        .execute(&db)
+        .await
+        .unwrap();
+    let failed = post(&app, "/v1/auth/passkey/finish", body.clone()).await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sqlx::query("ALTER TABLE devices_away RENAME TO devices")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let replayed = post(&app, "/v1/auth/passkey/finish", body).await;
+
+    assert_eq!(replayed.problem(), "sign-in-failed");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn too_many_passkey_sign_ins_begun_make_the_caller_wait(db: PgPool) {
+    let settings = Settings {
+        limits: Limits {
+            passkey_begins_per_ip: 2,
+            ..Limits::default()
+        },
+        ..Settings::default()
+    };
+    let app = app_with(db, settings, CALLER.into());
+    for _ in 0..2 {
+        let begun = post(&app, "/v1/auth/passkey/begin", json!({})).await;
+        assert_eq!(begun.status, StatusCode::OK, "{}", begun.body);
+    }
+
+    let response = post(&app, "/v1/auth/passkey/begin", json!({})).await;
+
+    assert_eq!(response.problem(), "rate-limited");
 }

@@ -115,9 +115,10 @@ async fn a_request_body_over_64_kb_is_too_large(db: PgPool) {
 fn tight_limits() -> Settings {
     Settings {
         limits: Limits {
-            per_address: 2,
+            per_recovery_address: 2,
             per_ip: 3,
             window: Duration::from_secs(60),
+            ..Limits::default()
         },
         ..Settings::default()
     }
@@ -165,21 +166,24 @@ async fn too_many_failures_from_one_ip_address_make_it_wait(db: PgPool) {
     assert_eq!(response.problem(), "rate-limited");
 }
 
+/// A wrong guess for the address, as Caddy passes it on from the IP address.
+fn forwarded(ip: &str, address: &str) -> Request<Body> {
+    request("POST", "/v1/auth/password")
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", ip)
+        .body(Body::from(
+            json!({ "recovery_address": address, "password": "wrong", "device": device() })
+                .to_string(),
+        ))
+        .unwrap()
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn behind_caddy_failures_count_against_the_forwarded_ip_address(db: PgPool) {
     user(&db, ADDRESS, Some(PASSWORD)).await;
     let caddy: SocketAddr = ([127, 0, 0, 1], 40000).into();
     let app = app_with(db, tight_limits(), caddy);
-    let from = |ip: &str, address: &str| {
-        request("POST", "/v1/auth/password")
-            .header("content-type", "application/json")
-            .header("x-forwarded-for", ip)
-            .body(Body::from(
-                json!({ "recovery_address": address, "password": "wrong", "device": device() })
-                    .to_string(),
-            ))
-            .unwrap()
-    };
+    let from = forwarded;
     for address in ["a@example.net", "b@example.net", "c@example.net"] {
         send(&app, from("198.51.100.1", address)).await;
     }
@@ -270,4 +274,61 @@ async fn sign_ins_that_succeed_do_not_count_against_the_limit(db: PgPool) {
         let response = sign_in_with_password(&app).await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);
     }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_ipv6_caller_is_counted_by_its_64_block(db: PgPool) {
+    let caddy: SocketAddr = ([127, 0, 0, 1], 40000).into();
+    let app = app_with(db, tight_limits(), caddy);
+    // One home connection has a whole /64 to pick addresses from.
+    for (ip, address) in [
+        ("2001:db8::1", "a@example.net"),
+        ("2001:db8::2", "b@example.net"),
+        ("2001:db8::3", "c@example.net"),
+    ] {
+        send(&app, forwarded(ip, address)).await;
+    }
+
+    let same_block = send(&app, forwarded("2001:db8::ffff:1", "d@example.net")).await;
+    let next_block = send(&app, forwarded("2001:db8:0:1::1", "d@example.net")).await;
+
+    assert_eq!(same_block.problem(), "rate-limited");
+    assert_eq!(next_block.problem(), "sign-in-failed");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_recovery_address_too_long_to_exist_is_a_bad_request(db: PgPool) {
+    let app = app(db);
+    let address = format!("{}@example.net", "x".repeat(250));
+
+    let response = post(
+        &app,
+        "/v1/auth/password",
+        json!({ "recovery_address": address, "password": "wrong", "device": device() }),
+    )
+    .await;
+
+    assert_eq!(response.problem(), "bad-request");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_server_error_does_not_count_as_a_guess(db: PgPool) {
+    user(&db, ADDRESS, Some(PASSWORD)).await;
+    let app = app_with(db.clone(), tight_limits(), CALLER.into());
+    sqlx::query("ALTER TABLE users RENAME TO users_away")
+        .execute(&db)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let response = sign_in_with_password(&app).await;
+        assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    sqlx::query("ALTER TABLE users_away RENAME TO users")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let response = sign_in_with_password(&app).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
 }

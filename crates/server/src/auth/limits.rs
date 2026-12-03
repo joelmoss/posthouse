@@ -13,27 +13,80 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Failed sign-ins allowed for one recovery address in each window.
-    pub per_address: u32,
+    pub per_recovery_address: u32,
     /// Failed sign-ins allowed from one IP address in each window.
     pub per_ip: u32,
+    /// Passkey sign-ins begun from one IP address in each window, failed or
+    /// not: each one stores a challenge.
+    pub passkey_begins_per_ip: u32,
     pub window: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            per_address: 10,
+            per_recovery_address: 10,
             per_ip: 30,
+            passkey_begins_per_ip: 60,
             window: Duration::from_secs(15 * 60),
         }
     }
 }
 
-/// What failures are counted against.
+/// What attempts are counted against.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
-    Address(String),
+    RecoveryAddress(String),
     Ip(IpAddr),
+    PasskeyBegin(IpAddr),
+}
+
+impl Key {
+    /// Failed sign-ins from the caller.
+    pub fn ip(ip: IpAddr) -> Self {
+        Self::Ip(caller(ip))
+    }
+
+    /// Passkey sign-ins begun by the caller.
+    pub fn passkey_begin(ip: IpAddr) -> Self {
+        Self::PasskeyBegin(caller(ip))
+    }
+}
+
+/// Who the caller is, for counting. One IPv6 connection usually has a whole
+/// /64 to pick addresses from, so the block counts as one caller.
+fn caller(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            let block = u128::from(v6) & !((1u128 << 64) - 1);
+            IpAddr::V6(block.into())
+        }
+    }
+}
+
+/// A sign-in attempt, counted as a failure as it starts. Unless `keep` says
+/// it failed, it is taken back when dropped: on success, and on errors that
+/// were ours rather than a wrong guess.
+pub struct Attempt<'a> {
+    limiter: &'a Limiter,
+    keys: Vec<Key>,
+    kept: bool,
+}
+
+impl Attempt<'_> {
+    /// Keeps the attempt counted.
+    pub fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.limiter.forgive(&self.keys);
+        }
+    }
 }
 
 struct Window {
@@ -56,16 +109,17 @@ impl Limiter {
 
     fn limit(&self, key: &Key) -> u32 {
         match key {
-            Key::Address(_) => self.limits.per_address,
+            Key::RecoveryAddress(_) => self.limits.per_recovery_address,
             Key::Ip(_) => self.limits.per_ip,
+            Key::PasskeyBegin(_) => self.limits.passkey_begins_per_ip,
         }
     }
 
-    /// Starts a sign-in attempt, counting it as a failure until `forgive` says
-    /// it succeeded. Counting it now, under the lock, means guesses sent at
-    /// once can't all slip in before any of them fails. Refuses, with how long
-    /// to wait, if any of the keys has used up its failures for the window.
-    pub fn attempt(&self, keys: &[Key]) -> Result<(), Problem> {
+    /// Starts an attempt, counting it now, under the lock, so that guesses
+    /// sent at once can't all slip in before any of them fails. Refuses, with
+    /// how long to wait, if any of the keys has used up its attempts for the
+    /// window.
+    pub fn attempt(&self, keys: &[Key]) -> Result<Attempt<'_>, Problem> {
         let now = Instant::now();
         let mut windows = self.windows.lock().expect("limiter lock");
         let wait = keys
@@ -93,11 +147,14 @@ impl Limiter {
             }
             window.failures += 1;
         }
-        Ok(())
+        Ok(Attempt {
+            limiter: self,
+            keys: keys.to_vec(),
+            kept: false,
+        })
     }
 
-    /// Takes back an attempt that succeeded.
-    pub fn forgive(&self, keys: &[Key]) {
+    fn forgive(&self, keys: &[Key]) {
         let mut windows = self.windows.lock().expect("limiter lock");
         for key in keys {
             if let Some(window) = windows.get_mut(key) {

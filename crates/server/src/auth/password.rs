@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 
 use super::limits::{ClientIp, Key};
-use super::tokens::{NewDevice, TokenPair, issue_pair};
+use super::tokens::{NewDevice, TokenPair};
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
@@ -19,6 +19,9 @@ use crate::state::AppState;
 /// core for a moment, so a burst of sign-ins waits its turn rather than
 /// exhausting the server.
 const CHECKS_AT_ONCE: usize = 4;
+
+/// The longest recovery address the database allows.
+const MAX_ADDRESS_LENGTH: usize = 254;
 
 fn argon2_hash(password: &[u8]) -> String {
     Argon2::default()
@@ -35,24 +38,35 @@ pub async fn hash_password(password: &str) -> String {
         .expect("the hashing task")
 }
 
+/// What a password is checked against when there is no real hash.
+static DUMMY: OnceLock<String> = OnceLock::new();
+
+fn dummy() -> &'static str {
+    DUMMY.get_or_init(|| argon2_hash(b"no password matches this"))
+}
+
+/// Makes the dummy hash before the server takes sign-ins, so the first one
+/// for an unknown address isn't slower than the rest.
+pub fn prepare() {
+    dummy();
+}
+
 /// Checks a password against a stored hash. With no hash (no such User, or
 /// one without a password) it checks against a dummy one, so the time taken
 /// never tells a caller which recovery addresses exist.
 async fn verify_password(password: &str, stored: Option<String>) -> bool {
-    static DUMMY: OnceLock<String> = OnceLock::new();
     static CHECKS: Semaphore = Semaphore::const_new(CHECKS_AT_ONCE);
-    let _turn = CHECKS
+    let turn = CHECKS
         .acquire()
         .await
         .expect("the semaphore is never closed");
     let password = password.to_owned();
     tokio::task::spawn_blocking(move || {
+        // Held until the check ends, even if the caller has gone.
+        let _turn = turn;
         let (hash, real) = match stored {
             Some(hash) => (hash, true),
-            None => {
-                let dummy = DUMMY.get_or_init(|| argon2_hash(b"no password matches this"));
-                (dummy.clone(), false)
-            }
+            None => (dummy().to_owned(), false),
         };
         let matches = Argon2::default()
             .verify_password(password.as_bytes(), hash.as_str())
@@ -77,8 +91,12 @@ pub async fn sign_in(
 ) -> Result<Json<TokenPair>, Problem> {
     request.device.check()?;
     let address = request.recovery_address.trim().to_lowercase();
-    let keys = [Key::Address(address.clone()), Key::Ip(ip)];
-    state.limiter.attempt(&keys)?;
+    // No User's address is longer, and the limiter keeps what it is given.
+    if address.chars().count() > MAX_ADDRESS_LENGTH {
+        return Err(Problem::bad_request());
+    }
+    let keys = [Key::RecoveryAddress(address.clone()), Key::ip(ip)];
+    let attempt = state.limiter.attempt(&keys)?;
 
     let user = sqlx::query!(
         "SELECT id, password_hash FROM users WHERE recovery_address = $1",
@@ -92,13 +110,14 @@ pub async fn sign_in(
     let verified = verify_password(&request.password, stored).await;
     let user = match user {
         Some(user) if verified => user,
-        _ => return Err(Problem::sign_in_failed()),
+        _ => {
+            attempt.keep();
+            return Err(Problem::sign_in_failed());
+        }
     };
-    state.limiter.forgive(&keys);
 
     let mut tx = state.db.begin().await?;
-    let device_id = request.device.create(&mut tx, user.id).await?;
-    let (pair, _) = issue_pair(&mut tx, device_id).await?;
+    let pair = request.device.sign_in(&mut tx, user.id).await?;
     tx.commit().await?;
     Ok(Json(pair))
 }

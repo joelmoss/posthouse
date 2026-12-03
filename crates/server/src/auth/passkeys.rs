@@ -24,7 +24,7 @@ use webauthn_rs_proto::{
 };
 
 use super::limits::{ClientIp, Key};
-use super::tokens::{NewDevice, TokenPair, issue_pair};
+use super::tokens::{NewDevice, TokenPair};
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
@@ -144,18 +144,7 @@ pub async fn finish_registration(
     name: &str,
     credential: &RegisterPublicKeyCredential,
 ) -> Result<Uuid, RegistrationError> {
-    let mut tx = state.db.begin().await?;
-    let Some(Registration {
-        user_id: began_for,
-        registration,
-    }) = take_challenge::<Registration>(&mut tx, challenge_id).await?
-    else {
-        return Err(RegistrationError::Failed);
-    };
-    tx.commit().await?;
-    if began_for != user_id {
-        return Err(RegistrationError::Failed);
-    }
+    // Before the challenge is used up, so the browser can try again.
     let discoverable = credential
         .extensions
         .cred_props
@@ -163,6 +152,17 @@ pub async fn finish_registration(
         .and_then(|props| props.rk);
     if discoverable != Some(true) {
         return Err(RegistrationError::NotDiscoverable);
+    }
+    let mut conn = state.db.acquire().await?;
+    let Some(Registration {
+        user_id: began_for,
+        registration,
+    }) = take_challenge::<Registration>(&mut conn, challenge_id).await?
+    else {
+        return Err(RegistrationError::Failed);
+    };
+    if began_for != user_id {
+        return Err(RegistrationError::Failed);
     }
     let passkey = state
         .webauthn
@@ -200,7 +200,12 @@ struct PublicKeyOptions {
 
 /// Begins a passkey sign-in. Nothing is asked for: the phone or Mac offers its
 /// posthouse.email passkey, and the answer says whose it is.
-pub async fn begin_sign_in(State(state): State<AppState>) -> Result<Json<SignInOptions>, Problem> {
+pub async fn begin_sign_in(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+) -> Result<Json<SignInOptions>, Problem> {
+    // Each one stores a challenge, so they count whether they succeed or not.
+    state.limiter.attempt(&[Key::passkey_begin(ip)])?.keep();
     let (options, authentication) = state
         .webauthn
         .start_discoverable_authentication()
@@ -265,19 +270,15 @@ pub async fn finish_sign_in(
     ApiJson(request): ApiJson<PasskeySignIn>,
 ) -> Result<Json<TokenPair>, Problem> {
     request.device.check()?;
-    let keys = [Key::Ip(ip)];
-    state.limiter.attempt(&keys)?;
+    let attempt = state.limiter.attempt(&[Key::ip(ip)])?;
 
-    let mut tx = state.db.begin().await?;
-    let signed_in =
-        verify_assertion(&state, &mut tx, request.challenge_id, request.credential).await?;
+    let signed_in = verify_assertion(&state, request.challenge_id, request.credential).await?;
     let Some((user_id, passkey_id, passkey)) = signed_in else {
-        // The used challenge stays used.
-        tx.commit().await?;
+        attempt.keep();
         return Err(Problem::sign_in_failed());
     };
-    state.limiter.forgive(&keys);
     let stored = serde_json::to_value(&passkey).map_err(Problem::internal)?;
+    let mut tx = state.db.begin().await?;
     sqlx::query!(
         "UPDATE passkeys SET credential = $2, last_used_at = now() WHERE id = $1",
         passkey_id,
@@ -285,21 +286,23 @@ pub async fn finish_sign_in(
     )
     .execute(&mut *tx)
     .await?;
-    let device_id = request.device.create(&mut tx, user_id).await?;
-    let (pair, _) = issue_pair(&mut tx, device_id).await?;
+    let pair = request.device.sign_in(&mut tx, user_id).await?;
     tx.commit().await?;
     Ok(Json(pair))
 }
 
 /// Checks a sign-in answer against its challenge. The User, and their passkey
-/// with its use recorded, or `None` if it doesn't verify.
+/// with its use recorded, or `None` if it doesn't verify. The challenge is
+/// used up at once, outside any transaction, so nothing that fails later can
+/// bring it back for a replay.
 async fn verify_assertion(
     state: &AppState,
-    conn: &mut PgConnection,
     challenge_id: Uuid,
     assertion: Assertion,
 ) -> Result<Option<(Uuid, Uuid, Passkey)>, Problem> {
-    let Some(SignInState { authentication }) = take_challenge(conn, challenge_id).await? else {
+    let mut conn = state.db.acquire().await?;
+    let Some(SignInState { authentication }) = take_challenge(&mut conn, challenge_id).await?
+    else {
         return Ok(None);
     };
     let Some(credential) = assertion.into_credential() else {
@@ -311,7 +314,7 @@ async fn verify_assertion(
     else {
         return Ok(None);
     };
-    let Some((passkey_id, passkey)) = passkeys_of(conn, user_id)
+    let Some((passkey_id, passkey)) = passkeys_of(&mut conn, user_id)
         .await?
         .into_iter()
         .find(|(_, passkey)| passkey.cred_id().as_slice() == credential_id)

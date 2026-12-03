@@ -122,7 +122,9 @@ async fn an_unknown_or_expired_refresh_token_means_the_device_is_signed_out(db: 
         .await
         .unwrap();
 
-    for refresh_token in ["phr_nothing", token(&pair, "refresh_token")] {
+    // Shaped like a refresh token, but never issued.
+    let unknown = format!("phr_{}", "A".repeat(43));
+    for refresh_token in [unknown.as_str(), token(&pair, "refresh_token")] {
         let response = refresh(&app, refresh_token).await;
 
         assert_eq!(response.status, StatusCode::UNAUTHORIZED);
@@ -193,4 +195,61 @@ async fn a_retry_after_the_minute_revokes_the_device(db: PgPool) {
 
     assert_eq!(response.problem(), "device-revoked");
     assert_eq!(devices(&db).await, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_refresh_waits_for_its_device_before_locking_its_refresh_token(db: PgPool) {
+    let (app, pair) = signed_in(&db).await;
+    // Signing out holds the Device, then deletes its refresh tokens. A refresh
+    // that took them first would wait on the Device, and one would fail.
+    let mut sign_out = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM devices FOR UPDATE")
+        .execute(&mut *sign_out)
+        .await
+        .unwrap();
+    let refreshing = {
+        let (app, refresh_token) = (app.clone(), token(&pair, "refresh_token").to_owned());
+        tokio::spawn(async move { refresh(&app, &refresh_token).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let free = sqlx::query("SELECT 1 FROM refresh_tokens FOR UPDATE NOWAIT")
+        .execute(&mut *sign_out)
+        .await;
+
+    assert!(
+        free.is_ok(),
+        "the refresh locked its token before the Device"
+    );
+    sign_out.rollback().await.unwrap();
+    let response = refreshing.await.unwrap();
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_garbled_refresh_token_is_a_bad_request(db: PgPool) {
+    let (app, _) = signed_in(&db).await;
+
+    for garbled in ["", "nonsense", "pha_wrong-kind-of-token", "phr_short"] {
+        let response = refresh(&app, garbled).await;
+
+        assert_eq!(response.problem(), "bad-request", "{garbled:?}");
+    }
+    assert_eq!(devices(&db).await, 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_bearer_scheme_is_matched_ignoring_case(db: PgPool) {
+    let (app, pair) = signed_in(&db).await;
+    let sign_out = request("POST", "/v1/auth/sign-out")
+        .header(
+            "authorization",
+            format!("bearer {}", token(&pair, "access_token")),
+        )
+        .body(axum::body::Body::empty())
+        .unwrap();
+
+    let response = send(&app, sign_out).await;
+
+    assert_eq!(response.status, StatusCode::NO_CONTENT, "{}", response.body);
 }

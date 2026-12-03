@@ -30,18 +30,26 @@ impl Default for Settings {
 
 impl Settings {
     /// `POSTHOUSE_RP_ID`, `POSTHOUSE_ORIGIN`, and the failed sign-ins allowed
-    /// in 15 minutes, `POSTHOUSE_GUESSES_PER_ADDRESS` and
+    /// in 15 minutes, `POSTHOUSE_GUESSES_PER_RECOVERY_ADDRESS` and
     /// `POSTHOUSE_GUESSES_PER_IP`. Each falls back to the local stack's value.
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
         let mut settings = Self::default();
-        if let Ok(rp_id) = std::env::var("POSTHOUSE_RP_ID") {
-            settings.rp_id = rp_id;
+        match std::env::var("POSTHOUSE_RP_ID") {
+            Ok(rp_id) => settings.rp_id = rp_id,
+            Err(_) => tracing::warn!(
+                "POSTHOUSE_RP_ID is not set: using {}, so passkeys only work locally",
+                settings.rp_id
+            ),
         }
-        if let Ok(origin) = std::env::var("POSTHOUSE_ORIGIN") {
-            settings.origin = Url::parse(&origin)?;
+        match std::env::var("POSTHOUSE_ORIGIN") {
+            Ok(origin) => settings.origin = Url::parse(&origin)?,
+            Err(_) => tracing::warn!(
+                "POSTHOUSE_ORIGIN is not set: using {}, so passkeys only work locally",
+                settings.origin
+            ),
         }
-        if let Ok(count) = std::env::var("POSTHOUSE_GUESSES_PER_ADDRESS") {
-            settings.limits.per_address = count.parse()?;
+        if let Ok(count) = std::env::var("POSTHOUSE_GUESSES_PER_RECOVERY_ADDRESS") {
+            settings.limits.per_recovery_address = count.parse()?;
         }
         if let Ok(count) = std::env::var("POSTHOUSE_GUESSES_PER_IP") {
             settings.limits.per_ip = count.parse()?;
@@ -59,6 +67,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(db: PgPool, settings: Settings) -> Result<Self, WebauthnError> {
+        crate::auth::password::prepare();
         let webauthn = WebauthnBuilder::new(&settings.rp_id, &settings.origin)?
             .rp_name("Posthouse")
             .build()?;
