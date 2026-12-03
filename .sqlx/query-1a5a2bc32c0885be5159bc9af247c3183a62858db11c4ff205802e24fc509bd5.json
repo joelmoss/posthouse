@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM refresh_tokens WHERE hash = $1",
+  "query": "DELETE FROM access_tokens WHERE refresh_token_hash = $1",
   "describe": {
     "columns": [],
     "parameters": {
@@ -10,5 +10,5 @@
     },
     "nullable": []
   },
-  "hash": "aa0541ba747972359e57cb2a09589da0b72586520c77a7a6d30cc1a5ae0d58e3"
+  "hash": "1a5a2bc32c0885be5159bc9af247c3183a62858db11c4ff205802e24fc509bd5"
 }

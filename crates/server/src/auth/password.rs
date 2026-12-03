@@ -78,7 +78,7 @@ pub async fn sign_in(
     request.device.check()?;
     let address = request.recovery_address.trim().to_lowercase();
     let keys = [Key::Address(address.clone()), Key::Ip(ip)];
-    state.limiter.check(&keys)?;
+    state.limiter.attempt(&keys)?;
 
     let user = sqlx::query!(
         "SELECT id, password_hash FROM users WHERE recovery_address = $1",
@@ -92,11 +92,9 @@ pub async fn sign_in(
     let verified = verify_password(&request.password, stored).await;
     let user = match user {
         Some(user) if verified => user,
-        _ => {
-            state.limiter.record_failure(&keys);
-            return Err(Problem::sign_in_failed());
-        }
+        _ => return Err(Problem::sign_in_failed()),
     };
+    state.limiter.forgive(&keys);
 
     let mut tx = state.db.begin().await?;
     let device_id = request.device.create(&mut tx, user.id).await?;

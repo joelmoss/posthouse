@@ -241,3 +241,33 @@ async fn an_unknown_path_or_method_answers_with_a_problem(db: PgPool) {
         "application/problem+json"
     );
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn guesses_sent_at_once_still_count_against_the_limit(db: PgPool) {
+    user(&db, ADDRESS, Some(PASSWORD)).await;
+    let app = app_with(db, tight_limits(), CALLER.into());
+
+    let mut guesses = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let app = app.clone();
+        guesses.spawn(async move { wrong_password(&app, ADDRESS).await });
+    }
+    let responses = guesses.join_all().await;
+
+    let checked = responses
+        .iter()
+        .filter(|response| response.problem() == "sign-in-failed")
+        .count();
+    assert_eq!(checked, 2, "only the address's limit of guesses is checked");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn sign_ins_that_succeed_do_not_count_against_the_limit(db: PgPool) {
+    user(&db, ADDRESS, Some(PASSWORD)).await;
+    let app = app_with(db, tight_limits(), CALLER.into());
+
+    for _ in 0..3 {
+        let response = sign_in_with_password(&app).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    }
+}
