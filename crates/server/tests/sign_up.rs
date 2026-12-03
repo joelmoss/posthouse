@@ -63,8 +63,12 @@ async fn someone_who_signs_up_can_open_their_new_mailbox_from_the_app(db: PgPool
 #[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
 async fn a_bad_address_or_short_password_shows_the_form_again_and_makes_nothing(db: PgPool) {
     let app = app(db);
+    // Each part is allowed, but together they're over 254 characters.
+    let label = "a".repeat(63);
+    let too_long = format!("{}@{label}.{label}.{label}.com", "j".repeat(64));
     let cases = [
         ("joel", PASSWORD, "Enter the whole address"),
+        (too_long.as_str(), PASSWORD, "at most 254 characters"),
         (
             "joel..moss@example.com",
             PASSWORD,
