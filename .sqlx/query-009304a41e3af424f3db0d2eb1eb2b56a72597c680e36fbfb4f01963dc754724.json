@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH pruned AS (\n             DELETE FROM deletion_markers\n             WHERE mailbox_id = $1 AND deleted_at < now() - make_interval(days => $2)\n             RETURNING version\n         )\n         UPDATE mailboxes SET pruned_through = greatest(pruned_through, pruned.version)\n         FROM (SELECT max(version) AS version FROM pruned) pruned\n         WHERE id = $1 AND pruned.version IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "009304a41e3af424f3db0d2eb1eb2b56a72597c680e36fbfb4f01963dc754724"
+}

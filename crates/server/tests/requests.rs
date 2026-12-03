@@ -332,3 +332,19 @@ async fn a_server_error_does_not_count_as_a_guess(db: PgPool) {
 
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn responses_are_compressed_when_the_request_allows_it(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    common::mail::own_mailbox(&db, joel).await;
+    let me = request("GET", "/v1/me")
+        .header("authorization", format!("Bearer {token}"))
+        .header("accept-encoding", "zstd")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = tower::ServiceExt::oneshot(app, me).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-encoding"], "zstd");
+}

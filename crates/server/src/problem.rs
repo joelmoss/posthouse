@@ -56,6 +56,16 @@ impl Problem {
         )
     }
 
+    /// The Device is too far behind, or ahead, to catch up with changes, and
+    /// must Resync.
+    pub const fn changes_expired() -> Self {
+        Self::new(
+            StatusCode::GONE,
+            "changes-expired",
+            "Too far behind to catch up",
+        )
+    }
+
     pub const fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not-found", "Not found")
     }

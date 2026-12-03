@@ -97,3 +97,43 @@ async fn the_clean_up_waits_for_a_device_before_locking_its_tokens(db: PgPool) {
     cleaning.await.unwrap().unwrap();
     assert_eq!(count(&db, "SELECT count(*) FROM devices").await, 0);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deletion_markers_are_kept_for_30_days(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = mail::own_mailbox(&db, joel).await;
+    for subject in ["Old", "Recent"] {
+        let id = mail::message(&db, mailbox, subject, "2026-11-01T08:00:00Z", &[]).await;
+        mail::delete_message(&db, mailbox, id).await;
+    }
+    // The first deletion, at version 2, was 31 days ago.
+    sqlx::query(
+        "UPDATE deletion_markers SET deleted_at = now() - interval '31 days' WHERE version = 2",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    cleanup::run(&db).await.unwrap();
+
+    assert_eq!(count(&db, "SELECT count(*) FROM deletion_markers").await, 1);
+    let behind = get_signed_in(
+        &app,
+        &format!("/v1/mailboxes/{mailbox}/changes?since=1"),
+        &token,
+    )
+    .await;
+    assert_eq!(behind.problem(), "changes-expired");
+    let in_step = get_signed_in(
+        &app,
+        &format!("/v1/mailboxes/{mailbox}/changes?since=2"),
+        &token,
+    )
+    .await;
+    assert_eq!(
+        in_step.status,
+        axum::http::StatusCode::OK,
+        "{}",
+        in_step.body
+    );
+}

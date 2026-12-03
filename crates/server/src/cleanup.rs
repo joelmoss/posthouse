@@ -1,9 +1,13 @@
-//! The hourly clean-up: expired sign-in records, and Devices that can no
-//! longer refresh (docs/specs/sync-protocol.md, section 2).
+//! The hourly clean-up: expired sign-in records, Devices that can no longer
+//! refresh (docs/specs/sync-protocol.md, section 2), and deletion markers past
+//! the 30 days they are kept (section 4).
 
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// How long deletion markers are kept (docs/specs/sync-protocol.md, section 4).
+const DELETION_MARKER_DAYS: i32 = 30;
 
 use crate::state::AppState;
 
@@ -25,7 +29,46 @@ pub async fn run(db: &PgPool) -> sqlx::Result<()> {
     sqlx::query!("DELETE FROM auth_challenges WHERE expires_at <= now()")
         .execute(db)
         .await?;
+    let mailboxes = sqlx::query_scalar!(
+        "SELECT DISTINCT mailbox_id FROM deletion_markers
+         WHERE deleted_at < now() - make_interval(days => $1)",
+        DELETION_MARKER_DAYS
+    )
+    .fetch_all(db)
+    .await?;
+    for mailbox_id in mailboxes {
+        prune_deletion_markers(db, mailbox_id).await?;
+    }
     Ok(())
+}
+
+/// Deletes the Mailbox's deletion markers older than 30 days, and records the
+/// highest version deleted: a Device asking for changes since an older one
+/// would miss those deletions, so it must Resync. Holds the Mailbox's row, as
+/// every write to it does.
+async fn prune_deletion_markers(db: &PgPool, mailbox_id: Uuid) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query!(
+        "SELECT id FROM mailboxes WHERE id = $1 FOR UPDATE",
+        mailbox_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    sqlx::query!(
+        "WITH pruned AS (
+             DELETE FROM deletion_markers
+             WHERE mailbox_id = $1 AND deleted_at < now() - make_interval(days => $2)
+             RETURNING version
+         )
+         UPDATE mailboxes SET pruned_through = greatest(pruned_through, pruned.version)
+         FROM (SELECT max(version) AS version FROM pruned) pruned
+         WHERE id = $1 AND pruned.version IS NOT NULL",
+        mailbox_id,
+        DELETION_MARKER_DAYS
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Cleans one Device, holding it first, in the order signing out and

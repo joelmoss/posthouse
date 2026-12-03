@@ -1,0 +1,175 @@
+//! A Mailbox's changes since a version (docs/specs/sync-protocol.md,
+//! section 4).
+
+mod common;
+
+use axum::Router;
+use axum::http::StatusCode;
+use common::mail::*;
+use common::*;
+use posthouse_server::db::MIGRATOR;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn changes(app: &Router, token: &str, mailbox: Uuid, query: &str) -> Response {
+    get_signed_in(
+        app,
+        &format!("/v1/mailboxes/{mailbox}/changes?{query}"),
+        token,
+    )
+    .await
+}
+
+fn ids(page: &Value, list: &str) -> Vec<String> {
+    page[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|object| object["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn nothing_changed_is_one_empty_last_page(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    label(&db, mailbox, "Inbox", Some("inbox")).await;
+
+    let response = changes(&app, &token, mailbox, "since=1").await;
+
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(
+        response.body,
+        json!({ "labels": [], "messages": [], "deleted": [], "next_cursor": null, "version": 1 })
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn changes_hold_the_latest_state_of_each_object_once_and_deletion_markers(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let inbox = label(&db, mailbox, "Inbox", Some("inbox")).await;
+    let read_later = message(&db, mailbox, "Read later", "2026-12-01T08:00:00Z", &[inbox]).await;
+    let deleted = message(&db, mailbox, "Deleted", "2026-12-01T09:00:00Z", &[inbox]).await;
+    mark_read(&db, mailbox, read_later).await;
+    delete_message(&db, mailbox, deleted).await;
+
+    // The Device had seen the Inbox, at version 1.
+    let response = changes(&app, &token, mailbox, "since=1").await;
+
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    let page = &response.body;
+    assert_eq!(page["labels"], json!([]));
+    assert_eq!(ids(page, "messages"), [read_later.to_string()]);
+    assert_eq!(page["messages"][0]["version"], 4);
+    assert_eq!(page["messages"][0]["flags"], json!(["read"]));
+    assert_eq!(
+        page["deleted"],
+        json!([{ "kind": "message", "id": deleted, "version": 5 }])
+    );
+    assert_eq!(page["version"], 5);
+    assert_eq!(page["next_cursor"], json!(null));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn changed_labels_come_before_any_message(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let clients = label(&db, mailbox, "Clients", None).await;
+    many_messages(&db, mailbox, 500).await;
+    let first = sqlx::query_scalar::<_, Uuid>("SELECT min(id::text)::uuid FROM messages")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    add_label(&db, mailbox, first, clients).await;
+    // Renamed after the Message got it, so its version is the higher.
+    rename_label(&db, mailbox, clients, "Work/Clients").await;
+
+    let page = changes(&app, &token, mailbox, "since=0").await.body;
+
+    assert_eq!(ids(&page, "labels"), [clients.to_string()]);
+    assert_eq!(page["labels"][0]["name"], "Work/Clients");
+    assert_eq!(page["messages"].as_array().unwrap().len(), 499);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn pages_stop_at_the_version_of_the_first_page(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    many_messages(&db, mailbox, 501).await;
+
+    let first = changes(&app, &token, mailbox, "since=0").await.body;
+    // Changes while the Device pages through.
+    let inbox = label(&db, mailbox, "Inbox", Some("inbox")).await;
+    let late = message(&db, mailbox, "Late", "2026-12-03T10:00:00Z", &[inbox]).await;
+    let cursor = first["next_cursor"].as_str().expect("a next page");
+    let last = changes(&app, &token, mailbox, &format!("since=0&cursor={cursor}"))
+        .await
+        .body;
+    let next = changes(&app, &token, mailbox, "since=1").await.body;
+
+    assert_eq!(first["messages"].as_array().unwrap().len(), 500);
+    assert_eq!(first["version"], json!(null));
+    assert_eq!(last["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(last["labels"], json!([]));
+    assert_eq!(last["next_cursor"], json!(null));
+    assert_eq!(last["version"], 1, "the version of the first page");
+    assert_eq!(ids(&next, "labels"), [inbox.to_string()]);
+    assert_eq!(ids(&next, "messages"), [late.to_string()]);
+    assert_eq!(next["version"], 3);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_device_too_far_behind_or_ahead_must_resync(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    for subject in ["One", "Two", "Three"] {
+        message(&db, mailbox, subject, "2026-12-01T08:00:00Z", &[]).await;
+    }
+    // Deletion markers up to version 2 have been cleaned out.
+    sqlx::query("UPDATE mailboxes SET pruned_through = 2")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let behind = changes(&app, &token, mailbox, "since=1").await;
+    let ahead = changes(&app, &token, mailbox, "since=4").await;
+    let in_step = changes(&app, &token, mailbox, "since=2").await;
+
+    for response in [behind, ahead] {
+        assert_eq!(response.status, StatusCode::GONE);
+        assert_eq!(response.problem(), "changes-expired");
+    }
+    assert_eq!(in_step.status, StatusCode::OK, "{}", in_step.body);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_bad_since_or_cursor_is_a_bad_request(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    many_messages(&db, mailbox, 501).await;
+    let first = changes(&app, &token, mailbox, "since=0").await.body;
+    let cursor = first["next_cursor"].as_str().unwrap();
+
+    // A cursor whose pages would end before they start.
+    let backwards = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        "1:0:rest:",
+    );
+    for query in [
+        "".to_owned(),
+        "since=-1".to_owned(),
+        "since=%2B1".to_owned(),
+        "since=one".to_owned(),
+        format!("since=1&cursor={backwards}"),
+        "since=0&cursor=not-ours".to_owned(),
+        // A cursor issued for another `since`.
+        format!("since=1&cursor={cursor}"),
+    ] {
+        let response = changes(&app, &token, mailbox, &query).await;
+
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(response.problem(), "bad-request", "{query}");
+    }
+}
