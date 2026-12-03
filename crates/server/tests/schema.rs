@@ -344,8 +344,12 @@ async fn revoking_a_device_ends_its_tokens(db: PgPool) {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO access_tokens (hash, device_id, expires_at)
-         VALUES (sha256('pha_x'), $1, now() + interval '1 hour')",
+        "WITH refresh AS (
+             INSERT INTO refresh_tokens (hash, device_id, expires_at)
+             VALUES (sha256('phr_x'), $1, now() + interval '90 days') RETURNING hash
+         )
+         INSERT INTO access_tokens (hash, device_id, refresh_token_hash, expires_at)
+         SELECT sha256('pha_x'), $1, hash, now() + interval '1 hour' FROM refresh",
     )
     .bind(device)
     .execute(&db)
