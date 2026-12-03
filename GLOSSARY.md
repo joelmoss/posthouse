@@ -60,6 +60,12 @@ A Sending-ready Domain whose mail now arrives at Posthouse directly. The last
 step of a switch-over.
 _Avoid_: Live, active
 
+**Ownership record**:
+The DNS record that proves a Workspace controls a Domain. It is needed only
+once: when it is found, the Domain becomes Verified, and removing it later
+changes nothing.
+_Avoid_: Verification record
+
 **Address**:
 An email address at a Domain, such as `joel@example.com`: something mail is
 sent to. It delivers into exactly one Mailbox in the same Workspace.

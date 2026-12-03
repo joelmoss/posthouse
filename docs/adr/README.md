@@ -19,3 +19,4 @@ record instead.
 | [0011](0011-sqlx-and-plain-sql.md) | sqlx and plain SQL migrations |
 | [0012](0012-mailbox-scoped-keys.md) | Objects in a Mailbox are keyed by Mailbox and ID |
 | [0013](0013-passkey-sign-in-without-an-address.md) | Passkey sign-in without an address first |
+| [0014](0014-verified-is-the-floor.md) | Verified is the floor: the Ownership record is needed only once |

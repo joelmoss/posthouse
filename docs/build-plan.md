@@ -74,12 +74,101 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    - There is no recovery yet: a User who forgets their password and has no
      passkey is locked out. That's acceptable while Joel is the only User;
      recovery is a beta entry condition.
-5. **Domain checks.** At sign-up: the spam blocklist (Spamhaus DBL), whether
-   the domain is already on Posthouse, and newly registered domains flagged
-   for review. Then the TXT record that proves ownership, a page listing the
-   exact MX, SPF, DKIM and DMARC records, a checker that shows each one going
-   green and moves the Domain through its stages (Verified, Sending-ready,
-   Receiving), and a daily recheck.
+5. **Domain checks.** At sign-up: the spam blocklist, whether the domain is
+   already on Posthouse, and newly registered domains flagged for review.
+   Then the Ownership record, a page listing the exact records to add, a
+   checker that shows each one going green and moves the Domain through its
+   stages, and a daily recheck. These checks also bring the server its job
+   queue.
+   - **The blocklist.** Spamhaus's domain blocklist (DBL), through its Data
+     Query Service with a free account's key, kept in Secret Manager. Both
+     the name entered and its registered domain are looked up, so
+     `test.example.com` and `example.com`. A listing as spam, phishing,
+     malware or botnet refuses the sign-up, saying "We can't accept
+     example.com because it's on Spamhaus's domain blocklist", with a link to
+     Spamhaus's lookup page. A listing as an abused legitimate domain is let
+     through and flagged for review. If the lookup fails, the sign-up goes
+     ahead, but the Domain can't become Verified until a lookup comes back
+     clean.
+   - **Newly registered domains.** The registered domain's age comes from its
+     registry's RDAP record, found through the public suffix list. A domain
+     younger than 30 days, or whose age the registry won't say, is flagged
+     for review. It can still sign up and become Verified; the flag holds
+     sending, from M2.
+   - **Reviews in M1.** There is no admin page yet. Each flag is kept on the
+     Domain and sends a Sentry warning.
+   - **One name in several Workspaces.** Each Unverified Domain has its own
+     Ownership record, and the first Workspace to prove ownership wins. The
+     others' records pages then say "This domain has been verified by another
+     Workspace", and the 14-day clean-up removes them. A domain and its
+     subdomain are separate Domains, which different Workspaces can prove.
+   - **The Ownership record.** A TXT record at `_posthouse.<domain>` with the
+     value `posthouse-verification=<token>`, the token random (128 bits) and
+     the Domain's own. It is needed once: Verified is the lowest stage a
+     proven Domain can drop back to ([ADR 0014](adr/0014-verified-is-the-floor.md)).
+   - **MX.** `10 mx1.posthousemail.net` and `20 mx2.posthousemail.net`,
+     asked for now so customers never have to add `mx2` later. Until a
+     second MX host exists, `mx2` points at the same server. The Domain is
+     Receiving only when its MX records are exactly ours.
+   - **DKIM.** Each Domain gets two 2048-bit RSA keys when it becomes
+     Verified, not before. The customer adds CNAMEs from
+     `ph1._domainkey.<domain>` and `ph2._domainkey.<domain>` to
+     `ph1.<domain id>.dkim.posthousemail.net` and `ph2.<…>`. The server
+     publishes the keys there through the Cloudflare API, with a token that
+     can only edit DNS in that zone, kept in Secret Manager, and removes them
+     when the Domain is deleted. `ph1` signs, and `ph2` is the next key,
+     already published for the first rotation. The private keys are kept in
+     Postgres, encrypted with a master key from Secret Manager; how Rspamd
+     reads them is decided in M2.
+   - **Sending-ready** needs SPF that includes `_spf.posthousemail.net`, both
+     DKIM CNAMEs, and any valid DMARC record. On a subdomain, the parent's
+     DMARC record counts, shown as "inherited from example.com". Where there
+     is none, the page suggests `v=DMARC1; p=none`, with no report addresses
+     yet. MTA-STS and TLS-RPT wait until after M1.
+   - **The records page.** You land on it after sign-up and the passkey page,
+     and the home page links each Domain to it. All records show at once:
+     the Ownership record, marked "add this first"; then SPF, DKIM and DMARC;
+     then MX, in a section of its own, "When you're ready for mail to arrive
+     here". Each has a copy button and shows green (found and right), red
+     (missing) or amber (found but wrong, with what we found and what is
+     wrong, including SPF over its 10-lookup limit). The DKIM records read
+     "available once the domain is verified" until the keys exist. There are
+     no steps for particular DNS providers and no Domain Connect yet, and no
+     page to add or remove a Domain: in M1, sign-up makes the only one.
+   - **The checker.** It asks the domain's own authoritative nameservers,
+     with no cache, so a record added a minute ago is found. Nameservers at
+     loopback, private, link-local or other non-public addresses are never
+     asked; a domain with only those gets "couldn't check". A check moves the
+     Domain to the highest stage whose records, and every earlier stage's,
+     are right, which can be several stages at once. Stages stay in order: a
+     Verified Domain whose MX already points at us shows MX green but stays
+     Verified.
+   - **When checks run.** On loading the records page, reusing a result less
+     than a minute old, and on "Check now", at most once every 10 seconds per
+     Domain. In the background, a Domain is checked hourly for 7 days after it
+     was added or last changed stage, then daily. When a Domain's DKIM keys
+     are published, it is checked straight away.
+   - **The daily recheck** also looks the domain up in the DBL again. A
+     listing found then only sends a Sentry warning in M1; from M2 it holds
+     the Domain's sending. A Domain drops back a stage after 3 checks in a row
+     with a clear failure: a record missing or wrong, or the domain gone.
+     "Couldn't check" doesn't count, except that 7 days of it in a row also
+     drops the Domain back, since an expired domain often looks like that. In
+     M1 the Workspace is told on the home page and the records page, and
+     Sentry gets a warning; email notices come once system mail exists.
+   - **The job queue.** The Scheduler from the architecture, built now: a
+     `jobs` table in Postgres (the kind, a JSON payload, when it runs,
+     attempts and the last error), and workers that are tokio tasks in the
+     server binary, taking due jobs with `FOR UPDATE SKIP LOCKED`. Failed jobs
+     retry with exponential backoff; a job that fails too often is kept as
+     dead and reported to Sentry, and a Sentry check-in catches a stalled
+     queue. Checking a Domain is a job that queues its own next run, and
+     publishing DKIM keys is a job, so a slow Cloudflare never holds up a
+     request. The hourly clean-up stays as it is.
+   - **Locally and in tests.** DNS lookups and key publishing each sit behind
+     their own seam, with in-memory stand-ins in tests. The local stack adds
+     CoreDNS with an editable zone file, and a setting sends every checker
+     query to it; publishing keys locally only logs them.
 6. **Receiving mail.** Postfix on the server accepts mail only for addresses
    that exist, asking the API. Rspamd scores spam and checks SPF, DKIM and
    DMARC. Postfix hands each message to the ingest worker, which parses it,
@@ -206,6 +295,9 @@ same detail as M1 when M1 is nearly done.
   addresses that fail.
 - **Payment.** Stripe checkout on posthouse.email, with sending unlocked on
   payment and sending limits for new Workspaces.
+- **Domain reviews.** A page where Domains flagged in M1's domain checks (a
+  blocklist listing, a newly registered domain) are reviewed, and the flags
+  start holding sending.
 
 **Done when**
 
@@ -253,6 +345,9 @@ flowchart LR
 - [ ] A restore drill passed within the last month.
 - [ ] Business ready: prices, terms, privacy policy, data-processing agreement
   and the company.
+- [ ] Spamhaus's paid Data Query Service in place of the free account, which
+  is for non-commercial use only. Get a quote from its customer portal; if
+  it's too dear at our size, choose another domain blocklist, such as SURBL.
 
 ## Decisions and open questions
 
@@ -274,6 +369,7 @@ Each item is listed under the first milestone that needs it.
 | Organising mail | Labels on Messages, no folders ([ADR 0008](adr/0008-labels-on-messages.md)); archiving decided with the Mac app's design |
 | Unknown recipients | Refused during SMTP; catch-all later, as an opt-in Domain setting |
 | Sign-up | The Address they want and a password; no recovery address and no mail sent. The Address is their sign-in address; a later sign-up replaces it while its Domain is Unverified |
+| Domain checks | Spamhaus DBL and RDAP at sign-up, a TXT Ownership record needed only once ([ADR 0014](adr/0014-verified-is-the-floor.md)), DKIM keys we host behind CNAMEs, published through Cloudflare, and a Postgres job queue for checks (step 5) |
 
 **M2**
 
