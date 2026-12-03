@@ -8,12 +8,13 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use std::time::Duration;
+use tower_http::compression::CompressionLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
-use crate::auth;
 use crate::problem::Problem;
 use crate::state::AppState;
+use crate::{auth, me, sync};
 
 /// Requests to the API are small: bodies of uploads will get their own limit.
 const API_BODY_LIMIT: usize = 64 * 1024;
@@ -21,9 +22,15 @@ const API_BODY_LIMIT: usize = 64 * 1024;
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .nest("/auth", auth::routes())
+        .route("/me", get(me::me))
+        .route("/mailboxes/{mailbox_id}/labels", get(sync::labels))
+        .route("/mailboxes/{mailbox_id}/messages", get(sync::messages))
+        .route("/mailboxes/{mailbox_id}/changes", get(sync::changes))
         .fallback(async || Problem::not_found())
         .method_not_allowed_fallback(async || Problem::method_not_allowed())
         .layer(middleware::from_fn(require_app_version))
+        // With gzip or zstd, when the request allows it.
+        .layer(CompressionLayer::new())
         .layer(DefaultBodyLimit::max(API_BODY_LIMIT));
 
     Router::new()

@@ -1,6 +1,8 @@
 //! What the API tests share: the app as a client sees it, and Users to sign in.
 #![allow(dead_code)]
 
+pub mod mail;
+
 use axum::Router;
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
@@ -83,6 +85,25 @@ pub async fn post(app: &Router, path: &str, body: Value) -> Response {
         .body(Body::from(body.to_string()))
         .unwrap();
     send(app, request).await
+}
+
+pub async fn get_signed_in(app: &Router, path: &str, access_token: &str) -> Response {
+    let request = request("GET", path)
+        .header("authorization", format!("Bearer {access_token}"))
+        .body(Body::empty())
+        .unwrap();
+    send(app, request).await
+}
+
+/// A User signed in with their password: the app, their ID and the access
+/// token.
+pub async fn signed_in_user(db: &PgPool) -> (Router, Uuid, String) {
+    let user = user(db, ADDRESS, Some(PASSWORD)).await;
+    let app = app(db.clone());
+    let response = sign_in_with_password(&app).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    let token = response.body["access_token"].as_str().unwrap().to_owned();
+    (app, user, token)
 }
 
 pub async fn post_signed_in(app: &Router, path: &str, access_token: &str) -> Response {

@@ -1,0 +1,230 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.id, m.thread_id, m.version, m.raw_hash, m.size,\n                  to_char(m.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS \"received_at!\",\n                  to_char(m.date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS date,\n                  m.from_addresses AS \"from_addresses: Jsonb<Vec<Person>>\",\n                  m.to_addresses AS \"to_addresses: Jsonb<Vec<Person>>\",\n                  m.cc_addresses AS \"cc_addresses: Jsonb<Vec<Person>>\",\n                  m.reply_to_addresses AS \"reply_to_addresses: Jsonb<Vec<Person>>\",\n                  m.subject, m.message_id_header, m.snippet,\n                  m.attachments AS \"attachments: Jsonb<Vec<Attachment>>\",\n                  m.read, m.starred, m.answered,\n                  coalesce(array_agg(l.label_id ORDER BY l.label_id)\n                               FILTER (WHERE l.label_id IS NOT NULL), '{}') AS \"labels!\"\n           FROM messages m\n           LEFT JOIN message_labels l ON l.mailbox_id = m.mailbox_id AND l.message_id = m.id\n           WHERE m.mailbox_id = $1 AND m.id = ANY($2)\n           GROUP BY m.mailbox_id, m.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "thread_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "raw_hash",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "raw_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "size",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "size"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "received_at!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "date",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "from_addresses: Jsonb<Vec<Person>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "from_addresses"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "to_addresses: Jsonb<Vec<Person>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "to_addresses"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "cc_addresses: Jsonb<Vec<Person>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "cc_addresses"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "reply_to_addresses: Jsonb<Vec<Person>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "reply_to_addresses"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "subject",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "subject"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "message_id_header",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "message_id_header"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "snippet",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "snippet"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "attachments: Jsonb<Vec<Attachment>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "attachments"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "read",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "read"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "starred",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "starred"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "answered",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "answered"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "labels!",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "f39fbe27beacd7b94f4b42a907d8b2a0f56e4d9fbb8b924494bdcb056154fd79"
+}

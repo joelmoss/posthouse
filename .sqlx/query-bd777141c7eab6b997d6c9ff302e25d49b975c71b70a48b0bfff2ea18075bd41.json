@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.id, m.version, m.pruned_through\n         FROM mailboxes m JOIN mailbox_access a ON a.mailbox_id = m.id\n         WHERE m.id = $1 AND a.user_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "pruned_through",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "pruned_through"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "bd777141c7eab6b997d6c9ff302e25d49b975c71b70a48b0bfff2ea18075bd41"
+}
