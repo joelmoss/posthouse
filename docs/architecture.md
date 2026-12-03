@@ -426,7 +426,8 @@ from day one.
   raised as they build a clean record.
 - A scheduler job checks every domain's DNS daily. If the records stop
   pointing at us or the domain expires, the Domain drops back a stage, sending
-  stops for it and the Workspace is told.
+  stops for it and the Workspace is told. It never drops below Verified: the
+  Ownership record is needed only once ([ADR 0014](adr/0014-verified-is-the-floor.md)).
 - When a Domain is removed, its Addresses are deleted and new mail for it is
   refused. Mailboxes and the mail in them stay; a Mailbox whose primary Address
   was on that Domain needs a new one, or becomes read-only.
@@ -675,7 +676,12 @@ the network. The design keeps both away from users' data.
   - on devices, iOS data protection and FileVault cover the database.
 - **Data handling:**
   - users can export a Mailbox as mbox, and delete their User or a Workspace;
-  - logs, metrics and error reports never contain message content.
+  - logs, metrics and error reports never contain message content;
+  - an audit trail records every change to a Workspace's people and setup,
+    and every sign-in, but never mail. It is kept 12 months, including
+    after a User or Workspace is deleted
+    ([ADR 0015](adr/0015-audit-by-trigger.md),
+    [ADR 0016](adr/0016-audit-entries-kept-12-months.md)).
 - **Later features that send content elsewhere** (for example AI triage) are
   opt-in, and say where the data goes.
 

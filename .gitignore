@@ -10,3 +10,6 @@ xcuserdata/
 
 # Production Rspamd overlay (thresholds, rules). Never committed: see docs/adr/0003.
 /edge/rspamd/override.d/
+
+# Private notes: brand, private infrastructure and to-dos. Never committed.
+/PRIVATE.md
