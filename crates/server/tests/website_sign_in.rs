@@ -94,3 +94,47 @@ async fn failed_guesses_on_the_website_and_in_the_app_count_together(db: PgPool)
     assert!(page.text.contains("Too many"), "{}", page.text);
     assert!(page.session().is_none());
 }
+
+#[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
+async fn signing_in_ends_the_browser_s_earlier_session(db: PgPool) {
+    let app = app(db);
+    let earlier = sign_up(&app, NEW_ADDRESS, PASSWORD).await;
+
+    let page = submit(
+        &app,
+        "/sign-in",
+        &[("address", NEW_ADDRESS), ("password", PASSWORD)],
+        Some(&earlier),
+    )
+    .await;
+
+    let session = page.session().expect("a session cookie");
+    assert_eq!(
+        get_page(&app, "/", Some(&earlier)).await.location(),
+        "/sign-in"
+    );
+    assert_eq!(
+        get_page(&app, "/", Some(&session)).await.status,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
+async fn signing_up_ends_the_browser_s_earlier_session(db: PgPool) {
+    let app = app(db);
+    let earlier = sign_up(&app, NEW_ADDRESS, PASSWORD).await;
+
+    let page = submit(
+        &app,
+        "/sign-up",
+        &[("address", "someone@example.org"), ("password", PASSWORD)],
+        Some(&earlier),
+    )
+    .await;
+
+    assert!(page.session().is_some());
+    assert_eq!(
+        get_page(&app, "/", Some(&earlier)).await.location(),
+        "/sign-in"
+    );
+}

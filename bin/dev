@@ -117,8 +117,9 @@ print(next((name for name, s in servers.items() if ":443" in s.get("listen", [])
     echo "Caddy has no server listening on :443 to add $site_host to." >&2
     exit 1
   fi
-  curl -sf -X POST -H 'content-type: application/json' \
-    "$caddy_admin/config/apps/http/servers/$server/routes" \
+  # Put it first, so no catch-all route already there answers for it.
+  curl -sf -X PUT -H 'content-type: application/json' \
+    "$caddy_admin/config/apps/http/servers/$server/routes/0" \
     -d "{\"@id\":\"posthouse\",\"match\":[{\"host\":[\"$site_host\"]}],\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"127.0.0.1:8080\"}]}],\"terminal\":true}" \
     >/dev/null || { echo "Caddy refused the route for $site_host." >&2; exit 1; }
 }
