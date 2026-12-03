@@ -98,8 +98,8 @@ impl NewDevice {
         caller: &Caller,
     ) -> sqlx::Result<TokenPair> {
         let via = Via::Device(device_id);
-        let actor = Actor::User { user_id, via };
-        audit::act(tx, &actor, Some(caller)).await?;
+        let acting = Actor::user(user_id, via).by(caller);
+        audit::act(tx, &acting).await?;
         sqlx::query!(
             "INSERT INTO devices (id, user_id, name, platform, last_seen_at)
              VALUES ($1, $2, $3, $4, now())",
@@ -111,7 +111,7 @@ impl NewDevice {
         .execute(&mut **tx)
         .await?;
         let (pair, _) = issue_pair(tx, device_id).await?;
-        audit::record(tx, &actor, Some(caller), Event::SignIn { user_id, via }).await?;
+        audit::record(tx, &acting, Event::SignIn { user_id, via }).await?;
         Ok(pair)
     }
 }
@@ -198,12 +198,12 @@ pub async fn sign_out(
     signed_in: SignedIn,
 ) -> Result<StatusCode, Problem> {
     let (user_id, via) = (signed_in.user_id, Via::Device(signed_in.device_id));
-    let actor = Actor::User { user_id, via };
-    let mut tx = audit::begin(&state.db, &actor, Some(&caller)).await?;
+    let acting = Actor::user(user_id, via).by(&caller);
+    let mut tx = audit::begin(&state.db, &acting).await?;
     // Another request may have signed it out first, and recorded that.
     if revoke(&mut *tx, signed_in.device_id).await? {
         let event = Event::SignOut { user_id, via };
-        audit::record(&mut tx, &actor, Some(&caller), event).await?;
+        audit::record(&mut tx, &acting, event).await?;
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -241,8 +241,8 @@ pub async fn refresh(
     .await?
     .ok_or_else(Problem::device_revoked)?;
     // A reused token revokes the Device, as if it had signed out.
-    let actor = Actor::device(device.user_id, device.id);
-    audit::act(&mut tx, &actor, Some(&caller)).await?;
+    let acting = Actor::device(device.user_id, device.id).by(&caller);
+    audit::act(&mut tx, &acting).await?;
     // Locked, so two refreshes with one token can't both find it unused.
     let old = sqlx::query!(
         r#"SELECT device_id, used_at IS NOT NULL AS "used!",
@@ -273,7 +273,7 @@ pub async fn refresh(
                 user_id: device.user_id,
                 via: Via::Device(device.id),
             };
-            audit::record(&mut tx, &actor, Some(&caller), event).await?;
+            audit::record(&mut tx, &acting, event).await?;
             tx.commit().await?;
             tracing::warn!(device_id = %old.device_id, "refresh token reused: device revoked");
             return Err(Problem::device_revoked());

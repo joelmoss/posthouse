@@ -66,8 +66,8 @@ pub async fn submit(
     };
 
     let password_hash = hash_password(&form.password).await;
-    let actor = Actor::SignUp(caller.ip);
-    let mut tx = audit::begin(&state.db, &actor, Some(&caller)).await?;
+    let acting = Actor::SignUp(caller.ip).by(&caller);
+    let mut tx = audit::begin(&state.db, &acting).await?;
     let user_id = match sign_up::sign_up(&mut tx, &address, &password_hash).await? {
         Ok(user_id) => user_id,
         Err(Refused::DomainTaken) => {
@@ -81,7 +81,7 @@ pub async fn submit(
             return Ok((StatusCode::CONFLICT, render(&page)).into_response());
         }
     };
-    let cookie = session::start(&mut tx, &actor, &caller, Uuid::now_v7(), user_id, earlier).await?;
+    let cookie = session::start(&mut tx, &acting, Uuid::now_v7(), user_id, earlier).await?;
     tx.commit().await?;
     Ok(([(SET_COOKIE, cookie)], Redirect::to("/sign-up/passkey")).into_response())
 }

@@ -61,19 +61,54 @@ pub enum Actor {
 }
 
 impl Actor {
+    /// A User, through `via`.
+    pub fn user(user_id: Uuid, via: Via) -> Self {
+        Self::User { user_id, via }
+    }
+
     /// A User, through an app on this Device.
     pub fn device(user_id: Uuid, device_id: Uuid) -> Self {
-        Self::User {
-            user_id,
-            via: Via::Device(device_id),
-        }
+        Self::user(user_id, Via::Device(device_id))
     }
 
     /// A User, through the website in this session.
     pub fn web_session(user_id: Uuid, session_id: Uuid) -> Self {
-        Self::User {
-            user_id,
-            via: Via::WebSession(session_id),
+        Self::user(user_id, Via::WebSession(session_id))
+    }
+
+    /// This actor, in a request from `caller`.
+    pub fn by(self, caller: &Caller) -> Acting<'_> {
+        Acting {
+            actor: self,
+            caller: Some(caller),
+        }
+    }
+}
+
+/// Who is acting, and the request that made them, if one did: what every
+/// entry records about its origin.
+#[derive(Clone, Debug)]
+pub struct Acting<'a> {
+    pub actor: Actor,
+    pub caller: Option<&'a Caller>,
+}
+
+impl Acting<'_> {
+    fn ip(&self) -> Option<String> {
+        self.caller.map(|caller| caller.ip.to_string())
+    }
+
+    fn user_agent(&self) -> Option<&str> {
+        self.caller.and_then(|caller| caller.user_agent.as_deref())
+    }
+}
+
+/// An actor not acting for any request, such as the clean-up.
+impl From<Actor> for Acting<'_> {
+    fn from(actor: Actor) -> Self {
+        Self {
+            actor,
+            caller: None,
         }
     }
 }
@@ -122,37 +157,30 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
     }
 }
 
-/// Names who is acting for the rest of the transaction, and the request that
-/// made them, if one did. It takes a transaction because outside one the
-/// setting would last only for this statement.
-pub async fn act(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: &Actor,
-    caller: Option<&Caller>,
-) -> sqlx::Result<()> {
-    let ip = caller.map(|caller| caller.ip.to_string());
-    let user_agent = caller.and_then(|caller| caller.user_agent.as_deref());
+/// Names who is acting for the rest of the transaction. It takes a
+/// transaction because outside one the setting would last only for this
+/// statement.
+pub async fn act(tx: &mut Transaction<'_, Postgres>, acting: &Acting<'_>) -> sqlx::Result<()> {
     sqlx::query!(
         "SELECT set_config('posthouse.actor', $1, true) AS actor,
                 set_config('posthouse.ip', coalesce($2, ''), true) AS ip,
                 set_config('posthouse.user_agent', coalesce($3, ''), true) AS user_agent",
-        actor.to_string(),
-        ip,
-        user_agent
+        acting.actor.to_string(),
+        acting.ip(),
+        acting.user_agent()
     )
     .fetch_one(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Begins a transaction, acting as `actor`.
+/// Begins a transaction, acting as `acting` says.
 pub async fn begin(
     db: &PgPool,
-    actor: &Actor,
-    caller: Option<&Caller>,
+    acting: &Acting<'_>,
 ) -> sqlx::Result<Transaction<'static, Postgres>> {
     let mut tx = db.begin().await?;
-    act(&mut tx, actor, caller).await?;
+    act(&mut tx, acting).await?;
     Ok(tx)
 }
 
@@ -166,11 +194,10 @@ pub enum Event {
     SignOut { user_id: Uuid, via: Via },
 }
 
-/// Records an event, by `actor`, and the request that made it, if one did.
+/// Records an event, as `acting` says.
 pub async fn record(
     conn: &mut PgConnection,
-    actor: &Actor,
-    caller: Option<&Caller>,
+    acting: &Acting<'_>,
     event: Event,
 ) -> sqlx::Result<()> {
     let (action, user_id, via) = match event {
@@ -180,13 +207,13 @@ pub async fn record(
     sqlx::query!(
         "INSERT INTO audit_entries (actor, user_id, table_name, row_id, action, ip, user_agent)
          VALUES ($1, $2, $3, $4, $5, $6::text::inet, $7)",
-        actor.to_string(),
+        acting.actor.to_string(),
         user_id,
         via.table(),
         via.id().to_string(),
         action,
-        caller.map(|caller| caller.ip.to_string()),
-        caller.and_then(|caller| caller.user_agent.as_deref())
+        acting.ip(),
+        acting.user_agent()
     )
     .execute(conn)
     .await?;

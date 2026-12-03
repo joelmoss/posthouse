@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::audit::{self, Actor, Caller, Event, Via};
+use crate::audit::{self, Acting, Actor, Event, Via};
 use crate::auth::tokens::{Token, digest};
 use crate::problem::Problem;
 use crate::state::AppState;
@@ -41,19 +41,18 @@ pub struct WebSession {
 
 /// Starts the session `session_id` for the User, ending the browser's
 /// earlier one, so a shared browser keeps no session from whoever used it
-/// before. Records both, by `actor`. Run it in a transaction, so the session
+/// before. Records both, as `acting` says. Run it in a transaction, so the session
 /// only exists if everything else the transaction does is kept. Returns the
 /// `Set-Cookie` value that hands it to the browser.
 pub async fn start(
     conn: &mut PgConnection,
-    actor: &Actor,
-    caller: &Caller,
+    acting: &Acting<'_>,
     session_id: Uuid,
     user_id: Uuid,
     earlier: Option<WebSession>,
 ) -> sqlx::Result<HeaderValue> {
     if let Some(earlier) = earlier {
-        end(&mut *conn, actor, caller, &earlier).await?;
+        end(&mut *conn, acting, &earlier).await?;
     }
     let token = Token::new(PREFIX);
     sqlx::query!(
@@ -67,7 +66,7 @@ pub async fn start(
     .execute(&mut *conn)
     .await?;
     let via = Via::WebSession(session_id);
-    audit::record(conn, actor, Some(caller), Event::SignIn { user_id, via }).await?;
+    audit::record(conn, acting, Event::SignIn { user_id, via }).await?;
     Ok(cookie(&token.secret, COOKIE_MAX_AGE_SECONDS))
 }
 
@@ -81,12 +80,11 @@ fn cookie(value: &str, max_age_seconds: u32) -> HeaderValue {
     HeaderValue::from_str(&cookie).expect("a token is plain ASCII")
 }
 
-/// Ends the session, and records that, by `actor`, if it hadn't ended
+/// Ends the session, and records that, as `acting` says, if it hadn't ended
 /// already.
 pub async fn end(
     conn: &mut PgConnection,
-    actor: &Actor,
-    caller: &Caller,
+    acting: &Acting<'_>,
     session: &WebSession,
 ) -> sqlx::Result<()> {
     let ended = sqlx::query!("DELETE FROM web_sessions WHERE id = $1", session.id)
@@ -100,7 +98,7 @@ pub async fn end(
         user_id: session.user_id,
         via: Via::WebSession(session.id),
     };
-    audit::record(conn, actor, Some(caller), event).await
+    audit::record(conn, acting, event).await
 }
 
 /// Deletes the sessions that have expired, recording each as ended by the
@@ -116,7 +114,7 @@ pub async fn end_expired(db: &PgPool) -> sqlx::Result<()> {
             user_id: session.user_id,
             via: Via::WebSession(session.id),
         };
-        audit::record(&mut tx, &Actor::CleanUp, None, event).await?;
+        audit::record(&mut tx, &Actor::CleanUp.into(), event).await?;
     }
     tx.commit().await
 }
