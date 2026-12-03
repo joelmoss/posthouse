@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT set_config('statement_timeout', $1, true) AS limit",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "limit",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "11c675b405cd0bc9a1fbd5cd05de241adcb7e83c24e2b6a6870a141d042e3fc0"
+}
