@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH devices_ended AS (\n             DELETE FROM devices WHERE user_id = ANY($1) RETURNING user_id, id\n         ),\n         sessions_ended AS (\n             DELETE FROM web_sessions WHERE user_id = ANY($1) RETURNING user_id, id\n         )\n         INSERT INTO audit_entries (actor, user_id, table_name, row_id, action, ip, user_agent)\n         SELECT current_setting('posthouse.actor'), ended.user_id, ended.table_name,\n                ended.id::text, 'sign_out',\n                nullif(current_setting('posthouse.ip', true), '')::inet,\n                nullif(current_setting('posthouse.user_agent', true), '')\n         FROM (SELECT user_id, id, 'devices' AS table_name FROM devices_ended\n               UNION ALL\n               SELECT user_id, id, 'web_sessions' FROM sessions_ended) ended",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "78754b34b02349a10407bb3f77b4a3c51b547ae4577f6df1cdf4d282998868c9"
+}
