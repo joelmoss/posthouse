@@ -241,8 +241,11 @@ GET /v1/me
 }
 ```
 
+- `workspaces` lists every Workspace the User is a member of, even one in
+  which they can open no Mailbox.
 - `mailboxes` lists every Mailbox the User can open, with its current version.
-  The app syncs each one separately.
+  The app syncs each one separately. `primary_address` is `null` while the
+  Mailbox has no primary address.
 - The app fetches `/v1/me` after signing in, whenever it gets a
   [`me` nudge](#8-nudges), and each time it connects to `/v1/live`.
 - **A Mailbox that has gone from the list** (the User lost access to it, or it
@@ -344,22 +347,37 @@ The last page:
 }
 ```
 
-- **Order:** everything comes in version order, then by ID within a version,
-  across Labels, Messages and deletion markers alike. A Label is always sent
-  no later than the first Message that refers to it.
+- **Order:** changed Labels come first, in version order, then by ID. Then
+  Messages and deletion markers, together in version order, then by ID within
+  a version. Labels go first because a Label's latest version can be higher
+  than that of a Message that refers to it (the Label was renamed after the
+  Message got it), and the Device should know every Label a Message names.
 - **Pages** hold up to 500 objects in all. `next_cursor` is opaque; the Device
   passes it back unchanged with the same `since`.
-- **Only the last page carries the new version.** On every other page
-  `version` is `null` and `next_cursor` is not. The Device saves the new
-  version only after the last page, so a Device stopped part-way through
-  starts again from its old `N`. Seeing some objects twice is harmless (see
-  below).
+- **The first page fixes where the pages stop.** The server reads the
+  Mailbox's version `V` with the first page, and every page holds only what
+  changed above `N` and up to `V`. Anything that changes while the Device
+  pages through gets a version above `V`, so its next request, since `V`,
+  picks it up. Without this, a Label changed after the Device had passed the
+  Labels would be missed.
+- **Only the last page carries the new version**, which is `V`. On every
+  other page `version` is `null` and `next_cursor` is not. The Device saves
+  the new version only after the last page, so a Device stopped part-way
+  through starts again from its old `N`. Seeing some objects twice is
+  harmless (see below).
 - **Nothing changed:** a single last page with empty lists and
   `version` equal to `N`.
 - **Too far behind:** if `N` is older than the Mailbox's oldest kept deletion
   marker, the answer is `410 Gone` with the
   [`changes-expired` problem](#10-errors-and-busy-servers), and the Device does
   a [Resync](#resync).
+- **Ahead of the server:** if `N` is above the Mailbox's current version (the
+  server's data was restored from a backup, say), the Device's copy can't be
+  trusted, and the answer is the same `410 changes-expired`.
+- **Bad requests:** a `since` that is missing or not a whole number of at
+  least 0, or a cursor the server didn't issue for this `since`, is a
+  `400 bad-request`. A Mailbox ID that isn't a UUID is a `404 not-found`, as
+  for a Mailbox the User can't open.
 
 ### Applying changes
 
