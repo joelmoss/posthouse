@@ -158,7 +158,7 @@ async fn signing_up_again_while_the_domain_is_unverified_replaces_the_first_sign
 async fn no_one_can_sign_up_at_a_domain_once_it_is_verified(db: PgPool) {
     let app = app(db.clone());
     sign_up(&app, NEW_ADDRESS, PASSWORD).await;
-    // Step 5 proves ownership; until it exists, the test does.
+    // Step 6 proves ownership; until it exists, the test does.
     sqlx::query("UPDATE domains SET stage = 'verified' WHERE name = 'example.com'")
         .execute(&db)
         .await

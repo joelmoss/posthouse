@@ -175,7 +175,7 @@ async fn a_sign_up_whose_domain_is_unverified_after_14_days_is_deleted(db: PgPoo
     age(&db, "old.example", 15).await;
     age(&db, "new.example", 13).await;
     age(&db, "proven.example", 15).await;
-    // Step 5 proves ownership; until it exists, the test does.
+    // Step 6 proves ownership; until it exists, the test does.
     sqlx::query("UPDATE domains SET stage = 'verified' WHERE name = 'proven.example'")
         .execute(&db)
         .await

@@ -20,3 +20,5 @@ record instead.
 | [0012](0012-mailbox-scoped-keys.md) | Objects in a Mailbox are keyed by Mailbox and ID |
 | [0013](0013-passkey-sign-in-without-an-address.md) | Passkey sign-in without an address first |
 | [0014](0014-verified-is-the-floor.md) | Verified is the floor: the Ownership record is needed only once |
+| [0015](0015-audit-by-trigger.md) | Audit by trigger, with an actor on every write |
+| [0016](0016-audit-entries-kept-12-months.md) | Audit entries are kept 12 months, past a deletion |

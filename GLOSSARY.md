@@ -121,6 +121,15 @@ _Avoid_: Migration, cut-over
 Copying a Mailbox's old mail in from another provider, and fetching new mail
 from it until the switch-over ends.
 
+## Running Posthouse
+
+**Audit trail**:
+The record of who created, changed or removed a Workspace's people and setup,
+and of sign-ins and sign-outs, kept for security and support for a limited
+time. It never covers mail.
+_Avoid_: Audit log, activity log, change log (that is a Mailbox's history for
+sync)
+
 ## Sync
 
 **Version**:

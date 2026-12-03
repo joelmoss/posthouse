@@ -59,7 +59,7 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    the Address as their sign-in address, their Workspace, the Domain
    (Unverified), the Mailbox and the Address as its primary Address. The next
    page offers to add a passkey. Sign-up sends no mail: the new Address
-   can't receive any until MX moves, so ownership is proven in step 5 by the
+   can't receive any until MX moves, so ownership is proven in step 6 by the
    TXT record.
    - A sign-in address belongs to one User. A sign-up for an address already
      taken replaces the earlier User, and the Workspace their sign-up made,
@@ -74,7 +74,44 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    - There is no recovery yet: a User who forgets their password and has no
      passkey is locked out. That's acceptable while Joel is the only User;
      recovery is a beta entry condition.
-5. **Domain checks.** At sign-up: the spam blocklist, whether the domain is
+5. **Audit trail.** Every create, update and delete of a Workspace's people
+   and setup is recorded, with who did it, for security and support. Built
+   before the domain checks, so every table they add is audited from the
+   start.
+   - **What is audited.** Workspaces, members, Users, passkeys, Devices,
+     Domains (stage changes included), Addresses, Mailboxes and Mailbox
+     access. Mail is not: Messages, Threads, Labels and Flags already have
+     the change log, Trash and deletion markers. Nor are short-lived rows:
+     sign-in challenges, tokens, Website sessions and jobs. Instead the code
+     records the events that matter: sign-in, sign-out, a Device added or
+     revoked, a Website session started or ended. A failed sign-in is
+     recorded only against a real User's sign-in address, so addresses
+     strangers type are never kept.
+   - **How.** A Postgres trigger on each audited table writes the entry, so
+     migrations and manual fixes are caught too
+     ([ADR 0015](adr/0015-audit-by-trigger.md)). Every transaction names who
+     is acting with `SET LOCAL posthouse.actor`, and the trigger refuses a
+     write that doesn't: a User with the Device or Website session the
+     request came through, `sign-up` with its IP, `job` with the job's kind
+     and ID, `clean-up`, `migration`, or `operator` with a reason.
+   - **Each entry** holds when, who, the Workspace, the table and row, the
+     action, and the changed fields before and after, plus the IP and user
+     agent when a request made it. Secret columns (password and token
+     hashes, DKIM private keys) are only ever marked "changed". Each table
+     lists its bookkeeping columns, such as a Domain's last check time, and
+     an update that changes only those writes no entry.
+   - **New tables.** A test fails for any table that has no audit trigger
+     and isn't on the list of exempt tables, each with its reason.
+   - **Kept 12 months,** past the deletion of the User or Workspace it is
+     about ([ADR 0016](adr/0016-audit-entries-kept-12-months.md)). The server's
+     role can only add and read entries. Entries are kept in month partitions,
+     which the hourly clean-up drops once they are 12 months old, through a
+     separate `posthouse_audit_prune` role. That role owns the audit table
+     and is used for nothing else, and its password is in Secret Manager.
+   - **Reading it** in M1 is by SQL on the server, with the usual queries in
+     [`docs/audit-trail.md`](audit-trail.md). An admin page comes with M2's
+     review page.
+6. **Domain checks.** At sign-up: the spam blocklist, whether the domain is
    already on Posthouse, and newly registered domains flagged for review.
    Then the Ownership record, a page listing the exact records to add, a
    checker that shows each one going green and moves the Domain through its
@@ -169,22 +206,22 @@ payment, the iPhone app, search, import, actions such as archive and labels.
      their own seam, with in-memory stand-ins in tests. The local stack adds
      CoreDNS with an editable zone file, and a setting sends every checker
      query to it; publishing keys locally only logs them.
-6. **Receiving mail.** Postfix on the server accepts mail only for addresses
+7. **Receiving mail.** Postfix on the server accepts mail only for addresses
    that exist, asking the API. Rspamd scores spam and checks SPF, DKIM and
    DMARC. Postfix hands each message to the ingest worker, which parses it,
    removes duplicates, threads it, stores the raw message in object storage
    and its details in Postgres, bumps the version and nudges connected apps.
-7. **The engine.** The Rust core gets its local SQLite store, the sync client
+8. **The engine.** The Rust core gets its local SQLite store, the sync client
    from the spec, and keeps tokens in the Keychain.
-8. **The Mac app.** A new app, with the spike as reference: sign in with the
+9. **The Mac app.** A new app, with the spike as reference: sign in with the
    same passkey (it works across the website and app through the
    posthouse.email domain), the message list in an NSTableView, the message in
    a web view, and new mail appearing live.
-9. **Production.** The new server set up by Ansible, the first deploy, database
-   archiving and alerts in place (see
-   [Servers and running it](#servers-and-running-it)). Postgres is created with
-   its `builtin` locale (`C.UTF-8`), as locally, so operating system upgrades
-   can't change how text sorts under the indexes.
+10. **Production.** The new server set up by Ansible, the first deploy, database
+    archiving and alerts in place (see
+    [Servers and running it](#servers-and-running-it)). Postgres is created with
+    its `builtin` locale (`C.UTF-8`), as locally, so operating system upgrades
+    can't change how text sorts under the indexes.
 
 **Done when**
 
@@ -295,9 +332,9 @@ same detail as M1 when M1 is nearly done.
   addresses that fail.
 - **Payment.** Stripe checkout on posthouse.email, with sending unlocked on
   payment and sending limits for new Workspaces.
-- **Domain reviews.** A page where Domains flagged in M1's domain checks (a
-  blocklist listing, a newly registered domain) are reviewed, and the flags
-  start holding sending.
+- **Domain reviews.** An admin page where Domains flagged in M1's domain
+  checks (a blocklist listing, a newly registered domain) are reviewed, and
+  the flags start holding sending. The same admin pages show the audit trail.
 
 **Done when**
 
@@ -369,7 +406,8 @@ Each item is listed under the first milestone that needs it.
 | Organising mail | Labels on Messages, no folders ([ADR 0008](adr/0008-labels-on-messages.md)); archiving decided with the Mac app's design |
 | Unknown recipients | Refused during SMTP; catch-all later, as an opt-in Domain setting |
 | Sign-up | The Address they want and a password; no recovery address and no mail sent. The Address is their sign-in address; a later sign-up replaces it while its Domain is Unverified |
-| Domain checks | Spamhaus DBL and RDAP at sign-up, a TXT Ownership record needed only once ([ADR 0014](adr/0014-verified-is-the-floor.md)), DKIM keys we host behind CNAMEs, published through Cloudflare, and a Postgres job queue for checks (step 5) |
+| Domain checks | Spamhaus DBL and RDAP at sign-up, a TXT Ownership record needed only once ([ADR 0014](adr/0014-verified-is-the-floor.md)), DKIM keys we host behind CNAMEs, published through Cloudflare, and a Postgres job queue for checks (step 6) |
+| Audit trail | Every change to people and setup, never mail, written by triggers with an actor on every write ([ADR 0015](adr/0015-audit-by-trigger.md)), kept 12 months ([ADR 0016](adr/0016-audit-entries-kept-12-months.md)) (step 5) |
 
 **M2**
 
