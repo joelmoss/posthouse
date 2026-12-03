@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/assets/site.css">
   {% block head %}{% endblock %}
 </head>
-<body>
+<body{% block page %}{% endblock %}>
   <header class="masthead">
     <a class="brand" href="/">Posthouse</a>
     {% block nav %}{% endblock %}

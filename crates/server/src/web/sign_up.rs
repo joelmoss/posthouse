@@ -111,8 +111,22 @@ pub async fn submit(
 }
 
 /// Offers a passkey straight after signing up, which the visitor can skip.
-pub async fn passkey(_session: WebSession) -> Response {
-    render(&AddPasskeyPage {
+/// Either way, they go on to their Domain's records page.
+pub async fn passkey(
+    State(state): State<AppState>,
+    session: WebSession,
+) -> Result<Response, PageError> {
+    let domain_id = sqlx::query_scalar!(
+        "SELECT d.id FROM domains d
+         JOIN workspace_members m ON m.workspace_id = d.workspace_id
+         WHERE m.user_id = $1 ORDER BY d.created_at LIMIT 1",
+        session.user_id
+    )
+    .fetch_optional(&state.db)
+    .await?;
+    let next = domain_id.map_or_else(|| "/".into(), |id| format!("/domains/{id}"));
+    Ok(render(&AddPasskeyPage {
         after_sign_up: true,
-    })
+        next,
+    }))
 }

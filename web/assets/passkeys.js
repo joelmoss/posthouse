@@ -45,7 +45,7 @@ function browserMessage(error, fallback) {
   }
 }
 
-async function addPasskey() {
+async function addPasskey(next) {
   const begun = await send("/passkeys/begin", {});
   if (begun.response.status === 401) {
     window.location.assign("/sign-in");
@@ -68,7 +68,7 @@ async function addPasskey() {
   if (!finished.response.ok) {
     throw new Error(messageFor(finished.response, finished.answer, "We couldn't save that passkey. Try again."));
   }
-  return { message: "Passkey added. Taking you on…", next: "/" };
+  return { message: "Passkey added. Taking you on…", next };
 }
 
 async function signIn() {
@@ -136,7 +136,7 @@ function setUp(area) {
     button.disabled = true;
     show("Waiting for your passkey…");
     try {
-      const done = mode === "add" ? await addPasskey() : await signIn();
+      const done = mode === "add" ? await addPasskey(area.dataset.next || "/") : await signIn();
       if (!done) return;
       show(done.message, "ok");
       window.location.assign(done.next);

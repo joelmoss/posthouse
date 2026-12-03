@@ -11,6 +11,8 @@
   --accent-hover: #234fb8;
   --danger: #b4261d;
   --ok: #1f7a45;
+  --warn: #9a5b00;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --focus: color-mix(in srgb, var(--accent) 35%, transparent);
   --radius: 10px;
   color-scheme: light dark;
@@ -28,6 +30,7 @@
     --accent-hover: #9bb7ff;
     --danger: #ff8a80;
     --ok: #6fd39b;
+    --warn: #f2b45c;
   }
 }
 
@@ -304,6 +307,358 @@ dl.facts dd {
   font-weight: 600;
   background: color-mix(in srgb, var(--muted) 15%, transparent);
   color: var(--muted);
+}
+
+/* The records page: a wider column for long DNS values. */
+
+.wide-page .masthead,
+.wide-page .panel {
+  max-width: 46rem;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.crumb {
+  margin: 0 0 0.75rem;
+  font-size: 0.9rem;
+}
+
+.crumb a {
+  color: var(--muted);
+}
+
+.domain-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.domain-name .badge {
+  font-size: 0.8rem;
+  letter-spacing: 0;
+}
+
+.badge.stage-verified,
+.badge.stage-sending_ready,
+.badge.stage-receiving {
+  background: color-mix(in srgb, var(--ok) 15%, transparent);
+  color: var(--ok);
+}
+
+.notice.warning {
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+  color: var(--text);
+}
+
+.record-group {
+  margin: 2.25rem 0 0;
+}
+
+.record-group h2 {
+  margin: 0 0 0.25rem;
+  font-size: 1.1rem;
+  letter-spacing: -0.01em;
+}
+
+.group-intro {
+  margin: 0 0 1rem;
+  color: var(--muted);
+  font-size: 0.95rem;
+  text-wrap: pretty;
+}
+
+.record {
+  --state: var(--muted);
+  margin: 0 0 1rem;
+  padding: 1.1rem 1.25rem 1.25rem;
+  border: 1px solid color-mix(in srgb, var(--state) 30%, var(--line));
+  border-radius: var(--radius);
+  background: var(--panel);
+  transition: border-color 200ms ease;
+}
+
+.record.unknown,
+.record.waiting {
+  border-color: var(--line);
+}
+
+.record.right {
+  --state: var(--ok);
+}
+
+.record.missing {
+  --state: var(--danger);
+}
+
+.record.wrong {
+  --state: var(--warn);
+}
+
+.record-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+}
+
+.record h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.flag {
+  margin-inline-start: 0.35rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  vertical-align: 0.1em;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--state);
+}
+
+.record.unknown .state,
+.record.waiting .state {
+  color: var(--muted);
+}
+
+.dot {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--state);
+}
+
+.record.waiting .dot,
+.record.unknown .dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--muted);
+}
+
+.why,
+.note {
+  margin: 0.4rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+  text-wrap: pretty;
+}
+
+.note {
+  color: var(--text);
+}
+
+.problem {
+  margin: 0.85rem 0 0;
+  padding: 0.7rem 0.85rem;
+  border-radius: calc(var(--radius) - 3px);
+  background: color-mix(in srgb, var(--state) 9%, transparent);
+  font-size: 0.9rem;
+}
+
+.problem p {
+  margin: 0;
+}
+
+.problem p + p,
+.problem .found + p {
+  margin-top: 0.4rem;
+}
+
+.found {
+  margin: 0.3rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.found code {
+  overflow-wrap: anywhere;
+}
+
+code {
+  font-family: var(--mono);
+  font-size: 0.875em;
+}
+
+.entries {
+  margin: 0.9rem 0 0;
+}
+
+.entry + .entry {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px dashed var(--line);
+}
+
+.field-row {
+  display: grid;
+  grid-template-columns: 8.5rem minmax(0, 1fr);
+  gap: 0.75rem;
+  align-items: start;
+  padding: 0.2rem 0;
+}
+
+.field-row dt {
+  color: var(--muted);
+  font-size: 0.85rem;
+  padding-top: 0.3rem;
+}
+
+.field-row dd {
+  margin: 0;
+  min-width: 0;
+}
+
+.copyable {
+  display: flex;
+  align-items: start;
+  gap: 0.5rem;
+}
+
+.copyable code {
+  flex: 1;
+  min-width: 0;
+  padding: 0.3rem 0.5rem;
+  border-radius: 6px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.waiting-value {
+  padding-top: 0.3rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-style: italic;
+}
+
+.copy {
+  position: relative;
+  flex: none;
+}
+
+.copy-button {
+  min-height: 1.9rem;
+  min-width: 3.5rem;
+  padding: 0.25rem 0.65rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--panel);
+  border-color: var(--line);
+}
+
+.copy-button:hover {
+  background: var(--bg);
+}
+
+.copy-button[data-copied] {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}
+
+.copy-button[data-failed] {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+.tip {
+  position: absolute;
+  inset-block-end: calc(100% + 0.35rem);
+  inset-inline-end: 0;
+  padding: 0.15rem 0.5rem;
+  border-radius: 6px;
+  background: var(--text);
+  color: var(--panel);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+.tip:not(:empty) {
+  opacity: 1;
+  transform: none;
+}
+
+.check-now {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: 2rem 0 0;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+
+.checked {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* Below the time and button, a row of its own. */
+.too-soon {
+  order: 1;
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--text);
+  font-size: 0.9rem;
+}
+
+.check-now > button[type="submit"] {
+  width: auto;
+  margin: 0;
+}
+
+@media (max-width: 36rem) {
+  .field-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.2rem;
+  }
+
+  .field-row dt {
+    padding-top: 0;
+  }
+
+  .record {
+    padding: 1rem;
+  }
+}
+
+.domain-link {
+  font-weight: 560;
+}
+
+.home-note {
+  display: block;
+  margin-top: 0.2rem;
+  color: var(--muted);
+  font-size: 0.875rem;
 }
 
 @media (prefers-reduced-motion: reduce) {

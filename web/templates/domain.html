@@ -1,0 +1,20 @@
+{% extends "signed_in.html" %}
+{% block title %}{{ domain.name }}{% endblock %}
+{% block head %}<script type="module" src="/assets/records.js"></script>{% endblock %}
+{% block page %} class="wide-page"{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/">Your Workspace</a></p>
+<h1 class="domain-name">{{ domain.name }} <span class="badge stage-{{ domain.stage.as_str() }}">{{ domain.stage_name() }}</span></h1>
+{% if domain.taken %}
+<p class="notice" role="alert">This domain has been verified by another Workspace.</p>
+<p class="lede">Only one Workspace can hold a domain, and the first to prove it's theirs keeps it, so we've stopped checking {{ domain.name }} for you.</p>
+{% else if let Some(listed) = domain.listed %}
+<p class="notice" role="alert">We can't accept {{ listed }} because it's on Spamhaus's domain blocklist. <a href="https://check.spamhaus.org/query/domain/{{ listed|urlencode }}" target="_blank" rel="noopener">See why on Spamhaus's site</a>.</p>
+<p class="lede">While it's listed, {{ domain.name }} can't be verified, so we don't check its records.</p>
+{% else %}
+<p class="lede">{{ domain.next_step() }}</p>
+{% for notice in notices %}<p class="notice warning" role="alert">{{ notice }}</p>{% endfor %}
+<p class="visually-hidden" role="status" aria-live="polite" data-records-status></p>
+{{ records|safe }}
+{% endif %}
+{% endblock %}

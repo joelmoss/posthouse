@@ -6,13 +6,17 @@
 <dl class="facts">
   {% for domain in domains %}
   <dt>Domain</dt>
-  <dd>{{ domain.name }} <span class="badge">{{ domain.stage.name() }}</span></dd>
+  <dd>
+    <a class="domain-link" href="/domains/{{ domain.id }}">{{ domain.name }}</a> <span class="badge">{{ domain.stage_name() }}</span>
+    {% if domain.taken %}<span class="home-note">This domain has been verified by another Workspace.</span>
+    {% else if let Some(from) = domain.dropped_from %}<span class="home-note">Dropped back from {{ from.name() }}: some of its records need a fix.</span>{% endif %}
+  </dd>
   {% endfor %}
   <dt>Passkeys</dt>
   <dd>{% if passkeys == 0 %}None yet{% else if passkeys == 1 %}1 passkey{% else %}{{ passkeys }} passkeys{% endif %}</dd>
 </dl>
 {% if any_unverified %}
-<p>Next, you'll add a DNS record that proves the domain is yours. Until then, Posthouse can't receive or send mail for it.</p>
+<p>Next, add the DNS record that proves your domain is yours: open the domain above to see it. Until then, Posthouse can't receive or send mail for it.</p>
 {% endif %}
 {% if passkeys == 0 %}
 <div class="actions">

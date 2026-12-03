@@ -30,6 +30,7 @@ fn failed(status: StatusCode, message: &str) -> Response {
 pub async fn add_page(_session: WebSession) -> Response {
     render(&AddPasskeyPage {
         after_sign_up: false,
+        next: "/".into(),
     })
 }
 
