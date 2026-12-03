@@ -20,20 +20,20 @@ use crate::problem::{ApiQuery, Problem};
 use crate::state::AppState;
 
 /// The most objects one page holds, of every kind together.
-pub(crate) const PAGE_SIZE: usize = 500;
+const PAGE_SIZE: usize = 500;
 
 /// A Mailbox the signed-in User can open.
-pub(crate) struct OpenMailbox {
-    pub id: Uuid,
-    pub version: i64,
+struct OpenMailbox {
+    id: Uuid,
+    version: i64,
     /// The highest version of any deletion marker cleaned out.
-    pub pruned_through: i64,
+    pruned_through: i64,
 }
 
 /// Opens the Mailbox the path names, if the User can. One they can't, one
 /// that doesn't exist and an ID that isn't one all answer `not-found`, so the
 /// answer never says which Mailboxes exist.
-pub(crate) async fn open(
+async fn open(
     conn: &mut PgConnection,
     signed_in: &SignedIn,
     mailbox_id: &str,
@@ -87,12 +87,12 @@ fn signed_number(text: &str) -> Option<i64> {
 }
 
 /// A cursor: the server's own text, opaque to the Device.
-pub(crate) fn encode_cursor(text: &str) -> String {
+fn encode_cursor(text: &str) -> String {
     URL_SAFE_NO_PAD.encode(text)
 }
 
 /// The text of a cursor, or `bad-request` for one the server didn't make.
-pub(crate) fn decode_cursor(cursor: &str) -> Result<String, Problem> {
+fn decode_cursor(cursor: &str) -> Result<String, Problem> {
     URL_SAFE_NO_PAD
         .decode(cursor)
         .ok()
@@ -100,7 +100,18 @@ pub(crate) fn decode_cursor(cursor: &str) -> Result<String, Problem> {
         .ok_or_else(Problem::bad_request)
 }
 
-pub(crate) fn label_role(role: Option<&str>) -> Result<Option<LabelRole>, Problem> {
+/// What a deletion marker's `kind` column says was deleted.
+fn deleted_kind(kind: &str) -> Result<DeletedKind, Problem> {
+    match kind {
+        "message" => Ok(DeletedKind::Message),
+        "label" => Ok(DeletedKind::Label),
+        other => Err(Problem::internal(format!(
+            "unknown deletion marker kind {other}"
+        ))),
+    }
+}
+
+fn label_role(role: Option<&str>) -> Result<Option<LabelRole>, Problem> {
     Ok(match role {
         None => None,
         Some("inbox") => Some(LabelRole::Inbox),
@@ -113,7 +124,7 @@ pub(crate) fn label_role(role: Option<&str>) -> Result<Option<LabelRole>, Proble
 }
 
 /// The Mailbox's Labels with the given IDs, in that order.
-pub(crate) async fn load_labels(
+async fn load_labels(
     conn: &mut PgConnection,
     mailbox_id: Uuid,
     ids: &[Uuid],
@@ -139,7 +150,7 @@ pub(crate) async fn load_labels(
 }
 
 /// The Mailbox's Messages with the given IDs, in full and in that order.
-pub(crate) async fn load_messages(
+async fn load_messages(
     conn: &mut PgConnection,
     mailbox_id: Uuid,
     ids: &[Uuid],
@@ -238,6 +249,35 @@ pub struct MessagesQuery {
     cursor: Option<String>,
 }
 
+/// A first sync cursor: the `received_at`, in microseconds since 1970, and
+/// the ID of the last Message sent.
+struct MessagesCursor {
+    micros: i64,
+    id: Uuid,
+}
+
+impl MessagesCursor {
+    /// Where the first page starts: above every Message.
+    const START: Self = Self {
+        micros: LATEST_MICROS,
+        id: Uuid::nil(),
+    };
+
+    fn encode(&self) -> String {
+        encode_cursor(&format!("{}:{}", self.micros, self.id))
+    }
+
+    fn decode(cursor: &str) -> Option<Self> {
+        let text = decode_cursor(cursor).ok()?;
+        let (micros, id) = text.split_once(':')?;
+        Some(Self {
+            micros: signed_number(micros)
+                .filter(|micros| (EARLIEST_MICROS..=LATEST_MICROS).contains(micros))?,
+            id: Uuid::parse_str(id).ok()?,
+        })
+    }
+}
+
 /// First sync, step 2: Messages, newest first, in pages. The cursor is where
 /// the last page ended: its `received_at` in microseconds, and its ID.
 pub async fn messages(
@@ -248,18 +288,9 @@ pub async fn messages(
 ) -> Result<Json<Messages>, Problem> {
     let mut tx = snapshot(&state.db).await?;
     let mailbox = open(&mut tx, &signed_in, &mailbox_id).await?;
-    // The first page starts above every Message.
-    let (micros, id) = match page.cursor {
-        None => (LATEST_MICROS, Uuid::nil()),
-        Some(cursor) => {
-            let text = decode_cursor(&cursor)?;
-            let (micros, id) = text.split_once(':').ok_or_else(Problem::bad_request)?;
-            let micros = signed_number(micros)
-                .filter(|micros| (EARLIEST_MICROS..=LATEST_MICROS).contains(micros))
-                .ok_or_else(Problem::bad_request)?;
-            let id = Uuid::parse_str(id).map_err(|_| Problem::bad_request())?;
-            (micros, id)
-        }
+    let after = match page.cursor {
+        None => MessagesCursor::START,
+        Some(cursor) => MessagesCursor::decode(&cursor).ok_or_else(Problem::bad_request)?,
     };
     // `received_at <= $2` on its own lets Postgres start reading the index
     // where the last page ended.
@@ -273,16 +304,22 @@ pub async fn messages(
            ORDER BY received_at DESC, id
            LIMIT $4"#,
         mailbox.id,
-        micros,
-        id,
+        after.micros,
+        after.id,
         (PAGE_SIZE + 1) as i64
     )
     .fetch_all(&mut *tx)
     .await?;
-    let next_cursor = (rows.len() > PAGE_SIZE)
-        .then(|| &rows[PAGE_SIZE - 1])
-        .map(|last| encode_cursor(&format!("{}:{}", last.micros, last.id)));
-    let ids: Vec<Uuid> = rows.iter().take(PAGE_SIZE).map(|row| row.id).collect();
+    let (rows, more) = take_page(rows, PAGE_SIZE);
+    let next_cursor = more.then(|| {
+        let last = rows.last().expect("a full page");
+        MessagesCursor {
+            micros: last.micros,
+            id: last.id,
+        }
+        .encode()
+    });
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     Ok(Json(Messages {
         messages: load_messages(&mut tx, mailbox.id, &ids).await?,
         next_cursor,
@@ -416,82 +453,25 @@ pub async fn changes(
     let mut room = PAGE_SIZE;
     let mut labels = Vec::new();
     if cursor.phase == Phase::Labels {
-        let (version, id) = cursor.after;
-        let rows = sqlx::query!(
-            "SELECT id, version FROM labels
-             WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)
-             ORDER BY version, id LIMIT $4",
-            mailbox.id,
-            version,
-            id,
-            (room + 1) as i64
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        let more = rows.len() > room;
-        let rows = &rows[..rows.len().min(room)];
-        let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
-        labels = load_labels(&mut tx, mailbox.id, &ids).await?;
-        room -= rows.len();
-        if more {
-            let last = rows.last().expect("a full page");
-            cursor.after = (last.version, last.id);
-            return Ok(Json(page(labels, vec![], vec![], &cursor)));
+        let (found, more) = changed_labels(&mut tx, mailbox.id, cursor.after, room).await?;
+        room -= found.len();
+        labels = found;
+        if let Some(after) = more {
+            cursor.after = after;
+            return Ok(Json(partial_page(labels, vec![], vec![], &cursor)));
         }
         cursor.phase = Phase::Rest;
         cursor.after = ChangesCursor::start(since);
         if room == 0 {
-            return Ok(Json(page(labels, vec![], vec![], &cursor)));
+            return Ok(Json(partial_page(labels, vec![], vec![], &cursor)));
         }
     }
 
-    // Live Messages come back as `changed`; deletion markers as the kind
-    // of what they removed.
-    let (version, id) = cursor.after;
-    let rows = sqlx::query!(
-        r#"SELECT kind AS "kind!", id AS "id!", version AS "version!" FROM (
-               SELECT 'changed' AS kind, id, version FROM messages
-               WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)
-                 AND version <= $4
-               UNION ALL
-               SELECT kind, id, version FROM deletion_markers
-               WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)
-                 AND version <= $4
-           ) everything
-           ORDER BY version, id LIMIT $5"#,
-        mailbox.id,
-        version,
-        id,
-        cursor.upto,
-        (room + 1) as i64
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    let more = rows.len() > room;
-    let rows = &rows[..rows.len().min(room)];
-    let mut message_ids = Vec::new();
-    let mut deleted = Vec::new();
-    for row in rows {
-        let kind = match row.kind.as_str() {
-            "changed" => {
-                message_ids.push(row.id);
-                continue;
-            }
-            "message" => DeletedKind::Message,
-            "label" => DeletedKind::Label,
-            other => return Err(Problem::internal(format!("unknown kind {other}"))),
-        };
-        deleted.push(Deleted {
-            kind,
-            id: row.id,
-            version: row.version,
-        });
-    }
-    let messages = load_messages(&mut tx, mailbox.id, &message_ids).await?;
-    if more {
-        let last = rows.last().expect("a full page");
-        cursor.after = (last.version, last.id);
-        return Ok(Json(page(labels, messages, deleted, &cursor)));
+    let (messages, deleted, more) =
+        changed_messages_and_markers(&mut tx, mailbox.id, cursor.after, cursor.upto, room).await?;
+    if let Some(after) = more {
+        cursor.after = after;
+        return Ok(Json(partial_page(labels, messages, deleted, &cursor)));
     }
     Ok(Json(Changes {
         labels,
@@ -502,9 +482,97 @@ pub async fn changes(
     }))
 }
 
+/// The first `room` rows, and whether more came after them: each paged
+/// query asks for one row more than fits.
+fn take_page<T>(mut rows: Vec<T>, room: usize) -> (Vec<T>, bool) {
+    let more = rows.len() > room;
+    rows.truncate(room);
+    (rows, more)
+}
+
+/// Up to `room` Labels changed after the position `after`, in version and
+/// ID order, and the position to go on from if there are more. Labels don't
+/// stop at the first page's version (see `changes`).
+async fn changed_labels(
+    conn: &mut PgConnection,
+    mailbox_id: Uuid,
+    (version, id): (i64, Uuid),
+    room: usize,
+) -> Result<(Vec<Label>, Option<(i64, Uuid)>), Problem> {
+    let rows = sqlx::query!(
+        "SELECT id, version FROM labels
+         WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)
+         ORDER BY version, id LIMIT $4",
+        mailbox_id,
+        version,
+        id,
+        (room + 1) as i64
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let (rows, more) = take_page(rows, room);
+    let next = rows
+        .last()
+        .filter(|_| more)
+        .map(|last| (last.version, last.id));
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    Ok((load_labels(conn, mailbox_id, &ids).await?, next))
+}
+
+/// Up to `room` Messages and deletion markers changed after the position
+/// `after` and up to `upto`, together in version and ID order, and the
+/// position to go on from if there are more.
+async fn changed_messages_and_markers(
+    conn: &mut PgConnection,
+    mailbox_id: Uuid,
+    (version, id): (i64, Uuid),
+    upto: i64,
+    room: usize,
+) -> Result<(Vec<Message>, Vec<Deleted>, Option<(i64, Uuid)>), Problem> {
+    // A live Message has no deletion marker kind.
+    let rows = sqlx::query!(
+        r#"SELECT deleted_kind AS "deleted_kind?", id AS "id!", version AS "version!" FROM (
+               SELECT NULL::text AS deleted_kind, id, version FROM messages
+               WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)
+                 AND version <= $4
+               UNION ALL
+               SELECT kind, id, version FROM deletion_markers
+               WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)
+                 AND version <= $4
+           ) everything
+           ORDER BY version, id LIMIT $5"#,
+        mailbox_id,
+        version,
+        id,
+        upto,
+        (room + 1) as i64
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let (rows, more) = take_page(rows, room);
+    let next = rows
+        .last()
+        .filter(|_| more)
+        .map(|last| (last.version, last.id));
+    let mut message_ids = Vec::new();
+    let mut deleted = Vec::new();
+    for row in rows {
+        match row.deleted_kind {
+            None => message_ids.push(row.id),
+            Some(kind) => deleted.push(Deleted {
+                kind: deleted_kind(&kind)?,
+                id: row.id,
+                version: row.version,
+            }),
+        }
+    }
+    let messages = load_messages(conn, mailbox_id, &message_ids).await?;
+    Ok((messages, deleted, next))
+}
+
 /// A page that is not the last: it carries where the next one starts, and no
 /// version.
-fn page(
+fn partial_page(
     labels: Vec<Label>,
     messages: Vec<Message>,
     deleted: Vec<Deleted>,

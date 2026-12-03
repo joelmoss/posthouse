@@ -6,10 +6,10 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
+use crate::state::AppState;
+
 /// How long deletion markers are kept (docs/specs/sync-protocol.md, section 4).
 const DELETION_MARKER_DAYS: i32 = 30;
-
-use crate::state::AppState;
 
 /// Deletes what has expired. A Device without an unexpired refresh token can
 /// never refresh again, so it goes too, and its tokens with it.
