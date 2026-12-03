@@ -159,12 +159,62 @@ async fn a_bad_messages_cursor_is_a_bad_request(db: PgPool) {
         base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, text)
     };
     let far_future = encode(&format!("{}:{}", i64::MAX, uuid::Uuid::now_v7()));
+    let far_past = encode(&format!("{}:{}", i64::MIN, uuid::Uuid::now_v7()));
 
-    for cursor in ["not-ours".to_owned(), far_future] {
+    for cursor in [
+        "not-ours".to_owned(),
+        far_future,
+        far_past,
+        "a&cursor=b".to_owned(),
+    ] {
         let path = format!("/v1/mailboxes/{mailbox}/messages?cursor={cursor}");
         let response = get_signed_in(&app, &path, &token).await;
 
         assert_eq!(response.status, StatusCode::BAD_REQUEST, "{cursor}");
         assert_eq!(response.problem(), "bad-request");
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn messages_received_before_1970_page_like_any_other(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    many_messages(&db, mailbox, 501).await;
+    sqlx::query("UPDATE messages SET received_at = received_at - interval '60 years'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let path = format!("/v1/mailboxes/{mailbox}/messages");
+    let first = get_signed_in(&app, &path, &token).await.body;
+    let cursor = first["next_cursor"].as_str().unwrap();
+
+    let last = get_signed_in(&app, &format!("{path}?cursor={cursor}"), &token).await;
+
+    assert_eq!(last.status, StatusCode::OK, "{}", last.body);
+    assert_eq!(last.body["messages"][0]["subject"], "message 1");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_date_rfc_3339_cannot_write_is_left_out(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = message(&db, mailbox, "Odd", "2026-12-01T08:00:00Z", &[]).await;
+
+    for date in ["20260-01-01T00:00:00Z", "0044-03-15 BC"] {
+        sqlx::query("UPDATE messages SET date = $2::timestamptz WHERE id = $1")
+            .bind(message)
+            .bind(date)
+            .execute(&db)
+            .await
+            .unwrap();
+        let path = format!("/v1/mailboxes/{mailbox}/messages");
+
+        let page = get_signed_in(&app, &path, &token).await.body;
+
+        assert_eq!(
+            page["messages"][0]["date"],
+            serde_json::Value::Null,
+            "{date}"
+        );
     }
 }

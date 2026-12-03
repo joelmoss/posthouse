@@ -56,8 +56,8 @@ impl Key {
 /// Who the caller is, for counting. One IPv6 connection usually has a whole
 /// /64 to pick addresses from, so the block counts as one caller.
 fn caller(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
+    match ip.to_canonical() {
+        ip @ IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => {
             let block = u128::from(v6) & !((1u128 << 64) - 1);
             IpAddr::V6(block.into())
@@ -185,8 +185,11 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
         let ConnectInfo(peer) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
             .await
             .map_err(|_| Problem::internal("no connection info: serve with connect info"))?;
-        if !peer.ip().is_loopback() {
-            return Ok(Self(peer.ip()));
+        // An IPv4 address arrives written as IPv6 on a socket listening on
+        // `[::]`, so is put back first.
+        let peer = peer.ip().to_canonical();
+        if !peer.is_loopback() {
+            return Ok(Self(peer));
         }
         let forwarded = parts
             .headers
@@ -196,6 +199,6 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
             .flat_map(|value| value.split(','))
             .filter_map(|ip| ip.trim().parse().ok())
             .next_back();
-        Ok(Self(forwarded.unwrap_or(peer.ip())))
+        Ok(Self(forwarded.unwrap_or(peer)))
     }
 }

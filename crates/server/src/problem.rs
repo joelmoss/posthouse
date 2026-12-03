@@ -1,8 +1,10 @@
 //! Errors as problem documents (RFC 9457), as the sync spec's section 10
-//! lists them, and reading JSON bodies so that bad ones answer as problems too.
+//! lists them, and reading JSON bodies and query strings so that bad ones
+//! answer as problems too.
 
 use axum::Json;
-use axum::extract::{FromRequest, Request};
+use axum::extract::{FromRequest, FromRequestParts, Query, Request};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
@@ -15,6 +17,8 @@ pub struct Problem {
     /// that are ours, not the caller's, which use `about:blank`.
     kind: Option<&'static str>,
     title: &'static str,
+    /// What happened in this case, for people and logs.
+    detail: Option<String>,
     retry_after_seconds: Option<u64>,
 }
 
@@ -24,6 +28,7 @@ impl Problem {
             status,
             kind: Some(kind),
             title,
+            detail: None,
             retry_after_seconds: None,
         }
     }
@@ -57,13 +62,16 @@ impl Problem {
     }
 
     /// The Device is too far behind, or ahead, to catch up with changes, and
-    /// must Resync.
-    pub const fn changes_expired() -> Self {
-        Self::new(
-            StatusCode::GONE,
-            "changes-expired",
-            "Too far behind to catch up",
-        )
+    /// must Resync. The detail says why.
+    pub fn changes_expired(detail: String) -> Self {
+        Self {
+            detail: Some(detail),
+            ..Self::new(
+                StatusCode::GONE,
+                "changes-expired",
+                "Too far behind to sync changes",
+            )
+        }
     }
 
     pub const fn not_found() -> Self {
@@ -77,6 +85,7 @@ impl Problem {
             status: StatusCode::METHOD_NOT_ALLOWED,
             kind: None,
             title: "Method not allowed",
+            detail: None,
             retry_after_seconds: None,
         }
     }
@@ -107,6 +116,7 @@ impl Problem {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             kind: None,
             title: "Something went wrong",
+            detail: None,
             retry_after_seconds: None,
         }
     }
@@ -124,7 +134,10 @@ impl IntoResponse for Problem {
             Some(kind) => format!("https://posthouse.email/problems/{kind}"),
             None => "about:blank".into(),
         };
-        let body = json!({ "type": kind, "title": self.title, "status": self.status.as_u16() });
+        let mut body = json!({ "type": kind, "title": self.title, "status": self.status.as_u16() });
+        if let Some(detail) = self.detail {
+            body["detail"] = detail.into();
+        }
         let mut response = (self.status, Json(body)).into_response();
         let headers = response.headers_mut();
         headers.insert(
@@ -135,6 +148,21 @@ impl IntoResponse for Problem {
             headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         }
         response
+    }
+}
+
+/// A query string. One that doesn't fit `T`, such as a field given twice,
+/// answers `bad-request`.
+pub struct ApiQuery<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for ApiQuery<T> {
+    type Rejection = Problem;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Problem> {
+        Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Query(value)| Self(value))
+            .map_err(|_| Problem::bad_request())
     }
 }
 

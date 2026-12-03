@@ -237,3 +237,21 @@ pub async fn many_messages(db: &PgPool, mailbox: Uuid, count: i32) {
     .unwrap();
     write.commit().await.unwrap();
 }
+
+/// `count` Labels, "label 1" onwards, made in one write.
+pub async fn many_labels(db: &PgPool, mailbox: Uuid, count: i32) -> Vec<Uuid> {
+    let mut write = begin(db, mailbox).await;
+    let ids = sqlx::query_scalar(
+        "INSERT INTO labels (mailbox_id, version, name)
+         SELECT $1, $2, 'label ' || i FROM generate_series(1, $3) AS i
+         RETURNING id",
+    )
+    .bind(mailbox)
+    .bind(write.version())
+    .bind(count)
+    .fetch_all(&mut *write)
+    .await
+    .unwrap();
+    write.commit().await.unwrap();
+    ids
+}

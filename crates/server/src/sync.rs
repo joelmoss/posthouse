@@ -2,7 +2,7 @@
 //! version (docs/specs/sync-protocol.md, sections 4 to 6).
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use posthouse_protocol::{
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::auth::guard::SignedIn;
-use crate::problem::Problem;
+use crate::problem::{ApiQuery, Problem};
 use crate::state::AppState;
 
 /// The most objects one page holds, of every kind together.
@@ -53,8 +53,12 @@ pub(crate) async fn open(
 }
 
 /// The end of the year 9999, in microseconds since 1970: no Message was
-/// received later, and Postgres can't count much further.
+/// received later.
 const LATEST_MICROS: i64 = 253_402_300_799_999_999;
+
+/// The earliest time Postgres stores, 24 November 4714 BC, in microseconds
+/// since 1970.
+const EARLIEST_MICROS: i64 = -210_866_803_200_000_000;
 
 /// Reads a Mailbox as it was at one moment: a write or clean-up that commits
 /// meanwhile is wholly in the read or wholly out of it. Without this, a page
@@ -72,6 +76,14 @@ async fn snapshot(db: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
 fn whole_number(text: &str) -> Option<i64> {
     let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     digits.then(|| text.parse().ok()).flatten()
+}
+
+/// A whole number, written as plain digits with a `-` if it is below 0.
+fn signed_number(text: &str) -> Option<i64> {
+    match text.strip_prefix('-') {
+        Some(digits) => whole_number(digits).map(|number| -number),
+        None => whole_number(text),
+    }
 }
 
 /// A cursor: the server's own text, opaque to the Device.
@@ -135,7 +147,12 @@ pub(crate) async fn load_messages(
     let rows = sqlx::query!(
         r#"SELECT m.id, m.thread_id, m.version, m.raw_hash, m.size,
                   to_char(m.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "received_at!",
-                  to_char(m.date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS date,
+                  -- RFC 3339 writes only years 1 to 9999; a Date header
+                  -- outside them is left out.
+                  CASE WHEN m.date >= timestamptz '0001-01-01T00:00:00Z'
+                        AND m.date < timestamptz '10000-01-01T00:00:00Z'
+                       THEN to_char(m.date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                  END AS date,
                   m.from_addresses AS "from_addresses: Jsonb<Vec<Person>>",
                   m.to_addresses AS "to_addresses: Jsonb<Vec<Person>>",
                   m.cc_addresses AS "cc_addresses: Jsonb<Vec<Person>>",
@@ -227,35 +244,37 @@ pub async fn messages(
     State(state): State<AppState>,
     signed_in: SignedIn,
     Path(mailbox_id): Path<String>,
-    Query(page): Query<MessagesQuery>,
+    ApiQuery(page): ApiQuery<MessagesQuery>,
 ) -> Result<Json<Messages>, Problem> {
     let mut tx = snapshot(&state.db).await?;
     let mailbox = open(&mut tx, &signed_in, &mailbox_id).await?;
-    let after = match page.cursor {
-        None => None,
+    // The first page starts above every Message.
+    let (micros, id) = match page.cursor {
+        None => (LATEST_MICROS, Uuid::nil()),
         Some(cursor) => {
             let text = decode_cursor(&cursor)?;
             let (micros, id) = text.split_once(':').ok_or_else(Problem::bad_request)?;
-            let micros = whole_number(micros)
-                .filter(|micros| *micros <= LATEST_MICROS)
+            let micros = signed_number(micros)
+                .filter(|micros| (EARLIEST_MICROS..=LATEST_MICROS).contains(micros))
                 .ok_or_else(Problem::bad_request)?;
             let id = Uuid::parse_str(id).map_err(|_| Problem::bad_request())?;
-            Some((micros, id))
+            (micros, id)
         }
     };
+    // `received_at <= $2` on its own lets Postgres start reading the index
+    // where the last page ended.
     let rows = sqlx::query!(
-        r#"SELECT id, (extract(epoch FROM received_at) * 1000000)::bigint AS "micros!"
-           FROM messages
+        r#"WITH after AS (SELECT timestamptz 'epoch' + $2::bigint * interval '1 microsecond' AS at)
+           SELECT id, (extract(epoch FROM received_at) * 1000000)::bigint AS "micros!"
+           FROM messages, after
            WHERE mailbox_id = $1
-             AND ($2::bigint IS NULL
-                  OR received_at < timestamptz 'epoch' + $2 * interval '1 microsecond'
-                  OR (received_at = timestamptz 'epoch' + $2 * interval '1 microsecond'
-                      AND id > $3))
+             AND received_at <= after.at
+             AND (received_at < after.at OR id > $3)
            ORDER BY received_at DESC, id
            LIMIT $4"#,
         mailbox.id,
-        after.map(|(micros, _)| micros),
-        after.map(|(_, id)| id),
+        micros,
+        id,
         (PAGE_SIZE + 1) as i64
     )
     .fetch_all(&mut *tx)
@@ -277,116 +296,134 @@ pub struct ChangesQuery {
 }
 
 /// Where the next page of changes starts: still among the Labels, or past
-/// them among Messages and deletion markers, after the object last sent.
+/// them among Messages and deletion markers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Labels,
     Rest,
 }
 
-/// A changes cursor: the `since` it was issued for, the version the first
-/// page fixed as the end, and where the next page starts.
+impl Phase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Phase::Labels => "labels",
+            Phase::Rest => "rest",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        [Phase::Labels, Phase::Rest]
+            .into_iter()
+            .find(|phase| phase.as_str() == text)
+    }
+}
+
+/// A changes cursor: the Mailbox and `since` it was issued for, the version
+/// the first page fixed as the end, and the version and ID of the last
+/// object sent in the current phase.
 struct ChangesCursor {
+    mailbox_id: Uuid,
     since: i64,
     upto: i64,
     phase: Phase,
-    after: Option<(i64, Uuid)>,
+    after: (i64, Uuid),
 }
 
 impl ChangesCursor {
-    fn encode(&self) -> String {
-        let phase = match self.phase {
-            Phase::Labels => "labels",
-            Phase::Rest => "rest",
-        };
-        let after = self
-            .after
-            .map(|(version, id)| format!("{version}:{id}"))
-            .unwrap_or_default();
-        encode_cursor(&format!("{}:{}:{phase}:{after}", self.since, self.upto))
+    /// Where a phase starts: before every object changed above `since`.
+    fn start(since: i64) -> (i64, Uuid) {
+        (since, Uuid::max())
     }
 
-    fn decode(cursor: &str) -> Result<Self, Problem> {
-        let text = decode_cursor(cursor)?;
-        let bad = Problem::bad_request;
-        let mut parts = text.splitn(4, ':');
-        let since = parts.next().and_then(whole_number).ok_or_else(bad)?;
-        let upto = parts.next().and_then(whole_number).ok_or_else(bad)?;
-        let phase = match parts.next() {
-            Some("labels") => Phase::Labels,
-            Some("rest") => Phase::Rest,
-            _ => return Err(bad()),
-        };
-        let after = match parts.next() {
-            Some("") => None,
-            Some(after) => {
-                let (version, id) = after.split_once(':').ok_or_else(bad)?;
-                let version = version.parse().map_err(|_| bad())?;
-                let id = Uuid::parse_str(id).map_err(|_| bad())?;
-                Some((version, id))
-            }
-            None => return Err(bad()),
-        };
-        Ok(Self {
-            since,
-            upto,
-            phase,
-            after,
+    fn encode(&self) -> String {
+        let (version, id) = self.after;
+        encode_cursor(&format!(
+            "{}:{}:{}:{}:{version}:{id}",
+            self.mailbox_id,
+            self.since,
+            self.upto,
+            self.phase.as_str()
+        ))
+    }
+
+    fn decode(cursor: &str) -> Option<Self> {
+        let text = decode_cursor(cursor).ok()?;
+        let mut parts = text.splitn(6, ':');
+        Some(Self {
+            mailbox_id: Uuid::parse_str(parts.next()?).ok()?,
+            since: whole_number(parts.next()?)?,
+            upto: whole_number(parts.next()?)?,
+            phase: Phase::parse(parts.next()?)?,
+            after: (
+                whole_number(parts.next()?)?,
+                Uuid::parse_str(parts.next()?).ok()?,
+            ),
         })
     }
 }
 
 /// Changes since a version, in pages: changed Labels first, then Messages and
 /// deletion markers together in version order. The first page fixes the
-/// version the pages stop at, so nothing changed meanwhile is half-sent; the
-/// Device's next request, since that version, picks it up.
+/// version `upto` the Messages and markers stop at, so nothing changed
+/// meanwhile is half-sent; the Device's next request, since that version,
+/// picks it up. Labels don't stop there, so a Label renamed while the Device
+/// pages through them is sent all the same, and a Message never names a
+/// Label the Device hasn't had.
 pub async fn changes(
     State(state): State<AppState>,
     signed_in: SignedIn,
     Path(mailbox_id): Path<String>,
-    Query(query): Query<ChangesQuery>,
+    ApiQuery(query): ApiQuery<ChangesQuery>,
 ) -> Result<Json<Changes>, Problem> {
+    let mut tx = snapshot(&state.db).await?;
+    let mailbox = open(&mut tx, &signed_in, &mailbox_id).await?;
     let since = query
         .since
         .as_deref()
         .and_then(whole_number)
         .ok_or_else(Problem::bad_request)?;
-    let mut tx = snapshot(&state.db).await?;
-    let mailbox = open(&mut tx, &signed_in, &mailbox_id).await?;
     // Checked on every page: deletion markers cleaned out while the Device
     // pages through would be missed.
-    if since < mailbox.pruned_through || since > mailbox.version {
-        return Err(Problem::changes_expired());
+    if since < mailbox.pruned_through {
+        return Err(Problem::changes_expired(format!(
+            "This Mailbox keeps changes back to version {}; resync it.",
+            mailbox.pruned_through
+        )));
     }
     let mut cursor = match query.cursor {
         None => ChangesCursor {
+            mailbox_id: mailbox.id,
             since,
             upto: mailbox.version,
             phase: Phase::Labels,
-            after: None,
+            after: ChangesCursor::start(since),
         },
-        Some(cursor) => {
-            let cursor = ChangesCursor::decode(&cursor)?;
-            if cursor.since != since || cursor.upto < since || cursor.upto > mailbox.version {
-                return Err(Problem::bad_request());
-            }
-            cursor
-        }
+        Some(cursor) => ChangesCursor::decode(&cursor)
+            .filter(|cursor| {
+                cursor.mailbox_id == mailbox.id && cursor.since == since && cursor.upto >= since
+            })
+            .ok_or_else(Problem::bad_request)?,
     };
+    // The Mailbox's data was restored to an earlier version than the
+    // Device's copy, or the pages it is part-way through.
+    if since > mailbox.version || cursor.upto > mailbox.version {
+        return Err(Problem::changes_expired(format!(
+            "This Mailbox is at version {}, behind the Device's copy; resync it.",
+            mailbox.version
+        )));
+    }
 
     let mut room = PAGE_SIZE;
     let mut labels = Vec::new();
     if cursor.phase == Phase::Labels {
+        let (version, id) = cursor.after;
         let rows = sqlx::query!(
             "SELECT id, version FROM labels
-             WHERE mailbox_id = $1 AND version > $2 AND version <= $3
-               AND ($4::bigint IS NULL OR (version, id) > ($4, $5))
-             ORDER BY version, id LIMIT $6",
+             WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)
+             ORDER BY version, id LIMIT $4",
             mailbox.id,
-            since,
-            cursor.upto,
-            cursor.after.map(|(version, _)| version),
-            cursor.after.map(|(_, id)| id),
+            version,
+            id,
             (room + 1) as i64
         )
         .fetch_all(&mut *tx)
@@ -398,11 +435,11 @@ pub async fn changes(
         room -= rows.len();
         if more {
             let last = rows.last().expect("a full page");
-            cursor.after = Some((last.version, last.id));
+            cursor.after = (last.version, last.id);
             return Ok(Json(page(labels, vec![], vec![], &cursor)));
         }
         cursor.phase = Phase::Rest;
-        cursor.after = None;
+        cursor.after = ChangesCursor::start(since);
         if room == 0 {
             return Ok(Json(page(labels, vec![], vec![], &cursor)));
         }
@@ -410,22 +447,22 @@ pub async fn changes(
 
     // Live Messages come back as `changed`; deletion markers as the kind
     // of what they removed.
+    let (version, id) = cursor.after;
     let rows = sqlx::query!(
         r#"SELECT kind AS "kind!", id AS "id!", version AS "version!" FROM (
                SELECT 'changed' AS kind, id, version FROM messages
-               WHERE mailbox_id = $1 AND version > $2 AND version <= $3
-                 AND ($4::bigint IS NULL OR (version, id) > ($4, $5))
+               WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)
+                 AND version <= $4
                UNION ALL
                SELECT kind, id, version FROM deletion_markers
-               WHERE mailbox_id = $1 AND version > $2 AND version <= $3
-                 AND ($4::bigint IS NULL OR (version, id) > ($4, $5))
+               WHERE mailbox_id = $1 AND version >= $2 AND (version, id) > ($2, $3)
+                 AND version <= $4
            ) everything
-           ORDER BY version, id LIMIT $6"#,
+           ORDER BY version, id LIMIT $5"#,
         mailbox.id,
-        since,
+        version,
+        id,
         cursor.upto,
-        cursor.after.map(|(version, _)| version),
-        cursor.after.map(|(_, id)| id),
         (room + 1) as i64
     )
     .fetch_all(&mut *tx)
@@ -453,7 +490,7 @@ pub async fn changes(
     let messages = load_messages(&mut tx, mailbox.id, &message_ids).await?;
     if more {
         let last = rows.last().expect("a full page");
-        cursor.after = Some((last.version, last.id));
+        cursor.after = (last.version, last.id);
         return Ok(Json(page(labels, messages, deleted, &cursor)));
     }
     Ok(Json(Changes {
