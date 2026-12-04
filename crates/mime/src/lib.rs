@@ -50,6 +50,9 @@ pub struct ParsedMessage {
 pub struct DecodedPart {
     /// Its MIME type, such as `application/pdf`.
     pub content_type: String,
+    /// The `charset` of its Content-Type, in lower case, such as
+    /// `iso-8859-1`. The body is still in it.
+    pub charset: Option<String>,
     pub filename: Option<String>,
     /// Its bytes, with the transfer encoding (base64 or quoted-printable)
     /// undone.
@@ -97,6 +100,12 @@ pub fn decode_part(raw: &[u8], number: &str) -> Option<DecodedPart> {
 
     Some(DecodedPart {
         content_type: content_type(&part),
+        charset: part
+            .content_type()
+            .and_then(|content_type| content_type.attribute("charset"))
+            .map(str::trim)
+            .filter(|charset| !charset.is_empty())
+            .map(str::to_lowercase),
         filename: filename(&part),
         body: part.decoded().into_owned(),
     })
@@ -214,11 +223,14 @@ fn attachments(message: &MessageRef<'_>) -> Vec<Attachment> {
             let marked = part
                 .content_disposition()
                 .is_some_and(|disposition| disposition.ctype().eq_ignore_ascii_case("attachment"));
-            let named_file = !part.is_text() && filename(part).is_some();
+            // A text part with a name is only left out when it shows in the
+            // body. Apple Mail marks every attachment as inline.
+            let in_body = part.in_text_body() || part.in_html_body();
+            let named_file = filename(part).is_some() && !(part.is_text() && in_body);
             let used_inline = part
                 .content_id()
                 .is_some_and(|id| used_by_html.contains(&id.trim().to_lowercase()));
-            (marked || named_file) && !used_inline
+            (marked || named_file || part.is_message()) && !used_inline
         })
         .map(|(number, part)| Attachment {
             part: number,
@@ -303,33 +315,46 @@ fn text_prefix(part: &MessagePart<'_>, chars: usize) -> String {
 }
 
 /// HTML with every `<blockquote>` element, and what it holds, taken out:
-/// where an HTML reply puts the message it quotes.
+/// where an HTML reply puts the message it quotes. Comments are passed over.
+/// A blockquote that is never closed is kept, with all that follows it.
 fn without_blockquotes(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());
     let mut depth = 0usize;
+    // Where the outermost open blockquote started, in `html` and in `out`.
+    let mut opened_at = (0, 0);
     let mut position = 0;
 
     while position < html.len() {
         let rest = &lower[position..];
-        let tag_length = if is_tag(rest, "<blockquote") {
+        let length = if rest.starts_with("<!--") {
+            let length = rest.find("-->").map_or(rest.len(), |end| end + "-->".len());
+            if depth == 0 {
+                out.push_str(&html[position..position + length]);
+            }
+            length
+        } else if is_tag(rest, "<blockquote") {
+            if depth == 0 {
+                opened_at = (position, out.len());
+            }
             depth += 1;
             tag_end(rest)
         } else if is_tag(rest, "</blockquote") {
             depth = depth.saturating_sub(1);
             tag_end(rest)
         } else {
-            0
+            let ch = html[position..].chars().next().unwrap_or_default();
+            if depth == 0 {
+                out.push(ch);
+            }
+            ch.len_utf8()
         };
-        if tag_length > 0 {
-            position += tag_length;
-            continue;
-        }
-        let ch = html[position..].chars().next().unwrap_or_default();
-        if depth == 0 {
-            out.push(ch);
-        }
-        position += ch.len_utf8().max(1);
+        position += length;
+    }
+
+    if depth > 0 {
+        out.truncate(opened_at.1);
+        out.push_str(&html[opened_at.0..]);
     }
     out
 }
@@ -366,8 +391,13 @@ fn snippet_from_text(text: &str) -> String {
             && lines
                 .get(index + 1)
                 .is_some_and(|next| next.ends_with("wrote:"))
+            && lines[index + 2..]
+                .iter()
+                .find(|line| !line.is_empty())
+                .is_none_or(|line| line.starts_with('>'))
         {
-            // Gmail wraps a long "On … wrote:" line in two.
+            // Gmail wraps a long "On … wrote:" line in two. Only taken for one
+            // when a quote, or nothing, comes after it.
             index += 2;
         } else {
             kept.push(line);
