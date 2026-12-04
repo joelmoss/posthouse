@@ -587,8 +587,16 @@ async fn each_dkim_cname_shows_found_missing_or_what_is_wrong(db: PgPool) {
             "{text}"
         );
     }
-    assert!(text.contains("selector2.example.net"), "{text}");
-    assert!(text.contains("points somewhere else"), "{text}");
+    assert!(
+        text.contains("<li><code>selector2.example.net</code></li>"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "The ph2 record points somewhere else. Change it to point at its value below"
+        ),
+        "{text}"
+    );
 
     // `ph2` gone.
     stand_ins
