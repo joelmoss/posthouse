@@ -27,6 +27,14 @@ reaches it at `host.docker.internal`. The code is
   `joel@example.com` ([ADR 0019](adr/0019-no-plus-in-addresses.md)).
 - Addresses can't contain a `+`: sign-up refuses one, and so does the
   database.
+- Every Verified Domain has `postmaster@` and `abuse@`, its Required
+  addresses ([ADR 0021](adr/0021-required-addresses.md)). The Check that
+  verifies a Domain makes them, in the Mailbox of the Domain's oldest
+  Address, or the Workspace's oldest Mailbox if it has none. They are
+  ordinary Addresses, so the socketmap and ingest find them like any other.
+  The database refuses to delete one while its Domain exists. Other role
+  names, such as `hostmaster@`, are unknown Addresses unless a Workspace
+  creates them.
 
 **The replies.** Postfix asks three lookups, named `domain`, `mailbox`
 and `recipient`, and gives these replies to the sender's `RCPT TO`:
@@ -34,6 +42,7 @@ and `recipient`, and gives these replies to the sender's `RCPT TO`:
 | Recipient | Reply |
 | --- | --- |
 | An Address at a Verified Domain, with or without a `+` part | `250 2.1.5 Ok` |
+| `postmaster@` or `abuse@` at a Verified Domain, its Required addresses | `250 2.1.5 Ok` |
 | An unknown Address at a Verified Domain | `550 5.1.1 <…>: Recipient address rejected: No such address` |
 | Any Address at an Unverified or unknown domain | `554 5.7.1 <…>: Relay access denied` |
 | Any recipient while the server can't answer | `451 4.3.5` or another 4xx, so the sender tries again later |

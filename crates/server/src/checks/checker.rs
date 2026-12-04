@@ -512,6 +512,11 @@ pub async fn apply(
             // `dkim-publish` job, which locks the Domain too, only runs for
             // a Domain already Verified, so none is running for this one.
             jobs::queue(conn, crate::dkim::publish_job(domain_id)).await?;
+            // And its Required addresses, postmaster@ and abuse@, so mail
+            // to them is taken from now on (docs/adr/0021).
+            sqlx::query!("SELECT create_required_addresses($1)", domain_id)
+                .execute(&mut *conn)
+                .await?;
         }
         if stage < current {
             tracing::warn!(

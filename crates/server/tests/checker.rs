@@ -288,6 +288,42 @@ async fn the_ownership_record_verifies_the_domain_once_the_blocklist_is_clean(db
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn becoming_verified_gives_the_domain_its_required_addresses(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    let token = token(&db, id).await;
+    stand_ins.records.txt(
+        "_posthouse.example.com",
+        &format!("posthouse-verification={token}"),
+    );
+
+    check(&db, &stand_ins, id).await;
+
+    // In the Mailbox of the Sign-in address, made by the Check's job.
+    let made: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT a.local_part, a.mailbox_id = joel.mailbox_id, a.is_primary,
+                e.actor LIKE 'job: ' || $2 || ' %'
+         FROM addresses a
+         JOIN addresses joel ON joel.domain_id = a.domain_id AND joel.local_part = 'joel'
+         JOIN audit_entries e ON e.table_name = 'addresses' AND e.row_id = a.id::text
+                              AND e.action = 'create'
+         WHERE a.domain_id = $1 AND a.required ORDER BY a.local_part",
+    )
+    .bind(id)
+    .bind(checker::JOB)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        made,
+        [
+            ("abuse".to_owned(), true, false, true),
+            ("postmaster".to_owned(), true, false, true),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn a_check_moves_a_domain_several_stages_at_once_but_only_in_order(db: PgPool) {
     let stand_ins = StandIns::default();
     let id = signed_up(&db, &stand_ins).await;

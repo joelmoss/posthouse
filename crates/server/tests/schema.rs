@@ -684,6 +684,196 @@ async fn a_mailbox_that_addresses_deliver_into_cannot_be_deleted(db: PgPool) {
     assert_eq!(refusal(result), Refused::ForeignKey);
 }
 
+/// Gives a Domain its Required addresses, as becoming Verified does.
+async fn create_required_addresses(db: &PgPool, domain: Uuid) {
+    sqlx::query("SELECT create_required_addresses($1)")
+        .bind(domain)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// The Domain's Addresses, by name: their Mailbox, whether each is Primary,
+/// and whether each is Required.
+async fn addresses_at(db: &PgPool, domain: Uuid) -> Vec<(String, Uuid, bool, bool)> {
+    sqlx::query_as(
+        "SELECT local_part, mailbox_id, is_primary, required FROM addresses
+         WHERE domain_id = $1 ORDER BY local_part",
+    )
+    .bind(domain)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+async fn address_id(db: &PgPool, domain: Uuid, local_part: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM addresses WHERE domain_id = $1 AND local_part = $2")
+        .bind(domain)
+        .bind(local_part)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// Asserts the database refused it to keep a Required address.
+fn refused_to_keep_required(result: Result<impl std::fmt::Debug, sqlx::Error>) {
+    let error = result.expect_err("the database accepted it");
+    let code = error.as_database_error().expect("a database error").code();
+    assert_eq!(code.as_deref(), Some("23001"), "{error}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn required_addresses_go_to_the_mailbox_of_the_domain_s_oldest_address(db: PgPool) {
+    let db = acting(db).await;
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    // The Workspace's oldest Mailbox holds no Address at this Domain.
+    mailbox(&db, workspace).await;
+    let joel = mailbox(&db, workspace).await;
+    let ann = mailbox(&db, workspace).await;
+    try_address(&db, workspace, domain, joel, "joel", true)
+        .await
+        .unwrap();
+    try_address(&db, workspace, domain, ann, "ann", true)
+        .await
+        .unwrap();
+
+    create_required_addresses(&db, domain).await;
+
+    assert_eq!(
+        addresses_at(&db, domain).await,
+        [
+            ("abuse".to_owned(), joel, false, true),
+            ("ann".to_owned(), ann, true, false),
+            ("joel".to_owned(), joel, true, false),
+            ("postmaster".to_owned(), joel, false, true),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn with_no_address_at_the_domain_they_go_to_the_oldest_mailbox_not_as_primary(db: PgPool) {
+    let db = acting(db).await;
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    let oldest = mailbox(&db, workspace).await;
+    mailbox(&db, workspace).await;
+
+    create_required_addresses(&db, domain).await;
+
+    assert_eq!(
+        addresses_at(&db, domain).await,
+        [
+            ("abuse".to_owned(), oldest, false, true),
+            ("postmaster".to_owned(), oldest, false, true),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_existing_postmaster_address_becomes_required_where_it_is(db: PgPool) {
+    let db = acting(db).await;
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    let joel = mailbox(&db, workspace).await;
+    let staff = mailbox(&db, workspace).await;
+    try_address(&db, workspace, domain, joel, "joel", true)
+        .await
+        .unwrap();
+    try_address(&db, workspace, domain, staff, "postmaster", true)
+        .await
+        .unwrap();
+
+    create_required_addresses(&db, domain).await;
+    // Again, as the migration may for a Domain that has them.
+    create_required_addresses(&db, domain).await;
+
+    assert_eq!(
+        addresses_at(&db, domain).await,
+        [
+            ("abuse".to_owned(), joel, false, true),
+            ("joel".to_owned(), joel, true, false),
+            ("postmaster".to_owned(), staff, true, true),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_required_address_is_deleted_only_with_its_domain(db: PgPool) {
+    let db = acting(db).await;
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    mailbox(&db, workspace).await;
+    create_required_addresses(&db, domain).await;
+
+    let result = sqlx::query("DELETE FROM addresses WHERE local_part = 'abuse'")
+        .execute(&db)
+        .await;
+    refused_to_keep_required(result);
+
+    let mut tx = db.begin().await.unwrap();
+    for statement in [
+        "DELETE FROM addresses WHERE domain_id = $1",
+        "DELETE FROM domains WHERE id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(domain)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM addresses").await, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_required_address_moves_between_mailboxes_but_keeps_its_name(db: PgPool) {
+    let db = acting(db).await;
+    let home = workspace(&db).await;
+    let away = workspace(&db).await;
+    let domain = domain(&db, home, "example.com").await;
+    mailbox(&db, home).await;
+    let other = mailbox(&db, home).await;
+    let elsewhere = mailbox(&db, away).await;
+    create_required_addresses(&db, domain).await;
+    let abuse = address_id(&db, domain, "abuse").await;
+    let move_to = |mailbox: Uuid| {
+        sqlx::query("UPDATE addresses SET mailbox_id = $2 WHERE id = $1")
+            .bind(abuse)
+            .bind(mailbox)
+            .execute(&db)
+    };
+
+    move_to(other).await.unwrap();
+    assert_eq!(refusal(move_to(elsewhere).await), Refused::ForeignKey);
+
+    for change in [
+        "UPDATE addresses SET required = false WHERE id = $1",
+        "UPDATE addresses SET local_part = 'abuse-reports' WHERE id = $1",
+    ] {
+        let result = sqlx::query(change).bind(abuse).execute(&db).await;
+        refused_to_keep_required(result);
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn only_postmaster_and_abuse_can_be_required(db: PgPool) {
+    let db = acting(db).await;
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    let mailbox = mailbox(&db, workspace).await;
+    let joel = try_address(&db, workspace, domain, mailbox, "joel", true)
+        .await
+        .unwrap();
+
+    let result = sqlx::query("UPDATE addresses SET required = true WHERE id = $1")
+        .bind(joel)
+        .execute(&db)
+        .await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
 /// A Message-ID header far longer than anything Postgres can index directly,
 /// and random enough that it doesn't compress small.
 fn huge_message_id() -> String {
