@@ -8,38 +8,8 @@ use axum::response::{IntoResponse, Redirect, Response};
 use super::session::{self, WebSession};
 use super::{PageError, render};
 use crate::audit::Caller;
+use crate::checks::records::Stage;
 use crate::state::AppState;
-
-/// A Domain's stage, as stored.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    Unverified,
-    Verified,
-    SendingReady,
-    Receiving,
-}
-
-impl Stage {
-    fn parse(stored: &str) -> Option<Self> {
-        match stored {
-            "unverified" => Some(Self::Unverified),
-            "verified" => Some(Self::Verified),
-            "sending_ready" => Some(Self::SendingReady),
-            "receiving" => Some(Self::Receiving),
-            _ => None,
-        }
-    }
-
-    /// As the glossary names it.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Unverified => "Unverified",
-            Self::Verified => "Verified",
-            Self::SendingReady => "Sending-ready",
-            Self::Receiving => "Receiving",
-        }
-    }
-}
 
 struct DomainRow {
     name: String,
