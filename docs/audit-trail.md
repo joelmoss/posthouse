@@ -16,7 +16,7 @@ made in `migrations/0004_audit.sql`.
 | `workspace_id`, `user_id` | The Workspace and User it is about, where it is about one. |
 | `table_name`, `row_id` | The row changed. For a sign-in or sign-out, the Device (`devices`) or Website session (`web_sessions`). |
 | `action` | `create`, `update` or `delete` for a row; `sign_in`, `sign_in_failed` or `sign_out` for an event. |
-| `before`, `after` | The changed columns, before and after. A secret column shows only as `"[secret]"`. |
+| `before`, `after` | The changed columns, before and after. A secret column shows only as `"[secret]"`: `users.password_hash`, `passkeys.credential` and `dkim_keys.private_key`. A test in `tests/audit.rs` fails if any of them reaches an entry as anything else, or if a column of an audited table that sounds secret is on neither its list of secret columns nor its list of those that aren't. |
 | `ip`, `user_agent` | Where the request came from, when a request made it. |
 
 `row_id` is the row's primary key. The two tables keyed by two columns join

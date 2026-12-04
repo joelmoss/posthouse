@@ -159,9 +159,27 @@ pub struct Findings {
     pub gone: bool,
     pub ownership: Finding,
     pub spf: Finding,
+    /// The CNAMEs for `ph1` and `ph2`. Unchecked until the Domain's keys
+    /// are published. A result kept before DKIM was checked has none.
+    #[serde(default = "unchecked_dkim")]
+    pub dkim: [Finding; 2],
     pub dmarc: Finding,
     pub mx: Finding,
+    /// Whether the DKIM CNAMEs are still new, so missing or wrong is not
+    /// yet a clear failure: from before the keys were published until
+    /// [`DKIM_GRACE_DAYS`] after. Not kept.
+    #[serde(skip)]
+    pub dkim_new: bool,
 }
+
+fn unchecked_dkim() -> [Finding; 2] {
+    [Finding::unknown(), Finding::unknown()]
+}
+
+/// Days after a Domain's DKIM keys are published in which a missing or
+/// wrong CNAME doesn't count towards dropping it back. Domains already past
+/// Sending-ready when DKIM joined it had none to add, so they get time to.
+pub const DKIM_GRACE_DAYS: i32 = 14;
 
 impl Findings {
     /// Nothing checked, for this reason.
@@ -171,8 +189,10 @@ impl Findings {
             gone: false,
             ownership: Finding::unknown(),
             spf: Finding::unknown(),
+            dkim: unchecked_dkim(),
             dmarc: Finding::unknown(),
             mx: Finding::unknown(),
+            dkim_new: false,
         }
     }
 
@@ -183,20 +203,30 @@ impl Findings {
             gone: true,
             ownership: Finding::missing(),
             spf: Finding::missing(),
+            dkim: [Finding::missing(), Finding::missing()],
             dmarc: Finding::missing(),
             mx: Finding::missing(),
+            dkim_new: false,
         }
     }
 
     /// The records each stage needs beyond the one before it. Ownership is
-    /// needed only to become Verified (docs/adr/0014); DKIM joins
-    /// Sending-ready once its keys exist (#13).
+    /// needed only to become Verified (docs/adr/0014).
     fn needs(&self, stage: Stage) -> Vec<&Finding> {
         match stage {
             Stage::Unverified => Vec::new(),
             Stage::Verified => vec![&self.ownership],
-            Stage::SendingReady => vec![&self.spf, &self.dmarc],
+            Stage::SendingReady => vec![&self.spf, &self.dkim[0], &self.dkim[1], &self.dmarc],
             Stage::Receiving => vec![&self.mx],
+        }
+    }
+
+    /// The records of a stage whose failure counts as a clear one: all it
+    /// needs, but DKIM's while they are new.
+    fn needs_clearly(&self, stage: Stage) -> Vec<&Finding> {
+        match stage {
+            Stage::SendingReady if self.dkim_new => vec![&self.spf, &self.dmarc],
+            _ => self.needs(stage),
         }
     }
 
@@ -233,7 +263,7 @@ impl Findings {
             || [Stage::Verified, Stage::SendingReady, Stage::Receiving]
                 .into_iter()
                 .filter(|stage| *stage > reached && *stage <= current)
-                .any(|stage| self.needs(stage).iter().any(|f| f.failed()))
+                .any(|stage| self.needs_clearly(stage).iter().any(|f| f.failed()))
     }
 }
 
@@ -264,7 +294,7 @@ fn txt_values(answer: &Answer<Record>) -> Vec<String> {
         .filter_map(|record| match record {
             // Postgres can't keep a NUL in the JSON of the latest result.
             Record::Txt(value) => Some(value.replace('\0', "")),
-            Record::Mx { .. } => None,
+            Record::Mx { .. } | Record::Cname(_) => None,
         })
         .collect()
 }
@@ -461,6 +491,32 @@ pub async fn spf(dns: &dyn RecordDns, answer: &Answer<Record>) -> Finding {
     }
 }
 
+/// A DKIM CNAME, from the records at `<selector>._domainkey.<domain>`:
+/// right when it points at `target`, where its key is published.
+pub fn dkim(answer: &Answer<Record>, target: &str) -> Finding {
+    let found: Vec<String> = answer
+        .records()
+        .iter()
+        .filter_map(|record| match record {
+            Record::Cname(host) => Some(host.clone()),
+            Record::Txt(_) | Record::Mx { .. } => None,
+        })
+        .collect();
+    if found.is_empty() {
+        return Finding::missing();
+    }
+    if found
+        .iter()
+        .any(|host| host.trim_end_matches('.').eq_ignore_ascii_case(target))
+    {
+        return Finding::right();
+    }
+    Finding::wrong(
+        found,
+        "It points somewhere else. Change it to point at the value below, where we publish this domain's key.",
+    )
+}
+
 /// Whether a DMARC record is valid: `v=DMARC1` first, and a policy.
 fn valid_dmarc(record: &str) -> bool {
     let mut tags = record.split(';').map(|tag| {
@@ -541,7 +597,7 @@ pub fn mx(answer: &Answer<Record>) -> Finding {
         .iter()
         .filter_map(|record| match record {
             Record::Mx { preference, host } => Some((*preference, host.clone())),
-            Record::Txt(_) => None,
+            Record::Txt(_) | Record::Cname(_) => None,
         })
         .collect();
     if found.is_empty() {

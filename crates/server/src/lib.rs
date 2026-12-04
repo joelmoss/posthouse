@@ -8,6 +8,7 @@ pub mod auth;
 pub mod checks;
 pub mod cleanup;
 pub mod db;
+pub mod dkim;
 pub mod http;
 pub mod jobs;
 pub mod mailbox;

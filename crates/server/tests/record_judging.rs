@@ -349,8 +349,10 @@ fn findings(ownership: Finding, spf: Finding, dmarc: Finding, mx: Finding) -> Fi
         gone: false,
         ownership,
         spf,
+        dkim: [Finding::right(), Finding::right()],
         dmarc,
         mx,
+        dkim_new: false,
     }
 }
 
@@ -386,4 +388,76 @@ fn a_stage_needs_every_record_of_the_stages_before_it() {
         no_ownership.reached(Stage::Verified, false),
         Stage::SendingReady
     );
+}
+
+// DKIM.
+
+const TARGET: &str = "ph1.0190a4e2-7c1d-7000-8000-000000000001.dkim.posthousemail.net";
+
+fn cname(targets: &[&str]) -> Answer<Record> {
+    Answer::Found(
+        targets
+            .iter()
+            .map(|target| Record::Cname((*target).to_owned()))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_dkim_cname_at_our_target_is_right_in_any_case() {
+    assert_eq!(
+        records::dkim(&cname(&[TARGET]), TARGET).status,
+        Status::Right
+    );
+    let shouted = TARGET.to_ascii_uppercase();
+    assert_eq!(
+        records::dkim(&cname(&[&shouted]), TARGET).status,
+        Status::Right
+    );
+}
+
+#[test]
+fn a_dkim_cname_elsewhere_is_wrong_and_none_is_missing() {
+    let elsewhere = records::dkim(&cname(&["selector1.example.net"]), TARGET);
+    assert_eq!(elsewhere.status, Status::Wrong);
+    assert_eq!(elsewhere.found, ["selector1.example.net"]);
+    assert!(problem(&elsewhere).contains("points somewhere else"));
+    assert_eq!(
+        records::dkim(&Answer::Empty, TARGET).status,
+        Status::Missing
+    );
+    assert_eq!(
+        records::dkim(&Answer::NoSuchName, TARGET).status,
+        Status::Missing
+    );
+}
+
+#[test]
+fn sending_ready_needs_both_dkim_cnames() {
+    let mut no_ph2 = findings(
+        Finding::right(),
+        Finding::right(),
+        Finding::right(),
+        Finding::right(),
+    );
+    no_ph2.dkim[1] = Finding::missing();
+    assert_eq!(no_ph2.reached(Stage::Unverified, true), Stage::Verified);
+    assert!(no_ph2.clearly_short(Stage::Verified, Stage::Receiving));
+}
+
+#[test]
+fn new_dkim_cnames_missing_are_not_yet_a_clear_failure() {
+    let mut new = findings(
+        Finding::right(),
+        Finding::right(),
+        Finding::right(),
+        Finding::right(),
+    );
+    new.dkim = [Finding::missing(), Finding::missing()];
+    new.dkim_new = true;
+    assert_eq!(new.reached(Stage::Receiving, true), Stage::Verified);
+    assert!(!new.clearly_short(Stage::Verified, Stage::Receiving));
+    // Other records of the stage still count.
+    new.spf = Finding::missing();
+    assert!(new.clearly_short(Stage::Verified, Stage::Receiving));
 }

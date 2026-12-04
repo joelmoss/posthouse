@@ -146,8 +146,11 @@ serve() {
   cargo run --quiet --package posthouse-server -- migrate
   echo "Serving https://$site_host (Ctrl-C to stop)"
   # The domain checks use the local stand-ins, not Spamhaus, the registries
-  # and each domain's own nameservers (docs/domain-checks.md).
+  # and each domain's own nameservers, and DKIM keys are only logged, not
+  # published through Cloudflare (docs/domain-checks.md). The master key is
+  # a fixed one, no secret, the same as MasterKey::local().
   POSTHOUSE_DBL_SERVER=127.0.0.1:5354 POSTHOUSE_RDAP=stand-in POSTHOUSE_CHECKER_DNS=127.0.0.1:5354 \
+    POSTHOUSE_DKIM_PUBLISH=log POSTHOUSE_MASTER_KEY=1:cG9zdGhvdXNlLWxvY2FsLW1hc3Rlci1rZXktMDAwMDE= \
     cargo run --quiet --package posthouse-server -- serve
 }
 

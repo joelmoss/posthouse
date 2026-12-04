@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO dkim_keys\n                 (workspace_id, domain_id, selector, public_key, private_key, nonce, master_key_version)\n             SELECT workspace_id, id, $2, $3, $4, $5, $6 FROM domains WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bytea",
+        "Bytea",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "63d03a7986e99d79e5d2cbaf6fc73bdb6a7c085100775db77513df99ba2387ab"
+}

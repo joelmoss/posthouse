@@ -108,6 +108,7 @@ async fn add_every_record(db: &PgPool, stand_ins: &StandIns, name: &str, id: Uui
     records.txt(&format!("_dmarc.{name}"), "v=DMARC1; p=none");
     records.mx(name, 10, "mx1.posthousemail.net");
     records.mx(name, 20, "mx2.posthousemail.net");
+    records.dkim_cnames(name, id);
 }
 
 async fn records_page(app: &Router, id: Uuid, session: &str) -> Page {
@@ -129,6 +130,15 @@ async fn run_check_job(db: &PgPool, stand_ins: &StandIns) {
         .execute(db)
         .await
         .unwrap();
+    let kinds = jobs::every_kind(&stand_ins.checks());
+    while let Some(ran) = jobs::run_next(db, &kinds).await.unwrap() {
+        assert!(matches!(ran, jobs::Ran::Finished(_)), "{ran:?}");
+    }
+}
+
+/// Runs the jobs due now, such as the `dkim-publish` job a Domain becoming
+/// Verified queues, and the Check that follows it.
+async fn run_due_jobs(db: &PgPool, stand_ins: &StandIns) {
     let kinds = jobs::every_kind(&stand_ins.checks());
     while let Some(ran) = jobs::run_next(db, &kinds).await.unwrap() {
         assert!(matches!(ran, jobs::Ran::Finished(_)), "{ran:?}");
@@ -272,6 +282,8 @@ async fn a_drop_shows_on_the_records_page_and_the_home_page(db: PgPool) {
     let (app, session, id) = signed_up(&db, &stand_ins).await;
     add_every_record(&db, &stand_ins, DOMAIN, id).await;
     records_page(&app, id, &session).await;
+    assert_eq!(stage(&db, id).await, "verified");
+    run_due_jobs(&db, &stand_ins).await;
     assert_eq!(stage(&db, id).await, "receiving");
 
     // Every record goes, the Ownership record too.
@@ -430,9 +442,10 @@ async fn a_stage_change_from_the_website_is_audited_as_its_session(db: PgPool) {
     check_now(&app, id, &session).await;
     let changes = changes().await;
     assert_eq!(changes.len(), 1, "{changes:?}");
+    // Verified: Sending-ready waits for the DKIM keys this queues.
     assert_eq!(
         changes[0]["after"],
-        serde_json::json!({ "stage": "receiving" })
+        serde_json::json!({ "stage": "verified" })
     );
     assert!(
         changes[0]["actor"]
@@ -449,6 +462,8 @@ async fn only_background_checks_drop_a_domain(db: PgPool) {
     let (app, session, id) = signed_up(&db, &stand_ins).await;
     add_every_record(&db, &stand_ins, DOMAIN, id).await;
     records_page(&app, id, &session).await;
+    assert_eq!(stage(&db, id).await, "verified");
+    run_due_jobs(&db, &stand_ins).await;
     assert_eq!(stage(&db, id).await, "receiving");
 
     // A page left open re-checks often: its Checks see the record gone,
@@ -522,6 +537,72 @@ async fn a_stage_change_from_the_website_brings_the_next_background_check_forwar
     add_every_record(&db, &stand_ins, DOMAIN, id).await;
     allow_another_check(&db, id).await;
     check_now(&app, id, &session).await;
-    assert_eq!(stage(&db, id).await, "receiving");
+    assert_eq!(stage(&db, id).await, "verified");
     assert_eq!(next_check_in_minutes(&db, id).await, Some(60));
+}
+
+/// The states a card shows for each of its records, such as DKIM's two
+/// CNAMEs: right, missing, wrong, unknown or waiting.
+fn entry_states(page: &Page, key: &str) -> Vec<String> {
+    let marker = format!("aria-labelledby=\"{key}-title\"");
+    let at = page.text.find(&marker).expect("the card");
+    let card = &page.text[at..];
+    let card = &card[..card.find("</article>").expect("the card's end")];
+    card.split("data-entry-state=\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap().to_owned())
+        .collect()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn each_dkim_cname_shows_found_missing_or_what_is_wrong(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let (app, session, id) = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    // Until the keys exist, the values wait.
+    let page = records_page(&app, id, &session).await;
+    assert_eq!(card(&page, "dkim"), "waiting");
+    assert!(!shown(&page).contains(".dkim.posthousemail.net"));
+
+    // `ph1` right, `ph2` pointing elsewhere.
+    run_due_jobs(&db, &stand_ins).await;
+    stand_ins
+        .records
+        .remove("ph2._domainkey.example.com", Kind::Cname);
+    stand_ins
+        .records
+        .cname("ph2._domainkey.example.com", "selector2.example.net");
+    allow_another_check(&db, id).await;
+    let page = records_page(&app, id, &session).await;
+    let text = shown(&page);
+    assert_eq!(entry_states(&page, "dkim"), ["right", "wrong"]);
+    assert_eq!(card(&page, "dkim"), "wrong");
+    for selector in ["ph1", "ph2"] {
+        assert!(
+            text.contains(&format!("{selector}._domainkey.example.com")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{selector}.{id}.dkim.posthousemail.net")),
+            "{text}"
+        );
+    }
+    assert!(text.contains("selector2.example.net"), "{text}");
+    assert!(text.contains("points somewhere else"), "{text}");
+
+    // `ph2` gone.
+    stand_ins
+        .records
+        .remove("ph2._domainkey.example.com", Kind::Cname);
+    allow_another_check(&db, id).await;
+    let page = records_page(&app, id, &session).await;
+    assert_eq!(entry_states(&page, "dkim"), ["right", "missing"]);
+    assert_eq!(card(&page, "dkim"), "missing");
+
+    // Both right.
+    stand_ins.records.dkim_cnames(DOMAIN, id);
+    allow_another_check(&db, id).await;
+    let page = records_page(&app, id, &session).await;
+    assert_eq!(entry_states(&page, "dkim"), ["right", "right"]);
+    assert_eq!(card(&page, "dkim"), "right");
 }

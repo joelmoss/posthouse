@@ -1,14 +1,37 @@
 //! The server's settings, read from its environment.
 
-use posthouse_server::state::{DblSource, RdapSource, Settings};
+use posthouse_server::state::{DblSource, DkimPublishing, RdapSource, Settings};
 use std::collections::HashMap;
 
-fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
+/// A master key: version 3, and 32 bytes.
+const MASTER_KEY: &str = "3:c2VjcmV0LW1hc3Rlci1rZXktZm9yLXRlc3RzLTAwMDA=";
+
+/// The settings from exactly these variables.
+fn exactly(vars: &[(&str, &str)]) -> Result<Settings, String> {
     let vars: HashMap<String, String> = vars
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect();
     Settings::from_vars(|name| vars.get(name).cloned()).map_err(|error| error.to_string())
+}
+
+/// The settings from these variables, and production's DKIM ones unless
+/// they name their own.
+fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
+    let dkim = [
+        ("POSTHOUSE_MASTER_KEY", MASTER_KEY),
+        ("POSTHOUSE_CLOUDFLARE_TOKEN", "cf-token-123"),
+        ("POSTHOUSE_CLOUDFLARE_ZONE_ID", "zone123"),
+    ];
+    let names_dkim = vars.iter().any(|(name, _)| {
+        name.starts_with("POSTHOUSE_CLOUDFLARE") || *name == "POSTHOUSE_DKIM_PUBLISH"
+    });
+    let mut all: Vec<(&str, &str)> = dkim
+        .into_iter()
+        .filter(|(name, _)| !names_dkim || *name == "POSTHOUSE_MASTER_KEY")
+        .collect();
+    all.extend_from_slice(vars);
+    exactly(&all)
 }
 
 #[test]
@@ -60,4 +83,70 @@ fn a_dqs_key_and_a_local_blocklist_together_are_refused() {
 fn the_dqs_key_never_shows_in_debug_output() {
     let settings = settings(&[("POSTHOUSE_DQS_KEY", "abc123")]).unwrap();
     assert!(!format!("{settings:?}").contains("abc123"));
+}
+
+#[test]
+fn production_publishes_dkim_keys_through_cloudflare() {
+    let settings = settings(&[("POSTHOUSE_DQS_KEY", "abc123")]).unwrap();
+    assert_eq!(
+        settings.dkim,
+        DkimPublishing::Cloudflare {
+            token: "cf-token-123".into(),
+            zone_id: "zone123".into()
+        }
+    );
+    assert_eq!(settings.master_key.version(), 3);
+}
+
+#[test]
+fn without_a_master_key_the_server_refuses_to_start() {
+    let error = exactly(&[
+        ("POSTHOUSE_DQS_KEY", "abc123"),
+        ("POSTHOUSE_DKIM_PUBLISH", "log"),
+    ])
+    .unwrap_err();
+    assert!(error.contains("POSTHOUSE_MASTER_KEY is not set"), "{error}");
+    for wrong in [
+        "c2VjcmV0",
+        "0:c2VjcmV0LW1hc3Rlci1rZXktZm9yLXRlc3RzLTAwMDA=",
+        "1:c2hvcnQ=",
+    ] {
+        let error =
+            settings(&[("POSTHOUSE_DQS_KEY", "k"), ("POSTHOUSE_MASTER_KEY", wrong)]).unwrap_err();
+        assert!(error.contains("POSTHOUSE_MASTER_KEY"), "{error}");
+    }
+}
+
+#[test]
+fn dkim_keys_need_cloudflare_or_the_log_but_not_both() {
+    let error = settings(&[
+        ("POSTHOUSE_DQS_KEY", "k"),
+        ("POSTHOUSE_CLOUDFLARE_TOKEN", "cf-token-123"),
+    ])
+    .unwrap_err();
+    assert!(error.contains("POSTHOUSE_CLOUDFLARE_ZONE_ID"), "{error}");
+    let local = settings(&[
+        ("POSTHOUSE_DQS_KEY", "k"),
+        ("POSTHOUSE_DKIM_PUBLISH", "log"),
+    ])
+    .unwrap();
+    assert_eq!(local.dkim, DkimPublishing::Log);
+    let error = settings(&[
+        ("POSTHOUSE_DQS_KEY", "k"),
+        ("POSTHOUSE_DKIM_PUBLISH", "log"),
+        ("POSTHOUSE_CLOUDFLARE_TOKEN", "cf-token-123"),
+    ])
+    .unwrap_err();
+    assert!(error.contains("Both"), "{error}");
+}
+
+#[test]
+fn the_master_key_and_cloudflare_token_never_show_in_debug_output() {
+    let shown = format!(
+        "{:?}",
+        settings(&[("POSTHOUSE_DQS_KEY", "abc123")]).unwrap()
+    );
+    assert!(!shown.contains("cf-token-123"), "{shown}");
+    assert!(!shown.contains("c2VjcmV0"), "{shown}");
+    assert!(shown.contains("version: 3"), "{shown}");
 }

@@ -665,3 +665,131 @@ async fn a_session_ended_twice_is_recorded_once(db: PgPool) {
     }
     assert_eq!(events(&db, "sign_out").await.len(), 1);
 }
+
+/// Every secret column of an audited table, which its trigger lists as
+/// secret, so an entry only ever says it changed.
+const SECRET: &[(&str, &str)] = &[
+    ("users", "password_hash"),
+    ("passkeys", "credential"),
+    ("dkim_keys", "private_key"),
+];
+
+/// Columns of audited tables whose names sound secret but aren't, and why.
+const NOT_SECRET: &[(&str, &str, &str)] = &[
+    (
+        "domains",
+        "ownership_token",
+        "published in the Domain's own DNS",
+    ),
+    (
+        "passkeys",
+        "credential_id",
+        "a passkey's ID, which the browser gives any site that asks",
+    ),
+    ("dkim_keys", "public_key", "published in DNS"),
+    (
+        "dkim_keys",
+        "master_key_version",
+        "names a master key without being one",
+    ),
+];
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn every_column_that_sounds_secret_is_listed_as_secret_or_not(db: PgPool) {
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.relname::text, a.attname::text
+         FROM pg_class c
+         JOIN pg_trigger t ON t.tgrelid = c.oid AND t.tgname = 'audit'
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+         WHERE a.attname ~ '(hash|secret|private|credential|token|key|password)'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    for (table, column) in &columns {
+        let listed = SECRET.contains(&(table.as_str(), column.as_str()))
+            || NOT_SECRET
+                .iter()
+                .any(|(t, c, _)| (*t, *c) == (table.as_str(), column.as_str()));
+        assert!(
+            listed,
+            "{table}.{column} sounds secret: list it in SECRET, and in its audit trigger, or in NOT_SECRET with why"
+        );
+    }
+    for (table, column) in SECRET {
+        assert!(
+            columns.contains(&(table.to_string(), column.to_string())),
+            "{table}.{column} is listed as secret but isn't a column of an audited table"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn known_secret_columns_reach_entries_only_as_secret(db: PgPool) {
+    use common::checks::StandIns;
+    use posthouse_server::jobs;
+
+    // A User with a password, a passkey and a Verified Domain with keys.
+    let stand_ins = StandIns::default();
+    stand_ins.records.zone("example.com");
+    let app = app_checked(db.clone(), &stand_ins);
+    let session = sign_up(&app, "joel@example.com", PASSWORD).await;
+    let begun = post_script(&app, "/passkeys/begin", json!({}), Some(&session)).await;
+    let begun = begun.json();
+    let credential = answer_registration(&mut SoftPasskey::new(true), &begun["public_key"]);
+    let added = post_script(
+        &app,
+        "/passkeys/finish",
+        json!({ "challenge_id": begun["challenge_id"], "credential": credential }),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::NO_CONTENT, "{}", added.text);
+    let token: String = sqlx::query_scalar("SELECT ownership_token FROM domains")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    stand_ins.records.txt(
+        "_posthouse.example.com",
+        &format!("posthouse-verification={token}"),
+    );
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'domain-check'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let kinds = jobs::every_kind(&stand_ins.checks());
+    while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
+
+    // Each changed by hand too, so an update shows it before and after,
+    // except where the column is also bookkeeping, as a passkey's is.
+    let mut conn = setup(&db).await;
+    for (table, column) in SECRET {
+        // Only ever the fixed names above.
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET {column} = {column} || {column}"
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+
+    for (table, column) in SECRET {
+        let values: Vec<Value> = sqlx::query_scalar(
+            "SELECT side -> $2 FROM audit_entries e,
+                    LATERAL (VALUES (e.before), (e.after)) AS sides(side)
+             WHERE e.table_name = $1 AND side ? $2",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert!(
+            !values.is_empty(),
+            "{table}.{column} reached no entry, so this test can't vouch for it"
+        );
+        for value in values {
+            assert_eq!(value, json!("[secret]"), "{table}.{column}");
+        }
+    }
+}

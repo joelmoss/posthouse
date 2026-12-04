@@ -22,6 +22,7 @@ use crate::checks::checker::{self, Applied, By};
 use crate::checks::records::{
     self, DMARC_RECORD, Finding, Findings, MX_HOSTS, SPF_RECORD, Stage, Status,
 };
+use crate::dkim;
 use crate::state::AppState;
 
 /// How old a result may be and still be shown on loading the page.
@@ -42,6 +43,8 @@ struct Domain {
     dropped: Option<(Stage, String)>,
     taken: bool,
     listed: Option<String>,
+    /// Whether its DKIM keys are published.
+    dkim_keys: bool,
 }
 
 fn not_found() -> PageError {
@@ -62,7 +65,8 @@ async fn domain(state: &AppState, user_id: Uuid, id: &str) -> Result<Domain, Pag
                   ) AS "taken!",
                   (SELECT r.details ->> 'name' FROM domain_reviews r
                    WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'
-                   ORDER BY r.raised_at LIMIT 1) AS listed
+                   ORDER BY r.raised_at LIMIT 1) AS listed,
+                  EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id) AS "dkim_keys!"
            FROM domains d
            JOIN workspace_members m ON m.workspace_id = d.workspace_id
            WHERE d.id = $1 AND m.user_id = $2"#,
@@ -95,6 +99,7 @@ async fn domain(state: &AppState, user_id: Uuid, id: &str) -> Result<Domain, Pag
         dropped,
         taken: row.taken,
         listed: row.listed,
+        dkim_keys: row.dkim_keys,
     })
 }
 
@@ -246,6 +251,19 @@ struct Entry {
     value: String,
     /// The value isn't ready to add yet.
     waiting: bool,
+    /// What the latest Check found of this record, in a card of several
+    /// records checked one by one, such as DKIM's two CNAMEs.
+    state: Option<CardState>,
+}
+
+impl Entry {
+    fn label(&self) -> &'static str {
+        self.state.map_or("", CardState::label)
+    }
+
+    fn class(&self) -> &'static str {
+        self.state.map_or("", CardState::class)
+    }
 }
 
 /// One record's card.
@@ -368,6 +386,7 @@ fn entry(kind: &'static str, host: &str, value: &str) -> Entry {
         host: host.to_owned(),
         value: value.to_owned(),
         waiting: false,
+        state: None,
     }
 }
 
@@ -434,33 +453,7 @@ fn section(domain: &Domain, too_soon: bool) -> Result<String, PageError> {
         spf_finding,
     );
 
-    let dkim = Card {
-        key: "dkim",
-        title: "DKIM",
-        why: "Two records that let receivers check our signature on the mail we send for you."
-            .into(),
-        flag: None,
-        state: CardState::Waiting,
-        entries: ["ph1", "ph2"]
-            .into_iter()
-            .map(|key| Entry {
-                kind: "CNAME",
-                host: format!("{key}._domainkey.{name}"),
-                // DKIM keys come with #13: until then a verified Domain
-                // waits for them too.
-                value: if verified {
-                    "Being prepared. It will show here, and doesn't hold anything up meanwhile."
-                } else {
-                    "Available once the domain is verified"
-                }
-                .into(),
-                waiting: true,
-            })
-            .collect(),
-        problem: None,
-        found: Vec::new(),
-        note: None,
-    };
+    let dkim = dkim_card(domain);
 
     let dmarc_finding = f.map(|f| &f.dmarc);
     let mut dmarc = Card::from(
@@ -518,8 +511,9 @@ fn section(domain: &Domain, too_soon: bool) -> Result<String, PageError> {
         .filter(|card| card.state == CardState::Waiting)
         .count();
     // An Unverified Domain whose records are all found may still be waiting
-    // for the blocklist, so it is re-checked until it is Verified.
-    let all_right = right + waiting == cards.len() && domain.stage >= Stage::Verified;
+    // for the blocklist, so it is re-checked until it is Verified, and a
+    // Verified one waiting for its DKIM keys until they show.
+    let all_right = right == cards.len() && domain.stage >= Stage::Verified;
     let summary = format!("{right} of {} records found", cards.len() - waiting);
     let unreachable = f.and_then(|f| {
         if f.gone {
@@ -539,6 +533,85 @@ fn section(domain: &Domain, too_soon: bool) -> Result<String, PageError> {
     }
     .render()
     .map_err(PageError::internal)
+}
+
+/// The DKIM card: a CNAME for each key, each with what the latest Check
+/// found of it once the keys are published.
+fn dkim_card(domain: &Domain) -> Card {
+    let name = &domain.name;
+    let findings = domain
+        .findings
+        .as_ref()
+        .filter(|_| domain.dkim_keys)
+        .map(|f| &f.dkim);
+    let entries: Vec<Entry> = dkim::SELECTORS
+        .into_iter()
+        .enumerate()
+        .map(|(i, selector)| {
+            let host = dkim::cname(selector, name);
+            if !domain.dkim_keys {
+                return Entry {
+                    kind: "CNAME",
+                    host,
+                    value: if domain.stage >= Stage::Verified {
+                        "Being prepared. It will show here in a moment."
+                    } else {
+                        "Available once the domain is verified"
+                    }
+                    .into(),
+                    waiting: true,
+                    state: None,
+                };
+            }
+            Entry {
+                state: Some(findings.map_or(CardState::Unknown, |f| CardState::of(f[i].status))),
+                ..entry("CNAME", &host, &dkim::target(selector, domain.id))
+            }
+        })
+        .collect();
+    let states: Vec<CardState> = entries.iter().filter_map(|entry| entry.state).collect();
+    let state = if states.is_empty() {
+        CardState::Waiting
+    } else if states.iter().all(|state| *state == CardState::Right) {
+        CardState::Right
+    } else if states.contains(&CardState::Wrong) {
+        CardState::Wrong
+    } else if states.contains(&CardState::Missing) {
+        CardState::Missing
+    } else {
+        CardState::Unknown
+    };
+    // What is wrong with each CNAME that is, named by its host.
+    let wrong: Vec<(&Entry, &Finding)> = findings
+        .map(|f| {
+            entries
+                .iter()
+                .zip(f.iter())
+                .filter(|(_, f)| f.status == Status::Wrong)
+                .collect()
+        })
+        .unwrap_or_default();
+    let found = wrong
+        .iter()
+        .flat_map(|(entry, f)| {
+            f.found
+                .iter()
+                .map(move |target| format!("{} points to {target}", entry.host))
+        })
+        .collect();
+    let problem = wrong.first().and_then(|(_, f)| f.problem.clone());
+    Card {
+        key: "dkim",
+        title: "DKIM",
+        why: "Two records that let receivers check our signature on the mail we send for you. Both are needed: the second is the key we move to next."
+            .into(),
+        flag: None,
+        state,
+        entries,
+        problem,
+        found,
+        note: None,
+    }
 }
 
 impl Domain {
