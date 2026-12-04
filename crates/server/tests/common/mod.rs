@@ -34,7 +34,9 @@ pub fn app(db: PgPool) -> Router {
 /// clean.
 pub fn app_with(db: PgPool, settings: Settings, peer: SocketAddr) -> Router {
     let mut state = AppState::new(db, settings).expect("valid settings");
-    state.checks = checks::StandIns::default().checks();
+    let stand_ins = checks::StandIns::default();
+    state.checks = stand_ins.checks();
+    state.storage = stand_ins.storage();
     router(state).layer(MockConnectInfo(peer))
 }
 
@@ -42,13 +44,16 @@ pub fn app_with(db: PgPool, settings: Settings, peer: SocketAddr) -> Router {
 pub fn app_checked(db: PgPool, stand_ins: &checks::StandIns) -> Router {
     let mut state = AppState::new(db, Settings::default()).expect("valid settings");
     state.checks = stand_ins.checks();
+    state.storage = stand_ins.storage();
     router(state).layer(MockConnectInfo(SocketAddr::from(CALLER)))
 }
 
 /// The app for a state a test also uses directly, its domain checks
 /// answered by stand-ins that find every name clean.
 pub fn app_for(mut state: AppState) -> Router {
-    state.checks = checks::StandIns::default().checks();
+    let stand_ins = checks::StandIns::default();
+    state.checks = stand_ins.checks();
+    state.storage = stand_ins.storage();
     router(state).layer(MockConnectInfo(SocketAddr::from(CALLER)))
 }
 

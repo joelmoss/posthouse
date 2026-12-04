@@ -15,8 +15,20 @@ fn exactly(vars: &[(&str, &str)]) -> Result<Settings, String> {
     Settings::from_vars(|name| vars.get(name).cloned()).map_err(|error| error.to_string())
 }
 
-/// The settings from these variables, and production's DKIM ones unless
-/// they name their own.
+/// Production's object storage settings.
+const S3: [(&str, &str); 5] = [
+    (
+        "POSTHOUSE_S3_ENDPOINT",
+        "https://fsn1.your-objectstorage.com",
+    ),
+    ("POSTHOUSE_S3_REGION", "fsn1"),
+    ("POSTHOUSE_S3_BUCKET", "posthouse-mail"),
+    ("POSTHOUSE_S3_ACCESS_KEY", "s3-access-123"),
+    ("POSTHOUSE_S3_SECRET_KEY", "s3-secret-456"),
+];
+
+/// The settings from these variables, and production's DKIM and object
+/// storage ones unless they name their own.
 fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
     let dkim = [
         ("POSTHOUSE_MASTER_KEY", MASTER_KEY),
@@ -30,6 +42,12 @@ fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
         .into_iter()
         .filter(|(name, _)| !names_dkim || *name == "POSTHOUSE_MASTER_KEY")
         .collect();
+    if !vars
+        .iter()
+        .any(|(name, _)| name.starts_with("POSTHOUSE_S3_"))
+    {
+        all.extend_from_slice(&S3);
+    }
     all.extend_from_slice(vars);
     exactly(&all)
 }
@@ -96,6 +114,35 @@ fn production_publishes_dkim_keys_through_cloudflare() {
         }
     );
     assert_eq!(settings.master_key.version(), 3);
+}
+
+#[test]
+fn production_stores_mail_in_its_object_storage_and_never_shows_the_secret() {
+    let settings = settings(&[("POSTHOUSE_DQS_KEY", "abc123")]).unwrap();
+    assert_eq!(settings.s3.endpoint, "https://fsn1.your-objectstorage.com");
+    assert_eq!(settings.s3.region, "fsn1");
+    assert_eq!(settings.s3.bucket, "posthouse-mail");
+    assert_eq!(settings.s3.access_key, "s3-access-123");
+    assert_eq!(settings.s3.secret_key, "s3-secret-456");
+    assert!(!format!("{settings:?}").contains("s3-secret-456"));
+}
+
+#[test]
+fn without_all_of_its_object_storage_settings_the_server_refuses_to_start() {
+    for (missing, _) in S3 {
+        let mut vars: Vec<(&str, &str)> = S3
+            .into_iter()
+            .filter(|(name, _)| *name != missing)
+            .collect();
+        vars.push(("POSTHOUSE_DQS_KEY", "abc123"));
+        let error = settings(&vars).unwrap_err();
+        assert!(error.contains(missing), "{error}");
+    }
+    let mut vars = S3.to_vec();
+    vars[0] = ("POSTHOUSE_S3_ENDPOINT", "fsn1");
+    vars.push(("POSTHOUSE_DQS_KEY", "abc123"));
+    let error = settings(&vars).unwrap_err();
+    assert!(error.contains("POSTHOUSE_S3_ENDPOINT"), "{error}");
 }
 
 #[test]

@@ -23,8 +23,8 @@ use crate::state::AppState;
 const PAGE_SIZE: usize = 500;
 
 /// A Mailbox the signed-in User can open.
-struct OpenMailbox {
-    id: Uuid,
+pub(crate) struct OpenMailbox {
+    pub(crate) id: Uuid,
     version: i64,
     /// The highest version of any deletion marker cleaned out.
     pruned_through: i64,
@@ -33,7 +33,7 @@ struct OpenMailbox {
 /// Opens the Mailbox the path names, if the User can. One they can't, one
 /// that doesn't exist and an ID that isn't one all answer `not-found`, so the
 /// answer never says which Mailboxes exist.
-async fn open(
+pub(crate) async fn open(
     conn: &mut PgConnection,
     signed_in: &SignedIn,
     mailbox_id: &str,

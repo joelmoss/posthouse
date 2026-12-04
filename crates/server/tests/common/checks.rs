@@ -1,7 +1,8 @@
 //! In-memory stand-ins for DNS and RDAP, so no test reaches the network.
 //! Every name is clean on the blocklist, and registered long ago, until a
 //! test says otherwise. No domain has nameservers, until a test gives it
-//! some with [`MemoryRecords::zone`]. DKIM keys are published to memory.
+//! some with [`MemoryRecords::zone`]. DKIM keys are published to memory,
+//! and stored mail is kept there.
 
 use futures_util::future::BoxFuture;
 use posthouse_server::checks::Checks;
@@ -9,6 +10,8 @@ use posthouse_server::checks::checker::Nameservers;
 use posthouse_server::checks::dns::{Answer as Found, Dns, DnsFailed, Kind, Record, RecordDns};
 use posthouse_server::checks::rdap::{Rdap, RdapFailed, Registration};
 use posthouse_server::dkim::{self, MasterKey, PublishFailed, Publisher};
+use posthouse_server::storage::Storage;
+use posthouse_server::storage::blobs::Memory;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -288,9 +291,18 @@ pub struct StandIns {
     pub rdap: Arc<MemoryRdap>,
     pub records: Arc<MemoryRecords>,
     pub publisher: Arc<MemoryPublisher>,
+    pub blobs: Arc<Memory>,
 }
 
 impl StandIns {
+    /// Stored mail, kept in [`StandIns::blobs`].
+    pub fn storage(&self) -> Storage {
+        Storage {
+            blobs: self.blobs.clone(),
+            master_key: self.master_key(),
+        }
+    }
+
     pub fn checks(&self) -> Checks {
         Checks {
             dns: self.dns.clone(),

@@ -5,6 +5,8 @@ use crate::checks::checker::Nameservers;
 use crate::checks::{Checks, dns, rdap};
 use crate::dkim::cloudflare::{self, Cloudflare};
 use crate::dkim::{Dkim, MasterKey};
+use crate::storage::Storage;
+use crate::storage::blobs::{S3, S3Settings};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -79,9 +81,11 @@ pub struct Settings {
     /// A DNS server every Check of a Domain's records asks, in place of the
     /// domain's own nameservers, such as the local stack's CoreDNS.
     pub checker_dns: Option<SocketAddr>,
-    /// What DKIM private keys are encrypted with.
+    /// What DKIM private keys and Workspace keys are encrypted with.
     pub master_key: MasterKey,
     pub dkim: DkimPublishing,
+    /// Where stored mail lives.
+    pub s3: S3Settings,
 }
 
 impl Default for Settings {
@@ -96,6 +100,7 @@ impl Default for Settings {
             checker_dns: Some(SocketAddr::from(([127, 0, 0, 1], 5354))),
             master_key: MasterKey::local(),
             dkim: DkimPublishing::Log,
+            s3: S3Settings::local(),
         }
     }
 }
@@ -117,6 +122,10 @@ impl Settings {
     /// through Cloudflare, with `POSTHOUSE_CLOUDFLARE_TOKEN` and
     /// `POSTHOUSE_CLOUDFLARE_ZONE_ID`, unless `POSTHOUSE_DKIM_PUBLISH` is
     /// `log`, the local stack's.
+    ///
+    /// Nor does object storage: stored mail needs `POSTHOUSE_S3_ENDPOINT`,
+    /// `POSTHOUSE_S3_REGION`, `POSTHOUSE_S3_BUCKET`,
+    /// `POSTHOUSE_S3_ACCESS_KEY` and `POSTHOUSE_S3_SECRET_KEY`.
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -153,16 +162,18 @@ impl Settings {
         let master_key = match var("POSTHOUSE_MASTER_KEY") {
             Some(value) => MasterKey::parse(&value)?,
             None => {
-                return Err("POSTHOUSE_MASTER_KEY is not set, so DKIM keys can't be encrypted. Set it to <version>:<base64 of 32 random bytes>.".into());
+                return Err("POSTHOUSE_MASTER_KEY is not set, so DKIM and Workspace keys can't be encrypted. Set it to <version>:<base64 of 32 random bytes>.".into());
             }
         };
         let dkim = dkim_publishing(&var)?;
+        let s3 = s3(&var)?;
         let mut settings = Self {
             dbl,
             rdap,
             checker_dns,
             master_key,
             dkim,
+            s3,
             ..Self::default()
         };
         match var("POSTHOUSE_RP_ID") {
@@ -212,6 +223,42 @@ fn dkim_publishing(
     }
 }
 
+/// Where stored mail lives: every one of the object storage's settings is
+/// needed.
+fn s3(var: &impl Fn(&str) -> Option<String>) -> Result<S3Settings, Box<dyn std::error::Error>> {
+    let names = [
+        "POSTHOUSE_S3_ENDPOINT",
+        "POSTHOUSE_S3_REGION",
+        "POSTHOUSE_S3_BUCKET",
+        "POSTHOUSE_S3_ACCESS_KEY",
+        "POSTHOUSE_S3_SECRET_KEY",
+    ];
+    let values: Vec<String> = names
+        .iter()
+        .map(|name| {
+            var(name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            format!(
+                "Object storage isn't set up, so mail can't be stored. Set all of {}.",
+                names.join(", ")
+            )
+        })?;
+    let [endpoint, region, bucket, access_key, secret_key] =
+        <[String; 5]>::try_from(values).expect("five settings");
+    Url::parse(&endpoint).map_err(|_| format!("POSTHOUSE_S3_ENDPOINT is {endpoint:?}: give a URL, such as https://fsn1.your-objectstorage.com"))?;
+    Ok(S3Settings {
+        endpoint,
+        region,
+        bucket,
+        access_key,
+        secret_key,
+    })
+}
+
 /// A setting's DNS server address, such as `127.0.0.1:5354`.
 fn address(variable: &str, value: &str) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     value.parse().map_err(|_| {
@@ -233,6 +280,8 @@ pub struct AppState {
     pub website_origin: Arc<str>,
     /// What the domain checks look things up through.
     pub checks: Checks,
+    /// Stored mail.
+    pub storage: Storage,
 }
 
 impl AppState {
@@ -251,6 +300,10 @@ impl AppState {
             webauthn: Arc::new(webauthn),
             limiter: Arc::new(Limiter::new(settings.limits)),
             website_origin: settings.origin.origin().ascii_serialization().into(),
+            storage: Storage {
+                blobs: Arc::new(S3::new(&settings.s3)?),
+                master_key: settings.master_key.clone(),
+            },
             checks,
         })
     }

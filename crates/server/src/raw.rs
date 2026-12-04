@@ -1,0 +1,335 @@
+//! Downloading raw messages and their attachments
+//! (docs/specs/sync-protocol.md, section 7): `GET …/raw/{hash}` and
+//! `GET …/raw/{hash}/parts/{part}`, both with `Range` requests.
+//!
+//! Each answers only for a hash a Message in the Mailbox holds. Any other,
+//! even one another Mailbox holds, is `not-found`, so the answer never says
+//! what is stored elsewhere.
+
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::http::header::{self, HeaderMap, HeaderValue};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::auth::guard::SignedIn;
+use crate::problem::Problem;
+use crate::state::AppState;
+use crate::storage::sealed::CHUNK;
+use crate::storage::{self, Hash, Storage, Stored};
+
+/// How much of a message a download decrypts at a time: 16 chunks, 1 MiB.
+const BATCH: u64 = 16 * CHUNK;
+
+/// `GET /v1/mailboxes/{mailbox_id}/raw/{hash}`: the raw message, as
+/// `message/rfc822`, read and decrypted a batch at a time.
+pub async fn message(
+    State(state): State<AppState>,
+    signed_in: SignedIn,
+    Path((mailbox_id, hash)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    let (hash, stored) = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let tag = etag(&storage::hex(&hash));
+    let len = stored.len();
+    let (status, range) = match requested(&headers, len, &tag) {
+        Requested::Whole => (StatusCode::OK, 0..len),
+        Requested::Part(range) => (StatusCode::PARTIAL_CONTENT, range),
+        Requested::Unsatisfiable => return Ok(unsatisfiable(len)),
+    };
+    let body = stream(state.storage.clone(), Arc::new(stored), range.clone());
+    let mut response = (status, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("message/rfc822"),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from(range.end - range.start),
+    );
+    downloaded(headers, &tag, status, &range, len);
+    Ok(response)
+}
+
+/// `GET /v1/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}`: one part of
+/// the message, decoded, with its own `Content-Type`.
+///
+/// Finding a part means parsing the whole message, so this reads and
+/// decrypts all of it, unlike a download of the message itself.
+pub async fn part(
+    State(state): State<AppState>,
+    signed_in: SignedIn,
+    Path((mailbox_id, hash, number)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    let (hash, stored) = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let raw = state
+        .storage
+        .read(&stored, 0..stored.len())
+        .await
+        .map_err(Problem::internal)?;
+    let decoded = tokio::task::spawn_blocking(move || posthouse_mime::decode_part(&raw, &number))
+        .await
+        .map_err(Problem::internal)?;
+    let Some(decoded) = decoded else {
+        return Err(Problem::not_found());
+    };
+    let content_type = match &decoded.charset {
+        Some(charset) => format!("{}; charset={charset}", decoded.content_type),
+        None => decoded.content_type.clone(),
+    };
+    let content_type = HeaderValue::from_str(&content_type)
+        .unwrap_or(HeaderValue::from_static("application/octet-stream"));
+    let tag = etag(&format!("{}/{}", storage::hex(&hash), part_tag(&decoded)));
+    let body = Bytes::from(decoded.body);
+    let len = body.len() as u64;
+    let (status, range) = match requested(&headers, len, &tag) {
+        Requested::Whole => (StatusCode::OK, 0..len),
+        Requested::Part(range) => (StatusCode::PARTIAL_CONTENT, range),
+        Requested::Unsatisfiable => return Ok(unsatisfiable(len)),
+    };
+    let body = body.slice(range.start as usize..range.end as usize);
+    let mut response = (status, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type);
+    downloaded(headers, &tag, status, &range, len);
+    Ok(response)
+}
+
+/// What a part's ETag adds to its message's hash: the part's own hash, so
+/// a tag never names two different bodies.
+fn part_tag(decoded: &posthouse_mime::DecodedPart) -> String {
+    storage::hex(&storage::hash(&decoded.body)[..8])
+}
+
+/// The stored message the path names, if a Message in the Mailbox holds
+/// it. Everything else is `not-found`: a Mailbox the User can't open, a
+/// hash that isn't one, and a hash held only by other Mailboxes.
+async fn find(
+    state: &AppState,
+    signed_in: &SignedIn,
+    mailbox_id: &str,
+    hash: &str,
+) -> Result<(Hash, Stored), Problem> {
+    let hash = storage::parse_hash(hash).ok_or_else(Problem::not_found)?;
+    let mut conn = state.db.acquire().await?;
+    let mailbox = crate::sync::open(&mut conn, signed_in, mailbox_id).await?;
+    let workspace_id = sqlx::query_scalar!(
+        "SELECT m.workspace_id FROM mailboxes m
+         WHERE m.id = $1
+           AND EXISTS (SELECT 1 FROM messages WHERE mailbox_id = m.id AND raw_hash = $2)",
+        mailbox.id,
+        &hash[..]
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(Problem::not_found)?;
+    let key = state
+        .storage
+        .key(&mut conn, workspace_id)
+        .await
+        .map_err(Problem::internal)?
+        .ok_or_else(|| {
+            Problem::internal(format!(
+                "Workspace {workspace_id} holds mail but has no key"
+            ))
+        })?;
+    drop(conn);
+    let stored = state
+        .storage
+        .find(&key, &hash)
+        .await
+        .map_err(Problem::internal)?
+        .ok_or_else(|| {
+            Problem::internal(format!(
+                "Workspace {workspace_id} has a Message whose raw message isn't stored"
+            ))
+        })?;
+    Ok((hash, stored))
+}
+
+/// The body of a download: `range` of the message, read and decrypted a
+/// batch of chunks at a time, so memory stays small whatever its size.
+fn stream(storage: Storage, stored: Arc<Stored>, range: Range<u64>) -> Body {
+    let batches = futures_util::stream::try_unfold(range.start, move |at| {
+        let storage = storage.clone();
+        let stored = stored.clone();
+        let end = range.end.min(at - at % CHUNK + BATCH);
+        async move {
+            if at >= range.end {
+                return Ok(None);
+            }
+            let bytes = storage.read(&stored, at..end).await?;
+            Ok::<_, crate::jobs::Error>(Some((Bytes::from(bytes), end)))
+        }
+    });
+    Body::from_stream(batches)
+}
+
+fn etag(tag: &str) -> String {
+    format!("\"{tag}\"")
+}
+
+/// What a request's `Range` asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Requested {
+    /// The whole body: no `Range`, one this doesn't read, several ranges,
+    /// or an `If-Range` that doesn't match.
+    Whole,
+    Part(Range<u64>),
+    /// A range that starts past the end.
+    Unsatisfiable,
+}
+
+/// What `headers` ask for of a body `len` bytes long, tagged `tag`. One
+/// range of bytes is served (RFC 9110, section 14); several are served as
+/// the whole body, as are ranges that can't be read.
+fn requested(headers: &HeaderMap, len: u64, tag: &str) -> Requested {
+    let Some(range) = headers.get(header::RANGE) else {
+        return Requested::Whole;
+    };
+    if let Some(if_range) = headers.get(header::IF_RANGE)
+        && if_range.as_bytes() != tag.as_bytes()
+    {
+        return Requested::Whole;
+    }
+    let Some((unit, set)) = range.to_str().ok().and_then(|range| range.split_once('=')) else {
+        return Requested::Whole;
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") || set.contains(',') {
+        return Requested::Whole;
+    }
+    let Some((first, last)) = set.trim().split_once('-') else {
+        return Requested::Whole;
+    };
+    let number = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| text.parse::<u64>().ok()).flatten()
+    };
+    match (first.trim(), last.trim()) {
+        ("", suffix) => match number(suffix) {
+            None => Requested::Whole,
+            Some(0) => Requested::Unsatisfiable,
+            Some(_) if len == 0 => Requested::Unsatisfiable,
+            Some(suffix) => Requested::Part(len.saturating_sub(suffix)..len),
+        },
+        (first, last) => {
+            let Some(start) = number(first) else {
+                return Requested::Whole;
+            };
+            let end = match last {
+                "" => len,
+                last => match number(last) {
+                    Some(last) if last >= start => last.saturating_add(1).min(len),
+                    _ => return Requested::Whole,
+                },
+            };
+            if start >= len {
+                Requested::Unsatisfiable
+            } else {
+                Requested::Part(start..end)
+            }
+        }
+    }
+}
+
+/// `416`, for a range past the end of a body `len` bytes long.
+fn unsatisfiable(len: u64) -> Response {
+    let mut response = Problem::range_not_satisfiable().into_response();
+    response.headers_mut().insert(
+        header::CONTENT_RANGE,
+        HeaderValue::try_from(format!("bytes */{len}")).expect("a valid header"),
+    );
+    response
+}
+
+/// The headers every download has: its tag, that it may be kept for good
+/// (the bytes behind a hash never change), that it takes ranges, and, for a
+/// part, which. The content is someone else's mail, so a browser is told
+/// never to sniff its type or run it.
+fn downloaded(
+    headers: &mut HeaderMap,
+    tag: &str,
+    status: StatusCode,
+    range: &Range<u64>,
+    len: u64,
+) {
+    headers.insert(
+        header::ETAG,
+        HeaderValue::try_from(tag).expect("a valid header"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if status == StatusCode::PARTIAL_CONTENT {
+        let value = format!("bytes {}-{}/{len}", range.start, range.end - 1);
+        headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::try_from(value).expect("a valid header"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asking(range: &str) -> Requested {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_str(range).unwrap());
+        requested(&headers, 1000, "\"tag\"")
+    }
+
+    #[test]
+    fn reads_one_range_of_bytes() {
+        assert_eq!(asking("bytes=0-99"), Requested::Part(0..100));
+        assert_eq!(asking("bytes=900-"), Requested::Part(900..1000));
+        assert_eq!(asking("bytes=-100"), Requested::Part(900..1000));
+        assert_eq!(asking("bytes=-5000"), Requested::Part(0..1000));
+        assert_eq!(asking("bytes=990-5000"), Requested::Part(990..1000));
+        assert_eq!(asking("Bytes = 5-5"), Requested::Part(5..6));
+    }
+
+    #[test]
+    fn a_range_past_the_end_is_unsatisfiable() {
+        assert_eq!(asking("bytes=1000-"), Requested::Unsatisfiable);
+        assert_eq!(asking("bytes=-0"), Requested::Unsatisfiable);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-"));
+        assert_eq!(requested(&headers, 0, "\"tag\""), Requested::Unsatisfiable);
+    }
+
+    #[test]
+    fn anything_else_is_the_whole_body() {
+        for range in [
+            "bytes=0-1,5-6",
+            "bytes=5-1",
+            "items=0-1",
+            "bytes=a-b",
+            "bytes=-",
+            "bytes",
+        ] {
+            assert_eq!(asking(range), Requested::Whole, "{range}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-1"));
+        headers.insert(header::IF_RANGE, HeaderValue::from_static("\"other\""));
+        assert_eq!(requested(&headers, 1000, "\"tag\""), Requested::Whole);
+        headers.insert(header::IF_RANGE, HeaderValue::from_static("\"tag\""));
+        assert_eq!(requested(&headers, 1000, "\"tag\""), Requested::Part(0..2));
+    }
+}

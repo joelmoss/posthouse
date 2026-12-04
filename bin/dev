@@ -143,14 +143,19 @@ print(next((name for name, s in servers.items() if ":443" in s.get("listen", [])
 
 serve() {
   caddy_route
+  # The bucket stored mail goes in; making it again is harmless.
+  curl -sf "${s3_auth[@]}" -X PUT "$s3_endpoint/posthouse" >/dev/null || true
   cargo run --quiet --package posthouse-server -- migrate
   echo "Serving https://$site_host (Ctrl-C to stop)"
   # The domain checks use the local stand-ins, not Spamhaus, the registries
   # and each domain's own nameservers, and DKIM keys are only logged, not
   # published through Cloudflare (docs/domain-checks.md). The master key is
-  # a fixed one, no secret, the same as MasterKey::local().
+  # a fixed one, no secret, the same as MasterKey::local(). Mail is stored
+  # in the local SeaweedFS.
   POSTHOUSE_DBL_SERVER=127.0.0.1:5354 POSTHOUSE_RDAP=stand-in POSTHOUSE_CHECKER_DNS=127.0.0.1:5354 \
     POSTHOUSE_DKIM_PUBLISH=log POSTHOUSE_MASTER_KEY=1:cG9zdGhvdXNlLWxvY2FsLW1hc3Rlci1rZXktMDAwMDE= \
+    POSTHOUSE_S3_ENDPOINT=$s3_endpoint POSTHOUSE_S3_REGION=us-east-1 POSTHOUSE_S3_BUCKET=posthouse \
+    POSTHOUSE_S3_ACCESS_KEY=posthouse POSTHOUSE_S3_SECRET_KEY=posthouse-local-only \
     cargo run --quiet --package posthouse-server -- serve
 }
 

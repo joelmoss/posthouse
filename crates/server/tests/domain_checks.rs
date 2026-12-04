@@ -68,7 +68,7 @@ async fn verify(db: &PgPool, name: &str) -> Result<(), sqlx::Error> {
 
 /// Runs the due jobs of the checks' kinds, until none is left.
 async fn run_jobs(db: &PgPool, stand_ins: &StandIns) -> Vec<Ran> {
-    let kinds = jobs::every_kind(&stand_ins.checks());
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
     let mut ran = Vec::new();
     while let Some(one) = jobs::run_next(db, &kinds).await.unwrap() {
         let failed = matches!(one, Ran::Failed { .. });
@@ -167,7 +167,7 @@ async fn a_failed_lookup_signs_up_and_holds_verification_until_a_retry_is_clean(
     assert!(verify(&db, "example.com").await.is_err());
 
     // Still failing, it is tried again later.
-    let kinds = jobs::every_kind(&stand_ins.checks());
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
     let mut failed = false;
     while let Some(ran) = jobs::run_next(&db, &kinds).await.unwrap() {
         failed |= matches!(ran, Ran::Failed { .. });
