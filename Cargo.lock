@@ -2477,6 +2477,7 @@ version = "0.1.0"
 name = "posthouse-mime"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "mail-parser",
  "posthouse-protocol",
 ]

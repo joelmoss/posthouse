@@ -1,6 +1,11 @@
 //! The mime crate against sample messages modelled on real clients'.
 
-use posthouse_mime::{Attachment, ParsedMessage, Person, decode_part, parse, subject_key};
+use base64::Engine;
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use posthouse_mime::{
+    Attachment, ParsedMessage, Person, TransferEncoding, decode_part, parse, subject_key,
+};
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
 const HTML_ONLY: &[u8] = include_bytes!("samples/html-only.eml");
@@ -66,6 +71,7 @@ fn a_plain_text_reply() {
             // The quote, and the attribution Gmail wraps over two lines, are left out.
             snippet: "Are we still on for Thursday? I've booked the room from two.".into(),
             attachments: vec![],
+            attachment_spans: vec![],
         }
     );
 }
@@ -115,6 +121,122 @@ fn attachments_are_listed_with_imap_part_numbers() {
             // A forwarded message is one attachment; its own parts aren't listed.
             attachment("4", None, "message/rfc822", 327),
         ]
+    );
+}
+
+/// Undoes a transfer encoding, independently of the crate: base64 with
+/// line breaks dropped, or quoted-printable's escapes and soft line breaks.
+fn undo(encoding: TransferEncoding, bytes: &[u8]) -> Vec<u8> {
+    match encoding {
+        TransferEncoding::None => bytes.to_vec(),
+        TransferEncoding::Base64 => {
+            // Bytes outside the alphabet are skipped, as the crate does with
+            // a malformed message.
+            let text: Vec<u8> = bytes
+                .iter()
+                .copied()
+                .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+                .collect();
+            let lenient = GeneralPurpose::new(
+                &alphabet::STANDARD,
+                GeneralPurposeConfig::new()
+                    .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+                    .with_decode_allow_trailing_bits(true),
+            );
+            lenient.decode(text).unwrap()
+        }
+        TransferEncoding::QuotedPrintable => {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                match &bytes[i..] {
+                    [b'=', b'\r', b'\n', ..] => i += 3,
+                    [b'=', b'\n', ..] => i += 2,
+                    [b'=', high, low, ..] => {
+                        let hex = std::str::from_utf8(&[*high, *low]).unwrap().to_owned();
+                        out.push(u8::from_str_radix(&hex, 16).unwrap());
+                        i += 3;
+                    }
+                    [byte, ..] => {
+                        out.push(*byte);
+                        i += 1;
+                    }
+                    [] => unreachable!(),
+                }
+            }
+            out
+        }
+    }
+}
+
+/// A message with a quoted-printable attachment, as some clients send text
+/// files.
+const QUOTED_PRINTABLE: &[u8] = b"From: ann@example.com\r
+Subject: Notes\r
+MIME-Version: 1.0\r
+Content-Type: multipart/mixed; boundary=\"b\"\r
+\r
+--b\r
+Content-Type: text/plain\r
+\r
+See the notes.\r
+--b\r
+Content-Type: text/plain; charset=utf-8; name=\"notes.txt\"\r
+Content-Disposition: attachment; filename=\"notes.txt\"\r
+Content-Transfer-Encoding: quoted-printable\r
+\r
+Caf=C3=A9 at two, then a very long line that wraps over the seventy-six =\r
+character limit.\r
+--b--\r
+";
+
+#[test]
+fn each_attachment_has_its_encoded_span_in_the_raw_message() {
+    for sample in ALL.iter().chain([&QUOTED_PRINTABLE]) {
+        let message = parse(sample);
+        let parts: Vec<&str> = message
+            .attachments
+            .iter()
+            .map(|a| a.part.as_str())
+            .collect();
+        let spanned: Vec<&str> = message
+            .attachment_spans
+            .iter()
+            .map(|s| s.part.as_str())
+            .collect();
+        assert_eq!(spanned, parts, "one span for each attachment, in order");
+        for span in &message.attachment_spans {
+            let encoded = &sample[span.start as usize..span.end as usize];
+            let decoded = decode_part(sample, &span.part).unwrap().body;
+            assert_eq!(undo(span.encoding, encoded), decoded, "part {}", span.part);
+        }
+    }
+}
+
+#[test]
+fn spans_name_the_transfer_encoding_each_attachment_was_sent_in() {
+    let encodings = |raw| -> Vec<(String, TransferEncoding)> {
+        parse(raw)
+            .attachment_spans
+            .into_iter()
+            .map(|span| (span.part, span.encoding))
+            .collect()
+    };
+    assert_eq!(
+        encodings(ATTACHMENTS),
+        [
+            ("2".to_owned(), TransferEncoding::Base64),
+            ("3".to_owned(), TransferEncoding::None),
+            ("4".to_owned(), TransferEncoding::None),
+        ]
+    );
+    assert_eq!(
+        encodings(QUOTED_PRINTABLE),
+        [("2".to_owned(), TransferEncoding::QuotedPrintable)]
+    );
+    assert_eq!(
+        TransferEncoding::QuotedPrintable.as_str(),
+        "quoted-printable"
     );
 }
 

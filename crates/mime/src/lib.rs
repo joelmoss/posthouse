@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use mail_parser::{DateTime, MessageParser, MessagePart, MessageRef, PartKind};
+use mail_parser::{DateTime, Encoding, MessageParser, MessagePart, MessageRef, PartKind};
 pub use posthouse_protocol::{Attachment, Person};
 
 /// The longest snippet, in characters.
@@ -45,6 +45,45 @@ pub struct ParsedMessage {
     /// Up to about 200 characters of its text, for the message list.
     pub snippet: String,
     pub attachments: Vec<Attachment>,
+    /// Where each attachment's body lies in the raw message, in the same
+    /// order as `attachments`. Not synced: the server keeps them so a
+    /// download can read only the part it needs.
+    pub attachment_spans: Vec<AttachmentSpan>,
+}
+
+/// Where an attachment's body lies in the raw message, still
+/// transfer-encoded: `raw[start..end]`, decoded with `encoding`, is the
+/// attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentSpan {
+    /// Its part number, as in its [`Attachment`].
+    pub part: String,
+    /// The byte its body starts at.
+    pub start: u64,
+    /// The byte after its body ends.
+    pub end: u64,
+    pub encoding: TransferEncoding,
+}
+
+/// How a part's body is encoded for sending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferEncoding {
+    /// As it is: `7bit`, `8bit`, `binary`, no `Content-Transfer-Encoding`,
+    /// or one that isn't known.
+    None,
+    Base64,
+    QuotedPrintable,
+}
+
+impl TransferEncoding {
+    /// Its name: `none`, `base64` or `quoted-printable`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Base64 => "base64",
+            Self::QuotedPrintable => "quoted-printable",
+        }
+    }
 }
 
 /// One MIME part, decoded.
@@ -82,6 +121,7 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
         subject_key: subject_key(&subject),
         snippet: snippet(&root),
         attachments: attachments(&root),
+        attachment_spans: attachment_spans(&root),
         subject,
     }
 }
@@ -216,6 +256,38 @@ fn find_part<'m>(message: &MessageRef<'m>, number: &str) -> Option<MessagePart<'
 // Attachments
 
 fn attachments(message: &MessageRef<'_>) -> Vec<Attachment> {
+    attachment_parts(message)
+        .into_iter()
+        .map(|(number, part)| Attachment {
+            part: number,
+            filename: filename(&part),
+            content_type: content_type(&part),
+            size: i64::try_from(part.decoded_len()).unwrap_or(i64::MAX),
+        })
+        .collect()
+}
+
+/// Where each attachment's body lies in the raw message. Attachments are
+/// all parts of the message itself, never of a message forwarded inside
+/// it, so their offsets are into the raw message.
+fn attachment_spans(message: &MessageRef<'_>) -> Vec<AttachmentSpan> {
+    attachment_parts(message)
+        .into_iter()
+        .map(|(number, part)| AttachmentSpan {
+            part: number,
+            start: part.offset_body().into(),
+            end: part.offset_end().into(),
+            encoding: match part.encoding() {
+                Encoding::Base64 => TransferEncoding::Base64,
+                Encoding::QuotedPrintable => TransferEncoding::QuotedPrintable,
+                Encoding::None => TransferEncoding::None,
+            },
+        })
+        .collect()
+}
+
+/// The parts that are attachments, with their part numbers.
+fn attachment_parts<'m>(message: &MessageRef<'m>) -> Vec<(String, MessagePart<'m>)> {
     let leaves = leaf_parts(message);
     let used_by_html = content_ids_used_by_html(&leaves);
 
@@ -233,12 +305,6 @@ fn attachments(message: &MessageRef<'_>) -> Vec<Attachment> {
                 .content_id()
                 .is_some_and(|id| used_by_html.contains(&id.trim().to_lowercase()));
             (marked || named_file || part.is_message()) && !used_inline
-        })
-        .map(|(number, part)| Attachment {
-            part: number,
-            filename: filename(&part),
-            content_type: content_type(&part),
-            size: i64::try_from(part.decoded_len()).unwrap_or(i64::MAX),
         })
         .collect()
 }
