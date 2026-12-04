@@ -21,7 +21,7 @@ use super::{APP_VERSION, PASSWORD, checks, device, post};
 
 /// How often the test server pings: far more often than the real 30 seconds,
 /// so a test sees several.
-pub const PING: Duration = Duration::from_millis(100);
+pub const PING: Duration = Duration::from_millis(200);
 
 /// How long a test waits for something that should happen.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -182,4 +182,20 @@ pub async fn pings_within(socket: &mut Socket, within: Duration) -> usize {
 /// Says something on the socket, which the app never does.
 pub async fn say(socket: &mut Socket, text: &str) {
     socket.send(Message::Text(text.into())).await.unwrap();
+}
+
+/// Asserts the server ends the socket, cleanly or not, past whatever it sent
+/// before, waiting a few seconds at most.
+pub async fn assert_ends(socket: &mut Socket) {
+    let ended = async {
+        loop {
+            match socket.next().await {
+                None | Some(Err(_) | Ok(Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, ended)
+        .await
+        .expect("the socket stayed open");
 }

@@ -616,7 +616,8 @@ The User's Workspaces, Mailboxes or settings changed. The app fetches
   `1001` it is stopping. Either way the app reconnects, as below.
 - **Reconnecting:** each time the socket opens, the app fetches `/v1/me` and
   compares each Mailbox's version with its own, so a Nudge missed while
-  disconnected doesn't matter.
+  disconnected doesn't matter. A reconnect that fails backs off as in
+  [section 10](#10-errors-and-busy-servers).
 - **Keeping it alive:** the server sends a WebSocket ping every 30 seconds. An
   app that hears nothing for 75 seconds reconnects.
 - The app sends nothing on the socket.
