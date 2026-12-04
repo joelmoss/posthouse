@@ -1,11 +1,23 @@
 //! Connecting to Postgres and migrating it.
 
 use sqlx::PgPool;
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{MigrateError, Migrator};
 
 /// The migrations in the repository's top-level `migrations/` folder. They only
-/// go forward (see docs/adr/0011).
+/// go forward (see docs/adr/0011), and are named by the time they were
+/// written (docs/adr/0020).
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
+
+/// Brings the database up to date. With `ignore_missing`, a migration the
+/// database has but this code doesn't, as another branch's on the local
+/// stack's shared database, is passed over rather than refused. Only the
+/// local stack sets it: anywhere else, such a migration means the wrong code
+/// is running.
+pub async fn migrate(db: &PgPool, ignore_missing: bool) -> Result<(), MigrateError> {
+    let mut migrator = sqlx::migrate!("../../migrations");
+    migrator.set_ignore_missing(ignore_missing);
+    migrator.run(db).await
+}
 
 /// Connects to the database named by `DATABASE_URL`.
 pub async fn connect() -> Result<PgPool, Box<dyn std::error::Error>> {

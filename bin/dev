@@ -16,6 +16,10 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+# Every workroom shares the local stack's database, so it may hold another
+# branch's migrations. Migrating passes over them here, and only here
+# (docs/adr/0020).
+export POSTHOUSE_IGNORE_MISSING_MIGRATIONS=yes
 compose=(docker compose -f "$root/infra/local/compose.yml")
 
 s3_endpoint=http://127.0.0.1:8333
@@ -292,7 +296,7 @@ case "${1:-}" in
   serve) serve ;;
   prepare)
     # sqlx-cli migrates here: the server won't compile until .sqlx/ is fresh.
-    DATABASE_URL=$database_url sqlx migrate run --source "$root/migrations"
+    DATABASE_URL=$database_url sqlx migrate run --ignore-missing --source "$root/migrations"
     DATABASE_URL=$database_url cargo sqlx prepare --workspace ;;
   status) "${compose[@]}" ps ;;
   logs) shift; "${compose[@]}" logs --follow "$@" ;;
