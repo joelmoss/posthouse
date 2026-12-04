@@ -143,9 +143,10 @@ answers() { # host, port
   (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
 }
 
-# The Domains smoke sends to: one Verified, with the Address hello@, and one
-# Unverified, with the same, each Mailbox with its system Labels. Made once
-# and kept; Labels are added to a Mailbox made before they were.
+# The Domains smoke sends to: one Verified, with the Address hello@ and its
+# Required addresses, and one Unverified, with hello@, each Mailbox with its
+# system Labels. Made once and kept; Labels are added to a Mailbox made
+# before they were.
 smoke_domains() {
   "${compose[@]}" exec -T postgres psql -q -v ON_ERROR_STOP=1 -U posthouse -d posthouse_dev >/dev/null <<'SQL'
 BEGIN;
@@ -177,6 +178,8 @@ INSERT INTO labels (mailbox_id, version, name, role)
 SELECT bare.id, bare.version, l.name, l.role FROM bare
 CROSS JOIN (VALUES ('Inbox', 'inbox'), ('Sent', 'sent'), ('Drafts', 'drafts'),
                    ('Junk', 'junk'), ('Trash', 'trash')) AS l(name, role);
+-- Its Required addresses, as a Check that verified it would have made.
+SELECT create_required_addresses(id) FROM domains WHERE name = 'smoke.posthouse.test';
 COMMIT;
 SQL
 }
@@ -268,6 +271,8 @@ smoke() {
 
   expect_rcpt Hello+News@smoke.posthouse.test "$tmp/ok.eml" 250 \
     "Postfix takes hello+news@ as hello@, in any case"
+  expect_rcpt postmaster@smoke.posthouse.test "$tmp/ok.eml" 250 \
+    "Postfix takes a Verified Domain's Required address postmaster@"
   expect_rcpt nobody@smoke.posthouse.test "$tmp/ok.eml" "550 5.1.1" \
     "Postfix refuses an unknown Address at a Verified Domain"
   expect_rcpt hello@smoke-unverified.posthouse.test "$tmp/ok.eml" "554 5.7.1" \

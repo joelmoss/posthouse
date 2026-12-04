@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT create_required_addresses($1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "create_required_addresses",
+        "type_info": "Void",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "09d46865d7b282d50663393c9f3ed2ac69b66378c319b50d2f33838b8332f148"
+}

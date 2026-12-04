@@ -3,9 +3,12 @@
 
 mod common;
 
+use common::checks::StandIns;
 use common::mail::{mailbox, primary_address, workspace};
-use common::setup;
-use posthouse_server::socketmap;
+use common::web::sign_up;
+use common::{PASSWORD, app_checked, setup};
+use posthouse_server::checks::checker;
+use posthouse_server::{jobs, socketmap};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -132,6 +135,54 @@ async fn an_unknown_address_at_a_verified_domain_is_refused(db: PgPool) {
             "{key}"
         );
     }
+}
+
+/// A Domain's Required addresses are ordinary Addresses, made when a Check
+/// verifies it (docs/adr/0021), so the lookup needs no rule of its own.
+#[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
+async fn a_domain_verified_by_a_check_takes_mail_to_postmaster_and_abuse(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.records.zone("example.com");
+    sign_up(
+        &app_checked(db.clone(), &stand_ins),
+        "joel@example.com",
+        PASSWORD,
+    )
+    .await;
+    let token: String =
+        sqlx::query_scalar("SELECT ownership_token FROM domains WHERE name = 'example.com'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    stand_ins.records.txt(
+        "_posthouse.example.com",
+        &format!("posthouse-verification={token}"),
+    );
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = $1")
+        .bind(checker::JOB)
+        .execute(&db)
+        .await
+        .unwrap();
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
+    while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
+    let mut postfix = Postfix::connect(db).await;
+
+    for key in ["postmaster@example.com", "Abuse@example.com"] {
+        assert_eq!(
+            postfix.ask(&format!("recipient {key}")).await,
+            "NOTFOUND ",
+            "{key}"
+        );
+        assert_eq!(
+            postfix.ask(&format!("mailbox {key}")).await,
+            format!("OK {}", key.to_lowercase()),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        postfix.ask("recipient hostmaster@example.com").await,
+        "OK 550 5.1.1 No such address"
+    );
 }
 
 #[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]

@@ -13,7 +13,7 @@ use posthouse_server::db::MIGRATOR;
 use posthouse_server::dkim;
 use posthouse_server::jobs;
 use rsa::pkcs8::EncodePublicKey;
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use uuid::Uuid;
 
 const DOMAIN: &str = "example.com";
@@ -238,19 +238,7 @@ async fn deleting_a_domain_by_hand_queues_the_removal_of_its_keys(db: PgPool) {
     run_jobs(&db, &stand_ins).await;
     assert_eq!(stand_ins.publisher.names().len(), 2);
 
-    // As an operator would, in SQL.
-    let mut conn = setup(&db).await;
-    for statement in [
-        "DELETE FROM addresses WHERE domain_id = $1",
-        "DELETE FROM domain_reviews WHERE domain_id = $1",
-        "DELETE FROM domains WHERE id = $1",
-    ] {
-        sqlx::query(statement)
-            .bind(id)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-    }
+    delete_by_hand(&db, id).await;
 
     let queued: Vec<String> = sqlx::query_scalar(
         "SELECT payload ->> 'name' FROM jobs WHERE kind = 'dkim-unpublish' ORDER BY 1",
@@ -316,9 +304,11 @@ async fn a_domain_already_receiving_gets_time_to_add_its_dkim_cnames(db: PgPool)
     assert_eq!(stage(&db, id).await, "verified");
 }
 
-/// Deletes the Domain by hand, as an operator would in SQL.
+/// Deletes the Domain by hand, as an operator would in SQL: in one
+/// transaction, since its Required addresses can only go with it.
 async fn delete_by_hand(db: &PgPool, id: Uuid) {
     let mut conn = setup(db).await;
+    let mut tx = conn.begin().await.unwrap();
     for statement in [
         "DELETE FROM addresses WHERE domain_id = $1",
         "DELETE FROM domain_reviews WHERE domain_id = $1",
@@ -326,10 +316,11 @@ async fn delete_by_hand(db: &PgPool, id: Uuid) {
     ] {
         sqlx::query(statement)
             .bind(id)
-            .execute(&mut conn)
+            .execute(&mut *tx)
             .await
             .unwrap();
     }
+    tx.commit().await.unwrap();
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
