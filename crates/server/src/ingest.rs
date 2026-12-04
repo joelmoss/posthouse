@@ -324,16 +324,16 @@ impl Ingest {
         let mut delivered_to = delivered_to.to_vec();
         delivered_to.sort();
         delivered_to.dedup();
-        let spans: Vec<_> = parsed
+        let spans: serde_json::Map<String, serde_json::Value> = parsed
             .attachment_spans
             .iter()
             .map(|span| {
-                json!({
-                    "part": span.part,
+                let at = json!({
                     "start": span.start,
                     "end": span.end,
                     "encoding": span.encoding.as_str(),
-                })
+                });
+                (span.part.clone(), at)
             })
             .collect();
         let message_id = sqlx::query_scalar!(

@@ -645,3 +645,29 @@ async fn a_reply_finds_a_parent_whose_message_id_holds_a_nul(db: PgPool) {
     let reply = by_subject(&db, joel.mailbox, "Re: Lunch").await;
     assert_eq!(reply.thread_id, parent.thread_id);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn each_attachments_span_is_kept_under_its_part_number(db: PgPool) {
+    let joel = mailbox_at(&db, "joel@example.com").await;
+    let raw = Bytes::from_static(include_bytes!("../../mime/tests/samples/attachments.eml"));
+
+    deliver_to_joel(&db, &StandIns::default(), raw.clone()).await;
+
+    let spans: serde_json::Value =
+        sqlx::query_scalar("SELECT attachment_spans FROM messages WHERE mailbox_id = $1")
+            .bind(joel.mailbox)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let span = &spans["2"];
+    assert_eq!(span["encoding"], "base64", "{spans}");
+    let (start, end) = (
+        span["start"].as_u64().unwrap(),
+        span["end"].as_u64().unwrap(),
+    );
+    let encoded = String::from_utf8_lossy(&raw[start as usize..end as usize]);
+    assert!(
+        encoded.trim_start().starts_with("JVBER"),
+        "a PDF, base64: {encoded:.20}"
+    );
+}
