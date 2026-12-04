@@ -380,6 +380,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_span_in_ingests_shape_within_the_message_is_read_from() {
+        let span = |json: serde_json::Value| recorded(json, 1000);
+        let good = serde_json::json!({
+            "start": 10, "end": 1000, "encoding": "base64",
+            "content_type": "text/csv", "charset": "utf-8",
+        });
+        let read = span(good.clone()).unwrap();
+        assert_eq!((read.start, read.end), (10, 1000));
+        assert_eq!(read.charset.as_deref(), Some("utf-8"));
+
+        let without = |key: &str| {
+            let mut json = good.clone();
+            json.as_object_mut().unwrap().remove(key);
+            json
+        };
+        let with = |key: &str, value: serde_json::Value| {
+            let mut json = good.clone();
+            json[key] = value;
+            json
+        };
+        assert!(span(without("content_type")).is_none(), "an older shape");
+        assert!(span(with("end", 1001.into())).is_none());
+        assert!(span(with("start", 1000.into())).is_some());
+        assert!(span(with("start", 1001.into())).is_none());
+        assert!(span(with("encoding", "uuencode".into())).is_none());
+    }
+
+    #[test]
     fn reads_one_range_of_bytes() {
         assert_eq!(asking("bytes=0-99"), Requested::Part(0..100));
         assert_eq!(asking("bytes=900-"), Requested::Part(900..1000));
