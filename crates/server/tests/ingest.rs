@@ -647,6 +647,46 @@ async fn a_reply_finds_a_parent_whose_message_id_holds_a_nul(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn a_span_whose_type_holds_a_nul_isnt_kept(db: PgPool) {
+    let joel = mailbox_at(&db, "joel@example.com").await;
+    let raw = message(
+        "From: ada@example.org\r\n\
+         To: joel@example.com\r\n\
+         Subject: Figures\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"b\"\r\n",
+        "--b\r\n\
+         Content-Type: text/plain\r\n\
+         \r\n\
+         See attached.\r\n\
+         --b\r\n\
+         Content-Type: text/csv; charset=\"utf\0-8\"; name=\"a.csv\"\r\n\
+         Content-Disposition: attachment; filename=\"a.csv\"\r\n\
+         \r\n\
+         one,two\r\n\
+         --b\r\n\
+         Content-Type: text/csv; name=\"b.csv\"\r\n\
+         Content-Disposition: attachment; filename=\"b.csv\"\r\n\
+         \r\n\
+         three,four\r\n\
+         --b--",
+    );
+
+    deliver_to_joel(&db, &StandIns::default(), raw).await;
+
+    let spans: serde_json::Value =
+        sqlx::query_scalar("SELECT attachment_spans FROM messages WHERE mailbox_id = $1")
+            .bind(joel.mailbox)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    // Stripped, its type would differ from what parsing the whole message
+    // gives, so a download finds that part by parsing instead.
+    assert!(spans.get("2").is_none(), "{spans}");
+    assert!(spans.get("3").is_some(), "{spans}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn each_attachments_span_is_kept_under_its_part_number(db: PgPool) {
     let joel = mailbox_at(&db, "joel@example.com").await;
     let raw = Bytes::from_static(include_bytes!("../../mime/tests/samples/attachments.eml"));

@@ -335,19 +335,10 @@ impl Ingest {
         let mut delivered_to = delivered_to.to_vec();
         delivered_to.sort();
         delivered_to.dedup();
-        let spans: serde_json::Map<String, serde_json::Value> = parsed
+        let spans: std::collections::BTreeMap<&str, &posthouse_mime::AttachmentSpan> = parsed
             .attachment_spans
             .iter()
-            .map(|span| {
-                let at = json!({
-                    "start": span.start,
-                    "end": span.end,
-                    "encoding": span.encoding.as_str(),
-                    "content_type": span.content_type,
-                    "charset": span.charset,
-                });
-                (span.part.clone(), at)
-            })
+            .map(|span| (span.part.as_str(), span))
             .collect();
         let message_id = sqlx::query_scalar!(
             "INSERT INTO messages (mailbox_id, thread_id, version, raw_hash, size, received_at,
@@ -571,12 +562,15 @@ fn clean(mut parsed: ParsedMessage) -> ParsedMessage {
             strip(filename);
         }
     }
+    // A span whose type holds a NUL isn't kept: stripped, it would differ
+    // from the type parsing the whole message gives, so a download of that
+    // part parses the whole message instead.
+    parsed.attachment_spans.retain(|span| {
+        !span.content_type.contains('\0')
+            && !span.charset.as_ref().is_some_and(|c| c.contains('\0'))
+    });
     for span in &mut parsed.attachment_spans {
         strip(&mut span.part);
-        strip(&mut span.content_type);
-        if let Some(charset) = &mut span.charset {
-            strip(charset);
-        }
     }
     parsed
 }

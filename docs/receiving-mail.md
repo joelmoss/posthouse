@@ -266,7 +266,9 @@ number, as `{"2": {"start": 616, "end": 2040, "encoding": "base64",
 "content_type": "application/pdf", "charset": null}}`. Spans aren't synced:
 the server keeps them so a `/parts` download reads only the part it needs. An
 attachment is always a part of the message itself, never of a message
-forwarded inside it, so its offsets are into the raw message.
+forwarded inside it, so its offsets are into the raw message. A span whose
+MIME type or `charset` holds a NUL isn't kept, since Postgres can't store
+it as it is.
 
 **Part numbers** are IMAP's:
 
@@ -358,10 +360,10 @@ Both take a `Range` of one span of bytes (`bytes=a-b`, `bytes=a-` or
 decrypts only the chunks it falls in. A part's range counts its decoded
 bytes, so the part is decoded whole and the range sliced from it. A range
 that starts past the end gets `416`. Several ranges, or a `Range` that can't
-be read, get the whole body, and so does an `If-Range` that doesn't match the `ETag`. Downloads aren't
-compressed, so a range counts the message's own bytes. They may be cached
-for good, privately, since the bytes behind a hash never change, and they
-tell a browser never to sniff their type or run them.
+be read, get the whole body, and so does an `If-Range` that doesn't match the
+`ETag`. Downloads aren't compressed, so a range counts the message's own
+bytes. They may be cached for good, privately, since the bytes behind a hash
+never change, and they tell a browser never to sniff their type or run them.
 
 ## Nudging the apps
 

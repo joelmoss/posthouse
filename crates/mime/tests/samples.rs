@@ -248,9 +248,28 @@ fn spans_name_the_transfer_encoding_each_attachment_was_sent_in() {
         encodings(QUOTED_PRINTABLE),
         [("2".to_owned(), TransferEncoding::QuotedPrintable)]
     );
+}
+
+#[test]
+fn a_span_is_stored_as_json_without_its_part_number() {
+    let span = parse(QUOTED_PRINTABLE).attachment_spans.remove(0);
+    let json = serde_json::to_value(&span).unwrap();
+
     assert_eq!(
-        TransferEncoding::QuotedPrintable.as_str(),
-        "quoted-printable"
+        json,
+        serde_json::json!({
+            "start": span.start,
+            "end": span.end,
+            "encoding": "quoted-printable",
+            "content_type": "text/plain",
+            "charset": "utf-8",
+        })
+    );
+    let read: posthouse_mime::AttachmentSpan = serde_json::from_value(json).unwrap();
+    assert_eq!(read.part, "");
+    assert_eq!(
+        (read.start, read.end, read.encoding),
+        (span.start, span.end, span.encoding)
     );
 }
 

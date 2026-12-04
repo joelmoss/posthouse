@@ -2514,6 +2514,8 @@ dependencies = [
  "base64 0.23.1",
  "mail-parser",
  "posthouse-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

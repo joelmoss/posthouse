@@ -85,7 +85,7 @@ pub async fn part(
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
     let (hash, stored, span) = find(&state, &signed_in, &mailbox_id, &hash, Some(&number)).await?;
-    let span = span.and_then(|span| recorded(span, stored.len()));
+    let span = span.and_then(|span| recorded(span, &mailbox_id, &number, stored.len()));
     let decoded = match span {
         Some(span) => {
             let encoded = state
@@ -139,34 +139,43 @@ fn part_tag(decoded: &posthouse_mime::DecodedPart) -> String {
     storage::hex(&storage::hash(&decoded.body)[..8])
 }
 
-/// An attachment's span as ingest records it under its part number
-/// (docs/receiving-mail.md).
-#[derive(serde::Deserialize)]
-struct RecordedSpan {
-    start: u64,
-    end: u64,
-    encoding: String,
-    content_type: String,
-    charset: Option<String>,
-}
-
-/// The span recorded for a part, if it can be read from: one in the shape
-/// ingest records, within a message `len` bytes long. A span recorded
-/// before it held the part's type, or one that is out of place, gives
-/// nothing, and the part is found by parsing the whole message instead.
-fn recorded(span: serde_json::Value, len: u64) -> Option<posthouse_mime::AttachmentSpan> {
-    let span: RecordedSpan = serde_json::from_value(span).ok()?;
-    if span.start > span.end || span.end > len {
+/// The span ingest recorded for `part` of a message `len` bytes long, if it
+/// can be read from. Otherwise the part is found by parsing the whole
+/// message. A span recorded before spans held the part's type falls back
+/// quietly; one that won't read or lies outside the message is logged.
+fn recorded(
+    json: serde_json::Value,
+    mailbox_id: &str,
+    part: &str,
+    len: u64,
+) -> Option<posthouse_mime::AttachmentSpan> {
+    if json.is_object() && json.get("content_type").is_none() {
+        tracing::debug!(mailbox_id, part, "an attachment span without its type");
         return None;
     }
-    Some(posthouse_mime::AttachmentSpan {
-        part: String::new(),
-        start: span.start,
-        end: span.end,
-        encoding: posthouse_mime::TransferEncoding::from_name(&span.encoding)?,
-        content_type: span.content_type,
-        charset: span.charset,
-    })
+    match serde_json::from_value::<posthouse_mime::AttachmentSpan>(json) {
+        Ok(span) if span.start <= span.end && span.end <= len => {
+            Some(posthouse_mime::AttachmentSpan {
+                part: part.to_owned(),
+                ..span
+            })
+        }
+        Ok(span) => {
+            tracing::warn!(
+                mailbox_id,
+                part,
+                start = span.start,
+                end = span.end,
+                len,
+                "an attachment span outside its message"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(mailbox_id, part, %error, "an attachment span that won't read");
+            None
+        }
+    }
 }
 
 /// The stored message the path names, if a Message in the Mailbox holds
@@ -381,13 +390,13 @@ mod tests {
 
     #[test]
     fn only_a_span_in_ingests_shape_within_the_message_is_read_from() {
-        let span = |json: serde_json::Value| recorded(json, 1000);
+        let span = |json: serde_json::Value| recorded(json, "mailbox", "2", 1000);
         let good = serde_json::json!({
             "start": 10, "end": 1000, "encoding": "base64",
             "content_type": "text/csv", "charset": "utf-8",
         });
         let read = span(good.clone()).unwrap();
-        assert_eq!((read.start, read.end), (10, 1000));
+        assert_eq!((read.part.as_str(), read.start, read.end), ("2", 10, 1000));
         assert_eq!(read.charset.as_deref(), Some("utf-8"));
 
         let without = |key: &str| {
