@@ -1,0 +1,45 @@
+From: Ann Lee <ann@example.com>
+To: joel@example.org
+Subject: Our new logo
+Date: Fri, 4 Dec 2026 12:00:00 +0000
+Message-ID: <img1@mail.example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mixed"
+
+--mixed
+Content-Type: multipart/related; boundary="rel"; type="multipart/alternative"
+
+--rel
+Content-Type: multipart/alternative; boundary="alt"
+
+--alt
+Content-Type: text/plain; charset=us-ascii
+
+What do you think of the logo?
+--alt
+Content-Type: text/html; charset=us-ascii
+
+<p>What do you think of the logo?</p><img src="CID:Logo.Part1@example.com">
+--alt--
+
+--rel
+Content-Type: image/gif; name="logo.gif"
+Content-Disposition: inline; filename="logo.gif"
+Content-ID: <logo.part1@example.com>
+Content-Transfer-Encoding: base64
+
+R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
+--rel
+Content-Type: image/gif; name="spare.gif"
+Content-ID: <spare@example.com>
+Content-Transfer-Encoding: base64
+
+R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
+--rel--
+
+--mixed
+Content-Type: text/plain; charset=us-ascii; name="sig.txt"
+Content-Disposition: inline; filename="sig.txt"
+
+Ann
+--mixed--

@@ -1,3 +1,390 @@
 //! Parse and build email, threading keys and HTML sanitising.
 //!
-//! Plain library, no I/O, shared by the engine and the server.
+//! Plain library, no I/O, shared by the engine and the server. The rules it
+//! follows are in docs/receiving-mail.md.
+
+use std::collections::HashSet;
+
+use mail_parser::{DateTime, MessageParser, MessagePart, MessageRef, PartKind};
+pub use posthouse_protocol::{Attachment, Person};
+
+/// The longest snippet, in characters.
+const SNIPPET_CHARS: usize = 200;
+/// How far back from the end of a long snippet it may be cut, to end on a
+/// whole word.
+const SNIPPET_WORD_SLACK: usize = 20;
+/// How much of the text body is read for the snippet, in characters. Enough
+/// for a reply written below a long quote.
+const PLAIN_PREFIX_CHARS: usize = 16 * 1024;
+const HTML_PREFIX_CHARS: usize = 256 * 1024;
+
+/// What a raw message says about itself: every field a Message row holds
+/// that comes from the message, and its threading keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedMessage {
+    /// Its `Date` header in UTC, as RFC 3339, or `None` if missing or
+    /// unreadable.
+    pub date: Option<String>,
+    pub from: Vec<Person>,
+    pub to: Vec<Person>,
+    pub cc: Vec<Person>,
+    pub reply_to: Vec<Person>,
+    /// Its `Subject` header, decoded; `""` if missing.
+    pub subject: String,
+    /// Its `Message-ID`, in angle brackets.
+    pub message_id: Option<String>,
+    /// The Message-IDs of `In-Reply-To`, in angle brackets.
+    pub in_reply_to: Vec<String>,
+    /// The Message-IDs of `References`, oldest first, in angle brackets.
+    pub references: Vec<String>,
+    /// The subject without reply and forward prefixes or list tags, in lower
+    /// case with its whitespace collapsed (see [`subject_key`]).
+    pub subject_key: String,
+    /// Up to about 200 characters of its text, for the message list.
+    pub snippet: String,
+    pub attachments: Vec<Attachment>,
+}
+
+/// One MIME part, decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedPart {
+    /// Its MIME type, such as `application/pdf`.
+    pub content_type: String,
+    pub filename: Option<String>,
+    /// Its bytes, with the transfer encoding (base64 or quoted-printable)
+    /// undone.
+    pub body: Vec<u8>,
+}
+
+/// Parses a raw message. It never fails: a malformed message gives whatever
+/// fields could be read, and bytes that aren't a message give empty ones.
+pub fn parse(raw: &[u8]) -> ParsedMessage {
+    let Some(message) = MessageParser::new().parse(raw) else {
+        return ParsedMessage::default();
+    };
+    let root = message.root();
+    let subject = root.subject().unwrap_or_default().to_owned();
+
+    ParsedMessage {
+        date: root.date().and_then(utc_rfc3339),
+        from: people(root.from()),
+        to: people(root.to()),
+        cc: people(root.cc()),
+        reply_to: people(root.reply_to()),
+        message_id: root.message_id().filter(|id| !id.is_empty()).map(bracketed),
+        in_reply_to: message_ids(root.in_reply_to()),
+        references: message_ids(root.references()),
+        subject_key: subject_key(&subject),
+        snippet: snippet(&root),
+        attachments: attachments(&root),
+        subject,
+    }
+}
+
+/// The key a reply's subject is compared against, to tell whether it
+/// still belongs to its Thread: the subject without `Re:`, `Fwd:` and their
+/// translations, however often they repeat, and without `[list-tag]`s, in
+/// lower case, with its whitespace collapsed.
+pub fn subject_key(subject: &str) -> String {
+    collapse_whitespace(mail_parser::thread_name(subject)).to_lowercase()
+}
+
+/// Decodes the part with an IMAP part number, such as `"2"` or `"1.2"`, for
+/// `/raw/{hash}/parts/{part}`. `None` when there is no such part.
+pub fn decode_part(raw: &[u8], number: &str) -> Option<DecodedPart> {
+    let message = MessageParser::new().parse(raw)?;
+    let part = find_part(&message.root(), number)?;
+
+    Some(DecodedPart {
+        content_type: content_type(&part),
+        filename: filename(&part),
+        body: part.decoded().into_owned(),
+    })
+}
+
+fn utc_rfc3339(date: DateTime) -> Option<String> {
+    date.is_valid()
+        .then(|| DateTime::from_timestamp(date.to_timestamp()).to_rfc3339())
+}
+
+fn people(list: Option<mail_parser::AddressList<'_>>) -> Vec<Person> {
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    list.mailboxes()
+        .filter_map(|mailbox| {
+            let address = mailbox.address().filter(|address| !address.is_empty())?;
+            Some(Person {
+                name: mailbox
+                    .name()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+                address: address.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn message_ids(list: Option<mail_parser::TextList<'_>>) -> Vec<String> {
+    list.map(|list| {
+        list.iter()
+            .filter(|id| !id.is_empty())
+            .map(bracketed)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn bracketed(id: &str) -> String {
+    format!("<{id}>")
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// Part numbers
+
+/// Every part of the message that isn't a multipart, with its IMAP part
+/// number, in order. A forwarded message (`message/rfc822`) is one part:
+/// its own parts aren't walked.
+fn leaf_parts<'m>(message: &MessageRef<'m>) -> Vec<(String, MessagePart<'m>)> {
+    fn walk<'m>(part: MessagePart<'m>, number: String, out: &mut Vec<(String, MessagePart<'m>)>) {
+        if part.is_multipart() {
+            for (index, child) in part.children().enumerate() {
+                walk(child, format!("{number}.{}", index + 1), out);
+            }
+        } else {
+            out.push((number, part));
+        }
+    }
+
+    let root = message.root_part();
+    let mut out = Vec::new();
+    if root.is_multipart() {
+        for (index, child) in root.children().enumerate() {
+            walk(child, (index + 1).to_string(), &mut out);
+        }
+    } else {
+        out.push(("1".to_owned(), root));
+    }
+    out
+}
+
+/// The part an IMAP part number names. In a message that isn't multipart,
+/// `1` is its body. Under a forwarded message numbered `N`, its parts are
+/// `N.1`, `N.2` and so on, or `N.1` alone is its body if it has one part.
+fn find_part<'m>(message: &MessageRef<'m>, number: &str) -> Option<MessagePart<'m>> {
+    let mut part = message.root_part();
+    let mut at_message_root = true;
+
+    for index in number.split('.') {
+        if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let index: usize = index.parse().ok()?;
+        let position = index.checked_sub(1)?;
+
+        if !at_message_root && let Some(nested) = part.nested() {
+            part = nested.root_part();
+            at_message_root = true;
+        }
+        part = if part.is_multipart() {
+            part.children().nth(position)?
+        } else if at_message_root && position == 0 {
+            part
+        } else {
+            return None;
+        };
+        at_message_root = false;
+    }
+    Some(part)
+}
+
+// Attachments
+
+fn attachments(message: &MessageRef<'_>) -> Vec<Attachment> {
+    let leaves = leaf_parts(message);
+    let used_by_html = content_ids_used_by_html(&leaves);
+
+    leaves
+        .into_iter()
+        .filter(|(_, part)| {
+            let marked = part
+                .content_disposition()
+                .is_some_and(|disposition| disposition.ctype().eq_ignore_ascii_case("attachment"));
+            let named_file = !part.is_text() && filename(part).is_some();
+            let used_inline = part
+                .content_id()
+                .is_some_and(|id| used_by_html.contains(&id.trim().to_lowercase()));
+            (marked || named_file) && !used_inline
+        })
+        .map(|(number, part)| Attachment {
+            part: number,
+            filename: filename(&part),
+            content_type: content_type(&part),
+            size: i64::try_from(part.decoded_len()).unwrap_or(i64::MAX),
+        })
+        .collect()
+}
+
+/// The Content-IDs the message's HTML parts refer to as `cid:…`, in lower
+/// case.
+fn content_ids_used_by_html(leaves: &[(String, MessagePart<'_>)]) -> HashSet<String> {
+    let mut used = HashSet::new();
+    for (_, part) in leaves {
+        if !matches!(part.kind(), PartKind::Html) {
+            continue;
+        }
+        let html = part.text().unwrap_or_default().to_lowercase();
+        for (start, _) in html.match_indices("cid:") {
+            let rest = &html[start + "cid:".len()..];
+            let end = rest
+                .find(|ch: char| matches!(ch, '"' | '\'' | '>' | ')' | '<') || ch.is_whitespace())
+                .unwrap_or(rest.len());
+            used.insert(rest[..end].to_owned());
+        }
+    }
+    used
+}
+
+fn filename(part: &MessagePart<'_>) -> Option<String> {
+    part.attachment_name()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+/// A part's MIME type, in lower case. A part with no Content-Type is
+/// `text/plain`, or `message/rfc822` inside a `multipart/digest`.
+fn content_type(part: &MessagePart<'_>) -> String {
+    match part.content_type() {
+        Some(content_type) => match content_type.subtype() {
+            Some(subtype) => format!("{}/{}", content_type.ctype(), subtype).to_lowercase(),
+            None => "application/octet-stream".to_owned(),
+        },
+        None if part.is_message() => "message/rfc822".to_owned(),
+        None => "text/plain".to_owned(),
+    }
+}
+
+// The snippet
+
+fn snippet(message: &MessageRef<'_>) -> String {
+    let plain = message
+        .text_body()
+        .find(|part| matches!(part.kind(), PartKind::Text))
+        .map(|part| text_prefix(&part, PLAIN_PREFIX_CHARS));
+    let text = plain.or_else(|| {
+        message
+            .html_body()
+            .find(|part| matches!(part.kind(), PartKind::Html))
+            .map(|part| {
+                let html = text_prefix(&part, HTML_PREFIX_CHARS);
+                mail_parser::html_to_text(&without_blockquotes(&html))
+            })
+    });
+    text.map(|text| snippet_from_text(&text))
+        .unwrap_or_default()
+}
+
+/// The start of a text part, decoded from its charset. A charset that can't
+/// be decoded gives the bytes read as UTF-8, with any that aren't replaced.
+fn text_prefix(part: &MessagePart<'_>, chars: usize) -> String {
+    part.text_prefix(chars)
+        .map(|text| text.into_owned())
+        .unwrap_or_else(|| {
+            String::from_utf8_lossy(&part.decoded())
+                .chars()
+                .take(chars)
+                .collect()
+        })
+}
+
+/// HTML with every `<blockquote>` element, and what it holds, taken out:
+/// where an HTML reply puts the message it quotes.
+fn without_blockquotes(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut depth = 0usize;
+    let mut position = 0;
+
+    while position < html.len() {
+        let rest = &lower[position..];
+        let tag_length = if is_tag(rest, "<blockquote") {
+            depth += 1;
+            tag_end(rest)
+        } else if is_tag(rest, "</blockquote") {
+            depth = depth.saturating_sub(1);
+            tag_end(rest)
+        } else {
+            0
+        };
+        if tag_length > 0 {
+            position += tag_length;
+            continue;
+        }
+        let ch = html[position..].chars().next().unwrap_or_default();
+        if depth == 0 {
+            out.push(ch);
+        }
+        position += ch.len_utf8().max(1);
+    }
+    out
+}
+
+/// Whether `text` starts with the tag `name`, and not a longer one.
+fn is_tag(text: &str, name: &str) -> bool {
+    text.starts_with(name)
+        && text[name.len()..]
+            .chars()
+            .next()
+            .is_none_or(|ch| ch == '>' || ch == '/' || ch.is_whitespace())
+}
+
+/// The length of the tag at the start of `text`, through its `>`.
+fn tag_end(text: &str) -> usize {
+    text.find('>').map_or(text.len(), |end| end + 1)
+}
+
+/// Up to about 200 characters of `text`, without quoted lines or the "On …
+/// wrote:" line before them, and with its whitespace collapsed. A longer
+/// text is cut at a word where it can be.
+fn snippet_from_text(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut kept = Vec::new();
+    let mut index = 0;
+
+    while index < lines.len() {
+        let line = lines[index];
+        let quote_or_attribution =
+            line.starts_with('>') || (line.starts_with("On ") && line.ends_with("wrote:"));
+        if quote_or_attribution {
+            index += 1;
+        } else if line.starts_with("On ")
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| next.ends_with("wrote:"))
+        {
+            // Gmail wraps a long "On … wrote:" line in two.
+            index += 2;
+        } else {
+            kept.push(line);
+            index += 1;
+        }
+    }
+
+    let text = collapse_whitespace(&kept.join(" "));
+    if text.chars().count() <= SNIPPET_CHARS {
+        return text;
+    }
+    let cut: String = text.chars().take(SNIPPET_CHARS + 1).collect();
+    let at_word = cut
+        .char_indices()
+        .rev()
+        .take(SNIPPET_WORD_SLACK + 1)
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(position, _)| cut[..position].to_owned());
+    at_word.unwrap_or_else(|| cut.chars().take(SNIPPET_CHARS).collect())
+}

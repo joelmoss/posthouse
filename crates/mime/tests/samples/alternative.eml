@@ -1,0 +1,21 @@
+From: =?UTF-8?Q?Ren=C3=A9e_Dubois?= <renee@example.fr>
+To: joel@example.org
+Subject: Fwd: Fw: FWD: Cafe menu
+Date: Thu, 3 Dec 2026 08:30:00 +0000
+Message-ID: <alt1@mail.example.fr>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="000000000000alt"
+
+--000000000000alt
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: quoted-printable
+
+Voil=C3=A0 le menu du caf=C3=A9 pour vendredi.
+
+--000000000000alt
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: quoted-printable
+
+<div dir=3D"ltr">Voil=C3=A0 le <b>menu</b> du caf=C3=A9 (HTML).</div>
+
+--000000000000alt--

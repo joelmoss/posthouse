@@ -1,0 +1,17 @@
+From: not an address at all
+To: <joel@example.org
+X-Junk ÿþ no colon here
+Subject: =?x-unknown?Q?Caf=E9?= half
+Date: Mon, 32 Foo 2026 99:99
+Message-ID:
+Content-Type: multipart/mixed; boundary="never"
+
+--never
+Content-Type: text/plain; charset=x-unknown
+
+Café au lait
+--never
+Content-Type: application/zip; name="cut.zip"
+Content-Transfer-Encoding: base64
+
+UEsDBBQ!!!AAgACAB
