@@ -422,7 +422,7 @@ Content-Type: text/plain\r\n\
     }
     raw.extend_from_slice(
         b"--b\r\n\
-Content-Type: text/csv; charset=iso-8859-1; name=\"figures.csv\"\r\n\
+Content-Type: text/csv; charset=utf-8; name=\"figures.csv\"\r\n\
 Content-Disposition: attachment; filename=\"figures.csv\"\r\n\
 Content-Transfer-Encoding: base64\r\n\
 \r\n",
@@ -457,7 +457,7 @@ Content-Transfer-Encoding: base64\r\n\
 
     assert_eq!(got.status, StatusCode::OK);
     assert_eq!(got.body, csv);
-    assert_eq!(got.headers["content-type"], "text/csv; charset=iso-8859-1");
+    assert_eq!(got.headers["content-type"], "text/csv; charset=utf-8");
     assert_eq!(
         got.headers["etag"],
         format!(
