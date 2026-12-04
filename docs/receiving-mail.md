@@ -128,11 +128,17 @@ Since each message has its own key, sealing is the same every time, and a
 message already stored isn't written again.
 
 **Deleting a Workspace** deletes its key first, in the same transaction, so
-its mail can't be read from then on. Deleting the key queues the
-`raw-delete` job, which removes the Workspace's objects 500 at a time,
-queueing itself again until none are left. A key deleted by hand, while its
-Workspace stays, deletes no objects: they can't be read, and new mail may be
-stored there under a new key.
+its mail can't be read from then on. Deleting the Workspace queues the
+`raw-delete` job, which removes its objects 100 at a time, queueing itself
+again until none are left. A job that dies tries again a day later. The job
+is queued by the Workspace's deletion, not its key's, so a key deleted by
+hand earlier doesn't stop the objects going with the Workspace; until then
+they stay, unreadable.
+
+A delivery can take a Workspace's key just before the Workspace is deleted
+and finish writing after the job has cleared its objects. So after writing,
+a delivery looks the key up again, and if it is gone, deletes what it wrote
+and fails.
 
 ## Downloading a message
 
@@ -143,11 +149,17 @@ Devices download stored mail as the sync spec's section 7 says:
   small whatever the message's size.
 - `GET /v1/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}` gives one part,
   decoded, with its own `Content-Type`. Finding a part means parsing the
-  whole message, so this one reads and decrypts all of it.
+  whole message, so this one reads and decrypts all of it, for now
+  ([#30](https://github.com/joelmoss/posthouse/issues/30)).
 
 Both answer only for a hash that a Message in the Mailbox holds. A hash held
 only by another Mailbox, or by none, is `not-found`, as is a Mailbox the User
 can't open, so the answer never says what is stored elsewhere.
+
+A raw message's first 1 MiB is decrypted before anything is sent, so an
+object that won't decrypt answers `500`. One that fails later can only cut
+the download off. The request log names each download's route, never its
+path, which holds the hash.
 
 Both take a `Range` of one span of bytes (`bytes=a-b`, `bytes=a-` or
 `bytes=-n`), answering `206` with its `Content-Range`; a raw message's range

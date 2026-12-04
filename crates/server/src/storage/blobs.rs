@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Why the object storage failed.
 #[derive(Debug)]
@@ -101,13 +101,17 @@ pub struct S3(AmazonS3);
 
 impl S3 {
     pub fn new(settings: &S3Settings) -> Result<Self, BlobError> {
+        let plain_http = url::Url::parse(&settings.endpoint)
+            .map_err(|error| BlobError(format!("the endpoint isn't a URL: {error}")))?
+            .scheme()
+            == "http";
         let store = AmazonS3Builder::new()
             .with_endpoint(&settings.endpoint)
             .with_region(&settings.region)
             .with_bucket_name(&settings.bucket)
             .with_access_key_id(&settings.access_key)
             .with_secret_access_key(&settings.secret_key)
-            .with_allow_http(settings.endpoint.starts_with("http://"))
+            .with_allow_http(plain_http)
             .with_virtual_hosted_style_request(false)
             .build()?;
         Ok(Self(store))
@@ -177,6 +181,7 @@ pub struct Memory {
     objects: Mutex<BTreeMap<String, Bytes>>,
     read: AtomicU64,
     puts: AtomicU64,
+    refusing_deletes: AtomicBool,
 }
 
 impl Memory {
@@ -188,6 +193,11 @@ impl Memory {
     /// How many bytes have been read, by [`Blobs::read`].
     pub fn bytes_read(&self) -> u64 {
         self.read.load(Ordering::Relaxed)
+    }
+
+    /// Makes every delete fail, as an outage would, or work again.
+    pub fn refuse_deletes(&self, refuse: bool) {
+        self.refusing_deletes.store(refuse, Ordering::Relaxed);
     }
 
     /// How many objects have been stored, by [`Blobs::put`].
@@ -254,6 +264,9 @@ impl Blobs for Memory {
     }
 
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
+        if self.refusing_deletes.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(BlobError("deletes are refused".into())) });
+        }
         self.objects.lock().unwrap().remove(name);
         Box::pin(async { Ok(()) })
     }

@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -26,6 +27,11 @@ const BATCH: u64 = 16 * CHUNK;
 
 /// `GET /v1/mailboxes/{mailbox_id}/raw/{hash}`: the raw message, as
 /// `message/rfc822`, read and decrypted a batch at a time.
+///
+/// The first batch is read before anything is sent, so an object that
+/// won't decrypt there answers `500`, not a `200` that stops part-way and
+/// says it may be kept for good. A later batch that fails can only cut
+/// the download off.
 pub async fn message(
     State(state): State<AppState>,
     signed_in: SignedIn,
@@ -35,12 +41,21 @@ pub async fn message(
     let (hash, stored) = find(&state, &signed_in, &mailbox_id, &hash).await?;
     let tag = etag(&storage::hex(&hash));
     let len = stored.len();
-    let (status, range) = match requested(&headers, len, &tag) {
-        Requested::Whole => (StatusCode::OK, 0..len),
-        Requested::Part(range) => (StatusCode::PARTIAL_CONTENT, range),
-        Requested::Unsatisfiable => return Ok(unsatisfiable(len)),
+    let Some((status, range)) = sending(&headers, len, &tag) else {
+        return Ok(unsatisfiable(len));
     };
-    let body = stream(state.storage.clone(), Arc::new(stored), range.clone());
+    let first_end = batch_end(range.start, range.end);
+    let first = state
+        .storage
+        .read(&stored, range.start..first_end)
+        .await
+        .map_err(Problem::internal)?;
+    let body = stream(
+        state.storage.clone(),
+        Arc::new(stored),
+        first.into(),
+        first_end..range.end,
+    );
     let mut response = (status, body).into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -87,10 +102,8 @@ pub async fn part(
     let tag = etag(&format!("{}/{}", storage::hex(&hash), part_tag(&decoded)));
     let body = Bytes::from(decoded.body);
     let len = body.len() as u64;
-    let (status, range) = match requested(&headers, len, &tag) {
-        Requested::Whole => (StatusCode::OK, 0..len),
-        Requested::Part(range) => (StatusCode::PARTIAL_CONTENT, range),
-        Requested::Unsatisfiable => return Ok(unsatisfiable(len)),
+    let Some((status, range)) = sending(&headers, len, &tag) else {
+        return Ok(unsatisfiable(len));
     };
     let body = body.slice(range.start as usize..range.end as usize);
     let mut response = (status, body).into_response();
@@ -154,20 +167,26 @@ async fn find(
 
 /// The body of a download: `range` of the message, read and decrypted a
 /// batch of chunks at a time, so memory stays small whatever its size.
-fn stream(storage: Storage, stored: Arc<Stored>, range: Range<u64>) -> Body {
-    let batches = futures_util::stream::try_unfold(range.start, move |at| {
+fn stream(storage: Storage, stored: Arc<Stored>, first: Bytes, rest: Range<u64>) -> Body {
+    let rest = futures_util::stream::try_unfold(rest.start, move |at| {
         let storage = storage.clone();
         let stored = stored.clone();
-        let end = range.end.min(at - at % CHUNK + BATCH);
+        let end = batch_end(at, rest.end);
         async move {
-            if at >= range.end {
+            if at >= rest.end {
                 return Ok(None);
             }
             let bytes = storage.read(&stored, at..end).await?;
             Ok::<_, crate::jobs::Error>(Some((Bytes::from(bytes), end)))
         }
     });
-    Body::from_stream(batches)
+    Body::from_stream(futures_util::stream::once(async { Ok(first) }).chain(rest))
+}
+
+/// Where the batch of a download that starts at `at` ends: at the end of
+/// the 16th chunk it touches, or at `end`, whichever is first.
+fn batch_end(at: u64, end: u64) -> u64 {
+    end.min(at - at % CHUNK + BATCH)
 }
 
 fn etag(tag: &str) -> String {
@@ -234,6 +253,17 @@ fn requested(headers: &HeaderMap, len: u64, tag: &str) -> Requested {
                 Requested::Part(start..end)
             }
         }
+    }
+}
+
+/// The status a download answers with and the bytes it sends, from what
+/// `headers` ask for of a body `len` bytes long, tagged `tag`; or nothing,
+/// for a range past the end.
+fn sending(headers: &HeaderMap, len: u64, tag: &str) -> Option<(StatusCode, Range<u64>)> {
+    match requested(headers, len, tag) {
+        Requested::Whole => Some((StatusCode::OK, 0..len)),
+        Requested::Part(range) => Some((StatusCode::PARTIAL_CONTENT, range)),
+        Requested::Unsatisfiable => None,
     }
 }
 

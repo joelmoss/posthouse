@@ -5,9 +5,10 @@
 //! are there.
 //!
 //! A Workspace's key is 256 random bits, made the first time it receives
-//! mail and kept in Postgres, encrypted under the master key. Deleting it
-//! makes the Workspace's mail unreadable at once; a trigger then queues the
-//! `raw-delete` job, which removes its objects.
+//! mail and kept in Postgres, encrypted under the master key. Deleting a
+//! Workspace deletes its key first, which makes its mail unreadable at
+//! once; a trigger on the Workspace then queues the `raw-delete` job, which
+//! removes its objects.
 
 pub mod blobs;
 pub mod sealed;
@@ -33,8 +34,9 @@ use crate::master_key::MasterKey;
 /// The job that removes a Workspace's objects once its key is gone, queued
 /// by a trigger on `workspace_keys`.
 pub const DELETE_JOB: &str = "raw-delete";
-/// How many objects one `raw-delete` job removes before queueing the next.
-const DELETE_BATCH: usize = 500;
+/// How many objects one `raw-delete` job removes before queueing the next,
+/// well within a job's time limit even when each delete is slow.
+const DELETE_BATCH: usize = 100;
 
 /// A message's SHA-256 hash, which names it in the sync API.
 pub type Hash = [u8; 32];
@@ -223,7 +225,18 @@ impl Storage {
 
     /// Stores a raw message, encrypted, under its Workspace's key, and
     /// returns its hash. A message already stored isn't written again.
-    pub async fn store(&self, key: &WorkspaceKey, raw: Bytes) -> Result<Hash, jobs::Error> {
+    ///
+    /// The Workspace may be deleted while its message is written, and its
+    /// `raw-delete` job may have finished before the write lands. So once
+    /// written, the key is looked up again: if it is gone, the object is
+    /// deleted here and the delivery fails. If it is still there, the
+    /// deletion hasn't committed, so its job runs later and finds the object.
+    pub async fn store(
+        &self,
+        db: &PgPool,
+        key: &WorkspaceKey,
+        raw: Bytes,
+    ) -> Result<Hash, jobs::Error> {
         let hash = hash(&raw);
         let name = key.object_name(&hash);
         if self.blobs.size(&name).await?.is_some() {
@@ -233,6 +246,20 @@ impl Storage {
         // Sealing 50 MB takes a moment: off the async threads.
         let sealed = tokio::task::spawn_blocking(move || sealed::seal(&object_key, &raw)).await?;
         self.blobs.put(&name, sealed.into()).await?;
+        let kept = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM workspace_keys WHERE workspace_id = $1) AS "kept!""#,
+            key.workspace_id
+        )
+        .fetch_one(db)
+        .await?;
+        if !kept {
+            self.blobs.delete(&name).await?;
+            return Err(format!(
+                "Workspace {} was deleted while its mail was stored",
+                key.workspace_id
+            )
+            .into());
+        }
         Ok(hash)
     }
 
@@ -270,13 +297,17 @@ impl Storage {
 /// The `raw-delete` job, added to `kinds`.
 pub fn kinds(kinds: Kinds, storage: &Storage) -> Kinds {
     let storage = storage.clone();
-    kinds.add(DELETE_JOB, move |conn, job| {
-        let storage = storage.clone();
-        Box::pin(async move { delete_objects(conn, job, &storage).await })
-    })
+    kinds
+        .add(DELETE_JOB, move |conn, job| {
+            let storage = storage.clone();
+            Box::pin(async move { delete_objects(conn, job, &storage).await })
+        })
+        .on_death(DELETE_JOB, |conn, job, _error| {
+            Box::pin(gave_up_deleting(conn, job))
+        })
 }
 
-/// The `raw-delete` job for a Workspace. The trigger on `workspace_keys`
+/// The `raw-delete` job for a Workspace. The trigger on `workspaces`
 /// queues the same.
 fn delete_job(workspace_id: Uuid) -> NewJob {
     NewJob::new(DELETE_JOB)
@@ -284,19 +315,37 @@ fn delete_job(workspace_id: Uuid) -> NewJob {
         .key(format!("{DELETE_JOB}:{workspace_id}"))
 }
 
+/// The Workspace a `raw-delete` job is for, from its payload.
+fn deleted_workspace(job: &Job) -> Result<Uuid, jobs::Error> {
+    job.payload["workspace_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| format!("no workspace_id in {}", job.payload).into())
+}
+
+/// What a dead `raw-delete` job leaves: a fresh one a day later, so a long
+/// outage at the object storage doesn't leave a deleted Workspace's mail
+/// there for good.
+async fn gave_up_deleting(conn: &mut PgConnection, job: &Job) -> Result<(), jobs::Error> {
+    let workspace_id = deleted_workspace(job)?;
+    jobs::queue(
+        conn,
+        delete_job(workspace_id).after(std::time::Duration::from_secs(24 * 60 * 60)),
+    )
+    .await?;
+    Ok(())
+}
+
 /// The `raw-delete` job: removes a deleted Workspace's objects, a batch at
-/// a time, queueing itself again while any are left. A Workspace that still
-/// exists, whose key was deleted by hand, keeps its objects: they can't be
-/// read, and new mail may already be stored there under a new key.
+/// a time, queueing itself again while any are left. A job for a Workspace
+/// that still exists, which only a job queued by hand can be, removes
+/// nothing.
 async fn delete_objects(
     conn: &mut PgConnection,
     job: &Job,
     storage: &Storage,
 ) -> Result<(), jobs::Error> {
-    let workspace_id: Uuid = job.payload["workspace_id"]
-        .as_str()
-        .and_then(|id| id.parse().ok())
-        .ok_or_else(|| format!("no workspace_id in {}", job.payload))?;
+    let workspace_id = deleted_workspace(job)?;
     let exists = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = $1) AS "exists!""#,
         workspace_id
@@ -304,7 +353,7 @@ async fn delete_objects(
     .fetch_one(&mut *conn)
     .await?;
     if exists {
-        tracing::warn!(%workspace_id, "a Workspace's key was deleted, but not the Workspace: its objects are kept");
+        tracing::warn!(%workspace_id, "a raw-delete job for a Workspace that exists: its objects are kept");
         return Ok(());
     }
     let names = storage

@@ -1,7 +1,7 @@
 //! The HTTP routes: the API under `/v1`, the health check and the website.
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -45,16 +45,19 @@ pub fn router(state: AppState) -> Router {
         .merge(web::routes(state.clone()))
         .with_state(state)
         .layer(
-            // One line per request: method, path, status and duration. Never
-            // headers, bodies or query strings, which carry tokens,
-            // passwords and mail.
+            // One line per request: method, route, status and duration.
+            // Never headers, bodies or query strings, which carry tokens,
+            // passwords and mail, and never the path a route matched, such
+            // as `/v1/mailboxes/{mailbox_id}/raw/{hash}`, whose hash would
+            // tell anyone reading the logs which messages a Mailbox holds.
+            // Only a path no route matched is logged as it came.
             TraceLayer::new_for_http()
                 .make_span_with(|request: &Request| {
-                    tracing::info_span!(
-                        "request",
-                        method = %request.method(),
-                        path = %request.uri().path(),
-                    )
+                    let path = match request.extensions().get::<MatchedPath>() {
+                        Some(route) => route.as_str(),
+                        None => request.uri().path(),
+                    };
+                    tracing::info_span!("request", method = %request.method(), path)
                 })
                 .on_request(())
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
