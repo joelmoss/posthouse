@@ -350,6 +350,7 @@ fn findings(ownership: Finding, spf: Finding, dmarc: Finding, mx: Finding) -> Fi
         ownership,
         spf,
         dkim: [Finding::right(), Finding::right()],
+        dkim_checked: true,
         dmarc,
         mx,
         dkim_new: false,
@@ -455,9 +456,29 @@ fn new_dkim_cnames_missing_are_not_yet_a_clear_failure() {
     );
     new.dkim = [Finding::missing(), Finding::missing()];
     new.dkim_new = true;
-    assert_eq!(new.reached(Stage::Receiving, true), Stage::Verified);
+    assert_eq!(new.reached(Stage::Receiving, true), Stage::Receiving);
     assert!(!new.clearly_short(Stage::Verified, Stage::Receiving));
     // Other records of the stage still count.
     new.spf = Finding::missing();
     assert!(new.clearly_short(Stage::Verified, Stage::Receiving));
+}
+
+#[test]
+fn new_dkim_cnames_keep_a_domain_already_past_sending_ready_but_never_lift_one() {
+    // Receiving from before DKIM, its CNAMEs not added yet, and MX gone.
+    let mut legacy = findings(
+        Finding::right(),
+        Finding::right(),
+        Finding::right(),
+        Finding::missing(),
+    );
+    legacy.dkim = [Finding::missing(), Finding::missing()];
+    legacy.dkim_new = true;
+    assert_eq!(legacy.reached(Stage::Receiving, true), Stage::SendingReady);
+    assert_eq!(
+        legacy.reached(Stage::SendingReady, true),
+        Stage::SendingReady
+    );
+    // A Domain not yet Sending-ready still needs them.
+    assert_eq!(legacy.reached(Stage::Verified, true), Stage::Verified);
 }

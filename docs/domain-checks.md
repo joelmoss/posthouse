@@ -131,7 +131,7 @@ needing a fix (with what was found and what is wrong), or couldn't check:
 | --- | --- | --- |
 | Ownership record | TXT at `_posthouse.<domain>` | `posthouse-verification=<token>`, the token the Domain's own: 128 random bits. Needed once ([ADR 0014](adr/0014-verified-is-the-floor.md)). |
 | SPF | TXT at `<domain>` | One SPF record that includes `_spf.posthousemail.net` with no `-`, `~` or `?` in front, before any `all`, and needs at most 10 DNS lookups with everything it includes. If the domain has one, the page suggests it with ours added. |
-| DKIM | CNAMEs at `ph1._domainkey.<domain>` and `ph2._domainkey.<domain>` | Each points at `ph1.<domain id>.dkim.posthousemail.net` or `ph2.…`, where [its key](#dkim-keys) is published. Each shows its own state. "Available once the domain is verified" until then, and "being prepared" until the keys are published; only then are they checked. |
+| DKIM | CNAMEs at `ph1._domainkey.<domain>` and `ph2._domainkey.<domain>` | Each points at `ph1.<domain id>.dkim.posthousemail.net` or `ph2.…`, where [its key](#dkim-keys) is published. Each shows its own state. "Available once the domain is verified" until then, and "being prepared" until the keys are published; only then are they checked, showing "Checking" until the first Check that asks for them. |
 | DMARC | TXT at `_dmarc.<domain>` | One valid record, with a policy. On a subdomain, the registered domain's record counts, shown as "inherited from example.com". |
 | MX | MX at `<domain>` | Exactly `10 mx1.posthousemail.net` and `20 mx2.posthousemail.net`. |
 
@@ -168,7 +168,9 @@ highest stage still right, never below Verified. A Check that couldn't
 reach the nameservers doesn't count, but 7 days of only those drop it too.
 Nor do the DKIM CNAMEs count as a clear failure until 14 days after the
 keys were published: Domains already past Sending-ready when DKIM joined
-it had none to add, and get that long to.
+it had none to add, and get that long to. Until then they keep such a
+Domain at Sending-ready, though it can drop from Receiving to there; they
+never lift a Domain to Sending-ready.
 A lookup beyond the nameservers that fails, such as a domain an SPF record
 includes, counts as neither.
 A drop is logged as a warning, "a domain dropped back a stage", and shown
@@ -252,11 +254,14 @@ How Rspamd reads them is decided in M2.
 
 - **Made by a job.** The Check that makes a Domain Verified queues a
   `dkim-publish` job, so making keys never holds up a request. The job makes
-  the keys if the Domain has none, stores them, publishes them, and brings
-  the Domain's `domain-check` forward to now, so it is checked straight
-  away. If publishing fails, the job rolls back, and its next try makes new
-  keys, which is harmless: publishing replaces whatever a name held.
-  Domains already past Unverified got the job from the migration.
+  the keys if the Domain has none, publishes them, then stores them, and
+  brings the Domain's `domain-check` forward to now, so it is checked
+  straight away. If publishing fails, the job rolls back, and its next try
+  makes new keys, which is harmless: publishing replaces whatever a name
+  held. A Domain deleted before the keys are stored has both its records
+  removed, since a try may have published one. Domains already past
+  Unverified got the job from the migration, and the hourly clean-up queues
+  it for any Domain past Unverified left without keys or a job.
 - **Kept encrypted.** `dkim_keys` holds each public key, as its DKIM
   record's `p=`, and the private key as PKCS#8, encrypted with AES-256-GCM
   under the master key, with its nonce and the master key's version, so the
@@ -269,7 +274,7 @@ How Rspamd reads them is decided in M2.
   logged, as "would publish a DKIM key".
 - **Removed** when a key is deleted, with its Domain or on its own, even by
   hand in SQL: a trigger on `dkim_keys` queues a `dkim-unpublish` job for
-  its record.
+  its record. One that dies is queued again a day later.
 - Keys are made with the pure-Rust `rsa` crate. Its known timing weakness
   (RUSTSEC-2023-0071) is in decrypting and signing, which Rspamd does, not
   this server.

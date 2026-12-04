@@ -287,6 +287,8 @@ enum CardState {
     Wrong,
     Unknown,
     Waiting,
+    /// Ready to check, but not checked yet.
+    Checking,
 }
 
 impl CardState {
@@ -305,7 +307,7 @@ impl CardState {
             Self::Missing => "missing",
             Self::Wrong => "wrong",
             Self::Unknown => "unknown",
-            Self::Waiting => "waiting",
+            Self::Waiting | Self::Checking => "waiting",
         }
     }
 
@@ -316,6 +318,7 @@ impl CardState {
             Self::Wrong => "Needs a fix",
             Self::Unknown => "Couldn't check",
             Self::Waiting => "Not yet",
+            Self::Checking => "Checking",
         }
     }
 }
@@ -542,7 +545,7 @@ fn dkim_card(domain: &Domain) -> Card {
     let findings = domain
         .findings
         .as_ref()
-        .filter(|_| domain.dkim_keys)
+        .filter(|f| domain.dkim_keys && f.dkim_checked)
         .map(|f| &f.dkim);
     let entries: Vec<Entry> = dkim::SELECTORS
         .into_iter()
@@ -554,7 +557,7 @@ fn dkim_card(domain: &Domain) -> Card {
                     kind: "CNAME",
                     host,
                     value: if domain.stage >= Stage::Verified {
-                        "Being prepared. It will show here in a moment."
+                        "Being prepared. It will show here once it's ready."
                     } else {
                         "Available once the domain is verified"
                     }
@@ -564,7 +567,7 @@ fn dkim_card(domain: &Domain) -> Card {
                 };
             }
             Entry {
-                state: Some(findings.map_or(CardState::Unknown, |f| CardState::of(f[i].status))),
+                state: Some(findings.map_or(CardState::Checking, |f| CardState::of(f[i].status))),
                 ..entry("CNAME", &host, &dkim::target(selector, domain.id))
             }
         })
@@ -572,6 +575,8 @@ fn dkim_card(domain: &Domain) -> Card {
     let states: Vec<CardState> = entries.iter().filter_map(|entry| entry.state).collect();
     let state = if states.is_empty() {
         CardState::Waiting
+    } else if states.contains(&CardState::Checking) {
+        CardState::Checking
     } else if states.iter().all(|state| *state == CardState::Right) {
         CardState::Right
     } else if states.contains(&CardState::Wrong) {

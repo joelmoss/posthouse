@@ -32,8 +32,8 @@ On shutdown, each worker finishes the job it is running and stops.
 | `dbl-lookup` | Retries a blocklist lookup that failed at sign-up ([the domain checks](domain-checks.md)), and raises `dbl_unknown` once it is dead. | `dbl-lookup:<domain id>` |
 | `rdap-age` | Looks up a Domain's age, and raises `age_unknown` once it is dead. | `rdap-age:<domain id>` |
 | `domain-check` | Checks a Domain's records ([the records page and its Checks](domain-checks.md#the-records-page-and-its-checks)), and queues its own next run: hourly for 7 days after the Domain was added or changed stage, then daily. It stops for a Domain another Workspace has verified, or the blocklist lists. Once dead, it queues a fresh one a day later. | `domain-check:<domain id>` |
-| `dkim-publish` | Makes a Domain's two DKIM keys if it has none, stores them encrypted, publishes them, and brings its `domain-check` forward to now ([DKIM keys](domain-checks.md#dkim-keys)). Queued when the Domain becomes Verified. A failed try rolls back, and the next makes new keys. Once dead, it queues a fresh one a day later. | `dkim-publish:<domain id>` |
-| `dkim-unpublish` | Removes a deleted DKIM key's published record. Queued by a trigger on `dkim_keys`, so a Domain deleted by hand is caught too. | `dkim-unpublish:<record name>` |
+| `dkim-publish` | Makes a Domain's two DKIM keys if it has none, publishes them, stores them encrypted, and brings its `domain-check` forward to now ([DKIM keys](domain-checks.md#dkim-keys)). Queued when the Domain becomes Verified, and by the hourly clean-up for one left without keys. A failed try rolls back, and the next makes new keys. For a Domain gone, it removes both records. Once dead, it queues a fresh one a day later. | `dkim-publish:<domain id>` |
+| `dkim-unpublish` | Removes a deleted DKIM key's published record. Queued by a trigger on `dkim_keys`, so a Domain deleted by hand is caught too. Once dead, it queues a fresh one a day later. | `dkim-unpublish:<record name>` |
 
 A kind can do something when one of its jobs dies, in the same transaction
 that marks it dead, acting as the job. If that fails, it is logged as an

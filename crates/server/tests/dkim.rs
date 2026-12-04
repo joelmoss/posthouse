@@ -315,3 +315,92 @@ async fn a_domain_already_receiving_gets_time_to_add_its_dkim_cnames(db: PgPool)
     }
     assert_eq!(stage(&db, id).await, "verified");
 }
+
+/// Deletes the Domain by hand, as an operator would in SQL.
+async fn delete_by_hand(db: &PgPool, id: Uuid) {
+    let mut conn = setup(db).await;
+    for statement in [
+        "DELETE FROM addresses WHERE domain_id = $1",
+        "DELETE FROM domain_reviews WHERE domain_id = $1",
+        "DELETE FROM domains WHERE id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_domain_deleted_after_a_partial_publish_has_its_records_removed(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    add_ownership_record(&db, &stand_ins, id).await;
+    // `ph1` publishes, `ph2` fails, and the keys roll back.
+    stand_ins.publisher.fail_next(&published_at("ph2", id));
+    check_now(&db, id).await;
+    run_jobs(&db, &stand_ins).await;
+    assert_eq!(stand_ins.publisher.names(), [published_at("ph1", id)]);
+    assert!(keys(&db, id).await.is_empty());
+
+    delete_by_hand(&db, id).await;
+    wait_for_retries(&db).await;
+    run_jobs(&db, &stand_ins).await;
+
+    assert!(stand_ins.publisher.names().is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_dead_removal_is_tried_again_a_day_later(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    add_ownership_record(&db, &stand_ins, id).await;
+    check_now(&db, id).await;
+    run_jobs(&db, &stand_ins).await;
+    delete_by_hand(&db, id).await;
+    // On to its last try, which fails.
+    sqlx::query(
+        "UPDATE jobs SET attempts = $1 - 1 WHERE kind = 'dkim-unpublish' AND payload ->> 'name' = $2",
+    )
+    .bind(jobs::MAX_ATTEMPTS)
+    .bind(published_at("ph1", id))
+    .execute(&db)
+    .await
+    .unwrap();
+    stand_ins.publisher.fail_next(&published_at("ph1", id));
+
+    let ran = run_jobs(&db, &stand_ins).await;
+
+    assert!(
+        ran.iter()
+            .any(|ran| matches!(ran, jobs::Ran::Failed { dead: true, .. })),
+        "{ran:?}"
+    );
+    let hours: Option<i64> = sqlx::query_scalar(
+        "SELECT round(extract(epoch FROM run_at - now()) / 3600)::bigint FROM jobs
+         WHERE key = 'dkim-unpublish:' || $1 AND dead_at IS NULL",
+    )
+    .bind(published_at("ph1", id))
+    .fetch_optional(&db)
+    .await
+    .unwrap();
+    assert_eq!(hours, Some(24));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_clean_up_queues_keys_for_a_verified_domain_left_without_them(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    // Verified with no `dkim-publish` job, as by a server from before them.
+    sqlx::query("UPDATE domains SET stage = 'verified', dbl_clean_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut setup(&db).await)
+        .await
+        .unwrap();
+
+    posthouse_server::cleanup::run(&db).await.unwrap();
+    run_jobs(&db, &stand_ins).await;
+
+    assert_eq!(keys(&db, id).await.len(), 2);
+}

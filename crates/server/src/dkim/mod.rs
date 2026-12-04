@@ -232,6 +232,9 @@ pub fn kinds(kinds: Kinds, dkim: &Dkim) -> Kinds {
         .on_death(PUBLISH_JOB, |conn, job, _error| {
             Box::pin(gave_up(conn, job))
         })
+        .on_death(UNPUBLISH_JOB, |conn, job, _error| {
+            Box::pin(gave_up_removing(conn, job))
+        })
 }
 
 /// The Domain's `dkim-publish` job.
@@ -239,6 +242,42 @@ pub fn publish_job(domain_id: Uuid) -> NewJob {
     NewJob::new(PUBLISH_JOB)
         .payload(json!({ "domain_id": domain_id }))
         .key(format!("{PUBLISH_JOB}:{domain_id}"))
+}
+
+/// The `dkim-unpublish` job for the record at `name`. The trigger on
+/// `dkim_keys` queues the same.
+fn unpublish_job(name: &str) -> NewJob {
+    NewJob::new(UNPUBLISH_JOB)
+        .payload(json!({ "name": name }))
+        .key(format!("{UNPUBLISH_JOB}:{name}"))
+}
+
+/// Queues a `dkim-publish` job for every Domain past Unverified that has no
+/// keys and none waiting, such as one made Verified by a server from before
+/// DKIM keys, or by hand. Run by the hourly clean-up, outside any other
+/// transaction, since it waits for a running job with the same key.
+pub async fn queue_missing(db: &PgPool) -> sqlx::Result<()> {
+    sqlx::query!(
+        "INSERT INTO jobs (kind, payload, key)
+         SELECT $1, jsonb_build_object('domain_id', d.id), $1 || ':' || d.id
+         FROM domains d
+         WHERE d.stage <> 'unverified'
+           AND NOT EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id)
+         ON CONFLICT (key) WHERE dead_at IS NULL DO NOTHING",
+        PUBLISH_JOB
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Removes both of a Domain's records, which a try that failed part-way,
+/// or a Domain deleted while its keys were made, can leave.
+async fn remove_both(dkim: &Dkim, domain_id: Uuid) -> Result<(), jobs::Error> {
+    for selector in SELECTORS {
+        dkim.publisher.remove(&target(selector, domain_id)).await?;
+    }
+    Ok(())
 }
 
 /// One key, made and encrypted.
@@ -273,14 +312,21 @@ async fn make(master: &MasterKey, domain_id: Uuid) -> Result<Vec<Made>, jobs::Er
     .await?
 }
 
-/// The `dkim-publish` job: makes the Domain's keys if it has none, stores
-/// them, publishes them, and has the Domain checked straight away. If
+/// The `dkim-publish` job: makes the Domain's keys if it has none,
+/// publishes them, stores them, and has the Domain checked straight away. If
 /// publishing fails, the job's writes roll back, and its next try makes new
 /// keys, which is harmless: publishing replaces what a name held.
+///
+/// The keys are stored only after they are published, so the lock their
+/// rows take on the Domain isn't held while the publisher answers, which
+/// would hold up a Check from the website. A Domain gone by then, or before
+/// the job ran, has its records removed: an earlier try may have published
+/// one.
 async fn publish(conn: &mut PgConnection, job: &Job, dkim: &Dkim) -> Result<(), jobs::Error> {
-    let Some((domain_id, _)) = crate::checks::domain(conn, job).await? else {
-        return Ok(());
-    };
+    let domain_id = crate::checks::domain_id(job)?;
+    if crate::checks::domain(conn, job).await?.is_none() {
+        return remove_both(dkim, domain_id).await;
+    }
     let has_keys = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM dkim_keys WHERE domain_id = $1) AS "has!""#,
         domain_id
@@ -297,7 +343,12 @@ async fn publish(conn: &mut PgConnection, job: &Job, dkim: &Dkim) -> Result<(), 
     jobs::queue_or_bring_forward(conn, checker::now(domain_id)).await?;
     let made = make(&dkim.master_key, domain_id).await?;
     for key in &made {
-        sqlx::query!(
+        dkim.publisher
+            .publish(&target(key.selector, domain_id), &record(&key.public_key))
+            .await?;
+    }
+    for key in &made {
+        let stored = sqlx::query!(
             "INSERT INTO dkim_keys
                  (workspace_id, domain_id, selector, public_key, private_key, nonce, master_key_version)
              SELECT workspace_id, id, $2, $3, $4, $5, $6 FROM domains WHERE id = $1",
@@ -310,11 +361,10 @@ async fn publish(conn: &mut PgConnection, job: &Job, dkim: &Dkim) -> Result<(), 
         )
         .execute(&mut *conn)
         .await?;
-    }
-    for key in &made {
-        dkim.publisher
-            .publish(&target(key.selector, domain_id), &record(&key.public_key))
-            .await?;
+        if stored.rows_affected() == 0 {
+            // Deleted while its keys were made.
+            return remove_both(dkim, domain_id).await;
+        }
     }
     tracing::info!(%domain_id, "published a domain's DKIM keys");
     Ok(())
@@ -332,12 +382,29 @@ async fn gave_up(conn: &mut PgConnection, job: &Job) -> Result<(), jobs::Error> 
     Ok(())
 }
 
-/// The `dkim-unpublish` job: removes a deleted key's record.
-async fn unpublish(job: &Job, dkim: &Dkim) -> Result<(), jobs::Error> {
-    let name = job.payload["name"]
+/// What a dead `dkim-unpublish` job leaves: a fresh one a day later, so a
+/// long outage at the publisher doesn't leave the record published for good.
+async fn gave_up_removing(conn: &mut PgConnection, job: &Job) -> Result<(), jobs::Error> {
+    let name = record_name(job)?;
+    jobs::queue(
+        conn,
+        unpublish_job(name).after(Duration::from_secs(24 * 60 * 60)),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The record a `dkim-unpublish` job removes, from its payload.
+fn record_name(job: &Job) -> Result<&str, jobs::Error> {
+    job.payload["name"]
         .as_str()
         .filter(|name| name.ends_with(&format!(".{ZONE}")))
-        .ok_or_else(|| format!("no DKIM record name in {}", job.payload))?;
+        .ok_or_else(|| format!("no DKIM record name in {}", job.payload).into())
+}
+
+/// The `dkim-unpublish` job: removes a deleted key's record.
+async fn unpublish(job: &Job, dkim: &Dkim) -> Result<(), jobs::Error> {
+    let name = record_name(job)?;
     dkim.publisher.remove(name).await?;
     tracing::info!(name, "removed a deleted DKIM key's record");
     Ok(())

@@ -606,3 +606,24 @@ async fn each_dkim_cname_shows_found_missing_or_what_is_wrong(db: PgPool) {
     assert_eq!(entry_states(&page, "dkim"), ["right", "right"]);
     assert_eq!(card(&page, "dkim"), "right");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn dkim_cnames_say_checking_until_their_first_check(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let (app, session, id) = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    records_page(&app, id, &session).await;
+    run_due_jobs(&db, &stand_ins).await;
+    // The latest result from before the keys were published, as when the
+    // page loads between the keys' job and the Check it brings forward.
+    set(&db, id, "last_check = last_check - 'dkim_checked'").await;
+
+    let page = records_page(&app, id, &session).await;
+
+    assert_eq!(entry_states(&page, "dkim"), ["waiting", "waiting"]);
+    assert_eq!(card(&page, "dkim"), "waiting");
+    let text = shown(&page);
+    let dkim = &text[text.find("dkim-title").unwrap()..];
+    assert!(dkim.contains("Checking"), "{dkim}");
+    assert!(!dkim[..dkim.find("</article>").unwrap()].contains("Couldn't check"));
+}

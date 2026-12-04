@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO jobs (kind, payload, key)\n         SELECT $1, jsonb_build_object('domain_id', d.id), $1 || ':' || d.id\n         FROM domains d\n         WHERE d.stage <> 'unverified'\n           AND NOT EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id)\n         ON CONFLICT (key) WHERE dead_at IS NULL DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "73452b6580820e5ac8e3a70bad2c70cee9a64b8fba510708316eb2acde1be570"
+}

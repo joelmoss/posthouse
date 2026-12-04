@@ -3,7 +3,8 @@
 //! deletion markers past the 30 days they are kept (section 4), and sign-ups
 //! whose Domain was never verified (docs/build-plan.md, step 4). It also
 //! adds the audit trail's coming months and drops those past 12 months
-//! (step 5), and deletes jobs that died over 30 days ago (step 6).
+//! (step 5), deletes jobs that died over 30 days ago, and queues DKIM keys
+//! for any Domain past Unverified left without them (step 6).
 
 use sqlx::PgPool;
 use std::time::Duration;
@@ -36,6 +37,7 @@ pub async fn run(db: &PgPool) -> sqlx::Result<()> {
     crate::web::session::end_expired(db).await?;
     crate::sign_up::delete_unverified(db).await?;
     crate::jobs::delete_dead(db).await?;
+    crate::dkim::queue_missing(db).await?;
     let mailboxes = sqlx::query_scalar!(
         "SELECT DISTINCT mailbox_id FROM deletion_markers
          WHERE deleted_at < now() - make_interval(days => $1)",

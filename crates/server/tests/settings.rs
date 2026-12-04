@@ -150,3 +150,25 @@ fn the_master_key_and_cloudflare_token_never_show_in_debug_output() {
     assert!(!shown.contains("c2VjcmV0"), "{shown}");
     assert!(shown.contains("version: 3"), "{shown}");
 }
+
+#[test]
+fn a_blank_dkim_publish_setting_counts_as_unset() {
+    let settings = settings(&[
+        ("POSTHOUSE_DQS_KEY", "k"),
+        ("POSTHOUSE_DKIM_PUBLISH", " "),
+        ("POSTHOUSE_CLOUDFLARE_TOKEN", "cf-token-123"),
+        ("POSTHOUSE_CLOUDFLARE_ZONE_ID", "zone123"),
+    ])
+    .unwrap();
+    assert!(matches!(settings.dkim, DkimPublishing::Cloudflare { .. }));
+    let local = settings_log(" log ");
+    assert_eq!(local.dkim, DkimPublishing::Log);
+}
+
+fn settings_log(value: &str) -> Settings {
+    settings(&[
+        ("POSTHOUSE_DQS_KEY", "k"),
+        ("POSTHOUSE_DKIM_PUBLISH", value),
+    ])
+    .unwrap()
+}

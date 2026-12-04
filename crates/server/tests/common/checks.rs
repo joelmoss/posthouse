@@ -246,7 +246,7 @@ impl MemoryPublisher {
         names
     }
 
-    /// Makes the next publish at `name` fail.
+    /// Makes the next publish or removal at `name` fail.
     pub fn fail_next(&self, name: &str) {
         self.failing.lock().unwrap().insert(name.to_owned());
     }
@@ -271,8 +271,13 @@ impl Publisher for MemoryPublisher {
     }
 
     fn remove<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), PublishFailed>> {
-        self.published.lock().unwrap().remove(name);
-        Box::pin(async { Ok(()) })
+        let outcome = if self.failing.lock().unwrap().remove(name) {
+            Err(PublishFailed("the stand-in fails to remove".into()))
+        } else {
+            self.published.lock().unwrap().remove(name);
+            Ok(())
+        };
+        Box::pin(async move { outcome })
     }
 }
 
