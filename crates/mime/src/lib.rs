@@ -17,6 +17,8 @@ const SNIPPET_WORD_SLACK: usize = 20;
 /// for a reply written below a long quote.
 const PLAIN_PREFIX_CHARS: usize = 16 * 1024;
 const HTML_PREFIX_CHARS: usize = 256 * 1024;
+/// The longest `cid:` reference looked for in HTML, in bytes.
+const CONTENT_ID_MAX_BYTES: usize = 256;
 
 /// What a raw message says about itself: every field a Message row holds
 /// that comes from the message, and its threading keys.
@@ -250,12 +252,17 @@ fn content_ids_used_by_html(leaves: &[(String, MessagePart<'_>)]) -> HashSet<Str
             continue;
         }
         let html = part.text().unwrap_or_default().to_lowercase();
-        for (start, _) in html.match_indices("cid:") {
-            let rest = &html[start + "cid:".len()..];
-            let end = rest
+        let mut rest = html.as_str();
+        while let Some(start) = rest.find("cid:") {
+            rest = &rest[start + "cid:".len()..];
+            // Content-IDs are short. Looking no further, and going on after
+            // what was read, keeps a body full of `cid:` linear.
+            let limit = rest.floor_char_boundary(CONTENT_ID_MAX_BYTES.min(rest.len()));
+            let end = rest[..limit]
                 .find(|ch: char| matches!(ch, '"' | '\'' | '>' | ')' | '<') || ch.is_whitespace())
-                .unwrap_or(rest.len());
+                .unwrap_or(limit);
             used.insert(rest[..end].to_owned());
+            rest = &rest[end..];
         }
     }
     used

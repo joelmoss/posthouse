@@ -414,3 +414,14 @@ fn deeply_nested_parts_parse() {
         decode_part(raw.as_bytes(), &listed.part).expect("a listed part decodes");
     }
 }
+
+#[test]
+fn html_full_of_cid_references_parses_quickly() {
+    let html = "cid:".repeat(500_000);
+    let raw = message(&format!(
+        "Content-Type: multipart/related; boundary=b\n\n--b\nContent-Type: text/html\n\n{html}\n--b--\n"
+    ));
+    let started = std::time::Instant::now();
+    parse(&raw);
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
