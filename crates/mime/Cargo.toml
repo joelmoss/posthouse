@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
 posthouse-protocol = { version = "0.1.0", path = "../protocol" }
+serde = { version = "1.0.229", features = ["derive"] }
 
 [dev-dependencies]
 base64 = "0.23.1"
+serde_json = "1.0.154"

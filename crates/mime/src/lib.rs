@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use mail_parser::{DateTime, Encoding, MessageParser, MessagePart, MessageRef, PartKind};
 pub use posthouse_protocol::{Attachment, Person};
+use serde::{Deserialize, Serialize};
 
 /// The longest snippet, in characters.
 const SNIPPET_CHARS: usize = 200;
@@ -55,9 +56,13 @@ pub struct ParsedMessage {
 /// transfer-encoded: `raw[start..end]`, decoded with `encoding`, is the
 /// attachment. With its MIME type and `charset`, it is all
 /// [`decode_span`] needs to give what [`decode_part`] would.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// It is stored as JSON under its part number, so the part number itself
+/// isn't in its JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentSpan {
     /// Its part number, as in its [`Attachment`].
+    #[serde(skip)]
     pub part: String,
     /// The byte its body starts at.
     pub start: u64,
@@ -70,35 +75,16 @@ pub struct AttachmentSpan {
     pub charset: Option<String>,
 }
 
-/// How a part's body is encoded for sending.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a part's body is encoded for sending. Its JSON is `none`, `base64`
+/// or `quoted-printable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum TransferEncoding {
     /// As it is: `7bit`, `8bit`, `binary`, no `Content-Transfer-Encoding`,
     /// or one that isn't known.
     None,
     Base64,
     QuotedPrintable,
-}
-
-impl TransferEncoding {
-    /// Its name: `none`, `base64` or `quoted-printable`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Base64 => "base64",
-            Self::QuotedPrintable => "quoted-printable",
-        }
-    }
-
-    /// The encoding [`TransferEncoding::as_str`] names.
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "none" => Some(Self::None),
-            "base64" => Some(Self::Base64),
-            "quoted-printable" => Some(Self::QuotedPrintable),
-            _ => None,
-        }
-    }
 }
 
 /// One MIME part, decoded.
