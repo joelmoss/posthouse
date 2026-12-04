@@ -57,7 +57,7 @@ async fn deliver(
         .await
         .unwrap();
     let hash = storage
-        .store(&key, Bytes::copy_from_slice(raw))
+        .store(db, &key, Bytes::copy_from_slice(raw))
         .await
         .unwrap();
     let id = message(db, mailbox, "Stored", "2026-12-04T09:00:00Z", &[]).await;
@@ -158,8 +158,8 @@ async fn an_object_round_trips_without_showing_its_message_or_hash(db: PgPool) {
         .unwrap();
     let raw = large_message(200_000);
 
-    let hash = storage.store(&key, raw.clone().into()).await.unwrap();
-    let again = storage.store(&key, raw.clone().into()).await.unwrap();
+    let hash = storage.store(&db, &key, raw.clone().into()).await.unwrap();
+    let again = storage.store(&db, &key, raw.clone().into()).await.unwrap();
 
     assert_eq!(hash, again);
     assert_eq!(
@@ -387,11 +387,11 @@ async fn deleting_a_workspace_deletes_its_key_at_once_then_its_objects(db: PgPoo
             .await
             .unwrap();
         storage
-            .store(&key, Bytes::from_static(b"Subject: One\r\n\r\n"))
+            .store(&db, &key, Bytes::from_static(b"Subject: One\r\n\r\n"))
             .await
             .unwrap();
         storage
-            .store(&key, Bytes::from_static(b"Subject: Two\r\n\r\n"))
+            .store(&db, &key, Bytes::from_static(b"Subject: Two\r\n\r\n"))
             .await
             .unwrap();
         keys.push(key);
@@ -438,28 +438,102 @@ async fn deleting_a_workspace_deletes_its_key_at_once_then_its_objects(db: PgPoo
     );
 }
 
-#[sqlx::test(migrator = "MIGRATOR")]
-async fn a_workspace_whose_key_alone_was_deleted_keeps_its_objects(db: PgPool) {
-    let stand_ins = StandIns::default();
+/// Stores two messages for a new Workspace: its ID, and its key.
+async fn workspace_with_mail(db: &PgPool, stand_ins: &StandIns) -> (Uuid, WorkspaceKey) {
     let storage = stand_ins.storage();
-    let workspace = common::mail::workspace(&db, "Moss household").await;
+    let workspace = common::mail::workspace(db, "Moss household").await;
     let key = storage
-        .key_for_delivery(&db, &delivery(), workspace)
+        .key_for_delivery(db, &delivery(), workspace)
         .await
         .unwrap();
-    storage
-        .store(&key, Bytes::from_static(b"Subject: One\r\n\r\n"))
+    for raw in [&b"Subject: One\r\n\r\n"[..], b"Subject: Two\r\n\r\n"] {
+        storage
+            .store(db, &key, Bytes::from_static(raw))
+            .await
+            .unwrap();
+    }
+    (workspace, key)
+}
+
+/// Deletes the Workspace by hand, key first, as `delete_workspace` does.
+async fn delete_by_hand(db: &PgPool, workspace: Uuid) {
+    let mut conn = setup(db).await;
+    sqlx::query("DELETE FROM workspace_keys WHERE workspace_id = $1")
+        .bind(workspace)
+        .execute(&mut conn)
         .await
         .unwrap();
+    sqlx::query("DELETE FROM workspaces WHERE id = $1")
+        .bind(workspace)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_workspace_whose_key_was_deleted_earlier_still_has_its_objects_removed(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let (workspace, _) = workspace_with_mail(&db, &stand_ins).await;
     sqlx::query("DELETE FROM workspace_keys")
         .execute(&mut setup(&db).await)
         .await
         .unwrap();
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
+    while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
+    assert_eq!(
+        stand_ins.blobs.objects().len(),
+        2,
+        "kept while the Workspace is"
+    );
 
-    let kinds = jobs::every_kind(&stand_ins.checks(), &storage);
+    delete_by_hand(&db, workspace).await;
     while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
 
-    assert_eq!(stand_ins.blobs.objects().len(), 1);
+    assert!(stand_ins.blobs.objects().is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn mail_stored_after_its_workspace_is_deleted_is_removed_at_once(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let (workspace, key) = workspace_with_mail(&db, &stand_ins).await;
+    delete_by_hand(&db, workspace).await;
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
+    while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
+
+    // A delivery that took the key before the deletion lands afterwards.
+    let late = stand_ins
+        .storage()
+        .store(&db, &key, Bytes::from_static(b"Subject: Late\r\n\r\n"))
+        .await;
+
+    assert!(late.is_err());
+    assert!(stand_ins.blobs.objects().is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_dead_delete_job_tries_again_a_day_later(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let (workspace, _) = workspace_with_mail(&db, &stand_ins).await;
+    delete_by_hand(&db, workspace).await;
+    stand_ins.blobs.refuse_deletes(true);
+    sqlx::query("UPDATE jobs SET attempts = $1 - 1")
+        .bind(jobs::MAX_ATTEMPTS)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
+    let ran = jobs::run_next(&db, &kinds).await.unwrap().unwrap();
+
+    assert!(matches!(ran, Ran::Failed { dead: true, .. }), "{ran:?}");
+    let waiting: Vec<bool> = sqlx::query_scalar(
+        "SELECT run_at > now() + interval '23 hours' FROM jobs
+         WHERE kind = 'raw-delete' AND dead_at IS NULL",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(waiting, [true]);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -467,27 +541,14 @@ async fn a_deleted_workspaces_objects_are_removed_a_batch_at_a_time(db: PgPool) 
     use posthouse_server::storage::Blobs;
 
     let stand_ins = StandIns::default();
-    let storage = stand_ins.storage();
     let workspace = common::mail::workspace(&db, "Moss household").await;
-    storage
-        .key_for_delivery(&db, &delivery(), workspace)
-        .await
-        .unwrap();
-    for i in 0..1201 {
+    for i in 0..201 {
         let name = format!("workspaces/{workspace}/raw/{i:064}");
         stand_ins.blobs.put(&name, Bytes::new()).await.unwrap();
     }
-    let mut conn = setup(&db).await;
-    sqlx::query("DELETE FROM workspace_keys")
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM workspaces")
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    delete_by_hand(&db, workspace).await;
 
-    let kinds = jobs::every_kind(&stand_ins.checks(), &storage);
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
     let mut runs = 0;
     while jobs::run_next(&db, &kinds).await.unwrap().is_some() {
         runs += 1;
@@ -495,4 +556,22 @@ async fn a_deleted_workspaces_objects_are_removed_a_batch_at_a_time(db: PgPool) 
 
     assert_eq!(runs, 3);
     assert!(stand_ins.blobs.objects().is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_that_wont_decrypt_answers_500_before_sending_any_of_it(db: PgPool) {
+    use posthouse_server::storage::Blobs;
+
+    let stand_ins = StandIns::default();
+    let (app, mailbox, workspace, token) = signed_in(&db, &stand_ins).await;
+    let hash = deliver(&db, &stand_ins, workspace, mailbox, &large_message(100_000)).await;
+    let (name, bytes) = stand_ins.blobs.objects().pop_first().unwrap();
+    let mut broken = bytes.to_vec();
+    broken[10] ^= 1;
+    stand_ins.blobs.put(&name, broken.into()).await.unwrap();
+
+    let got = download(&app, &raw_path(mailbox, &hash), &token, &[]).await;
+
+    assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(got.headers.get("cache-control").is_none());
 }

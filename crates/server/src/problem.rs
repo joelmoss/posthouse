@@ -110,8 +110,8 @@ impl Problem {
         }
     }
 
-    /// A `Range` past the end of a download: a bug in the app, not
-    /// something it handles, so it has no type of its own.
+    /// A `Range` that starts past the end of a download. A Device asks
+    /// only for bytes it knows are there, so this has no type of its own.
     pub const fn range_not_satisfiable() -> Self {
         Self {
             status: StatusCode::RANGE_NOT_SATISFIABLE,
