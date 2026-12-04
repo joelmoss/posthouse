@@ -29,12 +29,12 @@ reaches it at `host.docker.internal`. The code is
   database.
 - Every Verified Domain has `postmaster@` and `abuse@`, its Required
   addresses ([ADR 0021](adr/0021-required-addresses.md)). The Check that
-  verifies a Domain makes them, in the Mailbox of the Domain's oldest
-  Address, or the Workspace's oldest Mailbox if it has none. They are
-  ordinary Addresses, so the socketmap and ingest find them like any other.
-  The database refuses to delete one while its Domain exists. Other role
-  names, such as `hostmaster@`, are unknown Addresses unless a Workspace
-  creates them.
+  verifies a Domain makes them, and each later Check makes any missing.
+  They go in the Mailbox of the Domain's oldest Address, or the
+  Workspace's oldest Mailbox if it has none. They are ordinary Addresses,
+  so the socketmap and ingest find them like any other. The database
+  refuses to delete one while its Domain exists. Other names, such as
+  `hostmaster@`, are unknown Addresses unless a Workspace creates them.
 
 **The replies.** Postfix asks three lookups, named `domain`, `mailbox`
 and `recipient`, and gives these replies to the sender's `RCPT TO`:

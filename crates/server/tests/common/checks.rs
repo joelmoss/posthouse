@@ -360,3 +360,43 @@ impl StandIns {
             .insert(domain.to_owned(), answer);
     }
 }
+
+/// Signs up `joel@<name>`, adds the Domain's Ownership record, and runs the
+/// due jobs, so a real Check verifies it. Gives the Domain.
+pub async fn verified_by_a_check(
+    db: &sqlx::PgPool,
+    stand_ins: &StandIns,
+    name: &str,
+) -> uuid::Uuid {
+    stand_ins.records.zone(name);
+    let app = super::app_checked(db.clone(), stand_ins);
+    super::web::sign_up(&app, &format!("joel@{name}"), super::PASSWORD).await;
+    let (id, token): (uuid::Uuid, String) =
+        sqlx::query_as("SELECT id, ownership_token FROM domains WHERE name = $1")
+            .bind(name)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    stand_ins.records.txt(
+        &format!("_posthouse.{name}"),
+        &format!("posthouse-verification={token}"),
+    );
+    run_check(db, stand_ins, id).await;
+    id
+}
+
+/// Brings the Domain's background Check forward to now, and runs every due
+/// job, as the workers would.
+pub async fn run_check(db: &sqlx::PgPool, stand_ins: &StandIns, id: uuid::Uuid) {
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE key = 'domain-check:' || $1")
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    let kinds = posthouse_server::jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
+    while posthouse_server::jobs::run_next(db, &kinds)
+        .await
+        .unwrap()
+        .is_some()
+    {}
+}
