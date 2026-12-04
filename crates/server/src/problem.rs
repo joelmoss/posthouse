@@ -110,6 +110,18 @@ impl Problem {
         }
     }
 
+    /// A `Range` past the end of a download: a bug in the app, not
+    /// something it handles, so it has no type of its own.
+    pub const fn range_not_satisfiable() -> Self {
+        Self {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            kind: None,
+            title: "Range not satisfiable",
+            detail: None,
+            retry_after_seconds: None,
+        }
+    }
+
     pub const fn too_large() -> Self {
         Self::new(
             StatusCode::PAYLOAD_TOO_LARGE,

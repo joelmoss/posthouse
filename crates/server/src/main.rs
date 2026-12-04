@@ -13,7 +13,8 @@
 //! `POSTHOUSE_CHECKER_DNS` in its place. DKIM keys need
 //! `POSTHOUSE_MASTER_KEY`, and `POSTHOUSE_CLOUDFLARE_TOKEN` and
 //! `POSTHOUSE_CLOUDFLARE_ZONE_ID` to publish them, which the local stack
-//! replaces with `POSTHOUSE_DKIM_PUBLISH=log` (see `Settings::from_env`). Logs go to standard error,
+//! replaces with `POSTHOUSE_DKIM_PUBLISH=log`. Stored mail needs the object
+//! storage's `POSTHOUSE_S3_*` settings (see `Settings::from_env`). Logs go to standard error,
 //! filtered by `RUST_LOG` (default `info`). The server never migrates on its
 //! own when it starts: the deploy runs `migrate` first (docs/adr/0011).
 
@@ -87,7 +88,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     state.audit_db = audit_db;
     tokio::spawn(cleanup::every_hour(state.clone()));
     let (stop, stopping) = watch::channel(false);
-    let mut workers = jobs::start(state.db.clone(), jobs::every_kind(&state.checks), stopping);
+    let mut workers = jobs::start(
+        state.db.clone(),
+        jobs::every_kind(&state.checks, &state.storage),
+        stopping,
+    );
     let address = std::env::var("POSTHOUSE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
     tracing::info!("listening on {address}");

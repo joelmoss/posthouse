@@ -277,9 +277,10 @@ async fn delete_if_unverified(db: &PgPool, workspace_id: Uuid) -> sqlx::Result<(
     tx.commit().await
 }
 
-/// Deletes a Workspace and everything it owns: its Addresses, Mailboxes and
-/// the mail in them, Domains and their Reviews, and memberships. Its Users
-/// stay.
+/// Deletes a Workspace and everything it owns: its key, so its stored mail
+/// can't be read, its Addresses, Mailboxes and the mail in them, Domains
+/// and their Reviews, and memberships. Its Users stay. Deleting the key
+/// queues the job that removes its stored mail.
 pub(crate) async fn delete_workspace(
     conn: &mut PgConnection,
     workspace_id: Uuid,
@@ -291,6 +292,13 @@ pub(crate) async fn delete_workspace(
         workspace_id
     )
     .fetch_all(&mut *conn)
+    .await?;
+    // Its key first: its stored mail is unreadable from here on.
+    sqlx::query!(
+        "DELETE FROM workspace_keys WHERE workspace_id = $1",
+        workspace_id
+    )
+    .execute(&mut *conn)
     .await?;
     sqlx::query!(
         "DELETE FROM addresses WHERE workspace_id = $1",

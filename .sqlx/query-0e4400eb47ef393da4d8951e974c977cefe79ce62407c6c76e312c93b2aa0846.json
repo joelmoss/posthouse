@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.workspace_id FROM mailboxes m\n         WHERE m.id = $1\n           AND EXISTS (SELECT 1 FROM messages WHERE mailbox_id = m.id AND raw_hash = $2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "workspace_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0e4400eb47ef393da4d8951e974c977cefe79ce62407c6c76e312c93b2aa0846"
+}

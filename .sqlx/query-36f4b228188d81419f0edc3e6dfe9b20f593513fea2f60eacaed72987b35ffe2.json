@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO workspace_keys (workspace_id, key, nonce, master_key_version)\n             VALUES ($1, $2, $3, $4)\n             ON CONFLICT (workspace_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "36f4b228188d81419f0edc3e6dfe9b20f593513fea2f60eacaed72987b35ffe2"
+}

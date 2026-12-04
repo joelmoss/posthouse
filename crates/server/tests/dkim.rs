@@ -78,7 +78,7 @@ async fn check_now(db: &PgPool, id: Uuid) {
 
 /// Runs every due job, as the workers would, and says how each went.
 async fn run_jobs(db: &PgPool, stand_ins: &StandIns) -> Vec<jobs::Ran> {
-    let kinds = jobs::every_kind(&stand_ins.checks());
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
     let mut ran = Vec::new();
     while let Some(outcome) = jobs::run_next(db, &kinds).await.unwrap() {
         ran.push(outcome);

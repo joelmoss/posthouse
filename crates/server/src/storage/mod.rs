@@ -1,0 +1,355 @@
+//! Stored mail (docs/adr/0018, docs/receiving-mail.md). Raw messages live
+//! in object storage, behind the [`Blobs`] seam, each encrypted under a key
+//! derived from its Workspace's key and named by an HMAC of its hash, so
+//! whoever runs the storage can neither read them nor tell which messages
+//! are there.
+//!
+//! A Workspace's key is 256 random bits, made the first time it receives
+//! mail and kept in Postgres, encrypted under the master key. Deleting it
+//! makes the Workspace's mail unreadable at once; a trigger then queues the
+//! `raw-delete` job, which removes its objects.
+
+pub mod blobs;
+pub mod sealed;
+
+use bytes::Bytes;
+use hkdf::Hkdf;
+use hmac::{Hmac, KeyInit, Mac};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, PgPool};
+use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub use blobs::{BlobError, Blobs};
+use sealed::{Layout, ObjectKey};
+
+use crate::audit::{self, Actor};
+use crate::jobs::{self, Job, Kinds, NewJob};
+use crate::master_key::MasterKey;
+
+/// The job that removes a Workspace's objects once its key is gone, queued
+/// by a trigger on `workspace_keys`.
+pub const DELETE_JOB: &str = "raw-delete";
+/// How many objects one `raw-delete` job removes before queueing the next.
+const DELETE_BATCH: usize = 500;
+
+/// A message's SHA-256 hash, which names it in the sync API.
+pub type Hash = [u8; 32];
+
+/// The SHA-256 of a raw message.
+pub fn hash(raw: &[u8]) -> Hash {
+    Sha256::digest(raw).into()
+}
+
+/// A hash as the sync API writes it: 64 lowercase hex characters.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A hash from 64 lowercase hex characters, as the sync API writes it.
+pub fn parse_hash(text: &str) -> Option<Hash> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let text = text.as_bytes();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    for (i, pair) in text.chunks(2).enumerate() {
+        hash[i] = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(hash)
+}
+
+/// A Workspace's key, decrypted.
+pub struct WorkspaceKey {
+    workspace_id: Uuid,
+    key: [u8; 32],
+}
+
+/// Never shows the key.
+impl fmt::Debug for WorkspaceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WorkspaceKey {{ {}, [secret] }}", self.workspace_id)
+    }
+}
+
+/// Labels that keep the keys derived from a Workspace's key apart.
+const NAME_LABEL: &[u8] = b"posthouse raw name";
+const CONTENT_LABEL: &[u8] = b"posthouse raw content";
+
+impl WorkspaceKey {
+    fn derive(&self, info: &[&[u8]]) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        Hkdf::<Sha256>::new(None, &self.key)
+            .expand_multi_info(info, &mut key)
+            .expect("HKDF gives 32 bytes");
+        key
+    }
+
+    /// Where the message with this hash is stored:
+    /// `workspaces/<workspace id>/raw/<name>`, the name being an HMAC of the
+    /// hash under a key derived from the Workspace's.
+    pub fn object_name(&self, hash: &Hash) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.derive(&[NAME_LABEL]))
+            .expect("HMAC takes any key");
+        mac.update(hash);
+        format!(
+            "{}{}",
+            prefix(self.workspace_id),
+            hex(&mac.finalize().into_bytes())
+        )
+    }
+
+    /// The key the message with this hash is sealed with, its own.
+    fn object_key(&self, hash: &Hash) -> ObjectKey {
+        ObjectKey(self.derive(&[CONTENT_LABEL, hash]))
+    }
+}
+
+/// Where a Workspace's objects are stored.
+fn prefix(workspace_id: Uuid) -> String {
+    format!("workspaces/{workspace_id}/raw/")
+}
+
+/// What a Workspace key's encryption is bound to: its Workspace.
+fn bound(workspace_id: Uuid) -> Vec<u8> {
+    format!("workspace-key:{workspace_id}").into_bytes()
+}
+
+/// A stored message, found, ready to read.
+pub struct Stored {
+    name: String,
+    key: ObjectKey,
+    layout: Layout,
+}
+
+impl Stored {
+    /// The message's length in bytes.
+    pub fn len(&self) -> u64 {
+        self.layout.plain_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Stored mail: the objects, and the master key Workspace keys are
+/// encrypted under.
+#[derive(Clone)]
+pub struct Storage {
+    pub blobs: Arc<dyn Blobs>,
+    pub master_key: MasterKey,
+}
+
+impl Storage {
+    /// The Workspace's key, or nothing if it has none: it has never
+    /// received mail, or is being deleted.
+    pub async fn key(
+        &self,
+        conn: &mut PgConnection,
+        workspace_id: Uuid,
+    ) -> Result<Option<WorkspaceKey>, jobs::Error> {
+        let Some(row) = sqlx::query!(
+            "SELECT key, nonce, master_key_version FROM workspace_keys WHERE workspace_id = $1",
+            workspace_id
+        )
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            return Ok(None);
+        };
+        if row.master_key_version != self.master_key.version() {
+            return Err(format!(
+                "Workspace {workspace_id}'s key is under master key version {}, not {}",
+                row.master_key_version,
+                self.master_key.version()
+            )
+            .into());
+        }
+        let key = self
+            .master_key
+            .open(&row.key, &row.nonce, &bound(workspace_id))?
+            .try_into()
+            .map_err(|_| format!("Workspace {workspace_id}'s key isn't 32 bytes"))?;
+        Ok(Some(WorkspaceKey { workspace_id, key }))
+    }
+
+    /// The Workspace's key, made if it has none, for storing mail it
+    /// receives. A key made here is committed, by `actor`, before it is
+    /// returned, so an object stored under it outlives a delivery that then
+    /// fails, and a retry finds the object under the same name. Deliveries
+    /// that each make one at once all end with the one that was stored.
+    pub async fn key_for_delivery(
+        &self,
+        db: &PgPool,
+        actor: &Actor,
+        workspace_id: Uuid,
+    ) -> Result<WorkspaceKey, jobs::Error> {
+        if let Some(key) = self.key(&mut *db.acquire().await?, workspace_id).await? {
+            return Ok(key);
+        }
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).expect("the operating system's random source");
+        let (sealed, nonce) = self.master_key.seal(&key, &bound(workspace_id));
+        let mut tx = audit::begin(db, &actor.clone().into()).await?;
+        // Another delivery's key, inserted first, wins: this waits for it
+        // to commit, then inserts nothing.
+        sqlx::query!(
+            "INSERT INTO workspace_keys (workspace_id, key, nonce, master_key_version)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (workspace_id) DO NOTHING",
+            workspace_id,
+            sealed,
+            &nonce[..],
+            self.master_key.version()
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.key(&mut *db.acquire().await?, workspace_id)
+            .await?
+            .ok_or_else(|| {
+                format!("Workspace {workspace_id} was deleted while receiving mail").into()
+            })
+    }
+
+    /// Stores a raw message, encrypted, under its Workspace's key, and
+    /// returns its hash. A message already stored isn't written again.
+    pub async fn store(&self, key: &WorkspaceKey, raw: Bytes) -> Result<Hash, jobs::Error> {
+        let hash = hash(&raw);
+        let name = key.object_name(&hash);
+        if self.blobs.size(&name).await?.is_some() {
+            return Ok(hash);
+        }
+        let object_key = key.object_key(&hash);
+        // Sealing 50 MB takes a moment: off the async threads.
+        let sealed = tokio::task::spawn_blocking(move || sealed::seal(&object_key, &raw)).await?;
+        self.blobs.put(&name, sealed.into()).await?;
+        Ok(hash)
+    }
+
+    /// The stored message with this hash, or nothing if the Workspace has
+    /// none.
+    pub async fn find(
+        &self,
+        key: &WorkspaceKey,
+        hash: &Hash,
+    ) -> Result<Option<Stored>, jobs::Error> {
+        let name = key.object_name(hash);
+        let Some(size) = self.blobs.size(&name).await? else {
+            return Ok(None);
+        };
+        let layout = Layout::of(size).ok_or(sealed::Broken)?;
+        Ok(Some(Stored {
+            name,
+            key: key.object_key(hash),
+            layout,
+        }))
+    }
+
+    /// The bytes in `range` of a stored message, decrypting only the chunks
+    /// they are in. An empty range reads nothing.
+    pub async fn read(&self, stored: &Stored, range: Range<u64>) -> Result<Vec<u8>, jobs::Error> {
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let span = stored.layout.span(range);
+        let sealed = self.blobs.read(&stored.name, span.sealed.clone()).await?;
+        Ok(stored.layout.open(&stored.key, &span, &sealed)?)
+    }
+}
+
+/// The `raw-delete` job, added to `kinds`.
+pub fn kinds(kinds: Kinds, storage: &Storage) -> Kinds {
+    let storage = storage.clone();
+    kinds.add(DELETE_JOB, move |conn, job| {
+        let storage = storage.clone();
+        Box::pin(async move { delete_objects(conn, job, &storage).await })
+    })
+}
+
+/// The `raw-delete` job for a Workspace. The trigger on `workspace_keys`
+/// queues the same.
+fn delete_job(workspace_id: Uuid) -> NewJob {
+    NewJob::new(DELETE_JOB)
+        .payload(json!({ "workspace_id": workspace_id }))
+        .key(format!("{DELETE_JOB}:{workspace_id}"))
+}
+
+/// The `raw-delete` job: removes a deleted Workspace's objects, a batch at
+/// a time, queueing itself again while any are left. A Workspace that still
+/// exists, whose key was deleted by hand, keeps its objects: they can't be
+/// read, and new mail may already be stored there under a new key.
+async fn delete_objects(
+    conn: &mut PgConnection,
+    job: &Job,
+    storage: &Storage,
+) -> Result<(), jobs::Error> {
+    let workspace_id: Uuid = job.payload["workspace_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| format!("no workspace_id in {}", job.payload))?;
+    let exists = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = $1) AS "exists!""#,
+        workspace_id
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if exists {
+        tracing::warn!(%workspace_id, "a Workspace's key was deleted, but not the Workspace: its objects are kept");
+        return Ok(());
+    }
+    let names = storage
+        .blobs
+        .list(&prefix(workspace_id), DELETE_BATCH)
+        .await?;
+    for name in &names {
+        storage.blobs.delete(name).await?;
+    }
+    if names.len() == DELETE_BATCH {
+        jobs::queue(conn, delete_job(workspace_id)).await?;
+    }
+    tracing::info!(%workspace_id, count = names.len(), "deleted a deleted Workspace's objects");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_read_only_as_64_lowercase_hex_characters() {
+        let hash = hash(b"a message");
+        assert_eq!(parse_hash(&hex(&hash)), Some(hash));
+        assert_eq!(parse_hash(&hex(&hash).to_uppercase()), None);
+        assert_eq!(parse_hash(&hex(&hash)[1..]), None);
+        assert_eq!(parse_hash(&format!("{}0", hex(&hash))), None);
+        assert_eq!(parse_hash(&"g".repeat(64)), None);
+    }
+
+    #[test]
+    fn names_hide_the_hash_and_differ_between_workspaces() {
+        let one = WorkspaceKey {
+            workspace_id: Uuid::nil(),
+            key: [1; 32],
+        };
+        let two = WorkspaceKey {
+            workspace_id: Uuid::nil(),
+            key: [2; 32],
+        };
+        let hash = hash(b"a message");
+        let name = one.object_name(&hash);
+        assert!(name.starts_with("workspaces/00000000-0000-0000-0000-000000000000/raw/"));
+        assert!(!name.contains(&hex(&hash)));
+        assert_eq!(name, one.object_name(&hash));
+        assert_ne!(name, two.object_name(&hash));
+    }
+}

@@ -90,7 +90,7 @@ async fn check(db: &PgPool, stand_ins: &StandIns, id: Uuid) -> Value {
         .execute(db)
         .await
         .unwrap();
-    let kinds = jobs::every_kind(&stand_ins.checks());
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
     while let Some(ran) = jobs::run_next(db, &kinds).await.unwrap() {
         // Another job due, such as a blocklist retry, may fail as its test
         // means it to: the Check may not.
@@ -636,7 +636,7 @@ async fn a_blocklist_retry_after_a_check_s_clean_answer_changes_nothing(db: PgPo
         .execute(&db)
         .await
         .unwrap();
-    let kinds = jobs::every_kind(&stand_ins.checks());
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
     while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
     let reviews: i64 = sqlx::query_scalar("SELECT count(*) FROM domain_reviews")
         .fetch_one(&db)

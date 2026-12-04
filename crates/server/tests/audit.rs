@@ -672,6 +672,7 @@ const SECRET: &[(&str, &str)] = &[
     ("users", "password_hash"),
     ("passkeys", "credential"),
     ("dkim_keys", "private_key"),
+    ("workspace_keys", "key"),
 ];
 
 /// Columns of audited tables whose names sound secret but aren't, and why.
@@ -689,6 +690,11 @@ const NOT_SECRET: &[(&str, &str, &str)] = &[
     ("dkim_keys", "public_key", "published in DNS"),
     (
         "dkim_keys",
+        "master_key_version",
+        "names a master key without being one",
+    ),
+    (
+        "workspace_keys",
         "master_key_version",
         "names a master key without being one",
     ),
@@ -757,8 +763,18 @@ async fn known_secret_columns_reach_entries_only_as_secret(db: PgPool) {
         .execute(&db)
         .await
         .unwrap();
-    let kinds = jobs::every_kind(&stand_ins.checks());
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
     while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
+    // The Workspace receives mail, so it has a key.
+    let workspace: uuid::Uuid = sqlx::query_scalar("SELECT id FROM workspaces")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    stand_ins
+        .storage()
+        .key_for_delivery(&db, &Actor::Operator("test delivery".into()), workspace)
+        .await
+        .unwrap();
 
     // Each changed by hand too, so an update shows it before and after,
     // except where the column is also bookkeeping, as a passkey's is.

@@ -1,8 +1,9 @@
 # Receiving mail
 
-How Posthouse reads a message that arrives (build plan, step 7). This page
-starts with how a message is read. The ingest worker, storage and the rest
-of step 7 are added as they are built.
+How Posthouse reads and stores a message that arrives (build plan, step
+7). This page starts with how a message is read, then how it is stored and
+downloaded. The ingest worker and the rest of step 7 are added as they are
+built.
 
 ## Reading a message
 
@@ -90,3 +91,69 @@ lower case and its size in bytes once decoded, as in the sync spec.
 the bytes with the part's MIME type, filename and `charset`. A text part's
 bytes stay in its own charset, so the server sends that charset in its
 `Content-Type`. A number that names no part gives nothing.
+
+## Storing a message
+
+Raw messages live in object storage: SeaweedFS on the local stack, Hetzner
+Object Storage in production. Each is encrypted with a key that belongs to
+its Workspace, in chunks, under a name that hides its hash
+([ADR 0018](adr/0018-stored-mail-encrypted-per-workspace.md)). The code is in
+`crates/server/src/storage/`, and object storage sits behind its `Blobs`
+seam, which tests keep in memory.
+
+**Workspace keys.** A Workspace's key is 256 random bits, made the first time
+it receives mail. It is kept in `workspace_keys`, encrypted with AES-256-GCM
+under the master key, with the master key's version beside it, as DKIM keys
+are. The Workspace's ID is bound into the encryption, so a key moved to
+another Workspace's row doesn't decrypt. A key is committed on its own,
+before any mail is stored under it, so a delivery that fails leaves its
+object under a name a retry finds again. When two deliveries make a
+Workspace's first key at once, the first one stored wins and both use it.
+The table is audited, and the key shows in entries only as `"[secret]"`.
+
+**Objects.** From the Workspace's key, HKDF-SHA256 derives two keys: one
+that names objects, and one for each message, from its hash, that encrypts
+it. A message is stored at `workspaces/<workspace id>/raw/<name>`, where the
+name is the HMAC-SHA256 of the message's SHA-256 hash, in hex, so the storage
+never sees the hash. Its bytes are:
+
+- a version byte, `1`;
+- the message sealed with AES-256-GCM in 64 KiB chunks, using the STREAM
+  construction: each chunk's nonce is its index and whether it is the last,
+  and the version byte is bound into every chunk. Chunks can't be reordered,
+  dropped or cut off at the end without failing to decrypt. An empty message
+  is one empty chunk.
+
+Since each message has its own key, sealing is the same every time, and a
+message already stored isn't written again.
+
+**Deleting a Workspace** deletes its key first, in the same transaction, so
+its mail can't be read from then on. Deleting the key queues the
+`raw-delete` job, which removes the Workspace's objects 500 at a time,
+queueing itself again until none are left. A key deleted by hand, while its
+Workspace stays, deletes no objects: they can't be read, and new mail may be
+stored there under a new key.
+
+## Downloading a message
+
+Devices download stored mail as the sync spec's section 7 says:
+
+- `GET /v1/mailboxes/{mailbox_id}/raw/{hash}` gives the raw message as
+  `message/rfc822`. It reads and decrypts 1 MiB at a time, so memory stays
+  small whatever the message's size.
+- `GET /v1/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}` gives one part,
+  decoded, with its own `Content-Type`. Finding a part means parsing the
+  whole message, so this one reads and decrypts all of it.
+
+Both answer only for a hash that a Message in the Mailbox holds. A hash held
+only by another Mailbox, or by none, is `not-found`, as is a Mailbox the User
+can't open, so the answer never says what is stored elsewhere.
+
+Both take a `Range` of one span of bytes (`bytes=a-b`, `bytes=a-` or
+`bytes=-n`), answering `206` with its `Content-Range`; a raw message's range
+decrypts only the chunks it falls in. A range that starts past the end gets
+`416`. Several ranges, or a `Range` that can't be read, get the whole body,
+and so does an `If-Range` that doesn't match the `ETag`. Downloads aren't
+compressed, so a range counts the message's own bytes. They may be cached
+for good, privately, since the bytes behind a hash never change, and they
+tell a browser never to sniff their type or run them.

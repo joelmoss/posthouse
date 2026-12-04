@@ -130,7 +130,7 @@ async fn run_check_job(db: &PgPool, stand_ins: &StandIns) {
         .execute(db)
         .await
         .unwrap();
-    let kinds = jobs::every_kind(&stand_ins.checks());
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
     while let Some(ran) = jobs::run_next(db, &kinds).await.unwrap() {
         assert!(matches!(ran, jobs::Ran::Finished(_)), "{ran:?}");
     }
@@ -139,7 +139,7 @@ async fn run_check_job(db: &PgPool, stand_ins: &StandIns) {
 /// Runs the jobs due now, such as the `dkim-publish` job a Domain becoming
 /// Verified queues, and the Check that follows it.
 async fn run_due_jobs(db: &PgPool, stand_ins: &StandIns) {
-    let kinds = jobs::every_kind(&stand_ins.checks());
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
     while let Some(ran) = jobs::run_next(db, &kinds).await.unwrap() {
         assert!(matches!(ran, jobs::Ran::Finished(_)), "{ran:?}");
     }
