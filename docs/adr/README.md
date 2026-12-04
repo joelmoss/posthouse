@@ -26,3 +26,4 @@ record instead.
 | [0018](0018-stored-mail-encrypted-per-workspace.md) | Stored mail is encrypted per Workspace, in chunks, under hidden names |
 | [0019](0019-no-plus-in-addresses.md) | No `+` in Addresses; `+anything` goes to the base Address |
 | [0020](0020-migrations-named-by-time.md) | Migrations are named by time; the local stack passes over others' |
+| [0021](0021-required-addresses.md) | `postmaster@` and `abuse@` are Required addresses |

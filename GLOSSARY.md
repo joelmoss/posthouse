@@ -102,6 +102,13 @@ The one Address a Mailbox sends from by default.
 **Home domain**:
 The Domain of a Mailbox's primary address, under which the Mailbox is listed.
 
+**Required address**:
+`postmaster@` or `abuse@` at a Domain. It is created when the Domain is
+Verified, can be moved to any Mailbox in the Workspace, and is never deleted
+while its Domain exists
+([ADR 0021](docs/adr/0021-required-addresses.md)).
+_Avoid_: Role address, system address
+
 ## Mail
 
 **Message**:
