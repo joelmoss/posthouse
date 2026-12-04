@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::checks::{NAMESERVER, StandIns};
+use common::checks::{NAMESERVER, StandIns, verified_by_a_check};
 use common::web::*;
 use common::*;
 use posthouse_server::checks::checker;
@@ -290,17 +290,42 @@ async fn the_ownership_record_verifies_the_domain_once_the_blocklist_is_clean(db
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn becoming_verified_gives_the_domain_its_required_addresses(db: PgPool) {
     let stand_ins = StandIns::default();
-    let id = signed_up(&db, &stand_ins).await;
-    let token = token(&db, id).await;
-    stand_ins.records.txt(
-        "_posthouse.example.com",
-        &format!("posthouse-verification={token}"),
+
+    let id = verified_by_a_check(&db, &stand_ins, DOMAIN).await;
+
+    assert_eq!(
+        required_addresses(&db, id).await,
+        [
+            ("abuse".to_owned(), true, false, true),
+            ("postmaster".to_owned(), true, false, true),
+        ]
     );
+}
+
+/// Say one verified with no Mailbox to hold them, or by an older server.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_verified_domain_without_required_addresses_gets_them_on_its_next_check(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    set(&db, id, "stage = 'verified'").await;
+    assert_eq!(required_addresses(&db, id).await, []);
 
     check(&db, &stand_ins, id).await;
 
-    // In the Mailbox of the Sign-in address, made by the Check's job.
-    let made: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+    assert_eq!(
+        required_addresses(&db, id).await,
+        [
+            ("abuse".to_owned(), true, false, true),
+            ("postmaster".to_owned(), true, false, true),
+        ]
+    );
+}
+
+/// The Domain's Required addresses: whether each is in the Mailbox of the
+/// Sign-in address, whether it is Primary, and whether a Check's job made
+/// it.
+async fn required_addresses(db: &PgPool, id: Uuid) -> Vec<(String, bool, bool, bool)> {
+    sqlx::query_as(
         "SELECT a.local_part, a.mailbox_id = joel.mailbox_id, a.is_primary,
                 e.actor LIKE 'job: ' || $2 || ' %'
          FROM addresses a
@@ -311,16 +336,9 @@ async fn becoming_verified_gives_the_domain_its_required_addresses(db: PgPool) {
     )
     .bind(id)
     .bind(checker::JOB)
-    .fetch_all(&db)
+    .fetch_all(db)
     .await
-    .unwrap();
-    assert_eq!(
-        made,
-        [
-            ("abuse".to_owned(), true, false, true),
-            ("postmaster".to_owned(), true, false, true),
-        ]
-    );
+    .unwrap()
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

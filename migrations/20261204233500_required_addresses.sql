@@ -9,10 +9,11 @@ ALTER TABLE addresses ADD CONSTRAINT addresses_required_names
 -- Mailbox of the Domain's oldest Address, or with none, to the Workspace's
 -- oldest Mailbox. An Address already named postmaster@ or abuse@ becomes the
 -- Required one where it is. None is made Primary. Running it again changes
--- nothing. A Workspace with no Mailbox gets none, as it can't take mail.
+-- nothing. A Workspace with no Mailbox gets none yet, as it can't take mail.
 --
--- The Check that verifies a Domain calls it, in the same transaction, and so
--- does this migration, so the two can't make them differently.
+-- Every Check of a Domain past Unverified calls it, in the Check's own
+-- transaction, so one that missed them gets them on its next Check. This
+-- migration calls it too, so the two can't make them differently.
 CREATE FUNCTION create_required_addresses(for_domain uuid) RETURNS void
     LANGUAGE sql AS $$
     INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part, required)
@@ -55,7 +56,7 @@ CREATE CONSTRAINT TRIGGER keep_required AFTER DELETE ON addresses
 
 -- A Required address can move to another Mailbox, but keeps its name, its
 -- Domain and its mark, or it could be renamed and then deleted.
-CREATE FUNCTION addresses_fix_required() RETURNS trigger
+CREATE FUNCTION addresses_guard_required() RETURNS trigger
     LANGUAGE plpgsql AS $$
 BEGIN
     IF NOT NEW.required OR NEW.domain_id <> OLD.domain_id
@@ -67,8 +68,8 @@ BEGIN
 END
 $$;
 
-CREATE TRIGGER fix_required BEFORE UPDATE ON addresses
-    FOR EACH ROW WHEN (OLD.required) EXECUTE FUNCTION addresses_fix_required();
+CREATE TRIGGER guard_required BEFORE UPDATE ON addresses
+    FOR EACH ROW WHEN (OLD.required) EXECUTE FUNCTION addresses_guard_required();
 
 -- A Mailbox that an Address delivers into can't be deleted: their foreign
 -- key has no cascade. So a Mailbox holding a Required address must have it

@@ -512,11 +512,6 @@ pub async fn apply(
             // `dkim-publish` job, which locks the Domain too, only runs for
             // a Domain already Verified, so none is running for this one.
             jobs::queue(conn, crate::dkim::publish_job(domain_id)).await?;
-            // And its Required addresses, postmaster@ and abuse@, so mail
-            // to them is taken from now on (docs/adr/0021).
-            sqlx::query!("SELECT create_required_addresses($1)", domain_id)
-                .execute(&mut *conn)
-                .await?;
         }
         if stage < current {
             tracing::warn!(
@@ -535,6 +530,16 @@ pub async fn apply(
                 "a domain moved up a stage"
             );
         }
+    }
+    if stage >= Stage::Verified {
+        // Every Check of a Verified Domain makes sure it has its Required
+        // addresses, postmaster@ and abuse@, so mail to them is taken
+        // (docs/adr/0021). Not only on becoming Verified: a Workspace may
+        // have had no Mailbox for them then. Once made, this changes
+        // nothing.
+        sqlx::query!("SELECT create_required_addresses($1)", domain_id)
+            .execute(&mut *conn)
+            .await?;
     }
     let last_check =
         serde_json::to_value(findings).map_err(|error| sqlx::Error::Encode(error.into()))?;
