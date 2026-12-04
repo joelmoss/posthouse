@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT private_key, nonce, master_key_version FROM dkim_keys\n         WHERE domain_id = $1 AND selector = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "private_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "dkim_keys",
+            "name": "private_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "nonce",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "dkim_keys",
+            "name": "nonce"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "master_key_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "dkim_keys",
+            "name": "master_key_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "ac90c032f6f5b313fd9e61b21c1fc78c2e3283eb2df427e59e5284c5e01c296c"
+}

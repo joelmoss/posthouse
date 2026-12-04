@@ -117,6 +117,7 @@ impl<T> Answer<T> {
 pub enum Kind {
     Txt,
     Mx,
+    Cname,
 }
 
 /// A record a nameserver gave.
@@ -126,6 +127,8 @@ pub enum Record {
     Txt(String),
     /// An MX record's preference and host, lowercased, without its final dot.
     Mx { preference: u16, host: String },
+    /// A CNAME record's target, lowercased, without its final dot.
+    Cname(String),
 }
 
 /// The lookups a Check of a Domain's records makes.
@@ -247,6 +250,7 @@ impl RecordDns for Resolved {
             let record_type = match kind {
                 Kind::Txt => RecordType::TXT,
                 Kind::Mx => RecordType::MX,
+                Kind::Cname => RecordType::CNAME,
             };
             let lookup = direct.lookup(format!("{name}."), record_type).await;
             // A DMARC record kept elsewhere behind a CNAME, as hosted DMARC
@@ -286,6 +290,7 @@ impl RecordDns for Resolved {
                         preference: mx.preference,
                         host: host(&mx.exchange),
                     }),
+                    RData::CNAME(cname) => Some(Record::Cname(host(&cname.0))),
                     data => txt_data(data).map(Record::Txt),
                 }
             })

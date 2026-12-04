@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.name, d.stage, d.ownership_token, d.last_check,\n                  extract(epoch FROM clock_timestamp() - d.checked_at)::float8 AS age,\n                  d.dbl_clean_at IS NOT NULL AS \"dbl_clean!\",\n                  d.dropped_from, to_char(d.dropped_at, 'FMDD Mon YYYY') AS dropped_on,\n                  d.stage = 'unverified' AND EXISTS (\n                      SELECT 1 FROM domains o\n                      WHERE o.name = d.name AND o.id <> d.id AND o.stage <> 'unverified'\n                  ) AS \"taken!\",\n                  (SELECT r.details ->> 'name' FROM domain_reviews r\n                   WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'\n                   ORDER BY r.raised_at LIMIT 1) AS listed\n           FROM domains d\n           JOIN workspace_members m ON m.workspace_id = d.workspace_id\n           WHERE d.id = $1 AND m.user_id = $2",
+  "query": "SELECT d.name, d.stage, d.ownership_token, d.last_check,\n                  extract(epoch FROM clock_timestamp() - d.checked_at)::float8 AS age,\n                  d.dbl_clean_at IS NOT NULL AS \"dbl_clean!\",\n                  d.dropped_from, to_char(d.dropped_at, 'FMDD Mon YYYY') AS dropped_on,\n                  d.stage = 'unverified' AND EXISTS (\n                      SELECT 1 FROM domains o\n                      WHERE o.name = d.name AND o.id <> d.id AND o.stage <> 'unverified'\n                  ) AS \"taken!\",\n                  (SELECT r.details ->> 'name' FROM domain_reviews r\n                   WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'\n                   ORDER BY r.raised_at LIMIT 1) AS listed,\n                  EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id) AS \"dkim_keys!\"\n           FROM domains d\n           JOIN workspace_members m ON m.workspace_id = d.workspace_id\n           WHERE d.id = $1 AND m.user_id = $2",
   "describe": {
     "columns": [
       {
@@ -87,6 +87,12 @@
         "name": "listed",
         "type_info": "Text",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "dkim_keys!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -105,8 +111,9 @@
       true,
       null,
       null,
+      null,
       null
     ]
   },
-  "hash": "d3f337b8a9e2c1619335746b9497869b592ca2d650cca46008d99ff064c1da32"
+  "hash": "6801d75891c8e002c7e3381d14b90050079d528306072901d8676932caf7815e"
 }

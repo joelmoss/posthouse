@@ -255,6 +255,12 @@ pub struct Target {
     /// Whether the blocklist is due a lookup: while there has been no clean
     /// one, and once a day after.
     pub dbl_due: bool,
+    /// Whether the Domain's DKIM keys are published, so its CNAMEs are
+    /// checked.
+    pub dkim_keys: bool,
+    /// Whether its DKIM CNAMEs are still new: no keys yet, or keys
+    /// published less than `DKIM_GRACE_DAYS` ago.
+    pub dkim_new: bool,
 }
 
 /// What a Check's lookups found.
@@ -276,8 +282,9 @@ pub async fn look(checks: &Checks, target: &Target) -> Looked {
         }
     };
     let (findings, dbl) = tokio::join!(records, dbl);
-    let findings = findings
+    let mut findings = findings
         .unwrap_or_else(|_| Findings::unreachable("Its nameservers didn't answer in time."));
+    findings.dkim_new = target.dkim_new;
     Looked { findings, dbl }
 }
 
@@ -302,7 +309,20 @@ async fn findings(checks: &Checks, target: &Target) -> Findings {
     let parent_dmarc = parent
         .as_ref()
         .map(|(parent, _)| format!("_dmarc.{parent}"));
-    let (ownership, txt, dmarc, parent_answer, mx) = tokio::join!(
+    let dkim_names = crate::dkim::SELECTORS.map(|selector| crate::dkim::cname(selector, name));
+    let dkim = async {
+        if target.dkim_keys {
+            let [ph1, ph2] = &dkim_names;
+            let (ph1, ph2) = tokio::join!(
+                ask(dns, &own, ph1, Kind::Cname),
+                ask(dns, &own, ph2, Kind::Cname)
+            );
+            Some([ph1, ph2])
+        } else {
+            None
+        }
+    };
+    let (ownership, txt, dmarc, parent_answer, mx, dkim) = tokio::join!(
         ask(dns, &own, &ownership_name, Kind::Txt),
         ask(dns, &own, name, Kind::Txt),
         ask(dns, &own, &dmarc_name, Kind::Txt),
@@ -315,6 +335,7 @@ async fn findings(checks: &Checks, target: &Target) -> Findings {
             }
         },
         ask(dns, &own, name, Kind::Mx),
+        dkim,
     );
     let answered = [&ownership, &txt, &dmarc, &mx]
         .iter()
@@ -332,6 +353,21 @@ async fn findings(checks: &Checks, target: &Target) -> Findings {
         Ok(own) => records::dmarc(own, parent_name.zip(parent_answer.as_ref())),
         Err(error) => unknown(error),
     };
+    // Unchecked until the keys are published, though the CNAMEs' targets
+    // are known before: a Domain can't be Sending-ready without its keys.
+    let dkim = match dkim {
+        None => [records::Finding::unknown(), records::Finding::unknown()],
+        Some(answers) => {
+            let mut selectors = crate::dkim::SELECTORS.into_iter();
+            answers.map(|answer| {
+                let selector = selectors.next().expect("a selector for each answer");
+                answer.as_ref().map_or_else(
+                    |_| records::Finding::unknown(),
+                    |answer| records::dkim(answer, &crate::dkim::target(selector, target.id)),
+                )
+            })
+        }
+    };
     Findings {
         unreachable: None,
         gone: false,
@@ -339,8 +375,10 @@ async fn findings(checks: &Checks, target: &Target) -> Findings {
             .as_ref()
             .map_or_else(unknown, |answer| records::ownership(answer, &target.token)),
         spf,
+        dkim,
         dmarc,
         mx: mx.as_ref().map_or_else(unknown, records::mx),
+        dkim_new: target.dkim_new,
     }
 }
 
@@ -465,6 +503,13 @@ pub async fn apply(
             }
             Err(error) => return Err(error),
         }
+        if current == Stage::Unverified {
+            // Becoming Verified gives the Domain its DKIM keys. Queued with
+            // the Domain locked, against `jobs::queue`'s advice: a
+            // `dkim-publish` job, which locks the Domain too, only runs for
+            // a Domain already Verified, so none is running for this one.
+            jobs::queue(conn, crate::dkim::publish_job(domain_id)).await?;
+        }
         if stage < current {
             tracing::warn!(
                 %domain_id,
@@ -583,6 +628,9 @@ pub async fn target(
 ) -> sqlx::Result<Option<Result<Target, Unchecked>>> {
     let Some(domain) = sqlx::query!(
         r#"SELECT d.name, d.ownership_token,
+                  -- Nothing when it has no keys.
+                  (SELECT min(k.created_at) > now() - make_interval(days => $2)
+                   FROM dkim_keys k WHERE k.domain_id = d.id HAVING count(*) > 0) AS dkim_keys_new,
                   d.dbl_clean_at IS NULL
                       OR d.dbl_checked_at IS NULL
                       OR d.dbl_checked_at <= now() - interval '1 day' AS "dbl_due!",
@@ -594,7 +642,8 @@ pub async fn target(
                    WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'
                    ORDER BY r.raised_at LIMIT 1) AS listed
            FROM domains d WHERE d.id = $1"#,
-        domain_id
+        domain_id,
+        records::DKIM_GRACE_DAYS
     )
     .fetch_optional(conn)
     .await?
@@ -612,6 +661,8 @@ pub async fn target(
         name: domain.name,
         token: domain.ownership_token,
         dbl_due: domain.dbl_due,
+        dkim_keys: domain.dkim_keys_new.is_some(),
+        dkim_new: domain.dkim_keys_new.unwrap_or(true),
     })))
 }
 
@@ -673,6 +724,12 @@ pub async fn gave_up(conn: &mut PgConnection, job: &Job) -> Result<(), jobs::Err
 /// records page checks it before then.
 pub fn first(domain_id: Uuid) -> jobs::NewJob {
     next_check(domain_id, Duration::from_secs(60 * 60))
+}
+
+/// Queues the Domain's background Check to run now, or brings its waiting
+/// one forward.
+pub fn now(domain_id: Uuid) -> jobs::NewJob {
+    next_check(domain_id, Duration::ZERO)
 }
 
 /// After a Check from the website, makes sure the Domain's next background

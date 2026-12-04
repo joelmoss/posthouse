@@ -5,10 +5,12 @@ the age of its registered domain is looked up (build plan, step 6). What
 they find that a person should look at becomes a Review. Until M2's review
 page arrives, Reviews are read with SQL on the server. Then the records
 page lists the DNS records the Domain needs, and Checks of those records
-move it through its stages ([below](#the-records-page-and-its-checks)). The
-code is in `crates/server/src/checks/` and `crates/server/src/web/domains.rs`,
-and the tables are made in `migrations/0006_domain_reviews.sql` and
-`migrations/0007_domain_records.sql`.
+move it through its stages ([below](#the-records-page-and-its-checks)), and
+becoming Verified gives it DKIM keys ([below](#dkim-keys)). The code is in
+`crates/server/src/checks/`, `crates/server/src/dkim/` and
+`crates/server/src/web/domains.rs`, and the tables are made in
+`migrations/0006_domain_reviews.sql`, `migrations/0007_domain_records.sql`
+and `migrations/0008_dkim_keys.sql`.
 
 ## How they work
 
@@ -71,9 +73,15 @@ they hold sending.
 | `POSTHOUSE_DBL_SERVER` | In place of Spamhaus, a DNS server with a fake blocklist at `dbl.posthouse.test`, such as the local stack's `127.0.0.1:5354`. |
 | `POSTHOUSE_RDAP` | `registries` (the default) or `stand-in`, the local stack's stand-in for the registries. |
 | `POSTHOUSE_CHECKER_DNS` | A DNS server, such as the local stack's `127.0.0.1:5354`, that every Check asks in place of each domain's own nameservers. Unset in production. |
+| `POSTHOUSE_MASTER_KEY` | The master key DKIM private keys are encrypted with, from Secret Manager: `<version>:<base64 of 32 random bytes>`, such as `1:…`. The server refuses to start without it. |
+| `POSTHOUSE_CLOUDFLARE_TOKEN`, `POSTHOUSE_CLOUDFLARE_ZONE_ID` | A Cloudflare API token that can only edit DNS in `posthousemail.net`, from Secret Manager, and that zone's ID. DKIM keys are published with them. The server refuses to start without both, unless `POSTHOUSE_DKIM_PUBLISH` is set. |
+| `POSTHOUSE_DKIM_PUBLISH` | `log`: DKIM keys are only logged, never published. Refused alongside Cloudflare's settings. |
 
-`bin/dev serve` sets `POSTHOUSE_DBL_SERVER`, `POSTHOUSE_RDAP=stand-in` and
-`POSTHOUSE_CHECKER_DNS`.
+`bin/dev serve` sets `POSTHOUSE_DBL_SERVER`, `POSTHOUSE_RDAP=stand-in`,
+`POSTHOUSE_CHECKER_DNS`, `POSTHOUSE_DKIM_PUBLISH=log`, and a fixed
+`POSTHOUSE_MASTER_KEY` that is no secret, the one tests use too. (The server
+isn't in the local stack's `compose.yml`, so that is where its settings
+are.)
 
 ## Trying each check by hand
 
@@ -123,7 +131,7 @@ needing a fix (with what was found and what is wrong), or couldn't check:
 | --- | --- | --- |
 | Ownership record | TXT at `_posthouse.<domain>` | `posthouse-verification=<token>`, the token the Domain's own: 128 random bits. Needed once ([ADR 0014](adr/0014-verified-is-the-floor.md)). |
 | SPF | TXT at `<domain>` | One SPF record that includes `_spf.posthousemail.net` with no `-`, `~` or `?` in front, before any `all`, and needs at most 10 DNS lookups with everything it includes. If the domain has one, the page suggests it with ours added. |
-| DKIM | CNAMEs at `ph1._domainkey.<domain>` and `ph2.…` | "Available once the domain is verified": the keys come in the next pull request. |
+| DKIM | CNAMEs at `ph1._domainkey.<domain>` and `ph2._domainkey.<domain>` | Each points at `ph1.<domain id>.dkim.posthousemail.net` or `ph2.…`, where [its key](#dkim-keys) is published. Each shows its own state. "Available once the domain is verified" until then, and "being prepared" until the keys are published; only then are they checked. |
 | DMARC | TXT at `_dmarc.<domain>` | One valid record, with a policy. On a subdomain, the registered domain's record counts, shown as "inherited from example.com". |
 | MX | MX at `<domain>` | Exactly `10 mx1.posthousemail.net` and `20 mx2.posthousemail.net`. |
 
@@ -145,7 +153,7 @@ and those of every stage before it, are right:
 | Stage | Needs |
 | --- | --- |
 | Verified | The Ownership record, and a clean blocklist lookup (`dbl_clean_at`). |
-| Sending-ready | SPF and DMARC. DKIM joins them once its keys exist. |
+| Sending-ready | SPF, both DKIM CNAMEs, and DMARC. So a Domain is never Sending-ready before its keys are published. |
 | Receiving | MX. |
 
 If another Workspace proves the name first, the unique index on proven
@@ -158,6 +166,9 @@ failure, a record a stage needs missing or wrong, or the domain gone, the
 Domain drops to the
 highest stage still right, never below Verified. A Check that couldn't
 reach the nameservers doesn't count, but 7 days of only those drop it too.
+Nor do the DKIM CNAMEs count as a clear failure until 14 days after the
+keys were published: Domains already past Sending-ready when DKIM joined
+it had none to add, and get that long to.
 A lookup beyond the nameservers that fails, such as a domain an SPF record
 includes, counts as neither.
 A drop is logged as a warning, "a domain dropped back a stage", and shown
@@ -197,15 +208,21 @@ exist, so its records all show as not found.
 
 | Sign up at | What happens |
 | --- | --- |
-| `records-ready.test` | Every record but the Ownership record is right. Add that, and one Check takes the Domain from Unverified to Receiving. |
+| `records-ready.test` | Every record but the Ownership record and the DKIM CNAMEs is right. Add the Ownership record, and one Check makes the Domain Verified; add the CNAMEs once its keys show, and one more takes it to Receiving. |
 | `mail.records-ready.test` | A subdomain: DMARC is inherited from `records-ready.test`. |
 | `records-wrong.test` | SPF lacks our include and needs too many lookups, MX is someone else's, and the Ownership record has the wrong code. |
+
+The DKIM CNAMEs name the Domain's ID, so they can't be in the zone in
+advance: once the domain is Verified and its keys show, copy them from the
+page too. Without them, `records-ready.test` stops at Verified.
 
 To add a Domain's Ownership record, copy its value from the records page
 into `records.zone`, such as
 
 ```
 _posthouse.records-ready.test. IN TXT "posthouse-verification=<the token>"
+ph1._domainkey.records-ready.test. IN CNAME ph1.<the domain id>.dkim.posthousemail.net.
+ph2._domainkey.records-ready.test. IN CNAME ph2.<the domain id>.dkim.posthousemail.net.
 ```
 
 raise the serial on the SOA line, and press "Check now". CoreDNS picks the
@@ -225,6 +242,56 @@ SELECT name, stage, checked_at, failures_in_a_row, unreachable_since,
        dropped_from, last_check
 FROM domains
 ORDER BY checked_at DESC NULLS LAST;
+```
+
+## DKIM keys
+
+Each Domain gets two 2048-bit RSA keys when it becomes Verified: `ph1`
+signs, and `ph2` is the next key, already published for the first rotation.
+How Rspamd reads them is decided in M2.
+
+- **Made by a job.** The Check that makes a Domain Verified queues a
+  `dkim-publish` job, so making keys never holds up a request. The job makes
+  the keys if the Domain has none, stores them, publishes them, and brings
+  the Domain's `domain-check` forward to now, so it is checked straight
+  away. If publishing fails, the job rolls back, and its next try makes new
+  keys, which is harmless: publishing replaces whatever a name held.
+  Domains already past Unverified got the job from the migration.
+- **Kept encrypted.** `dkim_keys` holds each public key, as its DKIM
+  record's `p=`, and the private key as PKCS#8, encrypted with AES-256-GCM
+  under the master key, with its nonce and the master key's version, so the
+  master key can be rotated later. The Domain's ID and the selector are
+  bound into the encryption, so a key moved to another row won't decrypt.
+  The audit trail shows the private key only as `"[secret]"`.
+- **Published** as a TXT record, `v=DKIM1; k=rsa; p=<key>`, at
+  `<selector>.<domain id>.dkim.posthousemail.net`, through Cloudflare's API,
+  sent as quoted strings of at most 255 bytes. Locally they are only
+  logged, as "would publish a DKIM key".
+- **Removed** when a key is deleted, with its Domain or on its own, even by
+  hand in SQL: a trigger on `dkim_keys` queues a `dkim-unpublish` job for
+  its record.
+- Keys are made with the pure-Rust `rsa` crate. Its known timing weakness
+  (RUSTSEC-2023-0071) is in decrypting and signing, which Rspamd does, not
+  this server.
+
+### A Domain's keys
+
+```sql
+SELECT d.name, k.selector, k.master_key_version, k.created_at,
+       k.selector || '.' || d.id || '.dkim.posthousemail.net' AS published_at
+FROM dkim_keys k
+JOIN domains d ON d.id = k.domain_id
+ORDER BY d.name, k.selector;
+```
+
+### Verified Domains still waiting for their keys
+
+```sql
+SELECT d.name, d.stage, j.attempts, j.last_error, j.run_at, j.dead_at
+FROM domains d
+LEFT JOIN jobs j ON j.key = 'dkim-publish:' || d.id
+WHERE d.stage <> 'unverified'
+  AND NOT EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id);
 ```
 
 ## Reading Reviews

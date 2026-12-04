@@ -26,7 +26,15 @@
       <dl class="entries">
         {% for entry in card.entries %}
         {% let n = loop.index %}
+        {% if entry.state.is_some() %}
+        <div class="entry {{ entry.class() }}" data-entry-state="{{ entry.class() }}">
+          <div class="field-row">
+            <dt>Status</dt>
+            <dd><span class="state"><span class="dot" aria-hidden="true"></span>{{ entry.label() }}</span></dd>
+          </div>
+        {% else %}
         <div class="entry">
+        {% endif %}
           <div class="field-row">
             <dt>Type</dt>
             <dd><code>{{ entry.kind }}</code></dd>

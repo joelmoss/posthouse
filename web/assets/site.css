@@ -456,6 +456,33 @@ dl.facts dd {
   box-shadow: inset 0 0 0 2px var(--muted);
 }
 
+/* A card of several records checked one by one, such as DKIM's two
+   CNAMEs, shows each record's own state too. */
+.entry.right {
+  --state: var(--ok);
+}
+
+.entry.missing {
+  --state: var(--danger);
+}
+
+.entry.wrong {
+  --state: var(--warn);
+}
+
+.entry.unknown .state {
+  color: var(--muted);
+}
+
+.entry.unknown .dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--muted);
+}
+
+.entry .field-row:has(.state) dd {
+  padding-top: 0.3rem;
+}
+
 .why,
 .note {
   margin: 0.4rem 0 0;

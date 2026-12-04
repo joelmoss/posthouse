@@ -3,6 +3,8 @@
 use crate::auth::limits::{Limiter, Limits};
 use crate::checks::checker::Nameservers;
 use crate::checks::{Checks, dns, rdap};
+use crate::dkim::cloudflare::{self, Cloudflare};
+use crate::dkim::{Dkim, MasterKey};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -42,6 +44,27 @@ pub enum RdapSource {
     StandIn,
 }
 
+/// Where DKIM keys are published.
+#[derive(Clone, PartialEq, Eq)]
+pub enum DkimPublishing {
+    /// Cloudflare's API, editing this zone with this token.
+    Cloudflare { token: String, zone_id: String },
+    /// Only logged, on the local stack.
+    Log,
+}
+
+/// Never shows the token, which is a secret.
+impl std::fmt::Debug for DkimPublishing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cloudflare { zone_id, .. } => {
+                write!(f, "Cloudflare {{ token: [secret], zone_id: {zone_id:?} }}")
+            }
+            Self::Log => f.write_str("Log"),
+        }
+    }
+}
+
 /// Settings that differ between the local stack and production.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -56,6 +79,9 @@ pub struct Settings {
     /// A DNS server every Check of a Domain's records asks, in place of the
     /// domain's own nameservers, such as the local stack's CoreDNS.
     pub checker_dns: Option<SocketAddr>,
+    /// What DKIM private keys are encrypted with.
+    pub master_key: MasterKey,
+    pub dkim: DkimPublishing,
 }
 
 impl Default for Settings {
@@ -68,6 +94,8 @@ impl Default for Settings {
             dbl: DblSource::Local(SocketAddr::from(([127, 0, 0, 1], 5354))),
             rdap: RdapSource::StandIn,
             checker_dns: Some(SocketAddr::from(([127, 0, 0, 1], 5354))),
+            master_key: MasterKey::local(),
+            dkim: DkimPublishing::Log,
         }
     }
 }
@@ -84,6 +112,11 @@ impl Settings {
     /// with a fake one, and ages come from the registries unless
     /// `POSTHOUSE_RDAP` is `stand-in`. So a server missing its key refuses
     /// to start, rather than sign anyone up unchecked.
+    ///
+    /// Nor do DKIM keys: they need `POSTHOUSE_MASTER_KEY`, and are published
+    /// through Cloudflare, with `POSTHOUSE_CLOUDFLARE_TOKEN` and
+    /// `POSTHOUSE_CLOUDFLARE_ZONE_ID`, unless `POSTHOUSE_DKIM_PUBLISH` is
+    /// `log`, the local stack's.
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -117,10 +150,19 @@ impl Settings {
         let checker_dns = var("POSTHOUSE_CHECKER_DNS")
             .map(|server| address("POSTHOUSE_CHECKER_DNS", &server))
             .transpose()?;
+        let master_key = match var("POSTHOUSE_MASTER_KEY") {
+            Some(value) => MasterKey::parse(&value)?,
+            None => {
+                return Err("POSTHOUSE_MASTER_KEY is not set, so DKIM keys can't be encrypted. Set it to <version>:<base64 of 32 random bytes>.".into());
+            }
+        };
+        let dkim = dkim_publishing(&var)?;
         let mut settings = Self {
             dbl,
             rdap,
             checker_dns,
+            master_key,
+            dkim,
             ..Self::default()
         };
         match var("POSTHOUSE_RP_ID") {
@@ -144,6 +186,28 @@ impl Settings {
             settings.limits.per_ip = count.parse()?;
         }
         Ok(settings)
+    }
+}
+
+/// Where DKIM keys are published: Cloudflare, which needs its token and
+/// zone, or the log, never both.
+fn dkim_publishing(
+    var: &impl Fn(&str) -> Option<String>,
+) -> Result<DkimPublishing, Box<dyn std::error::Error>> {
+    let set = |name: &str| var(name).filter(|value| !value.trim().is_empty());
+    let token = set("POSTHOUSE_CLOUDFLARE_TOKEN");
+    let zone_id = set("POSTHOUSE_CLOUDFLARE_ZONE_ID");
+    match (var("POSTHOUSE_DKIM_PUBLISH").as_deref(), token, zone_id) {
+        (Some("log"), None, None) => Ok(DkimPublishing::Log),
+        (Some("log"), _, _) => Err("Both POSTHOUSE_DKIM_PUBLISH=log and Cloudflare's settings are set. Set POSTHOUSE_CLOUDFLARE_TOKEN and POSTHOUSE_CLOUDFLARE_ZONE_ID alone to publish DKIM keys, or POSTHOUSE_DKIM_PUBLISH=log alone to only log them.".into()),
+        (Some(other), _, _) => {
+            Err(format!("POSTHOUSE_DKIM_PUBLISH is {other:?}: use log, or leave it unset to publish through Cloudflare").into())
+        }
+        (None, Some(token), Some(zone_id)) => Ok(DkimPublishing::Cloudflare {
+            token: token.trim().to_owned(),
+            zone_id: zone_id.trim().to_owned(),
+        }),
+        (None, _, _) => Err("POSTHOUSE_CLOUDFLARE_TOKEN and POSTHOUSE_CLOUDFLARE_ZONE_ID are not both set, so DKIM keys can't be published. Set them, or POSTHOUSE_DKIM_PUBLISH=log for the local stack.".into()),
     }
 }
 
@@ -213,11 +277,23 @@ fn checks(settings: &Settings) -> Result<Checks, Box<dyn std::error::Error + Sen
         ),
         None => (Arc::new(dns::Resolved::system()?), Nameservers::Own),
     };
+    let publisher: Arc<dyn crate::dkim::Publisher> = match &settings.dkim {
+        DkimPublishing::Cloudflare { token, zone_id } => Arc::new(Cloudflare::new(
+            Url::parse(cloudflare::API).expect("a valid URL"),
+            token.clone(),
+            zone_id.clone(),
+        )?),
+        DkimPublishing::Log => Arc::new(crate::dkim::Logged),
+    };
     Ok(Checks {
         dns,
         dbl_zone: dbl_zone.into(),
         rdap,
         records,
         nameservers,
+        dkim: Dkim {
+            publisher,
+            master_key: settings.master_key.clone(),
+        },
     })
 }

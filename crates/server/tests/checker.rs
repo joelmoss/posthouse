@@ -79,6 +79,7 @@ async fn add_every_record(db: &PgPool, stand_ins: &StandIns, name: &str, id: Uui
     records.txt(&format!("_dmarc.{name}"), "v=DMARC1; p=none");
     records.mx(name, 10, "mx1.posthousemail.net");
     records.mx(name, 20, "mx2.posthousemail.net");
+    records.dkim_cnames(name, id);
 }
 
 /// Runs the Domain's background Check now, as its job would in time, and
@@ -663,14 +664,19 @@ async fn checks_write_no_audit_entries_but_stage_changes_do(db: PgPool) {
 
     add_every_record(&db, &stand_ins, DOMAIN, id).await;
     check(&db, &stand_ins, id).await;
+    // Verified, then Receiving on the Check its DKIM keys bring: no other
+    // entries.
     let changes = changes().await;
-    assert_eq!(changes.len(), 1, "{changes:?}");
-    assert_eq!(
-        changes[0]["after"],
-        serde_json::json!({ "stage": "receiving" })
-    );
+    let stages: Vec<&Value> = changes
+        .iter()
+        .map(|change| &change["after"]["stage"])
+        .collect();
+    assert_eq!(stages, ["verified", "receiving"], "{changes:?}");
     assert!(
-        changes[0]["actor"].as_str().unwrap().contains("job:"),
+        changes.iter().all(|change| change["actor"]
+            .as_str()
+            .unwrap()
+            .starts_with("job: domain-check ")),
         "{changes:?}"
     );
 }

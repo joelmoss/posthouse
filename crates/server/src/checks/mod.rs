@@ -5,7 +5,8 @@
 //! look at becomes a Review.
 //!
 //! DNS and RDAP each sit behind a seam, [`Dns`], [`RecordDns`] and
-//! [`Rdap`], so tests and the local stack can answer for them.
+//! [`Rdap`], so tests and the local stack can answer for them. Becoming
+//! Verified gives a Domain its DKIM keys, through `crate::dkim`.
 
 pub mod checker;
 pub mod dbl;
@@ -37,6 +38,8 @@ pub struct Checks {
     pub records: Arc<dyn RecordDns>,
     /// Where a Check asks for the records.
     pub nameservers: checker::Nameservers,
+    /// What the DKIM jobs publish keys through, and encrypt them with.
+    pub dkim: crate::dkim::Dkim,
 }
 
 /// The kinds of job the checks queue, added to `kinds`.
@@ -44,7 +47,7 @@ pub fn kinds(kinds: Kinds, checks: &Checks) -> Kinds {
     let dbl = checks.clone();
     let rdap = checks.clone();
     let check = checks.clone();
-    kinds
+    crate::dkim::kinds(kinds, &checks.dkim)
         .add(checker::JOB, move |conn, job| {
             let checks = check.clone();
             Box::pin(async move { checker::run(conn, job, &checks).await })
@@ -118,7 +121,7 @@ fn job(kind: &'static str, domain_id: Uuid) -> NewJob {
 }
 
 /// The Domain a check job is about, from its payload.
-fn domain_id(job: &Job) -> Result<Uuid, jobs::Error> {
+pub(crate) fn domain_id(job: &Job) -> Result<Uuid, jobs::Error> {
     job.payload["domain_id"]
         .as_str()
         .and_then(|id| id.parse().ok())
@@ -127,7 +130,10 @@ fn domain_id(job: &Job) -> Result<Uuid, jobs::Error> {
 
 /// The ID and name of the Domain a check job is about, or nothing if it has
 /// been deleted since, leaving nothing to check.
-async fn domain(conn: &mut PgConnection, job: &Job) -> Result<Option<(Uuid, String)>, jobs::Error> {
+pub(crate) async fn domain(
+    conn: &mut PgConnection,
+    job: &Job,
+) -> Result<Option<(Uuid, String)>, jobs::Error> {
     let domain_id = domain_id(job)?;
     let name = sqlx::query_scalar!("SELECT name FROM domains WHERE id = $1", domain_id)
         .fetch_optional(&mut *conn)

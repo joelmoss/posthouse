@@ -2319,6 +2319,7 @@ dependencies = [
 name = "posthouse-server"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "argon2",
  "askama",
  "axum",
@@ -2331,6 +2332,7 @@ dependencies = [
  "posthouse-protocol",
  "psl",
  "reqwest",
+ "rsa",
  "serde",
  "serde_json",
  "sha2",

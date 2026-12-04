@@ -1,13 +1,14 @@
 //! In-memory stand-ins for DNS and RDAP, so no test reaches the network.
 //! Every name is clean on the blocklist, and registered long ago, until a
 //! test says otherwise. No domain has nameservers, until a test gives it
-//! some with [`MemoryRecords::zone`].
+//! some with [`MemoryRecords::zone`]. DKIM keys are published to memory.
 
 use futures_util::future::BoxFuture;
 use posthouse_server::checks::Checks;
 use posthouse_server::checks::checker::Nameservers;
 use posthouse_server::checks::dns::{Answer as Found, Dns, DnsFailed, Kind, Record, RecordDns};
 use posthouse_server::checks::rdap::{Rdap, RdapFailed, Registration};
+use posthouse_server::dkim::{self, MasterKey, PublishFailed, Publisher};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -112,6 +113,20 @@ impl MemoryRecords {
         self.add(name, Kind::Txt, Record::Txt(value.to_owned()));
     }
 
+    pub fn cname(&self, name: &str, target: &str) {
+        self.add(name, Kind::Cname, Record::Cname(target.to_owned()));
+    }
+
+    /// The Domain's two DKIM CNAMEs, pointing where its keys are published.
+    pub fn dkim_cnames(&self, name: &str, domain_id: uuid::Uuid) {
+        for selector in dkim::SELECTORS {
+            self.cname(
+                &dkim::cname(selector, name),
+                &dkim::target(selector, domain_id),
+            );
+        }
+    }
+
     pub fn mx(&self, name: &str, preference: u16, host: &str) {
         let host = host.to_owned();
         self.add(name, Kind::Mx, Record::Mx { preference, host });
@@ -184,7 +199,7 @@ impl RecordDns for MemoryRecords {
                     .into_iter()
                     .filter_map(|record| match record {
                         Record::Txt(value) => Some(value),
-                        Record::Mx { .. } => None,
+                        Record::Mx { .. } | Record::Cname(_) => None,
                     })
                     .collect(),
             ),
@@ -210,12 +225,64 @@ impl RecordDns for MemoryRecords {
     }
 }
 
+/// Where DKIM keys are published: each name's value, in memory.
+#[derive(Default)]
+pub struct MemoryPublisher {
+    published: Mutex<HashMap<String, String>>,
+    /// Names whose next publish fails.
+    failing: Mutex<HashSet<String>>,
+}
+
+impl MemoryPublisher {
+    /// The value published at the name.
+    pub fn value(&self, name: &str) -> Option<String> {
+        self.published.lock().unwrap().get(name).cloned()
+    }
+
+    /// Every name with a value published.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.published.lock().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Makes the next publish at `name` fail.
+    pub fn fail_next(&self, name: &str) {
+        self.failing.lock().unwrap().insert(name.to_owned());
+    }
+}
+
+impl Publisher for MemoryPublisher {
+    fn publish<'a>(
+        &'a self,
+        name: &'a str,
+        value: &'a str,
+    ) -> BoxFuture<'a, Result<(), PublishFailed>> {
+        let outcome = if self.failing.lock().unwrap().remove(name) {
+            Err(PublishFailed("the stand-in fails to publish".into()))
+        } else {
+            self.published
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), value.to_owned());
+            Ok(())
+        };
+        Box::pin(async move { outcome })
+    }
+
+    fn remove<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), PublishFailed>> {
+        self.published.lock().unwrap().remove(name);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// The stand-ins, which a test changes while the app runs.
 #[derive(Clone, Default)]
 pub struct StandIns {
     pub dns: Arc<MemoryDns>,
     pub rdap: Arc<MemoryRdap>,
     pub records: Arc<MemoryRecords>,
+    pub publisher: Arc<MemoryPublisher>,
 }
 
 impl StandIns {
@@ -226,7 +293,17 @@ impl StandIns {
             rdap: self.rdap.clone(),
             records: self.records.clone(),
             nameservers: Nameservers::Own,
+            dkim: dkim::Dkim {
+                publisher: self.publisher.clone(),
+                master_key: self.master_key(),
+            },
         }
+    }
+
+    /// The master key the stand-ins' keys are encrypted with: the local
+    /// stack's, version 1.
+    pub fn master_key(&self) -> MasterKey {
+        MasterKey::local()
     }
 
     fn answer(&self, name: &str, answer: Answer) {
