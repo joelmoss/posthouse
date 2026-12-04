@@ -192,3 +192,8 @@ _Avoid_: Queue (alone), pending changes
 **Nudge**:
 A signal to an app that something it syncs has changed, so it fetches it now.
 _Avoid_: Notification (that means an alert the person sees), ping
+
+**View**:
+One Label of one Mailbox, as an app lists it: the Threads in which any Message
+carries that Label, newest first.
+_Avoid_: Folder, list, filter

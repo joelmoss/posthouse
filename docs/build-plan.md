@@ -273,7 +273,59 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    - **Live.** The `/v1/live` WebSocket, fed by Postgres `NOTIFY` on commit.
      Silent pushes wait for the iPhone app.
 8. **The engine.** The Rust core gets its local SQLite store, the sync client
-   from the spec, and keeps tokens in the Keychain.
+   from the spec, the live connection, bodies and the sanitiser, and the
+   bridge to Swift. Outbox, search, attachment downloads and the storage
+   budget wait for later milestones. Each pull request adds its part of
+   `docs/engine.md`, which says how it works and how an app drives it. Step 8
+   is built in six pull requests; the store and the sanitiser can start at
+   once:
+   - **The store.** SQLite through `rusqlite` with its bundled SQLite, in
+     plain SQL, with an ADR for why the engine differs from the server's
+     sqlx. One writer thread and a pool of readers, so the app's reads never
+     wait on sync. Messages and Labels are kept by the higher-version rule,
+     and deletion markers remove them. A threads table is updated as each
+     Message is applied. The list shows Threads: a View is one Label of one
+     Mailbox, holding every Thread in which any Message carries that Label,
+     sorted by the newest `received_at` among those Messages, and each row
+     describes the whole Thread. Migrations are numbered and tracked by
+     `PRAGMA user_version`; until M2, a store at a version the engine doesn't
+     know is wiped and synced again, since it holds nothing the server
+     lacks. The store isn't encrypted: it lives in the app's sandbox
+     container, under FileVault.
+   - **The sync client.** HTTP through `reqwest` and rustls, on the engine's
+     own tokio runtime. Sign-in is an `Auth` object with no store: it asks
+     for the passkey options, which Swift shows in the system sheet, and
+     finishes passkey or password sign-in with a token pair. The app keeps
+     the tokens in the Keychain and passes them in; the engine hands every
+     new pair to a `TokenStore` callback before it uses it. Then `/v1/me`,
+     first sync, changes, Resync and backoff, as the spec says. The engine
+     drives sync itself: `start()`, `stop()`, `sync_now()` and
+     `network_changed()`, which resets the wait. An observer hears which
+     Views changed, the sync status, and sign-out. Errors come to Swift as
+     one `EngineError` enum; problems in the background show only in the
+     status. On `device-revoked` the engine deletes its own data and tells
+     the app, which deletes the tokens. Warnings and errors go to a logger
+     callback for Sentry, and never carry mail content, addresses, subjects
+     or tokens.
+   - **Live.** The `/v1/live` WebSocket through `tokio-tungstenite`: nudges,
+     its close codes, reconnecting after 75 seconds of silence, and fetching
+     `/v1/me` on every connect. This pull request also adds `crates/e2e`,
+     which runs the engine against the real server and sees a message sent
+     with `bin/send-mail` arrive by a Nudge.
+   - **The sanitiser.** `ammonia`, with an allow-list, and a CSP the engine
+     writes into `<head>`. Remote content is blocked unless that open allows
+     it, and the body says whether it had any. `cid:` images become
+     `posthouse-part://<message>/<part>`, which the app's web view serves
+     through the engine. Plain-text mail becomes escaped HTML with its links
+     made clickable. Allowing a sender's images for good waits for settings.
+   - **Bodies.** Raw messages are files named by content hash, in the data
+     directory the app passes in, parsed with `mime`. A body is fetched when
+     its Message is opened, and in the background for Messages received in
+     the last 30 days: two at a time, newest first, after first sync, paused
+     while the engine backs off, and an opened Message jumps the queue.
+   - **The Swift bridge.** UniFFI exports, a build script that makes the
+     XCFramework for macOS on Apple silicon (iOS joins in M4), a thin wrapper
+     in `apple/Shared`, one Swift test, and CI on a macOS runner.
 9. **The Mac app.** A new app, with the spike as reference: sign in with the
    same passkey (it works across the website and app through the
    posthouse.email domain), the message list in an NSTableView, the message in
@@ -508,6 +560,7 @@ Each item is listed under the first milestone that needs it.
 | Receiving mail | At Domains Verified or later; `+anything` goes to the base Address ([ADR 0019](adr/0019-no-plus-in-addresses.md)); raw messages encrypted per Workspace, in chunks, under hidden names ([ADR 0018](adr/0018-stored-mail-encrypted-per-workspace.md)) (step 7) |
 | Sign-up | The Address they want and a password; no recovery address and no mail sent. The Address is their sign-in address; a later sign-up replaces it while its Domain is Unverified |
 | Domain checks | Spamhaus DBL and RDAP at sign-up, a TXT Ownership record needed only once ([ADR 0014](adr/0014-verified-is-the-floor.md)), DKIM keys we host behind CNAMEs, published through Cloudflare, and a Postgres job queue whose jobs run inside the transaction that claims them ([ADR 0017](adr/0017-a-job-runs-inside-the-transaction-that-claims-it.md)) (step 6) |
+| Engine | SQLite through `rusqlite`, HTTP and the live connection in Rust, Threads as the list's rows, bodies cached by content hash with 30 days prefetched, the app owning the Keychain, macOS on Apple silicon only until M4 (step 8) |
 | Audit trail | Every change to people and setup, never mail, written by triggers with an actor on every write ([ADR 0015](adr/0015-audit-by-trigger.md)), kept 12 months ([ADR 0016](adr/0016-audit-entries-kept-12-months.md)) (step 5) |
 
 **M2**
