@@ -607,7 +607,13 @@ The User's Workspaces, Mailboxes or settings changed. The app fetches
   Mailbox, including the Device whose Action caused the change. That Device
   already has the version from the Action's result, so it does nothing.
 - **Token expiry:** the server closes the socket with code `4001` when its
-  access token expires. The app refreshes the token and reconnects.
+  access token expires, or at once when its Device is revoked. The app
+  refreshes the token and reconnects; a revoked Device's refresh fails with
+  `device_revoked`.
+- **One socket per Device:** a new socket from a Device closes its older one
+  with `1000`.
+- **Other closes:** with `1012` the server may have missed a Nudge, and with
+  `1001` it is stopping. Either way the app reconnects, as below.
 - **Reconnecting:** each time the socket opens, the app fetches `/v1/me` and
   compares each Mailbox's version with its own, so a Nudge missed while
   disconnected doesn't matter.

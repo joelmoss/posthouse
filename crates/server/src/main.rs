@@ -27,7 +27,7 @@
 use posthouse_server::ingest::Ingest;
 use posthouse_server::lmtp::Lmtp;
 use posthouse_server::state::{AppState, Settings};
-use posthouse_server::{audit, cleanup, db, http, jobs, socketmap};
+use posthouse_server::{audit, cleanup, db, http, jobs, live, socketmap};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -137,6 +137,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         Lmtp::new(Ingest::new(state.db.clone(), state.storage.clone()))
             .serve(lmtp_listener, stopping.clone()),
     );
+    let nudges = live::listen(state.db.clone(), state.live.clone(), stopping.clone())
+        .await
+        .map_err(|error| format!("couldn't listen for nudges: {error}"))?;
     let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -150,6 +153,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     while workers.join_next().await.is_some() {}
     let _ = lookups.await;
     let _ = deliveries.await;
+    let _ = nudges.await;
     Ok(())
 }
 

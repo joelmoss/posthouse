@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id AS device_id, d.user_id,\n                      coalesce(d.last_seen_at < now() - interval '1 hour', true) AS \"stale!\"\n               FROM access_tokens a JOIN devices d ON d.id = a.device_id\n               WHERE a.hash = $1 AND a.expires_at > now()",
+  "query": "SELECT d.id AS device_id, d.user_id,\n                      coalesce(d.last_seen_at < now() - interval '1 hour', true) AS \"stale!\",\n                      extract(epoch FROM a.expires_at - now())::float8 AS \"expires_in!\"\n               FROM access_tokens a JOIN devices d ON d.id = a.device_id\n               WHERE a.hash = $1 AND a.expires_at > now()",
   "describe": {
     "columns": [
       {
@@ -30,6 +30,12 @@
         "name": "stale!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "expires_in!",
+        "type_info": "Float8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -40,8 +46,9 @@
     "nullable": [
       false,
       false,
+      null,
       null
     ]
   },
-  "hash": "65496dbf4995c25f9a40269f0b6cd0c082a0b8068fe9f902fd216a408ec9445d"
+  "hash": "74ca94567ad6f09a1686ea351bce06d0ecbc906b275614da77955c4231364ee2"
 }

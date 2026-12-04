@@ -350,6 +350,33 @@ compressed, so a range counts the message's own bytes. They may be cached
 for good, privately, since the bytes behind a hash never change, and they
 tell a browser never to sniff their type or run them.
 
+## Nudging the apps
+
+Once a message is stored, every Device that is connected to
+[`/v1/live`](specs/sync-protocol.md#8-nudges) hears that its Mailbox has a
+new version, and pulls the changes.
+
+- **Triggers send the nudges.** A trigger on `mailboxes` sends a `NOTIFY`
+  on the `nudges` channel whenever a Mailbox's version changes. Postgres
+  delivers a `NOTIFY` only when its transaction commits, so a rolled-back
+  write nudges no one. Because the trigger is on the table, every write that
+  bumps a version nudges, the ingest worker's or anything else's. Triggers
+  on `workspace_members`, `mailbox_access` and a Mailbox's primary Address
+  send `me` nudges to the Users they change. A trigger on deleting from
+  `devices` closes the revoked Device's socket with `4001` at once
+  (`migrations/*_nudges.sql`).
+- **The server routes each one.** It listens on `nudges` and, for each
+  Mailbox nudge, looks up in `mailbox_access` who can open the Mailbox now.
+  Nothing is cached per socket, so a User whose access was just removed
+  hears nothing more of it.
+- **A lost nudge closes every socket.** Postgres doesn't keep a `NOTIFY` for
+  a listener that isn't connected. So when the server's listening connection
+  drops, or it can't look up who can open a Mailbox, it closes every socket
+  with `1012`. The apps reconnect and catch up through `/v1/me`, which the
+  spec already has them do each time a socket opens.
+- **One socket per Device.** A new socket from a Device closes its older one
+  with `1000`.
+
 ## Trying it locally
 
 With the local stack up (`bin/dev up`) and the server running
