@@ -373,7 +373,13 @@ new version, and pulls the changes.
   a listener that isn't connected. So when the server's listening connection
   drops, or it can't look up who can open a Mailbox, it closes every socket
   with `1012`. The apps reconnect and catch up through `/v1/me`, which the
-  spec already has them do each time a socket opens.
+  spec already has them do each time a socket opens. While the connection is
+  down the server tries to listen again each second, and once it is
+  listening it closes every socket once more, for any that opened in
+  between. A failed lookup is tried again for about a second first.
+- **A socket that falls behind is closed.** One that answers none of three
+  pings, can't take a write within 10 seconds, or has 32 nudges waiting is
+  closed, and its app catches up when it reconnects.
 - **One socket per Device.** A new socket from a Device closes its older one
   with `1000`.
 
