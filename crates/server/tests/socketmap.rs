@@ -216,3 +216,26 @@ async fn one_connection_answers_until_the_server_stops(db: PgPool) {
         "still listening"
     );
 }
+
+/// Postfix waits on each lookup, so a database that is slow to answer, here
+/// because its one connection is taken, gives "try again later" quickly.
+#[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
+async fn a_lookup_the_database_is_slow_to_answer_asks_postfix_to_try_again_later(db: PgPool) {
+    domain_with_address(&db, "joel@example.com", "verified").await;
+    let busy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(60))
+        .connect_with((*db.connect_options()).clone())
+        .await
+        .unwrap();
+    let _taken = busy.acquire().await.unwrap();
+    let mut postfix = Postfix::connect(busy.clone()).await;
+
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        postfix.ask("recipient ann@example.com"),
+    )
+    .await
+    .expect("Postfix was kept waiting");
+    assert!(reply.starts_with("TEMP "), "{reply}");
+}
