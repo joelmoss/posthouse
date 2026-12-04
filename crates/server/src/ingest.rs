@@ -131,10 +131,21 @@ impl Ingest {
         let top_headers = headers::all(&raw);
         let queue_id = headers::queue_id(&top_headers);
         let actor = Actor::ingest(queue_id.as_deref());
-        let recipients = match self.find(recipients).await {
-            Ok(found) => found,
-            Err(error) => {
+        // The lookup counts against the deadline too: a lock on the
+        // Addresses mustn't hold the delivery past Postfix's wait.
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let recipients = match tokio::time::timeout(left, self.find(recipients)).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(error)) => {
                 tracing::warn!(queue_id, %error, outcome = 451, "couldn't look up a delivery's recipients");
+                return vec![Outcome::TryLater; recipients.len()];
+            }
+            Err(_) => {
+                tracing::warn!(
+                    queue_id,
+                    outcome = 451,
+                    "looking up a delivery's recipients took too long"
+                );
                 return vec![Outcome::TryLater; recipients.len()];
             }
         };
