@@ -1,4 +1,6 @@
-# Local settings, applied on top of edge/postfix/main.cf with `postconf -e`.
+# Local settings, applied on top of edge/postfix/main.cf with `postconf -e`,
+# one per line. A setting named service/type/parameter is applied to that
+# master.cf service alone, with `postconf -P`.
 
 myhostname = mx.posthouse.test
 maillog_file = /dev/stdout
@@ -6,12 +8,14 @@ maillog_file = /dev/stdout
 # Rspamd runs in its own container.
 smtpd_milters = inet:rspamd:11332
 
-# Stand-in for the ingest worker, until it exists: accept every address at
-# posthouse.test and drop the mail into one Maildir. Mail for any other domain
-# is refused as relaying.
-virtual_mailbox_domains = posthouse.test
+# The server runs on the Mac (bin/dev serve), not in Docker.
+posthouse_socketmap = inet:host.docker.internal:7025
+
+# Stand-in for the ingest worker, until it exists: the server says which
+# recipients are taken, and their mail goes into one Maildir. The delivery
+# agent alone reads a fixed mailbox in place of the server's lookup.
 virtual_mailbox_base = /var/mail/vhosts
-virtual_mailbox_maps = static:inbox/
+virtual/unix/virtual_mailbox_maps = static:inbox/
 virtual_transport = virtual
 virtual_minimum_uid = 100
 virtual_uid_maps = static:5000

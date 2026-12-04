@@ -1,9 +1,49 @@
 # Receiving mail
 
-How Posthouse reads and stores a message that arrives (build plan, step
-7). This page starts with how a message is read, then how it is stored and
-downloaded. The ingest worker and the rest of step 7 are added as they are
-built.
+How Posthouse takes, reads and stores a message that arrives (build plan,
+step 7). This page starts with which recipients mail is taken for, then
+how a message is read, then how it is stored and downloaded. The ingest
+worker and the rest of step 7 are added as they are built.
+
+## Who mail is taken for
+
+Before Postfix takes a message, it asks the server about each recipient. It
+asks through its socketmap table, over TCP: on the server's
+`POSTHOUSE_SOCKETMAP_LISTEN`, which is `127.0.0.1:7025` unless set. Only
+Postfix may reach it, since it tells whoever asks which Addresses exist.
+Locally, Postfix runs in Docker and the server on the Mac, so Postfix
+reaches it at `host.docker.internal`. The code is
+`crates/server/src/socketmap.rs`, and Postfix's side is in
+`edge/postfix/main.cf`.
+
+**The rules.**
+
+- Mail is taken for Domains that are Verified or later. An Unverified
+  Domain and a domain Posthouse doesn't know are treated alike: mail for
+  them is refused as relaying.
+- At a Verified Domain, mail is taken for its Addresses. An Address is
+  matched in lower case, and anything from the first `+` in the part
+  before the @ is dropped first, so `Joel+News@example.com` is taken for
+  `joel@example.com` ([ADR 0019](adr/0019-no-plus-in-addresses.md)).
+- Addresses can't contain a `+`: sign-up refuses one, and so does the
+  database.
+
+**The replies.** Postfix asks three lookups, named `domain`, `mailbox`
+and `recipient`, and gives these replies to the sender's `RCPT TO`:
+
+| Recipient | Reply |
+| --- | --- |
+| An Address at a Verified Domain, with or without a `+` part | `250 2.1.5 Ok` |
+| An unknown Address at a Verified Domain | `550 5.1.1 <…>: Recipient address rejected: No such address` |
+| Any Address at an Unverified or unknown domain | `554 5.7.1 <…>: Relay access denied` |
+| Any recipient while the server can't answer | `451 4.3.5` or another 4xx, so the sender tries again later |
+
+The server answers "try again later" too when the database fails, never
+"not found", so a fault can't bounce real mail.
+
+Until the ingest worker exists, local Postfix puts the mail it takes into
+one Maildir (`bin/dev mail` lists it). `bin/dev smoke` starts a server of
+its own and checks each of the replies above through real Postfix.
 
 ## Reading a message
 

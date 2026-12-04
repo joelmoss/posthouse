@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id IS NOT NULL AS \"domain!\",\n                  EXISTS (SELECT 1 FROM addresses a\n                          WHERE a.domain_id = d.id AND a.local_part = $2) AS \"address!\"\n           FROM (SELECT 1) AS one\n           LEFT JOIN domains d ON d.name = $1 AND d.stage <> 'unverified'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "domain!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "address!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "883e23cd0968a15ea24671b26d2a52222f611801695a18dbe431937d4d87f033"
+}

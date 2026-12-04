@@ -40,6 +40,9 @@ services:
       - ./postfix/local.cf:/local/local.cf:ro
       - mail:/var/mail/vhosts
     ports: ["127.0.0.1:2525:25"]
+    # The server runs on the host. Docker Desktop names it already; Linux,
+    # as in CI, needs telling.
+    extra_hosts: ["host.docker.internal:host-gateway"]
     healthcheck:
       test: ["CMD-SHELL", "kill -0 \"$$(cat /var/spool/postfix/pid/master.pid)\""]
       interval: 30s

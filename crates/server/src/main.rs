@@ -7,7 +7,9 @@
 //! Both read `DATABASE_URL`; `serve` also reads `POSTHOUSE_AUDIT_DATABASE_URL`
 //! for the audit trail's own role, and listens on `POSTHOUSE_LISTEN`
 //! (default `127.0.0.1:8080`, behind Caddy), and reads its passkey settings
-//! from `POSTHOUSE_RP_ID` and `POSTHOUSE_ORIGIN`. Its domain checks need
+//! from `POSTHOUSE_RP_ID` and `POSTHOUSE_ORIGIN`. It answers Postfix's
+//! recipient lookups on `POSTHOUSE_SOCKETMAP_LISTEN` (default
+//! `127.0.0.1:7025`), which only Postfix may reach. Its domain checks need
 //! `POSTHOUSE_DQS_KEY`, Spamhaus's key, or it won't start: the local stack
 //! sets `POSTHOUSE_DBL_SERVER`, `POSTHOUSE_RDAP=stand-in` and
 //! `POSTHOUSE_CHECKER_DNS` in its place. DKIM keys need
@@ -19,7 +21,7 @@
 //! own when it starts: the deploy runs `migrate` first (docs/adr/0011).
 
 use posthouse_server::state::{AppState, Settings};
-use posthouse_server::{audit, cleanup, db, http, jobs};
+use posthouse_server::{audit, cleanup, db, http, jobs, socketmap};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -91,21 +93,32 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let mut workers = jobs::start(
         state.db.clone(),
         jobs::every_kind(&state.checks, &state.storage),
-        stopping,
+        stopping.clone(),
     );
+    let socketmap_address =
+        std::env::var("POSTHOUSE_SOCKETMAP_LISTEN").unwrap_or_else(|_| "127.0.0.1:7025".into());
+    let socketmap_listener = tokio::net::TcpListener::bind(&socketmap_address)
+        .await
+        .map_err(|error| format!("couldn't listen for Postfix on {socketmap_address}: {error}"))?;
     let address = std::env::var("POSTHOUSE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    tracing::info!("listening on {address}");
+    tracing::info!("listening on {address}, and for Postfix on {socketmap_address}");
+    let lookups = tokio::spawn(socketmap::serve(
+        socketmap_listener,
+        state.db.clone(),
+        stopping.clone(),
+    ));
     let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             // The workers stop with the website and API, each finishing its
-            // job first.
+            // job first, and so do Postfix's lookups.
             let _ = stop.send(true);
         })
         .await?;
     while workers.join_next().await.is_some() {}
+    let _ = lookups.await;
     Ok(())
 }
 

@@ -16,6 +16,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Smoke runs a server of its own, for Postfix's recipient lookups.
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
       - run: bin/dev up
       - run: bin/dev smoke
       - if: failure()
