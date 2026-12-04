@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id FROM threads t\n             WHERE t.mailbox_id = $1 AND NOT t.junk AND t.subject_key = $2\n               AND t.id IN (\n                   SELECT m.thread_id FROM messages m\n                   WHERE m.mailbox_id = $1 AND utf8_sha256(m.message_id_header) = ANY($3)\n                   UNION\n                   SELECT m.thread_id FROM message_references r\n                   JOIN messages m ON m.mailbox_id = r.mailbox_id AND m.id = r.message_id\n                   WHERE r.mailbox_id = $1 AND r.referenced = $4)\n             ORDER BY t.created_at, t.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "ByteaArray",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bd3ad9a746a96fd203e4aef48f02a551ec460b3ae740390502932a7ad1bd1ba1"
+}

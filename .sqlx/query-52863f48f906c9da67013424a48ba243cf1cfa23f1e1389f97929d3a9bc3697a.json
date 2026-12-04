@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE messages\n             SET delivered_to = ARRAY(SELECT DISTINCT a FROM unnest(delivered_to || $3::text[]) AS a\n                                      ORDER BY a)\n             WHERE mailbox_id = $1 AND raw_hash = $2\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "52863f48f906c9da67013424a48ba243cf1cfa23f1e1389f97929d3a9bc3697a"
+}

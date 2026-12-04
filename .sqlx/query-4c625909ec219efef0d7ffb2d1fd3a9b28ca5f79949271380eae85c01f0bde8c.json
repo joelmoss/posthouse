@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE messages SET thread_id = $2, version = $3\n             WHERE mailbox_id = $1 AND thread_id = ANY($4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4c625909ec219efef0d7ffb2d1fd3a9b28ca5f79949271380eae85c01f0bde8c"
+}

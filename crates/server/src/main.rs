@@ -11,7 +11,9 @@
 //! (default `127.0.0.1:8080`, behind Caddy), and reads its passkey settings
 //! from `POSTHOUSE_RP_ID` and `POSTHOUSE_ORIGIN`. It answers Postfix's
 //! recipient lookups on `POSTHOUSE_SOCKETMAP_LISTEN` (default
-//! `127.0.0.1:7025`), which only Postfix may reach. Its domain checks need
+//! `127.0.0.1:7025`), and takes the mail Postfix delivers over LMTP on
+//! `POSTHOUSE_LMTP_LISTEN` (default `127.0.0.1:2424`), both of which only
+//! Postfix may reach. Its domain checks need
 //! `POSTHOUSE_DQS_KEY`, Spamhaus's key, or it won't start: the local stack
 //! sets `POSTHOUSE_DBL_SERVER`, `POSTHOUSE_RDAP=stand-in` and
 //! `POSTHOUSE_CHECKER_DNS` in its place. DKIM keys need
@@ -22,6 +24,8 @@
 //! filtered by `RUST_LOG` (default `info`). The server never migrates on its
 //! own when it starts: the deploy runs `migrate` first (docs/adr/0011).
 
+use posthouse_server::ingest::Ingest;
+use posthouse_server::lmtp::Lmtp;
 use posthouse_server::state::{AppState, Settings};
 use posthouse_server::{audit, cleanup, db, http, jobs, socketmap};
 use std::error::Error;
@@ -112,25 +116,40 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let socketmap_listener = tokio::net::TcpListener::bind(&socketmap_address)
         .await
         .map_err(|error| format!("couldn't listen for Postfix on {socketmap_address}: {error}"))?;
+    let lmtp_address =
+        std::env::var("POSTHOUSE_LMTP_LISTEN").unwrap_or_else(|_| "127.0.0.1:2424".into());
+    let lmtp_listener = tokio::net::TcpListener::bind(&lmtp_address)
+        .await
+        .map_err(|error| {
+            format!("couldn't listen for Postfix's deliveries on {lmtp_address}: {error}")
+        })?;
     let address = std::env::var("POSTHOUSE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    tracing::info!("listening on {address}, and for Postfix on {socketmap_address}");
+    tracing::info!(
+        "listening on {address}, and for Postfix on {socketmap_address} (lookups) and {lmtp_address} (LMTP)"
+    );
     let lookups = tokio::spawn(socketmap::serve(
         socketmap_listener,
         state.db.clone(),
         stopping.clone(),
     ));
+    let deliveries = tokio::spawn(
+        Lmtp::new(Ingest::new(state.db.clone(), state.storage.clone()))
+            .serve(lmtp_listener, stopping.clone()),
+    );
     let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             // The workers stop with the website and API, each finishing its
-            // job first, and so do Postfix's lookups.
+            // job first, and so do Postfix's lookups and deliveries, each
+            // delivery under way finishing first.
             let _ = stop.send(true);
         })
         .await?;
     while workers.join_next().await.is_some() {}
     let _ = lookups.await;
+    let _ = deliveries.await;
     Ok(())
 }
 

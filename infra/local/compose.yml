@@ -38,7 +38,6 @@ services:
     volumes:
       - ../../edge/postfix:/edge/postfix:ro
       - ./postfix/local.cf:/local/local.cf:ro
-      - mail:/var/mail/vhosts
     ports: ["127.0.0.1:2525:25"]
     # The server runs on the host. Docker Desktop names it already; Linux,
     # as in CI, needs telling.
@@ -74,5 +73,4 @@ services:
 
 volumes:
   postgres:
-  mail:
   s3:

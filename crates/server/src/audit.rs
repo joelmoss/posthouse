@@ -56,6 +56,9 @@ pub enum Actor {
     SignIn(IpAddr),
     /// A background job, of this kind.
     Job { kind: String, id: Uuid },
+    /// The ingest worker, delivering the message Postfix queued under this
+    /// ID, or under one it couldn't read.
+    Ingest(Option<String>),
     /// The hourly clean-up.
     CleanUp,
     /// A fix made by hand, and why.
@@ -76,6 +79,17 @@ impl Actor {
     /// A User, through the website in this session.
     pub fn web_session(user_id: Uuid, session_id: Uuid) -> Self {
         Self::user(user_id, Via::WebSession(session_id))
+    }
+
+    /// The ingest worker, delivering the message with this Postfix queue
+    /// ID. An ID that isn't only letters and digits, as Postfix's are, is
+    /// left out.
+    pub fn ingest(queue_id: Option<&str>) -> Self {
+        Self::Ingest(
+            queue_id
+                .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .map(str::to_owned),
+        )
     }
 
     /// This actor, in a request from `caller`.
@@ -130,6 +144,8 @@ impl fmt::Display for Actor {
             Self::SignUp(ip) => write!(f, "sign-up: {ip}"),
             Self::SignIn(ip) => write!(f, "sign-in: {ip}"),
             Self::Job { kind, id } => write!(f, "job: {kind} {id}"),
+            Self::Ingest(Some(queue_id)) => write!(f, "ingest: {queue_id}"),
+            Self::Ingest(None) => f.write_str("ingest"),
             Self::CleanUp => f.write_str("clean-up"),
             Self::Operator(reason) => write!(f, "operator: {reason}"),
         }
