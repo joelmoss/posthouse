@@ -511,6 +511,27 @@ async fn mail_stored_after_its_workspace_is_deleted_is_removed_at_once(db: PgPoo
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn mail_stored_late_that_cant_be_deleted_at_once_is_deleted_by_a_job(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let (workspace, key) = workspace_with_mail(&db, &stand_ins).await;
+    delete_by_hand(&db, workspace).await;
+    let kinds = jobs::every_kind(&stand_ins.checks(), &stand_ins.storage());
+    while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
+    stand_ins.blobs.refuse_deletes(true);
+
+    let late = stand_ins
+        .storage()
+        .store(&db, &key, Bytes::from_static(b"Subject: Late\r\n\r\n"))
+        .await;
+    assert!(late.is_err());
+    assert_eq!(stand_ins.blobs.objects().len(), 1);
+
+    stand_ins.blobs.refuse_deletes(false);
+    while jobs::run_next(&db, &kinds).await.unwrap().is_some() {}
+    assert!(stand_ins.blobs.objects().is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn a_dead_delete_job_tries_again_a_day_later(db: PgPool) {
     let stand_ins = StandIns::default();
     let (workspace, _) = workspace_with_mail(&db, &stand_ins).await;

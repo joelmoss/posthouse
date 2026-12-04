@@ -138,8 +138,18 @@ impl Layout {
     }
 
     /// The sealed bytes holding `range` of the message, which must be
-    /// within it and not empty.
+    /// within it and not empty, except for an empty message, whose one
+    /// empty chunk is still opened, so a message cut short to look empty
+    /// fails to.
     pub fn span(&self, range: Range<u64>) -> Span {
+        if self.plain_len == 0 {
+            assert!(range == (0..0), "{range:?} isn't within an empty message");
+            return Span {
+                sealed: HEADER..self.sealed_len,
+                first: 0,
+                within: 0..0,
+            };
+        }
         assert!(
             range.start < range.end && range.end <= self.plain_len,
             "{range:?} isn't within {} bytes",
@@ -239,6 +249,14 @@ mod tests {
         let sealed = seal(&key(), b"");
         assert_eq!(sealed.len() as u64, HEADER + TAG);
         assert_eq!(Layout::of(sealed.len() as u64).unwrap().plain_len, 0);
+        assert_eq!(read(&sealed, 0..0), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_message_cut_short_to_look_empty_doesnt_open() {
+        let sealed = seal(&key(), &message(100));
+        let cut = &sealed[..(HEADER + TAG) as usize];
+        assert_eq!(read(cut, 0..0), Err(Broken));
     }
 
     #[test]

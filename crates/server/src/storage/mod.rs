@@ -228,8 +228,9 @@ impl Storage {
     ///
     /// The Workspace may be deleted while its message is written, and its
     /// `raw-delete` job may have finished before the write lands. So once
-    /// written, the key is looked up again: if it is gone, the object is
-    /// deleted here and the delivery fails. If it is still there, the
+    /// written, the key is looked up again: if it is gone, another
+    /// `raw-delete` job is queued, the object is deleted here at once if it
+    /// can be, and the delivery fails. If the key is still there, the
     /// deletion hasn't committed, so its job runs later and finds the object.
     pub async fn store(
         &self,
@@ -253,6 +254,7 @@ impl Storage {
         .fetch_one(db)
         .await?;
         if !kept {
+            jobs::queue(&mut *db.acquire().await?, delete_job(key.workspace_id)).await?;
             self.blobs.delete(&name).await?;
             return Err(format!(
                 "Workspace {} was deleted while its mail was stored",
@@ -283,9 +285,10 @@ impl Storage {
     }
 
     /// The bytes in `range` of a stored message, decrypting only the chunks
-    /// they are in. An empty range reads nothing.
+    /// they are in. An empty range of a message that isn't empty reads
+    /// nothing; an empty message's one chunk is always opened.
     pub async fn read(&self, stored: &Stored, range: Range<u64>) -> Result<Vec<u8>, jobs::Error> {
-        if range.is_empty() {
+        if range.is_empty() && !stored.is_empty() {
             return Ok(Vec::new());
         }
         let span = stored.layout.span(range);
