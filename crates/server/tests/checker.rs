@@ -423,6 +423,15 @@ async fn nameservers_at_non_public_addresses_are_never_asked(db: PgPool) {
         "fd00::53",
         "fe80::1",
         "::ffff:10.0.0.1",
+        // 6to4 and Teredo carry an IPv4 address; NAT64's local-use
+        // prefix, discard-only and the old site-local aren't public.
+        "2002:7f00:1::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "64:ff9b:1::a00:1",
+        "100::1",
+        "fec0::53",
+        // Outside 2000::/3, IPv6's global unicast.
+        "4000::53",
     ]
     .iter()
     .map(|ip| ip.parse().unwrap())
@@ -450,6 +459,15 @@ async fn nameservers_at_non_public_addresses_are_never_asked(db: PgPool) {
     let asked = stand_ins.records.asked();
     assert!(!asked.is_empty());
     assert!(asked.iter().all(|ip| *ip == NAMESERVER), "{asked:?}");
+
+    // A global IPv6 address is asked.
+    let global: IpAddr = "2a00:1450:4009::53".parse().unwrap();
+    stand_ins.records.zone_at(DOMAIN, &[global]);
+    let before = stand_ins.records.asked().len();
+    check(&db, &stand_ins, id).await;
+    let asked = stand_ins.records.asked();
+    assert!(asked.len() > before);
+    assert!(asked[before..].iter().all(|ip| *ip == global), "{asked:?}");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

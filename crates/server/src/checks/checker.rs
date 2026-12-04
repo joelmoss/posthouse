@@ -59,8 +59,10 @@ pub enum Nameservers {
 
 /// Whether an address is on the public internet. Loopback, private,
 /// shared (CGNAT), link-local, documentation, benchmarking, multicast,
-/// reserved and unspecified addresses aren't, nor IPv6's unique local and
-/// those that embed an IPv4 address that isn't.
+/// reserved and unspecified addresses aren't. An IPv6 address is only if
+/// it is global unicast (2000::/3) and not documentation, 6to4 or Teredo,
+/// which carry an IPv4 address we can't vouch for; or if it maps or NAT64
+/// translates to a public IPv4 address.
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => is_public_v4(ip),
@@ -95,14 +97,11 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         let [c, d] = segments[7].to_be_bytes();
         return is_public_v4(Ipv4Addr::new(a, b, c, d));
     }
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-        // IPv4-compatible and other addresses under ::/96.
-        || segments[..6] == [0; 6])
+    let global_unicast = segments[0] & 0xe000 == 0x2000;
+    let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+    let six_to_four = segments[0] == 0x2002;
+    let teredo = segments[0] == 0x2001 && segments[1] == 0;
+    global_unicast && !(documentation || six_to_four || teredo)
 }
 
 /// The nameservers to ask about the domain and, on a subdomain, its
