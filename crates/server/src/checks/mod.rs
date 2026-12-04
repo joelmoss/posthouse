@@ -3,17 +3,18 @@
 //! domain's age, looked up by a job it queues. What they find that a person
 //! should look at becomes a Review.
 //!
-//! DNS and RDAP each sit behind a seam, [`Dns`] and [`Rdap`], so tests and
-//! the local stack can answer for them.
+//! DNS and RDAP each sit behind a seam, [`Dns`], [`RecordDns`] and
+//! [`Rdap`], so tests and the local stack can answer for them.
 
 pub mod dbl;
 pub mod dns;
 pub mod rdap;
+pub mod records;
 pub mod reviews;
 
 use std::sync::Arc;
 
-pub use dns::Dns;
+pub use dns::{Dns, RecordDns};
 pub use rdap::Rdap;
 
 use serde_json::json;
