@@ -35,6 +35,17 @@ pub struct MailboxSummary {
     pub version: i64,
 }
 
+/// A message on the live connection, `/v1/live` (section 8). Never carries
+/// mail content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Nudge {
+    /// The Mailbox now has this version.
+    Mailbox { mailbox_id: Uuid, version: i64 },
+    /// The User's Workspaces, Mailboxes or settings changed.
+    Me,
+}
+
 /// Someone named in a Message's address fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {

@@ -282,6 +282,8 @@ pub struct AppState {
     pub checks: Checks,
     /// Stored mail.
     pub storage: Storage,
+    /// The open live connections.
+    pub live: Arc<crate::live::Live>,
 }
 
 impl AppState {
@@ -305,6 +307,7 @@ impl AppState {
                 master_key: settings.master_key.clone(),
             },
             checks,
+            live: Arc::default(),
         })
     }
 }
