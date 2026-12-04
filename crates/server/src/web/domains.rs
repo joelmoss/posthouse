@@ -586,11 +586,11 @@ fn dkim_card(domain: &Domain) -> Card {
     } else {
         CardState::Unknown
     };
-    // What is wrong with each CNAME that is, named by its host.
-    let wrong: Vec<(&Entry, &Finding)> = findings
+    // The CNAMEs pointing elsewhere: what they point to, and which they are.
+    let wrong: Vec<(&str, &Finding)> = findings
         .map(|f| {
-            entries
-                .iter()
+            dkim::SELECTORS
+                .into_iter()
                 .zip(f.iter())
                 .filter(|(_, f)| f.status == Status::Wrong)
                 .collect()
@@ -598,13 +598,18 @@ fn dkim_card(domain: &Domain) -> Card {
         .unwrap_or_default();
     let found = wrong
         .iter()
-        .flat_map(|(entry, f)| {
-            f.found
-                .iter()
-                .map(move |target| format!("{} points to {target}", entry.host))
-        })
+        .flat_map(|(_, f)| f.found.iter().cloned())
         .collect();
-    let problem = wrong.first().and_then(|(_, f)| f.problem.clone());
+    let problem = match wrong.as_slice() {
+        [] => None,
+        [(selector, _)] => Some(format!(
+            "The {selector} record points somewhere else. Change it to point at its value below, where we publish this domain's key."
+        )),
+        _ => Some(
+            "The ph1 and ph2 records point somewhere else. Change each to point at its value below, where we publish this domain's keys."
+                .into(),
+        ),
+    };
     Card {
         key: "dkim",
         title: "DKIM",

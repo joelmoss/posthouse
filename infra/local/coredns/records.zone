@@ -11,8 +11,10 @@ $TTL 5
 ; Our own SPF record, which every domain's SPF record includes.
 _spf.posthousemail.net.        IN TXT "v=spf1 ip4:127.0.0.1 ~all"
 
-; records-ready.test: every record but its Ownership record. Add that, and
-; one Check takes it from Unverified to Receiving.
+; records-ready.test: every record but its Ownership record and DKIM
+; CNAMEs. Add the Ownership record, and one Check makes it Verified; add the
+; CNAMEs once its keys show on the records page, and the next takes it to
+; Receiving.
 records-ready.test.            IN TXT "v=spf1 include:_spf.posthousemail.net ~all"
 _dmarc.records-ready.test.     IN TXT "v=DMARC1; p=none"
 records-ready.test.            IN MX  10 mx1.posthousemail.net.
