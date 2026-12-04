@@ -195,20 +195,29 @@ pub async fn sign_up(
         if earlier.proven {
             return Ok(Err(Refused::DomainTaken));
         }
-        replace(conn, earlier.id).await?;
+        if let Err(refused) = replace(conn, earlier.id).await? {
+            return Ok(Err(refused));
+        }
     }
     create(conn, address, password_hash, dbl).await.map(Ok)
 }
 
-/// Deletes a User and every Workspace they belong to. Only for a User whose
-/// Workspaces have no Domain past Unverified, so hold no mail.
-async fn replace(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<()> {
+/// Deletes a User and every Workspace they belong to, while those have no
+/// Domain past Unverified, so hold no mail. If one does, it is refused and
+/// deletes nothing.
+async fn replace(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<Result<(), Refused>> {
     let workspaces = sqlx::query_scalar!(
         "SELECT workspace_id FROM workspace_members WHERE user_id = $1",
         user_id
     )
     .fetch_all(&mut *conn)
     .await?;
+    // A Domain may have been verified since the sign-up first looked.
+    for &workspace_id in &workspaces {
+        if lock_domains(conn, workspace_id).await? == Domains::Proven {
+            return Ok(Err(Refused::DomainTaken));
+        }
+    }
     for workspace_id in workspaces {
         delete_workspace(conn, workspace_id).await?;
     }
@@ -218,7 +227,35 @@ async fn replace(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<()> {
     sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
         .execute(&mut *conn)
         .await?;
-    Ok(())
+    Ok(Ok(()))
+}
+
+/// What a Workspace's Domains say about deleting it.
+#[derive(Debug, PartialEq, Eq)]
+enum Domains {
+    None,
+    Unverified,
+    /// One is past Unverified, so the Workspace stays.
+    Proven,
+}
+
+/// Locks a Workspace's Domains and checks their stage again while they are
+/// held. A Check can verify one in the moment after an earlier look, and
+/// nothing can verify one while it is locked.
+async fn lock_domains(conn: &mut PgConnection, workspace_id: Uuid) -> sqlx::Result<Domains> {
+    let proven = sqlx::query_scalar!(
+        "SELECT stage <> 'unverified' AS proven FROM domains WHERE workspace_id = $1 FOR UPDATE",
+        workspace_id
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(if proven.is_empty() {
+        Domains::None
+    } else if proven.into_iter().any(|proven| proven == Some(true)) {
+        Domains::Proven
+    } else {
+        Domains::Unverified
+    })
 }
 
 /// How long a sign-up's Domain can stay Unverified before the sign-up is
@@ -251,14 +288,7 @@ pub async fn delete_unverified(db: &PgPool) -> sqlx::Result<()> {
 
 async fn delete_if_unverified(db: &PgPool, workspace_id: Uuid) -> sqlx::Result<()> {
     let mut tx = audit::begin(db, &Actor::CleanUp.into()).await?;
-    // Holding its Domains, check again: one may have been verified since.
-    let proven = sqlx::query_scalar!(
-        "SELECT stage <> 'unverified' AS proven FROM domains WHERE workspace_id = $1 FOR UPDATE",
-        workspace_id
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    if proven.is_empty() || proven.into_iter().any(|proven| proven == Some(true)) {
+    if lock_domains(&mut tx, workspace_id).await? != Domains::Unverified {
         return Ok(());
     }
     let members = sqlx::query_scalar!(
