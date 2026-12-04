@@ -12,3 +12,6 @@ workspace = true
 [dependencies]
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
 posthouse-protocol = { version = "0.1.0", path = "../protocol" }
+
+[dev-dependencies]
+base64 = "0.23.1"

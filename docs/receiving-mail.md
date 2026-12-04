@@ -78,6 +78,15 @@ inside it aren't listed.
 Each attachment has its part number, its filename (or null), its MIME type in
 lower case and its size in bytes once decoded, as in the sync spec.
 
+**Spans.** For each attachment, `attachment_spans` also gives where its
+body lies in the raw message, still encoded: its start and end byte, and its
+transfer encoding (`none`, `base64` or `quoted-printable`). Decoding
+`raw[start..end]` with that encoding gives the attachment. Spans aren't
+synced: the server keeps them so a `/parts` download can read only the part
+it needs ([#30](https://github.com/joelmoss/posthouse/issues/30)). An
+attachment is always a part of the message itself, never of a message
+forwarded inside it, so its offsets are into the raw message.
+
 **Part numbers** are IMAP's:
 
 - A message that isn't multipart has one part, `1`, its body.
