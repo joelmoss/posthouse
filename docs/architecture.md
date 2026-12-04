@@ -230,7 +230,9 @@ when the Mac app is designed.
 and `In-Reply-To` headers. A reply whose subject, with "Re:" and "Fwd:"
 stripped, differs from the thread's starts a new Thread, so replying to an old
 message to raise something new doesn't bury it in an old conversation. The
-cost is that a reply whose subject was edited on purpose splits off.
+cost is that a reply whose subject was edited on purpose splits off. A
+message that arrives after its reply joins the reply's Thread, and when it
+links two Threads they merge.
 
 ## Server
 
@@ -244,8 +246,8 @@ writes Postgres ([ADR 0002](adr/0002-only-the-server-touches-postgres.md)).
 | API | Rust, axum | Sign-in, sync, actions, attachment upload and download, WebSocket nudges |
 | Website | Rust, served by the same binary | posthouse.email: the marketing pages and the pages for managing a Workspace (sign-up, billing, custom domain setup with DNS records to copy, export) as one site |
 | Database | Postgres | Workspaces, Users, Domains, Addresses, Mailboxes, message metadata, the change logs, outbox results, scheduled jobs |
-| Blob storage | S3-compatible object storage | Raw messages and attachments, content-addressed, encrypted per Workspace |
-| Ingest worker | Rust | Takes mail from the edge over LMTP; parses, dedupes, threads and stores it; bumps the version; pushes a nudge |
+| Blob storage | S3-compatible object storage | Raw messages and attachments, content-addressed, encrypted per Workspace in chunks under hidden names ([ADR 0018](adr/0018-stored-mail-encrypted-per-workspace.md)) |
+| Ingest worker | Rust | Takes mail from the edge over LMTP; parses, dedupes, threads and stores it; bumps the version; nudges through Postgres `NOTIFY` |
 | Delivery worker | Rust | Queues outbound mail to the edge; reads bounces; keeps the suppression list |
 | Scheduler | Rust, Postgres job queue (`SKIP LOCKED`) | Snooze wake-ups, send-later, reminders, daily DNS checks |
 | Search | Postgres full-text search for v1 | Mail not on the device; Tantivy if quality or speed need it |
@@ -274,11 +276,16 @@ months before launch.
 **Inbound**
 
 1. Our MX hosts run Postfix: TLS, size limits, and a recipient check against
-   our API.
-2. Rspamd scores spam and checks SPF, DKIM, DMARC and ARC. Very high scores are
-   refused during SMTP; the rest are tagged.
-3. Postfix hands the message to the ingest worker over LMTP, and spam lands
-   under the Junk label.
+   the server, through a socketmap. Mail is taken for Addresses at Domains
+   that are Verified or later, and `joel+anything@` goes to `joel@`
+   ([ADR 0019](adr/0019-no-plus-in-addresses.md)).
+2. Rspamd scores spam and checks SPF, DKIM, DMARC and ARC. Very high scores,
+   and DMARC failures under `p=reject`, are refused during SMTP; the rest are
+   tagged. Rspamd removes any copies of its own headers that a sender added.
+3. Postfix hands the message to the ingest worker over LMTP. The worker
+   answers only once the message is stored and committed, so a failure
+   leaves it with Postfix to retry. Spam, and DMARC failures under
+   `p=quarantine`, land under the Junk label instead of Inbox.
 
 **Outbound**
 
@@ -409,8 +416,10 @@ from day one.
 
 - A Domain belongs to exactly one Workspace, and a Workspace can have several.
   Each Domain records its stage, DKIM selectors and the last DNS check.
-- Postfix asks the server whether the exact Address exists, and refuses mail
-  for unknown Addresses during the SMTP conversation.
+- Postfix asks the server whether the Address exists, ignoring any `+` part,
+  and refuses mail for unknown Addresses during the SMTP conversation. A
+  Domain takes mail from Verified on, so mail is never refused in the gap
+  between MX moving and the next Check.
 - Outgoing mail from a custom domain is DKIM-signed with that domain, so it
   passes DMARC even when the domain is set to reject.
 - New domains send through the new-domain IP pool until they build a clean

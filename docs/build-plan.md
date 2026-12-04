@@ -236,10 +236,40 @@ payment, the iPhone app, search, import, actions such as archive and labels.
      - a test fails if any column on a list of known secret columns is
        copied into an entry as anything but `"[secret]"`.
 7. **Receiving mail.** Postfix on the server accepts mail only for addresses
-   that exist, asking the API. Rspamd scores spam and checks SPF, DKIM and
+   that exist, asking the server. Rspamd scores spam and checks SPF, DKIM and
    DMARC. Postfix hands each message to the ingest worker, which parses it,
    removes duplicates, threads it, stores the raw message in object storage
    and its details in Postgres, bumps the version and nudges connected apps.
+   Each pull request adds its part of `docs/receiving-mail.md`, which says
+   how it works. Step 7 is built in five pull requests, in order:
+   - **`mime`.** Parsing, subject and threading keys, the snippet and the
+     attachment list, as pure code with no I/O, built on the `mail-parser`
+     crate. A message that won't parse is still stored, with whatever
+     fields could be read.
+   - **Storage.** Each Workspace gets its own key, wrapped by the master key
+     and made when it first receives mail. Raw messages are encrypted in
+     chunks under hidden names ([ADR 0018](adr/0018-stored-mail-encrypted-per-workspace.md)),
+     and Devices download them with `GET /raw/{hash}` and
+     `/raw/{hash}/parts/{part}`, both with Range requests.
+   - **Address lookup.** Postfix asks the server, through a socketmap,
+     whether each recipient exists. Mail is taken for Addresses at Domains
+     that are Verified or later; an unknown Address at one of them gets
+     `550 5.1.1`, and any other domain is refused as relaying. Addresses
+     can't contain a `+`, and `joel+anything@` goes to `joel@`
+     ([ADR 0019](adr/0019-no-plus-in-addresses.md)). Locally, Postfix stops
+     using its Maildir stand-in.
+   - **Ingest.** An LMTP listener in the server answers 250 for a recipient
+     only once its message is in object storage and committed in Postgres,
+     and 451 on any failure, so Postfix retries. Copies merge per Mailbox,
+     each Workspace gets its own copy, and the Addresses a message was
+     delivered to are recorded on it. Threads follow `References` and
+     `In-Reply-To`, split on a new subject, and merge when a parent
+     arrives late. Mail Rspamd marks as spam, or that fails DMARC under
+     `p=quarantine`, gets Junk instead of Inbox; mail failing under
+     `p=reject` is refused. Rspamd removes incoming copies of its own
+     headers. Its writes are made as a new `ingest` actor.
+   - **Live.** The `/v1/live` WebSocket, fed by Postgres `NOTIFY` on commit.
+     Silent pushes wait for the iPhone app.
 8. **The engine.** The Rust core gets its local SQLite store, the sync client
    from the spec, and keeps tokens in the Keychain.
 9. **The Mac app.** A new app, with the spike as reference: sign in with the
@@ -440,6 +470,7 @@ Each item is listed under the first milestone that needs it.
 | Sync protocol | [The spec](specs/sync-protocol.md); changes return each object's latest state ([ADR 0009](adr/0009-changes-return-latest-state.md)), and Devices replay the outbox over the server's state ([ADR 0010](adr/0010-outbox-replayed-over-server-state.md)) |
 | Organising mail | Labels on Messages, no folders ([ADR 0008](adr/0008-labels-on-messages.md)); archiving decided with the Mac app's design |
 | Unknown recipients | Refused during SMTP; catch-all later, as an opt-in Domain setting |
+| Receiving mail | At Domains Verified or later; `+anything` goes to the base Address ([ADR 0019](adr/0019-no-plus-in-addresses.md)); raw messages encrypted per Workspace, in chunks, under hidden names ([ADR 0018](adr/0018-stored-mail-encrypted-per-workspace.md)) (step 7) |
 | Sign-up | The Address they want and a password; no recovery address and no mail sent. The Address is their sign-in address; a later sign-up replaces it while its Domain is Unverified |
 | Domain checks | Spamhaus DBL and RDAP at sign-up, a TXT Ownership record needed only once ([ADR 0014](adr/0014-verified-is-the-floor.md)), DKIM keys we host behind CNAMEs, published through Cloudflare, and a Postgres job queue whose jobs run inside the transaction that claims them ([ADR 0017](adr/0017-a-job-runs-inside-the-transaction-that-claims-it.md)) (step 6) |
 | Audit trail | Every change to people and setup, never mail, written by triggers with an actor on every write ([ADR 0015](adr/0015-audit-by-trigger.md)), kept 12 months ([ADR 0016](adr/0016-audit-entries-kept-12-months.md)) (step 5) |

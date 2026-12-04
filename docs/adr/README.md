@@ -23,3 +23,5 @@ record instead.
 | [0015](0015-audit-by-trigger.md) | Audit by trigger, with an actor on every write |
 | [0016](0016-audit-entries-kept-12-months.md) | Audit entries are kept 12 months, past a deletion |
 | [0017](0017-a-job-runs-inside-the-transaction-that-claims-it.md) | A job runs inside the transaction that claims it |
+| [0018](0018-stored-mail-encrypted-per-workspace.md) | Stored mail is encrypted per Workspace, in chunks, under hidden names |
+| [0019](0019-no-plus-in-addresses.md) | No `+` in Addresses; `+anything` goes to the base Address |
