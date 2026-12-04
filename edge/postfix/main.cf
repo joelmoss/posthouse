@@ -45,5 +45,9 @@ milter_protocol = 6
 milter_default_action = tempfail
 milter_mail_macros = i {mail_addr} {client_addr} {client_name} {auth_authen}
 
-# Accepted mail is delivered to the server's ingest worker (production) or a
-# stand-in (local). Set per environment: virtual_transport.
+# Accepted mail is delivered to the server's ingest worker over LMTP
+# (docs/receiving-mail.md), at most 4 messages at once, as the server allows:
+# each is held whole in its memory. Where it listens is set per environment.
+posthouse_lmtp = inet:127.0.0.1:2424
+virtual_transport = lmtp:$posthouse_lmtp
+lmtp_destination_concurrency_limit = 4

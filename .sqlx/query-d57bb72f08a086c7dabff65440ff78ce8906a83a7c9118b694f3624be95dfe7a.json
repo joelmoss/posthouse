@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO messages (mailbox_id, thread_id, version, raw_hash, size, received_at,\n                                   date, from_addresses, to_addresses, cc_addresses,\n                                   reply_to_addresses, subject, message_id_header, snippet,\n                                   attachments, attachment_spans, delivered_to)\n             VALUES ($1, $2, $3, $4, $5, now(), $6::text::timestamptz, $7, $8, $9, $10, $11, $12,\n                     $13, $14, $15, $16)\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Bytea",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d57bb72f08a086c7dabff65440ff78ce8906a83a7c9118b694f3624be95dfe7a"
+}

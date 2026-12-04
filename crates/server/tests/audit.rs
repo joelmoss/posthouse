@@ -40,6 +40,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("labels", "mail: the change log covers it"),
     ("messages", "mail: the change log covers it"),
     ("message_labels", "mail: the change log covers it"),
+    ("message_references", "mail: the Message-IDs a Message names"),
     ("deletion_markers", "mail: they are the record of deletions"),
     (
         "jobs",

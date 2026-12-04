@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Send a test message to a local Address, through the local stack's Postfix
+# and Rspamd, to the server's ingest worker (bin/dev up, then bin/dev serve).
+#
+#   bin/send-mail [options] <address>...
+#
+#   --subject <text>      its subject (default: "Test <time>")
+#   --body <text>         its body (default: a line of text)
+#   --reply-to <id>       make it a reply to this Message-ID, such as <abc@example.org>
+#   --message-id <id>     its own Message-ID (default: a new one)
+#   --gtube               Rspamd's GTUBE spam test, which Postfix refuses
+#   --spam                a subject the local Rspamd marks "add header", filed as Junk
+#   --file <path>         send this message file as it is, instead
+#
+# bin/dev mail lists what arrived.
+set -euo pipefail
+
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+
+subject="Test $(LC_ALL=C date '+%H:%M:%S')"
+body="A test message from bin/send-mail."
+reply_to=""
+message_id="<$(uuidgen | tr 'A-Z' 'a-z')@send-mail.example.org>"
+file=""
+recipients=()
+spam=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --subject) subject=${2:?}; shift 2 ;;
+    --body) body=${2:?}; shift 2 ;;
+    --reply-to) reply_to=${2:?}; shift 2 ;;
+    --message-id) message_id=${2:?}; shift 2 ;;
+    --gtube) body='XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X'; shift ;;
+    --spam) spam=yes; shift ;;
+    --file) file=${2:?}; shift 2 ;;
+    -h|--help) usage ;;
+    -*) echo "Unknown option $1" >&2; usage ;;
+    *) recipients+=("$1"); shift ;;
+  esac
+done
+[ ${#recipients[@]} -gt 0 ] || usage
+sent_file=$file
+# infra/local/rspamd/override.d/regexp.conf scores this past "add header".
+[ -z "$spam" ] || subject="posthouse-test-spam: $subject"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+if [ -z "$file" ]; then
+  file="$tmp/message.eml"
+  {
+    printf 'From: Send Mail <send-mail@example.org>\r\n'
+    printf 'To: %s\r\n' "$(IFS=,; echo "${recipients[*]}")"
+    printf 'Subject: %s\r\n' "$subject"
+    printf 'Message-ID: %s\r\n' "$message_id"
+    printf 'Date: %s\r\n' "$(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')"
+    if [ -n "$reply_to" ]; then
+      printf 'In-Reply-To: %s\r\nReferences: %s\r\n' "$reply_to" "$reply_to"
+    fi
+    printf '\r\n%s\r\n' "$body"
+  } > "$file"
+fi
+
+rcpt=()
+for recipient in "${recipients[@]}"; do rcpt+=(--mail-rcpt "$recipient"); done
+
+if curl -sS --url smtp://127.0.0.1:2525 --mail-from send-mail@example.org \
+  "${rcpt[@]}" --upload-file "$file"; then
+  if [ -z "$sent_file" ]; then echo "Postfix took it: $message_id"; else echo "Postfix took it."; fi
+else
+  echo "Postfix refused it (see bin/dev logs postfix)." >&2
+  exit 1
+fi

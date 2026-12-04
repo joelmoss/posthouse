@@ -598,7 +598,7 @@ async fn a_copy_that_differs_is_kept_even_with_the_same_message_id(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn messages_without_a_message_id_are_never_merged(db: PgPool) {
+async fn an_exact_copy_without_a_message_id_is_stored_once(db: PgPool) {
     let db = acting(db).await;
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
@@ -607,9 +607,9 @@ async fn messages_without_a_message_id_are_never_merged(db: PgPool) {
         .await
         .unwrap();
 
-    try_message(&db, mailbox, thread, None, "hello")
-        .await
-        .unwrap();
+    let result = try_message(&db, mailbox, thread, None, "hello").await;
+
+    assert_eq!(refusal(result), Refused::Unique);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

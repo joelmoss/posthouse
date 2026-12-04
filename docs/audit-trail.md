@@ -32,6 +32,7 @@ The actor is one of:
 | `sign-up: <ip>` | Someone signing up |
 | `sign-in: <ip>` | Someone signing in who isn't known yet: every failed sign-in |
 | `job: <kind> <id>` | A background job |
+| `ingest: <queue id>` | The ingest worker, delivering the message Postfix queued under that ID; plain `ingest` when the ID couldn't be read. It writes only a Workspace's first key: mail itself isn't audited |
 | `clean-up` | The hourly clean-up |
 | `migration` | A migration that changes rows |
 | `operator: <reason>` | A fix made by hand |

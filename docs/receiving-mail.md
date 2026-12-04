@@ -1,9 +1,9 @@
 # Receiving mail
 
 How Posthouse takes, reads and stores a message that arrives (build plan,
-step 7). This page starts with which recipients mail is taken for, then
-how a message is read, then how it is stored and downloaded. The ingest
-worker and the rest of step 7 are added as they are built.
+step 7). This page starts with which recipients mail is taken for, then how
+the ingest worker delivers a message, how a message is read, and how it is
+stored and downloaded. It ends with how to try it all locally.
 
 ## Who mail is taken for
 
@@ -41,9 +41,123 @@ and `recipient`, and gives these replies to the sender's `RCPT TO`:
 The server answers "try again later" too when the database fails, never
 "not found", so a fault can't bounce real mail.
 
-Until the ingest worker exists, local Postfix puts the mail it takes into
-one Maildir (`bin/dev mail` lists it). `bin/dev smoke` starts a server of
-its own and checks each of the replies above through real Postfix.
+`bin/dev smoke` starts a server of its own and checks each of the replies
+above through real Postfix.
+
+## Delivering a message
+
+Postfix hands each message it takes to the server's ingest worker over LMTP,
+on the server's `POSTHOUSE_LMTP_LISTEN`, which is `127.0.0.1:2424` unless set.
+As with the socketmap, only Postfix may reach it: it has no authentication,
+and listens on loopback in M1 (locally, Docker's bridge on Linux). It moves
+to the private network when the edge gets a server of its own. The code is
+`crates/server/src/lmtp.rs` for the protocol and `crates/server/src/ingest.rs`
+for the rest.
+
+**Replies.** LMTP gives each recipient its own reply after the message:
+
+| What happened | Reply | Postfix then |
+| --- | --- | --- |
+| The raw message is in object storage and its Message committed | `250 2.0.0` | Removes it from its queue |
+| The recipient's Address was deleted, or its Domain went below Verified, since Postfix asked | `550 5.1.1` | Bounces it, for that recipient alone |
+| Anything failed, or the delivery took over 2 minutes | `451 4.3.0` | Keeps it and tries again later |
+| The message is over 50 MB | `552 5.3.4` | Bounces it |
+| 4 messages are being delivered already | `451 4.3.2`, to `DATA` | Tries again later |
+
+The server never answers 550 for a fault, so a fault can't bounce real mail.
+Postfix's `message_size_limit` is the same 50 MB, and its LMTP transport
+delivers at most 4 messages at once, so the last two rows are only a guard.
+Each message is held whole in memory while it is delivered, so 4 at once is
+about 200 MB at most.
+
+**Each Mailbox gets one Message.** Every recipient of one delivery gets the
+same bytes: Postfix's LMTP client adds no header per recipient, and a retry
+sends the same queue file. So recipients are grouped by the Mailbox their
+Address delivers into, and each Mailbox gets one Message:
+
+1. The Workspace's key is made if it has none, and the raw message stored
+   under it. A message already stored isn't written again.
+2. If the Mailbox already has a Message with the same SHA-256 hash, the
+   recipients are added to it, and that is all: a retry, or a second
+   Address of the same Mailbox in another delivery, merges. This changes
+   nothing a Device sees, so it takes no Mailbox version.
+3. Otherwise, through a `MailboxWrite`, the Message is added at the
+   Mailbox's next version, in its Thread, with its Label. A failure undoes
+   all of it, but not the stored object, which a retry finds again.
+
+Copies merge only when they are byte for byte the same, with or without a
+Message-ID: a mailing list's copy, with its footer, is kept beside the
+direct one. Each Workspace has its own key, so mail to two Workspaces is
+stored twice, once under each.
+
+**`delivered_to`** lists each recipient as Postfix gave it, in lower case,
+with any `+tag` kept, each once: mail to `Joel+News@example.com` and
+`joel@example.com` keeps both. A merging copy adds its own. It isn't synced
+yet.
+
+**The actor.** The ingest worker's writes are made as
+`ingest: <queue id>`, Postfix's queue ID from the `Received` header it adds
+on top, or as plain `ingest` when that can't be read. Only a Workspace's
+first key is audited: mail itself isn't.
+
+**The log.** Each Mailbox's delivery logs one line: Postfix's queue ID, the
+Mailbox and Message IDs, whether the Message was new or merged, its Label,
+and the outcome. Never addresses, subjects, Message-IDs or headers.
+
+**A message that won't parse** is stored anyway, with whatever fields could
+be read (see [Reading a message](#reading-a-message)). Characters Postgres
+can't hold, such as NUL, are dropped from them, and a `Date` outside the
+years 1 to 9999 is left out, so nothing a sender writes can make a delivery
+fail for good.
+
+### Threads
+
+A new Message joins a Thread through the Message-IDs it names, in the same
+Mailbox:
+
+- It is **linked to** the Messages its `In-Reply-To` and its last 100
+  `References` name (the nearest ancestors), those that share its own
+  Message-ID, and those that arrived earlier and name it. A Message-ID over
+  998 characters, a header line's limit, is passed over.
+- It joins only the Threads it is linked to whose **subject key** matches its
+  own. A reply whose subject was changed starts a Thread of its own, and so
+  does a late parent whose subject doesn't match its replies'.
+- **A late parent** can link several Threads: replies that arrived first,
+  each in a Thread of its own. Then the later Threads' Messages move into the
+  earliest, each at the new version, as the sync spec describes, and the
+  emptied Threads go.
+- **Junk is never threaded with other mail.** A Message filed as Junk starts
+  a Thread of its own, which no later Message joins. What happens when a
+  Message is moved out of Junk waits for M2's Actions.
+
+Each Message's linked Message-IDs are kept in `message_references`, as their
+hashes, so a parent arriving late finds its replies.
+
+### Inbox or Junk
+
+New mail is filed under Inbox, or under Junk when Rspamd marks it:
+
+- its action is `add header` or `rewrite subject`, read from the top
+  `X-Rspamd-Action` header; or
+- the top `X-Spamd-Result` header lists the symbol `DMARC_POLICY_QUARANTINE`:
+  it fails DMARC, and its domain asks for quarantine.
+
+Nothing else in those headers is read, and in `X-Spamd-Result` only a
+symbol's name counts, not its options, which can hold the sender's text.
+`X-Spamd-Result` holds no action, only whether Rspamd rejects, which is why
+the action comes from its own header.
+
+Rspamd itself refuses during SMTP mail whose action is `reject`, such as
+GTUBE, and mail that fails DMARC under `p=reject`
+(`edge/rspamd/local.d/dmarc.conf`). Its thresholds are Rspamd's defaults
+locally, and live in the private overlay in production.
+
+**Forged verdicts.** Rspamd removes every incoming copy of the headers it
+adds before adding its own (`edge/rspamd/local.d/milter_headers.conf`), so a
+sender can't file their own mail. **Unscanned mail waits:** Postfix's
+`milter_default_action` is `tempfail`, so while Rspamd is down senders are
+told to try again later. A message that still reaches the ingest worker
+without Rspamd's verdict goes to the Inbox, with a warning in the log.
 
 ## Reading a message
 
@@ -218,3 +332,25 @@ and so does an `If-Range` that doesn't match the `ETag`. Downloads aren't
 compressed, so a range counts the message's own bytes. They may be cached
 for good, privately, since the bytes behind a hash never change, and they
 tell a browser never to sniff their type or run them.
+
+## Trying it locally
+
+With the local stack up (`bin/dev up`) and the server running
+(`bin/dev serve`), Postfix takes mail for the Addresses of Verified Domains,
+and the ingest worker stores it in the local SeaweedFS and Postgres.
+
+- `bin/send-mail joel@example.test` sends a test message through Postfix and
+  Rspamd. `--subject` and `--body` set its text, `--reply-to <message-id>`
+  makes it a reply, `--gtube` sends GTUBE, which Postfix refuses, and
+  `--spam` sends a message whose subject the local Rspamd scores past
+  `add header` (`infra/local/rspamd/override.d/regexp.conf`), which is filed
+  as Junk. `--file` sends a message file as it is. Name several Addresses to
+  send to them all at once.
+- `bin/dev mail` lists the latest Messages stored, with their Labels and who
+  they were delivered to.
+- `bin/dev logs postfix` shows Postfix's side, and the server logs each
+  delivery.
+
+`bin/dev smoke` checks the whole path with a server of its own: a message
+to two Addresses of one Mailbox is one Message in the Inbox, a forged
+Rspamd verdict is ignored, spam is filed as Junk, and GTUBE is refused.

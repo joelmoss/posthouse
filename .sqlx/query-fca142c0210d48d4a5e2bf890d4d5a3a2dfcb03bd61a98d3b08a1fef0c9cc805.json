@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.i AS \"i!\", a.workspace_id AS \"workspace_id?\", a.mailbox_id AS \"mailbox_id?\"\n               FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS r(local_part, domain, i)\n               LEFT JOIN domains d ON d.name = r.domain AND d.stage <> 'unverified'\n               LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part = r.local_part\n               ORDER BY r.i",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "i!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "workspace_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "addresses",
+            "name": "workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "mailbox_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "addresses",
+            "name": "mailbox_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false
+    ]
+  },
+  "hash": "fca142c0210d48d4a5e2bf890d4d5a3a2dfcb03bd61a98d3b08a1fef0c9cc805"
+}

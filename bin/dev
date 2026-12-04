@@ -6,11 +6,11 @@
 #   bin/dev smoke    prove each part works, end to end, with a server of its own
 #   bin/dev migrate  bring the local database up to date
 #   bin/dev serve    migrate, then run the server at https://posthouse.localhost,
-#                    answering local Postfix's recipient lookups
+#                    answering local Postfix's recipient lookups and taking its mail
 #   bin/dev prepare  migrate, then refresh .sqlx/ after changing a query
 #   bin/dev status   show what is running
 #   bin/dev logs     follow the logs (add a service name to narrow them)
-#   bin/dev mail     list the subjects of mail Postfix delivered locally
+#   bin/dev mail     list the latest Messages ingest stored, with their Labels
 #   bin/dev down     stop everything (data is kept)
 #   bin/dev reset    stop everything and delete all local data
 set -euo pipefail
@@ -24,11 +24,11 @@ compose=(docker compose -f "$root/infra/local/compose.yml")
 
 s3_endpoint=http://127.0.0.1:8333
 s3_auth=(--aws-sigv4 "aws:amz:us-east-1:s3" --user "posthouse:posthouse-local-only")
-maildir=/var/mail/vhosts/inbox/new
 database_url=postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
 caddy_admin=http://localhost:2019
 site_host=posthouse.localhost
 socketmap_port=7025
+lmtp_port=2424
 
 pass() { printf '  \033[32m✓\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31m✗\033[0m %s\n' "$1"; exit 1; }
@@ -39,7 +39,7 @@ up() {
 
 Local stack is up:
   Postgres  postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
-  SMTP      127.0.0.1:2525  (takes mail for the Addresses bin/dev serve knows)
+  SMTP      127.0.0.1:2525  (takes mail for the Addresses bin/dev serve knows; bin/send-mail sends some)
   Rspamd    http://127.0.0.1:11334
   S3        $s3_endpoint  (key posthouse, secret posthouse-local-only)
   DNS       127.0.0.1:5354  (a fake blocklist at dbl.posthouse.test, and test domains' records)
@@ -70,15 +70,37 @@ expect_rcpt() { # recipient, message-file, expected start, what it shows
   esac
 }
 
-message() { # subject, body
-  printf 'From: Smoke Test <smoke@example.org>\r\nTo: hello@smoke.posthouse.test\r\nSubject: %s\r\nMessage-ID: <%s@example.org>\r\nDate: %s\r\n\r\n%s\r\n' \
-    "$1" "$(uuidgen)" "$(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "$2"
+message() { # subject, body, extra headers (each ending \r\n)
+  printf '%bFrom: Smoke Test <smoke@example.org>\r\nTo: hello@smoke.posthouse.test\r\nSubject: %s\r\nMessage-ID: <%s@example.org>\r\nDate: %s\r\n\r\n%s\r\n' \
+    "${3:-}" "$1" "$(uuidgen)" "$(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "$2"
 }
 
-# Path of the delivered message with this subject, if it has arrived.
-delivered() { # subject
-  "${compose[@]}" exec -T postfix sh -c \
-    "grep -l -F 'Subject: $1' $maildir/* 2>/dev/null | head -n 1" || true
+# Run one query on the local database, printing its rows unaligned.
+sql() { # query
+  "${compose[@]}" exec -T postgres psql -U posthouse -d posthouse_dev -tAc "$1"
+}
+
+# How the Message with this subject was filed once it has arrived: its
+# Labels' roles, then who it was delivered to, such as
+# "inbox hello@smoke.posthouse.test". Waits up to 10 seconds.
+filed() { # subject
+  local found="" tries=0
+  until [ -n "$found" ] || [ $tries -ge 20 ]; do
+    found=$(sql "SELECT string_agg(l.role, ',' ORDER BY l.role) || ' ' || array_to_string(m.delivered_to, ',')
+                 FROM messages m
+                 JOIN message_labels ml ON ml.mailbox_id = m.mailbox_id AND ml.message_id = m.id
+                 JOIN labels l ON l.mailbox_id = ml.mailbox_id AND l.id = ml.label_id
+                 WHERE m.subject = '$1' GROUP BY m.mailbox_id, m.id" || true)
+    [ -n "$found" ] || { tries=$((tries + 1)); sleep 0.5; }
+  done
+  echo "$found"
+}
+
+# Check how the Message with this subject was filed.
+expect_filed() { # subject, expected, what it shows
+  local found
+  found=$(filed "$1")
+  [ "$found" = "$2" ] && pass "$3" || fail "$3: it was filed as \"$found\""
 }
 
 # Ask the fake blocklist about a name.
@@ -86,15 +108,15 @@ dbl() { # name, dig options
   dig @127.0.0.1 -p 5354 +tries=1 +time=2 "$1.dbl.posthouse.test" A "${@:2}"
 }
 
-# Where the server listens for Postfix's lookups. Postfix reaches it through
-# host.docker.internal: on a Mac, Docker Desktop takes that to the Mac's
-# loopback; on Linux, as in CI, it is Docker's bridge, so the server listens
-# there, never on every interface.
-socketmap_listen() {
+# Where the server listens for Postfix, on this port: its lookups and its
+# deliveries. Postfix reaches it through host.docker.internal: on a Mac,
+# Docker Desktop takes that to the Mac's loopback; on Linux, as in CI, it is
+# Docker's bridge, so the server listens there, never on every interface.
+postfix_listen() { # port
   if [ "$(uname)" = Linux ]; then
-    echo "$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}'):$socketmap_port"
+    echo "$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}'):$1"
   else
-    echo "127.0.0.1:$socketmap_port"
+    echo "127.0.0.1:$1"
   fi
 }
 
@@ -111,7 +133,8 @@ server_settings() {
     POSTHOUSE_DKIM_PUBLISH=log POSTHOUSE_MASTER_KEY=1:cG9zdGhvdXNlLWxvY2FsLW1hc3Rlci1rZXktMDAwMDE=
     POSTHOUSE_S3_ENDPOINT=$s3_endpoint POSTHOUSE_S3_REGION=us-east-1 POSTHOUSE_S3_BUCKET=posthouse
     POSTHOUSE_S3_ACCESS_KEY=posthouse POSTHOUSE_S3_SECRET_KEY=posthouse-local-only
-    POSTHOUSE_SOCKETMAP_LISTEN="$(socketmap_listen)" DATABASE_URL=$database_url
+    POSTHOUSE_SOCKETMAP_LISTEN="$(postfix_listen $socketmap_port)"
+    POSTHOUSE_LMTP_LISTEN="$(postfix_listen $lmtp_port)" DATABASE_URL=$database_url
   )
 }
 
@@ -121,7 +144,8 @@ answers() { # host, port
 }
 
 # The Domains smoke sends to: one Verified, with the Address hello@, and one
-# Unverified, with the same. Made once and kept.
+# Unverified, with the same, each Mailbox with its system Labels. Made once
+# and kept; Labels are added to a Mailbox made before they were.
 smoke_domains() {
   "${compose[@]}" exec -T postgres psql -q -v ON_ERROR_STOP=1 -U posthouse -d posthouse_dev >/dev/null <<'SQL'
 BEGIN;
@@ -141,6 +165,18 @@ WITH wanted (name, stage) AS (
 )
 INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part, is_primary)
 SELECT d.workspace_id, d.id, m.id, 'hello', true FROM d JOIN m USING (workspace_id);
+WITH bare AS (
+  UPDATE mailboxes m SET version = m.version + 1
+  FROM addresses a JOIN domains d ON d.id = a.domain_id
+  WHERE a.mailbox_id = m.id
+    AND d.name IN ('smoke.posthouse.test', 'smoke-unverified.posthouse.test')
+    AND NOT EXISTS (SELECT 1 FROM labels l WHERE l.mailbox_id = m.id)
+  RETURNING m.id, m.version
+)
+INSERT INTO labels (mailbox_id, version, name, role)
+SELECT bare.id, bare.version, l.name, l.role FROM bare
+CROSS JOIN (VALUES ('Inbox', 'inbox'), ('Sent', 'sent'), ('Drafts', 'drafts'),
+                   ('Junk', 'junk'), ('Trash', 'trash')) AS l(name, role);
 COMMIT;
 SQL
 }
@@ -150,12 +186,14 @@ server_pid=""
 # Builds and starts a server of smoke's own, with its Domains, and waits
 # until it listens for Postfix.
 start_server() {
-  local listen host
-  listen=$(socketmap_listen)
+  local listen host port
+  listen=$(postfix_listen $socketmap_port)
   host=${listen%:*}
-  if answers "$host" "$socketmap_port"; then
-    fail "Something already listens on $listen. Stop bin/dev serve, then run bin/dev smoke again."
-  fi
+  for port in $socketmap_port $lmtp_port; do
+    if answers "$host" "$port"; then
+      fail "Something already listens on $host:$port. Stop bin/dev serve, then run bin/dev smoke again."
+    fi
+  done
   cargo build --quiet --package posthouse-server
   local server
   server="$(cargo metadata --format-version 1 --no-deps \
@@ -167,7 +205,7 @@ start_server() {
   env "${server_env[@]}" POSTHOUSE_LISTEN=127.0.0.1:8090 "$server" serve >"$tmp/server.log" 2>&1 &
   server_pid=$!
   local tries=0
-  until answers "$host" "$socketmap_port"; do
+  until answers "$host" "$socketmap_port" && answers "$host" "$lmtp_port"; do
     kill -0 "$server_pid" 2>/dev/null || { cat "$tmp/server.log" >&2; fail "The server stopped as it started"; }
     [ $tries -lt 120 ] || { cat "$tmp/server.log" >&2; fail "The server never listened for Postfix"; }
     tries=$((tries + 1)); sleep 0.5
@@ -205,18 +243,28 @@ smoke() {
 
   local subject="smoke $(uuidgen)"
   message "$subject" "An ordinary message." > "$tmp/ok.eml"
-  send hello@smoke.posthouse.test "$tmp/ok.eml" \
+  curl -s --url smtp://127.0.0.1:2525 --mail-from smoke@example.org \
+    --mail-rcpt hello@smoke.posthouse.test --mail-rcpt Hello+News@smoke.posthouse.test \
+    --upload-file "$tmp/ok.eml" >/dev/null 2>&1 \
     && pass "Postfix accepts mail for a Verified Domain's Address" || fail "Postfix refused an ordinary message"
+  expect_filed "$subject" "inbox hello+news@smoke.posthouse.test,hello@smoke.posthouse.test" \
+    "Ingest stored it in the Inbox, as one Message for both its recipients"
+  grep -q "without Rspamd's verdict" "$tmp/server.log" \
+    && fail "The message arrived without Rspamd's verdict" || pass "Rspamd scanned it"
 
-  # Postfix delivers asynchronously; give it a few seconds.
-  local found="" tries=0
-  until [ -n "$found" ] || [ $tries -ge 20 ]; do
-    found=$(delivered "$subject")
-    [ -n "$found" ] || { tries=$((tries + 1)); sleep 0.5; }
-  done
-  [ -n "$found" ] && pass "The message was delivered" || fail "The message never arrived"
-  "${compose[@]}" exec -T postfix grep -q '^X-Spamd-Result:' "$found" \
-    && pass "Rspamd scanned it (X-Spamd-Result header)" || fail "No Rspamd verdict on the message"
+  local forged="forged $(uuidgen)"
+  message "$forged" "A forged verdict." \
+    'X-Spamd-Result: default: True [99.00 / 15.00];\r\n\tDMARC_POLICY_QUARANTINE(1.00)[]\r\nX-Rspamd-Action: add header\r\n' \
+    > "$tmp/forged.eml"
+  send hello@smoke.posthouse.test "$tmp/forged.eml" || fail "Postfix refused the forged message"
+  expect_filed "$forged" "inbox hello@smoke.posthouse.test" "A forged Rspamd verdict is ignored"
+
+  # The local Rspamd scores this subject past "add header"
+  # (infra/local/rspamd/override.d/regexp.conf).
+  local spam="posthouse-test-spam $(uuidgen)"
+  message "$spam" "Marked as spam." > "$tmp/spam.eml"
+  send hello@smoke.posthouse.test "$tmp/spam.eml" || fail "Postfix refused the spam-marked message"
+  expect_filed "$spam" "junk hello@smoke.posthouse.test" "Mail Rspamd marks as spam is filed as Junk"
 
   expect_rcpt Hello+News@smoke.posthouse.test "$tmp/ok.eml" 250 \
     "Postfix takes hello+news@ as hello@, in any case"
@@ -279,14 +327,20 @@ serve() {
   # The bucket stored mail goes in; making it again is harmless.
   curl -sf "${s3_auth[@]}" -X PUT "$s3_endpoint/posthouse" >/dev/null || true
   cargo run --quiet --package posthouse-server -- migrate
-  echo "Serving https://$site_host, and Postfix's lookups on $(socketmap_listen) (Ctrl-C to stop)"
+  echo "Serving https://$site_host, Postfix's lookups on $(postfix_listen $socketmap_port) and its mail on $(postfix_listen $lmtp_port) (Ctrl-C to stop)"
   server_settings
   env "${server_env[@]}" cargo run --quiet --package posthouse-server -- serve
 }
 
 mail() {
-  "${compose[@]}" exec -T postfix sh -c \
-    "for f in $maildir/*; do [ -e \"\$f\" ] && grep -m 1 '^Subject:' \"\$f\"; done" || true
+  "${compose[@]}" exec -T postgres psql -U posthouse -d posthouse_dev -c \
+    "SELECT to_char(m.received_at, 'YYYY-MM-DD HH24:MI:SS') AS received,
+            string_agg(l.name, ', ' ORDER BY l.name) AS labels, m.subject,
+            array_to_string(m.delivered_to, ', ') AS delivered_to
+     FROM messages m
+     LEFT JOIN message_labels ml ON ml.mailbox_id = m.mailbox_id AND ml.message_id = m.id
+     LEFT JOIN labels l ON l.mailbox_id = ml.mailbox_id AND l.id = ml.label_id
+     GROUP BY m.mailbox_id, m.id ORDER BY m.received_at DESC LIMIT 20"
 }
 
 case "${1:-}" in
