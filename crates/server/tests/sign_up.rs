@@ -238,3 +238,69 @@ async fn too_many_sign_ups_from_one_caller_make_it_wait(db: PgPool) {
     assert!(page.text.contains("Too many sign-ups"), "{}", page.text);
     assert!(page.session().is_none());
 }
+
+#[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
+async fn a_sign_up_never_replaces_a_workspace_whose_domain_was_verified_while_it_waited(
+    db: PgPool,
+) {
+    let app = app(db.clone());
+    sign_up(&app, NEW_ADDRESS, PASSWORD).await;
+    let counts = "SELECT ARRAY[(SELECT count(*) FROM workspaces), (SELECT count(*) FROM domains),
+                              (SELECT count(*) FROM mailboxes), (SELECT count(*) FROM addresses)]";
+    let before: Vec<i64> = sqlx::query_scalar(counts).fetch_one(&db).await.unwrap();
+    // A Check verifies the Domain but hasn't committed yet, so the sign-up
+    // still finds it Unverified until it waits on the Domain's lock.
+    let mut check = setup(&db).await;
+    sqlx::query("BEGIN").execute(&mut check).await.unwrap();
+    sqlx::query("UPDATE domains SET stage = 'verified' WHERE name = 'example.com'")
+        .execute(&mut check)
+        .await
+        .unwrap();
+
+    let commit_once_the_sign_up_waits = async {
+        let mut watch = setup(&db).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                    WHERE datname = current_database() AND wait_event_type = 'Lock')",
+                )
+                .fetch_one(&mut watch)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the sign-up never waited on the Domain");
+        sqlx::query("COMMIT").execute(&mut check).await.unwrap();
+    };
+    let (page, ()) = tokio::join!(
+        submit(
+            &app,
+            "/sign-up",
+            &[
+                ("address", NEW_ADDRESS),
+                ("password", "another long passphrase"),
+            ],
+            None,
+        ),
+        commit_once_the_sign_up_waits
+    );
+
+    assert_eq!(page.status, StatusCode::CONFLICT, "{}", page.text);
+    assert!(page.text.contains("already on Posthouse"), "{}", page.text);
+    assert!(page.session().is_none());
+    let signed_in = sign_in_as(&app, NEW_ADDRESS, PASSWORD).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    let after: Vec<i64> = sqlx::query_scalar(counts).fetch_one(&db).await.unwrap();
+    assert_eq!(after, before);
+    let stage: String =
+        sqlx::query_scalar("SELECT stage::text FROM domains WHERE name = 'example.com'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(stage, "verified");
+}
