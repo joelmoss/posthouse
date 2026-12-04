@@ -391,7 +391,9 @@ same detail as M1 when M1 is nearly done.
 - **Drafts**, saved locally and synced.
 - **Actions and the offline queue.** Archive, delete, mark read and labels,
   done on the device at once and synced later, using the conflict rules from
-  the M1 spec.
+  the M1 spec. Mail filed as Junk is never threaded with other mail (step
+  7), so moving a Message out of Junk needs a decision: whether it is then
+  threaded as if it had just arrived.
 - **Bounces and suppression.** Parse bounce notices, and stop sending to
   addresses that fail.
 - **Payment.** Stripe checkout on posthouse.email, with sending unlocked on
