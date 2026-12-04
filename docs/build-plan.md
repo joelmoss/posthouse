@@ -120,7 +120,8 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    the checks at sign-up, the records page and its checker, and DKIM keys.
    Problems are logged through `tracing` only; Sentry gets its own pull
    request, before step 10, which sends it the warnings and errors logged
-   here and adds a check-in that catches a stalled queue.
+   here and records the heartbeats that let the watch script catch a
+   stalled queue.
    - **The blocklist.** Spamhaus's domain blocklist (DBL), through its Data
      Query Service with a free account's key, kept in Secret Manager. Both
      the name entered and its registered domain are looked up, so
@@ -276,7 +277,11 @@ payment, the iPhone app, search, import, actions such as archive and labels.
 9. **The Mac app.** A new app, with the spike as reference: sign in with the
    same passkey (it works across the website and app through the
    posthouse.email domain), the message list in an NSTableView, the message in
-   a web view, and new mail appearing live.
+   a web view, and new mail appearing live. Its Sentry reports carry crashes
+   and handled errors only, redacted as the server's are: no screenshots, no
+   view hierarchy, no breadcrumbs with text from the screen or URLs with
+   query strings, and no user context beyond the User ID. The SDK sends
+   several of these by default, so each is turned off.
 10. **Production.** The new server set up by Ansible, the first deploy, database
     archiving and alerts in place (see
     [Servers and running it](#servers-and-running-it)). Postgres is created with
@@ -374,7 +379,34 @@ anywhere, because it has no public mail IPs.
   regular check-ins from a script on the server that watches the mail queue
   length, disk space and the age of the last backup; a missed check-in raises
   an alert. A separate outside check watches port 25, which Sentry can't.
-  Error reports are scrubbed so they never contain message content.
+  - **Plan.** Sentry's free Developer plan, in the existing organization (US
+    region), until beta: one user, 5,000 errors a month, 30 days of history,
+    one uptime monitor and one cron monitor, and nothing is ever billed. Only
+    errors, crashes and check-ins are sent: no performance tracing, logs or
+    session replay.
+  - **Uptime.** One check of `GET /health` every minute. The website and API
+    run in one server process, so it covers both.
+  - **Check-ins.** The watch script checks in every 5 minutes, and Sentry
+    alerts after one missed check-in. The script skips its check-in when the
+    mail queue is too long, the disk too full or the last backup too old,
+    and also when the server's heartbeats are stale: each job worker records
+    one every minute, and the hourly clean-up one each run, in a
+    `heartbeats` table. The job queue's must be under 5 minutes old, the
+    clean-up's under 2 hours.
+  - **Alerts.** Email, to a personal mailbox outside Posthouse, for a new
+    issue, an issue that comes back after being resolved, and a failed
+    monitor. Not for every event.
+  - **What reaches Sentry.** IDs (Workspace, User, Mailbox, Device and job
+    UUIDs, Postfix queue IDs), job kinds, attempt counts, outcome codes,
+    Domain names and the text of errors. Never anything from a message
+    (subject, body, snippet, headers, attachment names), an Address or
+    sign-in address, a token, password or key, an IP address, or a
+    request's body, headers or query string. The server sends only
+    allow-listed `tracing` fields, with no request data and
+    `send_default_pii` off. Each error's text is redacted before it is sent:
+    Postgres's `DETAIL` is removed, and anything shaped like an email address
+    or one of our tokens is replaced. Sentry's own data scrubbing, with IP
+    addresses not stored, is a second layer.
 - **Updates.** Security updates install automatically; anything bigger goes
   through Ansible and a deploy.
 
