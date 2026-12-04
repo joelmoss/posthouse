@@ -286,3 +286,24 @@ async fn a_message_at_postfixs_limit_still_fits_once_headers_are_added(db: PgPoo
 
     assert!(reply.starts_with("250"), "{reply}");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_quoted_local_part_holding_an_angle_bracket_is_read_whole(db: PgPool) {
+    let mailbox = joels_mailbox(&db).await;
+    let stand_ins = StandIns::default();
+    let listening = listen(lmtp(&db, &stand_ins)).await;
+    let mut postfix = Postfix::connect(&listening).await;
+    postfix.start(&["\"joel+news>2026\"@example.com"]).await;
+
+    assert!(postfix.command("DATA").await.starts_with("354"));
+    postfix.send(&format!("{MESSAGE}.\r\n")).await;
+
+    let reply = postfix.reply().await;
+    assert!(reply.starts_with("250 2.0.0"), "{reply}");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE mailbox_id = $1")
+        .bind(mailbox)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}

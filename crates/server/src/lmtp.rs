@@ -278,11 +278,24 @@ fn keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
 }
 
 /// `<address> params`, as the address and the params. The address may be
-/// empty, as a bounce's sender is.
+/// empty, as a bounce's sender is. A `>` inside a quoted local part, such as
+/// `"joel+news>2026"@example.com`, doesn't end it.
 fn path(text: &str) -> Option<(&str, &str)> {
     let rest = text.strip_prefix('<')?;
-    let end = rest.find('>')?;
-    Some((&rest[..end], rest[end + 1..].trim()))
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '>' if !quoted => return Some((&rest[..i], rest[i + 1..].trim())),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// One command line without its line ending, or nothing at the end of the

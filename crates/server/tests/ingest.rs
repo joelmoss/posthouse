@@ -671,3 +671,23 @@ async fn each_attachments_span_is_kept_under_its_part_number(db: PgPool) {
         "a PDF, base64: {encoded:.20}"
     );
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_stalled_recipient_lookup_stops_at_the_deadline(db: PgPool) {
+    mailbox_at(&db, "joel@example.com").await;
+    let stand_ins = StandIns::default();
+    let ingest = ingest(&db, &stand_ins).deadline(std::time::Duration::from_millis(500));
+    let mut locked = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE addresses IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .unwrap();
+
+    let recipients = ["joel@example.com".to_owned()];
+    let delivery = ingest.deliver(lunch(), &recipients);
+    let outcomes = tokio::time::timeout(std::time::Duration::from_secs(10), delivery)
+        .await
+        .expect("the lookup is bounded by the deadline");
+
+    assert_eq!(outcomes, [Outcome::TryLater]);
+}
