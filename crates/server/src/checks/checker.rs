@@ -285,6 +285,8 @@ pub async fn look(checks: &Checks, target: &Target) -> Looked {
     let mut findings = findings
         .unwrap_or_else(|_| Findings::unreachable("Its nameservers didn't answer in time."));
     findings.dkim_new = target.dkim_new;
+    // So "couldn't check" means just that once the keys are published.
+    findings.dkim_checked = target.dkim_keys;
     Looked { findings, dbl }
 }
 
@@ -376,6 +378,7 @@ async fn findings(checks: &Checks, target: &Target) -> Findings {
             .map_or_else(unknown, |answer| records::ownership(answer, &target.token)),
         spf,
         dkim,
+        dkim_checked: target.dkim_keys,
         dmarc,
         mx: mx.as_ref().map_or_else(unknown, records::mx),
         dkim_new: target.dkim_new,

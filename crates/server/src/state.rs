@@ -197,7 +197,8 @@ fn dkim_publishing(
     let set = |name: &str| var(name).filter(|value| !value.trim().is_empty());
     let token = set("POSTHOUSE_CLOUDFLARE_TOKEN");
     let zone_id = set("POSTHOUSE_CLOUDFLARE_ZONE_ID");
-    match (var("POSTHOUSE_DKIM_PUBLISH").as_deref(), token, zone_id) {
+    let publish = set("POSTHOUSE_DKIM_PUBLISH").map(|value| value.trim().to_owned());
+    match (publish.as_deref(), token, zone_id) {
         (Some("log"), None, None) => Ok(DkimPublishing::Log),
         (Some("log"), _, _) => Err("Both POSTHOUSE_DKIM_PUBLISH=log and Cloudflare's settings are set. Set POSTHOUSE_CLOUDFLARE_TOKEN and POSTHOUSE_CLOUDFLARE_ZONE_ID alone to publish DKIM keys, or POSTHOUSE_DKIM_PUBLISH=log alone to only log them.".into()),
         (Some(other), _, _) => {

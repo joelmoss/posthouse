@@ -163,6 +163,10 @@ pub struct Findings {
     /// are published. A result kept before DKIM was checked has none.
     #[serde(default = "unchecked_dkim")]
     pub dkim: [Finding; 2],
+    /// Whether the Check asked for the DKIM CNAMEs: it does once the keys
+    /// are published. A result from before then says nothing of them.
+    #[serde(default)]
+    pub dkim_checked: bool,
     pub dmarc: Finding,
     pub mx: Finding,
     /// Whether the DKIM CNAMEs are still new, so missing or wrong is not
@@ -190,6 +194,7 @@ impl Findings {
             ownership: Finding::unknown(),
             spf: Finding::unknown(),
             dkim: unchecked_dkim(),
+            dkim_checked: false,
             dmarc: Finding::unknown(),
             mx: Finding::unknown(),
             dkim_new: false,
@@ -204,6 +209,7 @@ impl Findings {
             ownership: Finding::missing(),
             spf: Finding::missing(),
             dkim: [Finding::missing(), Finding::missing()],
+            dkim_checked: false,
             dmarc: Finding::missing(),
             mx: Finding::missing(),
             dkim_new: false,
@@ -233,7 +239,8 @@ impl Findings {
     /// The highest stage these records earn a Domain now at `current`:
     /// every record of that stage and each before it right, and Verified
     /// also needing a clean blocklist lookup. A Domain already Verified
-    /// keeps it.
+    /// keeps it, and one already Sending-ready keeps that while its DKIM
+    /// CNAMEs are new.
     pub fn reached(&self, current: Stage, dbl_clean: bool) -> Stage {
         let verified = current >= Stage::Verified
             || (dbl_clean
@@ -246,7 +253,14 @@ impl Findings {
         }
         let mut reached = Stage::Verified;
         for stage in [Stage::SendingReady, Stage::Receiving] {
-            if !self.needs(stage).iter().all(|f| f.status == Status::Right) {
+            // New DKIM CNAMEs keep a Domain at a stage it already holds,
+            // but never lift one to it.
+            let needs = if stage <= current {
+                self.needs_clearly(stage)
+            } else {
+                self.needs(stage)
+            };
+            if !needs.iter().all(|f| f.status == Status::Right) {
                 break;
             }
             reached = stage;
