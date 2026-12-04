@@ -74,6 +74,8 @@ async fn a_bad_address_or_short_password_shows_the_form_again_and_makes_nothing(
             PASSWORD,
             "start or end with a dot",
         ),
+        // Mail to joel+anything@ reaches joel@ (docs/adr/0019).
+        ("joel+news@example.com", PASSWORD, "without the +"),
         ("joel@localhost", PASSWORD, "a domain name, such as"),
         ("joel@192.168.1.1", PASSWORD, "a domain name, such as"),
         ("joel@-example.com", PASSWORD, "a domain name, such as"),

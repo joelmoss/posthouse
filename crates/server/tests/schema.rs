@@ -223,6 +223,19 @@ async fn an_address_is_stored_lowercased(db: PgPool) {
     assert_eq!(refusal(result), Refused::Check);
 }
 
+/// Mail to joel+anything@ reaches joel@ (docs/adr/0019).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_address_never_contains_a_plus(db: PgPool) {
+    let db = acting(db).await;
+    let workspace = workspace(&db).await;
+    let domain = domain(&db, workspace, "example.com").await;
+    let mailbox = mailbox(&db, workspace).await;
+
+    let result = try_address(&db, workspace, domain, mailbox, "joel+news", true).await;
+
+    assert_eq!(refusal(result), Refused::Check);
+}
+
 async fn user(db: &PgPool, sign_in_address: &str) -> Uuid {
     try_user(db, sign_in_address).await.unwrap()
 }

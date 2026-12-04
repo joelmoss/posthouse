@@ -3,9 +3,10 @@
 # with a fake Spamhaus blocklist and test domains' records.
 #
 #   bin/dev up       start everything and wait until it is healthy
-#   bin/dev smoke    prove each part works, end to end
+#   bin/dev smoke    prove each part works, end to end, with a server of its own
 #   bin/dev migrate  bring the local database up to date
-#   bin/dev serve    migrate, then run the server at https://posthouse.localhost
+#   bin/dev serve    migrate, then run the server at https://posthouse.localhost,
+#                    answering local Postfix's recipient lookups
 #   bin/dev prepare  migrate, then refresh .sqlx/ after changing a query
 #   bin/dev status   show what is running
 #   bin/dev logs     follow the logs (add a service name to narrow them)
@@ -23,6 +24,7 @@ maildir=/var/mail/vhosts/inbox/new
 database_url=postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
 caddy_admin=http://localhost:2019
 site_host=posthouse.localhost
+socketmap_port=7025
 
 pass() { printf '  \033[32m✓\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31m✗\033[0m %s\n' "$1"; exit 1; }
@@ -33,7 +35,7 @@ up() {
 
 Local stack is up:
   Postgres  postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
-  SMTP      127.0.0.1:2525  (accepts any address @posthouse.test)
+  SMTP      127.0.0.1:2525  (takes mail for the Addresses bin/dev serve knows)
   Rspamd    http://127.0.0.1:11334
   S3        $s3_endpoint  (key posthouse, secret posthouse-local-only)
   DNS       127.0.0.1:5354  (a fake blocklist at dbl.posthouse.test, and test domains' records)
@@ -46,8 +48,26 @@ send() { # recipient, message-file
     --mail-rcpt "$1" --upload-file "$2" >/dev/null 2>&1
 }
 
+# Postfix's reply to RCPT TO for this recipient, such as
+# "550 5.1.1 <a@b.test>: Recipient address rejected: No such address".
+rcpt_reply() { # recipient, message-file
+  curl -sv --url smtp://127.0.0.1:2525 --mail-from smoke@example.org \
+    --mail-rcpt "$1" --upload-file "$2" 2>&1 \
+    | awk '/^> RCPT TO/ { getline; sub(/^< /, ""); sub(/\r$/, ""); print; exit }' || true
+}
+
+# Check that Postfix's reply to RCPT TO starts with this.
+expect_rcpt() { # recipient, message-file, expected start, what it shows
+  local reply
+  reply=$(rcpt_reply "$1" "$2")
+  case "$reply" in
+    "$3"*) pass "$4" ;;
+    *) fail "$4: Postfix replied \"$reply\" to $1" ;;
+  esac
+}
+
 message() { # subject, body
-  printf 'From: Smoke Test <smoke@example.org>\r\nTo: hello@posthouse.test\r\nSubject: %s\r\nMessage-ID: <%s@example.org>\r\nDate: %s\r\n\r\n%s\r\n' \
+  printf 'From: Smoke Test <smoke@example.org>\r\nTo: hello@smoke.posthouse.test\r\nSubject: %s\r\nMessage-ID: <%s@example.org>\r\nDate: %s\r\n\r\n%s\r\n' \
     "$1" "$(uuidgen)" "$(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "$2"
 }
 
@@ -62,9 +82,105 @@ dbl() { # name, dig options
   dig @127.0.0.1 -p 5354 +tries=1 +time=2 "$1.dbl.posthouse.test" A "${@:2}"
 }
 
+# Where the server listens for Postfix's lookups. Postfix reaches it through
+# host.docker.internal: on a Mac, Docker Desktop takes that to the Mac's
+# loopback; on Linux, as in CI, it is Docker's bridge, so the server listens
+# there, never on every interface.
+socketmap_listen() {
+  if [ "$(uname)" = Linux ]; then
+    echo "$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}'):$socketmap_port"
+  else
+    echo "127.0.0.1:$socketmap_port"
+  fi
+}
+
+# The server's settings on the local stack, for `env`, so that a server
+# started in the background is the process `$!` names. The domain checks use
+# the local stand-ins, not Spamhaus, the registries and each domain's own
+# nameservers, and DKIM keys are only logged, not published through
+# Cloudflare (docs/domain-checks.md). The master key is a fixed one, no
+# secret, the same as MasterKey::local(). Mail is stored in the local
+# SeaweedFS.
+server_settings() {
+  server_env=(
+    POSTHOUSE_DBL_SERVER=127.0.0.1:5354 POSTHOUSE_RDAP=stand-in POSTHOUSE_CHECKER_DNS=127.0.0.1:5354
+    POSTHOUSE_DKIM_PUBLISH=log POSTHOUSE_MASTER_KEY=1:cG9zdGhvdXNlLWxvY2FsLW1hc3Rlci1rZXktMDAwMDE=
+    POSTHOUSE_S3_ENDPOINT=$s3_endpoint POSTHOUSE_S3_REGION=us-east-1 POSTHOUSE_S3_BUCKET=posthouse
+    POSTHOUSE_S3_ACCESS_KEY=posthouse POSTHOUSE_S3_SECRET_KEY=posthouse-local-only
+    POSTHOUSE_SOCKETMAP_LISTEN="$(socketmap_listen)" DATABASE_URL=$database_url
+  )
+}
+
+# Whether something answers on this host and port.
+answers() { # host, port
+  (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
+}
+
+# The Domains smoke sends to: one Verified, with the Address hello@, and one
+# Unverified, with the same. Made once and kept.
+smoke_domains() {
+  "${compose[@]}" exec -T postgres psql -q -v ON_ERROR_STOP=1 -U posthouse -d posthouse_dev >/dev/null <<'SQL'
+BEGIN;
+SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
+WITH wanted (name, stage) AS (
+  VALUES ('smoke.posthouse.test', 'verified'), ('smoke-unverified.posthouse.test', 'unverified')
+), w AS (
+  INSERT INTO workspaces (name)
+  SELECT name FROM wanted WHERE NOT EXISTS (SELECT 1 FROM domains d WHERE d.name = wanted.name)
+  RETURNING id, name
+), d AS (
+  INSERT INTO domains (workspace_id, name, stage, dbl_clean_at)
+  SELECT w.id, w.name, wanted.stage, now() FROM w JOIN wanted USING (name)
+  RETURNING id, workspace_id
+), m AS (
+  INSERT INTO mailboxes (workspace_id) SELECT workspace_id FROM d RETURNING id, workspace_id
+)
+INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part, is_primary)
+SELECT d.workspace_id, d.id, m.id, 'hello', true FROM d JOIN m USING (workspace_id);
+COMMIT;
+SQL
+}
+
+server_pid=""
+
+# Builds and starts a server of smoke's own, with its Domains, and waits
+# until it listens for Postfix.
+start_server() {
+  local listen host
+  listen=$(socketmap_listen)
+  host=${listen%:*}
+  if answers "$host" "$socketmap_port"; then
+    fail "Something already listens on $listen. Stop bin/dev serve, then run bin/dev smoke again."
+  fi
+  cargo build --quiet --package posthouse-server
+  local server
+  server="$(cargo metadata --format-version 1 --no-deps \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/debug/posthouse-server"
+  curl -sf "${s3_auth[@]}" -X PUT "$s3_endpoint/posthouse" >/dev/null || true
+  server_settings
+  env "${server_env[@]}" "$server" migrate >/dev/null
+  smoke_domains
+  env "${server_env[@]}" POSTHOUSE_LISTEN=127.0.0.1:8090 "$server" serve >"$tmp/server.log" 2>&1 &
+  server_pid=$!
+  local tries=0
+  until answers "$host" "$socketmap_port"; do
+    kill -0 "$server_pid" 2>/dev/null || { cat "$tmp/server.log" >&2; fail "The server stopped as it started"; }
+    [ $tries -lt 120 ] || { cat "$tmp/server.log" >&2; fail "The server never listened for Postfix"; }
+    tries=$((tries + 1)); sleep 0.5
+  done
+}
+
+# Stops smoke's own server, and only that.
+stop_server() {
+  [ -n "$server_pid" ] || return 0
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+}
+
 smoke() {
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT
+  trap 'stop_server; rm -rf "$tmp"' EXIT
   echo "Smoke test:"
 
   [ "$("${compose[@]}" exec -T postgres psql -U posthouse -d posthouse_dev -tAc 'select 1')" = 1 ] \
@@ -80,10 +196,13 @@ smoke() {
   curl -sf "${s3_auth[@]}" "$s3_endpoint/smoke/$key" >/dev/null 2>&1 \
     && fail "S3 kept a deleted object" || pass "S3 deletes an object"
 
+  start_server
+  pass "The server started, and listens for Postfix"
+
   local subject="smoke $(uuidgen)"
   message "$subject" "An ordinary message." > "$tmp/ok.eml"
-  send hello@posthouse.test "$tmp/ok.eml" \
-    && pass "Postfix accepts mail for posthouse.test" || fail "Postfix refused an ordinary message"
+  send hello@smoke.posthouse.test "$tmp/ok.eml" \
+    && pass "Postfix accepts mail for a Verified Domain's Address" || fail "Postfix refused an ordinary message"
 
   # Postfix delivers asynchronously; give it a few seconds.
   local found="" tries=0
@@ -95,12 +214,22 @@ smoke() {
   "${compose[@]}" exec -T postfix grep -q '^X-Spamd-Result:' "$found" \
     && pass "Rspamd scanned it (X-Spamd-Result header)" || fail "No Rspamd verdict on the message"
 
+  expect_rcpt Hello+News@smoke.posthouse.test "$tmp/ok.eml" 250 \
+    "Postfix takes hello+news@ as hello@, in any case"
+  expect_rcpt nobody@smoke.posthouse.test "$tmp/ok.eml" "550 5.1.1" \
+    "Postfix refuses an unknown Address at a Verified Domain"
+  expect_rcpt hello@smoke-unverified.posthouse.test "$tmp/ok.eml" "554 5.7.1" \
+    "Postfix refuses an Unverified Domain's Address as relaying"
+  expect_rcpt someone@example.com "$tmp/ok.eml" "554 5.7.1" \
+    "Postfix refuses to relay for other domains"
+
   message "GTUBE" 'XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X' > "$tmp/gtube.eml"
-  send hello@posthouse.test "$tmp/gtube.eml" \
+  send hello@smoke.posthouse.test "$tmp/gtube.eml" \
     && fail "The GTUBE spam test message was accepted" || pass "Rspamd refuses the GTUBE spam test message"
 
-  send someone@example.com "$tmp/ok.eml" \
-    && fail "Postfix relayed mail for another domain" || pass "Postfix refuses to relay for other domains"
+  stop_server
+  expect_rcpt hello@smoke.posthouse.test "$tmp/ok.eml" 4 \
+    "With the server stopped, Postfix tells senders to try again later"
 
   [ "$(dbl dbl-spam.test +short)" = 127.0.1.2 ] \
     && pass "The fake blocklist lists dbl-spam.test" || fail "The fake blocklist didn't list dbl-spam.test"
@@ -146,17 +275,9 @@ serve() {
   # The bucket stored mail goes in; making it again is harmless.
   curl -sf "${s3_auth[@]}" -X PUT "$s3_endpoint/posthouse" >/dev/null || true
   cargo run --quiet --package posthouse-server -- migrate
-  echo "Serving https://$site_host (Ctrl-C to stop)"
-  # The domain checks use the local stand-ins, not Spamhaus, the registries
-  # and each domain's own nameservers, and DKIM keys are only logged, not
-  # published through Cloudflare (docs/domain-checks.md). The master key is
-  # a fixed one, no secret, the same as MasterKey::local(). Mail is stored
-  # in the local SeaweedFS.
-  POSTHOUSE_DBL_SERVER=127.0.0.1:5354 POSTHOUSE_RDAP=stand-in POSTHOUSE_CHECKER_DNS=127.0.0.1:5354 \
-    POSTHOUSE_DKIM_PUBLISH=log POSTHOUSE_MASTER_KEY=1:cG9zdGhvdXNlLWxvY2FsLW1hc3Rlci1rZXktMDAwMDE= \
-    POSTHOUSE_S3_ENDPOINT=$s3_endpoint POSTHOUSE_S3_REGION=us-east-1 POSTHOUSE_S3_BUCKET=posthouse \
-    POSTHOUSE_S3_ACCESS_KEY=posthouse POSTHOUSE_S3_SECRET_KEY=posthouse-local-only \
-    cargo run --quiet --package posthouse-server -- serve
+  echo "Serving https://$site_host, and Postfix's lookups on $(socketmap_listen) (Ctrl-C to stop)"
+  server_settings
+  env "${server_env[@]}" cargo run --quiet --package posthouse-server -- serve
 }
 
 mail() {

@@ -22,9 +22,20 @@ mailbox_size_limit = 0
 smtpd_helo_required = yes
 disable_vrfy_command = yes
 smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
+
+# The server says which recipients mail is taken for, through its socketmap
+# (docs/receiving-mail.md): Domains that are Verified or later, and their
+# Addresses, with anything from a `+` dropped. Any other domain is refused
+# as relaying, and an unknown Address with 550 5.1.1. When the server
+# doesn't answer, the sender is told to try again later (4xx). Where it
+# listens is set per environment.
+posthouse_socketmap = inet:127.0.0.1:7025
+virtual_mailbox_domains = socketmap:$posthouse_socketmap:domain
+virtual_mailbox_maps = socketmap:$posthouse_socketmap:mailbox
 smtpd_recipient_restrictions =
     reject_non_fqdn_recipient,
-    reject_unauth_destination
+    reject_unauth_destination,
+    check_recipient_access socketmap:$posthouse_socketmap:recipient
 
 # Every message passes through Rspamd. If Rspamd is down, ask the sender to
 # retry later rather than accept mail unscanned.
@@ -35,5 +46,4 @@ milter_default_action = tempfail
 milter_mail_macros = i {mail_addr} {client_addr} {client_name} {auth_authen}
 
 # Accepted mail is delivered to the server's ingest worker (production) or a
-# stand-in (local). Set per environment:
-#   virtual_mailbox_domains, virtual_mailbox_maps, virtual_transport
+# stand-in (local). Set per environment: virtual_transport.

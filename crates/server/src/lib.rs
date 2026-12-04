@@ -17,6 +17,7 @@ pub mod me;
 pub mod problem;
 pub mod raw;
 pub mod sign_up;
+pub mod socketmap;
 pub mod state;
 pub mod storage;
 pub mod sync;

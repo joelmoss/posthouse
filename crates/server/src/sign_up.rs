@@ -49,9 +49,15 @@ impl WantedAddress {
         if address.len() > MAX_ADDRESS_LENGTH {
             return Err("That address is too long. Use at most 254 characters.");
         }
+        // Mail to joel+anything@ reaches joel@ (docs/adr/0019).
+        if local_part.contains('+') {
+            return Err(
+                "Enter your address without the + and what follows it. Mail to you+anything@ will still reach you.",
+            );
+        }
         if !is_local_part(local_part) {
             return Err(
-                "The part before the @ can use letters, digits, dots, hyphens, underscores and plus signs, and can't start or end with a dot.",
+                "The part before the @ can use letters, digits, dots, hyphens and underscores, and can't start or end with a dot.",
             );
         }
         if !is_domain(domain) {
@@ -84,7 +90,7 @@ fn is_local_part(part: &str) -> bool {
     (1..=64).contains(&part.len())
         && part
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         && !part.starts_with('.')
         && !part.ends_with('.')
         && !part.contains("..")
