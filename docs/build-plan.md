@@ -257,7 +257,8 @@ payment, the iPhone app, search, import, actions such as archive and labels.
      `550 5.1.1`, and any other domain is refused as relaying. Addresses
      can't contain a `+`, and `joel+anything@` goes to `joel@`
      ([ADR 0019](adr/0019-no-plus-in-addresses.md)). Locally, Postfix stops
-     using its Maildir stand-in.
+     taking every address at `posthouse.test`, but still delivers into its
+     Maildir until ingest replaces it.
    - **Ingest.** An LMTP listener in the server answers 250 for a recipient
      only once its message is in object storage and committed in Postgres,
      and 451 on any failure, so Postfix retries. Copies merge per Mailbox,

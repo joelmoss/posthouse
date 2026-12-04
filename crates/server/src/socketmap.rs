@@ -8,6 +8,7 @@
 //! connection open for many requests.
 
 use sqlx::PgPool;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -15,6 +16,11 @@ use tokio::sync::watch;
 /// The longest request read. Postfix's keys are addresses, at most a few
 /// hundred bytes.
 const MAX_REQUEST: usize = 1024;
+
+/// How long a lookup may take before Postfix is told to try again later.
+/// Postfix waits on each one, and a recipient takes three, so a slow
+/// database mustn't hold every SMTP session it has.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// What the server answers to one request.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,15 +45,26 @@ pub async fn serve(listener: TcpListener, db: PgPool, stop: watch::Receiver<bool
     let mut stopping = stop.clone();
     loop {
         tokio::select! {
+            biased;
+            () = stopped(&mut stopping) => return,
             accepted = listener.accept() => match accepted {
                 Ok((conn, _)) => {
                     tokio::spawn(answer(conn, db.clone(), stop.clone()));
                 }
-                Err(error) => tracing::warn!(%error, "couldn't accept a socketmap connection"),
+                Err(error) => {
+                    // Such as running out of file handles, which fails
+                    // again at once: wait, rather than spin.
+                    tracing::warn!(%error, "couldn't accept a socketmap connection");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             },
-            _ = stopping.wait_for(|stopping| *stopping) => return,
         }
     }
+}
+
+/// Resolves once the server stops.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
 }
 
 /// Answers one connection's requests, in turn, until Postfix closes it, it
@@ -57,8 +74,10 @@ async fn answer(conn: TcpStream, db: PgPool, mut stop: watch::Receiver<bool>) {
     let mut read = BufReader::new(read);
     loop {
         let request = tokio::select! {
+            // Once the server stops, no further request is answered.
+            biased;
+            () = stopped(&mut stop) => return,
             request = read_netstring(&mut read) => request,
-            _ = stop.wait_for(|stopping| *stopping) => return,
         };
         let Some(request) = request else { return };
         let reply = lookup(&db, &request).await.text();
@@ -101,17 +120,23 @@ async fn lookup(db: &PgPool, request: &str) -> Reply {
         return Reply::NotFound;
     };
     let key = key.to_ascii_lowercase();
-    let found = match map {
-        "domain" => domain(db, &key).await,
-        "mailbox" => mailbox(db, &key).await,
-        "recipient" => recipient(db, &key).await,
-        _ => return Reply::NotFound,
+    let found = async {
+        match map {
+            "domain" => domain(db, &key).await,
+            "mailbox" => mailbox(db, &key).await,
+            "recipient" => recipient(db, &key).await,
+            _ => Ok(Reply::NotFound),
+        }
     };
-    match found {
-        Ok(reply) => reply,
-        Err(error) => {
+    match tokio::time::timeout(LOOKUP_TIMEOUT, found).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(error)) => {
             tracing::warn!(%error, "couldn't answer a socketmap lookup");
             Reply::Temporary("lookup failed")
+        }
+        Err(_) => {
+            tracing::warn!("a socketmap lookup took too long");
+            Reply::Temporary("lookup timed out")
         }
     }
 }
@@ -151,9 +176,18 @@ impl<'a> Recipient<'a> {
     }
 }
 
-/// What is known of a recipient: whether mail is taken for its Domain, and
-/// whether its Address exists there.
-async fn known(db: &PgPool, recipient: &Recipient<'_>) -> sqlx::Result<(bool, bool)> {
+/// What is known of a recipient.
+#[derive(Debug, PartialEq, Eq)]
+enum Known {
+    /// Its domain is Unverified, or not Posthouse's at all.
+    NotTaken,
+    /// Its Domain is Verified or later, but has no such Address.
+    NoSuchAddress,
+    /// Its Address exists at a Domain that is Verified or later.
+    Address,
+}
+
+async fn known(db: &PgPool, recipient: &Recipient<'_>) -> sqlx::Result<Known> {
     let known = sqlx::query!(
         r#"SELECT d.id IS NOT NULL AS "domain!",
                   EXISTS (SELECT 1 FROM addresses a
@@ -165,7 +199,11 @@ async fn known(db: &PgPool, recipient: &Recipient<'_>) -> sqlx::Result<(bool, bo
     )
     .fetch_one(db)
     .await?;
-    Ok((known.domain, known.address))
+    Ok(match (known.domain, known.address) {
+        (false, _) => Known::NotTaken,
+        (true, false) => Known::NoSuchAddress,
+        (true, true) => Known::Address,
+    })
 }
 
 /// Postfix's list of the Addresses mail is taken for: the base Address.
@@ -174,8 +212,8 @@ async fn mailbox(db: &PgPool, key: &str) -> sqlx::Result<Reply> {
         return Ok(Reply::NotFound);
     };
     Ok(match known(db, &recipient).await? {
-        (true, true) => Reply::Found(format!("{}@{}", recipient.local_part, recipient.domain)),
-        _ => Reply::NotFound,
+        Known::Address => Reply::Found(format!("{}@{}", recipient.local_part, recipient.domain)),
+        Known::NoSuchAddress | Known::NotTaken => Reply::NotFound,
     })
 }
 
@@ -188,7 +226,7 @@ async fn recipient(db: &PgPool, key: &str) -> sqlx::Result<Reply> {
         return Ok(Reply::NotFound);
     };
     Ok(match known(db, &recipient).await? {
-        (true, false) => Reply::Found("550 5.1.1 No such address".to_owned()),
-        _ => Reply::NotFound,
+        Known::NoSuchAddress => Reply::Found("550 5.1.1 No such address".to_owned()),
+        Known::Address | Known::NotTaken => Reply::NotFound,
     })
 }
