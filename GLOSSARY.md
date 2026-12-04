@@ -48,8 +48,9 @@ can be done with it until it is.
 _Avoid_: Pending
 
 **Verified** (Domain stage):
-The Domain's ownership is proven. Addresses can be created and old mail
-imported, but nothing is sent or received yet.
+The Domain's ownership is proven. Addresses can be created, old mail
+imported, and mail received once the domain's MX points to Posthouse, but
+nothing is sent yet.
 
 **Sending-ready** (Domain stage):
 A Verified Domain whose records let Posthouse send mail as it. Sending still
@@ -85,7 +86,9 @@ _Avoid_: Flag (that is on Messages), report, alert
 
 **Address**:
 An email address at a Domain, such as `joel@example.com`: something mail is
-sent to. It delivers into exactly one Mailbox in the same Workspace.
+sent to. It delivers into exactly one Mailbox in the same Workspace. It never
+contains a `+`: mail to `joel+anything@example.com` is delivered as if sent
+to `joel@example.com`.
 _Avoid_: Email, alias, inbox
 
 **Mailbox**:
