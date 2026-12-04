@@ -48,23 +48,31 @@ message list:
 1. The text is the `text/plain` body. When there is none, it is the HTML
    body turned into text, with every `<blockquote>` and what it holds taken
    out first, since that is where an HTML reply puts the message it quotes.
+   Comments are passed over. A blockquote that is never closed is kept, with
+   everything after it.
 2. Quoted lines, those starting with `>`, are dropped. So is a line that
-   starts with `On ` and ends with `wrote:`, or the two lines Gmail wraps it
-   into.
+   starts with `On ` and ends with `wrote:`. Gmail wraps a long one into two
+   lines, and those two are dropped only when a quote or nothing comes after
+   them.
 3. Whitespace, line breaks included, is collapsed to single spaces.
 4. A text longer than 200 characters is cut at the last space within the
    final 20, or at 200 characters if there is none.
 
 ### Attachments
 
-An attachment is any part marked `Content-Disposition: attachment`, or any
-part that isn't text and has a filename. A part whose `Content-ID` the HTML
-uses as `cid:` is left out, since it shows in the message: an inline image.
-A text part with a filename that isn't marked as an attachment is left out
-too, since it shows as part of the body.
+An attachment is any part marked `Content-Disposition: attachment`, any
+part with a filename, or a forwarded message (`message/rfc822`). Two kinds
+are left out, since they show in the message:
 
-A forwarded message (`message/rfc822`) is one attachment. The parts inside
-it aren't listed.
+- A part whose `Content-ID` the HTML uses as `cid:`: an inline image.
+- A text part that `mail-parser` shows as part of the body, even with a
+  filename.
+
+Apple Mail marks every attachment as inline, so a part marked inline with a
+filename is still an attachment when it doesn't show in the body.
+
+A forwarded message is one attachment, with or without a name. The parts
+inside it aren't listed.
 
 Each attachment has its part number, its filename (or null), its MIME type in
 lower case and its size in bytes once decoded, as in the sync spec.
@@ -79,5 +87,6 @@ lower case and its size in bytes once decoded, as in the sync spec.
 
 `decode_part` decodes one part by its number, for
 `/raw/{hash}/parts/{part}`. It undoes base64 or quoted-printable and gives
-the bytes with the part's MIME type and filename. A number that names no
-part gives nothing.
+the bytes with the part's MIME type, filename and `charset`. A text part's
+bytes stay in its own charset, so the server sends that charset in its
+`Content-Type`. A number that names no part gives nothing.

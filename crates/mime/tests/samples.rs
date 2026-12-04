@@ -186,15 +186,13 @@ fn inline_images_the_html_uses_are_left_out() {
     let message = parse(INLINE_IMAGES);
 
     // The logo is used by cid:, in another case; the spare image isn't used;
-    // the text file has a name but isn't marked as an attachment.
+    // the text file, though marked inline, doesn't show in the body.
     assert_eq!(
         message.attachments,
-        vec![attachment(
-            "1.3",
-            Some("spare.gif"),
-            "image/gif",
-            LOGO_GIF.len()
-        )]
+        vec![
+            attachment("1.3", Some("spare.gif"), "image/gif", LOGO_GIF.len()),
+            attachment("2", Some("sig.txt"), "text/plain", 3),
+        ]
     );
     assert_eq!(decode_part(INLINE_IMAGES, "1.2").unwrap().body, LOGO_GIF);
     assert_eq!(message.snippet, "What do you think of the logo?");
@@ -260,28 +258,16 @@ fn every_cut_off_sample_parses() {
     }
 }
 
+// mail-parser owns which prefixes are stripped; these prove it is used,
+// and test the lower case and collapsed whitespace the key adds.
 #[test]
-fn the_subject_key_strips_reply_and_forward_prefixes_and_list_tags() {
-    for subject in [
-        "Plans for Thursday",
-        "Re: Plans for Thursday",
-        "RE: Plans for Thursday",
-        "re: Plans for Thursday",
-        "Fwd: Plans for Thursday",
-        "FWD: Plans for Thursday",
-        "Fw: Plans for Thursday",
-        "Re: Re: Fwd: Plans for Thursday",
-        "AW: Plans for Thursday",
-        "SV: Plans for Thursday",
-        "VS: Plans for Thursday",
-        "RE : Plans for Thursday",
-        "[list-tag] Plans for Thursday",
-        "Re: [list-tag] Re: Plans for Thursday",
-        "  re:  plans   FOR thursday ",
-    ] {
-        assert_eq!(subject_key(subject), "plans for thursday", "{subject:?}");
-    }
-    assert_eq!(subject_key(""), "");
+fn the_subject_key_strips_prefixes_and_list_tags() {
+    assert_eq!(subject_key("AW: Plans for Thursday"), "plans for thursday");
+    assert_eq!(
+        subject_key("[list-tag] Plans for Thursday"),
+        "plans for thursday"
+    );
+    assert_eq!(subject_key("  Plans   FOR thursday "), "plans for thursday");
 }
 
 #[test]
@@ -295,4 +281,136 @@ fn a_long_snippet_stops_near_200_characters_at_a_word() {
         "{snippet:?}"
     );
     assert!(snippet.ends_with("word"));
+}
+
+fn message(body: &str) -> Vec<u8> {
+    format!(
+        "From: ann@example.com\r\nSubject: Test\r\nMIME-Version: 1.0\r\n{}",
+        body.replace('\n', "\r\n")
+    )
+    .into_bytes()
+}
+
+#[test]
+fn named_text_files_marked_inline_are_attachments() {
+    // Apple Mail marks every attachment as inline.
+    let raw = message(
+        "Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain
+
+See attached.
+--b
+Content-Type: text/csv; name=data.csv
+Content-Disposition: inline; filename=data.csv
+
+a,b
+--b
+Content-Type: text/calendar; method=REQUEST; name=invite.ics
+Content-Disposition: inline; filename=invite.ics
+
+BEGIN:VCALENDAR
+--b--
+",
+    );
+    let filenames: Vec<_> = parse(&raw)
+        .attachments
+        .into_iter()
+        .map(|attachment| attachment.filename)
+        .collect();
+
+    assert_eq!(
+        filenames,
+        [Some("data.csv".into()), Some("invite.ics".into())]
+    );
+}
+
+#[test]
+fn a_forwarded_message_with_no_name_is_an_attachment() {
+    let raw = message(
+        "Content-Type: multipart/report; report-type=delivery-status; boundary=b
+
+--b
+Content-Type: text/plain
+
+Your message could not be delivered.
+--b
+Content-Type: message/delivery-status
+
+Status: 5.1.1
+--b
+Content-Type: message/rfc822
+
+Subject: The original
+
+Hello.
+--b--
+",
+    );
+
+    assert_eq!(
+        parse(&raw).attachments,
+        vec![attachment("3", None, "message/rfc822", 31)]
+    );
+}
+
+#[test]
+fn a_decoded_text_part_says_its_charset() {
+    let part = decode_part(ENCODED_HEADERS, "1").unwrap();
+
+    assert_eq!(part.content_type, "text/plain");
+    assert_eq!(part.charset.as_deref(), Some("iso-8859-1"));
+    assert_eq!(part.body, b"Gr\xfc\xdfe aus K\xf6ln.\r\n");
+    assert_eq!(decode_part(ATTACHMENTS, "2").unwrap().charset, None);
+}
+
+#[test]
+fn a_blockquote_in_a_comment_or_never_closed_keeps_the_text() {
+    for html in [
+        "<!-- <blockquote> --><p>Real reply text here.</p>",
+        "<p>Real reply text here.</p><blockquote>cut off",
+    ] {
+        let raw = message(&format!("Content-Type: text/html\n\n{html}\n"));
+        assert!(
+            parse(&raw).snippet.starts_with("Real reply text here."),
+            "{html:?}"
+        );
+    }
+}
+
+#[test]
+fn two_lines_like_an_attribution_are_kept_when_no_quote_follows() {
+    let raw = message(
+        "Content-Type: text/plain
+
+On reflection I agree with you.
+Bob made the point when he wrote:
+that it was fine.
+",
+    );
+
+    assert_eq!(
+        parse(&raw).snippet,
+        "On reflection I agree with you. Bob made the point when he wrote: that it was fine."
+    );
+}
+
+#[test]
+fn deeply_nested_parts_parse() {
+    let depth = 5_000;
+    let mut raw = String::from("Subject: Deep\r\n");
+    for level in 0..depth {
+        raw.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=b{level}\r\n\r\n--b{level}\r\n"
+        ));
+    }
+    raw.push_str("Content-Type: application/pdf; name=deep.pdf\r\n\r\n%PDF\r\n");
+    for level in (0..depth).rev() {
+        raw.push_str(&format!("--b{level}--\r\n"));
+    }
+
+    for listed in parse(raw.as_bytes()).attachments {
+        decode_part(raw.as_bytes(), &listed.part).expect("a listed part decodes");
+    }
 }
