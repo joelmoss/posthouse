@@ -547,3 +547,23 @@ fn html_full_of_cid_references_parses_quickly() {
     parse(&raw);
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
+
+#[test]
+fn a_message_that_is_only_an_attachment_has_its_span_too() {
+    let raw = b"From: ann@example.com\r\n\
+Subject: Scan\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: application/pdf; name=\"scan.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"scan.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+JVBERi0xLjQgc2Nhbg==\r\n";
+    let spans = parse(raw).attachment_spans;
+    assert_eq!(spans.len(), 1);
+    let span = &spans[0];
+    assert_eq!(span.part, "1");
+    assert_eq!(
+        undo(span.encoding, &raw[span.start as usize..span.end as usize]),
+        b"%PDF-1.4 scan"
+    );
+}
