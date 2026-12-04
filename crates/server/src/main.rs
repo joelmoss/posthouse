@@ -4,7 +4,9 @@
 //!     posthouse-server migrate   bring the database up to date, then exit
 //!     posthouse-server serve     serve HTTP until stopped
 //!
-//! Both read `DATABASE_URL`; `serve` also reads `POSTHOUSE_AUDIT_DATABASE_URL`
+//! Both read `DATABASE_URL`. `migrate` refuses a database holding a
+//! migration it doesn't have, unless `POSTHOUSE_IGNORE_MISSING_MIGRATIONS`
+//! is `yes`, which only the local stack sets (docs/adr/0020). `serve` also reads `POSTHOUSE_AUDIT_DATABASE_URL`
 //! for the audit trail's own role, and listens on `POSTHOUSE_LISTEN`
 //! (default `127.0.0.1:8080`, behind Caddy), and reads its passkey settings
 //! from `POSTHOUSE_RP_ID` and `POSTHOUSE_ORIGIN`. It answers Postfix's
@@ -72,8 +74,18 @@ fn start_logging() {
 }
 
 async fn migrate() -> Result<(), Box<dyn Error>> {
+    let ignore_missing = match std::env::var("POSTHOUSE_IGNORE_MISSING_MIGRATIONS").as_deref() {
+        Err(_) => false,
+        Ok("yes") => true,
+        Ok(other) => {
+            return Err(format!(
+                "POSTHOUSE_IGNORE_MISSING_MIGRATIONS is {other:?}: set it to yes, on the local stack only, or leave it unset"
+            )
+            .into());
+        }
+    };
     let db = db::connect().await?;
-    db::MIGRATOR.run(&db).await?;
+    db::migrate(&db, ignore_missing).await?;
     println!("Database is up to date.");
     Ok(())
 }

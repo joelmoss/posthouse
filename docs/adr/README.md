@@ -25,3 +25,4 @@ record instead.
 | [0017](0017-a-job-runs-inside-the-transaction-that-claims-it.md) | A job runs inside the transaction that claims it |
 | [0018](0018-stored-mail-encrypted-per-workspace.md) | Stored mail is encrypted per Workspace, in chunks, under hidden names |
 | [0019](0019-no-plus-in-addresses.md) | No `+` in Addresses; `+anything` goes to the base Address |
+| [0020](0020-migrations-named-by-time.md) | Migrations are named by time; the local stack passes over others' |
