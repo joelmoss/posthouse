@@ -8,6 +8,8 @@
 //! connection open for many requests.
 
 use sqlx::PgPool;
+
+use crate::address::BaseAddress;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -156,26 +158,6 @@ async fn domain(db: &PgPool, name: &str) -> sqlx::Result<Reply> {
     })
 }
 
-/// An Address someone sent to, as it is looked up: lowercased, with
-/// anything from the first `+` dropped (docs/adr/0019). Postfix also looks
-/// up keys that aren't whole addresses, such as `@example.com` and
-/// `joel@`, which are none.
-struct Recipient<'a> {
-    local_part: &'a str,
-    domain: &'a str,
-}
-
-impl<'a> Recipient<'a> {
-    fn parse(key: &'a str) -> Option<Self> {
-        let (local_part, domain) = key.rsplit_once('@')?;
-        if local_part.is_empty() || domain.is_empty() {
-            return None;
-        }
-        let local_part = local_part.split('+').next().unwrap_or_default();
-        Some(Self { local_part, domain })
-    }
-}
-
 /// What is known of a recipient.
 #[derive(Debug, PartialEq, Eq)]
 enum Known {
@@ -187,7 +169,7 @@ enum Known {
     Address,
 }
 
-async fn known(db: &PgPool, recipient: &Recipient<'_>) -> sqlx::Result<Known> {
+async fn known(db: &PgPool, recipient: &BaseAddress) -> sqlx::Result<Known> {
     let known = sqlx::query!(
         r#"SELECT d.id IS NOT NULL AS "domain!",
                   EXISTS (SELECT 1 FROM addresses a
@@ -208,11 +190,11 @@ async fn known(db: &PgPool, recipient: &Recipient<'_>) -> sqlx::Result<Known> {
 
 /// Postfix's list of the Addresses mail is taken for: the base Address.
 async fn mailbox(db: &PgPool, key: &str) -> sqlx::Result<Reply> {
-    let Some(recipient) = Recipient::parse(key) else {
+    let Some(recipient) = BaseAddress::of(key) else {
         return Ok(Reply::NotFound);
     };
     Ok(match known(db, &recipient).await? {
-        Known::Address => Reply::Found(format!("{}@{}", recipient.local_part, recipient.domain)),
+        Known::Address => Reply::Found(recipient.address()),
         Known::NoSuchAddress | Known::NotTaken => Reply::NotFound,
     })
 }
@@ -222,7 +204,7 @@ async fn mailbox(db: &PgPool, key: &str) -> sqlx::Result<Reply> {
 /// left to the checks after it: Postfix refuses an Unverified or unknown
 /// Domain's as relaying.
 async fn recipient(db: &PgPool, key: &str) -> sqlx::Result<Reply> {
-    let Some(recipient) = Recipient::parse(key) else {
+    let Some(recipient) = BaseAddress::of(key) else {
         return Ok(Reply::NotFound);
     };
     Ok(match known(db, &recipient).await? {

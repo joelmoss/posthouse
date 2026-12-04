@@ -263,3 +263,26 @@ async fn commands_out_of_order_are_refused(db: PgPool) {
     assert!(postfix.command("DATA").await.starts_with("503"));
     assert!(postfix.command("EXPN staff").await.starts_with("500"));
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_at_postfixs_limit_still_fits_once_headers_are_added(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let listening = listen(lmtp(&db, &stand_ins)).await;
+    let mut postfix = Postfix::connect(&listening).await;
+    assert!(
+        postfix
+            .command("LHLO mx.posthouse.test")
+            .await
+            .starts_with("250")
+    );
+
+    // Postfix's message_size_limit, plus the headers Postfix and Rspamd add.
+    let reply = postfix
+        .command(&format!(
+            "MAIL FROM:<ada@example.org> SIZE={}",
+            52_428_800 + 20_000
+        ))
+        .await;
+
+    assert!(reply.starts_with("250"), "{reply}");
+}
