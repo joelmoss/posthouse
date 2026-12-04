@@ -250,7 +250,9 @@ lower case and its size in bytes once decoded, as in the sync spec.
 **Spans.** For each attachment, `attachment_spans` also gives where its
 body lies in the raw message, still encoded: its start and end byte, and its
 transfer encoding (`none`, `base64` or `quoted-printable`). Decoding
-`raw[start..end]` with that encoding gives the attachment. Spans aren't
+`raw[start..end]` with that encoding gives the attachment. The server keeps
+them in the Message's `attachment_spans`, under each part number, as
+`{"2": {"start": 616, "end": 2040, "encoding": "base64"}}`. Spans aren't
 synced: the server keeps them so a `/parts` download can read only the part
 it needs ([#30](https://github.com/joelmoss/posthouse/issues/30)). An
 attachment is always a part of the message itself, never of a message
