@@ -4,7 +4,8 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use posthouse_mime::{
-    Attachment, ParsedMessage, Person, TransferEncoding, decode_part, parse, subject_key,
+    Attachment, ParsedMessage, Person, TransferEncoding, decode_part, decode_span, parse,
+    subject_key,
 };
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
@@ -209,6 +210,19 @@ fn each_attachment_has_its_encoded_span_in_the_raw_message() {
             let encoded = &sample[span.start as usize..span.end as usize];
             let decoded = decode_part(sample, &span.part).unwrap().body;
             assert_eq!(undo(span.encoding, encoded), decoded, "part {}", span.part);
+        }
+    }
+}
+
+#[test]
+fn a_span_decodes_to_the_part_decode_part_gives() {
+    for sample in ALL.iter().chain([&QUOTED_PRINTABLE]) {
+        for span in parse(sample).attachment_spans {
+            let whole = decode_part(sample, &span.part).unwrap();
+            let decoded = decode_span(&span, &sample[span.start as usize..span.end as usize]);
+            assert_eq!(decoded.body, whole.body, "part {}", span.part);
+            assert_eq!(decoded.content_type, whole.content_type);
+            assert_eq!(decoded.charset, whole.charset);
         }
     }
 }

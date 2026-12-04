@@ -343,6 +343,8 @@ impl Ingest {
                     "start": span.start,
                     "end": span.end,
                     "encoding": span.encoding.as_str(),
+                    "content_type": span.content_type,
+                    "charset": span.charset,
                 });
                 (span.part.clone(), at)
             })
@@ -571,6 +573,10 @@ fn clean(mut parsed: ParsedMessage) -> ParsedMessage {
     }
     for span in &mut parsed.attachment_spans {
         strip(&mut span.part);
+        strip(&mut span.content_type);
+        if let Some(charset) = &mut span.charset {
+            strip(charset);
+        }
     }
     parsed
 }

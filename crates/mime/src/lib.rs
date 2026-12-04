@@ -53,7 +53,8 @@ pub struct ParsedMessage {
 
 /// Where an attachment's body lies in the raw message, still
 /// transfer-encoded: `raw[start..end]`, decoded with `encoding`, is the
-/// attachment.
+/// attachment. With its MIME type and `charset`, it is all
+/// [`decode_span`] needs to give what [`decode_part`] would.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachmentSpan {
     /// Its part number, as in its [`Attachment`].
@@ -63,6 +64,10 @@ pub struct AttachmentSpan {
     /// The byte after its body ends.
     pub end: u64,
     pub encoding: TransferEncoding,
+    /// Its MIME type, as in its [`Attachment`].
+    pub content_type: String,
+    /// The `charset` of its Content-Type, as [`DecodedPart`] has it.
+    pub charset: Option<String>,
 }
 
 /// How a part's body is encoded for sending.
@@ -82,6 +87,16 @@ impl TransferEncoding {
             Self::None => "none",
             Self::Base64 => "base64",
             Self::QuotedPrintable => "quoted-printable",
+        }
+    }
+
+    /// The encoding [`TransferEncoding::as_str`] names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "none" => Some(Self::None),
+            "base64" => Some(Self::Base64),
+            "quoted-printable" => Some(Self::QuotedPrintable),
+            _ => None,
         }
     }
 }
@@ -142,15 +157,37 @@ pub fn decode_part(raw: &[u8], number: &str) -> Option<DecodedPart> {
 
     Some(DecodedPart {
         content_type: content_type(&part),
-        charset: part
-            .content_type()
-            .and_then(|content_type| content_type.attribute("charset"))
-            .map(str::trim)
-            .filter(|charset| !charset.is_empty())
-            .map(str::to_lowercase),
+        charset: charset(&part),
         filename: filename(&part),
         body: part.decoded().into_owned(),
     })
+}
+
+/// Decodes an attachment from its span alone, where `encoded` is
+/// `raw[span.start..span.end]`. It gives the same body, MIME type and
+/// `charset` as [`decode_part`] without the rest of the message, but no
+/// filename.
+pub fn decode_span(span: &AttachmentSpan, encoded: &[u8]) -> DecodedPart {
+    let encoding = match span.encoding {
+        TransferEncoding::None => Encoding::None,
+        TransferEncoding::Base64 => Encoding::Base64,
+        TransferEncoding::QuotedPrintable => Encoding::QuotedPrintable,
+    };
+    DecodedPart {
+        content_type: span.content_type.clone(),
+        charset: span.charset.clone(),
+        filename: None,
+        body: encoding.decode(encoded).into_owned(),
+    }
+}
+
+/// The `charset` of a part's Content-Type, in lower case.
+fn charset(part: &MessagePart<'_>) -> Option<String> {
+    part.content_type()
+        .and_then(|content_type| content_type.attribute("charset"))
+        .map(str::trim)
+        .filter(|charset| !charset.is_empty())
+        .map(str::to_lowercase)
 }
 
 fn utc_rfc3339(date: DateTime) -> Option<String> {
@@ -282,6 +319,8 @@ fn attachment_spans(message: &MessageRef<'_>) -> Vec<AttachmentSpan> {
                 Encoding::QuotedPrintable => TransferEncoding::QuotedPrintable,
                 Encoding::None => TransferEncoding::None,
             },
+            content_type: content_type(&part),
+            charset: charset(&part),
         })
         .collect()
 }

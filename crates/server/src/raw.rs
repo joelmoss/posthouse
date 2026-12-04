@@ -38,7 +38,7 @@ pub async fn message(
     Path((mailbox_id, hash)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let (hash, stored) = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let (hash, stored, _) = find(&state, &signed_in, &mailbox_id, &hash, None).await?;
     let tag = etag(&storage::hex(&hash));
     let len = stored.len();
     let Some((status, range)) = sending(&headers, len, &tag) else {
@@ -73,23 +73,43 @@ pub async fn message(
 /// `GET /v1/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}`: one part of
 /// the message, decoded, with its own `Content-Type`.
 ///
-/// Finding a part means parsing the whole message, so this reads and
-/// decrypts all of it, unlike a download of the message itself.
+/// An attachment whose span ingest recorded is read from that span alone,
+/// decrypting only the chunks it is in, so memory is bounded by the part.
+/// Any other part, or one whose span can't be used, means parsing the
+/// whole message, so that reads and decrypts all of it. A `Range` is a
+/// slice of the decoded part, which is decoded whole either way.
 pub async fn part(
     State(state): State<AppState>,
     signed_in: SignedIn,
     Path((mailbox_id, hash, number)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let (hash, stored) = find(&state, &signed_in, &mailbox_id, &hash).await?;
-    let raw = state
-        .storage
-        .read(&stored, 0..stored.len())
-        .await
-        .map_err(Problem::internal)?;
-    let decoded = tokio::task::spawn_blocking(move || posthouse_mime::decode_part(&raw, &number))
-        .await
-        .map_err(Problem::internal)?;
+    let (hash, stored, span) = find(&state, &signed_in, &mailbox_id, &hash, Some(&number)).await?;
+    let span = span.and_then(|span| recorded(span, stored.len()));
+    let decoded = match span {
+        Some(span) => {
+            let encoded = state
+                .storage
+                .read(&stored, span.start..span.end)
+                .await
+                .map_err(Problem::internal)?;
+            let decoded =
+                tokio::task::spawn_blocking(move || posthouse_mime::decode_span(&span, &encoded))
+                    .await
+                    .map_err(Problem::internal)?;
+            Some(decoded)
+        }
+        None => {
+            let raw = state
+                .storage
+                .read(&stored, 0..stored.len())
+                .await
+                .map_err(Problem::internal)?;
+            tokio::task::spawn_blocking(move || posthouse_mime::decode_part(&raw, &number))
+                .await
+                .map_err(Problem::internal)?
+        }
+    };
     let Some(decoded) = decoded else {
         return Err(Problem::not_found());
     };
@@ -119,28 +139,63 @@ fn part_tag(decoded: &posthouse_mime::DecodedPart) -> String {
     storage::hex(&storage::hash(&decoded.body)[..8])
 }
 
+/// An attachment's span as ingest records it under its part number
+/// (docs/receiving-mail.md).
+#[derive(serde::Deserialize)]
+struct RecordedSpan {
+    start: u64,
+    end: u64,
+    encoding: String,
+    content_type: String,
+    charset: Option<String>,
+}
+
+/// The span recorded for a part, if it can be read from: one in the shape
+/// ingest records, within a message `len` bytes long. A span recorded
+/// before it held the part's type, or one that is out of place, gives
+/// nothing, and the part is found by parsing the whole message instead.
+fn recorded(span: serde_json::Value, len: u64) -> Option<posthouse_mime::AttachmentSpan> {
+    let span: RecordedSpan = serde_json::from_value(span).ok()?;
+    if span.start > span.end || span.end > len {
+        return None;
+    }
+    Some(posthouse_mime::AttachmentSpan {
+        part: String::new(),
+        start: span.start,
+        end: span.end,
+        encoding: posthouse_mime::TransferEncoding::from_name(&span.encoding)?,
+        content_type: span.content_type,
+        charset: span.charset,
+    })
+}
+
 /// The stored message the path names, if a Message in the Mailbox holds
-/// it. Everything else is `not-found`: a Mailbox the User can't open, a
-/// hash that isn't one, and a hash held only by other Mailboxes.
+/// it, and the span recorded for `part`, if one is named and has one.
+/// Everything else is `not-found`: a Mailbox the User can't open, a hash
+/// that isn't one, and a hash held only by other Mailboxes.
 async fn find(
     state: &AppState,
     signed_in: &SignedIn,
     mailbox_id: &str,
     hash: &str,
-) -> Result<(Hash, Stored), Problem> {
+    part: Option<&str>,
+) -> Result<(Hash, Stored, Option<serde_json::Value>), Problem> {
     let hash = storage::parse_hash(hash).ok_or_else(Problem::not_found)?;
     let mut conn = state.db.acquire().await?;
     let mailbox = crate::sync::open(&mut conn, signed_in, mailbox_id).await?;
-    let workspace_id = sqlx::query_scalar!(
-        "SELECT m.workspace_id FROM mailboxes m
-         WHERE m.id = $1
-           AND EXISTS (SELECT 1 FROM messages WHERE mailbox_id = m.id AND raw_hash = $2)",
+    let found = sqlx::query!(
+        r#"SELECT m.workspace_id, msg.attachment_spans -> $3::text AS "span?"
+           FROM mailboxes m
+           JOIN messages msg ON msg.mailbox_id = m.id AND msg.raw_hash = $2
+           WHERE m.id = $1"#,
         mailbox.id,
-        &hash[..]
+        &hash[..],
+        part
     )
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(Problem::not_found)?;
+    let workspace_id = found.workspace_id;
     let key = state
         .storage
         .key(&mut conn, workspace_id)
@@ -162,7 +217,7 @@ async fn find(
                 "Workspace {workspace_id} has a Message whose raw message isn't stored"
             ))
         })?;
-    Ok((hash, stored))
+    Ok((hash, stored, found.span))
 }
 
 /// The body of a download: `range` of the message, read and decrypted a

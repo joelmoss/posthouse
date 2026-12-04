@@ -249,12 +249,13 @@ lower case and its size in bytes once decoded, as in the sync spec.
 
 **Spans.** For each attachment, `attachment_spans` also gives where its
 body lies in the raw message, still encoded: its start and end byte, and its
-transfer encoding (`none`, `base64` or `quoted-printable`). Decoding
-`raw[start..end]` with that encoding gives the attachment. The server keeps
-them in the Message's `attachment_spans`, under each part number, as
-`{"2": {"start": 616, "end": 2040, "encoding": "base64"}}`. Spans aren't
-synced: the server keeps them so a `/parts` download can read only the part
-it needs ([#30](https://github.com/joelmoss/posthouse/issues/30)). An
+transfer encoding (`none`, `base64` or `quoted-printable`), with its MIME
+type and `charset`. Decoding `raw[start..end]` with that encoding gives the
+attachment, and `decode_span` does that just as `decode_part` would. The
+server keeps them in the Message's `attachment_spans`, under each part
+number, as `{"2": {"start": 616, "end": 2040, "encoding": "base64",
+"content_type": "application/pdf", "charset": null}}`. Spans aren't synced:
+the server keeps them so a `/parts` download reads only the part it needs. An
 attachment is always a part of the message itself, never of a message
 forwarded inside it, so its offsets are into the raw message.
 
@@ -328,9 +329,11 @@ Devices download stored mail as the sync spec's section 7 says:
   `message/rfc822`. It reads and decrypts 1 MiB at a time, so memory stays
   small whatever the message's size.
 - `GET /v1/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}` gives one part,
-  decoded, with its own `Content-Type`. Finding a part means parsing the
-  whole message, so this one reads and decrypts all of it, for now
-  ([#30](https://github.com/joelmoss/posthouse/issues/30)).
+  decoded, with its own `Content-Type`. For an attachment, it reads and
+  decrypts only the chunks its span lies in, then decodes the span, so
+  memory is bounded by the part. Any other part, and an attachment whose
+  span is missing or was recorded before spans held its type, is found by
+  parsing the whole message, which reads and decrypts all of it.
 
 Both answer only for a hash that a Message in the Mailbox holds. A hash held
 only by another Mailbox, or by none, is `not-found`, as is a Mailbox the User
@@ -343,9 +346,10 @@ path, which holds the hash.
 
 Both take a `Range` of one span of bytes (`bytes=a-b`, `bytes=a-` or
 `bytes=-n`), answering `206` with its `Content-Range`; a raw message's range
-decrypts only the chunks it falls in. A range that starts past the end gets
-`416`. Several ranges, or a `Range` that can't be read, get the whole body,
-and so does an `If-Range` that doesn't match the `ETag`. Downloads aren't
+decrypts only the chunks it falls in. A part's range counts its decoded
+bytes, so the part is decoded whole and the range sliced from it. A range
+that starts past the end gets `416`. Several ranges, or a `Range` that can't
+be read, get the whole body, and so does an `If-Range` that doesn't match the `ETag`. Downloads aren't
 compressed, so a range counts the message's own bytes. They may be cached
 for good, privately, since the bytes behind a hash never change, and they
 tell a browser never to sniff their type or run them.

@@ -365,6 +365,122 @@ JVBERi0xLjQgYWdlbmRh\r\n\
     );
 }
 
+/// Delivers a raw message through the ingest worker, as Postfix would, to an
+/// Address of the Mailbox, so its Message has the spans ingest records.
+/// Returns its hash.
+async fn ingested(
+    db: &PgPool,
+    stand_ins: &StandIns,
+    workspace: Uuid,
+    mailbox: Uuid,
+    raw: &[u8],
+) -> Hash {
+    use posthouse_server::ingest::{Ingest, Outcome};
+
+    primary_address(db, workspace, mailbox, "joel@example.com").await;
+    sqlx::query("UPDATE domains SET stage = 'verified', dbl_clean_at = now() WHERE name = $1")
+        .bind("example.com")
+        .execute(&mut setup(db).await)
+        .await
+        .unwrap();
+    label(db, mailbox, "Inbox", Some("inbox")).await;
+    label(db, mailbox, "Junk", Some("junk")).await;
+    let outcomes = Ingest::new(db.clone(), stand_ins.storage())
+        .deliver(Bytes::copy_from_slice(raw), &["joel@example.com".into()])
+        .await;
+    assert_eq!(outcomes, [Outcome::Delivered]);
+    storage::hash(raw)
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_part_reads_only_the_chunks_it_is_in(db: PgPool) {
+    use base64::Engine;
+
+    const CHUNK: u64 = 64 * 1024;
+    let stand_ins = StandIns::default();
+    let (app, mailbox, workspace, token) = signed_in(&db, &stand_ins).await;
+    // A spreadsheet of about 300 KB, after 3 MB of text, so it lies in a
+    // few chunks of many.
+    let csv: Vec<u8> = (0..20_000)
+        .flat_map(|row| format!("row {row:05};caf\u{e9}\n").into_bytes())
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&csv);
+    let mut raw = b"From: ada@example.org\r\n\
+To: joel@example.com\r\n\
+Subject: Figures\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"b\"\r\n\
+\r\n\
+--b\r\n\
+Content-Type: text/plain\r\n\
+\r\n"
+        .to_vec();
+    let mut line = 0;
+    while raw.len() < 3_000_000 {
+        raw.extend_from_slice(format!("line {line:08}\r\n").as_bytes());
+        line += 1;
+    }
+    raw.extend_from_slice(
+        b"--b\r\n\
+Content-Type: text/csv; charset=iso-8859-1; name=\"figures.csv\"\r\n\
+Content-Disposition: attachment; filename=\"figures.csv\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n",
+    );
+    for line in encoded.as_bytes().chunks(76) {
+        raw.extend_from_slice(line);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(b"--b--\r\n");
+    let hash = ingested(&db, &stand_ins, workspace, mailbox, &raw).await;
+    let span: serde_json::Value =
+        sqlx::query_scalar("SELECT attachment_spans -> '2' FROM messages WHERE raw_hash = $1")
+            .bind(&hash[..])
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let (start, end) = (
+        span["start"].as_u64().unwrap(),
+        span["end"].as_u64().unwrap(),
+    );
+    // The sealed bytes of the chunks the part is in: each holds 64 KiB, or
+    // less if it is the message's last, and a 16-byte tag.
+    let chunks: u64 = (start / CHUNK..=(end - 1) / CHUNK)
+        .map(|index| ((index + 1) * CHUNK).min(raw.len() as u64) - index * CHUNK + 16)
+        .sum();
+    assert!(chunks < raw.len() as u64 / 4);
+    let path = format!("{}/parts/2", raw_path(mailbox, &hash));
+
+    let before = stand_ins.blobs.bytes_read();
+    let got = download(&app, &path, &token, &[]).await;
+    let read = stand_ins.blobs.bytes_read() - before;
+
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!(got.body, csv);
+    assert_eq!(got.headers["content-type"], "text/csv; charset=iso-8859-1");
+    assert_eq!(
+        got.headers["etag"],
+        format!(
+            "\"{}/{}\"",
+            storage::hex(&hash),
+            storage::hex(&storage::hash(&csv)[..8])
+        )
+    );
+    assert_eq!(read, chunks, "only the part's chunks");
+
+    let before = stand_ins.blobs.bytes_read();
+    let got = download(&app, &path, &token, &[("range", "bytes=1000-1999")]).await;
+    let read = stand_ins.blobs.bytes_read() - before;
+
+    assert_eq!(got.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(got.body, &csv[1000..2000]);
+    assert_eq!(
+        got.headers["content-range"],
+        format!("bytes 1000-1999/{}", csv.len())
+    );
+    assert_eq!(read, chunks, "only the part's chunks");
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn deleting_a_workspace_deletes_its_key_at_once_then_its_objects(db: PgPool) {
     use posthouse_server::sign_up::UNVERIFIED_DAYS;
