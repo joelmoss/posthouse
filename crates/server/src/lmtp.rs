@@ -16,9 +16,12 @@ use tokio::task::JoinSet;
 
 use crate::ingest::Ingest;
 
-/// The largest message taken, in bytes: Postfix's `message_size_limit`.
-/// Each message is held whole in memory while it is delivered.
-pub const MAX_SIZE: usize = 50 * 1024 * 1024;
+/// Postfix's `message_size_limit`, in bytes (edge/postfix/main.cf).
+pub const POSTFIX_SIZE_LIMIT: usize = 50 * 1024 * 1024;
+/// The largest message taken, in bytes: Postfix's limit, and room for the
+/// headers Postfix and Rspamd add after Postfix checks it. Each message is
+/// held whole in memory while it is delivered.
+pub const MAX_SIZE: usize = POSTFIX_SIZE_LIMIT + 1024 * 1024;
 /// The most messages delivered at once, as Postfix's transport allows.
 pub const MAX_DELIVERIES: usize = 4;
 /// The most recipients one transaction may name.
@@ -83,8 +86,10 @@ impl Lmtp {
         while connections.join_next().await.is_some() {}
     }
 
-    /// Answers one connection until Postfix quits, goes silent, or the
-    /// server stops between transactions.
+    /// Answers one connection until Postfix quits or goes silent, or the
+    /// server stops. A delivery under way finishes first; once the server
+    /// stops, the next command, even one inside a transaction, is answered
+    /// 421, and Postfix tries again later.
     async fn answer(self: Arc<Self>, conn: TcpStream, mut stop: watch::Receiver<bool>) {
         let (read, mut write) = conn.into_split();
         let mut read = BufReader::new(read);

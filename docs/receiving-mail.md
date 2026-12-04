@@ -60,15 +60,24 @@ for the rest.
 | --- | --- | --- |
 | The raw message is in object storage and its Message committed | `250 2.0.0` | Removes it from its queue |
 | The recipient's Address was deleted, or its Domain went below Verified, since Postfix asked | `550 5.1.1` | Bounces it, for that recipient alone |
-| Anything failed, or the delivery took over 2 minutes | `451 4.3.0` | Keeps it and tries again later |
-| The message is over 50 MB | `552 5.3.4` | Bounces it |
+| Anything failed, a Mailbox's delivery took over 2 minutes, or the whole delivery took over 8 | `451 4.3.0` | Keeps it and tries again later |
+| The message is over 51 MB | `552 5.3.4` | Bounces it |
 | 4 messages are being delivered already | `451 4.3.2`, to `DATA` | Tries again later |
 
 The server never answers 550 for a fault, so a fault can't bounce real mail.
-Postfix's `message_size_limit` is the same 50 MB, and its LMTP transport
-delivers at most 4 messages at once, so the last two rows are only a guard.
-Each message is held whole in memory while it is delivered, so 4 at once is
-about 200 MB at most.
+Postfix's `message_size_limit` is 50 MB, and the server takes 1 MB more,
+for the headers Postfix and Rspamd add after Postfix checks the size. Its
+LMTP transport delivers at most 4 messages at once. So the last two rows are
+only a guard. Each message is held whole in memory while it is delivered, so
+4 at once is about 200 MB at most.
+
+Postfix waits 10 minutes for the replies, and then tries every recipient
+again, so a delivery to many Mailboxes stops at 8 minutes: the Mailboxes it
+hasn't reached get `451`, and those already delivered keep their `250`.
+
+A recipient is looked up as the recipient check looks it up, by the same
+code (`crates/server/src/address.rs`): in lower case, with any quotes round
+its local part removed, and anything from the first `+` dropped.
 
 **Each Mailbox gets one Message.** Every recipient of one delivery gets the
 same bytes: Postfix's LMTP client adds no header per recipient, and a retry
@@ -102,10 +111,14 @@ first key is audited: mail itself isn't.
 
 **The log.** Each Mailbox's delivery logs one line: Postfix's queue ID, the
 Mailbox and Message IDs, whether the Message was new or merged, its Label,
-and the outcome. Never addresses, subjects, Message-IDs or headers.
+and the outcome. A recipient refused with `550` logs a line too, as does a
+`451` with no Mailbox to name. Never addresses, subjects, Message-IDs or
+headers.
 
 **A message that won't parse** is stored anyway, with whatever fields could
-be read (see [Reading a message](#reading-a-message)). Characters Postgres
+be read (see [Reading a message](#reading-a-message)). One that makes the
+parser fail outright is stored with no fields, since every retry would fail
+the same way. Characters Postgres
 can't hold, such as NUL, are dropped from them, and a `Date` outside the
 years 1 to 9999 is left out, so nothing a sender writes can make a delivery
 fail for good.
@@ -142,8 +155,10 @@ New mail is filed under Inbox, or under Junk when Rspamd marks it:
 - the top `X-Spamd-Result` header lists the symbol `DMARC_POLICY_QUARANTINE`:
   it fails DMARC, and its domain asks for quarantine.
 
-Nothing else in those headers is read, and in `X-Spamd-Result` only a
-symbol's name counts, not its options, which can hold the sender's text.
+Nothing else in those headers is read. A header counts only under its exact
+name, so a sender's `X-Rspamd-Action :`, with a space before the colon,
+which Rspamd doesn't remove, is never read as Rspamd's. In `X-Spamd-Result`
+only a symbol's name counts, not its options, which can hold the sender's text.
 `X-Spamd-Result` holds no action, only whether Rspamd rejects, which is why
 the action comes from its own header.
 

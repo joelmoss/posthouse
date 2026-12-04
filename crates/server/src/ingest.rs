@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
+use crate::address::BaseAddress;
 use crate::audit::Actor;
 use crate::jobs;
 use crate::mailbox::MailboxWrite;
@@ -23,6 +24,10 @@ use crate::storage::{Hash, Storage};
 /// How long one Mailbox's delivery may take before it is rolled back and
 /// Postfix is told to try again.
 pub const TIME_LIMIT: Duration = Duration::from_secs(2 * 60);
+/// How long a whole delivery may take, whatever its Mailboxes. Postfix
+/// waits 10 minutes for the replies (`lmtp_data_done_timeout`), and then
+/// tries every recipient again, so the replies must come well before.
+pub const DEADLINE: Duration = Duration::from_secs(8 * 60);
 
 /// What one recipient's delivery came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +66,7 @@ pub struct Ingest {
     db: PgPool,
     storage: Storage,
     time_limit: Duration,
+    deadline: Duration,
 }
 
 /// A recipient, as Postfix gave it, and where its mail goes.
@@ -101,6 +107,7 @@ impl Ingest {
             db,
             storage,
             time_limit: TIME_LIMIT,
+            deadline: DEADLINE,
         }
     }
 
@@ -110,17 +117,24 @@ impl Ingest {
         self
     }
 
+    /// The same, with another deadline for the whole delivery.
+    pub fn deadline(mut self, limit: Duration) -> Self {
+        self.deadline = limit;
+        self
+    }
+
     /// Delivers `raw` to each of `recipients`, giving each its outcome, in
     /// the same order. Recipients that deliver into one Mailbox make one
     /// Message there, and share its outcome.
     pub async fn deliver(&self, raw: Bytes, recipients: &[String]) -> Vec<Outcome> {
+        let deadline = tokio::time::Instant::now() + self.deadline;
         let top_headers = headers::all(&raw);
         let queue_id = headers::queue_id(&top_headers);
         let actor = Actor::ingest(queue_id.as_deref());
         let recipients = match self.find(recipients).await {
             Ok(found) => found,
             Err(error) => {
-                tracing::warn!(queue_id, %error, "couldn't look up a delivery's recipients");
+                tracing::warn!(queue_id, %error, outcome = 451, "couldn't look up a delivery's recipients");
                 return vec![Outcome::TryLater; recipients.len()];
             }
         };
@@ -128,6 +142,9 @@ impl Ingest {
             .iter()
             .map(|r| r.found.is_none().then_some(Outcome::NoSuchAddress))
             .collect();
+        for _ in recipients.iter().filter(|r| r.found.is_none()) {
+            tracing::info!(queue_id, outcome = 550, "no such address");
+        }
         if outcomes.iter().all(Option::is_some) {
             return outcomes.into_iter().flatten().collect();
         }
@@ -136,12 +153,11 @@ impl Ingest {
             let raw = raw.clone();
             match tokio::task::spawn_blocking(move || clean(posthouse_mime::parse(&raw))).await {
                 Ok(parsed) => parsed,
+                // Every retry would fail the same way, so the message is
+                // stored with no fields, as bytes that aren't a message are.
                 Err(error) => {
-                    tracing::error!(queue_id, %error, "couldn't parse a message");
-                    return outcomes
-                        .into_iter()
-                        .map(|o| o.unwrap_or(Outcome::TryLater))
-                        .collect();
+                    tracing::error!(queue_id, %error, "couldn't parse a message: storing it unread");
+                    ParsedMessage::default()
                 }
             }
         };
@@ -177,7 +193,8 @@ impl Ingest {
                 filed,
                 &delivered_to,
             );
-            let outcome = match tokio::time::timeout(self.time_limit, delivery).await {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let outcome = match tokio::time::timeout(self.time_limit.min(left), delivery).await {
                 Ok(Ok(Some(done))) => {
                     let (kind, message_id) = match done {
                         Done::New(id) => ("new", id),
@@ -194,7 +211,10 @@ impl Ingest {
                     );
                     Outcome::Delivered
                 }
-                Ok(Ok(None)) => Outcome::NoSuchAddress,
+                Ok(Ok(None)) => {
+                    tracing::info!(queue_id, %mailbox_id, outcome = 550, "the Mailbox is gone");
+                    Outcome::NoSuchAddress
+                }
                 Ok(Err(error)) => {
                     tracing::warn!(queue_id, %mailbox_id, %error, outcome = 451, "couldn't deliver");
                     Outcome::TryLater
@@ -216,18 +236,14 @@ impl Ingest {
             .collect()
     }
 
-    /// Where each recipient's mail goes: its Address, matched in lower case
-    /// with anything from the first `+` dropped (docs/adr/0019), at a Domain
-    /// that is Verified or later.
+    /// Where each recipient's mail goes: its base Address
+    /// ([`BaseAddress`]), at a Domain that is Verified or later.
     async fn find(&self, recipients: &[String]) -> sqlx::Result<Vec<Recipient>> {
         let addresses: Vec<String> = recipients.iter().map(|r| r.to_lowercase()).collect();
         let (local_parts, domains): (Vec<String>, Vec<String>) = addresses
             .iter()
-            .map(|address| match address.rsplit_once('@') {
-                Some((local_part, domain)) => (
-                    local_part.split('+').next().unwrap_or_default().to_owned(),
-                    domain.to_owned(),
-                ),
+            .map(|address| match BaseAddress::of(address) {
+                Some(base) => (base.local_part, base.domain),
                 None => (String::new(), String::new()),
             })
             .unzip();
@@ -287,8 +303,13 @@ impl Ingest {
         .await?;
         if there.is_some() {
             drop(write);
-            let id = self.merge(mailbox_id, &hash, delivered_to).await?;
-            return Ok(id.map(Done::Merged));
+            // If the copy went meanwhile, Postfix tries again and stores it
+            // afresh: a 550 here would bounce mail that was delivered.
+            let id = self
+                .merge(mailbox_id, &hash, delivered_to)
+                .await?
+                .ok_or("the copy to merge with went while merging")?;
+            return Ok(Some(Done::Merged(id)));
         }
         let label_id = sqlx::query_scalar!(
             "SELECT id FROM labels WHERE mailbox_id = $1 AND role = $2",
@@ -526,6 +547,10 @@ fn clean(mut parsed: ParsedMessage) -> ParsedMessage {
     if let Some(id) = &mut parsed.message_id {
         strip(id);
     }
+    // As the stored Message-ID is, so replies find it.
+    for id in parsed.in_reply_to.iter_mut().chain(&mut parsed.references) {
+        strip(id);
+    }
     for attachment in &mut parsed.attachments {
         strip(&mut attachment.part);
         strip(&mut attachment.content_type);
@@ -543,12 +568,15 @@ fn clean(mut parsed: ParsedMessage) -> ParsedMessage {
 mod headers {
     use super::Filed;
 
-    /// Where Rspamd's verdict files the message, or nothing if it has
-    /// none: neither header. Rspamd removes incoming copies of its headers and adds its
-    /// own, and only the top copy of each is read: Junk when its action is
-    /// `add header` or `rewrite subject`, or `X-Spamd-Result` lists the
-    /// symbol `DMARC_POLICY_QUARANTINE`. Its `reject` never arrives, as
-    /// Rspamd refuses the mail during SMTP.
+    /// Where Rspamd's verdict files the message, or nothing if Rspamd
+    /// added neither of its headers.
+    ///
+    /// Rspamd removes every incoming copy of its headers and adds its own,
+    /// and only the top copy of each is read. The message is Junk when the
+    /// action in `X-Rspamd-Action` is `add header` or `rewrite subject`, or
+    /// when `X-Spamd-Result` lists the symbol `DMARC_POLICY_QUARANTINE`.
+    /// Rspamd's `reject` never arrives here, since it refuses that mail
+    /// during SMTP.
     pub fn verdict(headers: &[(String, String)]) -> Option<Filed> {
         let result = top(headers, "x-spamd-result");
         let action = top(headers, "x-rspamd-action");
@@ -591,8 +619,11 @@ mod headers {
                 }
                 continue;
             }
+            // A name is taken only as written, with nothing before the
+            // colon: Rspamd strips only its headers' exact names, so a
+            // forged `X-Rspamd-Action :` must never read as its own.
             if let Some((name, value)) = line.split_once(':') {
-                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+                headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
             }
         }
         headers
@@ -613,7 +644,7 @@ mod headers {
         let words: Vec<&str> = received.split_whitespace().collect();
         let with = words.iter().position(|w| *w == "with")?;
         let id = words[with..].iter().position(|w| *w == "id")? + with;
-        let id = words.get(id + 1)?.trim_end_matches(';');
-        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_owned())
+        // Actor::ingest checks it is one Postfix could have written.
+        Some(words.get(id + 1)?.trim_end_matches(';').to_owned())
     }
 }

@@ -575,3 +575,73 @@ async fn rspamds_action_alone_files_spam_as_junk(db: PgPool) {
 
     assert_eq!(labels_of(&db, &joel, raw).await, [joel.junk]);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_verdict_header_with_space_before_its_colon_is_not_rspamds(db: PgPool) {
+    let joel = mailbox_at(&db, "joel@example.com").await;
+    // Rspamd strips only its headers' exact names, so a copy named with a
+    // space before the colon survives, above Rspamd's own.
+    let raw = scanned(
+        "add header",
+        CLEAN,
+        "X-Rspamd-Action : no action\r\nX-Spamd-Result : default: False [0.00 / 15.00]\r\nSubject: Spaced\r\n",
+        "Buy now",
+    );
+
+    assert_eq!(labels_of(&db, &joel, raw).await, [joel.junk]);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn one_delivery_stops_at_its_overall_deadline(db: PgPool) {
+    let joel = mailbox_at(&db, "joel@example.com").await;
+    let ada = mailbox_at(&db, "ada@example.net").await;
+    let stand_ins = StandIns::default();
+    let ingest = ingest(&db, &stand_ins)
+        .time_limit(std::time::Duration::from_secs(30))
+        .deadline(std::time::Duration::from_millis(500));
+    let held = common::mail::begin(&db, joel.mailbox).await;
+
+    let outcomes = ingest
+        .deliver(
+            lunch(),
+            &["joel@example.com".into(), "ada@example.net".into()],
+        )
+        .await;
+
+    assert_eq!(outcomes, [Outcome::TryLater, Outcome::TryLater]);
+    assert!(
+        messages(&db, ada.mailbox).await.is_empty(),
+        "past the deadline, nothing is tried"
+    );
+    drop(held);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_quoted_local_part_finds_its_base_address(db: PgPool) {
+    let joel = mailbox_at(&db, "joel@example.com").await;
+
+    let outcomes = ingest(&db, &StandIns::default())
+        .deliver(lunch(), &["\"Joel+News letter\"@example.com".into()])
+        .await;
+
+    assert_eq!(outcomes, [Outcome::Delivered]);
+    assert_eq!(messages(&db, joel.mailbox).await.len(), 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_reply_finds_a_parent_whose_message_id_holds_a_nul(db: PgPool) {
+    let joel = mailbox_at(&db, "joel@example.com").await;
+    let stand_ins = StandIns::default();
+    deliver_to_joel(&db, &stand_ins, from_ada("<a\0b@x>", "Lunch", &[])).await;
+
+    deliver_to_joel(
+        &db,
+        &stand_ins,
+        from_ada("<c@x>", "Re: Lunch", &["<a\0b@x>"]),
+    )
+    .await;
+
+    let parent = by_subject(&db, joel.mailbox, "Lunch").await;
+    let reply = by_subject(&db, joel.mailbox, "Re: Lunch").await;
+    assert_eq!(reply.thread_id, parent.thread_id);
+}
