@@ -2,11 +2,17 @@
 //! (docs/engine.md, "The sanitiser"). Pure, with no I/O.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ammonia::{Builder, Url};
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::states::RawKind;
+use html5ever::tokenizer::{
+    BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+};
 use linkify::{LinkFinder, LinkKind};
 use uuid::Uuid;
 
@@ -69,16 +75,16 @@ const LINK_SCHEMES: &[&str] = &["http", "https", "mailto", "tel"];
 
 /// Sanitises an HTML body.
 pub fn sanitise_html(body: &str, options: &Options) -> Sanitised {
-    let remote = Arc::new(AtomicBool::new(false));
-    let images = Images {
+    let images = Arc::new(Images {
         message_id: options.message_id,
         parts: options
             .content_ids
             .iter()
             .map(|(id, part)| (normalise_content_id(id), part.clone()))
             .collect(),
-        remote: Arc::clone(&remote),
-    };
+        allow_remote: options.allow_remote,
+        remote: AtomicBool::new(false),
+    });
 
     let mut builder = Builder::default();
     builder
@@ -86,6 +92,7 @@ pub fn sanitise_html(body: &str, options: &Options) -> Sanitised {
         .rm_clean_content_tags(&["style"])
         .add_clean_content_tags(DROPPED_WITH_CONTENT)
         .add_generic_attributes(GENERIC_ATTRIBUTES)
+        .add_tag_attributes("a", &["name"])
         .add_tag_attributes("img", &["hspace", "srcset", "vspace"])
         .add_tag_attributes("table", &["cellpadding", "cellspacing"])
         .add_tag_attributes("td", &["nowrap"])
@@ -95,33 +102,29 @@ pub fn sanitise_html(body: &str, options: &Options) -> Sanitised {
         .add_tag_attributes("ul", &["type"])
         .url_schemes(URL_SCHEMES.iter().copied().collect());
     let tags: HashSet<&'static str> = builder.clone_tags();
+    let filter_images = Arc::clone(&images);
     builder.attribute_filter(move |element, attribute, value| {
         // Ammonia passes the attributes of tags it then removes, too.
         if !tags.contains(element) {
             return Some(value.into());
         }
+        let images = &filter_images;
         match (element, attribute) {
-            ("a" | "area", "href") => is_safe_link(value).then(|| value.into()),
+            ("a", "href") => is_safe_link(value).then(|| value.into()),
             ("img", "src") | (_, "background") => images.url(value).map(Cow::Owned),
             ("img", "srcset") => images.srcset(value).map(Cow::Owned),
-            (_, "style") => {
-                if css_has_remote_url(value) {
-                    images.remote.store(true, Ordering::Relaxed);
-                }
-                Some(value.into())
-            }
+            (_, "style") => Some(Cow::Owned(images.css(value))),
             (_, "cite") => None,
             _ => Some(value.into()),
         }
     });
 
     let clean = builder.clean(body).to_string();
-    if style_elements(&clean).any(css_has_remote_url) {
-        remote.store(true, Ordering::Relaxed);
-    }
+    let clean = rewrite_style_elements(&clean, |css| images.css(css));
+    let body_attributes = clean_body_attributes(&builder, body);
     Sanitised {
-        html: document(options.allow_remote, &clean),
-        has_remote_content: remote.load(Ordering::Relaxed),
+        html: document(options.allow_remote, &body_attributes, &clean),
+        has_remote_content: images.remote.load(Ordering::Relaxed),
     }
 }
 
@@ -139,22 +142,105 @@ pub fn sanitise_text(body: &str) -> Sanitised {
     }
     html.push_str("</div>");
     Sanitised {
-        html: document(false, &html),
+        html: document(false, "", &html),
         has_remote_content: false,
     }
 }
 
 /// The whole document, with the CSP as the first thing in `<head>`.
-fn document(allow_remote: bool, body: &str) -> String {
-    let remote = if allow_remote { " https:" } else { "" };
+fn document(allow_remote: bool, body_attributes: &str, body: &str) -> String {
+    let csp = if allow_remote {
+        "default-src 'none'; img-src posthouse-part: data: https:; \
+         style-src 'unsafe-inline' https:; font-src https:"
+    } else {
+        "default-src 'none'; img-src posthouse-part: data:; style-src 'unsafe-inline'"
+    };
     format!(
         "<!DOCTYPE html><html><head>\
-         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
-         img-src {PART_SCHEME}: data:{remote}; style-src 'unsafe-inline'\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\
+         <meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">\
          <meta charset=\"utf-8\">\
          <meta name=\"referrer\" content=\"no-referrer\">\
-         </head><body>{body}</body></html>"
+         </head><body{body_attributes}>{body}</body></html>"
     )
+}
+
+/// The source `<body>`'s attributes, cleaned like those of any element, as
+/// text to put in the output `<body>` tag. Ammonia cleans the body as a
+/// fragment, which loses them.
+fn clean_body_attributes(builder: &Builder, body: &str) -> String {
+    let mut div = String::from("<div");
+    for (name, value) in source_body_attributes(body) {
+        if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            div.push_str(&format!(" {name}=\"{}\"", escape(&value)));
+        }
+    }
+    div.push_str("></div>");
+    let clean = builder.clean(&div).to_string();
+    clean
+        .strip_prefix("<div")
+        .and_then(|rest| rest.strip_suffix("></div>"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The attributes of the source's `<body>` tags. When there are several,
+/// the first value of each name wins, as in a browser.
+fn source_body_attributes(body: &str) -> Vec<(String, String)> {
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from(body));
+    let tokenizer = Tokenizer::new(BodyTags::default(), TokenizerOpts::default());
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    tokenizer.sink.attributes.into_inner()
+}
+
+/// Collects `<body>` tags' attributes from the tokenizer.
+#[derive(Default)]
+struct BodyTags {
+    attributes: RefCell<Vec<(String, String)>>,
+}
+
+impl TokenSink for BodyTags {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+        let Token::TagToken(tag) = token else {
+            return TokenSinkResult::Continue;
+        };
+        if tag.kind != TagKind::StartTag {
+            return TokenSinkResult::Continue;
+        }
+        // Text inside these elements is not markup, so a `<body` in it is
+        // not read as a tag.
+        match &*tag.name {
+            "body" => {
+                let mut attributes = self.attributes.borrow_mut();
+                for attribute in tag.attrs {
+                    let name = attribute.name.local.to_string();
+                    if !attributes.iter().any(|(seen, _)| *seen == name) {
+                        attributes.push((name, attribute.value.to_string()));
+                    }
+                }
+                TokenSinkResult::Continue
+            }
+            "script" => TokenSinkResult::RawData(RawKind::ScriptData),
+            "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
+                TokenSinkResult::RawData(RawKind::Rawtext)
+            }
+            "title" | "textarea" => TokenSinkResult::RawData(RawKind::Rcdata),
+            "plaintext" => TokenSinkResult::Plaintext,
+            _ => TokenSinkResult::Continue,
+        }
+    }
+}
+
+/// An image URL as it is kept.
+enum Image {
+    /// A part of the Message, or a `data:` URL.
+    Local(String),
+    /// An `https:` URL.
+    Remote(String),
 }
 
 /// Rewrites image URLs, and notes when one is remote.
@@ -162,47 +248,74 @@ struct Images {
     message_id: Uuid,
     /// Part numbers by normalised Content-ID.
     parts: HashMap<String, String>,
-    remote: Arc<AtomicBool>,
+    allow_remote: bool,
+    remote: AtomicBool,
 }
 
 impl Images {
-    /// What an image URL becomes, or `None` to drop it.
-    fn url(&self, value: &str) -> Option<String> {
+    fn note_remote(&self) {
+        self.remote.store(true, Ordering::Relaxed);
+    }
+
+    /// What an image URL becomes, or `None` to drop it. A remote URL is
+    /// upgraded to `https:`, the only scheme the CSP may let load.
+    fn image(&self, value: &str) -> Option<Image> {
         let value = value.trim();
         if value.starts_with("//") {
-            self.remote.store(true, Ordering::Relaxed);
-            return Some(format!("https:{value}"));
+            return Some(Image::Remote(format!("https:{value}")));
         }
         // Relative URLs mean nothing in an email, and would resolve against
         // the app's own scheme, so they fail to parse here and are dropped.
-        let url = Url::parse(value).ok()?;
+        let mut url = Url::parse(value).ok()?;
         match url.scheme() {
-            "http" | "https" => {
-                self.remote.store(true, Ordering::Relaxed);
-                Some(value.to_owned())
+            "https" => Some(Image::Remote(value.to_owned())),
+            "http" => {
+                url.set_scheme("https").ok()?;
+                Some(Image::Remote(url.into()))
             }
             "data" if value.get(..11)?.eq_ignore_ascii_case("data:image/") => {
-                Some(value.to_owned())
+                Some(Image::Local(value.to_owned()))
             }
-            "cid" => {
-                let (_, id) = value.split_once(':')?;
-                let part = self
-                    .parts
-                    .get(&normalise_content_id(&percent_decode(id)))
-                    .filter(|part| is_part_number(part))?;
-                Some(format!("{PART_SCHEME}://{}/{part}", self.message_id))
-            }
+            "cid" => self.part_url(value).map(Image::Local),
             _ => None,
         }
     }
 
-    /// What a `srcset` becomes, keeping only the candidates [`Self::url`]
-    /// keeps, or `None` when none are left.
+    /// The `posthouse-part:` URL of a `cid:` URL's part, if it has one.
+    fn part_url(&self, cid: &str) -> Option<String> {
+        let (_, id) = cid.split_once(':')?;
+        let part = self
+            .parts
+            .get(&normalise_content_id(&percent_decode(id)))
+            .filter(|part| is_part_number(part))?;
+        Some(format!("{PART_SCHEME}://{}/{part}", self.message_id))
+    }
+
+    /// What an image's `src` or `background` becomes.
+    fn url(&self, value: &str) -> Option<String> {
+        match self.image(value)? {
+            Image::Local(url) => Some(url),
+            Image::Remote(url) => {
+                self.note_remote();
+                Some(url)
+            }
+        }
+    }
+
+    /// What a `srcset` becomes, or `None` when no candidate is left. Remote
+    /// candidates go when they may not load, so the web view falls back to
+    /// `src` rather than pick one that is blocked.
     fn srcset(&self, value: &str) -> Option<String> {
         let kept: Vec<String> = srcset_candidates(value)
             .into_iter()
             .filter_map(|(url, descriptor)| {
-                let url = self.url(url)?;
+                let url = match self.image(url)? {
+                    Image::Local(url) => url,
+                    Image::Remote(url) => {
+                        self.note_remote();
+                        self.allow_remote.then_some(url)?
+                    }
+                };
                 Some(match descriptor {
                     "" => url,
                     _ => format!("{url} {descriptor}"),
@@ -211,6 +324,57 @@ impl Images {
             .collect();
         (!kept.is_empty()).then(|| kept.join(", "))
     }
+
+    /// CSS with each `url(cid:…)` rewritten to its part, or emptied when
+    /// there is no part. Notes when the CSS asks for remote content.
+    fn css(&self, css: &str) -> String {
+        if css_has_remote_url(css) {
+            self.note_remote();
+        }
+        let lower = css.to_ascii_lowercase();
+        let mut out = String::with_capacity(css.len());
+        let mut done = 0;
+        for (at, _) in lower.match_indices("url(") {
+            if at < done {
+                continue;
+            }
+            let Some((url, end)) = css_url_argument(css, at + "url(".len()) else {
+                continue;
+            };
+            if !url.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:")) {
+                continue;
+            }
+            out.push_str(&css[done..at]);
+            match self.part_url(url) {
+                Some(part) => out.push_str(&format!("url(\"{part}\")")),
+                None => out.push_str("url()"),
+            }
+            done = end;
+        }
+        out.push_str(&css[done..]);
+        out
+    }
+}
+
+/// The argument of a CSS `url(` whose text starts at `start`, and where the
+/// whole `url()` ends.
+fn css_url_argument(css: &str, start: usize) -> Option<(&str, usize)> {
+    let rest = &css[start..];
+    let rest_start = start + (rest.len() - rest.trim_start().len());
+    let rest = &css[rest_start..];
+    let (url, after) = match rest.chars().next()? {
+        quote @ ('"' | '\'') => {
+            let len = rest[1..].find(quote)?;
+            (&rest[1..1 + len], rest_start + 1 + len + 1)
+        }
+        _ => {
+            let len = rest.find(|c: char| c == ')' || c.is_whitespace())?;
+            (&rest[..len], rest_start + len)
+        }
+    };
+    let tail = &css[after..];
+    let close = after + (tail.len() - tail.trim_start().len());
+    css[close..].starts_with(')').then_some((url, close + 1))
 }
 
 /// A Content-ID as it is matched: without spaces, angle brackets or case.
@@ -235,6 +399,7 @@ fn percent_decode(text: &str) -> String {
     while i < bytes.len() {
         let hex = bytes
             .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
             .and_then(|h| std::str::from_utf8(h).ok())
             .and_then(|h| u8::from_str_radix(h, 16).ok());
         match (bytes[i], hex) {
@@ -252,17 +417,17 @@ fn percent_decode(text: &str) -> String {
 }
 
 /// The `(url, descriptor)` pairs of a `srcset`, split as the HTML standard
-/// does: a URL runs to whitespace, and a comma at its end ends the
+/// does: a URL runs to HTML whitespace, and a comma at its end ends the
 /// candidate.
 fn srcset_candidates(value: &str) -> Vec<(&str, &str)> {
     let mut candidates = Vec::new();
     let mut rest = value;
     loop {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        rest = rest.trim_start_matches(|c: char| is_html_space(c) || c == ',');
         if rest.is_empty() {
             return candidates;
         }
-        let url_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let url_end = rest.find(is_html_space).unwrap_or(rest.len());
         let url = &rest[..url_end];
         rest = &rest[url_end..];
         if let Some(url) = url.strip_suffix(',') {
@@ -270,40 +435,86 @@ fn srcset_candidates(value: &str) -> Vec<(&str, &str)> {
             continue;
         }
         let descriptor_end = rest.find(',').unwrap_or(rest.len());
-        candidates.push((url, rest[..descriptor_end].trim()));
+        candidates.push((url, rest[..descriptor_end].trim_matches(is_html_space)));
         rest = &rest[descriptor_end..];
     }
 }
 
-/// Whether CSS asks for anything remote, through `url()` or `@import`.
-fn css_has_remote_url(css: &str) -> bool {
-    let css = css.to_lowercase();
-    ["url(", "@import"].iter().any(|marker| {
-        css.match_indices(marker).any(|(at, _)| {
-            let target = css[at + marker.len()..]
-                .trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
-            ["http:", "https:", "//"]
-                .iter()
-                .any(|scheme| target.starts_with(scheme))
-        })
-    })
+/// HTML's ASCII whitespace. A non-breaking space is not in it.
+fn is_html_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r')
 }
 
-/// The text of each `<style>` element in ammonia's output. The output
-/// escapes `<` everywhere but in such text, so a `<style` in it can only
-/// start an element.
-fn style_elements(html: &str) -> impl Iterator<Item = &str> {
-    html.match_indices("<style").filter_map(|(at, _)| {
-        let rest = &html[at + "<style".len()..];
-        if !rest.starts_with(['>', ' ']) {
-            return None;
+/// Whether CSS may ask for anything remote. The check is broad on purpose:
+/// after decoding CSS escapes, any `http:` or `https:`, or a `//` just after
+/// a `(` or a quote, counts. Saying yes too often only offers to load
+/// content; saying no would hide it.
+fn css_has_remote_url(css: &str) -> bool {
+    let css = decode_css_escapes(css).to_lowercase();
+    if css.contains("http:") || css.contains("https:") {
+        return true;
+    }
+    css.match_indices("//")
+        .any(|(at, _)| css[..at].trim_end().ends_with(['(', '"', '\'']))
+}
+
+/// CSS with its `\` escapes decoded, such as `\68` to `h`.
+fn decode_css_escapes(css: &str) -> Cow<'_, str> {
+    if !css.contains('\\') {
+        return Cow::Borrowed(css);
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut chars = css.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
         }
-        let start = rest.find('>')? + 1;
-        let end = rest[start..]
+        let mut hex = String::new();
+        while hex.len() < 6 {
+            match chars.next_if(char::is_ascii_hexdigit) {
+                Some(digit) => hex.push(digit),
+                None => break,
+            }
+        }
+        if hex.is_empty() {
+            out.extend(chars.next());
+            continue;
+        }
+        chars.next_if(|c| is_html_space(*c));
+        let code = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+        out.push(code.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    Cow::Owned(out)
+}
+
+/// Ammonia's output with the text of each `<style>` element passed through
+/// `rewrite`. The output escapes `<` everywhere but in such text, so a
+/// `<style` in it can only start an element.
+fn rewrite_style_elements(html: &str, rewrite: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut done = 0;
+    while let Some(at) = html[done..].find("<style").map(|at| done + at) {
+        let tag = at + "<style".len();
+        let Some(start) = html[tag..]
+            .starts_with(['>', ' '])
+            .then(|| html[tag..].find('>'))
+            .flatten()
+            .map(|end| tag + end + 1)
+        else {
+            out.push_str(&html[done..tag]);
+            done = tag;
+            continue;
+        };
+        let end = html[start..]
             .find("</style")
-            .map_or(rest.len(), |end| start + end);
-        Some(&rest[start..end])
-    })
+            .map_or(html.len(), |end| start + end);
+        out.push_str(&html[done..start]);
+        out.push_str(&rewrite(&html[start..end]));
+        done = end;
+    }
+    out.push_str(&html[done..]);
+    out
 }
 
 /// Whether a link may keep this target.
