@@ -235,28 +235,27 @@ fn wipe(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Each Label role, by the name the store keeps it under.
-const ROLES: [(LabelRole, &str); 5] = [
-    (LabelRole::Inbox, "inbox"),
-    (LabelRole::Sent, "sent"),
-    (LabelRole::Drafts, "drafts"),
-    (LabelRole::Junk, "junk"),
-    (LabelRole::Trash, "trash"),
-];
-
+/// The name the store keeps a Label's role under. The match is exhaustive,
+/// so a new role can't be stored without a name.
 fn role_name(role: LabelRole) -> &'static str {
-    ROLES
-        .iter()
-        .find(|(r, _)| *r == role)
-        .map(|(_, name)| *name)
-        .expect("every role is in ROLES")
+    match role {
+        LabelRole::Inbox => "inbox",
+        LabelRole::Sent => "sent",
+        LabelRole::Drafts => "drafts",
+        LabelRole::Junk => "junk",
+        LabelRole::Trash => "trash",
+    }
 }
 
 fn role_from_name(name: &str) -> Option<LabelRole> {
-    ROLES
-        .iter()
-        .find(|(_, n)| *n == name)
-        .map(|(role, _)| *role)
+    match name {
+        "inbox" => Some(LabelRole::Inbox),
+        "sent" => Some(LabelRole::Sent),
+        "drafts" => Some(LabelRole::Drafts),
+        "junk" => Some(LabelRole::Junk),
+        "trash" => Some(LabelRole::Trash),
+        _ => None,
+    }
 }
 
 /// A fixed pool of read-only connections.
