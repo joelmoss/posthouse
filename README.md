@@ -22,7 +22,8 @@ Work in progress: nothing here is usable yet.
 You need Docker, Rust (the version in `rust-toolchain.toml` installs itself),
 [Caddy](https://caddyserver.com) running with its admin API on port 2019 and
 its local certificate authority trusted (`caddy trust`), and, for the Mac app,
-Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+a Mac with Apple silicon, Xcode and
+[XcodeGen](https://github.com/yonaskolb/XcodeGen).
 
 ```sh
 bin/dev up      # Postgres, Postfix, Rspamd and an S3 stand-in
@@ -30,6 +31,7 @@ bin/dev smoke   # check each part works
 bin/dev serve   # the server, at https://posthouse.localhost through your Caddy
 cargo test --workspace
 
+bin/build-bridge # the engine as an XCFramework, for the apps
 cd apple && xcodegen && open Posthouse.xcodeproj
 ```
 
