@@ -588,3 +588,80 @@ browser runs no script from CSS.
 `white-space: pre-wrap` block, so its line breaks show. Its `http:` and
 `https:` URLs and its email addresses become links, with the same `rel` as
 in HTML. It gets the same document and CSP, and never has remote content.
+
+## The Swift bridge
+
+The apps reach the engine through `crates/bridge`, which holds every UniFFI
+export. The engine itself has no UniFFI in it: its Rust API and tests stay
+plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
+
+### What it exports
+
+- `Auth` and `Engine`, as objects. `Engine` takes the engine's calls and its
+  reads: `mailboxes()`, `labels(mailbox_id)`, `row_count(view)`,
+  `rows(view, offset, limit)` and `thread(mailbox_id, thread_id)`, the
+  Thread's Messages. The app reads through `Engine`, with no store object.
+- `TokenStore`, `Observer` and `Logger`, as traits the app implements.
+- Records for the token pair, Mailboxes, Labels, Views, rows, Messages,
+  bodies and parts, and enums for the status, the sign-out reason and
+  `EngineError`.
+- Async calls, such as `body()` and `sign_out()`, are Swift `async`. UniFFI
+  polls them from Swift, with no tokio runtime there, so each runs on the
+  engine's runtime, as the engine's calls already do.
+
+IDs cross as strings. An ID that won't parse fails with `NotFound`, and a
+token pair whose Device ID won't parse fails with `SignedOut`. Times cross
+as Swift `Date`s, except the token pair's expiry times, which stay strings:
+the app only keeps the pair and hands it back.
+
+### Building it
+
+`bin/build-bridge` compiles the bridge for macOS on Apple silicon
+(`aarch64-apple-darwin`), generates the Swift bindings, and packs them into
+`apple/Shared/PosthouseEngine.xcframework`. The generated Swift goes in
+`apple/Shared/Sources/PosthouseEngine/`. Neither is committed, so run the
+script before building `apple/Shared` or the app. `--debug` builds faster.
+iOS and the simulator join in M4.
+
+The bindings come from the bridge's own `uniffi-bindgen` binary, so its
+version always matches the library's. `swift test` in `apple/Shared` runs
+the Swift test, which opens an engine and reads an empty View.
+
+### How an app drives the engine
+
+`PosthouseShared` wraps the bindings thinly. `Engine.open` there takes
+closures for the tokens and the logs, and returns the engine with its
+`Observer` events as an `AsyncStream`.
+
+1. **Sign in.** Make an `Auth` with the server's URL and the app's version.
+   Call `passkeyBegin()`, show the passkey sheet, then `passkeyFinish`, or
+   call `signInPassword` with the Sign-in address. Keep the token pair in
+   the Keychain.
+2. **Open.** Call `Engine.open` with a data directory, the server's URL, the
+   app's version and the token pair. It sends nothing yet.
+3. **Start.** Call `start()`. The engine syncs, and keeps the live
+   connection open.
+4. **Observe.** Read the event stream. Reload the Views in `viewsChanged`,
+   show each `status`, and on `signedOut` delete the tokens and show the
+   sign-in screen. Save each pair `saveTokens` gets before returning.
+5. **Read.** Call `rowCount` and `rows` for the visible part of a View,
+   `thread` for a Thread's Messages, and `body` and `part` for the reader.
+6. **Sign out.** Call `signOut()`. The engine deletes its data and the
+   stream hears `signedOut`.
+
+```swift
+let auth = try Auth(serverUrl: url, app: app)
+let tokens = try await auth.signInPassword(
+    signInAddress: address, password: password, device: device)
+keychain.save(tokens)
+
+let (engine, events) = try Engine.open(
+    config: EngineConfig(dataDir: dir, serverUrl: url, app: app),
+    tokens: tokens,
+    saveTokens: { keychain.save($0) },
+    log: { level, message in report(level, message) })
+engine.start()
+for await event in events {
+    if case .viewsChanged(let views) = event { reload(views) }
+}
+```

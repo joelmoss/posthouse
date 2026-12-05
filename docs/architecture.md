@@ -48,7 +48,8 @@ posthouse/
   crates/
     protocol/          sync and API types shared by engine and server, versioned
     mime/              parse and build email, threading keys (no I/O)
-    engine/            on-device core: store, search, sync client, outbox, HTML sanitising, UniFFI exports
+    engine/            on-device core: store, search, sync client, outbox, HTML sanitising
+    bridge/            the UniFFI exports that hand the engine to Swift
     server/            API, website, and the ingest, delivery and scheduler workers
   migrations/          Postgres migrations, owned by the server
   web/                 the website's templates and assets
@@ -64,9 +65,9 @@ posthouse/
 
 - `protocol` and `mime` are plain libraries with no I/O. That lets the engine
   and the server share them, and tests run fast.
-- A build script compiles `engine` for macOS, iOS and the iOS simulator. It
-  packs them into one XCFramework, with the generated Swift bindings, inside
-  `apple/Shared`.
+- `bin/build-bridge` compiles `bridge`, and the engine with it, for macOS. It
+  packs it into one XCFramework, with the generated Swift bindings, inside
+  `apple/Shared`. iOS and the iOS simulator join in M4.
 - The server starts as one binary with modules for the API, the website,
   ingest, delivery and scheduling. Those split into separate processes only
   when load says so.
