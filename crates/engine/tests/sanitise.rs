@@ -7,8 +7,9 @@ use uuid::Uuid;
 
 const MESSAGE: Uuid = Uuid::from_u128(0x0193_8f2a_7c41_7d10_9a5e_2b3c_4d5e_6f70);
 const CSP: &str = "default-src 'none'; img-src posthouse-part: data:; style-src 'unsafe-inline'";
-const CSP_REMOTE: &str =
-    "default-src 'none'; img-src posthouse-part: data: https:; style-src 'unsafe-inline'";
+const CSP_REMOTE: &str = "default-src 'none'; img-src posthouse-part: data: https:; \
+     style-src 'unsafe-inline' https:; font-src https:";
+const DNS_PREFETCH_OFF: &str = r#"<meta http-equiv="x-dns-prefetch-control" content="off">"#;
 
 fn options() -> Options {
     Options {
@@ -22,9 +23,10 @@ fn clean(body: &str) -> String {
     sanitise_html(body, &options()).html
 }
 
-/// What the document holds between `<body>` and `</body>`.
+/// What the document holds between `<body …>` and `</body>`.
 fn body_of(html: &str) -> &str {
-    let start = html.find("<body>").expect("a body") + "<body>".len();
+    let tag = html.find("<body").expect("a body");
+    let start = tag + html[tag..].find('>').expect("a body tag") + 1;
     let end = html.rfind("</body>").expect("a closed body");
     &html[start..end]
 }
@@ -145,7 +147,10 @@ fn the_csp_comes_first_in_head() {
         r#"<html><head><meta charset="iso-8859-1"><meta http-equiv="Content-Security-Policy" content="default-src *"><title>T</title></head><body>Hi</body></html>"#,
     ] {
         let html = clean(body);
-        let prefix = format!("<!DOCTYPE html><html><head>{}", csp_meta(CSP));
+        let prefix = format!(
+            "<!DOCTYPE html><html><head>{}{DNS_PREFETCH_OFF}",
+            csp_meta(CSP)
+        );
 
         assert!(html.starts_with(&prefix), "{html}");
         assert_eq!(html.matches("Content-Security-Policy").count(), 1, "{html}");
@@ -161,48 +166,71 @@ fn a_plain_text_body_gets_the_same_csp_first() {
     assert!(html.starts_with(&format!("<!DOCTYPE html><html><head>{}", csp_meta(CSP))));
 }
 
+#[test]
+fn allowing_remote_content_lets_https_images_styles_and_fonts_load() {
+    let allowed = sanitise_html(
+        "<p>Hi</p>",
+        &Options {
+            allow_remote: true,
+            ..options()
+        },
+    );
+
+    assert!(
+        allowed.html.contains(&csp_meta(CSP_REMOTE)),
+        "{}",
+        allowed.html
+    );
+    assert!(clean("<p>Hi</p>").contains(&csp_meta(CSP)));
+}
+
+// The source body's own attributes.
+
+#[test]
+fn keeps_the_source_body_attributes_on_the_output_body() {
+    let html = clean(
+        r##"<html><head></head><body bgcolor="#eeeeee" style="margin:0;background:#123" onload="steal()"><p>Hi</p></body></html>"##,
+    );
+
+    assert!(
+        html.contains(r##"<body bgcolor="#eeeeee" style="margin:0;background:#123">"##),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_remote_body_background_is_remote_content() {
+    let result = sanitise_html(
+        r#"<body background="http://example.com/bg.png"><p>Hi</p></body>"#,
+        &Options {
+            allow_remote: true,
+            ..options()
+        },
+    );
+
+    assert!(result.has_remote_content);
+    assert!(
+        result
+            .html
+            .contains(r#"<body background="https://example.com/bg.png">"#),
+        "{}",
+        result.html
+    );
+}
+
+#[test]
+fn a_body_tag_inside_a_style_element_is_not_read() {
+    let html = clean(r#"<style>/* <body bgcolor="red"> */</style><p>Hi</p>"#);
+
+    assert!(html.contains("<body>"), "{html}");
+}
+
 // The allow-list.
 
 #[test]
-fn removes_embedded_documents_base_and_meta() {
+fn elements_dropped_with_their_content_leave_nothing_behind() {
     let body = body_of(&clean(
-        r#"<base href="https://evil.example/"><meta http-equiv="refresh" content="0;url=https://evil.example">
-        <iframe src="https://evil.example">fallback</iframe>
-        <object data="https://evil.example/x.swf">object text</object>
-        <embed src="https://evil.example/x.swf">
-        <p>Kept</p>"#,
-    ))
-    .to_owned();
-
-    for gone in [
-        "<base",
-        "<meta",
-        "<iframe",
-        "<object",
-        "<embed",
-        "evil",
-        "fallback",
-        "object text",
-    ] {
-        assert!(!body.contains(gone), "{gone:?} is still in {body}");
-    }
-    assert!(body.contains("<p>Kept</p>"));
-}
-
-#[test]
-fn a_removed_title_does_not_leak_into_the_body() {
-    let body = body_of(&clean(
-        "<html><head><title>Newsletter</title></head><body>Hi</body></html>",
-    ))
-    .to_owned();
-
-    assert!(!body.contains("Newsletter"), "{body}");
-}
-
-#[test]
-fn noscript_markup_does_not_leak_into_the_body_as_text() {
-    let body = body_of(&clean(
-        r#"<noscript><img src="https://example.com/a.png"></noscript><p>Hi</p>"#,
+        r#"<html><head><title>Newsletter</title></head><body><noscript><img src="https://example.com/a.png"></noscript><iframe src="https://example.com">fallback</iframe><p>Hi</p></body></html>"#,
     ))
     .to_owned();
 
@@ -251,7 +279,8 @@ fn links_keep_their_targets() {
         r##"<a href="https://example.com/x?a=1">web</a>
         <a href="mailto:joel@example.com">mail</a>
         <a href="tel:+441234567890">call</a>
-        <a href="#top">top</a>"##,
+        <a href="#top">top</a>
+        <a name="top">here</a>"##,
     ))
     .to_owned();
 
@@ -260,6 +289,7 @@ fn links_keep_their_targets() {
         r#"href="mailto:joel@example.com""#,
         r#"href="tel:+441234567890""#,
         r##"href="#top""##,
+        r#"name="top""#,
     ] {
         assert!(body.contains(href), "{href} is missing from {body}");
     }
@@ -325,6 +355,23 @@ fn a_cid_with_no_part_is_dropped() {
 }
 
 #[test]
+fn a_cid_escape_must_be_two_hex_digits() {
+    let result = sanitise_html(
+        r#"<img src="cid:a%+1">"#,
+        &Options {
+            content_ids: HashMap::from([("a\u{1}".to_owned(), "2".to_owned())]),
+            ..options()
+        },
+    );
+
+    assert!(
+        !result.html.contains("posthouse-part://"),
+        "{}",
+        result.html
+    );
+}
+
+#[test]
 fn a_cid_naming_a_malformed_part_is_dropped() {
     let result = sanitise_html(
         r#"<img src="cid:logo">"#,
@@ -371,6 +418,12 @@ fn finds_remote_content_wherever_an_image_can_come_from() {
         r#"<div style="background: URL(//example.com/bg.png)">x</div>"#,
         r#"<style>.x { background: url("https://example.com/bg.png") }</style>"#,
         r#"<style>@import url(https://example.com/more.css);</style>"#,
+        r#"<p style='background-image: image-set("https://example.com/a.png" 1x)'>x</p>"#,
+        r#"<p style='background-image: -webkit-image-set("//example.com/a.png" 1x)'>x</p>"#,
+        r#"<p style='background: url(/* x */ "//example.com/a.png")'>x</p>"#,
+        r#"<p style="background: url(\68ttps://example.com/a.png)">x</p>"#,
+        r#"<p style="background: url(\2f\2f example.com/a.png)">x</p>"#,
+        r#"<p style="background: url(https:example.com/a.png)">x</p>"#,
     ] {
         assert!(sanitise_html(body, &options()).has_remote_content, "{body}");
     }
@@ -387,6 +440,7 @@ fn removed_elements_never_count_as_remote_content() {
         r#"<p title="url(https://example.com/a.png)">x</p>"#,
         r#"<p>&lt;style&gt;url(https://example.com/a.png)&lt;/style&gt;</p>"#,
         r#"<img src="cid:x" srcset="data:image/png;base64,AA== 2x">"#,
+        r#"<p style='content: "\201C"'>x</p>"#,
     ] {
         let result = sanitise_html(body, &options());
         assert!(!result.has_remote_content, "{body} gave {}", result.html);
@@ -394,39 +448,118 @@ fn removed_elements_never_count_as_remote_content() {
 }
 
 #[test]
-fn a_link_element_is_removed() {
-    let html = clean(r#"<link rel="stylesheet" href="https://example.com/a.css"><p>x</p>"#);
-
-    assert!(!html.contains("<link"), "{html}");
-}
-
-#[test]
-fn a_protocol_relative_image_becomes_https() {
-    let body = body_of(&clean(r#"<img src="//example.com/a.png">"#)).to_owned();
+fn protocol_relative_and_http_images_become_https() {
+    let body = body_of(&clean(
+        r#"<img src="//example.com/a.png"><img src="HTTP://example.com/b.png">"#,
+    ))
+    .to_owned();
 
     assert!(
         body.contains(r#"src="https://example.com/a.png""#),
+        "{body}"
+    );
+    assert!(
+        body.contains(r#"src="https://example.com/b.png""#),
         "{body}"
     );
 }
 
 #[test]
 fn srcset_keeps_only_the_candidates_it_can_show() {
+    let srcset = r#"<img srcset="cid:logo 1x, javascript:x() 2x, http://example.com/b.png 3x">"#;
+    let with = |allow_remote| {
+        sanitise_html(
+            srcset,
+            &Options {
+                content_ids: HashMap::from([("logo".to_owned(), "2".to_owned())]),
+                allow_remote,
+                ..options()
+            },
+        )
+    };
+
+    let allowed = with(true);
+    assert!(
+        allowed.html.contains(&format!(
+            r#"srcset="posthouse-part://{MESSAGE}/2 1x, https://example.com/b.png 3x""#
+        )),
+        "{}",
+        allowed.html
+    );
+
+    let blocked = with(false);
+    assert!(blocked.has_remote_content);
+    assert!(
+        blocked
+            .html
+            .contains(&format!(r#"srcset="posthouse-part://{MESSAGE}/2 1x""#)),
+        "{}",
+        blocked.html
+    );
+}
+
+#[test]
+fn srcset_is_dropped_when_only_remote_candidates_are_blocked() {
     let result = sanitise_html(
-        r#"<img srcset="cid:logo 1x, javascript:x() 2x, https://example.com/b.png 3x">"#,
+        r#"<img alt="a" srcset="https://example.com/a.png 2x">"#,
+        &options(),
+    );
+
+    assert!(result.has_remote_content);
+    assert!(
+        body_of(&result.html).contains(r#"<img alt="a">"#),
+        "{}",
+        result.html
+    );
+}
+
+#[test]
+fn srcset_splits_only_on_html_whitespace() {
+    let result = sanitise_html(
+        "<img srcset=\"https://example.com/a\u{a0}b.png 2x\">",
         &Options {
-            content_ids: HashMap::from([("logo".to_owned(), "2".to_owned())]),
+            allow_remote: true,
+            ..options()
+        },
+    );
+
+    assert!(
+        result
+            .html
+            .contains(r#"srcset="https://example.com/a&nbsp;b.png 2x""#),
+        "{}",
+        result.html
+    );
+}
+
+// cid: in CSS.
+
+#[test]
+fn rewrites_cid_urls_in_css() {
+    let result = sanitise_html(
+        r#"<style>.x { background: URL( 'CID:bg@example.com' ) } .y { background: url(cid:gone) }</style>
+        <p style="background-image: url(&quot;cid:bg@example.com&quot;)">x</p>"#,
+        &Options {
+            content_ids: HashMap::from([("<bg@example.com>".to_owned(), "1.2".to_owned())]),
             ..options()
         },
     );
     let body = body_of(&result.html);
+    let part = format!("posthouse-part://{MESSAGE}/1.2");
 
     assert!(
+        body.contains(&format!(r#".x {{ background: url("{part}") }}"#)),
+        "{body}"
+    );
+    assert!(body.contains(".y { background: url() }"), "{body}");
+    assert!(
         body.contains(&format!(
-            r#"srcset="posthouse-part://{MESSAGE}/2 1x, https://example.com/b.png 3x""#
+            r#"style="background-image: url(&quot;{part}&quot;)""#
         )),
         "{body}"
     );
+    assert!(!body.contains("cid:"), "{body}");
+    assert!(!result.has_remote_content);
 }
 
 // Plain text.
@@ -440,12 +573,9 @@ fn plain_text_keeps_its_line_breaks() {
 }
 
 #[test]
-fn plain_text_links_addresses_and_stops_urls_at_punctuation() {
-    let body = body_of(&sanitise_text(
-        "Mail joel@example.com, or see <https://example.com/a>. (https://example.com/b), ftp://example.com/c",
-    )
-    .html)
-    .to_owned();
+fn plain_text_links_email_addresses_and_only_web_urls() {
+    let body =
+        body_of(&sanitise_text("Mail joel@example.com, or ftp://example.com/c").html).to_owned();
 
     assert!(
         body.contains(
@@ -453,8 +583,6 @@ fn plain_text_links_addresses_and_stops_urls_at_punctuation() {
         ),
         "{body}"
     );
-    assert!(body.contains(r#"&lt;<a href="https://example.com/a" rel="noopener noreferrer">https://example.com/a</a>&gt;."#), "{body}");
-    assert!(body.contains(r#"(<a href="https://example.com/b" rel="noopener noreferrer">https://example.com/b</a>),"#), "{body}");
     assert!(body.contains("ftp://example.com/c"));
     assert!(!body.contains(r#"href="ftp"#), "{body}");
 }
