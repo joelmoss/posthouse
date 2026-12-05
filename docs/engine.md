@@ -194,6 +194,11 @@ tests use.
   A token that really has expired gets a `401`, and the engine refreshes.
 - A refresh that gets no answer leaves the pair as it was, so the next try
   sends the same refresh token, as the spec's retry rule expects.
+- **A refresh times out after 15 seconds, not the usual 60, and with no
+  answer it is sent again at once.** The server may have used the token
+  even though its answer was lost, and it accepts that token again only
+  for 60 seconds. A later retry would revoke the Device, so both tries must
+  reach the server well inside that.
 
 ### The loop
 

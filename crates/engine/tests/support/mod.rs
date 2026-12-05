@@ -34,6 +34,8 @@ pub struct Seen {
     pub query: Vec<(String, String)>,
     pub app: Option<String>,
     pub bearer: Option<String>,
+    /// The request's own timeout, if it has one.
+    pub timeout: Option<Duration>,
     pub at: Instant,
 }
 
@@ -403,6 +405,7 @@ impl Transport for FakeServer {
                     query: request.query.clone(),
                     app: request.header("posthouse-app").map(str::to_owned),
                     bearer: bearer.clone(),
+                    timeout: request.timeout,
                     at: Instant::now(),
                 });
                 let gate = state
