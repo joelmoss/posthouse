@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
@@ -78,7 +78,7 @@ pub(crate) struct Bodies {
     working: AtomicBool,
     slots: Arc<Semaphore>,
     /// The engine is dropped or signed out: nothing more is written.
-    halted: AtomicBool,
+    halted: Arc<AtomicBool>,
     /// The folder has been checked for files no Message refers to.
     swept: AtomicBool,
 }
@@ -101,13 +101,25 @@ impl Bodies {
             paused: watch::Sender::new(false),
             working: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(PREFETCH_AT_ONCE)),
-            halted: AtomicBool::new(false),
+            halted: Arc::new(AtomicBool::new(false)),
             swept: AtomicBool::new(false),
         }
     }
 
     fn halted(&self) -> bool {
         self.halted.load(Ordering::SeqCst)
+    }
+
+    /// `Stopped` once halted: checked before every file is touched.
+    fn check_halted(&self) -> Result<(), Failure> {
+        if self.halted() {
+            return Err(Failure::Stopped);
+        }
+        Ok(())
+    }
+
+    fn partial_path(&self, hash: &str) -> PathBuf {
+        self.dir.join(format!("{hash}{PARTIAL}"))
     }
 
     /// Stops for good: the engine is dropped or signing out. Downloads on
@@ -133,7 +145,7 @@ impl Bodies {
     /// it isn't cached.
     pub(crate) async fn body(
         self: &Arc<Self>,
-        store: &Arc<Store>,
+        store: Arc<Store>,
         message_id: Uuid,
         allow_remote: bool,
     ) -> Result<Body, EngineError> {
@@ -143,16 +155,21 @@ impl Bodies {
             .map_err(|_| EngineError::bug("rendering a body panicked"))
     }
 
-    /// One part of the Message, from its cached raw message. Only the
-    /// Message named is read, so a `posthouse-part:` URL can't reach
-    /// another Message's parts.
+    /// One part of the Message, from its cached raw message; `NotFound`
+    /// if it isn't cached, since `body()` caches it. Only the Message named
+    /// is read, so a `posthouse-part:` URL can't reach another Message's
+    /// parts, nor start a download.
     pub(crate) async fn part(
-        self: &Arc<Self>,
+        &self,
         store: &Arc<Store>,
         message_id: Uuid,
         part: String,
     ) -> Result<Part, EngineError> {
-        let raw = self.raw(store, message_id).await?;
+        let source = self.source(store, message_id).await?;
+        let raw = self
+            .cached(store, &source.hash)
+            .await?
+            .ok_or(EngineError::NotFound)?;
         let decoded = tokio::task::spawn_blocking(move || posthouse_mime::decode_part(&raw, &part))
             .await
             .map_err(|_| EngineError::bug("decoding a part panicked"))?
@@ -164,30 +181,44 @@ impl Bodies {
         })
     }
 
-    /// The Message's raw message, from its file, downloading it first if it
-    /// isn't cached. The download goes ahead of any prefetch waiting.
-    async fn raw(
-        self: &Arc<Self>,
+    /// Where the Message's raw message comes from.
+    async fn source(
+        &self,
         store: &Arc<Store>,
         message_id: Uuid,
-    ) -> Result<Vec<u8>, EngineError> {
+    ) -> Result<BodySource, EngineError> {
         let source = mailbox::read(store, move |s| s.body_source(message_id))
             .await?
             .ok_or(EngineError::NotFound)?;
         if !is_hash(&source.hash) {
             return Err(EngineError::bug("a Message's raw hash isn't a SHA-256"));
         }
-        if let Some(raw) = self.cached(store, &source.hash).await? {
+        Ok(source)
+    }
+
+    /// The Message's raw message, from its file, downloading it first if it
+    /// isn't cached. The download goes ahead of any prefetch waiting. The
+    /// store isn't held while it downloads, so sign-out can close it.
+    async fn raw(
+        self: &Arc<Self>,
+        store: Arc<Store>,
+        message_id: Uuid,
+    ) -> Result<Vec<u8>, EngineError> {
+        let source = self.source(&store, message_id).await?;
+        if let Some(raw) = self.cached(&store, &source.hash).await? {
             return Ok(raw);
         }
         lock(&self.queue).retain(|queued| queued.hash != source.hash);
         let hash = source.hash.clone();
-        let outcome = self.download(store, source).await;
+        let download = self.download(&store, source);
+        let store = Arc::downgrade(&store);
+        let outcome = download.await;
         if self.halted() {
             return Err(EngineError::SignedOut);
         }
         outcome?;
-        self.cached(store, &hash)
+        let store = store.upgrade().ok_or(EngineError::SignedOut)?;
+        self.cached(&store, &hash)
             .await?
             .ok_or_else(|| EngineError::bug("a downloaded raw message went missing"))
     }
@@ -216,14 +247,14 @@ impl Bodies {
 
     /// Downloads the raw message, or joins its download if one is on its
     /// way. The download runs as its own task, so it finishes even if its
-    /// callers stop waiting.
+    /// callers stop waiting. It holds the store only to record the file.
     fn download(self: &Arc<Self>, store: &Arc<Store>, source: BodySource) -> Download {
         let mut in_flight = lock(&self.in_flight);
         if let Some(download) = in_flight.get(&source.hash) {
             return download.clone();
         }
         let bodies = Arc::clone(self);
-        let store = Arc::clone(store);
+        let store = Arc::downgrade(store);
         let hash = source.hash.clone();
         // The task removes itself once done. It can't before it is added:
         // it needs the lock this holds.
@@ -248,11 +279,12 @@ impl Bodies {
     /// Downloads the raw message to its partial file, checking its hash as
     /// it writes, and renames it once the hash matches. A partial file left
     /// by a download cut off is resumed with `Range`. Bytes that don't match
-    /// the hash are deleted.
-    async fn fetch(&self, store: &Arc<Store>, source: &BodySource) -> Result<(), Failure> {
+    /// the hash are deleted. Once halted, it touches no file: a new engine
+    /// may be writing the same ones.
+    async fn fetch(&self, store: &Weak<Store>, source: &BodySource) -> Result<(), Failure> {
         let hash = &source.hash;
         let path = self.dir.join(hash);
-        let partial = self.dir.join(format!("{hash}{PARTIAL}"));
+        let partial = self.partial_path(hash);
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             // Renamed, so checked, but not yet recorded.
             return self.record(store, hash).await;
@@ -273,16 +305,19 @@ impl Bodies {
             if hex(&hasher.clone().finalize()) == *hash {
                 return self.finish(store, hash).await;
             }
-            remove(&partial).await;
+            self.remove(&partial).await?;
             hasher = Sha256::new();
             have = 0;
         }
 
-        let answer = match self.session.raw(source.mailbox_id, hash, have).await {
+        let answer = self.session.raw(source.mailbox_id, hash, have).await;
+        // The answer may come long after a halt.
+        self.check_halted()?;
+        let answer = match answer {
             Ok(answer) => answer,
             Err(failure @ Failure::Bug(_)) if have > 0 => {
                 // Such as a `416`: the partial file can't be resumed.
-                remove(&partial).await;
+                self.remove(&partial).await?;
                 return Err(failure);
             }
             Err(failure) => return Err(failure),
@@ -291,6 +326,7 @@ impl Bodies {
             && answer
                 .header("content-range")
                 .is_some_and(|range| range.trim().starts_with(&format!("bytes {have}-")));
+        self.check_halted()?;
         let mut file = match answer.status {
             206 if resumed => tokio::fs::OpenOptions::new()
                 .append(true)
@@ -305,7 +341,7 @@ impl Bodies {
             }
             status => {
                 // A range that isn't the one asked for: start again next time.
-                remove(&partial).await;
+                self.remove(&partial).await?;
                 return Err(Failure::Bug(format!("a raw download answered {status}")));
             }
         };
@@ -328,11 +364,11 @@ impl Bodies {
                 .await
                 .map_err(|e| self.io_failure(e))?;
         }
-        file.sync_all().await.map_err(|e| self.io_failure(e))?;
-        drop(file);
+        self.check_halted()?;
+        settle(file).await.map_err(|e| self.io_failure(e))?;
 
         if hex(&hasher.finalize()) != *hash {
-            remove(&partial).await;
+            self.remove(&partial).await?;
             tracing::warn!(mailbox_id = %source.mailbox_id, "a raw message didn't match its hash");
             return Err(Failure::Bug("the raw message didn't match its hash".into()));
         }
@@ -340,23 +376,46 @@ impl Bodies {
     }
 
     /// Renames a checked partial file to its hash, and records it.
-    async fn finish(&self, store: &Arc<Store>, hash: &str) -> Result<(), Failure> {
-        if self.halted() {
-            return Err(Failure::Stopped);
-        }
-        let partial = self.dir.join(format!("{hash}{PARTIAL}"));
-        tokio::fs::rename(&partial, self.dir.join(hash))
+    async fn finish(&self, store: &Weak<Store>, hash: &str) -> Result<(), Failure> {
+        self.check_halted()?;
+        tokio::fs::rename(self.partial_path(hash), self.dir.join(hash))
             .await
             .map_err(|e| self.io_failure(e))?;
         self.record(store, hash).await
     }
 
-    async fn record(&self, store: &Arc<Store>, hash: &str) -> Result<(), Failure> {
-        if self.halted() {
+    /// Records the hash as cached, unless halted, which is checked again in
+    /// the write itself.
+    async fn record(&self, store: &Weak<Store>, hash: &str) -> Result<(), Failure> {
+        self.check_halted()?;
+        let store = store.upgrade().ok_or(Failure::Stopped)?;
+        let halted = Arc::clone(&self.halted);
+        let hash = hash.to_owned();
+        let written = tokio::task::spawn_blocking(move || {
+            store.write(move |w| {
+                if halted.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                w.put_body(&hash).map(|()| true)
+            })
+        })
+        .await
+        .map_err(|_| Failure::Bug("the store's write panicked".into()))?
+        .map_err(|e| Failure::Bug(format!("store: {e}")))?;
+        if !written {
             return Err(Failure::Stopped);
         }
-        let hash = hash.to_owned();
-        mailbox::write(store, move |w| w.put_body(&hash)).await?;
+        Ok(())
+    }
+
+    /// Deletes a file, if it is there; once halted, it touches nothing.
+    async fn remove(&self, path: &std::path::Path) -> Result<(), Failure> {
+        self.check_halted()?;
+        if let Err(e) = tokio::fs::remove_file(path).await
+            && e.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(error = ?e.kind(), "couldn't delete a body's file");
+        }
         Ok(())
     }
 
@@ -385,9 +444,10 @@ impl Bodies {
     }
 
     /// Deletes each cached raw message no Message refers to, after a Resync
-    /// or a Mailbox's removal. The first time, it also checks every file in
-    /// the folder, for those a crash or an older store left. A partial file
-    /// a download is writing is never deleted.
+    /// or a Mailbox's removal, and each partial file no Message refers to,
+    /// such as one cut off whose Message was then deleted. The first time,
+    /// it checks every file in the folder, for those a crash or an older
+    /// store left. A partial file a download is writing is never deleted.
     async fn collect_garbage(&self, store: &Arc<Store>) -> Result<(), Failure> {
         let writing = Arc::clone(store);
         let removed =
@@ -395,18 +455,22 @@ impl Bodies {
                 .await
                 .map_err(|_| Failure::Bug("the store's write panicked".into()))?
                 .map_err(|e| Failure::Bug(format!("store: {e}")))?;
+        let mut outcome = Ok(());
         for hash in removed {
-            self.delete_files(&hash).await;
+            outcome = outcome.and(self.delete_files(&hash).await);
         }
-        if !self.swept.swap(true, Ordering::SeqCst) {
-            self.sweep(store).await?;
+        let everything = !self.swept.swap(true, Ordering::SeqCst);
+        match outcome.and(self.sweep(store, everything).await) {
+            // Halted part-way: nothing to report.
+            Err(Failure::Stopped) => Ok(()),
+            outcome => outcome,
         }
-        Ok(())
     }
 
-    /// Checks every file in the folder: one no Message refers to is
-    /// deleted, and a complete one the store doesn't list is recorded.
-    async fn sweep(&self, store: &Arc<Store>) -> Result<(), Failure> {
+    /// Checks the partial files in the folder, or with `everything` every
+    /// file: one no Message refers to is deleted, and a complete one the
+    /// store doesn't list is recorded.
+    async fn sweep(&self, store: &Arc<Store>, everything: bool) -> Result<(), Failure> {
         let mut entries = match tokio::fs::read_dir(&self.dir).await {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -418,17 +482,18 @@ impl Bodies {
                 Some(hash) => (hash.to_owned(), false),
                 None => (name.clone(), true),
             };
-            if !is_hash(&hash) || lock(&self.in_flight).contains_key(&hash) {
+            if (complete && !everything)
+                || !is_hash(&hash)
+                || lock(&self.in_flight).contains_key(&hash)
+            {
                 continue;
             }
             let wanted = hash.clone();
-            if self.halted() {
-                return Ok(());
-            }
+            self.check_halted()?;
             if !mailbox::read(store, move |s| s.refers_to_body(&wanted)).await? {
-                remove(&entry.path()).await;
+                self.remove(&entry.path()).await?;
             } else if complete {
-                self.record(store, &hash).await?;
+                self.record(&Arc::downgrade(store), &hash).await?;
             }
         }
         Ok(())
@@ -436,14 +501,12 @@ impl Bodies {
 
     /// Deletes a hash's file, and its partial file unless a download is
     /// writing it.
-    async fn delete_files(&self, hash: &str) {
-        if self.halted() {
-            return;
-        }
-        remove(&self.dir.join(hash)).await;
+    async fn delete_files(&self, hash: &str) -> Result<(), Failure> {
+        self.remove(&self.dir.join(hash)).await?;
         if !lock(&self.in_flight).contains_key(hash) {
-            remove(&self.dir.join(format!("{hash}{PARTIAL}"))).await;
+            self.remove(&self.partial_path(hash)).await?;
         }
+        Ok(())
     }
 
     /// Queues the bodies of Messages received in the window, newest first,
@@ -578,13 +641,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Deletes a file, if it is there.
-async fn remove(path: &std::path::Path) {
-    if let Err(e) = tokio::fs::remove_file(path).await
-        && e.kind() != ErrorKind::NotFound
-    {
-        tracing::warn!(error = ?e.kind(), "couldn't delete a body's file");
-    }
+/// Writes out what the file still buffers, then syncs it. Tokio's
+/// `sync_all` can succeed while an earlier buffered write failed, so the
+/// flush's own result is what says every byte landed.
+async fn settle(mut file: tokio::fs::File) -> std::io::Result<()> {
+    file.flush().await?;
+    file.sync_all().await
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -601,5 +663,22 @@ mod tests {
         assert!(!is_hash(&"0A".repeat(32)));
         assert!(!is_hash(&"0a".repeat(31)));
         assert!(!is_hash(&format!("../{}", "a".repeat(61))));
+    }
+
+    /// A write tokio buffered, then failed: `sync_all` alone says nothing.
+    #[tokio::test]
+    async fn settling_a_file_reports_a_buffered_write_that_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("read-only");
+        std::fs::write(&path, b"").unwrap();
+        let open = || tokio::fs::File::open(&path);
+
+        let mut unsettled = open().await.unwrap();
+        unsettled.write_all(b"lost").await.unwrap();
+        assert!(unsettled.sync_all().await.is_ok());
+
+        let mut file = open().await.unwrap();
+        file.write_all(b"lost").await.unwrap();
+        assert!(settle(file).await.is_err());
     }
 }

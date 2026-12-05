@@ -98,14 +98,6 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Forgets that the raw message with this hash is cached.
-    pub fn remove_body(&self, hash: &str) -> Result<()> {
-        self.tx
-            .prepare_cached("DELETE FROM bodies WHERE hash = ?1")?
-            .execute([hash])?;
-        Ok(())
-    }
-
     /// Forgets every cached raw message no Message refers to, and returns
     /// their hashes, so their files can be deleted.
     pub fn remove_unreferenced_bodies(&self) -> Result<Vec<String>> {

@@ -325,11 +325,13 @@ device by content hash. The code is `crates/engine/src/bodies.rs` and
   it has no HTML.
 - `part(message_id, part)` returns a `Part`: one MIME part, such as `1.2`,
   decoded, with its `content_type` and `charset`. It is the engine's side of
-  the web view's `posthouse-part:` scheme. It reads only the raw message of
-  the Message named, so a URL can't reach another Message's parts.
-- Both fail with `NotFound` for an unknown Message or part, and with
-  `Offline` when the raw message isn't cached and the server can't be
-  reached. A cached body needs no network.
+  the web view's `posthouse-part:` scheme. It reads only the cached raw
+  message of the Message named, so a URL can't reach another Message's
+  parts or start a download. The app calls `body()` first, which caches it.
+- Both fail with `NotFound` for an unknown Message or part. `part()` also
+  fails with `NotFound` when the raw message isn't cached. `body()` fails
+  with `Offline` when it isn't cached and the server can't be reached. A
+  cached body needs no network.
 - A Message ID names one Message. The store keys Messages by Mailbox and
   ID, so if two Mailboxes held the same ID, the first by Mailbox ID is used.
 
@@ -348,7 +350,14 @@ number. The engine passes that map to the sanitiser as `content_ids`, so
   and `body()` fails with `Bug`; the next call downloads again. A cut-off
   download never looks complete.
 - A download cut off keeps its `.part` file. The next one asks for the rest
-  with `Range` and `If-Range`, and appends a `206`. A `200` starts again.
+  with `Range` and `If-Range`, and appends a `206`. A `200` starts the file
+  again from the first byte.
+- The file is flushed and synced before its rename, and a write that failed
+  fails the download.
+- Once the engine is dropped or signed out, a download touches no file: it
+  creates, writes, renames and deletes nothing, and records nothing. A new
+  engine may be using the same folder. A download holds the store only to
+  record its file, so sign-out closes the store before deleting it.
 - Two calls for the same hash share one download. It runs as its own task,
   so it finishes even if its callers stop waiting.
 - A file the store lists but which is missing is downloaded again.
@@ -373,15 +382,16 @@ number. The engine passes that map to the sanitiser as `content_ids`, so
 
 **Deleting.** After each pass in which every Mailbox synced, files no
 Message in the store refers to are deleted. That covers a Resync, a
-Mailbox's removal and a deletion. The first such pass after opening also
-checks every file in the folder, for those a crash or an older store left.
-The `.part` file of a download on its way is never deleted, and that of a
-Message still in the store is kept to resume. Sign-out deletes the whole
-data directory.
+Mailbox's removal and a deletion. Each such pass also deletes the `.part`
+files no Message refers to, such as one cut off whose Message was then
+deleted. The first such pass after opening checks every file in the folder,
+for those a crash or an older store left. The `.part` file of a download on
+its way is never deleted, and that of a Message still in the store is kept
+to resume. Sign-out deletes the whole data directory.
 
-**Testing.** `crates/engine/tests/bodies.rs` runs against `FakeServer`,
-which serves raw messages with `Range`, can serve bytes that don't match,
-hold a download, cut one off, or go offline.
+**Testing.** `crates/engine/tests/bodies.rs` and `tests/body_files.rs` run
+against `FakeServer`, which serves raw messages with `Range`, can serve
+bytes that don't match, hold a download, cut one off, or go offline.
 
 ## The sanitiser
 
