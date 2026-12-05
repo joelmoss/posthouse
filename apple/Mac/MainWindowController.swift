@@ -19,9 +19,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         sidebar.maximumThickness = 320
         sidebar.canCollapse = true
 
-        // The Thread list (#71) and the reader (#73) fill these.
+        // The reader (#73) fills the last pane.
         let list = NSSplitViewItem(
-            contentListWithViewController: EmptyPaneViewController(text: nil))
+            contentListWithViewController: ThreadListViewController(session: session))
         list.minimumThickness = 280
         let reader = NSSplitViewItem(
             viewController: EmptyPaneViewController(text: "No Thread Selected"))

@@ -96,6 +96,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
+    // MARK: - Syncing
+
+    @objc func syncNow(_ sender: Any?) {
+        session.engine?.syncNow()
+    }
+
     // MARK: - Signing out
 
     @objc func signOut(_ sender: Any?) {
@@ -136,6 +142,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(signOut(_:)) {
             return session.state == .signedIn && !session.isSigningOut
+        }
+        if menuItem.action == #selector(syncNow(_:)) {
+            return session.engine != nil && !session.isSigningOut
         }
         return true
     }

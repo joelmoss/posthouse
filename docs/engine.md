@@ -91,7 +91,8 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
 ### Reading
 
 - `mailboxes()`, `synced_version(mailbox)` and `labels(mailbox)` read what is
-  stored.
+  stored. The bridge gives the apps `first_sync_done(mailbox)` in place of
+  the version, so a View can say it is still getting the Mailbox's mail.
 - A `View` is one Label of one Mailbox. `row_count(view)` and
   `rows(view, offset, limit)` return the Threads in which any Message carries
   that Label. They are sorted by the newest `received_at` among the Messages

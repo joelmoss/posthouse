@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 
 /// Whether the app is signed in, and the engine it runs while it is.
@@ -53,6 +54,9 @@ public final class Session {
 
     public private(set) var state: State = .signedOut(nil)
     public private(set) var status: SyncStatus = .idle
+    /// The Views the engine last said changed. Each change is numbered, so
+    /// the same Views changing again is still a change.
+    public private(set) var viewsChange = ViewsChange(serial: 0, views: [])
     /// The running engine, while signed in.
     public private(set) var engine: Engine?
     /// A sign-out is on its way, so another can't start.
@@ -62,6 +66,9 @@ public final class Session {
     @ObservationIgnored private let keychain: TokenKeychain
     @ObservationIgnored let report: @Sendable (LogLevel, String) -> Void
     @ObservationIgnored private let openEngine: OpenEngine
+    /// Watches the network while the engine runs.
+    @ObservationIgnored private var network: NWPathMonitor?
+    @ObservationIgnored private var networkWasUp: Bool?
 
     public init(
         settings: Settings,
@@ -171,6 +178,7 @@ public final class Session {
         // Until the engine says otherwise: nothing has synced yet.
         status = .syncing
         listen(to: events, from: engine)
+        watchNetwork(for: engine)
         engine.start()
         state = .signedIn
     }
@@ -188,10 +196,30 @@ public final class Session {
         }
     }
 
+    /// When the network comes back, the engine syncs at once, rather than
+    /// after its backoff, which can be up to 5 minutes.
+    private func watchNetwork(for engine: Engine) {
+        network?.cancel()
+        networkWasUp = nil
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let isUp = path.status == .satisfied
+            Task { @MainActor in
+                guard let self, self.engine === engine else { return }
+                if isUp && self.networkWasUp == false {
+                    engine.networkChanged()
+                }
+                self.networkWasUp = isUp
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "email.posthouse.network"))
+        network = monitor
+    }
+
     private func handle(_ event: EngineEvent) {
         switch event {
-        case .viewsChanged:
-            break
+        case .viewsChanged(let views):
+            viewsChange = ViewsChange(serial: viewsChange.serial + 1, views: views)
         case .status(let status):
             self.status = status
         case .signedOut(let reason):
@@ -203,10 +231,19 @@ public final class Session {
                 report(.error, String(describing: error))
             }
             engine = nil
+            network?.cancel()
+            network = nil
             status = .idle
             state = .signedOut(reason == .deviceRevoked ? .deviceRevoked : nil)
         }
     }
+}
+
+/// Views whose rows changed: new rows, or rows that changed or went.
+public struct ViewsChange: Equatable, Sendable {
+    /// One more than the change before.
+    public var serial: Int
+    public var views: [MailView]
 }
 
 /// Why the app is back at sign-in, for the one line it shows there.
