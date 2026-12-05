@@ -105,6 +105,28 @@ import Testing
     #expect(try keychain.read() == aPair())
 }
 
+@MainActor
+@Test func aStoreThatWontOpenIsDeletedAndOpenedAfresh() throws {
+    let dataDirectory = FileManager.default.temporaryDirectory
+        .appending(path: "posthouse-session-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+    let leftover = dataDirectory.appending(path: "store.sqlite")
+    try Data("not a database".utf8).write(to: leftover)
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    engines.failures = 1
+    let reports = Reports()
+    let session = aSession(
+        keychain: keychain, engines: engines, reports: reports, dataDirectory: dataDirectory)
+
+    try session.signIn(with: aPair())
+
+    #expect(session.state == .signedIn)
+    #expect(!FileManager.default.fileExists(atPath: leftover.path))
+    #expect(reports.entries.count == 1)
+}
+
 // MARK: - Fakes
 
 /// Lets the session's event loop run until `condition` holds, or fails
@@ -135,11 +157,12 @@ private func aPair(refresh: String = "secret-refresh-1") -> TokenPair {
 private func aSession(
     keychain: TokenKeychain,
     engines: FakeEngines,
-    reports: Reports = Reports()
+    reports: Reports = Reports(),
+    dataDirectory: URL = URL(fileURLWithPath: "/nonexistent/Engine")
 ) -> Session {
     Session(
         settings: Session.Settings(
-            dataDirectory: URL(fileURLWithPath: "/nonexistent/Engine"),
+            dataDirectory: dataDirectory,
             serverURL: "https://posthouse.invalid",
             app: AppVersion(platform: .mac, version: "0.1.0", build: "1")
         ),
@@ -175,10 +198,16 @@ final class FakeEngines: @unchecked Sendable {
     private(set) var opened: Opened?
     /// Runs as the engine opens, before it returns.
     var onOpen: () -> Void = {}
+    /// How many opens fail, as a store that won't open does, before one works.
+    var failures = 0
 
     var open: Session.OpenEngine {
         { config, tokens, saveTokens, _ in
             self.onOpen()
+            if self.failures > 0 {
+                self.failures -= 1
+                throw EngineError.Bug(reason: "the store won't open")
+            }
             let engine = FakeEngine()
             let (events, continuation) = AsyncStream.makeStream(of: EngineEvent.self)
             self.opened = Opened(

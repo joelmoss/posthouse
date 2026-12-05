@@ -137,7 +137,7 @@ public struct SignInView: View {
 
     private func signInWithPasskey() async {
         await run(.passkey) {
-            let auth = try Auth(serverUrl: session.settings.serverURL, app: session.settings.app)
+            let auth = try session.makeAuth()
             let options = try await auth.passkeyBegin()
             guard let challenge = Data(base64URLEncoded: options.challenge) else {
                 throw EngineError.Bug(reason: "the passkey challenge wasn't base64url")
@@ -153,12 +153,20 @@ public struct SignInView: View {
             guard case .passkeyAssertion(let credential) = result else {
                 throw EngineError.Bug(reason: "the passkey sheet answered with something else")
             }
+            // The SDK doesn't promise these, so a missing one fails the
+            // sign-in rather than the app.
+            guard let authenticatorData = credential.rawAuthenticatorData,
+                let signature = credential.signature,
+                let userID = credential.userID
+            else {
+                throw EngineError.Bug(reason: "the passkey sheet's answer was missing a field")
+            }
             let assertion = Assertion(
                 id: credential.credentialID.base64URLEncodedString(),
                 clientDataJson: credential.rawClientDataJSON.base64URLEncodedString(),
-                authenticatorData: credential.rawAuthenticatorData.base64URLEncodedString(),
-                signature: credential.signature.base64URLEncodedString(),
-                userHandle: credential.userID.base64URLEncodedString()
+                authenticatorData: authenticatorData.base64URLEncodedString(),
+                signature: signature.base64URLEncodedString(),
+                userHandle: userID.base64URLEncodedString()
             )
             return try await auth.passkeyFinish(assertion: assertion, device: device)
         }
@@ -167,7 +175,7 @@ public struct SignInView: View {
     private func signInWithPassword() async {
         guard canUsePassword, working == nil else { return }
         await run(.password) {
-            let auth = try Auth(serverUrl: session.settings.serverURL, app: session.settings.app)
+            let auth = try session.makeAuth()
             return try await auth.signInPassword(
                 signInAddress: address.trimmingCharacters(in: .whitespaces),
                 password: password,
@@ -211,7 +219,11 @@ public struct SignInView: View {
         case EngineError.Offline:
             return "Posthouse can’t be reached. Check your connection and try again."
         case EngineError.TryLater(let retryAt):
-            let time = retryAt.formatted(date: .omitted, time: .shortened)
+            // A wait past midnight names the day, so it isn't read as today.
+            let time =
+                Calendar.current.isDateInToday(retryAt)
+                ? retryAt.formatted(date: .omitted, time: .shortened)
+                : retryAt.formatted(date: .abbreviated, time: .shortened)
             return "Too many tries. Try again at \(time)."
         case EngineError.UpgradeRequired:
             return "This version of Posthouse is too old to sign in. Update it, then try again."

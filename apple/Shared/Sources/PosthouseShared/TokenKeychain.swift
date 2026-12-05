@@ -15,16 +15,24 @@ import Security
 /// misconfigured, so the app reports a `TokenKeychainError` as an error.
 public struct TokenKeychain: Sendable {
     let accessGroup: String
+    /// Names the item: one per server, so builds that use different servers
+    /// never share a sign-in.
+    let account: String
     let items: any SecItems
 
-    /// `accessGroup` is the full group, team prefix included, as the app's
-    /// `keychain-access-groups` entitlement lists it.
-    public init(accessGroup: String) {
-        self.init(accessGroup: accessGroup, items: SystemSecItems())
+    /// The pair for `serverURL`. `accessGroup` is the full group, team prefix
+    /// included, as the app's `keychain-access-groups` entitlement lists it.
+    public init(accessGroup: String, serverURL: String) {
+        self.init(
+            accessGroup: accessGroup,
+            account: "token-pair \(Posthouse.host(of: serverURL))",
+            items: SystemSecItems()
+        )
     }
 
-    init(accessGroup: String, items: any SecItems) {
+    init(accessGroup: String, account: String = "token-pair", items: any SecItems) {
         self.accessGroup = accessGroup
+        self.account = account
         self.items = items
     }
 
@@ -91,7 +99,7 @@ public struct TokenKeychain: Sendable {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "email.posthouse.tokens",
-            kSecAttrAccount as String: "token-pair",
+            kSecAttrAccount as String: account,
             kSecAttrAccessGroup as String: accessGroup,
             kSecUseDataProtectionKeychain as String: true,
         ]

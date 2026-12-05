@@ -1,3 +1,5 @@
+import Foundation
+
 /// Facts about the product shared by every Apple app.
 public enum Posthouse {
     public static let name = "Posthouse"
@@ -6,4 +8,10 @@ public enum Posthouse {
     /// Mac app, the iPhone app and its notification extension (ADR 0023).
     /// The apps' `keychain-access-groups` entitlements list it.
     public static let keychainAccessGroup = "B898J443L9.email.posthouse.shared"
+
+    /// The host a server URL names, such as `posthouse.email`, which keeps
+    /// each server's sign-in and mail apart on one device.
+    static func host(of serverURL: String) -> String {
+        URL(string: serverURL)?.host() ?? serverURL
+    }
 }

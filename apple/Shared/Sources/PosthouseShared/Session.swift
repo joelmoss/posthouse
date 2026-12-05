@@ -22,6 +22,19 @@ public final class Session {
             self.serverURL = serverURL
             self.app = app
         }
+
+        /// One server's settings, with its engine in its own folder under
+        /// `applicationSupport/Engine`, so builds that use different servers
+        /// never share mail.
+        public init(serverURL: String, app: AppVersion, applicationSupport: URL) {
+            self.init(
+                dataDirectory: applicationSupport
+                    .appending(path: "Engine", directoryHint: .isDirectory)
+                    .appending(path: Posthouse.host(of: serverURL), directoryHint: .isDirectory),
+                serverURL: serverURL,
+                app: app
+            )
+        }
     }
 
     public enum State: Equatable, Sendable {
@@ -42,6 +55,8 @@ public final class Session {
     public private(set) var status: SyncStatus = .idle
     /// The running engine, while signed in.
     public private(set) var engine: Engine?
+    /// A sign-out is on its way, so another can't start.
+    public private(set) var isSigningOut = false
 
     @ObservationIgnored public let settings: Settings
     @ObservationIgnored private let keychain: TokenKeychain
@@ -98,7 +113,9 @@ public final class Session {
     /// Throws `Offline` when the server can't be reached, keeping everything,
     /// so the person can try again.
     public func signOut() async throws {
-        guard let engine else { return }
+        guard let engine, !isSigningOut else { return }
+        isSigningOut = true
+        defer { isSigningOut = false }
         do {
             try await engine.signOut()
         } catch let error as EngineError {
@@ -107,6 +124,11 @@ public final class Session {
             }
             throw error
         }
+    }
+
+    /// An `Auth` for this session's server, to sign in with.
+    public func makeAuth() throws -> Auth {
+        try Auth(serverUrl: settings.serverURL, app: settings.app)
     }
 
     private func open(with tokens: TokenPair) {
@@ -127,16 +149,30 @@ public final class Session {
                 throw error
             }
         }
+        let opened: (Engine, AsyncStream<EngineEvent>)
         do {
-            let (engine, events) = try openEngine(config, tokens, saveTokens, report)
-            self.engine = engine
-            listen(to: events, from: engine)
-            engine.start()
-            state = .signedIn
+            opened = try openEngine(config, tokens, saveTokens, report)
         } catch {
-            report(.error, "couldn't open the engine: \(error)")
-            state = .signedOut(.engineFailed)
+            // The folder is only a copy of what the server holds, so a store
+            // that won't open is deleted and the engine starts afresh once.
+            // Otherwise every launch and sign-in would fail the same way.
+            report(.error, "couldn't open the engine, so its data is deleted: \(error)")
+            try? FileManager.default.removeItem(at: settings.dataDirectory)
+            do {
+                opened = try openEngine(config, tokens, saveTokens, report)
+            } catch {
+                report(.error, "couldn't open the engine on fresh data: \(error)")
+                state = .signedOut(.engineFailed)
+                return
+            }
         }
+        let (engine, events) = opened
+        self.engine = engine
+        // Until the engine says otherwise: nothing has synced yet.
+        status = .syncing
+        listen(to: events, from: engine)
+        engine.start()
+        state = .signedIn
     }
 
     /// Hears the engine until it signs out. The loop holds the engine, so it

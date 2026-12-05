@@ -27,13 +27,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     override init() {
+        // Each server has its own sign-in and engine folder, so Debug builds,
+        // which use the local server, never share them with Release builds.
         session = Session(
             settings: Session.Settings(
-                dataDirectory: Self.engineDirectory,
                 serverURL: Self.serverURL,
-                app: Self.appVersion
+                app: Self.appVersion,
+                applicationSupport: URL.applicationSupportDirectory
             ),
-            keychain: TokenKeychain(accessGroup: Posthouse.keychainAccessGroup),
+            keychain: TokenKeychain(
+                accessGroup: Posthouse.keychainAccessGroup, serverURL: Self.serverURL),
             report: { level, message in Self.report(level, message) }
         )
         super.init()
@@ -113,15 +116,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func confirmSignOut() async {
         do {
             try await session.signOut()
+        } catch EngineError.SignedOut {
+            // Already signed out, as when the Device was revoked meanwhile:
+            // the app is returning to sign-in on its own.
         } catch {
             guard let window = mainWindow?.window else { return }
             let alert = NSAlert()
+            alert.messageText = "Posthouse couldn’t sign out"
             if case EngineError.Offline = error {
-                alert.messageText = "Posthouse couldn’t sign out"
                 alert.informativeText =
                     "The server can’t be reached. Try again once this Mac is online."
             } else {
-                alert.messageText = "Posthouse couldn’t sign out"
                 alert.informativeText = "Something went wrong. Try again."
             }
             await alert.beginSheetModal(for: window)
@@ -130,18 +135,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(signOut(_:)) {
-            return session.state == .signedIn
+            return session.state == .signedIn && !session.isSigningOut
         }
         return true
     }
 
     // MARK: - Facts about this app and Mac
-
-    /// The container's `Application Support/Engine`: the app is sandboxed, so
-    /// Application Support is inside its container.
-    private static var engineDirectory: URL {
-        URL.applicationSupportDirectory.appending(path: "Engine", directoryHint: .isDirectory)
-    }
 
     private static var serverURL: String {
         #if DEBUG

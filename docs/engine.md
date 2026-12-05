@@ -696,15 +696,27 @@ for await event in events {
 }
 ```
 
-`Session` in `PosthouseShared` does steps 1 to 4 and 6 for both apps, after
-`Auth` has signed in. At launch `restore()` reads the pair and opens the
-engine, or leaves the app signed out. `signIn(with:)` keeps a new pair,
-then opens the engine. It saves each refreshed pair, reporting a failed
-save as an error. On `signedOut` it deletes the pair and returns to
-sign-in, with a line saying why when the Device was revoked. The app shows
-its `state` and `status`, and reads through its `engine`. The shared
-`SignInView` is the sign-in screen: a passkey first, then a Sign-in
-address and password.
+`SignInView` in `PosthouseShared` does step 1 for both apps: a passkey
+first, then a Sign-in address and password. `Session` does the rest but
+reading:
+
+- **Launch.** `restore()` reads the pair and opens and starts the engine,
+  or leaves the app signed out.
+- **Sign-in.** `signIn(with:)` keeps the new pair, then opens the engine.
+- **Open.** A store that won't open is deleted and opened afresh once,
+  since it only copies what the server holds.
+- **Tokens.** It saves each refreshed pair, and reports a failed save as an
+  error.
+- **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`
+  it deletes the pair and returns to sign-in.
+- **What it shows.** `state` is signed in or signed out, with one line
+  when the Device was revoked, the Keychain failed or the store couldn't
+  open. `status` starts at `syncing` until the engine reports. The app
+  reads through `engine`.
+- **One sign-in per server.** The Keychain item and the engine's folder,
+  `Application Support/Engine/<host>`, are named after the server's host,
+  so a Debug build on the local server never shares a sign-in or mail
+  with a Release build.
 
 ### The token Keychain
 
