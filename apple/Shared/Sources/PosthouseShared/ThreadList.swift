@@ -14,7 +14,8 @@ public final class ThreadList {
     public private(set) var primaryAddress: String?
     /// How many Threads the View holds.
     public private(set) var count = 0
-    /// The Mailbox's first sync hasn't finished, so the View isn't complete.
+    /// The Mailbox's first sync hasn't finished, so the View isn't complete,
+    /// or no Mailbox has arrived while the engine is still syncing.
     public private(set) var isGettingMail = true
     public private(set) var selectedThreadID: Uuid?
     /// Where the selected Thread is now, after the last reload.
@@ -57,34 +58,44 @@ public final class ThreadList {
         selectedThreadID = row?.threadId
     }
 
-    /// Where the Thread is in the View, looking first near `near`, where it
-    /// was, then at the top, where new mail lifts it, then everywhere.
-    public func index(of threadID: Uuid, near: Int) -> Int? {
-        guard count > 0 else { return nil }
-        let last = (count - 1) / pageSize
-        let nearPage = min(max(near, 0) / pageSize, last)
-        let likely = [nearPage, nearPage - 1, nearPage + 1, 0].filter { (0...last).contains($0) }
-        var searched = Set<Int>()
-        for page in likely + Array(0...last) where searched.insert(page).inserted {
-            // Only the likely pages are kept, so a long search doesn't fill
-            // memory with pages no one shows.
-            let rows = pages[page] ?? (likely.contains(page) ? load(page) : read(page))
-            if let offset = rows.firstIndex(where: { $0.threadId == threadID }) {
-                return page * pageSize + offset
-            }
+    /// Where the Thread is in the View, or nil once it has left it.
+    public func index(of threadID: Uuid) -> Int? {
+        guard let view else { return nil }
+        return engineRead { try $0.threadIndex(view: view, threadId: threadID) }
+            .flatMap { $0.map(Int.init) }
+    }
+
+    /// How many rows the Threads that were in view, from `firstIndex` down,
+    /// have moved by: the move most of them share, so one Thread lifted to
+    /// the top by a reply doesn't count. Nil when none of them is left.
+    public func shift(of visible: [Uuid], from firstIndex: Int) -> Int? {
+        var moves: [Int: Int] = [:]
+        var order: [Int] = []
+        for (offset, threadID) in visible.enumerated() {
+            guard let index = index(of: threadID) else { continue }
+            let move = index - (firstIndex + offset)
+            if moves[move] == nil { order.append(move) }
+            moves[move, default: 0] += 1
         }
-        return nil
+        // On a tie, the move of the Thread nearest the top wins.
+        var most: Int?
+        for move in order where most.map({ moves[move]! > moves[$0]! }) ?? true {
+            most = move
+        }
+        return most
     }
 
     /// Reads the View again, and finds the selected Thread in it.
     public func reload() {
+        let shown = view
         resolve()
         pages = [:]
         count = view.flatMap { view in engineRead { Int(try $0.rowCount(view: view)) } } ?? 0
-        if let selectedThreadID {
-            selectedIndex = index(of: selectedThreadID, near: selectedIndex ?? 0)
-            if selectedIndex == nil { self.selectedThreadID = nil }
+        if view != shown {
+            selectedThreadID = nil
         }
+        selectedIndex = selectedThreadID.flatMap(index(of:))
+        if selectedIndex == nil { selectedThreadID = nil }
         onReload?()
     }
 
@@ -125,40 +136,38 @@ public final class ThreadList {
     // MARK: - Reading
 
     /// Finds the first Mailbox's Inbox, and whether its first sync is done.
+    /// It looks each time, so a Mailbox or Label that is replaced is
+    /// followed.
     private func resolve() {
-        let mailboxes = engineRead { try $0.mailboxes() } ?? []
-        if let view, !mailboxes.contains(where: { $0.id == view.mailboxId }) {
-            self.view = nil
+        let mailbox = engineRead { try $0.mailboxes() }?.first
+        let inbox = mailbox.flatMap { mailbox in
+            engineRead { try $0.labels(mailboxId: mailbox.id) }?.first { $0.role == .inbox }
         }
-        if view == nil, let first = mailboxes.first,
-            let inbox = engineRead({ try $0.labels(mailboxId: first.id) })?
-                .first(where: { $0.role == .inbox })
-        {
-            view = MailView(mailboxId: first.id, labelId: inbox.id)
+        view = mailbox.flatMap { mailbox in
+            inbox.map { MailView(mailboxId: mailbox.id, labelId: $0.id) }
         }
-        let mailbox = mailboxes.first { $0.id == view?.mailboxId }
         primaryAddress = mailbox?.primaryAddress
-        isGettingMail =
-            mailbox.flatMap { mailbox in engineRead { try $0.firstSyncDone(mailboxId: mailbox.id) } }
-            != true
+        if let mailbox {
+            isGettingMail = engineRead { try $0.firstSyncDone(mailboxId: mailbox.id) } != true
+        } else {
+            // A pass that ends with no Mailbox means there is none to get.
+            isGettingMail = session.status != .idle
+        }
     }
 
     /// Reads the page and keeps it, dropping far pages once there are many.
     private func load(_ page: Int) -> [Row] {
-        let rows = read(page)
+        guard let view else { return [] }
+        let rows =
+            engineRead {
+                try $0.rows(
+                    view: view, offset: UInt32(page * pageSize), limit: UInt32(pageSize))
+            } ?? []
         if pages.count >= maxPages {
             pages = pages.filter { abs($0.key - page) <= 2 }
         }
         pages[page] = rows
         return rows
-    }
-
-    private func read(_ page: Int) -> [Row] {
-        guard let view else { return [] }
-        return engineRead {
-            try $0.rows(
-                view: view, offset: UInt32(page * pageSize), limit: UInt32(pageSize))
-        } ?? []
     }
 
     /// Runs a read, reporting a failure. Signed out, the engine has gone and

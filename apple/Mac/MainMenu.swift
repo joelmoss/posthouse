@@ -87,8 +87,10 @@ enum MainMenu {
 
     private static func mailboxMenu() -> NSMenu {
         let menu = NSMenu(title: "Mailbox")
+        // ⇧⌘N, as Mail's Get All New Mail, which leaves ⌘R for Reply.
         menu.addItem(
-            withTitle: "Sync Now", action: #selector(AppDelegate.syncNow(_:)), keyEquivalent: "r")
+            withTitle: "Sync Now", action: #selector(AppDelegate.syncNow(_:)), keyEquivalent: "n"
+        ).keyEquivalentModifierMask = [.command, .shift]
         return menu
     }
 

@@ -98,6 +98,9 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
   that Label. They are sorted by the newest `received_at` among the Messages
   carrying it, so an archived reply doesn't lift its Thread to the top of the
   Inbox.
+- `thread_index(view, thread_id)` says where a Thread is among those rows,
+  or that the View doesn't hold it, so an app can find its selection again
+  after a change without reading every row.
 - Each `Row` describes the whole Thread: the newest Message's `received_at`,
   subject and snippet, everyone in `from`, `to` and `cc` of any Message (each
   address once, oldest Message first), the Message count, and `unread` if any
