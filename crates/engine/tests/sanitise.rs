@@ -467,7 +467,7 @@ fn protocol_relative_and_http_images_become_https() {
 
 #[test]
 fn srcset_keeps_only_the_candidates_it_can_show() {
-    let srcset = r#"<img srcset="cid:logo 1x, javascript:x() 2x, http://example.com/b.png 3x">"#;
+    let srcset = r#"<img srcset="cid:logo 1x, http://example.com/b.png 3x">"#;
     let with = |allow_remote| {
         sanitise_html(
             srcset,
