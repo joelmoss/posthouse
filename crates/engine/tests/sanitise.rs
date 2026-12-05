@@ -200,6 +200,16 @@ fn a_removed_title_does_not_leak_into_the_body() {
 }
 
 #[test]
+fn noscript_markup_does_not_leak_into_the_body_as_text() {
+    let body = body_of(&clean(
+        r#"<noscript><img src="https://example.com/a.png"></noscript><p>Hi</p>"#,
+    ))
+    .to_owned();
+
+    assert_eq!(body, "<p>Hi</p>");
+}
+
+#[test]
 fn keeps_what_email_layout_needs() {
     let body = body_of(&clean(
         r##"<style>.x { color: red }</style>

@@ -41,8 +41,8 @@ const EXTRA_TAGS: &[&str] = &["address", "big", "font", "section", "style", "tfo
 /// Tags removed along with everything inside them. Any other tag that isn't
 /// allowed is removed, but its content stays.
 const DROPPED_WITH_CONTENT: &[&str] = &[
-    "applet", "embed", "form", "frame", "frameset", "iframe", "noembed", "noframes", "object",
-    "script", "select", "template", "textarea", "title",
+    "applet", "embed", "form", "frame", "frameset", "iframe", "noembed", "noframes", "noscript",
+    "object", "script", "select", "template", "textarea", "title",
 ];
 
 /// Attributes kept on any allowed tag.
