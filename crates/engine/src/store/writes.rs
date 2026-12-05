@@ -8,7 +8,7 @@ use posthouse_protocol::{Deleted, DeletedKind, Flag, Label, MailboxSummary, Mess
 use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
-use super::{Error, Result, role_name};
+use super::{Error, Result, View, role_name};
 
 /// The writes allowed inside one transaction of [`Store::write`].
 ///
@@ -21,6 +21,8 @@ pub struct Writes<'a> {
     tx: &'a Transaction<'a>,
     /// The (Mailbox, Thread) pairs to work out again before committing.
     touched: RefCell<BTreeSet<(Uuid, Uuid)>>,
+    /// The Views the write changed.
+    views: RefCell<BTreeSet<View>>,
 }
 
 impl<'a> Writes<'a> {
@@ -28,7 +30,35 @@ impl<'a> Writes<'a> {
         Writes {
             tx,
             touched: RefCell::new(BTreeSet::new()),
+            views: RefCell::new(BTreeSet::new()),
         }
+    }
+
+    /// The Views the write changed, once its touched Threads are worked out.
+    pub(super) fn take_views(&self) -> Vec<View> {
+        self.views.take().into_iter().collect()
+    }
+
+    fn note_view(&self, mailbox_id: Uuid, label_id: Uuid) {
+        self.views.borrow_mut().insert(View {
+            mailbox_id,
+            label_id,
+        });
+    }
+
+    /// Notes every View the Thread is in now.
+    fn note_thread_views(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<()> {
+        let labels = self
+            .tx
+            .prepare_cached(
+                "SELECT label_id FROM view_threads WHERE mailbox_id = ?1 AND thread_id = ?2",
+            )?
+            .query_map(params![mailbox_id, thread_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+        for label_id in labels {
+            self.note_view(mailbox_id, label_id);
+        }
+        Ok(())
     }
 
     /// Works out each touched Thread again, once.
@@ -73,6 +103,9 @@ impl<'a> Writes<'a> {
         self.touched
             .borrow_mut()
             .retain(|(mailbox, _)| *mailbox != mailbox_id);
+        self.views
+            .borrow_mut()
+            .retain(|view| view.mailbox_id != mailbox_id);
         Ok(())
     }
 
@@ -92,7 +125,8 @@ impl<'a> Writes<'a> {
     /// version.
     pub fn apply_label(&self, mailbox_id: Uuid, label: &Label) -> Result<()> {
         self.require_mailbox(mailbox_id)?;
-        self.tx
+        let changed = self
+            .tx
             .prepare_cached(
                 "INSERT INTO labels (mailbox_id, id, version, name, role)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -109,6 +143,9 @@ impl<'a> Writes<'a> {
                 label.name,
                 label.role.map(role_name)
             ])?;
+        if changed > 0 {
+            self.note_view(mailbox_id, label.id);
+        }
         Ok(())
     }
 
@@ -197,6 +234,7 @@ impl<'a> Writes<'a> {
                 if removed == 0 {
                     return Ok(());
                 }
+                self.note_view(mailbox_id, deleted.id);
                 // The server takes it off its Messages too (sync spec,
                 // section 6). They arrive with new versions, perhaps on a
                 // later page, so the View empties now rather than then.
@@ -233,6 +271,51 @@ impl<'a> Writes<'a> {
                 if let Some(thread) = thread {
                     self.touch(mailbox_id, thread);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes every Message and Label of the Mailbox not named in `labels`
+    /// or `messages`, as a Resync ends (sync spec, section 5). A removed
+    /// Label comes off every Message carrying it.
+    pub fn remove_absent(
+        &self,
+        mailbox_id: Uuid,
+        labels: &[Uuid],
+        messages: &[Uuid],
+    ) -> Result<()> {
+        self.require_mailbox(mailbox_id)?;
+        let held_messages = self
+            .tx
+            .prepare_cached("SELECT id, version FROM messages WHERE mailbox_id = ?1")?
+            .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(Uuid, i64)>>>()?;
+        let keep: std::collections::HashSet<&Uuid> = messages.iter().collect();
+        for (id, version) in held_messages {
+            if !keep.contains(&id) {
+                let marker = Deleted {
+                    kind: DeletedKind::Message,
+                    id,
+                    version: version + 1,
+                };
+                self.apply_deleted(mailbox_id, &marker)?;
+            }
+        }
+        let held_labels = self
+            .tx
+            .prepare_cached("SELECT id, version FROM labels WHERE mailbox_id = ?1")?
+            .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(Uuid, i64)>>>()?;
+        let keep: std::collections::HashSet<&Uuid> = labels.iter().collect();
+        for (id, version) in held_labels {
+            if !keep.contains(&id) {
+                let marker = Deleted {
+                    kind: DeletedKind::Label,
+                    id,
+                    version: version + 1,
+                };
+                self.apply_deleted(mailbox_id, &marker)?;
             }
         }
         Ok(())
@@ -278,6 +361,7 @@ impl<'a> Writes<'a> {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
+        self.note_thread_views(mailbox_id, thread_id)?;
         self.tx
             .prepare_cached("DELETE FROM view_threads WHERE mailbox_id = ?1 AND thread_id = ?2")?
             .execute(params![mailbox_id, thread_id])?;
@@ -333,6 +417,7 @@ impl<'a> Writes<'a> {
                  GROUP BY l.label_id",
             )?
             .execute(params![mailbox_id, thread_id])?;
+        self.note_thread_views(mailbox_id, thread_id)?;
         Ok(())
     }
 }

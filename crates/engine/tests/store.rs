@@ -615,3 +615,110 @@ fn a_store_that_cant_use_wal_fails_to_open() {
         Err(Error::NotWal(mode)) if mode == "memory"
     ));
 }
+
+#[test]
+fn a_write_names_the_views_of_each_thread_it_changed() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let sent = Uuid::from_u128(0x3);
+    let first = message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]);
+    let mut second = message(thread, 2, "2026-12-01T10:00:00Z", &[sent]);
+    f.apply(&first);
+    f.apply(&second);
+    f.apply(&message(other, 3, "2026-12-01T11:00:00Z", &[WORK]));
+
+    // Reading the Inbox Message changes the Thread's row in Sent too, and
+    // leaves Work alone.
+    second.version = 4;
+    second.flags = vec![];
+    let mailbox = f.mailbox;
+    let ((), views) = f
+        .store
+        .write_views(move |w| w.apply_message(mailbox, &second))
+        .unwrap();
+
+    assert_eq!(views, vec![f.view(INBOX), f.view(sent)]);
+}
+
+#[test]
+fn a_write_names_the_view_a_message_left_and_a_label_it_changed() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    let mut m = message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]);
+    f.apply(&m);
+
+    m.version = 2;
+    m.labels = vec![];
+    let label = Label {
+        id: WORK,
+        version: 2,
+        name: "Work".into(),
+        role: None,
+    };
+    let mailbox = f.mailbox;
+    let ((), views) = f
+        .store
+        .write_views(move |w| {
+            w.apply_message(mailbox, &m)?;
+            w.apply_label(mailbox, &label)
+        })
+        .unwrap();
+
+    assert_eq!(views, vec![f.view(INBOX), f.view(WORK)]);
+}
+
+#[test]
+fn a_write_that_changes_nothing_names_no_views() {
+    let f = fixture();
+    let m = message(Uuid::now_v7(), 5, "2026-12-01T09:00:00Z", &[INBOX]);
+    f.apply(&m);
+
+    let mailbox = f.mailbox;
+    let ((), views) = f
+        .store
+        .write_views(move |w| w.apply_message(mailbox, &m))
+        .unwrap();
+
+    assert_eq!(views, vec![]);
+}
+
+#[test]
+fn removing_what_a_resync_didnt_return_keeps_the_rest() {
+    let f = fixture();
+    let kept = message(Uuid::now_v7(), 1, "2026-12-01T09:00:00Z", &[INBOX]);
+    let gone = message(Uuid::now_v7(), 2, "2026-12-01T10:00:00Z", &[WORK]);
+    f.apply(&kept);
+    f.apply(&gone);
+    let mailbox = f.mailbox;
+    for (id, name) in [(INBOX, "Inbox"), (WORK, "Work")] {
+        let label = Label {
+            id,
+            version: 1,
+            name: name.into(),
+            role: None,
+        };
+        f.store
+            .write(move |w| w.apply_label(mailbox, &label))
+            .unwrap();
+    }
+
+    let keep_messages = vec![kept.id];
+    let ((), views) = f
+        .store
+        .write_views(move |w| w.remove_absent(mailbox, &[INBOX], &keep_messages))
+        .unwrap();
+
+    assert_eq!(f.thread(kept.thread_id), vec![kept.clone()]);
+    assert_eq!(f.thread(gone.thread_id), vec![]);
+    let labels: Vec<Uuid> = f
+        .store
+        .labels(mailbox)
+        .unwrap()
+        .iter()
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(labels, vec![INBOX]);
+    assert_eq!(f.rows(WORK), vec![]);
+    assert_eq!(views, vec![f.view(WORK)]);
+}
