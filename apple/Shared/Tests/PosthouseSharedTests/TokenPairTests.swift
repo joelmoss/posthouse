@@ -15,7 +15,8 @@ import PosthouseShared
     var dumped = ""
     dump(pair, to: &dumped)
 
-    for shown in [String(describing: pair), String(reflecting: pair), "\(pair)", dumped] {
+    let printed = [String(describing: pair), String(reflecting: pair), "\(pair)", dumped]
+    for shown in printed {
         #expect(shown.contains(deviceId.uuidString), "\(shown)")
         #expect(!shown.contains("secret-access-token"), "\(shown)")
         #expect(!shown.contains("secret-refresh-token"), "\(shown)")
