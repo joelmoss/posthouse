@@ -9,6 +9,7 @@ enum MainMenu {
         menu.addItem(submenu(fileMenu()))
         menu.addItem(submenu(editMenu()))
         menu.addItem(submenu(viewMenu()))
+        menu.addItem(submenu(mailboxMenu()))
         let window = windowMenu()
         menu.addItem(submenu(window))
         NSApp.windowsMenu = window
@@ -81,6 +82,13 @@ enum MainMenu {
             withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)),
             keyEquivalent: "f"
         ).keyEquivalentModifierMask = [.command, .control]
+        return menu
+    }
+
+    private static func mailboxMenu() -> NSMenu {
+        let menu = NSMenu(title: "Mailbox")
+        menu.addItem(
+            withTitle: "Sync Now", action: #selector(AppDelegate.syncNow(_:)), keyEquivalent: "r")
         return menu
     }
 

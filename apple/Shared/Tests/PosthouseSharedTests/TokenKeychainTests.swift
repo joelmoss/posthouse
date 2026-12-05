@@ -6,16 +6,6 @@ import Testing
 
 private let group = "TEAMID.email.posthouse.shared"
 
-private func aPair(refresh: String = "secret-refresh-1") -> TokenPair {
-    TokenPair(
-        deviceId: UUID(uuidString: "6F9619FF-8B86-D011-B42D-00C04FC964FF")!,
-        accessToken: "secret-access-1",
-        accessExpiresAt: "2026-12-05T12:00:00Z",
-        refreshToken: refresh,
-        refreshExpiresAt: "2027-01-05T12:00:00Z"
-    )
-}
-
 @Test func theFirstSaveAddsTheItemAfterFirstUnlockOnThisDeviceOnly() throws {
     let items = FakeSecItems()
     let keychain = TokenKeychain(accessGroup: group, items: items)

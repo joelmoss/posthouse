@@ -139,6 +139,12 @@ impl Engine {
         Ok(mailboxes.into_iter().map(Into::into).collect())
     }
 
+    /// Whether the Mailbox's first sync has finished, so its Views hold all
+    /// its mail. False for a Mailbox the store doesn't hold.
+    pub fn first_sync_done(&self, mailbox_id: Uuid) -> Result<bool, EngineError> {
+        Ok(self.store()?.synced_version(mailbox_id)?.is_some())
+    }
+
     /// The Mailbox's Labels, by name.
     pub fn labels(&self, mailbox_id: Uuid) -> Result<Vec<MailLabel>, EngineError> {
         let labels = self.store()?.labels(mailbox_id)?;
