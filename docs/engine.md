@@ -332,6 +332,9 @@ device by content hash. The code is `crates/engine/src/bodies.rs` and
   fails with `NotFound` when the raw message isn't cached. `body()` fails
   with `Offline` when it isn't cached and the server can't be reached. A
   cached body needs no network.
+- A download that gets `device-revoked` signs out as the loop does, even
+  while the loop is stopped or idle: the data directory goes and
+  `signed_out` is called. The call fails with `SignedOut`.
 - A Message ID names one Message. The store keys Messages by Mailbox and
   ID, so if two Mailboxes held the same ID, the first by Mailbox ID is used.
 
