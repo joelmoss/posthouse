@@ -76,7 +76,7 @@ pub trait Transport: Send + Sync + 'static {
 }
 
 /// HTTPS through `reqwest`, with rustls and the platform's certificate
-/// verifier.
+/// verifier. Answers may come compressed with gzip or zstd.
 pub struct ReqwestTransport {
     client: reqwest::Client,
     /// Such as `https://posthouse.email`, with no `/` at the end.
@@ -84,8 +84,14 @@ pub struct ReqwestTransport {
 }
 
 impl ReqwestTransport {
+    /// Refuses a server URL that isn't `https`, so no password or token goes
+    /// in clear (sync spec, section 1). Only a loopback host (`localhost`,
+    /// `127.0.0.1` or `::1`), as the local stack and the tests use, may be
+    /// `http`.
     pub fn new(server_url: &str) -> Result<ReqwestTransport, TransportError> {
+        let https = check_url(server_url)?;
         let client = reqwest::Client::builder()
+            .https_only(https)
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
             .build()
@@ -94,6 +100,23 @@ impl ReqwestTransport {
             client,
             server_url: server_url.trim_end_matches('/').to_owned(),
         })
+    }
+}
+
+/// Whether the server URL is `https`; an error unless it is, or is `http`
+/// to a loopback host.
+fn check_url(server_url: &str) -> Result<bool, TransportError> {
+    let url = reqwest::Url::parse(server_url)
+        .map_err(|e| TransportError(format!("the server URL can't be read: {e}")))?;
+    // The URL parser lowers a host's case and writes IP addresses one way,
+    // with brackets round IPv6.
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    match url.scheme() {
+        "https" => Ok(true),
+        "http" if loopback => Ok(false),
+        scheme => Err(TransportError(format!(
+            "the server URL must be https, not {scheme}"
+        ))),
     }
 }
 
@@ -135,5 +158,25 @@ impl Transport for ReqwestTransport {
                 body,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_is_allowed_and_http_only_to_a_loopback_host() {
+        assert_eq!(check_url("https://posthouse.email"), Ok(true));
+        assert_eq!(check_url("https://posthouse.localhost/"), Ok(true));
+        assert_eq!(check_url("http://localhost:3000"), Ok(false));
+        assert_eq!(check_url("http://127.0.0.1:1"), Ok(false));
+        assert_eq!(check_url("http://[::1]:8080"), Ok(false));
+        assert!(check_url("http://posthouse.email").is_err());
+        assert!(check_url("http://127.0.0.2").is_err());
+        assert!(check_url("http://localhost.example.com").is_err());
+        assert!(check_url("ftp://localhost").is_err());
+        assert!(check_url("posthouse.email").is_err());
+        assert!(ReqwestTransport::new("http://posthouse.email").is_err());
     }
 }
