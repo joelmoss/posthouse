@@ -17,6 +17,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -162,6 +163,10 @@ pub struct Kinds {
     deaths: HashMap<&'static str, Died>,
     time_limit: Duration,
     heartbeat_every: Duration,
+    /// Whether the workers sharing these kinds can't take jobs, such as
+    /// while the database is out of reach, so only the first failure is
+    /// logged as an error.
+    cant_take: Arc<AtomicBool>,
 }
 
 /// The longest a job may run before it counts as failed. Each job should
@@ -180,6 +185,7 @@ impl Default for Kinds {
             deaths: HashMap::new(),
             time_limit: TIME_LIMIT,
             heartbeat_every: HEARTBEAT_EVERY,
+            cant_take: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -369,7 +375,9 @@ async fn record_failure(db: &PgPool, kinds: &Kinds, job: &Job, error: &str) -> s
     if dead {
         tracing::error!(%id, kind, attempts, error, "a job failed too often and is dead");
     } else {
-        tracing::warn!(%id, kind, attempts, error, "a job failed, and will be tried again");
+        // Not a problem yet: only a dead job is, so only that one reaches
+        // Sentry.
+        tracing::info!(%id, kind, attempts, error, "a job failed, and will be tried again");
     }
     Ok(Ran::Failed { id, attempts, dead })
 }
@@ -488,9 +496,9 @@ pub fn start(db: PgPool, kinds: Kinds, stop: watch::Receiver<bool>) -> JoinSet<(
 
 /// One worker: it runs every due job, rests a second, and looks again,
 /// until `stop` turns true or its sender goes. A job it is running when told
-/// to stop is finished first. Between jobs, and while resting, it records the
-/// job queue's heartbeat once a minute, so the heartbeat stops only when every
-/// worker is stuck.
+/// to stop is finished first. Before each job, and each look for one, it
+/// records the job queue's heartbeat if a minute has passed since its last,
+/// so the heartbeat stops only when every worker is stuck.
 pub async fn work(db: PgPool, kinds: Arc<Kinds>, mut stop: watch::Receiver<bool>) {
     let mut beat_at: Option<Instant> = None;
     loop {
@@ -503,10 +511,22 @@ pub async fn work(db: PgPool, kinds: Arc<Kinds>, mut stop: watch::Receiver<bool>
                 }
             }
             match run_next(&db, &kinds).await {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
+                Ok(ran) => {
+                    if kinds.cant_take.swap(false, Ordering::Relaxed) {
+                        tracing::info!("taking jobs again");
+                    }
+                    if ran.is_none() {
+                        break;
+                    }
+                }
                 Err(error) => {
-                    tracing::error!(%error, "couldn't take a job");
+                    // Once per outage, not every second from every worker,
+                    // which would fill Sentry's quota.
+                    if kinds.cant_take.swap(true, Ordering::Relaxed) {
+                        tracing::debug!(%error, "still couldn't take a job");
+                    } else {
+                        tracing::error!(%error, "couldn't take a job");
+                    }
                     break;
                 }
             }

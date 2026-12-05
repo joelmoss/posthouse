@@ -75,18 +75,17 @@ pub fn options(dsn: Option<Dsn>) -> sentry::ClientOptions {
     options
 }
 
-/// The layer that sends `tracing`'s warnings and errors to Sentry. Never
-/// the DNS resolver's, whose blocklist queries carry Spamhaus's key, and
-/// never tower-http's, whose failed responses `problem::internal` has
-/// already logged.
+/// The layer that sends the server's own warnings and errors to Sentry.
+/// Never another crate's: those are written for their own debugging, with
+/// fields no allow-list knows, and some, such as webauthn-rs's on each
+/// malformed passkey answer, anyone can cause. The DNS resolver's carry
+/// Spamhaus's key. Panics still come through the SDK's panic hook.
 pub fn layer<S>() -> impl Layer<S>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     sentry::integrations::tracing::ErrorLayer::new().with_filter(filter_fn(|metadata| {
-        *metadata.level() <= Level::WARN
-            && !metadata.target().starts_with("hickory")
-            && !metadata.target().starts_with("tower_http")
+        *metadata.level() <= Level::WARN && metadata.target().starts_with("posthouse_server")
     }))
 }
 
@@ -106,7 +105,16 @@ pub fn scrub(mut event: Event<'static>) -> Event<'static> {
         entry.params.clear();
     }
     for exception in &mut event.exception.values {
-        exception.value = exception.value.as_deref().map(redact);
+        let panicked = exception
+            .mechanism
+            .as_ref()
+            .is_some_and(|mechanism| mechanism.ty == "panic");
+        exception.value = if panicked {
+            // What a panic said can quote anything it was handling.
+            Some("[panic message removed]".into())
+        } else {
+            exception.value.as_deref().map(redact)
+        };
     }
     event
         .contexts
@@ -123,11 +131,27 @@ pub fn scrub(mut event: Event<'static>) -> Event<'static> {
 }
 
 /// Anything shaped like an email address: a sign-in address, an Address, or
-/// a sender or recipient from mail.
+/// a sender or recipient from mail. Any letters, not only ASCII, since mail
+/// may carry addresses in any script: it errs on the side of replacing too
+/// much.
 static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+    Regex::new(r#"[^\s@<>"'(),;:\[\]]+@[^\s@<>"'(),;:\[\]]+\.[^\s@<>"'(),;:\[\]]+"#)
         .expect("a valid pattern")
 });
+
+/// A URL, such as the object storage's in its errors, which names the
+/// object and so the Workspace and the message's hash.
+static URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[A-Za-z][A-Za-z0-9+.-]*://\S+").expect("a valid pattern"));
+
+/// An IPv4 address.
+static IP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("a valid pattern"));
+
+/// What a panic said, which can quote anything it was handling, mail
+/// included: everything after "panicked".
+static PANIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)panicked.*").expect("a valid pattern"));
 
 /// Our access, refresh and Website session tokens (`auth::tokens`,
 /// `web::session`).
@@ -143,19 +167,32 @@ static DETAIL: LazyLock<Regex> =
 static DEBUG_DETAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"detail: Some\("(?:[^"\\]|\\.)*"\)"#).expect("a valid pattern"));
 
-/// Error text as it may leave the server: Postgres's `DETAIL` is removed,
-/// and anything shaped like an email address or one of our tokens is
-/// replaced.
+/// Error text as it may leave the server: what a panic said and Postgres's
+/// `DETAIL` are removed, and anything shaped like a URL, an email address,
+/// one of our tokens or an IP address is replaced. Loopback addresses stay:
+/// the blocklist answers with them, and they name no one.
 pub fn redact(text: &str) -> String {
-    let text = DETAIL.replace_all(text, "DETAIL: [removed]");
+    let text = PANIC.replace_all(text, "panicked [message removed]");
+    let text = DETAIL.replace_all(&text, "DETAIL: [removed]");
     let text = DEBUG_DETAIL.replace_all(&text, "detail: [removed]");
+    let text = URL.replace_all(&text, "[url]");
     let text = TOKEN.replace_all(&text, "[token]");
-    ADDRESS.replace_all(&text, "[address]").into_owned()
+    let text = ADDRESS.replace_all(&text, "[address]");
+    IP.replace_all(&text, |found: &regex::Captures| {
+        let ip = &found[0];
+        if ip.starts_with("127.") {
+            ip.to_owned()
+        } else {
+            "[ip]".to_owned()
+        }
+    })
+    .into_owned()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{redact, scrub};
+    use sentry::protocol::{Event, Exception, Mechanism};
 
     #[test]
     fn redact_replaces_email_addresses() {
@@ -193,6 +230,62 @@ mod tests {
         assert_eq!(
             redact(debug),
             r#"PgDatabaseError { message: "duplicate key", detail: [removed], hint: None }"#
+        );
+    }
+
+    #[test]
+    fn redact_replaces_addresses_with_letters_beyond_ascii() {
+        assert_eq!(
+            redact("couldn't deliver to josé@exämple.de, or 用户@例子.广告"),
+            "couldn't deliver to [address], or [address]"
+        );
+    }
+
+    #[test]
+    fn redact_replaces_urls_and_ip_addresses() {
+        assert_eq!(
+            redact(
+                "Error performing PUT https://s3.example.com/posthouse/ws/ab12?x=1 \
+                 from 203.0.113.7: the blocklist answered 127.255.255.254"
+            ),
+            "Error performing PUT [url] \
+             from [ip]: the blocklist answered 127.255.255.254"
+        );
+    }
+
+    #[test]
+    fn redact_removes_what_a_panic_said() {
+        assert_eq!(
+            redact("task 12 panicked with message \"inside 'é' of `Subject: hello`\""),
+            "task 12 panicked [message removed]"
+        );
+        assert_eq!(
+            redact("panicked: byte index 3 is not a char boundary"),
+            "panicked [message removed]"
+        );
+    }
+
+    #[test]
+    fn scrub_removes_what_a_panic_said() {
+        let event = Event {
+            exception: vec![Exception {
+                ty: "panic".into(),
+                value: Some("byte index 3 is inside 'é' of `Subject: hello`".into()),
+                mechanism: Some(Mechanism {
+                    ty: "panic".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+
+        let scrubbed = scrub(event);
+
+        assert_eq!(
+            scrubbed.exception.values[0].value.as_deref(),
+            Some("[panic message removed]")
         );
     }
 }

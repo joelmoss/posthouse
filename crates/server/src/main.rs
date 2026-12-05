@@ -35,15 +35,17 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use tokio::sync::watch;
 use tracing_subscriber::Layer;
-use tracing_subscriber::filter::{EnvFilter, filter_fn};
+use tracing_subscriber::filter::{EnvFilter, FilterExt, filter_fn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 const USAGE: &str = "usage: posthouse-server migrate | serve";
 
 fn main() -> ExitCode {
+    // Empty counts as unset, so a template can leave it blank.
     let dsn = match std::env::var("SENTRY_DSN")
         .ok()
+        .filter(|dsn| !dsn.trim().is_empty())
         .map(|dsn| dsn.parse())
         .transpose()
     {
@@ -82,7 +84,9 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("posthouse-server: {error}");
+            // Through tracing, so it reaches Sentry too: the guard sends it
+            // when it drops, on the way out.
+            tracing::error!("posthouse-server: {error}");
             ExitCode::FAILURE
         }
     }
@@ -91,17 +95,16 @@ fn main() -> ExitCode {
 /// Logs to standard error what `RUST_LOG` asks for, or `info`, but never
 /// the DNS resolver's own logs: they name each query, and a blocklist query
 /// carries Spamhaus's key. That is a filter of its own, so no `RUST_LOG`
-/// directive, however specific, can turn them back on. Warnings and errors
-/// go to Sentry too, without the resolver's.
+/// directive, however specific, can turn them back on. The server's own
+/// warnings and errors go to Sentry too, whatever `RUST_LOG` says.
 fn start_logging() {
     let asked = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let not_resolver = filter_fn(|metadata| !metadata.target().starts_with("hickory"));
     tracing_subscriber::registry()
-        .with(asked)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
-                .with_filter(not_resolver),
+                .with_filter(asked.and(not_resolver)),
         )
         .with(report::layer())
         .init();

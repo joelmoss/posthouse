@@ -22,3 +22,8 @@ opt-level = 3
 
 [profile.dev.package.crypto-bigint]
 opt-level = 3
+
+# Line tables, so the stack traces Sentry gets from a release build name
+# each frame's file and line, not only its function.
+[profile.release]
+debug = "line-tables-only"

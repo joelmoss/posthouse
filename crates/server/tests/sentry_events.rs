@@ -33,6 +33,7 @@ fn an_error_arrives_redacted_with_only_allow_listed_fields() {
 
     let events = reported(|| {
         tracing::error!(
+            target: "posthouse_server::ingest",
             %mailbox_id,
             kind = "domain-check",
             address = "unlisted-field",
@@ -57,8 +58,8 @@ fn an_error_arrives_redacted_with_only_allow_listed_fields() {
 #[test]
 fn warnings_are_reported_but_not_info() {
     let events = reported(|| {
-        tracing::info!("all is well");
-        tracing::warn!("a domain dropped back a stage");
+        tracing::info!(target: "posthouse_server::checks", "all is well");
+        tracing::warn!(target: "posthouse_server::checks", "a domain dropped back a stage");
     });
 
     assert_eq!(events.len(), 1, "{events:?}");
@@ -66,8 +67,11 @@ fn warnings_are_reported_but_not_info() {
 }
 
 #[test]
-fn without_a_dsn_nothing_is_sent() {
-    let guard = sentry::init(report::options(None));
+fn another_crates_warnings_and_errors_are_not_reported() {
+    let events = reported(|| {
+        tracing::error!(target: "webauthn_rs_core::crypto", "signature verification failed!");
+        tracing::warn!(target: "sqlx::query", "slow statement");
+    });
 
-    assert!(!guard.is_enabled());
+    assert!(events.is_empty(), "{events:?}");
 }
