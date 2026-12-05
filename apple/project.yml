@@ -32,4 +32,9 @@ targets:
         ARCHS: arm64
         SWIFT_STRICT_CONCURRENCY: complete
         ENABLE_HARDENED_RUNTIME: YES
-        CODE_SIGN_IDENTITY: "-"
+        # Signed with Posthouse's team, for the entitlements' Keychain access
+        # group and associated domains, which need a provisioning profile.
+        # Xcode makes the profile: build once with -allowProvisioningUpdates.
+        DEVELOPMENT_TEAM: B898J443L9
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: Mac/Posthouse.entitlements

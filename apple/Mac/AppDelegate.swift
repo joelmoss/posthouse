@@ -7,6 +7,9 @@ import PosthouseShared
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
+    #if DEBUG
+    private var passkeyProbe: PasskeyProbe?
+    #endif
 
     static func main() {
         let app = NSApplication.shared
@@ -26,6 +29,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = Posthouse.name
         window.setFrameAutosaveName("Main")
         window.center()
+        #if DEBUG
+        passkeyProbe = PasskeyProbe(window: window)
+        #endif
         window.makeKeyAndOrderFront(nil)
         self.window = window
         NSApp.activate()

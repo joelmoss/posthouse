@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Sandboxed from the start, so the engine's store never has to move
+	     into a container later. The app only makes outgoing connections. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- The token pair's Keychain item (ADR 0023). The iPhone app and its
+	     notification extension use the same group. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)email.posthouse.shared</string>
+	</array>
+	<!-- Passkeys made on the website work in the app. posthouse.localhost
+	     is for local work, and needs `sudo swcutil developer-mode -e true`. -->
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>webcredentials:posthouse.email</string>
+		<string>webcredentials:posthouse.localhost?mode=developer</string>
+	</array>
+</dict>
+</plist>

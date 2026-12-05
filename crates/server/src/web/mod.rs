@@ -48,6 +48,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/assets/passkeys.js", get(passkey_script))
         .route("/assets/site.css", get(stylesheet))
         .route("/assets/records.js", get(records_script))
+        .route(
+            "/.well-known/apple-app-site-association",
+            get(apple_app_site_association),
+        )
         .layer(middleware::from_fn_with_state(state, same_origin))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
@@ -90,6 +94,17 @@ async fn passkey_script() -> impl IntoResponse {
             (CACHE_CONTROL, "no-cache"),
         ],
         include_str!("../../../../web/assets/passkeys.js"),
+    )
+}
+
+/// Names the apps that may use passkeys for this domain, so the Mac app's
+/// passkey sheet offers the passkeys made on the website. Apple's devices
+/// fetch it, through Apple's cache or, for posthouse.localhost in developer
+/// mode, straight from here. It must be JSON and never a redirect.
+async fn apple_app_site_association() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "application/json")],
+        r#"{"webcredentials":{"apps":["B898J443L9.email.posthouse.mac"]}}"#,
     )
 }
 
