@@ -179,11 +179,7 @@ impl Drop for Store {
         // Closing the channel ends the writer thread once its queue is done.
         self.writer.take();
         if let Some(thread) = self.writer_thread.take() {
-            // A Store dropped on its own writer thread, by a write holding
-            // the last reference to it, can't wait for that thread.
-            if std::thread::current().id() != self.writer_id {
-                let _ = thread.join();
-            }
+            let _ = thread.join();
         }
     }
 }
