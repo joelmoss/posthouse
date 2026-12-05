@@ -647,7 +647,7 @@ Swift module and maps IDs to `UUID`.
 The bindings come from the bridge's own `uniffi-bindgen` binary, so its
 version always matches the library's. `swift test` in `apple/Shared` runs
 the Swift tests: one opens an engine and reads an empty View, one checks a
-token pair prints neither token.
+token pair prints neither token, and others check the token Keychain.
 
 ### How an app drives the engine
 
@@ -659,16 +659,18 @@ Device ID, never a token.
 
 1. **Sign in.** Make an `Auth` with the server's URL and the app's version.
    Call `passkeyBegin()`, show the passkey sheet, then `passkeyFinish`, or
-   call `signInPassword` with the Sign-in address. Keep the token pair in
-   the Keychain.
+   call `signInPassword` with the Sign-in address. Keep the token pair
+   with `TokenKeychain.save`.
 2. **Open.** Call `Engine.open` with a data directory, the server's URL, the
    app's version and the token pair. It sends nothing yet.
 3. **Start.** Call `start()`. The engine syncs, and keeps the live
    connection open.
 4. **Observe.** Read the event stream. Reload the Views in `viewsChanged`,
-   show each `status`, and on `signedOut` delete the tokens and show the
-   sign-in screen. Save each pair `saveTokens` gets before returning, or
-   throw if the Keychain refuses it: the engine offers the pair again.
+   show each `status`, and on `signedOut` call `TokenKeychain.delete` and
+   show the sign-in screen. Save each pair `saveTokens` gets before
+   returning, or throw if the Keychain refuses it: the engine offers the
+   pair again. Report that error as an error too, not only as the engine's
+   warning, so it reaches Sentry.
 5. **Read.** Call `rowCount` and `rows` for the visible part of a View,
    `thread` for a Thread's Messages, and `body` and `part` for the reader.
 6. **Sign out.** Call `signOut()`. The engine deletes its data and the
@@ -678,15 +680,48 @@ Device ID, never a token.
 let auth = try Auth(serverUrl: url, app: app)
 let tokens = try await auth.signInPassword(
     signInAddress: address, password: password, device: device)
-keychain.save(tokens)
+let keychain = TokenKeychain(accessGroup: group)
+try keychain.save(tokens)
 
 let (engine, events) = try Engine.open(
     config: EngineConfig(dataDir: dir, serverUrl: url, app: app),
     tokens: tokens,
-    saveTokens: { try keychain.save($0) },
+    saveTokens: { pair in
+        do { try keychain.save(pair) } catch { report(.error, "\(error)"); throw error }
+    },
     log: { level, message in report(level, message) })
 engine.start()
 for await event in events {
     if case .viewsChanged(let views) = event { reload(views) }
 }
 ```
+
+### The token Keychain
+
+`TokenKeychain` in `PosthouseShared` keeps the token pair as one Keychain
+item, as [ADR 0023](adr/0023-tokens-in-the-keychain-after-first-unlock.md)
+decided:
+
+- **Its class is `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`**, and
+  on the Mac it is in the data protection keychain. It can be read once the
+  device has been unlocked after a restart, while locked too, and it
+  shouldn't travel to another device in a backup or a migration (#63
+  checks).
+- **It is in the keychain access group the app passes in**, team prefix
+  included, so the iPhone's notification extension can read the access
+  token. The app's `keychain-access-groups` entitlement must list it.
+- **`save` updates the item in place**, with `SecItemUpdate`, and adds it
+  with `SecItemAdd` only when there is none. It never deletes and adds
+  again, which can fail with `errSecInteractionNotAllowed` while the device
+  is locked.
+- **`read` gives `nil` only when there is no item.** Any other failure
+  throws, so a Keychain that can't be read never looks like a Device with
+  no tokens.
+- **`delete` removes the item**, and with no item it does nothing.
+- **A call that fails throws `TokenKeychainError`**, whose description
+  names the call and the `OSStatus`, never a token. With this class a
+  failure means something is misconfigured.
+
+The tests replace the Security framework's four item calls with a fake. A
+test binary has no entitlements, so the real data protection keychain
+refuses it with `errSecMissingEntitlement`.
