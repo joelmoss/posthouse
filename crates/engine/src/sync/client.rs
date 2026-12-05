@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::transport::{Method, Request, Response, Transport};
+use super::transport::{Method, Request, Response, Streamed, Transport};
 use crate::engine::{LONGEST_RETRY, TokenStore};
 
 /// How long before its access token expires a pair is refreshed.
@@ -28,6 +28,10 @@ const ACCESS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// spec, section 2); after that, sending it again revokes the Device. Two
 /// tries of 15 seconds both reach the server well inside that.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a raw message's download may take. One cut off resumes with
+/// `Range`.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// The app and its version, sent as `Posthouse-App` on every request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +158,23 @@ impl Api {
             return Err(failure);
         }
         Ok(response)
+    }
+
+    /// Sends a download, and turns an error status into a [`Failure`].
+    async fn download(&self, request: Request) -> Result<Streamed, Failure> {
+        let path = request.path.clone();
+        let answer = self
+            .transport
+            .download(request)
+            .await
+            .map_err(|e| Failure::Offline(e.0))?;
+        if answer.status >= 400 {
+            let response = answer.collect().await.map_err(|e| Failure::Offline(e.0))?;
+            let failure = Failure::from_response(&response);
+            tracing::debug!(%path, status = response.status, ?failure, "download failed");
+            return Err(failure);
+        }
+        Ok(answer)
     }
 
     pub(crate) async fn passkey_begin(&self) -> Result<PasskeyOptions, Failure> {
@@ -357,6 +378,44 @@ impl Session {
         query.extend(cursor.map(|c| ("cursor".into(), c)));
         self.get(format!("/v1/mailboxes/{mailbox_id}/changes"), query)
             .await
+    }
+
+    /// The raw message with this hash, from byte `from` on. Past byte 0 it
+    /// asks for a `Range`, if the bytes are still the hash's; the answer is
+    /// `206` with the rest, or `200` with the whole.
+    pub(crate) async fn raw(
+        &self,
+        mailbox_id: Uuid,
+        hash: &str,
+        from: u64,
+    ) -> Result<Streamed, Failure> {
+        let mut request = self.api.request(
+            Method::Get,
+            format!("/v1/mailboxes/{mailbox_id}/raw/{hash}"),
+        );
+        request.timeout = Some(DOWNLOAD_TIMEOUT);
+        if from > 0 {
+            request
+                .headers
+                .push(("range".into(), format!("bytes={from}-")));
+            request
+                .headers
+                .push(("if-range".into(), format!("\"{hash}\"")));
+        }
+        // As `send`, but the answer comes as it is downloaded.
+        let (mut token, expires) = self.current();
+        if Instant::now() + REFRESH_MARGIN >= expires {
+            self.refresh(&token).await?;
+            token = self.current().0;
+        }
+        match self.api.download(signed(request.clone(), &token)).await {
+            Err(Failure::Unauthorized) => {
+                self.refresh(&token).await?;
+                let token = self.current().0;
+                self.api.download(signed(request, &token)).await
+            }
+            answer => answer,
+        }
     }
 
     pub(crate) async fn sign_out(&self) -> Result<(), Failure> {

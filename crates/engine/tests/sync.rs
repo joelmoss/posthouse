@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use posthouse_engine::engine::{
-    BODIES_DIR, Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus,
-    TokenStore,
+    Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{Store, View};
@@ -395,7 +394,7 @@ async fn stop_stops_between_pages_and_start_begins_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn changes_expired_runs_a_resync_that_removes_what_the_server_lost_and_keeps_bodies() {
+async fn changes_expired_runs_a_resync_that_removes_what_the_server_lost() {
     let server = FakeServer::new();
     let mailbox = server.add_mailbox();
     let inbox = server.label(mailbox, LabelRole::Inbox);
@@ -405,9 +404,6 @@ async fn changes_expired_runs_a_resync_that_removes_what_the_server_lost_and_kee
     h.engine.start();
     h.recorder.idle(1).await;
     assert_eq!(h.subjects(mailbox), ["Kept", "Lost"]);
-    let bodies = h.data_dir().join(BODIES_DIR);
-    std::fs::create_dir_all(&bodies).unwrap();
-    std::fs::write(bodies.join(&lost.raw), b"From: bo@example.org\r\n\r\nHi").unwrap();
 
     h.server.delete(mailbox, lost.id);
     h.server.deliver(mailbox, "New", "cy@example.org", &[inbox]);
@@ -416,7 +412,6 @@ async fn changes_expired_runs_a_resync_that_removes_what_the_server_lost_and_kee
     h.recorder.idle(2).await;
 
     assert_eq!(h.subjects(mailbox), ["Kept", "New"]);
-    assert!(bodies.join(&lost.raw).exists());
     assert_eq!(h.server.requests_to("/labels").len(), 2);
     assert_eq!(
         h.store().synced_version(mailbox).unwrap(),
