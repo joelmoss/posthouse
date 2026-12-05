@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -15,15 +15,16 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, watch};
+use tokio::time::Instant;
 use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
-use crate::engine::EngineError;
+use crate::engine::{EngineError, Jitter};
 use crate::sanitise::{self, Options};
 use crate::store::{BodySource, Store};
 use crate::sync::client::{Failure, Session};
-use crate::sync::mailbox;
+use crate::sync::{backoff, mailbox};
 
 /// How far back prefetch reaches, by `received_at`.
 const PREFETCH_WINDOW: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -56,6 +57,24 @@ pub struct Part {
     pub bytes: Vec<u8>,
 }
 
+/// What holds prefetch back. It goes on once neither does.
+#[derive(Clone, Copy, Debug, Default)]
+struct Hold {
+    /// The loop is backing off, or prefetch hit a failure the loop deals
+    /// with: until the loop's next fully synced pass.
+    until_synced: bool,
+    /// Not before this: a `Retry-After`, or prefetch's own backoff after no
+    /// answer. Only time clears it, so a pass that syncs sooner doesn't
+    /// (sync spec, section 10).
+    until: Option<Instant>,
+}
+
+impl Hold {
+    fn holds(&self) -> bool {
+        self.until_synced || self.until.is_some_and(|until| until > Instant::now())
+    }
+}
+
 /// A download on its way, which every caller for its hash shares.
 type Download = Shared<BoxFuture<'static, Result<(), Failure>>>;
 
@@ -73,11 +92,18 @@ pub(crate) struct Bodies {
     in_flight: Mutex<HashMap<String, Download>>,
     /// What prefetch downloads next, newest first.
     queue: Mutex<VecDeque<BodySource>>,
-    /// Hashes prefetch won't try again, such as one the server doesn't
-    /// have. `body()` still tries them.
+    /// Hashes prefetch won't try again, because the answer won't change:
+    /// the server doesn't have it, or its bytes don't match it. `body()`
+    /// still tries them.
     given_up: Mutex<HashSet<String>>,
-    /// Prefetch waits while this is set: while the loop backs off.
-    paused: watch::Sender<bool>,
+    /// What prefetch waits for before its next download.
+    hold: watch::Sender<Hold>,
+    /// Prefetch downloads in a row that got no answer, for its backoff.
+    unanswered: AtomicU32,
+    jitter: Jitter,
+    /// Prefetch is on: from the loop's first fully synced pass until it
+    /// stops.
+    prefetching: AtomicBool,
     /// A prefetch worker is running.
     working: AtomicBool,
     slots: Arc<Semaphore>,
@@ -95,6 +121,7 @@ impl Bodies {
         session: Arc<Session>,
         handle: Handle,
         dispatch: Dispatch,
+        jitter: Jitter,
     ) -> Bodies {
         Bodies {
             dir,
@@ -104,7 +131,10 @@ impl Bodies {
             in_flight: Mutex::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
             given_up: Mutex::new(HashSet::new()),
-            paused: watch::Sender::new(false),
+            hold: watch::Sender::new(Hold::default()),
+            unanswered: AtomicU32::new(0),
+            jitter,
+            prefetching: AtomicBool::new(false),
             working: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(PREFETCH_AT_ONCE)),
             halted: Arc::new(AtomicBool::new(false)),
@@ -139,18 +169,27 @@ impl Bodies {
     pub(crate) fn halt(&self) {
         self.halted.store(true, Ordering::SeqCst);
         lock(&self.queue).clear();
-        // Wakes a paused worker, which then sees the halt.
-        self.paused.send_replace(false);
+        // Wakes a waiting worker, which then sees the halt.
+        self.hold.send_replace(Hold::default());
     }
 
     /// The loop stopped: prefetch waits for its next pass.
     pub(crate) fn stop_prefetch(&self) {
+        self.prefetching.store(false, Ordering::SeqCst);
         lock(&self.queue).clear();
     }
 
-    /// The loop is backing off: prefetch waits too.
+    /// The loop is backing off: prefetch waits for its next fully synced
+    /// pass too.
     pub(crate) fn pause(&self) {
-        self.paused.send_replace(true);
+        self.hold.send_modify(|hold| hold.until_synced = true);
+    }
+
+    /// Prefetch waits until `until`, or longer if it already waits longer.
+    fn hold_until(&self, until: Instant) {
+        self.hold.send_modify(|hold| {
+            hold.until = Some(hold.until.map_or(until, |held| held.max(until)));
+        });
     }
 
     /// The Message's body, sanitised, downloading its raw message first if
@@ -389,7 +428,7 @@ impl Bodies {
         if hex(&hasher.finalize()) != *hash {
             self.remove(&partial).await?;
             tracing::warn!(mailbox_id = %source.mailbox_id, "a raw message didn't match its hash");
-            return Err(Failure::Bug("the raw message didn't match its hash".into()));
+            return Err(Failure::HashMismatch);
         }
         self.finish(store, hash).await
     }
@@ -448,7 +487,8 @@ impl Bodies {
 
     /// After a pass in which every Mailbox synced: deletes files no Message
     /// refers to, then queues the recent bodies not yet cached, and lets
-    /// prefetch go on.
+    /// prefetch go on, once any `Retry-After` or backoff of its own is
+    /// over.
     pub(crate) async fn synced(self: &Arc<Self>, store: &Arc<Store>) {
         if self.halted() {
             return;
@@ -459,7 +499,7 @@ impl Bodies {
         if let Err(failure) = self.refill(store).await {
             tracing::warn!(?failure, "couldn't queue bodies to prefetch");
         }
-        self.paused.send_replace(false);
+        self.hold.send_modify(|hold| hold.until_synced = false);
     }
 
     /// Deletes each cached raw message no Message refers to, after a Resync
@@ -547,6 +587,13 @@ impl Bodies {
                     && !in_flight.contains_key(&source.hash)
             }));
         }
+        self.prefetching.store(true, Ordering::SeqCst);
+        self.start_worker(store);
+        Ok(())
+    }
+
+    /// Starts a prefetch worker, unless one is running.
+    fn start_worker(self: &Arc<Self>, store: &Arc<Store>) {
         if !self.working.swap(true, Ordering::SeqCst) {
             let bodies = Arc::clone(self);
             let store = Arc::clone(store);
@@ -556,10 +603,9 @@ impl Bodies {
                     .with_subscriber(self.dispatch.clone()),
             );
         }
-        Ok(())
     }
 
-    /// Downloads the queue, two at a time, waiting while paused. Ends when
+    /// Downloads the queue, two at a time, waiting while held. Ends when
     /// the queue is empty.
     async fn prefetch(self: Arc<Self>, store: Arc<Store>) {
         loop {
@@ -567,10 +613,11 @@ impl Bodies {
                 let (source, permit) = source;
                 let download = self.download(&store, source.clone());
                 let bodies = Arc::clone(&self);
+                let store = Arc::clone(&store);
                 let task = async move {
                     let outcome = download.await;
                     drop(permit);
-                    bodies.prefetched(source, outcome);
+                    bodies.prefetched(&store, source, outcome);
                 };
                 self.handle
                     .spawn(task.with_subscriber(self.dispatch.clone()));
@@ -584,18 +631,30 @@ impl Bodies {
         }
     }
 
-    /// The next body to prefetch, with a slot to download it in, once not
-    /// paused; `None` once the queue is empty or prefetch has halted.
+    /// The next body to prefetch, with a slot to download it in, once
+    /// nothing holds prefetch back; `None` once the queue is empty or
+    /// prefetch has halted.
     async fn next_queued(&self) -> Option<(BodySource, tokio::sync::OwnedSemaphorePermit)> {
-        let mut paused = self.paused.subscribe();
+        let mut hold = self.hold.subscribe();
         loop {
             if self.halted() || lock(&self.queue).is_empty() {
                 return None;
             }
-            paused.wait_for(|paused| !paused).await.ok()?;
+            let held = *hold.borrow_and_update();
+            if held.until_synced {
+                hold.changed().await.ok()?;
+                continue;
+            }
+            if let Some(until) = held.until.filter(|until| *until > Instant::now()) {
+                tokio::select! {
+                    () = tokio::time::sleep_until(until) => {}
+                    changed = hold.changed() => changed.ok()?,
+                }
+                continue;
+            }
             let permit = Arc::clone(&self.slots).acquire_owned().await.ok()?;
             // The wait for a slot may have been long.
-            if *paused.borrow() || self.halted() {
+            if hold.borrow().holds() || self.halted() {
                 continue;
             }
             let source = lock(&self.queue).pop_front()?;
@@ -603,29 +662,65 @@ impl Bodies {
         }
     }
 
-    /// What prefetch does once a download ends. One that waiting may fix
-    /// goes back in the queue, and prefetch pauses until the loop's next
-    /// pass; any other isn't tried again by prefetch.
-    fn prefetched(&self, source: BodySource, outcome: Result<(), Failure>) {
+    /// What prefetch does once a download ends.
+    ///
+    /// - No answer, or a busy server: the body goes back in the queue, and
+    ///   prefetch waits for `Retry-After`, or backs off (1 second, doubling
+    ///   up to 5 minutes), then goes on by itself.
+    /// - A failure the loop deals with, such as a revoked Device: the body
+    ///   goes back in the queue, and prefetch waits for the loop's next
+    ///   fully synced pass.
+    /// - An answer that won't change (`404`, bytes that don't match the
+    ///   hash): prefetch gives the body up.
+    /// - Any other, such as a resume the server refused or a full disk:
+    ///   the next pass queues the body again, and it downloads from the
+    ///   start.
+    fn prefetched(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        source: BodySource,
+        outcome: Result<(), Failure>,
+    ) {
         match outcome {
-            Ok(()) | Err(Failure::Stopped) => {}
-            Err(
-                Failure::Offline(_)
-                | Failure::Busy { .. }
-                | Failure::Unauthorized
-                | Failure::Revoked
-                | Failure::UpgradeRequired,
-            ) => {
-                self.paused.send_replace(true);
-                if !self.halted() {
-                    lock(&self.queue).push_front(source);
-                }
+            Ok(()) => self.unanswered.store(0, Ordering::SeqCst),
+            Err(Failure::Stopped) => {}
+            Err(failure @ (Failure::Offline(_) | Failure::Busy { .. })) => {
+                let wait = match failure {
+                    Failure::Busy {
+                        retry_after: Some(wait),
+                        ..
+                    } => wait,
+                    _ => backoff(
+                        self.unanswered.fetch_add(1, Ordering::SeqCst),
+                        (self.jitter)(),
+                    ),
+                };
+                tracing::debug!(?failure, wait_secs = wait.as_secs(), "prefetch waits");
+                self.hold_until(Instant::now() + wait);
+                self.requeue(store, source);
             }
-            Err(failure) => {
+            Err(Failure::Unauthorized | Failure::Revoked | Failure::UpgradeRequired) => {
+                self.pause();
+                self.requeue(store, source);
+            }
+            Err(failure @ (Failure::NotFound | Failure::HashMismatch)) => {
                 tracing::debug!(mailbox_id = %source.mailbox_id, ?failure, "prefetch gave up on a body");
                 lock(&self.given_up).insert(source.hash);
             }
+            Err(failure @ (Failure::Bug(_) | Failure::SignInFailed | Failure::ChangesExpired)) => {
+                tracing::debug!(mailbox_id = %source.mailbox_id, ?failure, "prefetch tries a body again next pass");
+            }
         }
+    }
+
+    /// Puts a body back at the front of the queue, and makes sure a worker
+    /// is there to wait for it, unless prefetch has stopped.
+    fn requeue(self: &Arc<Self>, store: &Arc<Store>, source: BodySource) {
+        if self.halted() || !self.prefetching.load(Ordering::SeqCst) {
+            return;
+        }
+        lock(&self.queue).push_front(source);
+        self.start_worker(store);
     }
 }
 

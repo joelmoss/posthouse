@@ -79,6 +79,9 @@ pub(crate) enum Failure {
     UpgradeRequired,
     /// `stop()` was called; not an error.
     Stopped,
+    /// A downloaded raw message didn't match its hash: downloading it
+    /// again won't change that.
+    HashMismatch,
     /// Something that shouldn't happen: a `400`, an answer the engine can't
     /// read, a store that failed.
     Bug(String),
