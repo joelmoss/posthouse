@@ -216,7 +216,13 @@ impl FakeServer {
             version,
             raw: format!("{:064x}", u128::from(minute)),
             size: 1000,
-            received_at: format!("2026-12-01T{:02}:{:02}:00Z", minute / 60, minute % 60),
+            // A minute apart, from a week ago: inside prefetch's window on
+            // any date.
+            received_at: humantime::format_rfc3339_seconds(
+                SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60)
+                    + Duration::from_secs(60 * u64::from(minute)),
+            )
+            .to_string(),
             date: None,
             from: vec![Person {
                 name: Some(format!("Name of {from}")),
