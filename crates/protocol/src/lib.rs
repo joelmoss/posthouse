@@ -168,3 +168,127 @@ pub struct Changes {
     /// The version the Device has reached, on the last page only.
     pub version: Option<i64>,
 }
+
+/// A token pair, from every sign-in and refresh (section 2). Its `Debug`
+/// hides the tokens, so a pair can't reach a log by accident.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenPair {
+    pub device_id: Uuid,
+    pub access_token: String,
+    pub access_expires_at: String,
+    pub refresh_token: String,
+    pub refresh_expires_at: String,
+}
+
+impl std::fmt::Debug for TokenPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenPair")
+            .field("device_id", &self.device_id)
+            .field("access_expires_at", &self.access_expires_at)
+            .field("refresh_expires_at", &self.refresh_expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The kind of app a Device is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Mac,
+    Ios,
+}
+
+/// The Device a sign-in creates, as the app describes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewDevice {
+    /// Shown on the website's list of Devices.
+    pub name: String,
+    pub platform: Platform,
+}
+
+/// `POST /v1/auth/passkey/begin`: the challenge to sign.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyOptions {
+    pub challenge_id: Uuid,
+    pub public_key: PublicKeyOptions,
+}
+
+/// The WebAuthn request options the passkey sheet needs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicKeyOptions {
+    pub challenge: String,
+    pub rp_id: String,
+    pub timeout_ms: u32,
+    pub user_verification: String,
+}
+
+/// A WebAuthn assertion, each field base64url without padding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assertion {
+    pub id: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    pub user_handle: String,
+}
+
+/// `POST /v1/auth/passkey/finish`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeySignIn {
+    pub challenge_id: Uuid,
+    pub credential: Assertion,
+    pub device: NewDevice,
+}
+
+/// `POST /v1/auth/password`. Its `Debug` hides the address and password.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordSignIn {
+    pub sign_in_address: String,
+    pub password: String,
+    pub device: NewDevice,
+}
+
+impl std::fmt::Debug for PasswordSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordSignIn")
+            .field("device", &self.device)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `POST /v1/auth/refresh`. Its `Debug` hides the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refresh {
+    pub refresh_token: String,
+}
+
+impl std::fmt::Debug for Refresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Refresh").finish_non_exhaustive()
+    }
+}
+
+/// Where every problem type lives; the part after it names the problem.
+pub const PROBLEM_PREFIX: &str = "https://posthouse.email/problems/";
+
+/// An error, as a problem document (RFC 9457, section 10).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    /// Such as `https://posthouse.email/problems/changes-expired`, or
+    /// `about:blank` for the server's own errors.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub status: u16,
+    /// For people and logs; often left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Problem {
+    /// The part of the type after [`PROBLEM_PREFIX`], such as
+    /// `changes-expired`.
+    pub fn name(&self) -> Option<&str> {
+        self.kind.strip_prefix(PROBLEM_PREFIX)
+    }
+}
