@@ -655,7 +655,9 @@ mod headers {
         let words: Vec<&str> = received.split_whitespace().collect();
         let with = words.iter().position(|w| *w == "with")?;
         let id = words[with..].iter().position(|w| *w == "id")? + with;
-        // Actor::ingest checks it is one Postfix could have written.
-        Some(words.get(id + 1)?.trim_end_matches(';').to_owned())
+        let id = words.get(id + 1)?.trim_end_matches(';');
+        // Only one Postfix could have written, since it is logged and goes
+        // to Sentry: letters and digits.
+        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_owned())
     }
 }

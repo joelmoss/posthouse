@@ -118,8 +118,8 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    stages, and a daily recheck. These checks also bring the server its job
    queue. Step 6 is built in four pull requests, in order: the job queue,
    the checks at sign-up, the records page and its checker, and DKIM keys.
-   Problems are logged through `tracing`; a later pull request (#14) sends
-   the warnings and errors logged here to Sentry, and records the
+   Problems are logged through `tracing`, and #14 sends the warnings and
+   errors logged here to Sentry (see "Monitoring"), and records the
    heartbeats that let the watch script catch a stalled queue.
    - **The blocklist.** Spamhaus's domain blocklist (DBL), through its Data
      Query Service with a free account's key, kept in Secret Manager. Both
@@ -457,8 +457,10 @@ anywhere, because it has no public mail IPs.
     mail queue is too long, the disk too full or the last backup too old,
     and also when the server's heartbeats are stale: each job worker records
     one every minute, and the hourly clean-up one each run, in a
-    `heartbeats` table. The job queue's must be under 5 minutes old, the
-    clean-up's under 2 hours.
+    `heartbeats` table. The job queue's must be under 7 minutes old, the
+    clean-up's under 2 hours. A worker beats only between jobs, and a job
+    may run for 5 minutes, so 7 minutes allows for that job, the minute
+    between beats, and a margin.
   - **Alerts.** Email, to a personal mailbox outside Posthouse, for a new
     issue, an issue that comes back after being resolved, and a failed
     monitor. Not for every event.

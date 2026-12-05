@@ -28,6 +28,19 @@ impl Logs {
     fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
+
+    /// Catches what this thread logs, at every level, while the guard lives.
+    fn catch(&self) -> tracing::subscriber::DefaultGuard {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let logs = self.clone();
+                move || logs.clone()
+            })
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -64,4 +77,52 @@ async fn a_dead_job_is_logged_as_an_error(db: PgPool) {
     assert!(error.contains("dead"), "{error}");
     assert!(error.contains(&id.to_string()), "{error}");
     assert!(error.contains("it went wrong"), "{error}");
+}
+
+/// A failure that will be retried is not a problem yet: only a dead job
+/// is, so only that one is a warning or error, and reaches Sentry.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_failure_that_will_be_retried_is_logged_as_info(db: PgPool) {
+    let kinds = Kinds::default().add("fails", |_: &mut PgConnection, _: &Job| {
+        Box::pin(async { Err("it went wrong".into()) })
+    });
+    let logs = Logs::default();
+    let _logging = logs.catch();
+    let mut conn = db.acquire().await.unwrap();
+    jobs::queue(&mut conn, NewJob::new("fails")).await.unwrap();
+    drop(conn);
+
+    jobs::run_next(&db, &kinds).await.unwrap();
+
+    let retried = logs
+        .text()
+        .lines()
+        .find(|line| line.contains("will be tried again"))
+        .map(str::to_owned)
+        .expect("the failure wasn't logged");
+    assert!(retried.contains(" INFO "), "{retried}");
+}
+
+/// While the database is out of reach every look for work fails. That is
+/// logged once, not every second, so an outage doesn't fill Sentry.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_worker_that_cant_take_jobs_says_so_once(db: PgPool) {
+    let logs = Logs::default();
+    let _logging = logs.catch();
+    db.close().await;
+    let (_stop, stopping) = tokio::sync::watch::channel(false);
+
+    let worked = tokio::time::timeout(
+        std::time::Duration::from_millis(2500),
+        jobs::work(db, Arc::new(Kinds::default()), stopping),
+    )
+    .await;
+
+    assert!(worked.is_err(), "the worker stopped");
+    let text = logs.text();
+    let said = text
+        .lines()
+        .filter(|line| line.contains("ERROR") && line.contains("couldn't take a job"))
+        .count();
+    assert_eq!(said, 1, "{text}");
 }
