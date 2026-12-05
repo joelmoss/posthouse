@@ -2685,6 +2685,7 @@ dependencies = [
  "html5ever",
  "humantime",
  "linkify",
+ "log",
  "posthouse-mime",
  "posthouse-protocol",
  "reqwest",

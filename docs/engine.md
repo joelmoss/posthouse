@@ -310,9 +310,10 @@ and calls `signed_out`. The app deletes the tokens.
 
 The engine logs through `tracing`, to a subscriber of its own. Warnings and
 errors go to the app's `Logger`, for Sentry. Other crates' events reach the
-`Logger` only as warnings and errors, whatever its level. Their debug and
-trace events can carry tokens: tungstenite's handshake trace holds the
-`Authorization` header. Logs carry IDs, versions,
+`Logger` at its level too, except tungstenite's, which never do: its
+handshake trace holds the `Authorization` header. A `log` record passed on
+to `tracing` is matched by its own target, and its line keeps only
+`log.target` of the fields the bridge adds. Logs carry IDs, versions,
 statuses and problem types only. They never carry mail content, addresses,
 subjects or tokens: a problem's `detail` isn't logged, an answer the engine
 can't read is reported by where it failed, and the token pair's `Debug`
