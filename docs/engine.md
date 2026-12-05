@@ -174,14 +174,15 @@ tests use.
   access token expires within five minutes.
 - **After a `401 unauthorized`**, it refreshes and retries the request once.
 - **One refresh at a time.** A caller that finds a refresh on its way waits
-  for it, then shares its outcome. If it got a new pair, the caller uses it.
-  If it failed, such as with a `429`, the caller fails the same way and
-  sends no refresh of its own. A caller whose token has already been
+  for it. If it got a new pair, the caller uses it. If it failed, such as
+  with a `429`, the caller fails the same way and sends no refresh of its
+  own. A caller whose token has already been
   replaced doesn't refresh again.
 - **Clock skew.** The engine measures the time a pair has left once, when it
   arrives, and never counts more than an hour, the lifetime the server
-  issues. If the expiry already looks past, or can't be read, the Device's
-  clock is taken to be wrong, and the token gets an hour from its arrival.
+  issues. If the expiry looks past or under five minutes away, or can't be
+  read, the Device's clock is taken to be wrong, and the token gets an hour
+  from its arrival.
   A token that really has expired gets a `401`, and the engine refreshes.
 - A refresh that gets no answer leaves the pair as it was, so the next try
   sends the same refresh token, as the spec's retry rule expects.

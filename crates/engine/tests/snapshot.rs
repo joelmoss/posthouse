@@ -376,3 +376,21 @@ async fn a_huge_retry_after_waits_five_minutes_at_most() {
     };
     assert_eq!(retried.at - failed.at, Duration::from_secs(5 * 60));
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_expiry_within_the_refresh_margin_counts_a_lifetime_from_arrival() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    // The Device's clock is 58 minutes ahead, so a fresh pair looks to
+    // have 2 minutes left.
+    let mut pair = server.sign_in();
+    pair.access_expires_at =
+        humantime::format_rfc3339_seconds(SystemTime::now() + Duration::from_secs(120)).to_string();
+    let h = Harness::with_pair(server, pair);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    assert!(h.server.requests_to("/auth/refresh").is_empty());
+}
