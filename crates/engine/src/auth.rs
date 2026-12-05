@@ -2,7 +2,7 @@
 //! in a token pair (sync spec, section 2). `Auth` keeps nothing on disk.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use posthouse_protocol::{
     Assertion, NewDevice, PasskeyOptions, PasskeySignIn, PasswordSignIn, TokenPair,
@@ -10,7 +10,7 @@ use posthouse_protocol::{
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-use crate::engine::{EngineError, runtime};
+use crate::engine::{EngineError, runtime, time_after};
 use crate::sync::AppVersion;
 use crate::sync::client::{Api, Failure};
 use crate::sync::transport::{ReqwestTransport, Transport};
@@ -119,7 +119,7 @@ impl Auth {
                     status: 429,
                     retry_after,
                 } => EngineError::TryLater {
-                    retry_at: SystemTime::now() + retry_after.unwrap_or(TRY_LATER),
+                    retry_at: time_after(retry_after.unwrap_or(TRY_LATER)),
                 },
                 failure => EngineError::from(failure),
             })

@@ -125,6 +125,17 @@ impl From<Failure> for EngineError {
     }
 }
 
+/// The latest a time the server gives can be: a `Retry-After` too large
+/// to add to the clock waits this long instead.
+const LONGEST_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The time `wait` from now, bounded so a huge wait from the server can't
+/// overflow the clock.
+pub(crate) fn time_after(wait: Duration) -> SystemTime {
+    let now = SystemTime::now();
+    now.checked_add(wait).unwrap_or_else(|| now + LONGEST_RETRY)
+}
+
 /// A number from 0 to 1 that shortens each backoff wait.
 pub type Jitter = Arc<dyn Fn() -> f64 + Send + Sync>;
 
@@ -376,14 +387,14 @@ impl Core {
                         Failure::Busy {
                             retry_after: Some(wait),
                             ..
-                        } => wait,
+                        } => wait.min(LONGEST_RETRY),
                         _ => backoff(attempt, (self.jitter)()),
                     };
                     attempt = attempt.saturating_add(1);
                     tracing::warn!(?failure, wait_secs = wait.as_secs(), "sync failed; waiting");
                     let status = match failure {
                         Failure::Offline(_) | Failure::Busy { .. } => SyncStatus::Offline {
-                            retry_at: SystemTime::now() + wait,
+                            retry_at: time_after(wait),
                         },
                         other => SyncStatus::Failing {
                             reason: describe(&other),
@@ -429,10 +440,10 @@ impl Core {
                 // The Mailbox may be gone: `/v1/me` says.
                 self.me_wanted.store(true, Ordering::SeqCst);
             }
-            worst = match worst {
-                Err(held) if rank(&held) >= rank(&failure) => Err(held),
-                _ => Err(failure),
-            };
+            worst = Err(match worst {
+                Err(held) => worse(held, failure),
+                Ok(()) => failure,
+            });
         }
         worst
     }
@@ -507,6 +518,22 @@ fn rank(failure: &Failure) -> u8 {
         Failure::Offline(_) | Failure::Busy { .. } => 3,
         Failure::NotFound | Failure::Unauthorized | Failure::SignInFailed => 2,
         Failure::Bug(_) | Failure::ChangesExpired => 1,
+    }
+}
+
+/// The failure of two the loop acts on. Of two worth waiting for, the one
+/// with the longer `Retry-After` wins, so every Mailbox waits at least as
+/// long as the server asked (sync spec, section 10).
+fn worse(held: Failure, new: Failure) -> Failure {
+    let retry_after = |failure: &Failure| match failure {
+        Failure::Busy { retry_after, .. } => *retry_after,
+        _ => None,
+    };
+    match rank(&held).cmp(&rank(&new)) {
+        std::cmp::Ordering::Greater => held,
+        std::cmp::Ordering::Less => new,
+        std::cmp::Ordering::Equal if retry_after(&new) > retry_after(&held) => new,
+        std::cmp::Ordering::Equal => held,
     }
 }
 
