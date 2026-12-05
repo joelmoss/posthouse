@@ -282,6 +282,10 @@ and calls `signed_out`. The app deletes the tokens.
   delete, `sign_out()` fails with `Bug`, and the next call tries the delete
   again without asking the server. After a `device-revoked`, the status
   says `Failing` and the app calls `sign_out()` to try again.
+- Once the request is sent, it and what follows run as one task. If the
+  app stops waiting on `sign_out()`, the sign-out still finishes: the data
+  directory goes and `signed_out` is called, or with no answer the loop
+  starts again.
 - Sign-out deletes the store's files even while the app holds a store
   handle, so the app must drop its handles on `signed_out`.
 

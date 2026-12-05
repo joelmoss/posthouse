@@ -228,60 +228,16 @@ impl Engine {
     /// be woken. Does nothing if it is running, or once signing out has
     /// begun. During a `stop()`, the new loop starts once the old one exits.
     pub fn start(&self) {
-        if self.core.signing_out.load(Ordering::SeqCst) || self.core.signed_out_here() {
+        if self.core.signing_out.load(Ordering::SeqCst) {
             return;
         }
-        let mut slot = lock(&self.core.run);
-        let previous = match &*slot {
-            Some(run) if !run.exited() => {
-                if !run.stop.is_set() {
-                    return;
-                }
-                Some(run.wait())
-            }
-            _ => None,
-        };
-        let stop = Arc::new(Stop::default());
-        let (alive, exited) = watch::channel(());
-        let core = Arc::clone(&self.core);
-        let looping = Arc::clone(&stop);
-        let task = async move {
-            // Dropped when the task ends, which is what `exited` hears.
-            let _alive = alive;
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            core.run_loop(looping).await;
-        };
-        self.core
-            .handle
-            .spawn(task.with_subscriber(self.core.dispatch.clone()));
-        *slot = Some(Run { stop, exited });
+        self.core.start();
     }
 
     /// Stops the sync loop between pages, and returns once it has. The run
     /// stays registered until it exits, so a second `stop()` waits too.
     pub async fn stop(&self) {
-        let run = lock(&self.core.run)
-            .as_ref()
-            .map(|run| (Arc::clone(&run.stop), run.wait()));
-        let Some((stop, exited)) = run else { return };
-        stop.set();
-        exited.await;
-        let mut slot = lock(&self.core.run);
-        if slot
-            .as_ref()
-            .is_some_and(|run| Arc::ptr_eq(&run.stop, &stop))
-        {
-            *slot = None;
-        }
-    }
-
-    /// Whether the loop runs and hasn't been asked to stop.
-    fn running(&self) -> bool {
-        lock(&self.core.run)
-            .as_ref()
-            .is_some_and(|run| !run.exited() && !run.stop.is_set())
+        self.core.stop().await;
     }
 
     /// Syncs every Mailbox now, cutting short any wait.
@@ -321,32 +277,31 @@ impl Engine {
         }
         // Clears `signing_out` and restarts the loop however this ends,
         // even if the caller drops the future part-way.
-        let _signing_out = SigningOut {
-            engine: self,
-            was_running: self.running(),
+        let signing_out = SigningOut {
+            core: Arc::clone(core),
+            was_running: core.running(),
         };
-        self.stop().await;
-        let session = Arc::clone(&core.session);
-        let answer = core
-            .handle
-            .spawn(async move { session.sign_out().await }.with_subscriber(core.dispatch.clone()))
-            .await;
-        let kept = match answer {
-            Err(_) => Some(EngineError::bug("the sign-out task failed")),
-            Ok(Err(Failure::Offline(_) | Failure::Busy { .. })) => Some(EngineError::Offline),
-            // Any answer: the Device is signed out, or never will be by this
-            // app.
-            Ok(answer) => {
-                if let Err(failure) = answer {
-                    tracing::warn!(?failure, "sign-out refused; signing out here");
+        core.stop().await;
+        // The request and what follows it run as one task, so a caller that
+        // stops waiting can't leave the server signed out and the data kept.
+        let task = async move {
+            let core = &signing_out.core;
+            match core.session.sign_out().await {
+                Err(Failure::Offline(_) | Failure::Busy { .. }) => Err(EngineError::Offline),
+                // Any answer: the Device is signed out, or never will be by
+                // this app.
+                answer => {
+                    if let Err(failure) = answer {
+                        tracing::warn!(?failure, "sign-out refused; signing out here");
+                    }
+                    core.finish_sign_out(SignedOutReason::SignedOut)
                 }
-                None
             }
         };
-        match kept {
-            Some(error) => Err(error),
-            None => core.finish_sign_out(SignedOutReason::SignedOut),
-        }
+        core.handle
+            .spawn(task.with_subscriber(core.dispatch.clone()))
+            .await
+            .unwrap_or_else(|_| Err(EngineError::bug("the sign-out task failed")))
     }
 
     /// The store, for reading.
@@ -368,17 +323,18 @@ impl Drop for Engine {
 }
 
 /// A `sign_out()` on its way. When it ends, the loop starts again if it was
-/// running; once signed out here, `start()` does nothing.
-struct SigningOut<'a> {
-    engine: &'a Engine,
+/// running; once signed out here, or once the `Engine` is dropped, it
+/// doesn't.
+struct SigningOut {
+    core: Arc<Core>,
     was_running: bool,
 }
 
-impl Drop for SigningOut<'_> {
+impl Drop for SigningOut {
     fn drop(&mut self) {
-        self.engine.core.signing_out.store(false, Ordering::SeqCst);
+        self.core.signing_out.store(false, Ordering::SeqCst);
         if self.was_running {
-            self.engine.start();
+            self.core.start();
         }
     }
 }
@@ -490,6 +446,63 @@ impl Core {
     /// still to delete.
     fn signed_out_here(&self) -> bool {
         self.signed_out.load(Ordering::SeqCst) || lock(&self.cleanup).is_some()
+    }
+
+    /// `Engine::start`, which also does nothing once the `Engine` is
+    /// dropped or signed out here.
+    fn start(self: &Arc<Self>) {
+        if self.dropped.load(Ordering::SeqCst) || self.signed_out_here() {
+            return;
+        }
+        let mut slot = lock(&self.run);
+        let previous = match &*slot {
+            Some(run) if !run.exited() => {
+                if !run.stop.is_set() {
+                    return;
+                }
+                Some(run.wait())
+            }
+            _ => None,
+        };
+        let stop = Arc::new(Stop::default());
+        let (alive, exited) = watch::channel(());
+        let core = Arc::clone(self);
+        let looping = Arc::clone(&stop);
+        let task = async move {
+            // Dropped when the task ends, which is what `exited` hears.
+            let _alive = alive;
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            core.run_loop(looping).await;
+        };
+        self.handle
+            .spawn(task.with_subscriber(self.dispatch.clone()));
+        *slot = Some(Run { stop, exited });
+    }
+
+    /// `Engine::stop`.
+    async fn stop(&self) {
+        let run = lock(&self.run)
+            .as_ref()
+            .map(|run| (Arc::clone(&run.stop), run.wait()));
+        let Some((stop, exited)) = run else { return };
+        stop.set();
+        exited.await;
+        let mut slot = lock(&self.run);
+        if slot
+            .as_ref()
+            .is_some_and(|run| Arc::ptr_eq(&run.stop, &stop))
+        {
+            *slot = None;
+        }
+    }
+
+    /// Whether the loop runs and hasn't been asked to stop.
+    fn running(&self) -> bool {
+        lock(&self.run)
+            .as_ref()
+            .is_some_and(|run| !run.exited() && !run.stop.is_set())
     }
 
     async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) {

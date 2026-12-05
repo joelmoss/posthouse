@@ -564,6 +564,36 @@ async fn a_sign_out_dropped_part_way_leaves_the_engine_working() {
     assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignedOut]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_dropped_while_the_server_answers_still_signs_out_here() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    let (arrived, release) = h.server.gate(to("/auth/sign-out"));
+
+    {
+        let mut sign_out = std::pin::pin!(h.engine.sign_out());
+        tokio::select! {
+            answer = &mut sign_out => panic!("{answer:?}"),
+            arrived = arrived => arrived.unwrap(),
+        }
+    }
+    release.send(()).unwrap();
+    let heard = h
+        .recorder
+        .wait_for(|heard| heard.contains(&Heard::SignedOut(SignedOutReason::SignedOut)));
+    tokio::time::timeout(Duration::from_secs(3600), heard)
+        .await
+        .expect("signed_out was never heard");
+
+    assert!(!h.data_dir().exists());
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignedOut]);
+    assert_eq!(h.server.requests_to("/auth/sign-out").len(), 1);
+    assert_eq!(h.engine.sign_out().await, Err(EngineError::SignedOut));
+}
+
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn device_revoked_with_a_data_directory_that_wont_delete_fails_until_sign_out() {
