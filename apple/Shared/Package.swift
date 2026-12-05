@@ -1,7 +1,8 @@
 // swift-tools-version: 6.2
 // Code shared by the Mac and iPhone apps: the engine wrapper and models, the
 // reader setup, composer logic, and settings screens. The compiled Rust engine
-// joins it as an XCFramework.
+// joins it as an XCFramework, which bin/build-bridge builds with the Swift
+// bindings in Sources/PosthouseEngine. Run it before building this package.
 import PackageDescription
 
 let package = Package(
@@ -11,6 +12,26 @@ let package = Package(
         .library(name: "PosthouseShared", targets: ["PosthouseShared"]),
     ],
     targets: [
-        .target(name: "PosthouseShared"),
+        .target(
+            name: "PosthouseShared",
+            dependencies: ["PosthouseEngine"]
+        ),
+        // The Swift bindings UniFFI generates, over the engine's C module.
+        .target(
+            name: "PosthouseEngine",
+            dependencies: ["PosthouseEngineFFI"],
+            linkerSettings: [
+                // What the Rust library needs, from rustc's
+                // --print native-static-libs.
+                .linkedFramework("Security"),
+                .linkedFramework("CoreFoundation"),
+                .linkedLibrary("iconv"),
+            ]
+        ),
+        .binaryTarget(name: "PosthouseEngineFFI", path: "PosthouseEngine.xcframework"),
+        .testTarget(
+            name: "PosthouseSharedTests",
+            dependencies: ["PosthouseShared", "PosthouseEngine"]
+        ),
     ]
 )

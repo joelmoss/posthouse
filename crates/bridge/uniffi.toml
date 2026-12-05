@@ -1,0 +1,6 @@
+# The Swift module the generated bindings make, and the C module under it,
+# which the XCFramework's module map names (bin/build-bridge).
+[bindings.swift]
+module_name = "PosthouseEngine"
+ffi_module_name = "PosthouseEngineFFI"
+ffi_module_filename = "PosthouseEngineFFI"
