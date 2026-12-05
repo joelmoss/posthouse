@@ -10,7 +10,8 @@
   --accent-text: #ffffff;
   --accent-hover: #234fb8;
   --danger: #b4261d;
-  --ok: #1f7a45;
+  /* Dark enough for its badge's tint too, at 4.9:1. */
+  --ok: #1c7040;
   --warn: #9a5b00;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --focus: color-mix(in srgb, var(--accent) 35%, transparent);
@@ -129,6 +130,12 @@ input {
   border: 1px solid var(--line);
   border-radius: var(--radius);
   transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+/* The browser's own grey is too faint on --bg, in both themes. */
+input::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 
 input:focus {
