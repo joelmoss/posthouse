@@ -120,6 +120,7 @@ impl From<Failure> for EngineError {
             Failure::UpgradeRequired => EngineError::UpgradeRequired,
             Failure::ChangesExpired => EngineError::bug("changes expired"),
             Failure::Stopped => EngineError::bug("stopped"),
+            Failure::HashMismatch => EngineError::bug("the raw message didn't match its hash"),
             Failure::Bug(reason) => EngineError::Bug { reason },
         }
     }
@@ -209,6 +210,7 @@ impl Engine {
             Arc::clone(&session),
             seams.runtime.clone(),
             dispatch.clone(),
+            Arc::clone(&seams.jitter),
         ));
         let core = Arc::new(Core {
             session,
@@ -776,7 +778,7 @@ fn rank(failure: &Failure) -> u8 {
         Failure::UpgradeRequired => 4,
         Failure::Offline(_) | Failure::Busy { .. } => 3,
         Failure::NotFound | Failure::Unauthorized | Failure::SignInFailed => 2,
-        Failure::Bug(_) | Failure::ChangesExpired => 1,
+        Failure::Bug(_) | Failure::ChangesExpired | Failure::HashMismatch => 1,
     }
 }
 
@@ -808,6 +810,7 @@ fn describe(failure: &Failure) -> String {
         Failure::ChangesExpired => "changes-expired".into(),
         Failure::UpgradeRequired => "upgrade-required".into(),
         Failure::Stopped => "stopped".into(),
+        Failure::HashMismatch => "hash-mismatch".into(),
         Failure::Bug(reason) => reason.clone(),
     }
 }

@@ -375,11 +375,20 @@ number. The engine passes that map to the sanitiser as `content_ids`, so
 - It downloads them two at a time.
 - `body()` jumps the queue: its download starts at once, without waiting
   for one of the two slots, and its Message leaves the queue.
-- Prefetch pauses while the loop backs off, and when one of its own
-  downloads gets no answer or a busy server. It goes on after the next pass
-  that syncs every Mailbox.
-- A body the server doesn't have, or whose bytes don't match, isn't
+- Prefetch pauses while the loop backs off, and goes on after the next
+  pass that syncs every Mailbox. So does a download of its own that fails
+  in a way the loop deals with, such as a revoked Device.
+- A download of its own that gets a busy server waits for its
+  `Retry-After`, even if a pass syncs every Mailbox sooner. One that gets
+  no answer, or a busy server with no `Retry-After`, backs off as the loop
+  does: from 1 second, doubling, up to 5 minutes. A success resets it.
+  Prefetch then goes on by itself, and a cut-off download resumes with
+  `Range`. Either way the body goes back at the front of the queue.
+- A body the server doesn't have (`404`), or whose bytes don't match, isn't
   prefetched again until the engine is opened again. `body()` still tries.
+- After any other failure, such as a `416` for a resume or a full disk, the
+  body is queued again on the next pass that syncs every Mailbox, and
+  downloads from the start if its `.part` file was deleted.
 - `stop()` empties the queue. Dropping the engine or signing out stops
   prefetch, and downloads on their way keep nothing.
 
