@@ -140,7 +140,9 @@ pub struct MessageBody {
 /// A message's body, decoded from its charset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodyText {
-    /// The HTML parts of its HTML body, in order.
+    /// The parts of its HTML body, in order: each HTML part as it is, and
+    /// each text part, such as a mailing list's footer, escaped in a
+    /// `<div style="white-space: pre-wrap">`.
     Html(String),
     /// The text parts of its text body, in order, when it has no HTML.
     Text(String),
@@ -159,36 +161,65 @@ pub fn body(raw: &[u8]) -> MessageBody {
         return MessageBody::default();
     };
     let root = message.root();
-    let joined = |parts: Vec<MessagePart<'_>>| {
-        parts
-            .iter()
-            .map(|part| part.text().unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let html: Vec<_> = root
-        .html_body()
-        .filter(|part| matches!(part.kind(), PartKind::Html))
-        .collect();
-    let text = if html.is_empty() {
-        BodyText::Text(joined(
+    let html_body: Vec<_> = root.html_body().collect();
+    let text = if html_body
+        .iter()
+        .any(|part| matches!(part.kind(), PartKind::Html))
+    {
+        BodyText::Html(
+            html_body
+                .iter()
+                .filter_map(|part| match part.kind() {
+                    PartKind::Html => Some(part.text().unwrap_or_default().into_owned()),
+                    // Text standing in for an HTML part, such as a mailing
+                    // list's footer: shown as text.
+                    PartKind::Text => Some(format!(
+                        r#"<div style="white-space: pre-wrap">{}</div>"#,
+                        escape_html(&part.text().unwrap_or_default())
+                    )),
+                    // Media no `cid:` uses is an attachment.
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    } else {
+        BodyText::Text(
             root.text_body()
                 .filter(|part| matches!(part.kind(), PartKind::Text))
-                .collect(),
-        ))
-    } else {
-        BodyText::Html(joined(html))
+                .map(|part| part.text().unwrap_or_default().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     };
-    let content_ids = leaf_parts(&root)
-        .into_iter()
-        .filter_map(|(number, part)| {
-            let id = part.content_id()?.trim();
-            let id = id.strip_prefix('<').unwrap_or(id);
-            let id = id.strip_suffix('>').unwrap_or(id);
-            (!id.is_empty()).then(|| (id.to_lowercase(), number))
-        })
-        .collect();
+    let mut content_ids = BTreeMap::new();
+    for (number, part) in leaf_parts(&root) {
+        let Some(id) = part.content_id() else {
+            continue;
+        };
+        let id = id.trim();
+        let id = id.strip_prefix('<').unwrap_or(id);
+        let id = id.strip_suffix('>').unwrap_or(id);
+        if !id.is_empty() {
+            // Of two parts with one Content-ID, the first is kept.
+            content_ids.entry(id.to_lowercase()).or_insert(number);
+        }
+    }
     MessageBody { text, content_ids }
+}
+
+/// Text escaped for HTML.
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// The key a reply's subject is compared against, to tell whether it
@@ -393,7 +424,10 @@ fn attachment_parts<'m>(message: &MessageRef<'m>) -> Vec<(String, MessagePart<'m
             let used_inline = part
                 .content_id()
                 .is_some_and(|id| used_by_html.contains(&id.trim().to_lowercase()));
-            (marked || named_file || part.is_message()) && !used_inline
+            // Media in the body that no `cid:` uses, such as an image
+            // after the text: the body doesn't show it, so it is listed.
+            let inline_media = in_body && !part.is_text() && !part.is_message();
+            (marked || named_file || part.is_message() || inline_media) && !used_inline
         })
         .collect()
 }
