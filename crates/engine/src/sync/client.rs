@@ -1,0 +1,332 @@
+//! Typed calls to the API, the `Posthouse-App` header, and the token pair
+//! with its refreshes (sync spec, sections 1, 2 and 10).
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use posthouse_protocol::{
+    Changes, Labels, Me, Messages, PasskeyOptions, PasskeySignIn, PasswordSignIn, Platform,
+    Problem, Refresh, TokenPair,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use super::transport::{Method, Request, Response, Transport};
+use crate::engine::TokenStore;
+
+/// How long before its access token expires a pair is refreshed.
+const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// The app and its version, sent as `Posthouse-App` on every request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppVersion {
+    pub platform: Platform,
+    /// Such as `1.4.0`.
+    pub version: String,
+    /// Such as `212`.
+    pub build: String,
+}
+
+impl AppVersion {
+    /// The header's value, such as `mac 1.4.0 (212)`.
+    pub fn header(&self) -> String {
+        let platform = match self.platform {
+            Platform::Mac => "mac",
+            Platform::Ios => "ios",
+        };
+        format!("{platform} {} ({})", self.version, self.build)
+    }
+}
+
+/// Why a call failed, sorted by what the engine does about it. None carries
+/// mail content: only problem types, statuses and what failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// No answer.
+    Offline(String),
+    /// `429`, `503` or another `5xx`: wait for `Retry-After`, or back off.
+    Busy {
+        status: u16,
+        retry_after: Option<Duration>,
+    },
+    /// `401 unauthorized`, still, after a refresh.
+    Unauthorized,
+    /// `401 sign-in-failed`, or `429` on a sign-in.
+    SignInFailed,
+    /// `401 device-revoked`.
+    Revoked,
+    /// `404 not-found`.
+    NotFound,
+    /// `410 changes-expired`.
+    ChangesExpired,
+    /// `426`.
+    UpgradeRequired,
+    /// `stop()` was called; not an error.
+    Stopped,
+    /// Something that shouldn't happen: a `400`, an answer the engine can't
+    /// read, a store that failed.
+    Bug(String),
+}
+
+impl Failure {
+    /// The failure an answer of this status and problem is.
+    fn from_response(response: &Response) -> Failure {
+        let problem: Option<Problem> = serde_json::from_slice(&response.body).ok();
+        let name = problem.as_ref().and_then(|p| p.name());
+        let retry_after = response
+            .header("retry-after")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        match (response.status, name) {
+            (401, Some("device-revoked")) => Failure::Revoked,
+            (401, Some("sign-in-failed")) => Failure::SignInFailed,
+            (401, _) => Failure::Unauthorized,
+            (404, _) => Failure::NotFound,
+            (410, Some("changes-expired")) => Failure::ChangesExpired,
+            (426, _) => Failure::UpgradeRequired,
+            (status @ (429 | 500..=599), _) => Failure::Busy {
+                status,
+                retry_after,
+            },
+            (status, Some(name)) => Failure::Bug(format!("{status} {name}")),
+            (status, None) => Failure::Bug(format!("status {status}")),
+        }
+    }
+}
+
+/// The calls that need no token: sign-in and refresh.
+pub(crate) struct Api {
+    transport: Arc<dyn Transport>,
+    app: String,
+}
+
+impl Api {
+    pub(crate) fn new(transport: Arc<dyn Transport>, app: &AppVersion) -> Api {
+        Api {
+            transport,
+            app: app.header(),
+        }
+    }
+
+    fn request(&self, method: Method, path: String) -> Request {
+        Request {
+            method,
+            path,
+            query: Vec::new(),
+            headers: vec![("posthouse-app".into(), self.app.clone())],
+            body: None,
+        }
+    }
+
+    fn post<B: Serialize>(&self, path: &str, body: &B) -> Result<Request, Failure> {
+        let mut request = self.request(Method::Post, path.into());
+        let body = serde_json::to_vec(body).map_err(|_| Failure::Bug("encoding".into()))?;
+        request.body = Some(body);
+        Ok(request)
+    }
+
+    /// Sends the request, and turns an error status into a [`Failure`].
+    async fn send(&self, request: Request) -> Result<Response, Failure> {
+        let path = request.path.clone();
+        let response = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|e| Failure::Offline(e.0))?;
+        if response.status >= 400 {
+            let failure = Failure::from_response(&response);
+            tracing::debug!(%path, status = response.status, ?failure, "request failed");
+            return Err(failure);
+        }
+        Ok(response)
+    }
+
+    pub(crate) async fn passkey_begin(&self) -> Result<PasskeyOptions, Failure> {
+        let request = self.request(Method::Post, "/v1/auth/passkey/begin".into());
+        read(&self.send(request).await?)
+    }
+
+    pub(crate) async fn passkey_finish(&self, body: &PasskeySignIn) -> Result<TokenPair, Failure> {
+        let request = self.post("/v1/auth/passkey/finish", body)?;
+        read(&self.send(request).await?)
+    }
+
+    pub(crate) async fn sign_in_password(
+        &self,
+        body: &PasswordSignIn,
+    ) -> Result<TokenPair, Failure> {
+        let request = self.post("/v1/auth/password", body)?;
+        match self.send(request).await {
+            // A wait after too many guesses, on a sign-in.
+            Err(Failure::Busy { status: 429, .. }) => Err(Failure::SignInFailed),
+            Err(failure) => Err(failure),
+            Ok(response) => read(&response),
+        }
+    }
+
+    async fn refresh(&self, refresh_token: String) -> Result<TokenPair, Failure> {
+        let request = self.post("/v1/auth/refresh", &Refresh { refresh_token })?;
+        read(&self.send(request).await?)
+    }
+}
+
+/// Reads a JSON answer. A body that doesn't match is a bug; the error says
+/// where, never what it found, since that could be mail.
+fn read<T: DeserializeOwned>(response: &Response) -> Result<T, Failure> {
+    serde_json::from_slice(&response.body).map_err(|e| {
+        Failure::Bug(format!(
+            "unreadable answer ({:?} at line {} column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    })
+}
+
+/// The token pair, kept fresh.
+struct Current {
+    pair: TokenPair,
+    /// When its access token expires, on tokio's clock.
+    expires: Instant,
+}
+
+impl Current {
+    fn new(pair: TokenPair) -> Current {
+        // The pair names a wall-clock time; the engine waits on tokio's
+        // clock, so the time left is measured once, now.
+        let left = humantime::parse_rfc3339(&pair.access_expires_at)
+            .ok()
+            .and_then(|at| at.duration_since(SystemTime::now()).ok());
+        if left.is_none() {
+            tracing::warn!("access token has expired or its expiry can't be read");
+        }
+        Current {
+            expires: Instant::now() + left.unwrap_or_default(),
+            pair,
+        }
+    }
+}
+
+/// The signed-in calls: each carries the access token, which is refreshed a
+/// few minutes before it expires and after a `401 unauthorized`.
+pub(crate) struct Session {
+    api: Api,
+    current: Mutex<Current>,
+    /// Held while a refresh is on its way, so there is only ever one.
+    refreshing: tokio::sync::Mutex<()>,
+    token_store: Arc<dyn TokenStore>,
+}
+
+impl Session {
+    pub(crate) fn new(api: Api, pair: TokenPair, token_store: Arc<dyn TokenStore>) -> Session {
+        Session {
+            api,
+            current: Mutex::new(Current::new(pair)),
+            refreshing: tokio::sync::Mutex::new(()),
+            token_store,
+        }
+    }
+
+    fn current(&self) -> (String, Instant) {
+        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        (current.pair.access_token.clone(), current.expires)
+    }
+
+    /// Swaps the refresh token for a new pair, unless the access token
+    /// `stale` has already been replaced. A second caller waits for the
+    /// first one's refresh and uses its pair. The new pair goes to the
+    /// `TokenStore` before anything uses it.
+    async fn refresh(&self, stale: &str) -> Result<(), Failure> {
+        let _one_at_a_time = self.refreshing.lock().await;
+        let refresh_token = {
+            let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            if current.pair.access_token != stale {
+                return Ok(());
+            }
+            current.pair.refresh_token.clone()
+        };
+        let pair = match self.api.refresh(refresh_token).await {
+            Ok(pair) => pair,
+            // The server answers `unauthorized` only for an access token.
+            Err(Failure::Unauthorized) => return Err(Failure::Revoked),
+            Err(failure) => return Err(failure),
+        };
+        tracing::info!(device_id = %pair.device_id, "refreshed the token pair");
+        self.token_store.save(pair.clone());
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Current::new(pair);
+        Ok(())
+    }
+
+    /// Sends a signed-in request, refreshing first if the access token is
+    /// about to expire, and again, then retrying once, after a `401`.
+    async fn send(&self, request: Request) -> Result<Response, Failure> {
+        let (mut token, expires) = self.current();
+        if Instant::now() + REFRESH_MARGIN >= expires {
+            self.refresh(&token).await?;
+            token = self.current().0;
+        }
+        match self.api.send(signed(request.clone(), &token)).await {
+            Err(Failure::Unauthorized) => {
+                self.refresh(&token).await?;
+                let token = self.current().0;
+                self.api.send(signed(request, &token)).await
+            }
+            answer => answer,
+        }
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: String,
+        query: Vec<(String, String)>,
+    ) -> Result<T, Failure> {
+        let mut request = self.api.request(Method::Get, path);
+        request.query = query;
+        read(&self.send(request).await?)
+    }
+
+    pub(crate) async fn me(&self) -> Result<Me, Failure> {
+        self.get("/v1/me".into(), Vec::new()).await
+    }
+
+    pub(crate) async fn labels(&self, mailbox_id: Uuid) -> Result<Labels, Failure> {
+        self.get(format!("/v1/mailboxes/{mailbox_id}/labels"), Vec::new())
+            .await
+    }
+
+    pub(crate) async fn messages(
+        &self,
+        mailbox_id: Uuid,
+        cursor: Option<String>,
+    ) -> Result<Messages, Failure> {
+        let query = cursor.map(|c| ("cursor".into(), c)).into_iter().collect();
+        self.get(format!("/v1/mailboxes/{mailbox_id}/messages"), query)
+            .await
+    }
+
+    pub(crate) async fn changes(
+        &self,
+        mailbox_id: Uuid,
+        since: i64,
+        cursor: Option<String>,
+    ) -> Result<Changes, Failure> {
+        let mut query = vec![("since".into(), since.to_string())];
+        query.extend(cursor.map(|c| ("cursor".into(), c)));
+        self.get(format!("/v1/mailboxes/{mailbox_id}/changes"), query)
+            .await
+    }
+
+    pub(crate) async fn sign_out(&self) -> Result<(), Failure> {
+        let request = self.api.request(Method::Post, "/v1/auth/sign-out".into());
+        self.send(request).await.map(|_| ())
+    }
+}
+
+fn signed(mut request: Request, token: &str) -> Request {
+    request
+        .headers
+        .push(("authorization".into(), format!("Bearer {token}")));
+    request
+}

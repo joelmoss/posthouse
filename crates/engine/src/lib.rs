@@ -1,5 +1,9 @@
 //! The on-device core: local store, search, sync client and outbox,
 //! exported to the apps through UniFFI.
 
+pub mod auth;
+pub mod engine;
+pub mod log;
 pub mod sanitise;
 pub mod store;
+pub mod sync;

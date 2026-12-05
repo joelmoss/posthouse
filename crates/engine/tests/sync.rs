@@ -1,0 +1,621 @@
+//! The sync client, through the engine's public API against a fake server
+//! (docs/engine.md, "Sync").
+
+mod support;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use posthouse_engine::engine::{
+    BODIES_DIR, Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus,
+    TokenStore,
+};
+use posthouse_engine::log::{LogLevel, Logger};
+use posthouse_engine::store::{Store, View};
+use posthouse_engine::sync::AppVersion;
+use posthouse_protocol::{LabelRole, Platform, TokenPair};
+use support::{APP, Events, FakeServer, problem, to};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Heard {
+    Views(Vec<View>),
+    Status(SyncStatus),
+    SignedOut(SignedOutReason),
+}
+
+/// The observer, token store and logger, recording what they hear.
+#[derive(Default)]
+struct Recorder {
+    heard: Mutex<Vec<Heard>>,
+    changed: Notify,
+    logs: Mutex<Vec<String>>,
+    events: Mutex<Option<Events>>,
+}
+
+impl Recorder {
+    fn hear(&self, heard: Heard) {
+        self.heard.lock().unwrap().push(heard);
+        self.changed.notify_waiters();
+    }
+
+    fn heard(&self) -> Vec<Heard> {
+        self.heard.lock().unwrap().clone()
+    }
+
+    /// Waits until `done` holds for what has been heard.
+    async fn wait_for(&self, done: impl Fn(&[Heard]) -> bool) {
+        loop {
+            let changed = self.changed.notified();
+            if done(&self.heard()) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Waits for the `n`th time the engine goes idle.
+    async fn idle(&self, n: usize) {
+        self.wait_for(|heard| count(heard, &Heard::Status(SyncStatus::Idle)) >= n)
+            .await;
+    }
+}
+
+fn count(heard: &[Heard], wanted: &Heard) -> usize {
+    heard.iter().filter(|h| *h == wanted).count()
+}
+
+impl Observer for Recorder {
+    fn views_changed(&self, views: Vec<View>) {
+        self.hear(Heard::Views(views));
+    }
+    fn status(&self, status: SyncStatus) {
+        self.hear(Heard::Status(status));
+    }
+    fn signed_out(&self, reason: SignedOutReason) {
+        self.hear(Heard::SignedOut(reason));
+    }
+}
+
+impl TokenStore for Recorder {
+    fn save(&self, tokens: TokenPair) {
+        if let Some(events) = &*self.events.lock().unwrap() {
+            events
+                .lock()
+                .unwrap()
+                .push(format!("saved {}", tokens.access_token));
+        }
+    }
+}
+
+impl Logger for Recorder {
+    fn log(&self, level: LogLevel, message: String) {
+        self.logs
+            .lock()
+            .unwrap()
+            .push(format!("{level:?} {message}"));
+    }
+}
+
+struct Harness {
+    server: FakeServer,
+    engine: Engine,
+    recorder: Arc<Recorder>,
+    dir: TempDir,
+}
+
+impl Harness {
+    fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("engine")
+    }
+
+    fn store(&self) -> Arc<Store> {
+        self.engine.store().unwrap()
+    }
+
+    /// The subjects of the Mailbox's Messages, by the store, in any order.
+    fn subjects(&self, mailbox: Uuid) -> Vec<String> {
+        let store = self.store();
+        let mut subjects = Vec::new();
+        for label in store.labels(mailbox).unwrap() {
+            let view = View {
+                mailbox_id: mailbox,
+                label_id: label.id,
+            };
+            for row in store.rows(view, 0, 1000).unwrap() {
+                for message in store.thread(mailbox, row.thread_id).unwrap() {
+                    if !subjects.contains(&message.subject) {
+                        subjects.push(message.subject);
+                    }
+                }
+            }
+        }
+        subjects.sort();
+        subjects
+    }
+}
+
+fn app() -> AppVersion {
+    AppVersion {
+        platform: Platform::Mac,
+        version: "1.4.0".into(),
+        build: "212".into(),
+    }
+}
+
+fn harness(server: FakeServer) -> Harness {
+    harness_logging(server, LogLevel::Warn)
+}
+
+fn harness_logging(server: FakeServer, log_level: LogLevel) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    *recorder.events.lock().unwrap() = Some(Arc::clone(&server.events));
+    let config = EngineConfig {
+        data_dir: dir.path().join("engine"),
+        server_url: "https://posthouse.test".into(),
+        app: app(),
+    };
+    let seams = Seams {
+        transport: Arc::new(server.clone()),
+        runtime: tokio::runtime::Handle::current(),
+        jitter: Arc::new(|| 0.0),
+        log_level,
+    };
+    let engine = Engine::open_with(
+        config,
+        server.sign_in(),
+        recorder.clone(),
+        recorder.clone(),
+        recorder.clone(),
+        seams,
+    )
+    .unwrap();
+    Harness {
+        server,
+        engine,
+        recorder,
+        dir,
+    }
+}
+
+fn inbox_view(h: &Harness, mailbox: Uuid) -> View {
+    View {
+        mailbox_id: mailbox,
+        label_id: h.server.label(mailbox, LabelRole::Inbox),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_syncs_every_mailbox_and_every_request_carries_the_app_version() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let inbox = server.label(mailbox, LabelRole::Inbox);
+    server.deliver(mailbox, "Plans for Thursday", "ada@example.org", &[inbox]);
+    let h = harness(server);
+
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    assert_eq!(h.subjects(mailbox), ["Plans for Thursday"]);
+    assert_eq!(
+        h.store().synced_version(mailbox).unwrap(),
+        Some(h.server.version(mailbox))
+    );
+    let requests = h.server.requests();
+    assert!(!requests.is_empty());
+    assert!(requests.iter().all(|r| r.app.as_deref() == Some(APP)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_401s_at_once_cause_one_refresh_whose_pair_is_saved_before_either_retries() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server.expire_access_tokens();
+    h.server.hold_together(2);
+    h.server.events.lock().unwrap().clear();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    let events = h.server.events.lock().unwrap().clone();
+    let refreshes: Vec<&String> = events
+        .iter()
+        .filter(|e| e.contains("auth/refresh"))
+        .collect();
+    assert_eq!(refreshes.len(), 1, "{events:#?}");
+    let saved = events.iter().position(|e| e == "saved pha_2").unwrap();
+    let retries: Vec<usize> = (0..events.len())
+        .filter(|&i| events[i].starts_with("request") && events[i].ends_with(" pha_2"))
+        .collect();
+    assert_eq!(retries.len(), 2, "{events:#?}");
+    assert!(retries.iter().all(|&i| i > saved), "{events:#?}");
+    let refused = events
+        .iter()
+        .filter(|e| e.contains("/changes pha_1"))
+        .count();
+    assert_eq!(refused, 2, "{events:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pair_is_refreshed_a_few_minutes_before_it_expires() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    assert!(h.server.requests_to("/auth/refresh").is_empty());
+
+    tokio::time::advance(Duration::from_secs(56 * 60)).await;
+    let advanced = tokio::time::Instant::now();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    // The refresh comes first, so nothing is sent with the old token.
+    let after: Vec<_> = h
+        .server
+        .requests()
+        .into_iter()
+        .filter(|r| r.at >= advanced)
+        .collect();
+    assert!(after[0].path.ends_with("/auth/refresh"), "{after:?}");
+    assert!(
+        after[1..]
+            .iter()
+            .all(|r| r.bearer.as_deref() == Some("pha_2")),
+        "{after:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_sync_interrupted_after_two_pages_restarts_and_ends_with_every_message() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let inbox = server.label(mailbox, LabelRole::Inbox);
+    let mut subjects: Vec<String> = (1..=5).map(|n| format!("Message {n}")).collect();
+    for subject in &subjects {
+        server.deliver(mailbox, subject, "ann@example.org", &[inbox]);
+    }
+    server.page_size(2);
+    server.fail_next(
+        |r| r.path.ends_with("/messages") && r.query.iter().any(|(_, v)| v == "4"),
+        Ok(problem(503, "unavailable", None)),
+    );
+    let h = harness(server);
+
+    h.engine.start();
+    h.recorder
+        .wait_for(|heard| {
+            heard
+                .iter()
+                .any(|h| matches!(h, Heard::Status(SyncStatus::Offline { .. })))
+        })
+        .await;
+    assert_eq!(h.store().synced_version(mailbox).unwrap(), None);
+    h.recorder.idle(1).await;
+
+    let cursors: Vec<Option<String>> = h
+        .server
+        .requests_to("/messages")
+        .iter()
+        .map(|r| r.query("cursor").map(str::to_owned))
+        .collect();
+    let page = |c: &str| Some(c.to_owned());
+    assert_eq!(
+        cursors,
+        [None, page("2"), page("4"), None, page("2"), page("4")]
+    );
+    subjects.sort();
+    assert_eq!(h.subjects(mailbox), subjects);
+    assert_eq!(
+        h.store().synced_version(mailbox).unwrap(),
+        Some(h.server.version(mailbox))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_stops_between_pages_and_start_begins_again() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let inbox = server.label(mailbox, LabelRole::Inbox);
+    for n in 1..=5 {
+        server.deliver(
+            mailbox,
+            &format!("Message {n}"),
+            "ann@example.org",
+            &[inbox],
+        );
+    }
+    server.page_size(2);
+    let (arrived, release) =
+        server.gate(|r| r.path.ends_with("/messages") && r.query.iter().any(|(_, v)| v == "2"));
+    let h = harness(server);
+
+    h.engine.start();
+    arrived.await.unwrap();
+    tokio::join!(h.engine.stop(), async { release.send(()).unwrap() });
+
+    assert_eq!(h.server.requests_to("/messages").len(), 2);
+    assert_eq!(h.store().synced_version(mailbox).unwrap(), None);
+
+    h.engine.start();
+    h.recorder.idle(1).await;
+    assert_eq!(h.subjects(mailbox).len(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_expired_runs_a_resync_that_removes_what_the_server_lost_and_keeps_bodies() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let inbox = server.label(mailbox, LabelRole::Inbox);
+    server.deliver(mailbox, "Kept", "ann@example.org", &[inbox]);
+    let lost = server.deliver(mailbox, "Lost", "bo@example.org", &[inbox]);
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    assert_eq!(h.subjects(mailbox), ["Kept", "Lost"]);
+    let bodies = h.data_dir().join(BODIES_DIR);
+    std::fs::create_dir_all(&bodies).unwrap();
+    std::fs::write(bodies.join(&lost.raw), b"From: bo@example.org\r\n\r\nHi").unwrap();
+
+    h.server.delete(mailbox, lost.id);
+    h.server.deliver(mailbox, "New", "cy@example.org", &[inbox]);
+    h.server.expire_changes(mailbox);
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    assert_eq!(h.subjects(mailbox), ["Kept", "New"]);
+    assert!(bodies.join(&lost.raw).exists());
+    assert_eq!(h.server.requests_to("/labels").len(), 2);
+    assert_eq!(
+        h.store().synced_version(mailbox).unwrap(),
+        Some(h.server.version(mailbox))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mailbox_gone_from_me_is_removed_and_a_new_one_gets_a_first_sync() {
+    let server = FakeServer::new();
+    let old = server.add_mailbox();
+    let old_inbox = server.label(old, LabelRole::Inbox);
+    server.deliver(old, "Old mail", "ann@example.org", &[old_inbox]);
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server.remove_mailbox(old);
+    let new = h.server.add_mailbox();
+    let new_inbox = h.server.label(new, LabelRole::Inbox);
+    h.server
+        .deliver(new, "New mail", "bo@example.org", &[new_inbox]);
+    h.engine.refresh_mailboxes();
+    h.recorder.idle(2).await;
+
+    let stored: Vec<Uuid> = h
+        .store()
+        .mailboxes()
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(stored, [new]);
+    assert_eq!(h.subjects(new), ["New mail"]);
+    assert_eq!(h.store().synced_version(old).unwrap(), None);
+    let old_view = View {
+        mailbox_id: old,
+        label_id: old_inbox,
+    };
+    assert!(
+        h.recorder
+            .heard()
+            .iter()
+            .any(|heard| matches!(heard, Heard::Views(v) if v.contains(&old_view)))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_503_with_retry_after_30_waits_30_seconds() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server
+        .fail_next(to("/changes"), Ok(problem(503, "unavailable", Some(30))));
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    let changes = h.server.requests_to("/changes");
+    let [.., failed, retried] = changes.as_slice() else {
+        panic!("{changes:?}")
+    };
+    assert_eq!(retried.at - failed.at, Duration::from_secs(30));
+    assert!(
+        h.recorder
+            .heard()
+            .iter()
+            .any(|heard| matches!(heard, Heard::Status(SyncStatus::Offline { .. })))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_now_cuts_a_backoff_short() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server
+        .fail_next(to("/changes"), Ok(problem(503, "unavailable", Some(300))));
+    h.engine.sync_now();
+    h.recorder
+        .wait_for(|heard| {
+            heard
+                .iter()
+                .any(|h| matches!(h, Heard::Status(SyncStatus::Offline { .. })))
+        })
+        .await;
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    let changes = h.server.requests_to("/changes");
+    let [.., failed, retried] = changes.as_slice() else {
+        panic!("{changes:?}")
+    };
+    assert!(retried.at - failed.at < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_failures_back_off_from_one_second_doubling() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    for _ in 0..3 {
+        h.server.fail_next(
+            to("/changes"),
+            Err(posthouse_engine::sync::transport::TransportError(
+                "no route".into(),
+            )),
+        );
+    }
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    let changes = h.server.requests_to("/changes");
+    let gaps: Vec<u64> = changes[changes.len() - 4..]
+        .windows(2)
+        .map(|w| (w[1].at - w[0].at).as_secs())
+        .collect();
+    assert_eq!(gaps, [1, 2, 4]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn device_revoked_deletes_the_data_directory_and_calls_signed_out() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    assert!(h.data_dir().exists());
+
+    h.server.revoke();
+    h.engine.sync_now();
+    h.recorder
+        .wait_for(|heard| heard.contains(&Heard::SignedOut(SignedOutReason::DeviceRevoked)))
+        .await;
+
+    assert!(!h.data_dir().exists());
+    assert_eq!(h.engine.store().err(), Some(EngineError::SignedOut));
+    assert_eq!(h.engine.sign_out().await, Err(EngineError::SignedOut));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sign_out_tells_the_server_then_deletes_the_data_directory() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.engine.sign_out().await.unwrap();
+
+    assert_eq!(h.server.requests_to("/auth/sign-out").len(), 1);
+    assert!(!h.data_dir().exists());
+    assert!(
+        h.recorder
+            .heard()
+            .contains(&Heard::SignedOut(SignedOutReason::SignedOut))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn views_changed_names_only_the_views_a_page_of_changes_touched() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let inbox = server.label(mailbox, LabelRole::Inbox);
+    let work = server.add_label(mailbox, "Work");
+    let first = server.deliver(mailbox, "In the inbox", "ann@example.org", &[inbox]);
+    server.deliver(mailbox, "At work", "bo@example.org", &[work]);
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server.mark_read(mailbox, first.id);
+    let before = h.recorder.heard().len();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    let views: Vec<Vec<View>> = h.recorder.heard()[before..]
+        .iter()
+        .filter_map(|heard| match heard {
+            Heard::Views(views) => Some(views.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(views, [vec![inbox_view(&h, mailbox)]]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_required_stops_retrying_until_woken() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    server.fail_next(to("/v1/me"), Ok(problem(426, "upgrade-required", None)));
+    let h = harness(server);
+
+    h.engine.start();
+    h.recorder
+        .wait_for(|heard| heard.contains(&Heard::Status(SyncStatus::UpgradeRequired)))
+        .await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+
+    assert_eq!(h.server.requests_to("/v1/me").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sync_over_fixture_mail_logs_no_subjects_addresses_or_tokens() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let inbox = server.label(mailbox, LabelRole::Inbox);
+    let mut secrets = vec![];
+    for (subject, from) in [
+        ("Quarterly secret plans", "ada@lovelace.example"),
+        ("Dinner on Friday", "grace@hopper.example"),
+    ] {
+        let message = server.deliver(mailbox, subject, from, &[inbox]);
+        secrets.extend([
+            subject.to_owned(),
+            from.to_owned(),
+            message.snippet.clone(),
+            message.to[0].address.clone(),
+        ]);
+    }
+    server.fail_next(to("/labels"), Ok(problem(503, "unavailable", None)));
+    let h = harness_logging(server, LogLevel::Trace);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    h.server.expire_access_tokens();
+    h.server.expire_changes(mailbox);
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    let logs = h.recorder.logs.lock().unwrap().clone();
+    assert!(logs.iter().any(|l| l.starts_with("Warn")), "{logs:#?}");
+    for line in &logs {
+        for secret in &secrets {
+            assert!(!line.contains(secret.as_str()), "{line}");
+        }
+        assert!(!line.contains("pha_") && !line.contains("phr_"), "{line}");
+    }
+}

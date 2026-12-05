@@ -2665,13 +2665,21 @@ name = "posthouse-engine"
 version = "0.1.0"
 dependencies = [
  "ammonia",
+ "fastrand",
+ "futures",
  "html5ever",
+ "humantime",
  "linkify",
  "posthouse-protocol",
+ "reqwest",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -3054,6 +3062,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

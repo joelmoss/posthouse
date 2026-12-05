@@ -1,0 +1,625 @@
+//! An in-memory server for the engine's tests, built on the protocol types.
+//! It answers the calls the sync client makes as the sync spec says, and
+//! lets a test script failures, hold requests and see what was sent.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use posthouse_engine::sync::transport::{
+    BoxFuture, Method, Request, Response, Transport, TransportError,
+};
+use posthouse_protocol::{
+    Changes, Deleted, DeletedKind, Flag, Label, LabelRole, Labels, MailboxSummary, Me, Message,
+    Messages, PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions, Refresh,
+    TokenPair, UserSummary, WorkspaceSummary,
+};
+use serde::Serialize;
+use tokio::sync::{Barrier, oneshot};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+pub const APP: &str = "mac 1.4.0 (212)";
+pub const PASSWORD: &str = "correct horse battery staple";
+pub const SIGN_IN_ADDRESS: &str = "joel@example.com";
+pub const WORKSPACE: Uuid = Uuid::from_u128(0xa1);
+
+/// One request the server saw.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub method: Method,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub app: Option<String>,
+    pub bearer: Option<String>,
+    pub at: Instant,
+}
+
+impl Seen {
+    pub fn query(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A log shared by the server and the test's callbacks, to check order.
+pub type Events = Arc<Mutex<Vec<String>>>;
+
+pub struct FakeMailbox {
+    pub summary: MailboxSummary,
+    pub labels: Vec<Label>,
+    pub messages: Vec<Message>,
+    pub deleted: Vec<Deleted>,
+    /// Changes since a version below this have expired.
+    pub oldest: i64,
+}
+
+impl FakeMailbox {
+    fn bump(&mut self) -> i64 {
+        self.summary.version += 1;
+        self.summary.version
+    }
+}
+
+struct Scripted {
+    matches: Box<dyn Fn(&Request) -> bool + Send>,
+    answer: Result<Response, TransportError>,
+}
+
+struct Gate {
+    matches: Box<dyn Fn(&Request) -> bool + Send>,
+    arrived: Option<oneshot::Sender<()>>,
+    release: Option<oneshot::Receiver<()>>,
+}
+
+struct State {
+    user: Uuid,
+    mailboxes: BTreeMap<Uuid, FakeMailbox>,
+    access: Vec<String>,
+    refresh: Option<String>,
+    issued: u32,
+    page_size: usize,
+    scripted: Vec<Scripted>,
+    gates: Vec<Gate>,
+    /// Signed-in requests to hold at the barrier, and the barrier.
+    barrier: Option<(usize, Arc<Barrier>)>,
+    seen: Vec<Seen>,
+    clock: u32,
+}
+
+#[derive(Clone)]
+pub struct FakeServer {
+    state: Arc<Mutex<State>>,
+    pub events: Events,
+}
+
+impl FakeServer {
+    pub fn new() -> FakeServer {
+        FakeServer {
+            state: Arc::new(Mutex::new(State {
+                user: Uuid::now_v7(),
+                mailboxes: BTreeMap::new(),
+                access: Vec::new(),
+                refresh: None,
+                issued: 0,
+                page_size: 500,
+                scripted: Vec::new(),
+                gates: Vec::new(),
+                barrier: None,
+                seen: Vec::new(),
+                clock: 0,
+            })),
+            events: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// A token pair, as a sign-in would give.
+    pub fn sign_in(&self) -> TokenPair {
+        issue(&mut self.state())
+    }
+
+    pub fn page_size(&self, size: usize) {
+        self.state().page_size = size;
+    }
+
+    /// A new Mailbox with an Inbox and a Sent label.
+    pub fn add_mailbox(&self) -> Uuid {
+        let id = Uuid::now_v7();
+        let mut mailbox = FakeMailbox {
+            summary: MailboxSummary {
+                id,
+                workspace_id: WORKSPACE,
+                primary_address: Some(format!("box-{}@example.com", &id.to_string()[..8])),
+                version: 1,
+            },
+            labels: Vec::new(),
+            messages: Vec::new(),
+            deleted: Vec::new(),
+            oldest: 0,
+        };
+        for (name, role) in [("Inbox", LabelRole::Inbox), ("Sent", LabelRole::Sent)] {
+            mailbox.labels.push(Label {
+                id: Uuid::now_v7(),
+                version: 1,
+                name: name.into(),
+                role: Some(role),
+            });
+        }
+        self.state().mailboxes.insert(id, mailbox);
+        id
+    }
+
+    pub fn remove_mailbox(&self, id: Uuid) {
+        self.state().mailboxes.remove(&id);
+    }
+
+    /// The ID of the Mailbox's Label with this role.
+    pub fn label(&self, mailbox: Uuid, role: LabelRole) -> Uuid {
+        self.state().mailboxes[&mailbox]
+            .labels
+            .iter()
+            .find(|l| l.role == Some(role))
+            .unwrap()
+            .id
+    }
+
+    /// Adds a Label with no role.
+    pub fn add_label(&self, mailbox: Uuid, name: &str) -> Uuid {
+        let mut state = self.state();
+        let mailbox = state.mailboxes.get_mut(&mailbox).unwrap();
+        let version = mailbox.bump();
+        let id = Uuid::now_v7();
+        mailbox.labels.push(Label {
+            id,
+            version,
+            name: name.into(),
+            role: None,
+        });
+        id
+    }
+
+    /// New mail, each later than the last, carrying `labels`.
+    pub fn deliver(&self, mailbox: Uuid, subject: &str, from: &str, labels: &[Uuid]) -> Message {
+        let mut state = self.state();
+        state.clock += 1;
+        let minute = state.clock;
+        let mailbox = state.mailboxes.get_mut(&mailbox).unwrap();
+        let version = mailbox.bump();
+        let message = Message {
+            id: Uuid::now_v7(),
+            thread_id: Uuid::now_v7(),
+            version,
+            raw: format!("{:064x}", u128::from(minute)),
+            size: 1000,
+            received_at: format!("2026-12-01T{:02}:{:02}:00Z", minute / 60, minute % 60),
+            date: None,
+            from: vec![Person {
+                name: Some(format!("Name of {from}")),
+                address: from.into(),
+            }],
+            to: vec![Person {
+                name: None,
+                address: mailbox.summary.primary_address.clone().unwrap(),
+            }],
+            cc: vec![],
+            reply_to: vec![],
+            subject: subject.into(),
+            message_id: None,
+            snippet: format!("About {subject}"),
+            attachments: vec![],
+            labels: labels.to_vec(),
+            flags: vec![],
+        };
+        mailbox.messages.push(message.clone());
+        message
+    }
+
+    /// Changes a Message at a new version.
+    pub fn change(&self, mailbox: Uuid, id: Uuid, f: impl FnOnce(&mut Message)) {
+        let mut state = self.state();
+        let mailbox = state.mailboxes.get_mut(&mailbox).unwrap();
+        let version = mailbox.bump();
+        let message = mailbox.messages.iter_mut().find(|m| m.id == id).unwrap();
+        f(message);
+        message.version = version;
+    }
+
+    pub fn mark_read(&self, mailbox: Uuid, id: Uuid) {
+        self.change(mailbox, id, |m| m.flags = vec![Flag::Read]);
+    }
+
+    /// Deletes a Message, leaving a deletion marker.
+    pub fn delete(&self, mailbox: Uuid, id: Uuid) {
+        let mut state = self.state();
+        let mailbox = state.mailboxes.get_mut(&mailbox).unwrap();
+        let version = mailbox.bump();
+        mailbox.messages.retain(|m| m.id != id);
+        mailbox.deleted.push(Deleted {
+            kind: DeletedKind::Message,
+            id,
+            version,
+        });
+    }
+
+    /// Drops every deletion marker, so changes since an older version answer
+    /// `410 changes-expired`.
+    pub fn expire_changes(&self, mailbox: Uuid) {
+        let mut state = self.state();
+        let mailbox = state.mailboxes.get_mut(&mailbox).unwrap();
+        mailbox.deleted.clear();
+        mailbox.oldest = mailbox.summary.version;
+    }
+
+    pub fn version(&self, mailbox: Uuid) -> i64 {
+        self.state().mailboxes[&mailbox].summary.version
+    }
+
+    /// Access tokens stop working, as an hour after they were issued.
+    pub fn expire_access_tokens(&self) {
+        self.state().access.clear();
+    }
+
+    /// Revokes the Device: its tokens stop working, and a refresh answers
+    /// `device-revoked`.
+    pub fn revoke(&self) {
+        let mut state = self.state();
+        state.access.clear();
+        state.refresh = None;
+    }
+
+    /// The next request that matches gets this answer instead.
+    pub fn fail_next(
+        &self,
+        matches: impl Fn(&Request) -> bool + Send + 'static,
+        answer: Result<Response, TransportError>,
+    ) {
+        self.state().scripted.push(Scripted {
+            matches: Box::new(matches),
+            answer,
+        });
+    }
+
+    /// Holds the next `n` signed-in requests until all `n` have arrived.
+    pub fn hold_together(&self, n: usize) {
+        self.state().barrier = Some((n, Arc::new(Barrier::new(n))));
+    }
+
+    /// Holds the next matching request until the test lets it go. The first
+    /// receiver hears it arrive; sending on the second lets it go.
+    pub fn gate(
+        &self,
+        matches: impl Fn(&Request) -> bool + Send + 'static,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.state().gates.push(Gate {
+            matches: Box::new(matches),
+            arrived: Some(arrived_tx),
+            release: Some(release_rx),
+        });
+        (arrived_rx, release_tx)
+    }
+
+    pub fn requests(&self) -> Vec<Seen> {
+        self.state().seen.clone()
+    }
+
+    /// The requests whose path ends with `suffix`.
+    pub fn requests_to(&self, suffix: &str) -> Vec<Seen> {
+        self.requests()
+            .into_iter()
+            .filter(|s| s.path.ends_with(suffix))
+            .collect()
+    }
+
+    fn event(&self, event: String) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+/// A request to this path.
+pub fn to(suffix: &'static str) -> impl Fn(&Request) -> bool + Send + 'static {
+    move |request: &Request| request.path.ends_with(suffix)
+}
+
+/// An answer with a problem document.
+pub fn problem(status: u16, name: &str, retry_after: Option<u64>) -> Response {
+    let body = Problem {
+        kind: format!("https://posthouse.email/problems/{name}"),
+        title: name.into(),
+        status,
+        detail: None,
+    };
+    let mut headers = vec![(
+        "content-type".to_owned(),
+        "application/problem+json".to_owned(),
+    )];
+    if let Some(seconds) = retry_after {
+        headers.push(("retry-after".into(), seconds.to_string()));
+    }
+    Response {
+        status,
+        headers,
+        body: serde_json::to_vec(&body).unwrap(),
+    }
+}
+
+fn json(value: &impl Serialize) -> Response {
+    Response {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(value).unwrap(),
+    }
+}
+
+fn issue(state: &mut State) -> TokenPair {
+    state.issued += 1;
+    let n = state.issued;
+    let at = |d: Duration| humantime::format_rfc3339_seconds(SystemTime::now() + d).to_string();
+    let pair = TokenPair {
+        device_id: Uuid::from_u128(0xd),
+        access_token: format!("pha_{n}"),
+        access_expires_at: at(Duration::from_secs(3600)),
+        refresh_token: format!("phr_{n}"),
+        refresh_expires_at: at(Duration::from_secs(90 * 86400)),
+    };
+    state.access.push(pair.access_token.clone());
+    state.refresh = Some(pair.refresh_token.clone());
+    pair
+}
+
+impl Transport for FakeServer {
+    fn send(&self, request: Request) -> BoxFuture<Result<Response, TransportError>> {
+        let server = self.clone();
+        Box::pin(async move {
+            let bearer = request
+                .header("authorization")
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned);
+            server.event(format!(
+                "request {} {}",
+                request.path,
+                bearer.as_deref().unwrap_or("-")
+            ));
+            let (gate, barrier) = {
+                let mut state = server.state();
+                state.seen.push(Seen {
+                    method: request.method,
+                    path: request.path.clone(),
+                    query: request.query.clone(),
+                    app: request.header("posthouse-app").map(str::to_owned),
+                    bearer: bearer.clone(),
+                    at: Instant::now(),
+                });
+                let gate = state
+                    .gates
+                    .iter()
+                    .position(|g| (g.matches)(&request))
+                    .map(|i| state.gates.remove(i));
+                let barrier = match &mut state.barrier {
+                    Some((left, barrier)) if bearer.is_some() => {
+                        *left -= 1;
+                        let barrier = Arc::clone(barrier);
+                        if *left == 0 {
+                            state.barrier = None;
+                        }
+                        Some(barrier)
+                    }
+                    _ => None,
+                };
+                (gate, barrier)
+            };
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
+            if let Some(mut gate) = gate {
+                let _ = gate.arrived.take().unwrap().send(());
+                let _ = gate.release.take().unwrap().await;
+            }
+            // Let other requests in before answering, as a network would.
+            tokio::task::yield_now().await;
+            let mut state = server.state();
+            if let Some(i) = state.scripted.iter().position(|s| (s.matches)(&request)) {
+                return state.scripted.remove(i).answer;
+            }
+            let answer = answer(&mut state, &request, bearer.as_deref());
+            drop(state);
+            if request.path == "/v1/auth/refresh" && answer.status == 200 {
+                let pair: TokenPair = serde_json::from_slice(&answer.body).unwrap();
+                server.event(format!("refreshed {}", pair.access_token));
+            }
+            Ok(answer)
+        })
+    }
+}
+
+fn valid_app(value: Option<&str>) -> bool {
+    value == Some(APP)
+}
+
+fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Response {
+    if !valid_app(request.header("posthouse-app")) {
+        return problem(400, "bad-request", None);
+    }
+    let body = request.body.as_deref().unwrap_or_default();
+    match (request.method, request.path.as_str()) {
+        (Method::Post, "/v1/auth/refresh") => {
+            let refresh: Refresh = serde_json::from_slice(body).unwrap();
+            if state.refresh.as_deref() != Some(refresh.refresh_token.as_str()) {
+                return problem(401, "device-revoked", None);
+            }
+            return json(&issue(state));
+        }
+        (Method::Post, "/v1/auth/password") => {
+            let sign_in: PasswordSignIn = serde_json::from_slice(body).unwrap();
+            if sign_in.sign_in_address != SIGN_IN_ADDRESS || sign_in.password != PASSWORD {
+                return problem(401, "sign-in-failed", None);
+            }
+            return json(&issue(state));
+        }
+        (Method::Post, "/v1/auth/passkey/begin") => {
+            return json(&PasskeyOptions {
+                challenge_id: Uuid::from_u128(0xc),
+                public_key: PublicKeyOptions {
+                    challenge: "q83vEjRWeJA".into(),
+                    rp_id: "posthouse.email".into(),
+                    timeout_ms: 120000,
+                    user_verification: "required".into(),
+                },
+            });
+        }
+        (Method::Post, "/v1/auth/passkey/finish") => {
+            let finish: posthouse_protocol::PasskeySignIn = serde_json::from_slice(body).unwrap();
+            if finish.challenge_id != Uuid::from_u128(0xc) {
+                return problem(401, "sign-in-failed", None);
+            }
+            return json(&issue(state));
+        }
+        _ => {}
+    }
+    if !bearer.is_some_and(|b| state.access.iter().any(|a| a == b)) {
+        return problem(401, "unauthorized", None);
+    }
+    let path: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
+    let query = |name: &str| {
+        request
+            .query
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    match (request.method, path.as_slice()) {
+        (Method::Post, ["v1", "auth", "sign-out"]) => {
+            state.access.clear();
+            state.refresh = None;
+            Response {
+                status: 204,
+                ..Response::default()
+            }
+        }
+        (Method::Get, ["v1", "me"]) => json(&Me {
+            user: UserSummary { id: state.user },
+            workspaces: vec![WorkspaceSummary {
+                id: WORKSPACE,
+                name: "Home".into(),
+            }],
+            mailboxes: state
+                .mailboxes
+                .values()
+                .map(|m| m.summary.clone())
+                .collect(),
+        }),
+        (Method::Get, ["v1", "mailboxes", id, what]) => {
+            let page_size = state.page_size;
+            let Some(mailbox) = id
+                .parse::<Uuid>()
+                .ok()
+                .and_then(|id| state.mailboxes.get(&id))
+            else {
+                return problem(404, "not-found", None);
+            };
+            match *what {
+                "labels" => json(&Labels {
+                    labels: mailbox.labels.clone(),
+                    version: mailbox.summary.version,
+                }),
+                "messages" => {
+                    let mut messages = mailbox.messages.clone();
+                    messages.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+                    let offset: usize = query("cursor").map_or(0, |c| c.parse().unwrap());
+                    let end = (offset + page_size).min(messages.len());
+                    json(&Messages {
+                        messages: messages[offset..end].to_vec(),
+                        next_cursor: (end < messages.len()).then(|| end.to_string()),
+                    })
+                }
+                "changes" => changes(mailbox, query("since"), query("cursor"), page_size),
+                _ => problem(404, "not-found", None),
+            }
+        }
+        _ => problem(404, "not-found", None),
+    }
+}
+
+enum Item {
+    Label(Label),
+    Message(Box<Message>),
+    Deleted(Deleted),
+}
+
+fn changes(
+    mailbox: &FakeMailbox,
+    since: Option<String>,
+    cursor: Option<String>,
+    page_size: usize,
+) -> Response {
+    let Some(since) = since.and_then(|s| s.parse::<i64>().ok()) else {
+        return problem(400, "bad-request", None);
+    };
+    if since < mailbox.oldest || since > mailbox.summary.version {
+        return problem(410, "changes-expired", None);
+    }
+    // The cursor is `offset:V`; the first page fixes V.
+    let (offset, upto) = match cursor {
+        Some(c) => {
+            let (o, v) = c.split_once(':').unwrap();
+            (o.parse::<usize>().unwrap(), v.parse::<i64>().unwrap())
+        }
+        None => (0, mailbox.summary.version),
+    };
+    let mut labels: Vec<&Label> = mailbox
+        .labels
+        .iter()
+        .filter(|l| l.version > since)
+        .collect();
+    labels.sort_by_key(|l| (l.version, l.id));
+    let mut rest: Vec<(i64, Uuid, Item)> = mailbox
+        .messages
+        .iter()
+        .filter(|m| m.version > since && m.version <= upto)
+        .map(|m| (m.version, m.id, Item::Message(Box::new(m.clone()))))
+        .chain(
+            mailbox
+                .deleted
+                .iter()
+                .filter(|d| d.version > since && d.version <= upto)
+                .map(|d| (d.version, d.id, Item::Deleted(d.clone()))),
+        )
+        .collect();
+    rest.sort_by_key(|(v, id, _)| (*v, *id));
+    let items: Vec<Item> = labels
+        .into_iter()
+        .map(|l| Item::Label(l.clone()))
+        .chain(rest.into_iter().map(|(_, _, item)| item))
+        .collect();
+    let total = items.len();
+    let end = (offset + page_size).min(total);
+    let mut page = Changes {
+        labels: vec![],
+        messages: vec![],
+        deleted: vec![],
+        next_cursor: None,
+        version: None,
+    };
+    for item in items.into_iter().take(end).skip(offset) {
+        match item {
+            Item::Label(l) => page.labels.push(l),
+            Item::Message(m) => page.messages.push(*m),
+            Item::Deleted(d) => page.deleted.push(d),
+        }
+    }
+    if end < total {
+        page.next_cursor = Some(format!("{end}:{upto}"));
+    } else {
+        page.version = Some(upto);
+    }
+    json(&page)
+}
