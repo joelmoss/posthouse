@@ -119,6 +119,143 @@ runs a first sync.
 The store isn't encrypted: it lives in the app's sandbox container, under
 FileVault.
 
+## Sync
+
+The sync client keeps the store up to date with the server, as the
+[sync protocol](specs/sync-protocol.md) says. The code is in
+`crates/engine/src/sync.rs`, `crates/engine/src/sync/`, `engine.rs`,
+`auth.rs` and `log.rs`.
+
+### Signing in
+
+`Auth` signs in before there is an engine. It keeps nothing on disk.
+
+- `passkey_begin()` returns the WebAuthn options the system's passkey sheet
+  needs. `Auth` remembers the challenge.
+- `passkey_finish(assertion, device)` answers that challenge, and
+  `sign_in_password(address, password, device)` signs in with a password.
+  Each returns a token pair, which the app keeps in the Keychain.
+- A wrong password or passkey, or too many tries, fails with `SignedOut`.
+
+### Opening the engine
+
+```rust
+let engine = Engine::open(config, tokens, token_store, observer, logger)?;
+engine.start();
+```
+
+`EngineConfig` names the engine's data directory, the server's URL and the
+app's version. The engine keeps its store in `store.sqlite` in that
+directory, and bodies will go in its `bodies/` folder. It runs on its own
+tokio runtime, shared by every engine and `Auth`. Its calls that wait, such
+as `sign_out()` and `stop()`, are `async`, and run on that runtime whatever
+calls them.
+
+Every request carries `Posthouse-App`, such as `mac 1.4.0 (212)`, made from
+`AppVersion`. Requests go through the `Transport` trait.
+`ReqwestTransport` sends them over HTTPS with rustls and the platform's
+certificate verifier.
+
+### Tokens
+
+- **Every new pair goes to `TokenStore::save` before the engine uses it.**
+  The app must keep it before returning: the old refresh token stops
+  working.
+- **A few minutes early.** Before each request, the engine refreshes if the
+  access token expires within five minutes.
+- **After a `401 unauthorized`**, it refreshes and retries the request once.
+- **One refresh at a time.** A caller that finds a refresh on its way waits
+  for it, then uses its pair. A caller whose token has already been replaced
+  doesn't refresh again.
+- A refresh that gets no answer leaves the pair as it was, so the next try
+  sends the same refresh token, as the spec's retry rule expects.
+
+### The loop
+
+- `start()` runs the loop: `/v1/me`, then every Mailbox at once, then a wait
+  until something wakes it. It doesn't poll; the live connection will wake
+  it.
+- `sync_now()` and `network_changed()` wake it now, and reset the backoff.
+- `refresh_mailboxes()` fetches `/v1/me` again before the next pass.
+- `stop()` stops the loop between pages, and returns once it has.
+
+### Mailboxes
+
+- **`/v1/me`** runs at start, on `refresh_mailboxes()`, and after a
+  `404 not-found` for a Mailbox. Each Mailbox listed is kept. One gone from
+  the list is removed from the store, and its Views are named in
+  `views_changed`. A new one has no synced version, so it gets a first sync.
+- **First sync.** The Labels and the version `V`, then the Messages page by
+  page, then changes since `V`. `V` is saved with the last page of Messages,
+  in the same write. A first sync stopped part-way starts again from the
+  start.
+- **Changes** since the synced version, page by page. The new version is
+  saved with the last page, so a sync stopped part-way starts again from the
+  old version.
+- **Resync.** `410 changes-expired` runs a first sync again. Its last page
+  also removes every Message and Label it didn't return. It deletes nothing
+  outside the store, so bodies stay on disk.
+- Each Mailbox syncs on its own. One failing doesn't stop the others.
+
+### Errors and backoff
+
+The engine acts on each problem's `type`:
+
+| Answer | What the loop does |
+| --- | --- |
+| No answer, `5xx` | Waits, doubling from 1 second to 5 minutes; status `Offline` |
+| `429`, `503` | Waits for `Retry-After`, or as above; status `Offline` |
+| `401 unauthorized` | Refreshes and retries once |
+| `401 device-revoked` | Signs out, as below |
+| `404 not-found` | Fetches `/v1/me`, and waits as above |
+| `410 changes-expired` | Runs a Resync |
+| `426` | Status `UpgradeRequired`; waits until woken |
+| `400`, an unreadable answer | Logs an error; status `Failing`; waits until woken |
+
+Each backoff wait is shortened by up to half at random, so Devices don't
+retry in step. `Retry-After` is followed as given.
+
+### What the app hears
+
+The `Observer` hears:
+
+- `views_changed(views)`: the Views a write changed. The store works them
+  out from each Thread a write touched, the Views it was in before and after,
+  so a Thread whose row changes is named in every View that shows it. A page
+  that changes nothing names none.
+- `status(status)`: `Idle`, `Syncing`, `Offline { retry_at }`,
+  `UpgradeRequired` or `Failing { reason }`.
+- `signed_out(reason)`, as below.
+
+Calls fail with one `EngineError`: `Offline`, `SignedOut`,
+`UpgradeRequired`, `NotFound` or `Bug`. Problems in the background loop only
+change the status.
+
+### Signing out
+
+`sign_out()` sends `POST /v1/auth/sign-out`. Then, as on `device-revoked`,
+the engine stops its loop, closes the store, deletes its data directory and
+calls `signed_out`. The app deletes the tokens. With no answer from the
+server, `sign_out()` fails with `Offline` and keeps everything, so the
+person can try again.
+
+### Logs
+
+The engine logs through `tracing`, to a subscriber of its own. Warnings and
+errors go to the app's `Logger`, for Sentry. Logs carry IDs, versions,
+statuses and problem types only. They never carry mail content, addresses,
+subjects or tokens: a problem's `detail` isn't logged, an answer the engine
+can't read is reported by where it failed, and the token pair's `Debug`
+hides its tokens.
+
+### Testing
+
+The tests in `crates/engine/tests/sync.rs` run the engine against
+`FakeServer`, in `tests/support/`, an in-memory server built on the protocol
+types. They run on tokio's paused clock, with no jitter, so a wait of 30
+seconds is exactly 30 seconds. `Engine::open_with` takes these seams: the
+transport, the runtime, the jitter and the log level.
+
 ## The sanitiser
 
 The sanitiser turns a Message's body into safe HTML for the app's web view.
