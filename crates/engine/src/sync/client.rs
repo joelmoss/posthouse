@@ -58,7 +58,7 @@ pub(crate) enum Failure {
     },
     /// `401 unauthorized`, still, after a refresh.
     Unauthorized,
-    /// `401 sign-in-failed`, or `429` on a sign-in.
+    /// `401 sign-in-failed`.
     SignInFailed,
     /// `401 device-revoked`.
     Revoked,
@@ -165,12 +165,7 @@ impl Api {
         body: &PasswordSignIn,
     ) -> Result<TokenPair, Failure> {
         let request = self.post("/v1/auth/password", body)?;
-        match self.send(request).await {
-            // A wait after too many guesses, on a sign-in.
-            Err(Failure::Busy { status: 429, .. }) => Err(Failure::SignInFailed),
-            Err(failure) => Err(failure),
-            Ok(response) => read(&response),
-        }
+        read(&self.send(request).await?)
     }
 
     async fn refresh(&self, refresh_token: String) -> Result<TokenPair, Failure> {

@@ -138,8 +138,12 @@ The sync client keeps the store up to date with the server, as the
 - `passkey_finish(assertion, device)` answers that challenge, and
   `sign_in_password(address, password, device)` signs in with a password.
   Each returns a token pair, which the app keeps in the Keychain.
-- A wrong password or passkey fails with `SignedOut`, as does a password
-  sign-in refused for too many tries.
+- A wrong password or passkey fails with `SignedOut`.
+- A sign-in refused for too many tries (`429`) fails with
+  `TryLater { retry_at }`, from the server's `Retry-After`, or a minute from
+  now without one.
+- `Auth` keeps the challenge until the server accepts or refuses it, so a
+  `passkey_finish` that got no answer can be tried again.
 
 ### Opening the engine
 
@@ -251,7 +255,7 @@ The `Observer` hears:
 - `signed_out(reason)`, as below.
 
 Calls fail with one `EngineError`: `Offline`, `SignedOut`,
-`UpgradeRequired`, `NotFound` or `Bug`. Problems in the background loop only
+`UpgradeRequired`, `NotFound`, `TryLater { retry_at }` or `Bug`. Problems in the background loop only
 change the status.
 
 ### Signing out

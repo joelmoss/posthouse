@@ -92,8 +92,21 @@ pub enum EngineError {
     UpgradeRequired,
     #[error("not found")]
     NotFound,
+    /// A sign-in refused for now, after too many tries: the server says
+    /// when to try again.
+    #[error("too many tries; try again later")]
+    TryLater { retry_at: SystemTime },
     #[error("a bug: {reason}")]
     Bug { reason: String },
+}
+
+impl EngineError {
+    /// A bug, described by `error`.
+    pub(crate) fn bug(error: impl std::fmt::Display) -> EngineError {
+        EngineError::Bug {
+            reason: error.to_string(),
+        }
+    }
 }
 
 impl From<Failure> for EngineError {
@@ -105,12 +118,8 @@ impl From<Failure> for EngineError {
             }
             Failure::NotFound => EngineError::NotFound,
             Failure::UpgradeRequired => EngineError::UpgradeRequired,
-            Failure::ChangesExpired => EngineError::Bug {
-                reason: "changes expired".into(),
-            },
-            Failure::Stopped => EngineError::Bug {
-                reason: "stopped".into(),
-            },
+            Failure::ChangesExpired => EngineError::bug("changes expired"),
+            Failure::Stopped => EngineError::bug("stopped"),
             Failure::Bug(reason) => EngineError::Bug { reason },
         }
     }
@@ -142,9 +151,7 @@ pub(crate) fn runtime() -> Result<&'static Runtime, EngineError> {
                 .ok()
         })
         .as_ref()
-        .ok_or_else(|| EngineError::Bug {
-            reason: "couldn't start the runtime".into(),
-        })
+        .ok_or_else(|| EngineError::bug("couldn't start the runtime"))
 }
 
 pub struct Engine {
@@ -161,10 +168,7 @@ impl Engine {
         observer: Arc<dyn Observer>,
         logger: Arc<dyn Logger>,
     ) -> Result<Engine, EngineError> {
-        let transport =
-            ReqwestTransport::new(&config.server_url).map_err(|e| EngineError::Bug {
-                reason: e.to_string(),
-            })?;
+        let transport = ReqwestTransport::new(&config.server_url).map_err(EngineError::bug)?;
         let seams = Seams {
             transport: Arc::new(transport),
             runtime: runtime()?.handle().clone(),
@@ -183,11 +187,8 @@ impl Engine {
         logger: Arc<dyn Logger>,
         seams: Seams,
     ) -> Result<Engine, EngineError> {
-        let bug = |e: &dyn std::fmt::Display| EngineError::Bug {
-            reason: e.to_string(),
-        };
-        std::fs::create_dir_all(&config.data_dir).map_err(|e| bug(&e))?;
-        let store = Store::open(config.data_dir.join(STORE_FILE)).map_err(|e| bug(&e))?;
+        std::fs::create_dir_all(&config.data_dir).map_err(EngineError::bug)?;
+        let store = Store::open(config.data_dir.join(STORE_FILE)).map_err(EngineError::bug)?;
         let api = Api::new(seams.transport, &config.app);
         Ok(Engine {
             core: Arc::new(Core {
@@ -267,9 +268,7 @@ impl Engine {
                 async move { session.sign_out().await }.with_subscriber(self.core.dispatch.clone()),
             )
             .await
-            .map_err(|_| EngineError::Bug {
-                reason: "the sign-out task failed".into(),
-            })?;
+            .map_err(|_| EngineError::bug("the sign-out task failed"))?;
         match answer {
             // Either way the Device is signed out on the server.
             Ok(()) | Err(Failure::Revoked | Failure::Unauthorized) => {}
