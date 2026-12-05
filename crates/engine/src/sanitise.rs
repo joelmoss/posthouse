@@ -25,7 +25,8 @@ pub struct Options {
     /// as `"<logo@example.com>"` to `"1.2"`. Angle brackets and case don't
     /// matter.
     pub content_ids: HashMap<String, String>,
-    /// Whether remote images may load, for this open only.
+    /// Whether remote images, stylesheets and fonts may load, for this
+    /// open only.
     pub allow_remote: bool,
 }
 

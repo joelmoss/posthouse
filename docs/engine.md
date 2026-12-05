@@ -134,7 +134,7 @@ remote content. When it did, the app can offer to load it. The options are:
 | --- | --- |
 | `message_id` | The Message's ID, which `posthouse-part:` URLs name. |
 | `content_ids` | Each inline part's Content-ID, mapped to its MIME part number, such as `<logo@example.com>` to `1.2`. Angle brackets and case don't matter. |
-| `allow_remote` | Whether remote images may load, for this open only. |
+| `allow_remote` | Whether remote images, stylesheets and fonts may load, for this open only. |
 
 **The document.** The sanitiser cleans the body as a fragment, then wraps it
 in its own `<html>`, `<head>` and `<body>`. The first thing in `<head>` is a
@@ -198,7 +198,7 @@ the engine, when it serves one, should check it names the Message on show.
 allows it. When it is allowed, `https:` images, stylesheets and web fonts
 load. A stylesheet can only come through `@import` in CSS, since `<link>`
 is always removed. A `http:` URL in CSS is not rewritten, so it stays
-blocked.
+blocked. Nor is a `//` URL in CSS, so it never loads.
 
 The body has remote content when an image's `src`, `srcset` or
 `background` is remote. It also has some when its CSS may ask for remote
