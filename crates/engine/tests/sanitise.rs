@@ -613,3 +613,19 @@ fn plain_text_never_links_a_script_url() {
 
     assert!(!body.contains("<a"), "{body}");
 }
+
+#[test]
+fn a_style_of_endless_unclosed_urls_is_read_in_linear_time() {
+    // Read again from each `url(`, this text takes minutes.
+    for open in ["url(", "url(\"", "url( x "] {
+        let style = open.repeat(50_000);
+        let started = std::time::Instant::now();
+        sanitise_html(&format!("<div style='{style}'>x</div>"), &options());
+        sanitise_html(&format!("<style>{style}</style>"), &options());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{open:?} took {:?}",
+            started.elapsed()
+        );
+    }
+}

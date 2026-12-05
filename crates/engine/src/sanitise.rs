@@ -335,13 +335,22 @@ impl Images {
         let lower = css.to_ascii_lowercase();
         let mut out = String::with_capacity(css.len());
         let mut done = 0;
+        // Each `url(` that starts inside text an earlier one already read is
+        // skipped, so no text is read twice and a crafted style can't make
+        // this quadratic.
+        let mut read_to = 0;
         for (at, _) in lower.match_indices("url(") {
-            if at < done {
+            if at < read_to {
                 continue;
             }
-            let Some((url, end)) = css_url_argument(css, at + "url(".len()) else {
-                continue;
+            let (url, end) = match css_url_argument(css, at + "url(".len()) {
+                Ok(found) => found,
+                Err(scanned) => {
+                    read_to = scanned;
+                    continue;
+                }
             };
+            read_to = end;
             if !url.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:")) {
                 continue;
             }
@@ -358,24 +367,34 @@ impl Images {
 }
 
 /// The argument of a CSS `url(` whose text starts at `start`, and where the
-/// whole `url()` ends.
-fn css_url_argument(css: &str, start: usize) -> Option<(&str, usize)> {
+/// whole `url()` ends. When it isn't a whole `url()`, the error says how far
+/// the search read.
+fn css_url_argument(css: &str, start: usize) -> Result<(&str, usize), usize> {
     let rest = &css[start..];
     let rest_start = start + (rest.len() - rest.trim_start().len());
     let rest = &css[rest_start..];
-    let (url, after) = match rest.chars().next()? {
-        quote @ ('"' | '\'') => {
-            let len = rest[1..].find(quote)?;
+    let (url, after) = match rest.chars().next() {
+        None => return Err(css.len()),
+        Some(quote @ ('"' | '\'')) => {
+            let Some(len) = rest[1..].find(quote) else {
+                return Err(css.len());
+            };
             (&rest[1..1 + len], rest_start + 1 + len + 1)
         }
-        _ => {
-            let len = rest.find(|c: char| c == ')' || c.is_whitespace())?;
+        Some(_) => {
+            let Some(len) = rest.find(|c: char| c == ')' || c.is_whitespace()) else {
+                return Err(css.len());
+            };
             (&rest[..len], rest_start + len)
         }
     };
     let tail = &css[after..];
     let close = after + (tail.len() - tail.trim_start().len());
-    css[close..].starts_with(')').then_some((url, close + 1))
+    if css[close..].starts_with(')') {
+        Ok((url, close + 1))
+    } else {
+        Err(close)
+    }
 }
 
 /// A Content-ID as it is matched: without spaces, angle brackets or case.
