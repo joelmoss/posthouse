@@ -632,14 +632,16 @@ Swift module and maps IDs to `UUID`.
 
 The bindings come from the bridge's own `uniffi-bindgen` binary, so its
 version always matches the library's. `swift test` in `apple/Shared` runs
-the Swift test, which opens an engine and reads an empty View.
+the Swift tests: one opens an engine and reads an empty View, one checks a
+token pair prints neither token.
 
 ### How an app drives the engine
 
 `PosthouseShared` wraps the bindings thinly and re-exports them, so an app
 file needs only `import PosthouseShared`. `Engine.open` there takes
 closures for the tokens and the logs, and returns the engine with its
-`Observer` events as an `AsyncStream`.
+`Observer` events as an `AsyncStream`. Its `TokenPair` prints only the
+Device ID, never a token.
 
 1. **Sign in.** Make an `Auth` with the server's URL and the app's version.
    Call `passkeyBegin()`, show the passkey sheet, then `passkeyFinish`, or
