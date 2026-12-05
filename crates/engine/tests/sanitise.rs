@@ -629,3 +629,16 @@ fn a_style_of_endless_unclosed_urls_is_read_in_linear_time() {
         );
     }
 }
+
+#[test]
+fn many_body_tags_are_read_in_linear_time() {
+    // Checked against every attribute seen so far, these take minutes.
+    let body: String = (0..100_000).map(|n| format!("<body x{n:06}>")).collect();
+    let started = std::time::Instant::now();
+    sanitise_html(&body, &options());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+}

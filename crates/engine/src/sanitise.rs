@@ -217,10 +217,14 @@ impl TokenSink for BodyTags {
         match &*tag.name {
             "body" => {
                 let mut attributes = self.attributes.borrow_mut();
+                // Only names the body may keep are collected, so the list
+                // stays short however many attributes the source has.
                 for attribute in tag.attrs {
-                    let name = attribute.name.local.to_string();
-                    if !attributes.iter().any(|(seen, _)| *seen == name) {
-                        attributes.push((name, attribute.value.to_string()));
+                    let name = &*attribute.name.local;
+                    if GENERIC_ATTRIBUTES.contains(&name)
+                        && !attributes.iter().any(|(seen, _)| seen == name)
+                    {
+                        attributes.push((name.to_owned(), attribute.value.to_string()));
                     }
                 }
                 TokenSinkResult::Continue
