@@ -3,8 +3,7 @@
 The engine is the Rust core every app shares, in `crates/engine`. It keeps a
 copy of each Mailbox's server state on the Device, syncs it with the server
 (see the [sync protocol](specs/sync-protocol.md)), and answers the app's
-reads. This page says how it works and how an app drives it. Each part is
-added as it is built (build plan, step 8).
+reads. This page says how it works and how an app drives it.
 
 ## The store
 
@@ -17,11 +16,21 @@ sync client writes into it, and the app reads from it. The code is in
 ### Writers and readers
 
 SQLite runs in WAL mode through `rusqlite`, with its bundled SQLite
-([ADR 0022](adr/0022-rusqlite-in-the-engine.md)). One writer thread takes
-every write. `Store::write` sends it a closure, which runs inside one
-transaction and commits if it returns `Ok`; an error or a panic rolls it all
-back. Reads go through a pool of four read-only connections. They never wait
-on a write, and see the store as it was when the last write committed.
+([ADR 0022](adr/0022-rusqlite-in-the-engine.md)). If SQLite won't use WAL
+mode, as for an in-memory database, `Store::open` fails.
+
+One writer thread takes every write. `Store::write` sends it a closure, which
+runs inside one transaction. The transaction commits if the closure returns
+`Ok`. An error or a panic rolls it all back. Calling `Store::write` from
+inside a closure fails with `Error::NestedWrite`, since it would wait on
+itself forever.
+
+Reads go through a pool of four read-only connections. They never wait on a
+write, and see the store as it was when the last write committed.
+
+When the store is dropped, the readers close first and the writer last. The
+writer's connection can write, so it checkpoints the WAL and removes the
+`-wal` file as it closes.
 
 ```rust
 store.write(move |w| {
@@ -57,20 +66,24 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
 
 ### Writing
 
-- **Mailboxes.** `put_mailbox` adds a Mailbox or updates it, keeping its
-  synced version. `remove_mailbox` deletes it and everything in it.
+- **Mailboxes.** `put_mailbox` adds a Mailbox or updates it. It keeps the
+  synced version. `remove_mailbox` deletes the Mailbox and everything in it.
 - **The higher version wins** (sync spec, section 4). `apply_message` and
   `apply_label` ignore a copy at the same or a lower version than the one
-  held. `apply_deleted` removes the Message or Label only if the marker's
-  version is higher; a marker for something the store doesn't hold does
-  nothing. A deleted Label stays on its Messages until they arrive with their
-  own new versions, as the server sends them.
-- Writing to a Mailbox the store doesn't hold fails, and the whole write rolls
-  back.
-- **Threads.** Each time a Message is applied or removed, its Thread's row and
-  its place in every View are worked out again from its Messages. When a
-  Message moves to another Thread, both Threads are. A Thread with no
-  Messages left disappears.
+  held.
+- **Deletion markers.** `apply_deleted` removes the Message or Label only if
+  the marker's version is higher. A marker for something the store doesn't
+  hold does nothing.
+- **Deleted Labels.** A removed Label also comes off every Message carrying
+  it, as on the server (sync spec, section 6). Its View empties at once,
+  before those Messages arrive with their new versions.
+- **Unknown Mailboxes.** Writing to a Mailbox the store doesn't hold fails.
+  The whole write rolls back.
+- **Threads.** A write notes each Thread whose Messages it changed. When a
+  Message moves to another Thread, it notes both. Just before the write
+  commits, each noted Thread's row and its place in every View are worked out
+  again from its Messages, once. So reads inside the closure see the old
+  Thread rows. A Thread with no Messages left disappears.
 
 ### Reading
 
@@ -94,10 +107,14 @@ form, in UTC to the second.
 
 Migrations are numbered `.sql` files in
 `crates/engine/src/store/migrations/`, run in order when the store opens.
-`PRAGMA user_version` records how many have run. Until M2, a store at a
-`user_version` this engine doesn't know, such as one left by a newer engine,
-is deleted with its `-wal` and `-shm` files and made again. It opens empty,
-with no synced version for any Mailbox, so the engine runs a first sync.
+`PRAGMA user_version` records how many have run. The store reads it and runs
+the migrations inside one `BEGIN IMMEDIATE` transaction. So when two openers
+make a new store at once, the second waits, then finds it made.
+
+Until M2, a store at a `user_version` this engine doesn't know, such as one
+left by a newer engine, is deleted with its `-wal` and `-shm` files and made
+again. It opens empty, with no synced version for any Mailbox, so the engine
+runs a first sync.
 
 The store isn't encrypted: it lives in the app's sandbox container, under
 FileVault.

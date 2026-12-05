@@ -1,24 +1,47 @@
 //! Writing server state into the store, by the higher-version rule (sync
 //! spec, section 4), and keeping the threads and views tables in step.
 
-use posthouse_protocol::{
-    Deleted, DeletedKind, Flag, Label, LabelRole, MailboxSummary, Message, Person,
-};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+use posthouse_protocol::{Deleted, DeletedKind, Flag, Label, MailboxSummary, Message, Person};
 use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
-use super::{Error, Result};
+use super::{Error, Result, role_name};
 
 /// The writes allowed inside one transaction of [`Store::write`].
+///
+/// Each write notes the Threads it touched, and each of them is worked out
+/// again once, just before the transaction commits. So the `threads` and
+/// `view_threads` rows of a touched Thread are stale until the write ends.
 ///
 /// [`Store::write`]: super::Store::write
 pub struct Writes<'a> {
     tx: &'a Transaction<'a>,
+    /// The (Mailbox, Thread) pairs to work out again before committing.
+    touched: RefCell<BTreeSet<(Uuid, Uuid)>>,
 }
 
 impl<'a> Writes<'a> {
     pub(super) fn new(tx: &'a Transaction<'a>) -> Writes<'a> {
-        Writes { tx }
+        Writes {
+            tx,
+            touched: RefCell::new(BTreeSet::new()),
+        }
+    }
+
+    /// Works out each touched Thread again, once.
+    pub(super) fn refresh_touched_threads(&self) -> Result<()> {
+        let touched = self.touched.take();
+        for (mailbox_id, thread_id) in touched {
+            self.refresh_thread(mailbox_id, thread_id)?;
+        }
+        Ok(())
+    }
+
+    fn touch(&self, mailbox_id: Uuid, thread_id: Uuid) {
+        self.touched.borrow_mut().insert((mailbox_id, thread_id));
     }
 
     /// Adds a Mailbox, or updates one already stored. Its synced version is
@@ -47,6 +70,9 @@ impl<'a> Writes<'a> {
         self.tx
             .prepare_cached("DELETE FROM mailboxes WHERE id = ?1")?
             .execute([mailbox_id])?;
+        self.touched
+            .borrow_mut()
+            .retain(|(mailbox, _)| *mailbox != mailbox_id);
         Ok(())
     }
 
@@ -87,8 +113,8 @@ impl<'a> Writes<'a> {
     }
 
     /// Keeps the Message unless the store holds it at the same or a higher
-    /// version, then brings its Thread up to date, and the Thread it left if
-    /// its `thread_id` changed.
+    /// version, then notes its Thread, and the Thread it left if its
+    /// `thread_id` changed.
     pub fn apply_message(&self, mailbox_id: Uuid, message: &Message) -> Result<()> {
         self.require_mailbox(mailbox_id)?;
         let held: Option<(i64, Uuid)> = self
@@ -149,28 +175,49 @@ impl<'a> Writes<'a> {
             add_label.execute(params![mailbox_id, message.id, label_id, position])?;
         }
 
-        self.refresh_thread(mailbox_id, message.thread_id)?;
-        if let Some((_, old_thread)) = held
-            && old_thread != message.thread_id
-        {
-            self.refresh_thread(mailbox_id, old_thread)?;
+        self.touch(mailbox_id, message.thread_id);
+        if let Some((_, old_thread)) = held {
+            self.touch(mailbox_id, old_thread);
         }
         Ok(())
     }
 
     /// Removes the Message or Label if the marker's version is higher than
-    /// the one held.
+    /// the one held. A removed Label comes off every Message carrying it.
     pub fn apply_deleted(&self, mailbox_id: Uuid, deleted: &Deleted) -> Result<()> {
         self.require_mailbox(mailbox_id)?;
         match deleted.kind {
             DeletedKind::Label => {
-                // The server takes a deleted Label off its Messages, and
-                // they arrive with their own new versions.
-                self.tx
+                let removed = self
+                    .tx
                     .prepare_cached(
                         "DELETE FROM labels WHERE mailbox_id = ?1 AND id = ?2 AND version < ?3",
                     )?
                     .execute(params![mailbox_id, deleted.id, deleted.version])?;
+                if removed == 0 {
+                    return Ok(());
+                }
+                // The server takes it off its Messages too (sync spec,
+                // section 6). They arrive with new versions, perhaps on a
+                // later page, so the View empties now rather than then.
+                let threads = self
+                    .tx
+                    .prepare_cached(
+                        "SELECT DISTINCT m.thread_id
+                         FROM message_labels l
+                         JOIN messages m ON m.mailbox_id = l.mailbox_id AND m.id = l.message_id
+                         WHERE l.mailbox_id = ?1 AND l.label_id = ?2",
+                    )?
+                    .query_map(params![mailbox_id, deleted.id], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+                self.tx
+                    .prepare_cached(
+                        "DELETE FROM message_labels WHERE mailbox_id = ?1 AND label_id = ?2",
+                    )?
+                    .execute(params![mailbox_id, deleted.id])?;
+                for thread in threads {
+                    self.touch(mailbox_id, thread);
+                }
             }
             DeletedKind::Message => {
                 let thread: Option<Uuid> = self
@@ -184,7 +231,7 @@ impl<'a> Writes<'a> {
                     })
                     .optional()?;
                 if let Some(thread) = thread {
-                    self.refresh_thread(mailbox_id, thread)?;
+                    self.touch(mailbox_id, thread);
                 }
             }
         }
@@ -288,26 +335,4 @@ impl<'a> Writes<'a> {
             .execute(params![mailbox_id, thread_id])?;
         Ok(())
     }
-}
-
-pub(super) fn role_name(role: LabelRole) -> &'static str {
-    match role {
-        LabelRole::Inbox => "inbox",
-        LabelRole::Sent => "sent",
-        LabelRole::Drafts => "drafts",
-        LabelRole::Junk => "junk",
-        LabelRole::Trash => "trash",
-    }
-}
-
-pub(super) fn role_from_name(name: &str) -> Option<LabelRole> {
-    [
-        LabelRole::Inbox,
-        LabelRole::Sent,
-        LabelRole::Drafts,
-        LabelRole::Junk,
-        LabelRole::Trash,
-    ]
-    .into_iter()
-    .find(|role| role_name(*role) == name)
 }

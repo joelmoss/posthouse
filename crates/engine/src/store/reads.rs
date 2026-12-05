@@ -4,8 +4,7 @@ use posthouse_protocol::{Flag, Label, MailboxSummary, Message};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
-use super::writes::role_from_name;
-use super::{Result, Row, Store, View};
+use super::{Result, Row, Store, View, role_from_name};
 
 impl Store {
     /// Every Mailbox in the store.
@@ -134,14 +133,18 @@ impl Store {
             let mut thread = Vec::new();
             while let Some(row) = rows.next()? {
                 let id: Uuid = row.get(0)?;
-                let flags = [(15, Flag::Read), (16, Flag::Starred), (17, Flag::Answered)]
-                    .into_iter()
-                    .filter_map(|(column, flag)| match row.get::<_, bool>(column) {
-                        Ok(true) => Some(Ok(flag)),
-                        Ok(false) => None,
-                        Err(e) => Some(Err(e)),
-                    })
-                    .collect::<rusqlite::Result<_>>()?;
+                let flags = [
+                    ("read", Flag::Read),
+                    ("starred", Flag::Starred),
+                    ("answered", Flag::Answered),
+                ]
+                .into_iter()
+                .filter_map(|(column, flag)| match row.get::<_, bool>(column) {
+                    Ok(true) => Some(Ok(flag)),
+                    Ok(false) => None,
+                    Err(e) => Some(Err(e)),
+                })
+                .collect::<rusqlite::Result<_>>()?;
                 thread.push(Message {
                     id,
                     thread_id: row.get(1)?,
