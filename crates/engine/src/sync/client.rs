@@ -2,7 +2,7 @@
 //! with its refreshes (sync spec, sections 1, 2 and 10).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime};
 
 use posthouse_protocol::{
@@ -369,67 +369,84 @@ impl Session {
                 // Once per pair: the retries log only at debug, so a
                 // Keychain locked all night doesn't fill the logs.
                 tracing::warn!(%error, "couldn't save the token pair; will try again");
-                self.save_failed.notify_one();
                 false
             }
         };
         let mut current = Current::new(pair);
         current.saved = saved;
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = current;
+        if !saved {
+            // Only now, with the pair in place, so `keep_saving` finds it.
+            self.save_failed.notify_one();
+        }
         Ok(())
     }
 
     /// While the engine runs, tries again every `SAVE_RETRY` to save a pair
-    /// the `TokenStore` couldn't keep, so an idle engine keeps it too. Once
-    /// `stop` is told, it tries one last time and ends: an app stopping
-    /// for the background may not run again before it is killed.
+    /// the `TokenStore` couldn't keep, so an idle engine keeps it too. A
+    /// pair left unsaved by an earlier run is tried too. Ends once `stop` is
+    /// told; the run then tries one last time, once nothing can refresh.
     pub(crate) async fn keep_saving(&self, stop: &Notify) {
         loop {
-            tokio::select! {
-                () = stop.notified() => break,
-                () = self.save_failed.notified() => {}
-            }
-            loop {
+            if self.saved() {
                 tokio::select! {
-                    () = stop.notified() => {
-                        self.retry_save();
-                        return;
-                    }
-                    () = tokio::time::sleep(SAVE_RETRY) => {}
-                }
-                if self.retry_save() {
-                    break;
+                    () = stop.notified() => return,
+                    () = self.save_failed.notified() => continue,
                 }
             }
+            tokio::select! {
+                () = stop.notified() => return,
+                () = tokio::time::sleep(SAVE_RETRY) => {}
+            }
+            self.retry_save();
         }
-        self.retry_save();
     }
 
-    /// Tries again to save a pair the `TokenStore` couldn't keep. Returns
-    /// whether the pair is saved now.
-    fn retry_save(&self) -> bool {
-        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
-        // Under `saving`, no refresh can replace the pair until this ends.
+    fn saved(&self) -> bool {
+        self.current.lock().unwrap_or_else(|e| e.into_inner()).saved
+    }
+
+    /// Tries again to save a pair the `TokenStore` couldn't keep, waiting
+    /// for a save already on its way.
+    pub(crate) fn retry_save(&self) {
+        let saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_unsaved(&saving);
+    }
+
+    /// Before a request: tries again to save an unsaved pair, unless a save
+    /// is already on its way. The request goes ahead either way, so a slow
+    /// Keychain doesn't hold it up.
+    fn retry_save_before_sending(&self) {
+        let saving = match self.saving.try_lock() {
+            Ok(saving) => saving,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        self.save_unsaved(&saving);
+    }
+
+    /// Saves the pair if it is unsaved. `_saving` is the held `saving`
+    /// lock: no refresh can replace the pair until this ends.
+    fn save_unsaved(&self, _saving: &MutexGuard<'_, ()>) {
         let pair = {
             let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
             if current.saved {
-                return true;
+                return;
             }
             current.pair.clone()
         };
         if let Err(error) = self.token_store.save(pair) {
             tracing::debug!(%error, "still couldn't save the token pair");
-            return false;
+            return;
         }
         tracing::info!("saved the token pair at last");
         self.current.lock().unwrap_or_else(|e| e.into_inner()).saved = true;
-        true
     }
 
     /// Sends a signed-in request, refreshing first if the access token is
     /// about to expire, and again, then retrying once, after a `401`.
     async fn send(&self, request: Request) -> Result<Response, Failure> {
-        self.retry_save();
+        self.retry_save_before_sending();
         let (mut token, expires) = self.current();
         if Instant::now() + REFRESH_MARGIN >= expires {
             self.refresh(&token).await?;
@@ -447,7 +464,7 @@ impl Session {
 
     /// The access token to send, refreshed first if it is about to expire.
     pub(crate) async fn fresh_token(&self) -> Result<String, Failure> {
-        self.retry_save();
+        self.retry_save_before_sending();
         let (token, expires) = self.current();
         if Instant::now() + REFRESH_MARGIN >= expires {
             self.refresh(&token).await?;
@@ -535,7 +552,7 @@ impl Session {
                 .push(("if-range".into(), format!("\"{hash}\"")));
         }
         // As `send`, but the answer comes as it is downloaded.
-        self.retry_save();
+        self.retry_save_before_sending();
         let (mut token, expires) = self.current();
         if Instant::now() + REFRESH_MARGIN >= expires {
             self.refresh(&token).await?;

@@ -182,8 +182,9 @@ tests use.
   Keychain is locked. The engine still uses the new pair, because the
   server has already taken the old refresh token. It logs one warning with
   the error's reason, which must not hold the tokens, and offers the pair
-  again before each request it sends, every 30 seconds while it runs, and
-  once more when it stops. A refresh in the meantime replaces the unsaved
+  again before each request it sends, unless a save is already on its way,
+  every 30 seconds while it runs, even after a restart, and once more when
+  it has stopped. A refresh in the meantime replaces the unsaved
   pair, and the newer pair is the one saved. Saves happen one at a time,
   so an older pair never lands after a newer one. If the app quits before a save works, its next launch
   sends a used refresh token and the server revokes the Device (#57).
