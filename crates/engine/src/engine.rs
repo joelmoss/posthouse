@@ -327,13 +327,15 @@ impl Engine {
         self.core
             .on_runtime(async move {
                 let store = core.store().ok_or(EngineError::SignedOut)?;
-                core.bodies.body(&store, message_id, allow_remote).await
+                core.bodies.body(store, message_id, allow_remote).await
             })
             .await
     }
 
     /// One part of the Message, such as `1.2`, for the web view's
-    /// `posthouse-part:` scheme. Only parts of the Message named are served.
+    /// `posthouse-part:` scheme, from its cached raw message: `NotFound` if
+    /// `body()` hasn't cached it. Only parts of the Message named are
+    /// served.
     pub async fn part(&self, message_id: Uuid, part: String) -> Result<Part, EngineError> {
         let core = Arc::clone(&self.core);
         self.core
