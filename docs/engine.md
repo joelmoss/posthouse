@@ -714,9 +714,11 @@ decided:
   with `SecItemAdd` only when there is none. It never deletes and adds
   again, which can fail with `errSecInteractionNotAllowed` while the device
   is locked.
-- **`read` gives `nil` only when there is no item.** Any other failure
-  throws, so a Keychain that can't be read never looks like a Device with
-  no tokens.
+- **`read` gives `nil` when there is no pair.** An item that isn't a pair,
+  such as one an older build wrote differently, can never be used, so
+  `read` removes it and gives `nil` too, and the app shows sign-in. Any
+  other failure throws, so a Keychain that can't be read never looks like
+  a Device with no tokens.
 - **`delete` removes the item**, and with no item it does nothing.
 - **A call that fails throws `TokenKeychainError`**, whose description
   names the call and the `OSStatus`, never a token. With this class a
