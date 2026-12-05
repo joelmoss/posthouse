@@ -2,11 +2,11 @@
 //! and to the engine's own types.
 //!
 //! IDs cross as Foundation's `UUID`, which a custom type maps to `Uuid`
-//! through its string, so the app can't send one that won't parse. Times cross as UniFFI's
-//! timestamp, a Swift `Date`: the engine's own `SystemTime`s as they are, and
-//! the protocol's RFC 3339 times, such as a Row's `received_at`, parsed. A
-//! token pair's expiry times stay strings: the app only keeps the pair and
-//! hands it back.
+//! through its string, so the app can't send one that won't parse. Times
+//! cross as UniFFI's timestamp, a Swift `Date`: the engine's own
+//! `SystemTime`s as they are, and the protocol's RFC 3339 times, such as a
+//! Row's `received_at`, parsed. A token pair's expiry times stay strings:
+//! the app only keeps the pair and hands it back.
 
 use std::time::{Duration, SystemTime};
 
@@ -76,7 +76,10 @@ fn time(text: &str) -> Result<SystemTime, EngineError> {
 /// years on, which the calendar repeats exactly, and moved back.
 fn read_time(text: &str) -> Option<SystemTime> {
     const CYCLE: Duration = Duration::from_secs(146_097 * 86_400);
-    let year: u16 = text.get(..4)?.parse().ok()?;
+    let year = text
+        .get(..4)
+        .filter(|y| y.bytes().all(|b| b.is_ascii_digit()))?;
+    let year: u16 = year.parse().ok()?;
     if year >= 1970 {
         return humantime::parse_rfc3339(text).ok();
     }
@@ -634,5 +637,6 @@ mod tests {
         let date = |text| Message::try_from(message(Some(text))).unwrap().date;
         assert_eq!(date("yesterday"), None);
         assert_eq!(date("1968-13-01T00:00:00Z"), None);
+        assert_eq!(date("+1968-07-21T02:56:15Z"), None);
     }
 }
