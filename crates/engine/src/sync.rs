@@ -1,7 +1,8 @@
 //! The sync client: the transport, signed-in calls and tokens, syncing each
-//! Mailbox, and backing off (docs/engine.md, "Sync").
+//! Mailbox, the live connection, and backing off (docs/engine.md, "Sync").
 
 pub(crate) mod client;
+pub(crate) mod live;
 pub(crate) mod mailbox;
 pub mod transport;
 

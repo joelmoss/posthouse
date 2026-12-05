@@ -202,19 +202,31 @@ tests use.
 
 ### The loop
 
-- `start()` runs the loop: `/v1/me`, then every Mailbox at once, then a wait
-  until something wakes it. It doesn't poll; the live connection will wake
-  it.
-- `sync_now()` and `network_changed()` wake it now, and reset the backoff.
-- `refresh_mailboxes()` fetches `/v1/me` again before the next pass.
+- `start()` runs the loop and opens the [live connection](#live). The loop
+  waits up to 2 seconds for the connection to open or fail. Then it fetches
+  `/v1/me` once and syncs each Mailbox the store is behind on, all at once.
+  Then it waits until something wakes it. It doesn't poll; the live
+  connection wakes it.
+- A Mailbox is behind when `/v1/me` gives it a version other than the
+  store's synced version, or when it has never had a first sync. A version
+  below the store's means a server restore: the changes call answers `410`
+  and the Mailbox resyncs.
+- A wake cuts a wait short only if it came after the pass that failed. The
+  start's own wake can't cut a `Retry-After` short.
+- `sync_now()` and `network_changed()` sync every Mailbox now, and reset
+  the backoff.
+- `refresh_mailboxes()` fetches `/v1/me` again, then syncs every Mailbox.
+- A Mailbox whose sync fails is synced again on the next pass, after the
+  backoff.
 - `stop()` stops the loop between pages, and returns once it has. A second
   `stop()` meanwhile waits too. A `start()` meanwhile starts a new loop once
   the old one has exited, so two loops never share the store.
 
 ### Mailboxes
 
-- **`/v1/me`** runs at start, on `refresh_mailboxes()`, and after a
-  `404 not-found` for a Mailbox. Each Mailbox listed is kept. One gone from
+- **`/v1/me`** runs at start, each time the live connection opens, on a
+  `me` Nudge, on `refresh_mailboxes()`, and after a `404 not-found` for a
+  Mailbox. Each Mailbox listed is kept. One gone from
   the list is removed from the store, and its Views are named in
   `views_changed`. A new one has no synced version, so it gets a first sync.
 - **First sync.** The Labels and the version `V`, then the Messages page by
@@ -297,7 +309,10 @@ and calls `signed_out`. The app deletes the tokens.
 ### Logs
 
 The engine logs through `tracing`, to a subscriber of its own. Warnings and
-errors go to the app's `Logger`, for Sentry. Logs carry IDs, versions,
+errors go to the app's `Logger`, for Sentry. Other crates' events reach the
+`Logger` only as warnings and errors, whatever its level. Their debug and
+trace events can carry tokens: tungstenite's handshake trace holds the
+`Authorization` header. Logs carry IDs, versions,
 statuses and problem types only. They never carry mail content, addresses,
 subjects or tokens: a problem's `detail` isn't logged, an answer the engine
 can't read is reported by where it failed, and the token pair's `Debug`
@@ -406,6 +421,68 @@ to resume. Sign-out deletes the whole data directory.
 **Testing.** `crates/engine/tests/bodies.rs` and `tests/body_files.rs` run
 against `FakeServer`, which serves raw messages with `Range`, can serve
 bytes that don't match, hold a download, cut one off, or go offline.
+
+## Live
+
+While the loop runs, the engine keeps one WebSocket open to `/v1/live`, as
+section 8 of the [sync protocol](specs/sync-protocol.md#8-nudges) says. Its
+Nudges wake the loop. The code is in `crates/engine/src/sync/live.rs`.
+
+- **Opening.** `start()` opens it beside the loop. It sends
+  `Authorization: Bearer` with the current access token, and
+  `Posthouse-App`.
+- **Closing.** `stop()` and signing out send a Close, and wait up to 2
+  seconds for it to go. When the server sends a Close, the engine sends
+  its answer before it lets the socket go. The engine sends nothing else on
+  the socket.
+- **Every open fetches `/v1/me`** and syncs each Mailbox that is behind, so a Nudge missed while it was closed doesn't
+  matter. The first open after `start()` shares the start's `/v1/me`.
+- **A `mailbox` Nudge** syncs that Mailbox only, if its version differs
+  from the one the store has synced. At that version, it does nothing. For
+  a Mailbox the store doesn't have, the loop fetches `/v1/me` first.
+- **A `me` Nudge** fetches `/v1/me`, then syncs the Mailboxes that are
+  behind.
+- **A Nudge the engine can't read** is logged and ignored, since a later
+  server may send new kinds.
+- **Close `4001`**, or a `401` before the socket opens, refreshes the token
+  through the one shared refresh, then reconnects at once. A `4001` on a
+  socket that hasn't proved itself (below) backs off instead, as for other
+  closes. If the Device was revoked, the refresh fails, and the loop signs
+  out once the live connection has closed, with no further request.
+- **Close `1000`, `1001` or `1012`, or a lost connection**, reconnects after
+  the backoff in [Errors and backoff](#errors-and-backoff): 1 second, then
+  doubling up to 5 minutes while tries fail. A `429` or `503` waits for its
+  `Retry-After`.
+- **A socket proves itself** when it hears a ping or a Nudge, or stays open
+  for 30 seconds. Only that resets the backoff. A socket that opens and
+  closes at once counts as a failed try, so it can't reconnect, and fetch
+  `/v1/me`, in a tight loop.
+- **75 seconds without hearing anything**, a ping included, reconnects. The
+  server pings every 30 seconds, and reading the socket answers each ping.
+- **`sync_now()` and `network_changed()`** cut short a wait to reconnect that
+  is under way. They don't shorten a later wait, such as a `Retry-After`.
+- **A stop never cuts a refresh short**, so a new pair always reaches the
+  `TokenStore`.
+
+`ReqwestTransport` opens it with `tokio-tungstenite`, through rustls with
+aws-lc-rs and the platform's certificate verifier, as for requests. The URL
+follows the server's URL as the URL parser reads it: `wss`, or `ws` to a
+loopback host. A message may be at
+most 64 KiB, and opening it may take 15 seconds. A `Transport` without a
+live connection answers `Unavailable`, so its engine syncs only when asked.
+
+### Testing
+
+`tests/live.rs` drives the live connection through `FakeServer`, whose live
+endpoint is off until a test calls `accept_live()`, so the other tests see
+no live connection. A test can push Nudges, pings and close codes, break the
+connection, and see when each socket opened and with which token. The tests
+run on the paused clock, so 75 seconds of silence takes no time.
+
+`crates/e2e` runs the engine against the real server, in-process on a
+loopback port, with the local Postgres. It signs in with a password,
+delivers a message through the ingest path, and waits for the Message to
+reach the store through a Nudge.
 
 ## The sanitiser
 
