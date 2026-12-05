@@ -628,8 +628,8 @@ fn a_write_names_the_views_of_each_thread_it_changed() {
     f.apply(&second);
     f.apply(&message(other, 3, "2026-12-01T11:00:00Z", &[WORK]));
 
-    // Reading the Inbox Message changes the Thread's row in Sent too, and
-    // leaves Work alone.
+    // Marking the Sent Message unread changes the Thread's row in the Inbox
+    // too, and leaves Work alone.
     second.version = 4;
     second.flags = vec![];
     let mailbox = f.mailbox;
