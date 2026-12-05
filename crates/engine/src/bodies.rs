@@ -223,13 +223,14 @@ impl Bodies {
         lock(&self.queue).retain(|queued| queued.hash != source.hash);
         let hash = source.hash.clone();
         let download = self.download(&store, source);
-        let store = Arc::downgrade(&store);
+        let weak = Arc::downgrade(&store);
+        drop(store);
         let outcome = download.await;
         if self.halted() {
             return Err(EngineError::SignedOut);
         }
         outcome?;
-        let store = store.upgrade().ok_or(EngineError::SignedOut)?;
+        let store = weak.upgrade().ok_or(EngineError::SignedOut)?;
         self.cached(&store, &hash)
             .await?
             .ok_or_else(|| EngineError::bug("a downloaded raw message went missing"))

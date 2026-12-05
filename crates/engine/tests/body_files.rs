@@ -5,7 +5,7 @@
 mod support;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use posthouse_engine::engine::{
@@ -13,7 +13,7 @@ use posthouse_engine::engine::{
     TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::View;
+use posthouse_engine::store::{Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::Response;
 use posthouse_protocol::{LabelRole, Message, Platform, TokenPair};
@@ -30,6 +30,10 @@ const OLD: Duration = Duration::from_secs(40 * 24 * 60 * 60);
 struct Recorder {
     statuses: Mutex<Vec<SyncStatus>>,
     signed_out: Mutex<Vec<SignedOutReason>>,
+    /// The store, to see whether it is closed by `signed_out`.
+    store: Mutex<Weak<Store>>,
+    /// Handles on the store still open when `signed_out` was called.
+    open_at_sign_out: Mutex<Option<usize>>,
     changed: Notify,
 }
 
@@ -60,6 +64,8 @@ impl Observer for Recorder {
         self.changed.notify_waiters();
     }
     fn signed_out(&self, reason: SignedOutReason) {
+        let open = self.store.lock().unwrap().strong_count();
+        *self.open_at_sign_out.lock().unwrap() = Some(open);
         self.signed_out.lock().unwrap().push(reason);
     }
 }
@@ -187,6 +193,7 @@ async fn a_revoke_seen_by_a_download_signs_out_with_the_loop_idle() {
     let h = harness();
     let message = h.deliver("Hello");
     h.start().await;
+    *h.recorder.store.lock().unwrap() = Arc::downgrade(&h.engine.store().unwrap());
 
     h.server.revoke();
     let revoked = h.engine.body(message.id, false).await;
@@ -197,6 +204,8 @@ async fn a_revoke_seen_by_a_download_signs_out_with_the_loop_idle() {
         *h.recorder.signed_out.lock().unwrap(),
         [SignedOutReason::DeviceRevoked]
     );
+    // Closed before its files went.
+    assert_eq!(*h.recorder.open_at_sign_out.lock().unwrap(), Some(0));
     assert!(matches!(h.engine.store(), Err(EngineError::SignedOut)));
 }
 
