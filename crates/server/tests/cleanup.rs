@@ -9,6 +9,7 @@ use common::web::sign_up;
 use common::*;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
+use posthouse_server::state::{AppState, Settings};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -240,4 +241,26 @@ async fn dead_jobs_are_deleted_after_30_days(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(kept, ["dead 29 days", "pending"]);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn each_run_records_the_clean_ups_heartbeat(db: PgPool) {
+    let state = AppState::new(db.clone(), Settings::default()).unwrap();
+    let hourly = tokio::spawn(cleanup::every_hour(state));
+
+    let mut beats = 0;
+    for _ in 0..100 {
+        beats = count(
+            &db,
+            "SELECT count(*) FROM heartbeats WHERE name = 'clean-up'",
+        )
+        .await;
+        if beats > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    hourly.abort();
+
+    assert_eq!(beats, 1, "the first run recorded no heartbeat");
 }

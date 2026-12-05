@@ -7,6 +7,7 @@ use posthouse_server::jobs::{self, Job, Kinds, NewJob, Ran};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -594,4 +595,48 @@ async fn a_job_whose_death_fails_still_dies(db: PgPool) {
     );
     assert!(workspaces(&db).await.is_empty());
     assert_eq!(job_rows(&db).await[0]["last_error"], "it went wrong");
+}
+
+/// When the job queue last recorded its heartbeat, in seconds since 1970.
+async fn job_queue_beat(db: &PgPool) -> Option<f64> {
+    sqlx::query_scalar(
+        "SELECT extract(epoch FROM beat_at)::float8 FROM heartbeats WHERE name = 'job-queue'",
+    )
+    .fetch_optional(db)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_idle_worker_keeps_recording_the_job_queues_heartbeat(db: PgPool) {
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let kinds = Kinds::default().heartbeat_every(Duration::from_millis(50));
+    let worker = tokio::spawn(jobs::work(db.clone(), Arc::new(kinds), stopping));
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first = job_queue_beat(&db).await.expect("no heartbeat");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let later = job_queue_beat(&db).await.unwrap();
+
+    assert!(later > first, "the heartbeat didn't move on");
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_stalled_job_queues_heartbeat_goes_stale(db: PgPool) {
+    queue(&db, NewJob::new("held")).await;
+    let (release, started) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let kinds = held(release.clone(), started.clone()).heartbeat_every(Duration::from_millis(50));
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(jobs::work(db.clone(), Arc::new(kinds), stopping));
+    started.notified().await;
+
+    let stuck = job_queue_beat(&db).await.expect("no heartbeat");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(job_queue_beat(&db).await, Some(stuck));
+    release.notify_one();
+    stop.send(true).unwrap();
+    worker.await.unwrap();
 }

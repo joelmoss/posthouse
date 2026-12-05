@@ -20,10 +20,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::audit::{self, Actor};
 use crate::checks::Checks;
+use crate::heartbeat;
 use crate::storage::Storage;
 
 /// What a job is given to run.
@@ -152,12 +154,14 @@ type Died =
     Arc<dyn for<'a> Fn(&'a mut PgConnection, &'a Job, &'a str) -> Running<'a> + Send + Sync>;
 
 /// The kinds of job the workers can run, how to run each, what to do when
-/// one dies, and how long a job may take.
+/// one dies, how long a job may take, and how often a worker records the
+/// job queue's heartbeat.
 #[derive(Clone)]
 pub struct Kinds {
     runs: HashMap<&'static str, Run>,
     deaths: HashMap<&'static str, Died>,
     time_limit: Duration,
+    heartbeat_every: Duration,
 }
 
 /// The longest a job may run before it counts as failed. Each job should
@@ -166,12 +170,16 @@ pub struct Kinds {
 /// ever.
 const TIME_LIMIT: Duration = Duration::from_secs(5 * 60);
 
+/// How often each worker records the job queue's heartbeat: every minute.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
+
 impl Default for Kinds {
     fn default() -> Self {
         Self {
             runs: HashMap::new(),
             deaths: HashMap::new(),
             time_limit: TIME_LIMIT,
+            heartbeat_every: HEARTBEAT_EVERY,
         }
     }
 }
@@ -208,6 +216,13 @@ impl Kinds {
     /// usual 5 minutes.
     pub fn time_limit(mut self, limit: Duration) -> Self {
         self.time_limit = limit;
+        self
+    }
+
+    /// How often each worker records the job queue's heartbeat, in place of
+    /// every minute.
+    pub fn heartbeat_every(mut self, every: Duration) -> Self {
+        self.heartbeat_every = every;
         self
     }
 }
@@ -473,10 +488,20 @@ pub fn start(db: PgPool, kinds: Kinds, stop: watch::Receiver<bool>) -> JoinSet<(
 
 /// One worker: it runs every due job, rests a second, and looks again,
 /// until `stop` turns true or its sender goes. A job it is running when told
-/// to stop is finished first.
+/// to stop is finished first. Between jobs, and while resting, it records the
+/// job queue's heartbeat once a minute, so the heartbeat stops only when every
+/// worker is stuck.
 pub async fn work(db: PgPool, kinds: Arc<Kinds>, mut stop: watch::Receiver<bool>) {
+    let mut beat_at: Option<Instant> = None;
     loop {
         while !*stop.borrow() {
+            if beat_at.is_none_or(|at| at.elapsed() >= kinds.heartbeat_every) {
+                // A beat that fails isn't logged: the stale heartbeat is the
+                // signal, and the database's trouble shows in the jobs.
+                if heartbeat::beat(&db, heartbeat::JOB_QUEUE).await.is_ok() {
+                    beat_at = Some(Instant::now());
+                }
+            }
             match run_next(&db, &kinds).await {
                 Ok(Some(_)) => {}
                 Ok(None) => break,

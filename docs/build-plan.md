@@ -118,10 +118,9 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    stages, and a daily recheck. These checks also bring the server its job
    queue. Step 6 is built in four pull requests, in order: the job queue,
    the checks at sign-up, the records page and its checker, and DKIM keys.
-   Problems are logged through `tracing` only; Sentry gets its own pull
-   request, before step 10, which sends it the warnings and errors logged
-   here and records the heartbeats that let the watch script catch a
-   stalled queue.
+   Problems are logged through `tracing`; a later pull request (#14) sends
+   the warnings and errors logged here to Sentry, and records the
+   heartbeats that let the watch script catch a stalled queue.
    - **The blocklist.** Spamhaus's domain blocklist (DBL), through its Data
      Query Service with a free account's key, kept in Secret Manager. Both
      the name entered and its registered domain are looked up, so
@@ -474,6 +473,13 @@ anywhere, because it has no public mail IPs.
     Postgres's `DETAIL` is removed, and anything shaped like an email address
     or one of our tokens is replaced. Sentry's own data scrubbing, with IP
     addresses not stored, is a second layer.
+  - **Wired up on the server.** `crates/server/src/report.rs` sends
+    `tracing`'s warnings and errors, and panics, to the `posthouse-server`
+    project when `SENTRY_DSN` is set, and nothing without it. Its `FIELDS`
+    is the allow-list, and every event passes through its `scrub`. The job
+    workers and the clean-up record their heartbeats. The DSN joins the
+    production secrets, and the project's settings and monitors are set up
+    by hand, at step 10.
 - **Updates.** Security updates install automatically; anything bigger goes
   through Ansible and a deploy.
 
