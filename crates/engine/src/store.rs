@@ -60,7 +60,7 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// One Label of one Mailbox, as an app lists it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct View {
     pub mailbox_id: Uuid,
     pub label_id: Uuid,
@@ -145,19 +145,31 @@ impl Store {
         F: FnOnce(&Writes<'_>) -> Result<R> + Send + 'static,
         R: Send + 'static,
     {
+        self.write_views(f).map(|(value, _)| value)
+    }
+
+    /// Like [`Store::write`], and also returns the Views the write changed,
+    /// in order: each View a touched Thread was in before or after, and each
+    /// Label added, changed or removed.
+    pub fn write_views<R, F>(&self, f: F) -> Result<(R, Vec<View>)>
+    where
+        F: FnOnce(&Writes<'_>) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
         if std::thread::current().id() == self.writer_id {
             return Err(Error::NestedWrite);
         }
         let (reply, answer) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |conn| {
-            let outcome = panic::catch_unwind(AssertUnwindSafe(|| -> Result<R> {
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(R, Vec<View>)> {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let writes = Writes::new(&tx);
                 let value = f(&writes)?;
                 writes.refresh_touched_threads()?;
+                let views = writes.take_views();
                 drop(writes);
                 tx.commit()?;
-                Ok(value)
+                Ok((value, views))
             }));
             let _ = reply.send(outcome);
         });
