@@ -304,8 +304,13 @@ impl Engine {
             return Err(EngineError::SignedOut);
         }
         if lock(&core.cleanup).is_some() {
-            // The server side is done; only the data directory is left.
-            return core.finish_sign_out(SignedOutReason::SignedOut);
+            // The server side is done; only the data directory is left. It
+            // runs on the engine's runtime, so its error reaches the logger.
+            let core = Arc::clone(core);
+            return self
+                .core
+                .on_runtime(async move { core.finish_sign_out(SignedOutReason::SignedOut) })
+                .await;
         }
         if core.signing_out.swap(true, Ordering::SeqCst) {
             return Err(EngineError::bug("sign_out is already on its way"));

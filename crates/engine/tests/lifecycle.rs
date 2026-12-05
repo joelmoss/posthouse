@@ -34,6 +34,7 @@ enum Heard {
 struct Recorder {
     heard: Mutex<Vec<Heard>>,
     changed: Notify,
+    logs: Mutex<Vec<String>>,
 }
 
 impl Recorder {
@@ -96,7 +97,9 @@ impl TokenStore for Recorder {
 }
 
 impl Logger for Recorder {
-    fn log(&self, _: LogLevel, _: String) {}
+    fn log(&self, _: LogLevel, message: String) {
+        self.logs.lock().unwrap().push(message);
+    }
 }
 
 fn app() -> AppVersion {
@@ -538,6 +541,36 @@ async fn a_data_directory_that_wont_delete_fails_sign_out_until_it_does() {
     assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignedOut]);
     assert_eq!(h.server.requests_to("/auth/sign-out").len(), 1);
     assert_eq!(h.engine.sign_out().await, Err(EngineError::SignedOut));
+}
+
+/// The cleanup a failed sign-out leaves runs on the engine's runtime too,
+/// so its error reaches the app's `Logger` whatever calls `sign_out()`.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_cleanup_that_fails_again_is_logged_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    let parent = h.dir.path().to_owned();
+    let mode = |m| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(m));
+
+    mode(0o555).unwrap();
+    let first = h.engine.sign_out().await;
+    let second = h.engine.sign_out().await;
+    mode(0o755).unwrap();
+
+    assert!(matches!(first, Err(EngineError::Bug { .. })), "{first:?}");
+    assert!(matches!(second, Err(EngineError::Bug { .. })), "{second:?}");
+    let logs = h.recorder.logs.lock().unwrap().clone();
+    let failures = logs
+        .iter()
+        .filter(|l| l.contains("couldn't delete the data directory"))
+        .count();
+    assert_eq!(failures, 2, "{logs:#?}");
 }
 
 #[tokio::test(start_paused = true)]
