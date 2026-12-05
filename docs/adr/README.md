@@ -27,3 +27,4 @@ record instead.
 | [0019](0019-no-plus-in-addresses.md) | No `+` in Addresses; `+anything` goes to the base Address |
 | [0020](0020-migrations-named-by-time.md) | Migrations are named by time; the local stack passes over others' |
 | [0021](0021-required-addresses.md) | `postmaster@` and `abuse@` are Required addresses |
+| [0022](0022-rusqlite-in-the-engine.md) | `rusqlite` in the engine, with one writer and a pool of readers |

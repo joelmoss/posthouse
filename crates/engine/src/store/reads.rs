@@ -1,0 +1,170 @@
+//! What the apps read, on the reader pool.
+
+use posthouse_protocol::{Flag, Label, MailboxSummary, Message};
+use rusqlite::{OptionalExtension, params};
+use uuid::Uuid;
+
+use super::writes::role_from_name;
+use super::{Result, Row, Store, View};
+
+impl Store {
+    /// Every Mailbox in the store.
+    pub fn mailboxes(&self) -> Result<Vec<MailboxSummary>> {
+        self.readers.read(|conn| {
+            let mailboxes = conn
+                .prepare_cached(
+                    "SELECT id, workspace_id, primary_address, version FROM mailboxes ORDER BY id",
+                )?
+                .query_map([], |row| {
+                    Ok(MailboxSummary {
+                        id: row.get(0)?,
+                        workspace_id: row.get(1)?,
+                        primary_address: row.get(2)?,
+                        version: row.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(mailboxes)
+        })
+    }
+
+    /// The version the store has synced the Mailbox to, or `None` before
+    /// its first sync has finished or if it isn't stored.
+    pub fn synced_version(&self, mailbox_id: Uuid) -> Result<Option<i64>> {
+        self.readers.read(|conn| {
+            let version = conn
+                .prepare_cached("SELECT synced_version FROM mailboxes WHERE id = ?1")?
+                .query_row([mailbox_id], |row| row.get(0))
+                .optional()?;
+            Ok(version.flatten())
+        })
+    }
+
+    /// The Mailbox's Labels, by name.
+    pub fn labels(&self, mailbox_id: Uuid) -> Result<Vec<Label>> {
+        self.readers.read(|conn| {
+            let labels = conn
+                .prepare_cached(
+                    "SELECT id, version, name, role FROM labels WHERE mailbox_id = ?1
+                     ORDER BY name COLLATE NOCASE, id",
+                )?
+                .query_map([mailbox_id], |row| {
+                    let role: Option<String> = row.get(3)?;
+                    Ok(Label {
+                        id: row.get(0)?,
+                        version: row.get(1)?,
+                        name: row.get(2)?,
+                        role: role.as_deref().and_then(role_from_name),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(labels)
+        })
+    }
+
+    /// How many Threads the View holds.
+    pub fn row_count(&self, view: View) -> Result<u32> {
+        self.readers.read(|conn| {
+            let count = conn
+                .prepare_cached(
+                    "SELECT count(*) FROM view_threads WHERE mailbox_id = ?1 AND label_id = ?2",
+                )?
+                .query_row(params![view.mailbox_id, view.label_id], |row| row.get(0))?;
+            Ok(count)
+        })
+    }
+
+    /// Up to `limit` of the View's Threads, newest first, skipping the first
+    /// `offset`.
+    pub fn rows(&self, view: View, offset: u32, limit: u32) -> Result<Vec<Row>> {
+        self.readers.read(|conn| {
+            let rows = conn
+                .prepare_cached(
+                    "SELECT v.thread_id, v.sorted_at, t.received_at, t.subject, t.snippet,
+                       t.people, t.message_count, t.unread
+                     FROM view_threads v
+                     JOIN threads t ON t.mailbox_id = v.mailbox_id AND t.id = v.thread_id
+                     WHERE v.mailbox_id = ?1 AND v.label_id = ?2
+                     ORDER BY v.sorted_at DESC, v.thread_id DESC
+                     LIMIT ?3 OFFSET ?4",
+                )?
+                .query_map(
+                    params![view.mailbox_id, view.label_id, limit, offset],
+                    |row| {
+                        Ok((
+                            Row {
+                                thread_id: row.get(0)?,
+                                sorted_at: row.get(1)?,
+                                received_at: row.get(2)?,
+                                subject: row.get(3)?,
+                                snippet: row.get(4)?,
+                                people: Vec::new(),
+                                message_count: row.get(6)?,
+                                unread: row.get(7)?,
+                            },
+                            row.get::<_, String>(5)?,
+                        ))
+                    },
+                )?
+                .map(|row| {
+                    let (mut row, people) = row?;
+                    row.people = serde_json::from_str(&people)?;
+                    Ok(row)
+                })
+                .collect::<Result<_>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// The Thread's Messages, oldest first.
+    pub fn thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>> {
+        self.readers.read(|conn| {
+            let mut labels = conn.prepare_cached(
+                "SELECT label_id FROM message_labels WHERE mailbox_id = ?1 AND message_id = ?2
+                 ORDER BY position",
+            )?;
+            let mut messages = conn.prepare_cached(
+                r#"SELECT id, thread_id, version, raw, size, received_at, date, "from", "to",
+                     cc, reply_to, subject, message_id, snippet, attachments, read, starred,
+                     answered
+                   FROM messages WHERE mailbox_id = ?1 AND thread_id = ?2
+                   ORDER BY received_at, id"#,
+            )?;
+            let mut rows = messages.query(params![mailbox_id, thread_id])?;
+            let mut thread = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: Uuid = row.get(0)?;
+                let flags = [(15, Flag::Read), (16, Flag::Starred), (17, Flag::Answered)]
+                    .into_iter()
+                    .filter_map(|(column, flag)| match row.get::<_, bool>(column) {
+                        Ok(true) => Some(Ok(flag)),
+                        Ok(false) => None,
+                        Err(e) => Some(Err(e)),
+                    })
+                    .collect::<rusqlite::Result<_>>()?;
+                thread.push(Message {
+                    id,
+                    thread_id: row.get(1)?,
+                    version: row.get(2)?,
+                    raw: row.get(3)?,
+                    size: row.get(4)?,
+                    received_at: row.get(5)?,
+                    date: row.get(6)?,
+                    from: serde_json::from_str(&row.get::<_, String>(7)?)?,
+                    to: serde_json::from_str(&row.get::<_, String>(8)?)?,
+                    cc: serde_json::from_str(&row.get::<_, String>(9)?)?,
+                    reply_to: serde_json::from_str(&row.get::<_, String>(10)?)?,
+                    subject: row.get(11)?,
+                    message_id: row.get(12)?,
+                    snippet: row.get(13)?,
+                    attachments: serde_json::from_str(&row.get::<_, String>(14)?)?,
+                    labels: labels
+                        .query_map(params![mailbox_id, id], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()?,
+                    flags,
+                });
+            }
+            Ok(thread)
+        })
+    }
+}
