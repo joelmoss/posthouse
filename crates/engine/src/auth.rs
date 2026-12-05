@@ -2,6 +2,7 @@
 //! in a token pair (sync spec, section 2). `Auth` keeps nothing on disk.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use posthouse_protocol::{
     Assertion, NewDevice, PasskeyOptions, PasskeySignIn, PasswordSignIn, TokenPair,
@@ -14,6 +15,9 @@ use crate::sync::AppVersion;
 use crate::sync::client::{Api, Failure};
 use crate::sync::transport::{ReqwestTransport, Transport};
 
+/// The wait a `429` with no `Retry-After` asks for.
+const TRY_LATER: Duration = Duration::from_secs(60);
+
 pub struct Auth {
     api: Arc<Api>,
     handle: Handle,
@@ -23,9 +27,7 @@ pub struct Auth {
 
 impl Auth {
     pub fn new(server_url: &str, app: AppVersion) -> Result<Auth, EngineError> {
-        let transport = ReqwestTransport::new(server_url).map_err(|e| EngineError::Bug {
-            reason: e.to_string(),
-        })?;
+        let transport = ReqwestTransport::new(server_url).map_err(EngineError::bug)?;
         Ok(Auth::with_transport(
             app,
             Arc::new(transport),
@@ -46,37 +48,45 @@ impl Auth {
     pub async fn passkey_begin(&self) -> Result<PasskeyOptions, EngineError> {
         let api = Arc::clone(&self.api);
         let options = self.run(async move { api.passkey_begin().await }).await?;
-        *self.challenge.lock().unwrap_or_else(|e| e.into_inner()) = Some(options.challenge_id);
+        *self.challenge() = Some(options.challenge_id);
         Ok(options)
     }
 
+    fn challenge(&self) -> std::sync::MutexGuard<'_, Option<Uuid>> {
+        self.challenge.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Signs in with the assertion the passkey sheet returned for the last
-    /// `passkey_begin`.
+    /// `passkey_begin`. The challenge is kept until the server accepts or
+    /// refuses it, so a call that got no answer can be tried again.
     pub async fn passkey_finish(
         &self,
         assertion: Assertion,
         device: NewDevice,
     ) -> Result<TokenPair, EngineError> {
-        let challenge_id = self
-            .challenge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .ok_or_else(|| EngineError::Bug {
-                reason: "passkey_finish without passkey_begin".into(),
-            })?;
+        let challenge_id = (*self.challenge())
+            .ok_or_else(|| EngineError::bug("passkey_finish without passkey_begin"))?;
         let api = Arc::clone(&self.api);
         let body = PasskeySignIn {
             challenge_id,
             credential: assertion,
             device,
         };
-        self.run(async move { api.passkey_finish(&body).await })
-            .await
+        let answer = self
+            .run(async move { api.passkey_finish(&body).await })
+            .await;
+        if matches!(answer, Ok(_) | Err(EngineError::SignedOut)) {
+            let mut challenge = self.challenge();
+            // Unless a new `passkey_begin` replaced it meanwhile.
+            if *challenge == Some(challenge_id) {
+                *challenge = None;
+            }
+        }
+        answer
     }
 
-    /// Signs in with a sign-in address and password. A wrong one, or too
-    /// many tries, fails with `SignedOut`.
+    /// Signs in with a sign-in address and password. A wrong one fails with
+    /// `SignedOut`; too many tries fail with `TryLater`.
     pub async fn sign_in_password(
         &self,
         sign_in_address: String,
@@ -102,9 +112,16 @@ impl Auth {
         self.handle
             .spawn(call)
             .await
-            .map_err(|_| EngineError::Bug {
-                reason: "the call's task failed".into(),
-            })?
-            .map_err(EngineError::from)
+            .map_err(|_| EngineError::bug("the call's task failed"))?
+            .map_err(|failure| match failure {
+                // Too many tries, on a sign-in.
+                Failure::Busy {
+                    status: 429,
+                    retry_after,
+                } => EngineError::TryLater {
+                    retry_at: SystemTime::now() + retry_after.unwrap_or(TRY_LATER),
+                },
+                failure => EngineError::from(failure),
+            })
     }
 }
