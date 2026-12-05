@@ -27,6 +27,9 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Posthouse
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         SWIFT_VERSION: "6.0"
+        # The engine is built for Apple silicon only (bin/build-bridge), so
+        # Release and Archive builds mustn't ask for x86_64 too.
+        ARCHS: arm64
         SWIFT_STRICT_CONCURRENCY: complete
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_IDENTITY: "-"
