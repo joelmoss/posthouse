@@ -441,6 +441,7 @@ fn removed_elements_never_count_as_remote_content() {
         r#"<p>&lt;style&gt;url(https://example.com/a.png)&lt;/style&gt;</p>"#,
         r#"<img src="cid:x" srcset="data:image/png;base64,AA== 2x">"#,
         r#"<p style='content: "\201C"'>x</p>"#,
+        r#"<p title="<style>url(https://example.com/a.png)</style>">x</p>"#,
     ] {
         let result = sanitise_html(body, &options());
         assert!(!result.has_remote_content, "{body} gave {}", result.html);
@@ -560,6 +561,25 @@ fn rewrites_cid_urls_in_css() {
     );
     assert!(!body.contains("cid:"), "{body}");
     assert!(!result.has_remote_content);
+}
+
+#[test]
+fn css_in_an_attribute_value_is_not_rewritten() {
+    let title = "<style>url(cid:logo) onmouseover=steal() </style>";
+    let result = sanitise_html(
+        &format!(r#"<p title="{title}">x</p>"#),
+        &Options {
+            content_ids: HashMap::from([("logo".to_owned(), "2".to_owned())]),
+            ..options()
+        },
+    );
+
+    assert!(
+        body_of(&result.html)
+            .contains(r#"title="&lt;style&gt;url(cid:logo) onmouseover=steal() &lt;/style&gt;""#),
+        "{}",
+        result.html
+    );
 }
 
 // Plain text.
