@@ -423,7 +423,8 @@ pub struct Message {
     /// The raw message's size, in bytes.
     pub size: i64,
     pub received_at: SystemTime,
-    /// Its `Date` header, if it had a readable one.
+    /// Its `Date` header, if it had a readable one. The sender sets it, so
+    /// one a `Date` can't hold, such as a year before 1970, is `None` too.
     pub date: Option<SystemTime>,
     pub from: Vec<Person>,
     pub to: Vec<Person>,
@@ -449,7 +450,7 @@ impl TryFrom<protocol::Message> for Message {
             version: m.version,
             size: m.size,
             received_at: time(&m.received_at)?,
-            date: m.date.as_deref().map(time).transpose()?,
+            date: m.date.as_deref().and_then(|d| time(d).ok()),
             from: people(m.from),
             to: people(m.to),
             cc: people(m.cc),
@@ -584,6 +585,42 @@ mod tests {
             engine_store::View::try_from(&view),
             Err(EngineError::NotFound)
         );
+    }
+
+    fn message(date: Option<&str>) -> protocol::Message {
+        protocol::Message {
+            id: Uuid::nil(),
+            thread_id: Uuid::nil(),
+            version: 1,
+            raw: String::new(),
+            size: 0,
+            received_at: "2026-12-02T09:14:07Z".into(),
+            date: date.map(Into::into),
+            from: Vec::new(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            reply_to: Vec::new(),
+            subject: String::new(),
+            message_id: None,
+            snippet: String::new(),
+            attachments: Vec::new(),
+            labels: Vec::new(),
+            flags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_servers_times_cross_as_timestamps() {
+        let m = Message::try_from(message(Some("2026-12-02T09:14:02Z"))).unwrap();
+        let since_epoch = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(since_epoch(m.received_at).as_secs(), 1_796_202_847);
+        assert_eq!(since_epoch(m.date.unwrap()).as_secs(), 1_796_202_842);
+    }
+
+    #[test]
+    fn a_date_header_a_timestamp_cant_hold_is_none() {
+        let m = Message::try_from(message(Some("1969-12-31T23:59:59Z"))).unwrap();
+        assert_eq!(m.date, None);
     }
 
     #[test]

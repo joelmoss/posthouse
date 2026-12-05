@@ -22,7 +22,7 @@ cargo_profile=(--release)
 case "${1:-}" in
   "") ;;
   --debug) profile=debug; cargo_profile=() ;;
-  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
 
 cd "$root"
