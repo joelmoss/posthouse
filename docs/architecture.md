@@ -47,8 +47,8 @@ posthouse/
   Cargo.toml           Rust workspace
   crates/
     protocol/          sync and API types shared by engine and server, versioned
-    mime/              parse and build email, threading keys, HTML sanitising (no I/O)
-    engine/            on-device core: store, search, sync client, outbox, UniFFI exports
+    mime/              parse and build email, threading keys (no I/O)
+    engine/            on-device core: store, search, sync client, outbox, HTML sanitising, UniFFI exports
     server/            API, website, and the ingest, delivery and scheduler workers
   migrations/          Postgres migrations, owned by the server
   web/                 the website's templates and assets
