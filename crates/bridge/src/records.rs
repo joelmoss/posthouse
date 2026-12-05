@@ -7,7 +7,7 @@
 //! token pair's expiry times stay strings: the app only keeps the pair and
 //! hands it back.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use posthouse_engine::bodies as engine_bodies;
 use posthouse_engine::engine as eng;
@@ -64,9 +64,21 @@ pub(crate) fn id(text: &str) -> Result<Uuid, EngineError> {
 
 /// A time the server sent, as the store keeps it: RFC 3339, in UTC.
 fn time(text: &str) -> Result<SystemTime, EngineError> {
-    humantime::parse_rfc3339(text).map_err(|_| EngineError::Bug {
+    read_time(text).ok_or_else(|| EngineError::Bug {
         reason: "the store holds a time it can't read".into(),
     })
+}
+
+/// `humantime` reads no year before 1970, so an earlier one is read 400
+/// years on, which the calendar repeats exactly, and moved back.
+fn read_time(text: &str) -> Option<SystemTime> {
+    const CYCLE: Duration = Duration::from_secs(146_097 * 86_400);
+    let year: u16 = text.get(..4)?.parse().ok()?;
+    if year >= 1970 {
+        return humantime::parse_rfc3339(text).ok();
+    }
+    let later = format!("{}{}", year + 400, text.get(4..)?);
+    humantime::parse_rfc3339(&later).ok()?.checked_sub(CYCLE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -423,8 +435,7 @@ pub struct Message {
     /// The raw message's size, in bytes.
     pub size: i64,
     pub received_at: SystemTime,
-    /// Its `Date` header, if it had a readable one. The sender sets it, so
-    /// one a `Date` can't hold, such as a year before 1970, is `None` too.
+    /// Its `Date` header, if it had a readable one.
     pub date: Option<SystemTime>,
     pub from: Vec<Person>,
     pub to: Vec<Person>,
@@ -450,7 +461,7 @@ impl TryFrom<protocol::Message> for Message {
             version: m.version,
             size: m.size,
             received_at: time(&m.received_at)?,
-            date: m.date.as_deref().and_then(|d| time(d).ok()),
+            date: m.date.as_deref().and_then(read_time),
             from: people(m.from),
             to: people(m.to),
             cc: people(m.cc),
@@ -609,18 +620,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_servers_times_cross_as_timestamps() {
-        let m = Message::try_from(message(Some("2026-12-02T09:14:02Z"))).unwrap();
-        let since_epoch = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap();
-        assert_eq!(since_epoch(m.received_at).as_secs(), 1_796_202_847);
-        assert_eq!(since_epoch(m.date.unwrap()).as_secs(), 1_796_202_842);
+    /// Seconds from 1970, negative before it.
+    fn unix(t: SystemTime) -> i64 {
+        match t.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(after) => i64::try_from(after.as_secs()).unwrap(),
+            Err(before) => -i64::try_from(before.duration().as_secs()).unwrap(),
+        }
     }
 
     #[test]
-    fn a_date_header_a_timestamp_cant_hold_is_none() {
-        let m = Message::try_from(message(Some("1969-12-31T23:59:59Z"))).unwrap();
-        assert_eq!(m.date, None);
+    fn the_servers_times_cross_as_timestamps() {
+        let m = Message::try_from(message(Some("2026-12-02T09:14:02Z"))).unwrap();
+        assert_eq!(unix(m.received_at), 1_796_202_847);
+        assert_eq!(unix(m.date.unwrap()), 1_796_202_842);
+    }
+
+    #[test]
+    fn a_date_header_before_1970_crosses_too() {
+        let date = |text| Message::try_from(message(Some(text))).unwrap().date;
+        assert_eq!(date("1968-07-21T02:56:15Z").map(unix), Some(-45_695_025));
+        assert_eq!(date("1969-12-31T23:59:59Z").map(unix), Some(-1));
+        assert_eq!(date("1900-03-01T00:00:00Z").map(unix), Some(-2_203_891_200));
+    }
+
+    #[test]
+    fn a_date_header_that_wont_read_is_none() {
+        let date = |text| Message::try_from(message(Some(text))).unwrap().date;
+        assert_eq!(date("yesterday"), None);
+        assert_eq!(date("1968-13-01T00:00:00Z"), None);
     }
 
     #[test]

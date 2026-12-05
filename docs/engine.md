@@ -611,9 +611,9 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
 
 IDs cross as strings. An ID that won't parse fails with `NotFound`, and a
 token pair whose Device ID won't parse fails with `SignedOut`. Times cross
-as Swift `Date`s. A Message's `date` that a `Date` can't hold, such as a year
-before 1970, is `nil`. The token pair's expiry times stay strings: the app
-only keeps the pair and hands it back.
+as Swift `Date`s, before 1970 too. A Message's `date` is `nil` only when its
+`Date` header is missing or unreadable. The token pair's expiry times stay
+strings: the app only keeps the pair and hands it back.
 
 ### Building it
 
