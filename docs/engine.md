@@ -187,7 +187,7 @@ tests use.
   it has stopped. A refresh in the meantime replaces the unsaved
   pair, and the newer pair is the one saved. Saves happen one at a time,
   so an older pair never lands after a newer one. If the app quits before a save works, its next launch
-  sends a used refresh token and the server revokes the Device (#57).
+  sends a used refresh token and the server revokes the Device (#59).
 - **A few minutes early.** Before each request, the engine refreshes if the
   access token expires within five minutes.
 - **After a `401 unauthorized`**, it refreshes and retries the request once.
