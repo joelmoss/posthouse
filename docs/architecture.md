@@ -652,7 +652,8 @@ arrive in M2.
   for that open only. Every link goes to the default browser; the web view
   never navigates, and `mailto:` does nothing until M2.
 - **Keys:** `j`/`k` and the arrows move, Return or Space opens, Tab moves
-  between panes, `⌘R` syncs now.
+  between panes, `⇧⌘N` syncs now (as Mail's Get All New Mail), leaving `⌘R`
+  for Reply.
 - **The sidebar** heads each Mailbox with its primary address ("Mailbox"
   without one), then lists its System labels in a fixed order (Inbox, Sent,
   Drafts, Junk, Trash) and its Labels A–Z, with no counts.
