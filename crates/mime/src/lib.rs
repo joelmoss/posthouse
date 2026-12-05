@@ -192,19 +192,7 @@ pub fn body(raw: &[u8]) -> MessageBody {
                 .join("\n"),
         )
     };
-    let mut content_ids = BTreeMap::new();
-    for (number, part) in leaf_parts(&root) {
-        let Some(id) = part.content_id() else {
-            continue;
-        };
-        let id = id.trim();
-        let id = id.strip_prefix('<').unwrap_or(id);
-        let id = id.strip_suffix('>').unwrap_or(id);
-        if !id.is_empty() {
-            // Of two parts with one Content-ID, the first is kept.
-            content_ids.entry(id.to_lowercase()).or_insert(number);
-        }
-    }
+    let content_ids = content_ids(&leaf_parts(&root));
     MessageBody { text, content_ids }
 }
 
@@ -371,6 +359,27 @@ fn find_part<'m>(message: &MessageRef<'m>, number: &str) -> Option<MessagePart<'
     Some(part)
 }
 
+/// Each part with a Content-ID, by that Content-ID in lower case without
+/// angle brackets, mapped to its part number. Of two parts with one
+/// Content-ID, the first is kept.
+fn content_ids(leaves: &[(String, MessagePart<'_>)]) -> BTreeMap<String, String> {
+    let mut content_ids = BTreeMap::new();
+    for (number, part) in leaves {
+        let Some(id) = part.content_id() else {
+            continue;
+        };
+        let id = id.trim();
+        let id = id.strip_prefix('<').unwrap_or(id);
+        let id = id.strip_suffix('>').unwrap_or(id);
+        if !id.is_empty() {
+            content_ids
+                .entry(id.to_lowercase())
+                .or_insert_with(|| number.clone());
+        }
+    }
+    content_ids
+}
+
 // Attachments
 
 fn attachments(message: &MessageRef<'_>) -> Vec<Attachment> {
@@ -410,10 +419,17 @@ fn attachment_spans(message: &MessageRef<'_>) -> Vec<AttachmentSpan> {
 fn attachment_parts<'m>(message: &MessageRef<'m>) -> Vec<(String, MessagePart<'m>)> {
     let leaves = leaf_parts(message);
     let used_by_html = content_ids_used_by_html(&leaves);
+    // The parts the HTML shows by `cid:`: for a Content-ID two parts share,
+    // the first, as the body maps it.
+    let shown_by_cid: HashSet<String> = content_ids(&leaves)
+        .into_iter()
+        .filter(|(id, _)| used_by_html.contains(id))
+        .map(|(_, number)| number)
+        .collect();
 
     leaves
         .into_iter()
-        .filter(|(_, part)| {
+        .filter(|(number, part)| {
             let marked = part
                 .content_disposition()
                 .is_some_and(|disposition| disposition.ctype().eq_ignore_ascii_case("attachment"));
@@ -421,13 +437,15 @@ fn attachment_parts<'m>(message: &MessageRef<'m>) -> Vec<(String, MessagePart<'m
             // body. Apple Mail marks every attachment as inline.
             let in_body = part.in_text_body() || part.in_html_body();
             let named_file = filename(part).is_some() && !(part.is_text() && in_body);
-            let used_inline = part
-                .content_id()
-                .is_some_and(|id| used_by_html.contains(&id.trim().to_lowercase()));
-            // Media in the body that no `cid:` uses, such as an image
-            // after the text: the body doesn't show it, so it is listed.
-            let inline_media = in_body && !part.is_text() && !part.is_message();
-            (marked || named_file || part.is_message() || inline_media) && !used_inline
+            let used_inline = shown_by_cid.contains(number);
+            // Media the body doesn't show, such as an image after the text
+            // or one beside the HTML that no `cid:` uses, is listed.
+            let media = content_type(part)
+                .split('/')
+                .next()
+                .is_some_and(|kind| matches!(kind, "image" | "audio" | "video"));
+            let unshown = !part.is_text() && !part.is_message() && (in_body || media);
+            (marked || named_file || part.is_message() || unshown) && !used_inline
         })
         .collect()
 }

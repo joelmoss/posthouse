@@ -718,4 +718,32 @@ second
             .map(String::as_str),
         Some("2")
     );
+    // The later one shows nowhere else, so it is an attachment.
+    assert_eq!(
+        parse(&raw).attachments,
+        vec![attachment("3", None, "image/gif", "second".len())]
+    );
+}
+
+#[test]
+fn an_unnamed_image_beside_the_html_that_no_cid_uses_is_an_attachment() {
+    let raw = message(
+        "Content-Type: multipart/related; boundary=b
+
+--b
+Content-Type: text/html
+
+<p>No pictures here.</p>
+--b
+Content-Type: image/png
+
+unused
+--b--
+",
+    );
+
+    assert_eq!(
+        parse(&raw).attachments,
+        vec![attachment("2", None, "image/png", "unused".len())]
+    );
 }
