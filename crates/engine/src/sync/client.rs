@@ -203,16 +203,18 @@ impl Current {
     fn new(pair: TokenPair) -> Current {
         // The pair names a wall-clock time; the engine waits on tokio's
         // clock, so the time left is measured once, now, and is never more
-        // than a whole lifetime. An expiry that looks past, or can't be
-        // read, is the Device's clock disagreeing with the server's: the
-        // token is taken to last its whole lifetime from now. If it really
-        // has expired, the server answers `401` and the engine refreshes.
+        // than a whole lifetime. An expiry that looks past or within the
+        // refresh margin, or can't be read, is the Device's clock
+        // disagreeing with the server's: the token is taken to last its
+        // whole lifetime from now, or every request would refresh first. If
+        // it really has expired, the server answers `401` and the engine
+        // refreshes.
         let left = humantime::parse_rfc3339(&pair.access_expires_at)
             .ok()
             .and_then(|at| at.duration_since(SystemTime::now()).ok())
-            .filter(|left| !left.is_zero());
+            .filter(|left| *left > REFRESH_MARGIN);
         if left.is_none() {
-            tracing::warn!("access token expiry looks past or can't be read; assuming an hour");
+            tracing::warn!("access token expiry looks near or can't be read; assuming an hour");
         }
         Current {
             expires: Instant::now() + left.map_or(ACCESS_LIFETIME, |l| l.min(ACCESS_LIFETIME)),
@@ -252,14 +254,16 @@ impl Session {
 
     /// Swaps the refresh token for a new pair, unless the access token
     /// `stale` has already been replaced. A caller that waited for another's
-    /// refresh shares its outcome, a failure too, so a `429` isn't answered
+    /// refresh that failed shares its failure, so a `429` isn't answered
     /// with more refreshes. The new pair goes to the `TokenStore` before
     /// anything uses it.
     async fn refresh(&self, stale: &str) -> Result<(), Failure> {
         let before = self.refreshes.load(Ordering::SeqCst);
         let mut last = self.refreshing.lock().await;
-        if self.refreshes.load(Ordering::SeqCst) != before {
-            return last.clone();
+        if self.refreshes.load(Ordering::SeqCst) != before
+            && let Err(failure) = &*last
+        {
+            return Err(failure.clone());
         }
         let outcome = self.refresh_now(stale).await;
         *last = outcome.clone();
