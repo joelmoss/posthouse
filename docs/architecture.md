@@ -657,7 +657,9 @@ and searched them in under 2 ms; the app binary was 180 KB.
   the app is suspended.
 - **Storage:** a budget setting, with old bodies and attachments evicted first.
   The database uses the "until first unlock" data protection class, so push
-  sync works while the phone is locked.
+  sync works while the phone is locked. The tokens use the same class, on
+  this Device only, and the data directory is kept out of backups
+  ([ADR 0023](adr/0023-tokens-in-the-keychain-after-first-unlock.md)).
 - **Notifications:** the server sends a new-mail alert. A notification service
   extension fetches the sender and subject, so the content isn't in the push
   payload.
