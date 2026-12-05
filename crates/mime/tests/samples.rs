@@ -747,3 +747,11 @@ unused
         vec![attachment("2", None, "image/png", "unused".len())]
     );
 }
+
+#[test]
+fn a_body_in_a_charset_that_cant_be_decoded_keeps_its_readable_text() {
+    let BodyText::Text(text) = body(MALFORMED).text else {
+        panic!("the malformed sample has no HTML");
+    };
+    assert!(text.contains("au lait"), "{text:?}");
+}

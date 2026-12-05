@@ -630,8 +630,11 @@ impl Bodies {
                 let store = Weak::clone(&store);
                 let task = async move {
                     let outcome = download.await;
-                    drop(permit);
+                    // Set any hold the outcome calls for before freeing the
+                    // slot, so the next download can't start inside a
+                    // Retry-After.
                     bodies.prefetched(&store, source, outcome);
+                    drop(permit);
                 };
                 self.handle
                     .spawn(task.with_subscriber(self.dispatch.clone()));
