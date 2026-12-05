@@ -90,11 +90,11 @@ final class ThreadRowView: NSTableCellView {
             return isFlipped ? fromTop : bounds.height - fromTop - line
         }
 
-        let dateWidth = ceil(date.intrinsicContentSize.width)
+        let dateWidth = Self.textWidth(date)
         date.frame = NSRect(x: right - dateWidth, y: y(0), width: dateWidth, height: line)
-        let countWidth = count.stringValue.isEmpty ? 0 : ceil(count.intrinsicContentSize.width)
+        let countWidth = count.stringValue.isEmpty ? 0 : Self.textWidth(count)
         let peopleSpace = max(0, date.frame.minX - 8 - left - (countWidth > 0 ? countWidth + 6 : 0))
-        let peopleWidth = min(ceil(people.intrinsicContentSize.width), peopleSpace)
+        let peopleWidth = min(Self.textWidth(people), peopleSpace)
         people.frame = NSRect(x: left, y: y(0), width: peopleWidth, height: line)
         count.frame = NSRect(x: people.frame.maxX + 6, y: y(0), width: countWidth, height: line)
         subject.frame = NSRect(x: left, y: y(1), width: right - left, height: line)
@@ -103,6 +103,12 @@ final class ThreadRowView: NSTableCellView {
         let size = UnreadDot.size
         dot.frame = NSRect(
             x: (left - size) / 2, y: people.frame.midY - size / 2, width: size, height: size)
+    }
+
+    /// The width the label's text needs on one line. A truncating label's
+    /// intrinsic size depends on the width it already has, so it can't say.
+    private static func textWidth(_ label: NSTextField) -> CGFloat {
+        ceil(label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: lineHeight)).width ?? 0)
     }
 
     private static func label() -> NSTextField {
