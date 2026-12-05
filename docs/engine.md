@@ -71,6 +71,9 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
 - **The higher version wins** (sync spec, section 4). `apply_message` and
   `apply_label` ignore a copy at the same or a lower version than the one
   held.
+- **Replacing.** `replace_message` and `replace_label` keep the copy given,
+  whatever version is held, as a first sync does. `remove_absent` removes
+  every Message and Label not named, as a first sync ends.
 - **Deletion markers.** `apply_deleted` removes the Message or Label only if
   the marker's version is higher. A marker for something the store doesn't
   hold does nothing.
@@ -155,7 +158,12 @@ calls them.
 Every request carries `Posthouse-App`, such as `mac 1.4.0 (212)`, made from
 `AppVersion`. Requests go through the `Transport` trait.
 `ReqwestTransport` sends them over HTTPS with rustls and the platform's
-certificate verifier.
+certificate verifier. It asks for answers compressed with gzip or zstd.
+
+The server's URL must be `https`, so no password or token goes in clear.
+`ReqwestTransport::new` refuses any other URL, except `http` to a loopback
+host (`localhost`, `127.0.0.1` or `::1`), which the local stack and the
+tests use.
 
 ### Tokens
 
@@ -166,8 +174,15 @@ certificate verifier.
   access token expires within five minutes.
 - **After a `401 unauthorized`**, it refreshes and retries the request once.
 - **One refresh at a time.** A caller that finds a refresh on its way waits
-  for it, then uses its pair. A caller whose token has already been replaced
-  doesn't refresh again.
+  for it, then shares its outcome. If it got a new pair, the caller uses it.
+  If it failed, such as with a `429`, the caller fails the same way and
+  sends no refresh of its own. A caller whose token has already been
+  replaced doesn't refresh again.
+- **Clock skew.** The engine measures the time a pair has left once, when it
+  arrives, and never counts more than an hour, the lifetime the server
+  issues. If the expiry already looks past, or can't be read, the Device's
+  clock is taken to be wrong, and the token gets an hour from its arrival.
+  A token that really has expired gets a `401`, and the engine refreshes.
 - A refresh that gets no answer leaves the pair as it was, so the next try
   sends the same refresh token, as the spec's retry rule expects.
 
@@ -190,12 +205,17 @@ certificate verifier.
   page, then changes since `V`. `V` is saved with the last page of Messages,
   in the same write. A first sync stopped part-way starts again from the
   start.
+- **A first sync replaces what the store holds.** The server's copy of each
+  Label and Message wins, whatever its version, since rows from a first
+  sync that stopped, or from before a server restore, can't be trusted. The
+  last page also removes every Message and Label the listing didn't return.
+  It deletes nothing outside the store, so bodies stay on disk.
 - **Changes** since the synced version, page by page. The new version is
   saved with the last page, so a sync stopped part-way starts again from the
   old version.
-- **Resync.** `410 changes-expired` runs a first sync again. Its last page
-  also removes every Message and Label it didn't return. It deletes nothing
-  outside the store, so bodies stay on disk.
+- **Resync.** `410 changes-expired` runs a first sync again. If the changes
+  that end it have expired too, it runs once more. If those expire as well,
+  the status is `Failing` and the loop waits as for a `5xx`.
 - Each Mailbox syncs on its own. One failing doesn't stop the others.
 
 ### Errors and backoff
@@ -209,12 +229,13 @@ The engine acts on each problem's `type`:
 | `401 unauthorized` | Refreshes and retries once |
 | `401 device-revoked` | Signs out, as below |
 | `404 not-found` | Fetches `/v1/me`, and waits as above |
-| `410 changes-expired` | Runs a Resync |
+| `410 changes-expired` | Runs a Resync, at most twice in a row |
 | `426` | Status `UpgradeRequired`; waits until woken |
 | `400`, an unreadable answer | Logs an error; status `Failing`; waits until woken |
 
 Each backoff wait is shortened by up to half at random, so Devices don't
-retry in step. `Retry-After` is followed as given.
+retry in step. `Retry-After` is followed as given, up to 5 minutes, the
+longest backoff wait. A longer value counts as 5 minutes.
 
 ### What the app hears
 
@@ -251,7 +272,7 @@ hides its tokens.
 
 ### Testing
 
-The tests in `crates/engine/tests/sync.rs` run the engine against
+The tests in `crates/engine/tests/sync.rs` and `tests/snapshot.rs` run the engine against
 `FakeServer`, in `tests/support/`, an in-memory server built on the protocol
 types. They run on tokio's paused clock, with no jitter, so a wait of 30
 seconds is exactly 30 seconds. `Engine::open_with` takes these seams: the
