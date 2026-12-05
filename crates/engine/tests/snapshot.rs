@@ -7,7 +7,9 @@ mod support;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use posthouse_engine::engine::{Engine, EngineConfig, Observer, Seams, SyncStatus, TokenStore};
+use posthouse_engine::engine::{
+    Engine, EngineConfig, Observer, Seams, SyncStatus, TokenSaveError, TokenStore,
+};
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{Store, View};
 use posthouse_engine::sync::AppVersion;
@@ -78,7 +80,9 @@ impl Observer for Recorder {
 }
 
 impl TokenStore for Recorder {
-    fn save(&self, _tokens: TokenPair) {}
+    fn save(&self, _tokens: TokenPair) -> Result<(), TokenSaveError> {
+        Ok(())
+    }
 }
 
 impl Logger for Recorder {

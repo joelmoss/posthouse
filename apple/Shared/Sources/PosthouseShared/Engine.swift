@@ -19,12 +19,14 @@ extension Engine {
     /// events as a stream, which ends once the engine is released.
     ///
     /// It throws an `EngineError`. `saveTokens` must keep each pair, in the
-    /// Keychain, before it returns: the engine uses the pair only once it
-    /// has.
+    /// Keychain, before it returns, or throw, such as while the Keychain is
+    /// locked. After a throw the engine still uses the pair, the only one
+    /// the server now accepts, and offers it again until it is kept. The
+    /// error's description is logged, so it must not hold the tokens.
     public static func open(
         config: EngineConfig,
         tokens: TokenPair,
-        saveTokens: @escaping @Sendable (TokenPair) -> Void,
+        saveTokens: @escaping @Sendable (TokenPair) throws -> Void,
         log: @escaping @Sendable (LogLevel, String) -> Void
     ) throws -> (Engine, AsyncStream<EngineEvent>) {
         let (events, continuation) = AsyncStream.makeStream(of: EngineEvent.self)
@@ -40,14 +42,20 @@ extension Engine {
 }
 
 private final class SavesTokens: TokenStore {
-    let saveTokens: @Sendable (TokenPair) -> Void
+    let saveTokens: @Sendable (TokenPair) throws -> Void
 
-    init(_ saveTokens: @escaping @Sendable (TokenPair) -> Void) {
+    init(_ saveTokens: @escaping @Sendable (TokenPair) throws -> Void) {
         self.saveTokens = saveTokens
     }
 
-    func save(tokens: TokenPair) {
-        saveTokens(tokens)
+    func save(tokens: TokenPair) throws(TokenSaveError) {
+        do {
+            try saveTokens(tokens)
+        } catch let error as TokenSaveError {
+            throw error
+        } catch {
+            throw .Failed(reason: String(describing: error))
+        }
     }
 }
 

@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime};
 
 use posthouse_engine::auth::Auth;
 use posthouse_engine::engine::{
-    Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus, TokenStore,
+    Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus,
+    TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::View;
@@ -93,7 +94,9 @@ impl Observer for Recorder {
 }
 
 impl TokenStore for Recorder {
-    fn save(&self, _: TokenPair) {}
+    fn save(&self, _: TokenPair) -> Result<(), TokenSaveError> {
+        Ok(())
+    }
 }
 
 impl Logger for Recorder {

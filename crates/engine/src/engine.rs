@@ -41,10 +41,19 @@ pub struct EngineConfig {
 }
 
 /// Keeps the token pair, in the Keychain. Every new pair reaches `save`
-/// before the engine uses it, so the app must keep it before returning.
+/// before the engine uses it, so the app must keep it before returning, or
+/// say it couldn't. The server has already taken the old refresh token, so
+/// after a failed save the engine still uses the new pair, and tries the
+/// save again until it works.
 pub trait TokenStore: Send + Sync {
-    fn save(&self, tokens: TokenPair);
+    fn save(&self, tokens: TokenPair) -> Result<(), TokenSaveError>;
 }
+
+/// Why the app couldn't keep a token pair, such as a locked Keychain. The
+/// reason is logged, so it must not hold the tokens.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct TokenSaveError(pub String);
 
 /// Hears what the engine does in the background.
 pub trait Observer: Send + Sync {
@@ -469,6 +478,8 @@ struct Stop {
     live: Notify,
     /// The live connection's first try to open has ended.
     first_try: Notify,
+    /// Ends the retries of an unsaved token pair.
+    saving: Notify,
 }
 
 impl Stop {
@@ -476,6 +487,7 @@ impl Stop {
         self.stopping.store(true, Ordering::SeqCst);
         self.notify.notify_one();
         self.live.notify_one();
+        self.saving.notify_one();
     }
 
     fn is_set(&self) -> bool {
@@ -582,7 +594,8 @@ impl Core {
                 retry: &core.live_retry,
                 first_try: &looping.first_try,
             };
-            let (revoked, ()) = tokio::join!(sync, live.run());
+            let saving = core.session.keep_saving(&looping.saving);
+            let (revoked, (), ()) = tokio::join!(sync, live.run(), saving);
             // Only now, with the live connection closed, does nothing else
             // hold the store.
             if revoked {

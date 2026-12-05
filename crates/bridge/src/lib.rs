@@ -19,7 +19,7 @@ use posthouse_engine::engine as eng;
 use posthouse_engine::store::Store;
 use uuid::Uuid;
 
-pub use callbacks::{EngineLogger, Observer, TokenStore};
+pub use callbacks::{EngineLogger, Observer, TokenSaveError, TokenStore};
 pub use records::*;
 
 uniffi::setup_scaffolding!();

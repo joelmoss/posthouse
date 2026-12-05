@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use posthouse_engine::auth::Auth;
 use posthouse_engine::engine::{
-    Engine, EngineConfig, EngineError, Observer, SignedOutReason, SyncStatus, TokenStore,
+    Engine, EngineConfig, EngineError, Observer, SignedOutReason, SyncStatus, TokenSaveError,
+    TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::View;
@@ -37,7 +38,9 @@ impl Observer for Callbacks {
 }
 
 impl TokenStore for Callbacks {
-    fn save(&self, _: TokenPair) {}
+    fn save(&self, _: TokenPair) -> Result<(), TokenSaveError> {
+        Ok(())
+    }
 }
 
 impl Logger for Callbacks {

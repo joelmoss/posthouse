@@ -11,6 +11,7 @@ use posthouse_protocol::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -28,6 +29,10 @@ const ACCESS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// spec, section 2); after that, sending it again revokes the Device. Two
 /// tries of 15 seconds both reach the server well inside that.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How often a pair the `TokenStore` couldn't keep is offered again while
+/// the engine sends nothing. Before each request it is offered anyway.
+const SAVE_RETRY: Duration = Duration::from_secs(30);
 
 /// How long a raw message's download may take. One cut off resumes with
 /// `Range`.
@@ -248,6 +253,8 @@ fn read<T: DeserializeOwned>(response: &Response) -> Result<T, Failure> {
 /// The token pair, kept fresh.
 struct Current {
     pair: TokenPair,
+    /// Whether the `TokenStore` has kept `pair`.
+    saved: bool,
     /// When its access token expires, on tokio's clock.
     expires: Instant,
 }
@@ -272,6 +279,7 @@ impl Current {
         Current {
             expires: Instant::now() + left.map_or(ACCESS_LIFETIME, |l| l.min(ACCESS_LIFETIME)),
             pair,
+            saved: true,
         }
     }
 }
@@ -287,6 +295,8 @@ pub(crate) struct Session {
     /// How many refreshes have finished.
     refreshes: AtomicU64,
     token_store: Arc<dyn TokenStore>,
+    /// Told when a save fails, for `keep_saving`.
+    unsaved: Notify,
 }
 
 impl Session {
@@ -297,6 +307,7 @@ impl Session {
             refreshing: tokio::sync::Mutex::new(Ok(())),
             refreshes: AtomicU64::new(0),
             token_store,
+            unsaved: Notify::new(),
         }
     }
 
@@ -346,14 +357,61 @@ impl Session {
             Err(failure) => return Err(failure),
         };
         tracing::info!(device_id = %pair.device_id, "refreshed the token pair");
-        self.token_store.save(pair.clone());
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Current::new(pair);
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        *current = Current::new(pair);
+        current.saved = false;
+        self.save(&mut current);
         Ok(())
+    }
+
+    /// Hands the pair to the `TokenStore` if it hasn't kept it yet. A failed
+    /// save is logged, and the pair stays unsaved for the next try.
+    fn save(&self, current: &mut Current) {
+        if current.saved {
+            return;
+        }
+        match self.token_store.save(current.pair.clone()) {
+            Ok(()) => current.saved = true,
+            Err(error) => {
+                tracing::warn!(%error, "couldn't save the token pair; will try again");
+                self.unsaved.notify_one();
+            }
+        }
+    }
+
+    /// While the engine runs, tries again every `SAVE_RETRY` to save a pair
+    /// the `TokenStore` couldn't keep, so an idle engine keeps it too. Ends
+    /// once `stop` is told.
+    pub(crate) async fn keep_saving(&self, stop: &Notify) {
+        loop {
+            tokio::select! {
+                () = stop.notified() => return,
+                () = self.unsaved.notified() => {}
+            }
+            loop {
+                tokio::select! {
+                    () = stop.notified() => return,
+                    () = tokio::time::sleep(SAVE_RETRY) => {}
+                }
+                if self.save_unsaved() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Tries again to save a pair the `TokenStore` couldn't keep. Returns
+    /// whether the pair is saved now.
+    pub(crate) fn save_unsaved(&self) -> bool {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        self.save(&mut current);
+        current.saved
     }
 
     /// Sends a signed-in request, refreshing first if the access token is
     /// about to expire, and again, then retrying once, after a `401`.
     async fn send(&self, request: Request) -> Result<Response, Failure> {
+        self.save_unsaved();
         let (mut token, expires) = self.current();
         if Instant::now() + REFRESH_MARGIN >= expires {
             self.refresh(&token).await?;
@@ -371,6 +429,7 @@ impl Session {
 
     /// The access token to send, refreshed first if it is about to expire.
     pub(crate) async fn fresh_token(&self) -> Result<String, Failure> {
+        self.save_unsaved();
         let (token, expires) = self.current();
         if Instant::now() + REFRESH_MARGIN >= expires {
             self.refresh(&token).await?;
