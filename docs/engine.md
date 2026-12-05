@@ -246,10 +246,9 @@ The engine acts on each problem's `type`:
 | `400`, an unreadable answer | Logs an error; status `Failing`; waits until woken |
 
 Each backoff wait is shortened by up to half at random, so Devices don't
-retry in step. `Retry-After` is followed as given, up to 5 minutes, the
-longest backoff wait. A longer value counts as 5 minutes. When several
-Mailboxes fail in one pass, the loop waits at least the longest
-`Retry-After` any of them got.
+retry in step. `Retry-After` is followed as given, up to a day. A longer
+value counts as a day. When several Mailboxes fail in one pass, the loop
+waits at least the longest `Retry-After` any of them got.
 
 ### What the app hears
 

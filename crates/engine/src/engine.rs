@@ -124,9 +124,9 @@ impl From<Failure> for EngineError {
     }
 }
 
-/// The latest a time the server gives can be: a `Retry-After` too large
-/// to add to the clock waits this long instead.
-const LONGEST_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
+/// The longest `Retry-After` the engine follows. A longer one waits this
+/// long instead.
+pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The time `wait` from now, bounded so a huge wait from the server can't
 /// overflow the clock.
