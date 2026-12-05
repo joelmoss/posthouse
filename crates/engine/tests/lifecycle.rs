@@ -67,6 +67,16 @@ impl Recorder {
         })
         .await;
     }
+
+    fn signed_out(&self) -> Vec<SignedOutReason> {
+        self.heard()
+            .iter()
+            .filter_map(|h| match h {
+                Heard::SignedOut(reason) => Some(*reason),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl Observer for Recorder {
@@ -101,7 +111,13 @@ struct Harness {
     server: FakeServer,
     engine: Engine,
     recorder: Arc<Recorder>,
-    _dir: TempDir,
+    dir: TempDir,
+}
+
+impl Harness {
+    fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("engine")
+    }
 }
 
 fn harness(server: FakeServer) -> Harness {
@@ -111,7 +127,7 @@ fn harness(server: FakeServer) -> Harness {
         server,
         engine,
         recorder,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -138,6 +154,11 @@ fn open(server: &FakeServer, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
     )
     .unwrap();
     (engine, recorder)
+}
+
+/// Lets every task run until all of them wait, on the paused clock.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
 fn no_route() -> Result<posthouse_engine::sync::transport::Response, TransportError> {
@@ -334,4 +355,245 @@ async fn the_shared_retry_waits_for_the_longest_retry_after_whichever_mailbox_fa
             );
         }
     }
+}
+
+// Stopping and dropping
+
+#[tokio::test(start_paused = true)]
+async fn start_during_a_stop_waits_for_the_old_loop_to_exit() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    let (arrived, release) = h.server.gate(to("/changes"));
+    h.engine.sync_now();
+    arrived.await.unwrap();
+
+    let mut stop = std::pin::pin!(h.engine.stop());
+    assert!(futures::poll!(stop.as_mut()).is_pending());
+    h.engine.start();
+    settle().await;
+    let me_while_stopping = h.server.requests_to("/v1/me").len();
+    release.send(()).unwrap();
+    stop.await;
+    h.recorder.idle(3).await;
+
+    assert_eq!(me_while_stopping, 1);
+    assert_eq!(h.server.requests_to("/v1/me").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_stop_waits_for_the_loop_to_exit() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    let (arrived, release) = h.server.gate(to("/changes"));
+    h.engine.sync_now();
+    arrived.await.unwrap();
+
+    let mut first = std::pin::pin!(h.engine.stop());
+    let mut second = std::pin::pin!(h.engine.stop());
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    release.send(()).unwrap();
+    tokio::join!(first, second);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_engines_loop_deletes_nothing_and_calls_nothing() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let Harness {
+        server,
+        engine,
+        recorder,
+        dir,
+    } = harness(server);
+    engine.start();
+    recorder.idle(1).await;
+    let (arrived, release) = server.gate(to("/changes"));
+    engine.sync_now();
+    arrived.await.unwrap();
+
+    server.revoke();
+    let heard = recorder.heard().len();
+    drop(engine);
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+
+    assert!(dir.path().join("engine").join("store.sqlite").exists());
+    assert_eq!(recorder.heard().len(), heard, "{:?}", recorder.heard());
+    // The refresh that found the Device revoked was the loop's last request.
+    assert!(
+        server
+            .requests()
+            .last()
+            .unwrap()
+            .path
+            .ends_with("/auth/refresh")
+    );
+}
+
+// Signing out
+
+#[tokio::test(start_paused = true)]
+async fn sign_out_during_a_sync_is_heard_as_signed_out_not_revoked() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    let (arrived, release) = h.server.gate(to("/changes"));
+    h.engine.sync_now();
+    arrived.await.unwrap();
+
+    let (answer, ()) = tokio::join!(h.engine.sign_out(), async {
+        settle().await;
+        release.send(()).unwrap();
+    });
+
+    assert_eq!(answer, Ok(()));
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignedOut]);
+    assert!(!h.data_dir().exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sign_out_with_no_answer_starts_the_loop_again() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    h.server.fail_next(to("/auth/sign-out"), no_route());
+
+    assert_eq!(h.engine.sign_out().await, Err(EngineError::Offline));
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn sign_out_with_a_busy_server_keeps_everything() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.server.fail_next(
+        to("/auth/sign-out"),
+        Ok(problem(503, "unavailable", Some(30))),
+    );
+
+    assert_eq!(h.engine.sign_out().await, Err(EngineError::Offline));
+    assert!(h.data_dir().join("store.sqlite").exists());
+    assert!(h.recorder.signed_out().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn any_answer_to_sign_out_signs_out_here() {
+    for (status, name) in [
+        (426, "upgrade-required"),
+        (404, "not-found"),
+        (400, "bad-request"),
+    ] {
+        let server = FakeServer::new();
+        server.add_mailbox();
+        let h = harness(server);
+        h.server
+            .fail_next(to("/auth/sign-out"), Ok(problem(status, name, None)));
+
+        assert_eq!(h.engine.sign_out().await, Ok(()), "{status}");
+        assert!(!h.data_dir().exists(), "{status}");
+        assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignedOut]);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_data_directory_that_wont_delete_fails_sign_out_until_it_does() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    let parent = h.dir.path().to_owned();
+    let mode = |m| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(m));
+
+    mode(0o555).unwrap();
+    let first = h.engine.sign_out().await;
+    let heard_after_first = h.recorder.signed_out();
+    h.engine.start();
+    settle().await;
+    let requests_after_start = h.server.requests().len();
+    mode(0o755).unwrap();
+    let second = h.engine.sign_out().await;
+
+    assert!(matches!(first, Err(EngineError::Bug { .. })), "{first:?}");
+    assert!(heard_after_first.is_empty());
+    assert_eq!(requests_after_start, h.server.requests().len());
+    assert_eq!(second, Ok(()));
+    assert!(!h.data_dir().exists());
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignedOut]);
+    assert_eq!(h.server.requests_to("/auth/sign-out").len(), 1);
+    assert_eq!(h.engine.sign_out().await, Err(EngineError::SignedOut));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_dropped_part_way_leaves_the_engine_working() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    let (arrived, release) = h.server.gate(to("/changes"));
+    h.engine.sync_now();
+    arrived.await.unwrap();
+
+    {
+        let mut sign_out = std::pin::pin!(h.engine.sign_out());
+        assert!(futures::poll!(sign_out.as_mut()).is_pending());
+    }
+    release.send(()).unwrap();
+    h.recorder.idle(2).await;
+    h.engine.sync_now();
+    h.recorder.idle(3).await;
+
+    assert_eq!(h.engine.sign_out().await, Ok(()));
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignedOut]);
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn device_revoked_with_a_data_directory_that_wont_delete_fails_until_sign_out() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    let parent = h.dir.path().to_owned();
+    let mode = |m| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(m));
+
+    mode(0o555).unwrap();
+    h.server.revoke();
+    h.engine.sync_now();
+    h.recorder
+        .wait_for(|heard| {
+            heard
+                .iter()
+                .any(|h| matches!(h, Heard::Status(SyncStatus::Failing { .. })))
+        })
+        .await;
+    let heard_before = h.recorder.signed_out();
+    mode(0o755).unwrap();
+    let answer = h.engine.sign_out().await;
+
+    assert!(heard_before.is_empty());
+    assert_eq!(answer, Ok(()));
+    assert!(!h.data_dir().exists());
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::DeviceRevoked]);
+    assert!(h.server.requests_to("/auth/sign-out").is_empty());
 }

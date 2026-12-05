@@ -9,8 +9,7 @@ use std::time::{Duration, SystemTime};
 use futures::future::join_all;
 use posthouse_protocol::TokenPair;
 use tokio::runtime::{Handle, Runtime};
-use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, watch};
 use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
@@ -201,50 +200,88 @@ impl Engine {
         std::fs::create_dir_all(&config.data_dir).map_err(EngineError::bug)?;
         let store = Store::open(config.data_dir.join(STORE_FILE)).map_err(EngineError::bug)?;
         let api = Api::new(seams.transport, &config.app);
+        let dropped = Arc::new(AtomicBool::new(false));
         Ok(Engine {
             core: Arc::new(Core {
                 session: Arc::new(Session::new(api, tokens, token_store)),
                 store: Mutex::new(Some(Arc::new(store))),
                 data_dir: config.data_dir,
-                observer,
+                observer: Arc::new(Guarded {
+                    inner: observer,
+                    dropped: Arc::clone(&dropped),
+                }),
+                dropped,
                 jitter: seams.jitter,
                 handle: seams.runtime,
                 dispatch: log::dispatch(logger, seams.log_level),
                 wake: Notify::new(),
                 me_wanted: AtomicBool::new(true),
                 signed_out: AtomicBool::new(false),
+                cleanup: Mutex::new(None),
+                signing_out: AtomicBool::new(false),
                 run: Mutex::new(None),
             }),
         })
     }
 
     /// Starts the sync loop: `/v1/me`, then every Mailbox, then waiting to
-    /// be woken. Does nothing if it is running.
+    /// be woken. Does nothing if it is running, or once signing out has
+    /// begun. During a `stop()`, the new loop starts once the old one exits.
     pub fn start(&self) {
-        if self.core.signed_out.load(Ordering::SeqCst) {
+        if self.core.signing_out.load(Ordering::SeqCst) || self.core.signed_out_here() {
             return;
         }
-        let mut run = lock(&self.core.run);
-        if run.is_some() {
-            return;
-        }
+        let mut slot = lock(&self.core.run);
+        let previous = match &*slot {
+            Some(run) if !run.exited() => {
+                if !run.stop.is_set() {
+                    return;
+                }
+                Some(run.wait())
+            }
+            _ => None,
+        };
         let stop = Arc::new(Stop::default());
+        let (alive, exited) = watch::channel(());
         let core = Arc::clone(&self.core);
-        let task = core.run_loop(Arc::clone(&stop));
-        let task = self
-            .core
+        let looping = Arc::clone(&stop);
+        let task = async move {
+            // Dropped when the task ends, which is what `exited` hears.
+            let _alive = alive;
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            core.run_loop(looping).await;
+        };
+        self.core
             .handle
             .spawn(task.with_subscriber(self.core.dispatch.clone()));
-        *run = Some(Run { stop, task });
+        *slot = Some(Run { stop, exited });
     }
 
-    /// Stops the sync loop between pages, and returns once it has.
+    /// Stops the sync loop between pages, and returns once it has. The run
+    /// stays registered until it exits, so a second `stop()` waits too.
     pub async fn stop(&self) {
-        let run = lock(&self.core.run).take();
-        if let Some(run) = run {
-            run.stop.set();
-            let _ = run.task.await;
+        let run = lock(&self.core.run)
+            .as_ref()
+            .map(|run| (Arc::clone(&run.stop), run.wait()));
+        let Some((stop, exited)) = run else { return };
+        stop.set();
+        exited.await;
+        let mut slot = lock(&self.core.run);
+        if slot
+            .as_ref()
+            .is_some_and(|run| Arc::ptr_eq(&run.stop, &stop))
+        {
+            *slot = None;
         }
+    }
+
+    /// Whether the loop runs and hasn't been asked to stop.
+    fn running(&self) -> bool {
+        lock(&self.core.run)
+            .as_ref()
+            .is_some_and(|run| !run.exited() && !run.stop.is_set())
     }
 
     /// Syncs every Mailbox now, cutting short any wait.
@@ -264,30 +301,52 @@ impl Engine {
         self.core.wake.notify_one();
     }
 
-    /// Signs the Device out on the server, then deletes the data directory
-    /// and calls `signed_out`. With no answer from the server it fails with
-    /// `Offline` and keeps everything, so the person can try again.
+    /// Stops the loop, signs the Device out on the server, then deletes the
+    /// data directory and calls `signed_out`. With no answer, or a busy
+    /// server, it fails with `Offline`, keeps everything and starts the loop
+    /// again, so the person can try again. Any other answer signs out here.
+    /// If the data directory won't delete, it fails and keeps the cleanup
+    /// for the next call.
     pub async fn sign_out(&self) -> Result<(), EngineError> {
-        if self.core.signed_out.load(Ordering::SeqCst) {
+        let core = &self.core;
+        if core.signed_out.load(Ordering::SeqCst) {
             return Err(EngineError::SignedOut);
         }
-        let session = Arc::clone(&self.core.session);
-        let answer = self
-            .core
-            .handle
-            .spawn(
-                async move { session.sign_out().await }.with_subscriber(self.core.dispatch.clone()),
-            )
-            .await
-            .map_err(|_| EngineError::bug("the sign-out task failed"))?;
-        match answer {
-            // Either way the Device is signed out on the server.
-            Ok(()) | Err(Failure::Revoked | Failure::Unauthorized) => {}
-            Err(failure) => return Err(failure.into()),
+        if lock(&core.cleanup).is_some() {
+            // The server side is done; only the data directory is left.
+            return core.finish_sign_out(SignedOutReason::SignedOut);
         }
+        if core.signing_out.swap(true, Ordering::SeqCst) {
+            return Err(EngineError::bug("sign_out is already on its way"));
+        }
+        // Clears `signing_out` and restarts the loop however this ends,
+        // even if the caller drops the future part-way.
+        let _signing_out = SigningOut {
+            engine: self,
+            was_running: self.running(),
+        };
         self.stop().await;
-        self.core.finish_sign_out(SignedOutReason::SignedOut);
-        Ok(())
+        let session = Arc::clone(&core.session);
+        let answer = core
+            .handle
+            .spawn(async move { session.sign_out().await }.with_subscriber(core.dispatch.clone()))
+            .await;
+        let kept = match answer {
+            Err(_) => Some(EngineError::bug("the sign-out task failed")),
+            Ok(Err(Failure::Offline(_) | Failure::Busy { .. })) => Some(EngineError::Offline),
+            // Any answer: the Device is signed out, or never will be by this
+            // app.
+            Ok(answer) => {
+                if let Err(failure) = answer {
+                    tracing::warn!(?failure, "sign-out refused; signing out here");
+                }
+                None
+            }
+        };
+        match kept {
+            Some(error) => Err(error),
+            None => core.finish_sign_out(SignedOutReason::SignedOut),
+        }
     }
 
     /// The store, for reading.
@@ -297,9 +356,29 @@ impl Engine {
 }
 
 impl Drop for Engine {
+    /// Stops the loop, which exits at its next check. Until then it can
+    /// neither call the observer nor delete files, since a new engine may
+    /// now use the data directory.
     fn drop(&mut self) {
-        if let Some(run) = lock(&self.core.run).take() {
+        self.core.dropped.store(true, Ordering::SeqCst);
+        if let Some(run) = lock(&self.core.run).as_ref() {
             run.stop.set();
+        }
+    }
+}
+
+/// A `sign_out()` on its way. When it ends, the loop starts again if it was
+/// running; once signed out here, `start()` does nothing.
+struct SigningOut<'a> {
+    engine: &'a Engine,
+    was_running: bool,
+}
+
+impl Drop for SigningOut<'_> {
+    fn drop(&mut self) {
+        self.engine.core.signing_out.store(false, Ordering::SeqCst);
+        if self.was_running {
+            self.engine.start();
         }
     }
 }
@@ -308,10 +387,53 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// One run of the sync loop.
+/// One run of the sync loop, registered from `start()` until it exits.
 struct Run {
     stop: Arc<Stop>,
-    task: JoinHandle<()>,
+    /// Closed when the run's task ends.
+    exited: watch::Receiver<()>,
+}
+
+impl Run {
+    fn exited(&self) -> bool {
+        self.exited.has_changed().is_err()
+    }
+
+    /// Waits for the run to exit.
+    fn wait(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut exited = self.exited.clone();
+        async move { while exited.changed().await.is_ok() {} }
+    }
+}
+
+/// The app's observer, silenced once the `Engine` is dropped.
+struct Guarded {
+    inner: Arc<dyn Observer>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Guarded {
+    fn live(&self) -> bool {
+        !self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+impl Observer for Guarded {
+    fn views_changed(&self, views: Vec<View>) {
+        if self.live() {
+            self.inner.views_changed(views);
+        }
+    }
+    fn status(&self, status: SyncStatus) {
+        if self.live() {
+            self.inner.status(status);
+        }
+    }
+    fn signed_out(&self, reason: SignedOutReason) {
+        if self.live() {
+            self.inner.signed_out(reason);
+        }
+    }
 }
 
 /// Asks a run to stop: a flag checked between pages, and a wake for its
@@ -338,7 +460,10 @@ struct Core {
     /// `None` once signed out.
     store: Mutex<Option<Arc<Store>>>,
     data_dir: PathBuf,
+    /// The app's observer, silenced once the `Engine` is dropped.
     observer: Arc<dyn Observer>,
+    /// The `Engine` is gone; its loop is on its way out.
+    dropped: Arc<AtomicBool>,
     jitter: Jitter,
     handle: Handle,
     dispatch: Dispatch,
@@ -346,13 +471,25 @@ struct Core {
     wake: Notify,
     /// Fetch `/v1/me` before the next pass.
     me_wanted: AtomicBool,
+    /// Signed out, and the data directory is gone.
     signed_out: AtomicBool,
+    /// Signed out on the server, but the data directory wouldn't delete:
+    /// the reason `signed_out` will give once it does.
+    cleanup: Mutex<Option<SignedOutReason>>,
+    /// A `sign_out()` is on its way.
+    signing_out: AtomicBool,
     run: Mutex<Option<Run>>,
 }
 
 impl Core {
     fn store(&self) -> Option<Arc<Store>> {
         lock(&self.store).clone()
+    }
+
+    /// Signed out, or signed out on the server with the data directory
+    /// still to delete.
+    fn signed_out_here(&self) -> bool {
+        self.signed_out.load(Ordering::SeqCst) || lock(&self.cleanup).is_some()
     }
 
     async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) {
@@ -368,8 +505,19 @@ impl Core {
                 }
                 Err(Failure::Stopped) => break,
                 Err(Failure::Revoked) => {
-                    tracing::warn!("device revoked; signing out");
-                    self.finish_sign_out(SignedOutReason::DeviceRevoked);
+                    // During `sign_out()`, the revoke is the sign-out's own.
+                    let reason = if self.signing_out.load(Ordering::SeqCst) {
+                        SignedOutReason::SignedOut
+                    } else {
+                        tracing::warn!("device revoked; signing out");
+                        SignedOutReason::DeviceRevoked
+                    };
+                    if let Err(error) = self.finish_sign_out(reason) {
+                        // `sign_out()` tries the cleanup again.
+                        self.observer.status(SyncStatus::Failing {
+                            reason: error.to_string(),
+                        });
+                    }
                     break;
                 }
                 Err(Failure::UpgradeRequired) => {
@@ -487,13 +635,17 @@ impl Core {
         Ok(())
     }
 
-    /// Deletes the data directory and tells the app, once. The loop is
-    /// stopped by the caller, or is the caller.
-    fn finish_sign_out(&self, reason: SignedOutReason) {
-        if self.signed_out.swap(true, Ordering::SeqCst) {
-            return;
+    /// Deletes the data directory, then tells the app, once. If the
+    /// directory won't delete, it fails and keeps the reason, so a later
+    /// `sign_out()` can try again. The loop is stopped by the caller, or is
+    /// the caller. A dropped engine's loop does nothing here: a new engine
+    /// may now use the directory.
+    fn finish_sign_out(&self, reason: SignedOutReason) -> Result<(), EngineError> {
+        if self.dropped.load(Ordering::SeqCst) || self.signed_out.load(Ordering::SeqCst) {
+            return Ok(());
         }
-        if let Some(run) = lock(&self.run).take() {
+        let reason = *lock(&self.cleanup).get_or_insert(reason);
+        if let Some(run) = lock(&self.run).as_ref() {
             run.stop.set();
         }
         // The store closes before its files go.
@@ -501,10 +653,18 @@ impl Core {
         match std::fs::remove_dir_all(&self.data_dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 tracing::error!(error = ?e.kind(), "couldn't delete the data directory");
+                return Err(EngineError::bug(format!(
+                    "couldn't delete the data directory ({:?})",
+                    e.kind()
+                )));
             }
             _ => {}
         }
-        self.observer.signed_out(reason);
+        if !self.signed_out.swap(true, Ordering::SeqCst) {
+            lock(&self.cleanup).take();
+            self.observer.signed_out(reason);
+        }
+        Ok(())
     }
 }
 
