@@ -1,0 +1,313 @@
+//! Writing server state into the store, by the higher-version rule (sync
+//! spec, section 4), and keeping the threads and views tables in step.
+
+use posthouse_protocol::{
+    Deleted, DeletedKind, Flag, Label, LabelRole, MailboxSummary, Message, Person,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
+use uuid::Uuid;
+
+use super::{Error, Result};
+
+/// The writes allowed inside one transaction of [`Store::write`].
+///
+/// [`Store::write`]: super::Store::write
+pub struct Writes<'a> {
+    tx: &'a Transaction<'a>,
+}
+
+impl<'a> Writes<'a> {
+    pub(super) fn new(tx: &'a Transaction<'a>) -> Writes<'a> {
+        Writes { tx }
+    }
+
+    /// Adds a Mailbox, or updates one already stored. Its synced version is
+    /// kept.
+    pub fn put_mailbox(&self, mailbox: &MailboxSummary) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "INSERT INTO mailboxes (id, workspace_id, primary_address, version)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET
+                   workspace_id = excluded.workspace_id,
+                   primary_address = excluded.primary_address,
+                   version = excluded.version",
+            )?
+            .execute(params![
+                mailbox.id,
+                mailbox.workspace_id,
+                mailbox.primary_address,
+                mailbox.version
+            ])?;
+        Ok(())
+    }
+
+    /// Removes a Mailbox and everything in it.
+    pub fn remove_mailbox(&self, mailbox_id: Uuid) -> Result<()> {
+        self.tx
+            .prepare_cached("DELETE FROM mailboxes WHERE id = ?1")?
+            .execute([mailbox_id])?;
+        Ok(())
+    }
+
+    /// Records the version the store has synced the Mailbox to.
+    pub fn set_synced_version(&self, mailbox_id: Uuid, version: i64) -> Result<()> {
+        let changed = self
+            .tx
+            .prepare_cached("UPDATE mailboxes SET synced_version = ?2 WHERE id = ?1")?
+            .execute(params![mailbox_id, version])?;
+        if changed == 0 {
+            return Err(Error::UnknownMailbox(mailbox_id));
+        }
+        Ok(())
+    }
+
+    /// Keeps the Label unless the store holds it at the same or a higher
+    /// version.
+    pub fn apply_label(&self, mailbox_id: Uuid, label: &Label) -> Result<()> {
+        self.require_mailbox(mailbox_id)?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO labels (mailbox_id, id, version, name, role)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (mailbox_id, id) DO UPDATE SET
+                   version = excluded.version,
+                   name = excluded.name,
+                   role = excluded.role
+                 WHERE excluded.version > labels.version",
+            )?
+            .execute(params![
+                mailbox_id,
+                label.id,
+                label.version,
+                label.name,
+                label.role.map(role_name)
+            ])?;
+        Ok(())
+    }
+
+    /// Keeps the Message unless the store holds it at the same or a higher
+    /// version, then brings its Thread up to date, and the Thread it left if
+    /// its `thread_id` changed.
+    pub fn apply_message(&self, mailbox_id: Uuid, message: &Message) -> Result<()> {
+        self.require_mailbox(mailbox_id)?;
+        let held: Option<(i64, Uuid)> = self
+            .tx
+            .prepare_cached(
+                "SELECT version, thread_id FROM messages WHERE mailbox_id = ?1 AND id = ?2",
+            )?
+            .query_row(params![mailbox_id, message.id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        if let Some((version, _)) = held
+            && version >= message.version
+        {
+            return Ok(());
+        }
+
+        self.tx
+            .prepare_cached(
+                r#"INSERT OR REPLACE INTO messages (
+                     mailbox_id, id, thread_id, version, raw, size, received_at, date,
+                     "from", "to", cc, reply_to, subject, message_id, snippet,
+                     attachments, read, starred, answered)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                     ?14, ?15, ?16, ?17, ?18, ?19)"#,
+            )?
+            .execute(params![
+                mailbox_id,
+                message.id,
+                message.thread_id,
+                message.version,
+                message.raw,
+                message.size,
+                message.received_at,
+                message.date,
+                serde_json::to_string(&message.from)?,
+                serde_json::to_string(&message.to)?,
+                serde_json::to_string(&message.cc)?,
+                serde_json::to_string(&message.reply_to)?,
+                message.subject,
+                message.message_id,
+                message.snippet,
+                serde_json::to_string(&message.attachments)?,
+                message.flags.contains(&Flag::Read),
+                message.flags.contains(&Flag::Starred),
+                message.flags.contains(&Flag::Answered),
+            ])?;
+
+        // Its Labels replace the ones held.
+        self.tx
+            .prepare_cached("DELETE FROM message_labels WHERE mailbox_id = ?1 AND message_id = ?2")?
+            .execute(params![mailbox_id, message.id])?;
+        let mut add_label = self.tx.prepare_cached(
+            "INSERT OR IGNORE INTO message_labels (mailbox_id, message_id, label_id, position)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (position, label_id) in (0_i64..).zip(&message.labels) {
+            add_label.execute(params![mailbox_id, message.id, label_id, position])?;
+        }
+
+        self.refresh_thread(mailbox_id, message.thread_id)?;
+        if let Some((_, old_thread)) = held
+            && old_thread != message.thread_id
+        {
+            self.refresh_thread(mailbox_id, old_thread)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the Message or Label if the marker's version is higher than
+    /// the one held.
+    pub fn apply_deleted(&self, mailbox_id: Uuid, deleted: &Deleted) -> Result<()> {
+        self.require_mailbox(mailbox_id)?;
+        match deleted.kind {
+            DeletedKind::Label => {
+                // The server takes a deleted Label off its Messages, and
+                // they arrive with their own new versions.
+                self.tx
+                    .prepare_cached(
+                        "DELETE FROM labels WHERE mailbox_id = ?1 AND id = ?2 AND version < ?3",
+                    )?
+                    .execute(params![mailbox_id, deleted.id, deleted.version])?;
+            }
+            DeletedKind::Message => {
+                let thread: Option<Uuid> = self
+                    .tx
+                    .prepare_cached(
+                        "DELETE FROM messages WHERE mailbox_id = ?1 AND id = ?2 AND version < ?3
+                         RETURNING thread_id",
+                    )?
+                    .query_row(params![mailbox_id, deleted.id, deleted.version], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                if let Some(thread) = thread {
+                    self.refresh_thread(mailbox_id, thread)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn require_mailbox(&self, mailbox_id: Uuid) -> Result<()> {
+        let known = self
+            .tx
+            .prepare_cached("SELECT 1 FROM mailboxes WHERE id = ?1")?
+            .exists([mailbox_id])?;
+        if known {
+            Ok(())
+        } else {
+            Err(Error::UnknownMailbox(mailbox_id))
+        }
+    }
+
+    /// Works out a Thread's row and its place in each View again from its
+    /// Messages, and removes both if it has none left.
+    fn refresh_thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<()> {
+        struct Part {
+            received_at: String,
+            subject: String,
+            snippet: String,
+            people: [String; 3],
+            read: bool,
+        }
+        let parts = self
+            .tx
+            .prepare_cached(
+                r#"SELECT received_at, subject, snippet, "from", "to", cc, read
+                   FROM messages WHERE mailbox_id = ?1 AND thread_id = ?2
+                   ORDER BY received_at, id"#,
+            )?
+            .query_map(params![mailbox_id, thread_id], |row| {
+                Ok(Part {
+                    received_at: row.get(0)?,
+                    subject: row.get(1)?,
+                    snippet: row.get(2)?,
+                    people: [row.get(3)?, row.get(4)?, row.get(5)?],
+                    read: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        self.tx
+            .prepare_cached("DELETE FROM view_threads WHERE mailbox_id = ?1 AND thread_id = ?2")?
+            .execute(params![mailbox_id, thread_id])?;
+        let Some(newest) = parts.last() else {
+            self.tx
+                .prepare_cached("DELETE FROM threads WHERE mailbox_id = ?1 AND id = ?2")?
+                .execute(params![mailbox_id, thread_id])?;
+            return Ok(());
+        };
+
+        let mut people: Vec<Person> = Vec::new();
+        for part in &parts {
+            for list in &part.people {
+                for person in serde_json::from_str::<Vec<Person>>(list)? {
+                    match people
+                        .iter_mut()
+                        .find(|p| p.address.eq_ignore_ascii_case(&person.address))
+                    {
+                        Some(seen) => {
+                            if seen.name.is_none() {
+                                seen.name = person.name;
+                            }
+                        }
+                        None => people.push(person),
+                    }
+                }
+            }
+        }
+
+        self.tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO threads (
+                   mailbox_id, id, received_at, subject, snippet, people, message_count, unread)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?
+            .execute(params![
+                mailbox_id,
+                thread_id,
+                newest.received_at,
+                newest.subject,
+                newest.snippet,
+                serde_json::to_string(&people)?,
+                i64::try_from(parts.len()).unwrap_or(i64::MAX),
+                parts.iter().any(|part| !part.read),
+            ])?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO view_threads (mailbox_id, label_id, thread_id, sorted_at)
+                 SELECT l.mailbox_id, l.label_id, m.thread_id, max(m.received_at)
+                 FROM messages m
+                 JOIN message_labels l ON l.mailbox_id = m.mailbox_id AND l.message_id = m.id
+                 WHERE m.mailbox_id = ?1 AND m.thread_id = ?2
+                 GROUP BY l.label_id",
+            )?
+            .execute(params![mailbox_id, thread_id])?;
+        Ok(())
+    }
+}
+
+pub(super) fn role_name(role: LabelRole) -> &'static str {
+    match role {
+        LabelRole::Inbox => "inbox",
+        LabelRole::Sent => "sent",
+        LabelRole::Drafts => "drafts",
+        LabelRole::Junk => "junk",
+        LabelRole::Trash => "trash",
+    }
+}
+
+pub(super) fn role_from_name(name: &str) -> Option<LabelRole> {
+    [
+        LabelRole::Inbox,
+        LabelRole::Sent,
+        LabelRole::Drafts,
+        LabelRole::Junk,
+        LabelRole::Trash,
+    ]
+    .into_iter()
+    .find(|role| role_name(*role) == name)
+}

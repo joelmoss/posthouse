@@ -1,0 +1,519 @@
+//! The store, through its public API (docs/engine.md, "The store").
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use posthouse_engine::store::{Row, Store, View};
+use posthouse_protocol::{
+    Deleted, DeletedKind, Flag, Label, LabelRole, MailboxSummary, Message, Person,
+};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+const INBOX: Uuid = Uuid::from_u128(0x1);
+const WORK: Uuid = Uuid::from_u128(0x2);
+
+struct Fixture {
+    _dir: TempDir,
+    path: std::path::PathBuf,
+    store: Store,
+    mailbox: Uuid,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let store = Store::open(&path).unwrap();
+    let mailbox = Uuid::now_v7();
+    store
+        .write(move |w| w.put_mailbox(&summary(mailbox)))
+        .unwrap();
+    Fixture {
+        _dir: dir,
+        path,
+        store,
+        mailbox,
+    }
+}
+
+fn summary(id: Uuid) -> MailboxSummary {
+    MailboxSummary {
+        id,
+        workspace_id: Uuid::from_u128(0x99),
+        primary_address: Some("joel@example.com".into()),
+        version: 10,
+    }
+}
+
+fn person(address: &str) -> Person {
+    Person {
+        name: None,
+        address: address.into(),
+    }
+}
+
+fn message(thread_id: Uuid, version: i64, received_at: &str, labels: &[Uuid]) -> Message {
+    Message {
+        id: Uuid::now_v7(),
+        thread_id,
+        version,
+        raw: "0".repeat(64),
+        size: 1024,
+        received_at: received_at.into(),
+        date: None,
+        from: vec![person("ann@example.com")],
+        to: vec![person("joel@example.com")],
+        cc: vec![],
+        reply_to: vec![],
+        subject: "Lunch".into(),
+        message_id: None,
+        snippet: format!("Sent at {received_at}"),
+        attachments: vec![],
+        labels: labels.to_vec(),
+        flags: vec![Flag::Read],
+    }
+}
+
+impl Fixture {
+    fn apply(&self, message: &Message) {
+        let (mailbox, message) = (self.mailbox, message.clone());
+        self.store
+            .write(move |w| w.apply_message(mailbox, &message))
+            .unwrap();
+    }
+
+    fn delete(&self, kind: DeletedKind, id: Uuid, version: i64) {
+        let mailbox = self.mailbox;
+        self.store
+            .write(move |w| w.apply_deleted(mailbox, &Deleted { kind, id, version }))
+            .unwrap();
+    }
+
+    fn view(&self, label_id: Uuid) -> View {
+        View {
+            mailbox_id: self.mailbox,
+            label_id,
+        }
+    }
+
+    fn rows(&self, label_id: Uuid) -> Vec<Row> {
+        self.store.rows(self.view(label_id), 0, 100).unwrap()
+    }
+
+    fn thread(&self, thread_id: Uuid) -> Vec<Message> {
+        self.store.thread(self.mailbox, thread_id).unwrap()
+    }
+}
+
+#[test]
+fn applied_message_reads_back_in_its_thread() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    let mut m = message(thread, 3, "2026-12-01T09:00:00Z", &[INBOX, WORK]);
+    m.flags = vec![Flag::Read, Flag::Starred];
+    m.cc = vec![Person {
+        name: Some("Bo".into()),
+        address: "bo@example.com".into(),
+    }];
+    f.apply(&m);
+
+    assert_eq!(f.thread(thread), vec![m]);
+}
+
+#[test]
+fn message_with_lower_version_than_held_is_ignored() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    let mut held = message(thread, 5, "2026-12-01T09:00:00Z", &[INBOX]);
+    held.subject = "Held".into();
+    f.apply(&held);
+
+    let mut older = held.clone();
+    older.version = 4;
+    older.subject = "Older".into();
+    f.apply(&older);
+
+    assert_eq!(f.thread(thread), vec![held.clone()]);
+
+    let mut newer = held.clone();
+    newer.version = 6;
+    newer.subject = "Newer".into();
+    f.apply(&newer);
+
+    assert_eq!(f.thread(thread), vec![newer]);
+}
+
+#[test]
+fn deletion_marker_below_held_version_leaves_message_in_place() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    let m = message(thread, 5, "2026-12-01T09:00:00Z", &[INBOX]);
+    f.apply(&m);
+
+    f.delete(DeletedKind::Message, m.id, 4);
+    assert_eq!(f.thread(thread), vec![m.clone()]);
+    assert_eq!(f.rows(INBOX).len(), 1);
+
+    f.delete(DeletedKind::Message, m.id, 6);
+    assert_eq!(f.thread(thread), vec![]);
+    assert_eq!(f.store.row_count(f.view(INBOX)).unwrap(), 0);
+}
+
+#[test]
+fn labels_follow_the_higher_version_rule() {
+    let f = fixture();
+    let mailbox = f.mailbox;
+    let inbox = Label {
+        id: INBOX,
+        version: 5,
+        name: "Inbox".into(),
+        role: Some(LabelRole::Inbox),
+    };
+    let work = Label {
+        id: WORK,
+        version: 5,
+        name: "Work".into(),
+        role: None,
+    };
+    let (a, b) = (inbox.clone(), work.clone());
+    f.store
+        .write(move |w| {
+            w.apply_label(mailbox, &a)?;
+            w.apply_label(mailbox, &b)
+        })
+        .unwrap();
+
+    let older = Label {
+        version: 4,
+        name: "Jobs".into(),
+        ..work.clone()
+    };
+    f.store
+        .write(move |w| w.apply_label(mailbox, &older))
+        .unwrap();
+    f.delete(DeletedKind::Label, WORK, 5);
+    assert_eq!(f.store.labels(mailbox).unwrap(), vec![inbox.clone(), work]);
+
+    f.delete(DeletedKind::Label, WORK, 6);
+    assert_eq!(f.store.labels(mailbox).unwrap(), vec![inbox]);
+}
+
+#[test]
+fn thread_shows_in_a_view_by_its_messages_carrying_that_label() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    let in_inbox = message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]);
+    let mut later = message(thread, 2, "2026-12-03T09:00:00Z", &[WORK]);
+    later.subject = "Re: Lunch".into();
+    f.apply(&in_inbox);
+    f.apply(&later);
+
+    // Another Thread whose Inbox Message falls between the two.
+    let other = Uuid::now_v7();
+    f.apply(&message(other, 3, "2026-12-02T09:00:00Z", &[INBOX]));
+
+    let rows = f.rows(INBOX);
+    let order: Vec<Uuid> = rows.iter().map(|r| r.thread_id).collect();
+    assert_eq!(order, vec![other, thread]);
+
+    // The row still describes the whole Thread.
+    let row = &rows[1];
+    assert_eq!(row.sorted_at, "2026-12-01T09:00:00Z");
+    assert_eq!(row.received_at, "2026-12-03T09:00:00Z");
+    assert_eq!(row.subject, "Re: Lunch");
+    assert_eq!(row.snippet, "Sent at 2026-12-03T09:00:00Z");
+    assert_eq!(row.message_count, 2);
+    assert_eq!(f.store.row_count(f.view(INBOX)).unwrap(), 2);
+    assert_eq!(f.store.row_count(f.view(WORK)).unwrap(), 1);
+}
+
+#[test]
+fn rows_page_newest_first() {
+    let f = fixture();
+    let threads: Vec<Uuid> = (1..=5).map(|_| Uuid::now_v7()).collect();
+    for (i, thread) in threads.iter().enumerate() {
+        f.apply(&message(
+            *thread,
+            1,
+            &format!("2026-12-0{}T09:00:00Z", i + 1),
+            &[INBOX],
+        ));
+    }
+
+    let page = f.store.rows(f.view(INBOX), 1, 2).unwrap();
+    let ids: Vec<Uuid> = page.iter().map(|r| r.thread_id).collect();
+    assert_eq!(ids, vec![threads[3], threads[2]]);
+}
+
+#[test]
+fn row_lists_everyone_in_the_thread_once() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    let first = message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]);
+    let mut reply = message(thread, 2, "2026-12-02T09:00:00Z", &[INBOX]);
+    reply.from = vec![Person {
+        name: Some("Joel".into()),
+        address: "JOEL@example.com".into(),
+    }];
+    reply.to = vec![person("ann@example.com")];
+    reply.cc = vec![person("bo@example.com")];
+    f.apply(&first);
+    f.apply(&reply);
+
+    let people: Vec<String> = f.rows(INBOX)[0]
+        .people
+        .iter()
+        .map(|p| p.address.clone())
+        .collect();
+    assert_eq!(
+        people,
+        vec!["ann@example.com", "joel@example.com", "bo@example.com"]
+    );
+}
+
+#[test]
+fn moving_a_message_to_another_thread_updates_both() {
+    let f = fixture();
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    let stays = message(a, 1, "2026-12-01T09:00:00Z", &[INBOX]);
+    let moves = message(a, 2, "2026-12-02T09:00:00Z", &[INBOX]);
+    f.apply(&stays);
+    f.apply(&moves);
+
+    let mut moved = moves.clone();
+    moved.thread_id = b;
+    moved.version = 3;
+    f.apply(&moved);
+
+    let rows = f.rows(INBOX);
+    let summary: Vec<(Uuid, i64, &str)> = rows
+        .iter()
+        .map(|r| (r.thread_id, r.message_count, r.received_at.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (b, 1, "2026-12-02T09:00:00Z"),
+            (a, 1, "2026-12-01T09:00:00Z")
+        ]
+    );
+
+    // The last Message leaves Thread A, which disappears.
+    let mut last = stays.clone();
+    last.thread_id = b;
+    last.version = 4;
+    f.apply(&last);
+
+    let rows = f.rows(INBOX);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].thread_id, rows[0].message_count), (b, 2));
+    assert_eq!(f.thread(a), vec![]);
+}
+
+#[test]
+fn losing_a_label_takes_the_thread_out_of_that_view() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    let m = message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX, WORK]);
+    f.apply(&m);
+
+    let mut archived = m.clone();
+    archived.version = 2;
+    archived.labels = vec![WORK];
+    f.apply(&archived);
+
+    assert_eq!(f.store.row_count(f.view(INBOX)).unwrap(), 0);
+    assert_eq!(f.store.row_count(f.view(WORK)).unwrap(), 1);
+}
+
+#[test]
+fn row_is_unread_while_any_message_lacks_read() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    let read = message(thread, 1, "2026-12-02T09:00:00Z", &[INBOX]);
+    let mut unread = message(thread, 2, "2026-12-01T09:00:00Z", &[INBOX]);
+    unread.flags = vec![Flag::Starred];
+    f.apply(&read);
+    f.apply(&unread);
+
+    assert!(f.rows(INBOX)[0].unread);
+
+    let mut now_read = unread.clone();
+    now_read.version = 3;
+    now_read.flags = vec![Flag::Read, Flag::Starred];
+    f.apply(&now_read);
+
+    assert!(!f.rows(INBOX)[0].unread);
+}
+
+#[test]
+fn reads_return_while_a_long_write_is_in_progress() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    f.apply(&message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]));
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel::<()>();
+    let (mailbox, pending) = (
+        f.mailbox,
+        message(Uuid::now_v7(), 2, "2026-12-02T09:00:00Z", &[INBOX]),
+    );
+    let f = &f;
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(move || {
+            f.store.write(move |w| {
+                w.apply_message(mailbox, &pending)?;
+                started_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        started_rx.recv().unwrap();
+
+        // Read on another thread, so a read that waits fails the test
+        // rather than hanging it.
+        let (read_tx, read_rx) = mpsc::channel();
+        let reading = scope.spawn(move || {
+            let count = f.store.row_count(f.view(INBOX)).unwrap();
+            let rows = f.rows(INBOX).len();
+            read_tx.send((count, rows)).unwrap();
+        });
+        let read = read_rx.recv_timeout(Duration::from_secs(10));
+        finish_tx.send(()).unwrap();
+        reading.join().unwrap();
+        writing.join().unwrap().unwrap();
+
+        // The read saw the store as it was before the write.
+        assert_eq!(read, Ok((1, 1)));
+    });
+    assert_eq!(f.store.row_count(f.view(INBOX)).unwrap(), 2);
+}
+
+#[test]
+fn removing_a_mailbox_deletes_everything_in_it() {
+    let f = fixture();
+    let mailbox = f.mailbox;
+    let other = Uuid::now_v7();
+    f.store
+        .write(move |w| {
+            w.put_mailbox(&summary(other))?;
+            w.apply_label(
+                mailbox,
+                &Label {
+                    id: INBOX,
+                    version: 1,
+                    name: "Inbox".into(),
+                    role: Some(LabelRole::Inbox),
+                },
+            )?;
+            w.set_synced_version(mailbox, 9)
+        })
+        .unwrap();
+    let thread = Uuid::now_v7();
+    f.apply(&message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]));
+
+    f.store.write(move |w| w.remove_mailbox(mailbox)).unwrap();
+
+    assert_eq!(f.store.mailboxes().unwrap(), vec![summary(other)]);
+    assert_eq!(f.store.labels(mailbox).unwrap(), vec![]);
+    assert_eq!(f.thread(thread), vec![]);
+    assert_eq!(f.store.row_count(f.view(INBOX)).unwrap(), 0);
+    assert_eq!(f.store.synced_version(mailbox).unwrap(), None);
+}
+
+#[test]
+fn applying_to_a_mailbox_not_in_the_store_fails() {
+    let f = fixture();
+    let unknown = Uuid::now_v7();
+    let m = message(Uuid::now_v7(), 1, "2026-12-01T09:00:00Z", &[INBOX]);
+    let result = f.store.write(move |w| w.apply_message(unknown, &m));
+    assert!(result.is_err());
+}
+
+#[test]
+fn putting_a_mailbox_again_keeps_its_synced_version() {
+    let f = fixture();
+    let mailbox = f.mailbox;
+    f.store
+        .write(move |w| {
+            w.set_synced_version(mailbox, 7)?;
+            w.put_mailbox(&MailboxSummary {
+                version: 12,
+                ..summary(mailbox)
+            })
+        })
+        .unwrap();
+
+    assert_eq!(f.store.synced_version(mailbox).unwrap(), Some(7));
+    assert_eq!(f.store.mailboxes().unwrap()[0].version, 12);
+}
+
+#[test]
+fn a_failed_write_changes_nothing() {
+    let f = fixture();
+    let (mailbox, thread) = (f.mailbox, Uuid::now_v7());
+    let m = message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]);
+    let result = f.store.write(move |w| {
+        w.apply_message(mailbox, &m)?;
+        w.apply_message(Uuid::now_v7(), &m)
+    });
+
+    assert!(result.is_err());
+    assert_eq!(f.thread(thread), vec![]);
+}
+
+#[test]
+fn a_store_keeps_its_contents_when_reopened() {
+    let f = fixture();
+    let thread = Uuid::now_v7();
+    f.apply(&message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]));
+    let Fixture {
+        _dir,
+        path,
+        store,
+        mailbox,
+    } = f;
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.thread(mailbox, thread).unwrap().len(), 1);
+}
+
+#[test]
+fn a_store_at_an_unknown_version_opens_empty() {
+    let f = fixture();
+    let mailbox = f.mailbox;
+    f.store
+        .write(move |w| w.set_synced_version(mailbox, 9))
+        .unwrap();
+    f.apply(&message(
+        Uuid::now_v7(),
+        1,
+        "2026-12-01T09:00:00Z",
+        &[INBOX],
+    ));
+    let Fixture {
+        _dir, path, store, ..
+    } = f;
+    drop(store);
+
+    // A newer engine left the store at a version this one doesn't know.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", 999).unwrap();
+    drop(conn);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.mailboxes().unwrap(), vec![]);
+    assert_eq!(store.synced_version(mailbox).unwrap(), None);
+}
+
+#[test]
+fn the_store_is_in_wal_mode() {
+    // So that a commit, too, never makes a read wait.
+    let f = fixture();
+    let conn = rusqlite::Connection::open(&f.path).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+}
