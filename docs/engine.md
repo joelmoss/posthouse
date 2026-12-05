@@ -144,9 +144,19 @@ CSP:
 default-src 'none'; img-src posthouse-part: data:; style-src 'unsafe-inline'
 ```
 
-With `allow_remote`, `https:` is added to `img-src`. A charset and a
-`no-referrer` policy follow it. The body's own `<html>`, `<head>`, `<meta>`
-and `<title>` are removed, so a CSP of its own never comes first.
+With `allow_remote`, the CSP becomes:
+
+```
+default-src 'none'; img-src posthouse-part: data: https:; style-src 'unsafe-inline' https:; font-src https:
+```
+
+After the CSP come a tag that turns off DNS prefetching, a charset and a
+`no-referrer` policy. The body's own `<html>`, `<head>`, `<meta>` and
+`<title>` are removed, so a CSP of its own never comes first.
+
+The source `<body>` tag's attributes go on the output `<body>`, so a
+newsletter keeps its background. They are cleaned like any other
+element's: `bgcolor`, `background` and `style` stay, and `onload` goes.
 
 **What is kept.** The body is cleaned by `ammonia`, with its default
 allow-list and what email layout needs: `<font>`, `<style>`, `<center>` and
@@ -154,18 +164,24 @@ the table attributes, `style`, `class` and `bgcolor` among them. Everything
 else is removed, including:
 
 - scripts, event handlers such as `onload`, and forms with all they hold;
-- `<iframe>`, `<object>`, `<embed>`, `<base>`, `<meta>` and `<link>`;
+- `<iframe>`, `<object>`, `<embed>`, `<base>`, `<meta>` and `<link>`,
+  so a `<link rel=stylesheet>` never loads;
 - `<title>`, `<noscript>`, `<textarea>` and `<select>`, with their text.
 
 **Links.** A link keeps its target if it is `http:`, `https:`, `mailto:`,
-`tel:` or a `#` within the body. Any other target, such as `javascript:`,
+`tel:` or a `#` within the body, such as `<a name="top">`. Any other target, such as `javascript:`,
 `data:` or `cid:`, is removed and its text stays. Links get
 `rel="noopener noreferrer"`. The app opens them in the browser.
 
 **Images.** An image in `src`, `srcset` or `background` keeps a `http:` or
 `https:` URL, a `data:image/` URL, or a `cid:` URL that is rewritten.
 Anything else is removed, relative URLs among them, since they would
-resolve against the app's own scheme. A URL starting `//` becomes `https:`.
+resolve against the app's own scheme. A URL starting `http:` or `//`
+becomes `https:`, since the CSP only lets `https:` load.
+
+When remote content is not allowed, `srcset` loses its remote candidates.
+The web view then falls back to `src`, rather than pick an image that is
+blocked. A `srcset` with nothing left is removed.
 
 **`cid:` images.** `cid:logo@example.com` becomes
 `posthouse-part://<message id>/<part>`, which the app's web view serves
@@ -173,24 +189,30 @@ through the engine. The Content-ID is matched after decoding `%` escapes,
 and without angle brackets or case. A `cid:` with no part in `content_ids`
 is removed.
 
-**Remote content.** The CSP blocks every remote image unless the open allows
-it. Even then, only `https:` images load: `http:` ones stay blocked.
-Whether allowed or not, the body has remote content when it has a `http:`,
-`https:` or `//` URL in an image's `src`, `srcset` or `background`, or in
-a `url()` or `@import` in a `style` attribute or a `<style>` element. CSS
-is read loosely, so it can say yes for a font or stylesheet that allowing
-would still not load. Links never count. Removed elements never count
-either, so a `<link rel=stylesheet>` doesn't: it is always removed.
+The same goes for `url(cid:…)` in a `style` attribute or a `<style>`
+element. One with no part becomes an empty `url()`. Nothing else in CSS is
+rewritten. So a `posthouse-part:` URL can still come from the sender, and
+the engine, when it serves one, should check it names the Message on show.
 
-CSS is not rewritten. A `url()` in it keeps whatever it names, `cid:` and
-`posthouse-part:` among them, and the CSP decides what loads. So the
-engine, when it serves a `posthouse-part:` URL, should check it names the
-Message on show.
+**Remote content.** The CSP blocks all remote content unless the open
+allows it. When it is allowed, `https:` images, stylesheets and web fonts
+load. A stylesheet can only come through `@import` in CSS, since `<link>`
+is always removed. A `http:` URL in CSS is not rewritten, so it stays
+blocked.
 
-**Stylesheets.** `<style>` elements are kept as they are: much mail needs
-them, and a browser runs no script from CSS. The CSP stops anything they
-load from far away, other than images when allowed. Remote stylesheets and
-fonts never load, even when remote content is allowed.
+The body has remote content when an image's `src`, `srcset` or
+`background` is remote. It also has some when its CSS may ask for remote
+content. That covers `style` attributes and `<style>` elements.
+
+The CSS check is broad on purpose. It decodes CSS escapes first. Then any
+`http:` or `https:` counts, and so does a `//` just after a `(` or a quote.
+So it can say yes too often, for example for a `http:` URL that won't
+load. It should never say no when the CSS does load something.
+
+Links never count. Removed elements never count either.
+
+**Stylesheets.** `<style>` elements are kept: much mail needs them. A
+browser runs no script from CSS.
 
 **Plain text.** A plain-text body is escaped, and kept in a
 `white-space: pre-wrap` block, so its line breaks show. Its `http:` and
