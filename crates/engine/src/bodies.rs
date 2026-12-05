@@ -278,7 +278,15 @@ impl Bodies {
             have = 0;
         }
 
-        let answer = self.session.raw(source.mailbox_id, hash, have).await?;
+        let answer = match self.session.raw(source.mailbox_id, hash, have).await {
+            Ok(answer) => answer,
+            Err(failure @ Failure::Bug(_)) if have > 0 => {
+                // Such as a `416`: the partial file can't be resumed.
+                remove(&partial).await;
+                return Err(failure);
+            }
+            Err(failure) => return Err(failure),
+        };
         let resumed = answer.status == 206
             && answer
                 .header("content-range")
@@ -414,6 +422,9 @@ impl Bodies {
                 continue;
             }
             let wanted = hash.clone();
+            if self.halted() {
+                return Ok(());
+            }
             if !mailbox::read(store, move |s| s.refers_to_body(&wanted)).await? {
                 remove(&entry.path()).await;
             } else if complete {
@@ -426,6 +437,9 @@ impl Bodies {
     /// Deletes a hash's file, and its partial file unless a download is
     /// writing it.
     async fn delete_files(&self, hash: &str) {
+        if self.halted() {
+            return;
+        }
         remove(&self.dir.join(hash)).await;
         if !lock(&self.in_flight).contains_key(hash) {
             remove(&self.dir.join(format!("{hash}{PARTIAL}"))).await;
