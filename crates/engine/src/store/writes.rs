@@ -2,7 +2,7 @@
 //! spec, section 4), and keeping the threads and views tables in step.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use posthouse_protocol::{Deleted, DeletedKind, Flag, Label, MailboxSummary, Message, Person};
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -124,6 +124,17 @@ impl<'a> Writes<'a> {
     /// Keeps the Label unless the store holds it at the same or a higher
     /// version.
     pub fn apply_label(&self, mailbox_id: Uuid, label: &Label) -> Result<()> {
+        self.put_label(mailbox_id, label, false)
+    }
+
+    /// Keeps the Label whatever version the store holds, as a first sync
+    /// does: after a server restore the server's copy wins even at a lower
+    /// version (sync spec, section 5).
+    pub fn replace_label(&self, mailbox_id: Uuid, label: &Label) -> Result<()> {
+        self.put_label(mailbox_id, label, true)
+    }
+
+    fn put_label(&self, mailbox_id: Uuid, label: &Label, replace: bool) -> Result<()> {
         self.require_mailbox(mailbox_id)?;
         let changed = self
             .tx
@@ -134,14 +145,15 @@ impl<'a> Writes<'a> {
                    version = excluded.version,
                    name = excluded.name,
                    role = excluded.role
-                 WHERE excluded.version > labels.version",
+                 WHERE ?6 OR excluded.version > labels.version",
             )?
             .execute(params![
                 mailbox_id,
                 label.id,
                 label.version,
                 label.name,
-                label.role.map(role_name)
+                label.role.map(role_name),
+                replace
             ])?;
         if changed > 0 {
             self.note_view(mailbox_id, label.id);
@@ -153,6 +165,17 @@ impl<'a> Writes<'a> {
     /// version, then notes its Thread, and the Thread it left if its
     /// `thread_id` changed.
     pub fn apply_message(&self, mailbox_id: Uuid, message: &Message) -> Result<()> {
+        self.put_message(mailbox_id, message, false)
+    }
+
+    /// Keeps the Message whatever version the store holds, as a first sync
+    /// does: after a server restore the server's copy wins even at a lower
+    /// or equal version (sync spec, section 5).
+    pub fn replace_message(&self, mailbox_id: Uuid, message: &Message) -> Result<()> {
+        self.put_message(mailbox_id, message, true)
+    }
+
+    fn put_message(&self, mailbox_id: Uuid, message: &Message, replace: bool) -> Result<()> {
         self.require_mailbox(mailbox_id)?;
         let held: Option<(i64, Uuid)> = self
             .tx
@@ -163,7 +186,8 @@ impl<'a> Writes<'a> {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .optional()?;
-        if let Some((version, _)) = held
+        if !replace
+            && let Some((version, _)) = held
             && version >= message.version
         {
             return Ok(());
@@ -277,8 +301,8 @@ impl<'a> Writes<'a> {
     }
 
     /// Removes every Message and Label of the Mailbox not named in `labels`
-    /// or `messages`, as a Resync ends (sync spec, section 5). A removed
-    /// Label comes off every Message carrying it.
+    /// or `messages`, as a first sync or Resync ends (sync spec, section 5).
+    /// A removed Label comes off every Message carrying it.
     pub fn remove_absent(
         &self,
         mailbox_id: Uuid,
@@ -286,36 +310,28 @@ impl<'a> Writes<'a> {
         messages: &[Uuid],
     ) -> Result<()> {
         self.require_mailbox(mailbox_id)?;
-        let held_messages = self
-            .tx
-            .prepare_cached("SELECT id, version FROM messages WHERE mailbox_id = ?1")?
-            .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<(Uuid, i64)>>>()?;
-        let keep: std::collections::HashSet<&Uuid> = messages.iter().collect();
-        for (id, version) in held_messages {
-            if !keep.contains(&id) {
-                let marker = Deleted {
-                    kind: DeletedKind::Message,
-                    id,
-                    version: version + 1,
-                };
-                self.apply_deleted(mailbox_id, &marker)?;
-            }
-        }
-        let held_labels = self
-            .tx
-            .prepare_cached("SELECT id, version FROM labels WHERE mailbox_id = ?1")?
-            .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<(Uuid, i64)>>>()?;
-        let keep: std::collections::HashSet<&Uuid> = labels.iter().collect();
-        for (id, version) in held_labels {
-            if !keep.contains(&id) {
-                let marker = Deleted {
-                    kind: DeletedKind::Label,
-                    id,
-                    version: version + 1,
-                };
-                self.apply_deleted(mailbox_id, &marker)?;
+        let kinds = [
+            (DeletedKind::Message, "messages", messages),
+            (DeletedKind::Label, "labels", labels),
+        ];
+        for (kind, table, named) in kinds {
+            let keep: HashSet<&Uuid> = named.iter().collect();
+            let held = self
+                .tx
+                .prepare_cached(&format!(
+                    "SELECT id, version FROM {table} WHERE mailbox_id = ?1"
+                ))?
+                .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(Uuid, i64)>>>()?;
+            for (id, version) in held {
+                if !keep.contains(&id) {
+                    let marker = Deleted {
+                        kind,
+                        id,
+                        version: version + 1,
+                    };
+                    self.apply_deleted(mailbox_id, &marker)?;
+                }
             }
         }
         Ok(())

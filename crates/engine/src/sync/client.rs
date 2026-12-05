@@ -1,6 +1,7 @@
 //! Typed calls to the API, the `Posthouse-App` header, and the token pair
 //! with its refreshes (sync spec, sections 1, 2 and 10).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -13,11 +14,15 @@ use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use super::LONGEST_WAIT;
 use super::transport::{Method, Request, Response, Transport};
 use crate::engine::TokenStore;
 
 /// How long before its access token expires a pair is refreshed.
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// How long the server's access tokens last (sync spec, section 2).
+const ACCESS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 /// The app and its version, sent as `Posthouse-App` on every request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,10 +80,12 @@ impl Failure {
     fn from_response(response: &Response) -> Failure {
         let problem: Option<Problem> = serde_json::from_slice(&response.body).ok();
         let name = problem.as_ref().and_then(|p| p.name());
+        // Never longer than the longest backoff, so a huge value can't
+        // stall sync or overflow a clock.
         let retry_after = response
             .header("retry-after")
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
+            .map(|seconds| Duration::from_secs(seconds).min(LONGEST_WAIT));
         match (response.status, name) {
             (401, Some("device-revoked")) => Failure::Revoked,
             (401, Some("sign-in-failed")) => Failure::SignInFailed,
@@ -195,15 +202,20 @@ struct Current {
 impl Current {
     fn new(pair: TokenPair) -> Current {
         // The pair names a wall-clock time; the engine waits on tokio's
-        // clock, so the time left is measured once, now.
+        // clock, so the time left is measured once, now, and is never more
+        // than a whole lifetime. An expiry that looks past, or can't be
+        // read, is the Device's clock disagreeing with the server's: the
+        // token is taken to last its whole lifetime from now. If it really
+        // has expired, the server answers `401` and the engine refreshes.
         let left = humantime::parse_rfc3339(&pair.access_expires_at)
             .ok()
-            .and_then(|at| at.duration_since(SystemTime::now()).ok());
+            .and_then(|at| at.duration_since(SystemTime::now()).ok())
+            .filter(|left| !left.is_zero());
         if left.is_none() {
-            tracing::warn!("access token has expired or its expiry can't be read");
+            tracing::warn!("access token expiry looks past or can't be read; assuming an hour");
         }
         Current {
-            expires: Instant::now() + left.unwrap_or_default(),
+            expires: Instant::now() + left.map_or(ACCESS_LIFETIME, |l| l.min(ACCESS_LIFETIME)),
             pair,
         }
     }
@@ -214,8 +226,11 @@ impl Current {
 pub(crate) struct Session {
     api: Api,
     current: Mutex<Current>,
-    /// Held while a refresh is on its way, so there is only ever one.
-    refreshing: tokio::sync::Mutex<()>,
+    /// Held while a refresh is on its way, so there is only ever one. It
+    /// keeps the last refresh's outcome for those who waited on it.
+    refreshing: tokio::sync::Mutex<Result<(), Failure>>,
+    /// How many refreshes have finished.
+    refreshes: AtomicU64,
     token_store: Arc<dyn TokenStore>,
 }
 
@@ -224,7 +239,8 @@ impl Session {
         Session {
             api,
             current: Mutex::new(Current::new(pair)),
-            refreshing: tokio::sync::Mutex::new(()),
+            refreshing: tokio::sync::Mutex::new(Ok(())),
+            refreshes: AtomicU64::new(0),
             token_store,
         }
     }
@@ -235,11 +251,23 @@ impl Session {
     }
 
     /// Swaps the refresh token for a new pair, unless the access token
-    /// `stale` has already been replaced. A second caller waits for the
-    /// first one's refresh and uses its pair. The new pair goes to the
-    /// `TokenStore` before anything uses it.
+    /// `stale` has already been replaced. A caller that waited for another's
+    /// refresh shares its outcome, a failure too, so a `429` isn't answered
+    /// with more refreshes. The new pair goes to the `TokenStore` before
+    /// anything uses it.
     async fn refresh(&self, stale: &str) -> Result<(), Failure> {
-        let _one_at_a_time = self.refreshing.lock().await;
+        let before = self.refreshes.load(Ordering::SeqCst);
+        let mut last = self.refreshing.lock().await;
+        if self.refreshes.load(Ordering::SeqCst) != before {
+            return last.clone();
+        }
+        let outcome = self.refresh_now(stale).await;
+        *last = outcome.clone();
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        outcome
+    }
+
+    async fn refresh_now(&self, stale: &str) -> Result<(), Failure> {
         let refresh_token = {
             let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
             if current.pair.access_token != stale {

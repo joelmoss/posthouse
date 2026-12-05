@@ -258,6 +258,12 @@ impl FakeServer {
         mailbox.oldest = mailbox.summary.version;
     }
 
+    /// Changes the Mailbox as the test likes, such as a server restore that
+    /// takes its versions back.
+    pub fn edit(&self, mailbox: Uuid, f: impl FnOnce(&mut FakeMailbox)) {
+        f(self.state().mailboxes.get_mut(&mailbox).unwrap());
+    }
+
     pub fn version(&self, mailbox: Uuid) -> i64 {
         self.state().mailboxes[&mailbox].summary.version
     }
