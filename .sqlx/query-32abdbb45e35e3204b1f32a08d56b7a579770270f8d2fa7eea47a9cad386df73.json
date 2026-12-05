@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT workspace_id FROM workspace_members WHERE user_id = $1",
+  "query": "SELECT workspace_id FROM workspace_members WHERE user_id = $1 ORDER BY workspace_id",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "3c27d77e1b56e3bff71c8c43545d1b909749b19a8506611e61dc6e028ecf12f3"
+  "hash": "32abdbb45e35e3204b1f32a08d56b7a579770270f8d2fa7eea47a9cad386df73"
 }

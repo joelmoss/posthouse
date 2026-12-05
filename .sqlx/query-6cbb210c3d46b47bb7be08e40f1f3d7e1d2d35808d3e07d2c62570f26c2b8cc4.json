@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT stage <> 'unverified' AS proven FROM domains WHERE workspace_id = $1 FOR UPDATE",
+  "query": "SELECT stage <> 'unverified' AS \"proven!\" FROM domains\n           WHERE workspace_id = $1 ORDER BY id FOR UPDATE",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "proven",
+        "name": "proven!",
         "type_info": "Bool",
         "origin": "Expression"
       }
@@ -19,5 +19,5 @@
       null
     ]
   },
-  "hash": "571e781129772f86f2a55768fb860f2c3c9657c5f0335ef8236ff1d31e13bba5"
+  "hash": "6cbb210c3d46b47bb7be08e40f1f3d7e1d2d35808d3e07d2c62570f26c2b8cc4"
 }

@@ -256,6 +256,10 @@ async fn a_sign_up_never_replaces_a_workspace_whose_domain_was_verified_while_it
         .execute(&mut check)
         .await
         .unwrap();
+    let check_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut check)
+        .await
+        .unwrap();
 
     let commit_once_the_sign_up_waits = async {
         let mut watch = setup(&db).await;
@@ -263,14 +267,16 @@ async fn a_sign_up_never_replaces_a_workspace_whose_domain_was_verified_while_it
             loop {
                 let waiting: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                                    WHERE datname = current_database() AND wait_event_type = 'Lock')",
+                                    WHERE $1 = ANY (pg_blocking_pids(pid)))",
                 )
+                .bind(check_pid)
                 .fetch_one(&mut watch)
                 .await
                 .unwrap();
                 if waiting {
                     break;
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
