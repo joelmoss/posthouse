@@ -1,8 +1,9 @@
 //! The engine an app opens once signed in: its data directory, the sync
 //! loop, and the callbacks it reports through (docs/engine.md, "Sync").
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +19,7 @@ use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::store::{Store, View};
 use crate::sync::client::{Api, Failure, Session};
+use crate::sync::live::{self, Live, Wake};
 use crate::sync::mailbox::{self, Context};
 use crate::sync::transport::{ReqwestTransport, Transport};
 use crate::sync::{AppVersion, backoff};
@@ -226,7 +228,9 @@ impl Engine {
             handle: seams.runtime,
             dispatch,
             wake: Notify::new(),
-            me_wanted: AtomicBool::new(true),
+            wakes: AtomicU64::new(0),
+            live_retry: Notify::new(),
+            wanted: Mutex::new(Wanted::default()),
             signed_out: AtomicBool::new(false),
             cleanup: Mutex::new(None),
             signing_out: AtomicBool::new(false),
@@ -246,9 +250,11 @@ impl Engine {
         Ok(Engine { core })
     }
 
-    /// Starts the sync loop: `/v1/me`, then every Mailbox, then waiting to
-    /// be woken. Does nothing if it is running, or once signing out has
-    /// begun. During a `stop()`, the new loop starts once the old one exits.
+    /// Starts the sync loop and opens the live connection. The loop fetches
+    /// `/v1/me` once the connection has opened, or failed to, and syncs each
+    /// Mailbox the store is behind on. Then it waits to be woken. Does
+    /// nothing if it is running, or once signing out has begun. During a
+    /// `stop()`, the new loop starts once the old one exits.
     pub fn start(&self) {
         if self.core.signing_out.load(Ordering::SeqCst) {
             return;
@@ -256,27 +262,34 @@ impl Engine {
         self.core.start();
     }
 
-    /// Stops the sync loop between pages, and returns once it has. The run
-    /// stays registered until it exits, so a second `stop()` waits too.
+    /// Stops the sync loop between pages, and closes the live connection,
+    /// and returns once both have. The run stays registered until it exits,
+    /// so a second `stop()` waits too.
     pub async fn stop(&self) {
         self.core.stop().await;
     }
 
-    /// Syncs every Mailbox now, cutting short any wait.
+    /// Syncs every Mailbox now, cutting short any wait, including one the
+    /// live connection is in.
     pub fn sync_now(&self) {
-        self.core.wake.notify_one();
+        self.core.want(Wanted::all());
+        // Only a wait under way: a later one keeps its full length.
+        self.core.live_retry.notify_waiters();
     }
 
-    /// The network came back or changed: syncs now, cutting short any wait.
+    /// The network came back or changed: syncs now, cutting short any wait,
+    /// including one the live connection is in.
     pub fn network_changed(&self) {
-        self.core.wake.notify_one();
+        self.sync_now();
     }
 
-    /// Fetches `/v1/me` again, then syncs. A new Mailbox gets a first sync;
-    /// one gone from the list is removed.
+    /// Fetches `/v1/me` again, then syncs every Mailbox. A new Mailbox gets
+    /// a first sync; one gone from the list is removed.
     pub fn refresh_mailboxes(&self) {
-        self.core.me_wanted.store(true, Ordering::SeqCst);
-        self.core.wake.notify_one();
+        self.core.want(Wanted {
+            me: true,
+            ..Wanted::all()
+        });
     }
 
     /// Stops the loop, signs the Device out on the server, then deletes the
@@ -443,17 +456,21 @@ impl Observer for Guarded {
 }
 
 /// Asks a run to stop: a flag checked between pages, and a wake for its
-/// wait.
+/// wait and for its live connection.
 #[derive(Default)]
 struct Stop {
     stopping: Arc<AtomicBool>,
     notify: Notify,
+    live: Notify,
+    /// The live connection's first try to open has ended.
+    first_try: Notify,
 }
 
 impl Stop {
     fn set(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.notify.notify_one();
+        self.live.notify_one();
     }
 
     fn is_set(&self) -> bool {
@@ -474,10 +491,15 @@ struct Core {
     jitter: Jitter,
     handle: Handle,
     dispatch: Dispatch,
-    /// Wakes the loop: `sync_now()` and `network_changed()`.
+    /// Wakes the loop: `sync_now()`, `network_changed()` and Nudges.
     wake: Notify,
-    /// Fetch `/v1/me` before the next pass.
-    me_wanted: AtomicBool,
+    /// How many times the loop has been woken, so it can tell a new wake
+    /// from one whose work it already took.
+    wakes: AtomicU64,
+    /// Cuts short a wait to reconnect the live connection has under way.
+    live_retry: Notify,
+    /// What the next pass syncs.
+    wanted: Mutex<Wanted>,
     /// Signed out, and the data directory is gone.
     signed_out: AtomicBool,
     /// Signed out on the server, but the data directory wouldn't delete:
@@ -540,7 +562,27 @@ impl Core {
             if let Some(previous) = previous {
                 previous.await;
             }
-            core.run_loop(looping).await;
+            let sync = async {
+                let revoked = Arc::clone(&core).run_loop(Arc::clone(&looping)).await;
+                // The live connection ends with the loop, however it ends.
+                looping.set();
+                revoked
+            };
+            let live = Live {
+                session: Arc::clone(&core.session),
+                sync: &*core,
+                jitter: Arc::clone(&core.jitter),
+                stopping: &looping.stopping,
+                stop: &looping.live,
+                retry: &core.live_retry,
+                first_try: &looping.first_try,
+            };
+            let (revoked, ()) = tokio::join!(sync, live.run());
+            // Only now, with the live connection closed, does nothing else
+            // hold the store.
+            if revoked {
+                core.sign_out_revoked();
+            }
         };
         self.handle
             .spawn(task.with_subscriber(self.dispatch.clone()));
@@ -571,12 +613,45 @@ impl Core {
             .is_some_and(|run| !run.exited() && !run.stop.is_set())
     }
 
-    async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) {
-        self.me_wanted.store(true, Ordering::SeqCst);
+    /// Wakes the loop to sync `wanted` too.
+    fn want(&self, wanted: Wanted) {
+        lock(&self.wanted).merge(wanted);
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// Runs passes until the run stops. Returns whether the Device was
+    /// revoked; the caller signs out once the live connection has closed.
+    async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) -> bool {
+        lock(&self.wanted).me = true;
+        // The live connection's first open asks for `/v1/me` too, so a
+        // start fetches it once. Without a live connection, or with a slow
+        // one, the loop goes ahead.
+        tokio::select! {
+            () = stop.notify.notified() => return false,
+            () = stop.first_try.notified() => {}
+            () = tokio::time::sleep(FIRST_TRY_WAIT) => {}
+        }
         let mut attempt: u32 = 0;
         while !stop.is_set() {
-            self.observer.status(SyncStatus::Syncing);
-            let wait = match self.pass(&stop).await {
+            let work = std::mem::take(&mut *lock(&self.wanted));
+            if work.is_empty() {
+                // A wake whose work an earlier pass did.
+                tokio::select! {
+                    () = stop.notify.notified() => {}
+                    () = self.wake.notified() => {}
+                }
+                continue;
+            }
+            // Wakes up to here asked for the work just taken.
+            let seen = self.wakes.load(Ordering::SeqCst);
+            let outcome = if work.revoked {
+                Err(Failure::Revoked)
+            } else {
+                self.observer.status(SyncStatus::Syncing);
+                self.pass(&stop, work).await
+            };
+            let wait = match outcome {
                 Ok(()) => {
                     attempt = 0;
                     self.observer.status(SyncStatus::Idle);
@@ -584,8 +659,7 @@ impl Core {
                 }
                 Err(Failure::Stopped) => break,
                 Err(Failure::Revoked) => {
-                    self.sign_out_revoked();
-                    break;
+                    return true;
                 }
                 Err(Failure::UpgradeRequired) => {
                     tracing::warn!("app version no longer supported");
@@ -620,43 +694,75 @@ impl Core {
                     Some(wait)
                 }
             };
-            tokio::select! {
-                () = stop.notify.notified() => {}
-                () = self.wake.notified() => attempt = 0,
-                () = sleep(wait) => {}
+            let deadline = wait.map(|wait| tokio::time::Instant::now() + wait);
+            loop {
+                tokio::select! {
+                    () = stop.notify.notified() => break,
+                    () = self.wake.notified() => {
+                        // A wake whose work this pass took, such as the
+                        // live connection's first open, doesn't cut a
+                        // Retry-After short.
+                        if self.wakes.load(Ordering::SeqCst) != seen {
+                            attempt = 0;
+                            break;
+                        }
+                    }
+                    () = sleep_until(deadline) => break,
+                }
             }
         }
         self.bodies.stop_prefetch();
+        false
     }
 
-    /// `/v1/me` if wanted, then every Mailbox at once. Returns the failure
-    /// that matters most, if any.
-    async fn pass(&self, stop: &Stop) -> Result<(), Failure> {
-        let store = self.store().ok_or(Failure::Stopped)?;
+    /// `/v1/me` if wanted, then the Mailboxes wanted, at once. What fails
+    /// stays wanted for the next pass. Returns the failure that matters
+    /// most, if any.
+    async fn pass(&self, stop: &Stop, work: Wanted) -> Result<(), Failure> {
+        let Some(store) = self.store() else {
+            self.want_again(work);
+            return Err(Failure::Stopped);
+        };
         let cx = Context {
             session: Arc::clone(&self.session),
             store,
             observer: Arc::clone(&self.observer),
             stopping: Arc::clone(&stop.stopping),
         };
-        if self.me_wanted.swap(false, Ordering::SeqCst)
-            && let Err(failure) = self.sync_me(&cx).await
-        {
-            self.me_wanted.store(true, Ordering::SeqCst);
-            return Err(failure);
+        let mut targets = BTreeSet::new();
+        if work.me {
+            match self.sync_me(&cx).await {
+                Ok(behind) => targets.extend(behind),
+                Err(failure) => {
+                    self.want_again(work);
+                    return Err(failure);
+                }
+            }
         }
-        let mailboxes = mailbox::read(&cx.store, |s| s.mailboxes()).await?;
-        let outcomes = join_all(mailboxes.iter().map(|m| mailbox::sync(&cx, m.id))).await;
+        let stored = match mailbox::read(&cx.store, |s| s.mailboxes()).await {
+            Ok(stored) => stored,
+            Err(failure) => {
+                self.want_again(work);
+                return Err(failure);
+            }
+        };
+        // A Mailbox `/v1/me` no longer lists is gone from the store.
+        let mailboxes: Vec<Uuid> = stored
+            .iter()
+            .map(|m| m.id)
+            .filter(|id| work.all || targets.contains(id) || work.mailboxes.contains(id))
+            .collect();
+        let outcomes = join_all(mailboxes.iter().map(|&id| mailbox::sync(&cx, id))).await;
         let mut worst = Ok(());
-        for (summary, outcome) in mailboxes.iter().zip(outcomes) {
+        for (&mailbox_id, outcome) in mailboxes.iter().zip(outcomes) {
             let Err(failure) = outcome else { continue };
             if failure != Failure::Stopped {
-                tracing::warn!(mailbox_id = %summary.id, ?failure, "mailbox sync failed");
+                tracing::warn!(%mailbox_id, ?failure, "mailbox sync failed");
             }
-            if failure == Failure::NotFound {
-                // The Mailbox may be gone: `/v1/me` says.
-                self.me_wanted.store(true, Ordering::SeqCst);
-            }
+            let mut again = Wanted::mailbox(mailbox_id);
+            // The Mailbox may be gone: `/v1/me` says.
+            again.me = failure == Failure::NotFound;
+            self.want_again(again);
             worst = Err(match worst {
                 Err(held) => worse(held, failure),
                 Ok(()) => failure,
@@ -668,9 +774,17 @@ impl Core {
         worst
     }
 
+    /// Puts back work a pass didn't finish, without waking the loop: the
+    /// loop's wait after the failure decides when it runs.
+    fn want_again(&self, work: Wanted) {
+        lock(&self.wanted).merge(work);
+    }
+
     /// Fetches `/v1/me`, keeps each Mailbox it lists, and removes any it
-    /// doesn't. A new Mailbox has no synced version, so it gets a first sync.
-    async fn sync_me(&self, cx: &Context) -> Result<(), Failure> {
+    /// doesn't. Returns the Mailboxes the store is behind on: a server
+    /// version above the synced one, or no synced version, as a new Mailbox
+    /// has.
+    async fn sync_me(&self, cx: &Context) -> Result<Vec<Uuid>, Failure> {
         let me = cx.session.me().await?;
         let stored = mailbox::read(&cx.store, |s| s.mailboxes()).await?;
         let gone: Vec<Uuid> = stored
@@ -687,6 +801,7 @@ impl Core {
             }));
         }
         let listed = me.mailboxes;
+        let versions: Vec<(Uuid, i64)> = listed.iter().map(|m| (m.id, m.version)).collect();
         let removing = gone.clone();
         mailbox::write(&cx.store, move |w| {
             for summary in &listed {
@@ -704,7 +819,20 @@ impl Core {
         if !gone_views.is_empty() {
             self.observer.views_changed(gone_views);
         }
-        Ok(())
+        mailbox::read(&cx.store, move |s| {
+            let mut behind = Vec::new();
+            for (mailbox_id, version) in versions {
+                match s.synced_version(mailbox_id)? {
+                    // A store ahead of the server, after a server restore,
+                    // syncs too: its changes call answers `410` and the
+                    // Mailbox resyncs.
+                    Some(synced) if synced == version => {}
+                    _ => behind.push(mailbox_id),
+                }
+            }
+            Ok(behind)
+        })
+        .await
     }
 
     /// A download found the Device revoked: stops the loop, then signs out
@@ -769,6 +897,71 @@ impl Core {
     }
 }
 
+impl live::Loop for Core {
+    fn wake(&self, wake: Wake) {
+        self.want(match wake {
+            Wake::Me => Wanted {
+                me: true,
+                ..Wanted::default()
+            },
+            Wake::Mailbox(mailbox_id) => Wanted::mailbox(mailbox_id),
+            Wake::Revoked => Wanted {
+                revoked: true,
+                ..Wanted::default()
+            },
+        });
+    }
+
+    fn store(&self) -> Option<Arc<Store>> {
+        Core::store(self)
+    }
+}
+
+/// How long a start waits for the live connection's first try to open
+/// before the loop goes ahead without it.
+const FIRST_TRY_WAIT: Duration = Duration::from_secs(2);
+
+/// What the loop's next pass syncs.
+#[derive(Debug, Default)]
+struct Wanted {
+    /// Fetch `/v1/me` first, then sync each Mailbox it shows the store is
+    /// behind on.
+    me: bool,
+    /// Sync every Mailbox, as the app asked.
+    all: bool,
+    /// Sync these Mailboxes, which Nudges said are behind.
+    mailboxes: BTreeSet<Uuid>,
+    /// The live connection heard the Device is revoked: sign out.
+    revoked: bool,
+}
+
+impl Wanted {
+    fn all() -> Wanted {
+        Wanted {
+            all: true,
+            ..Wanted::default()
+        }
+    }
+
+    fn mailbox(mailbox_id: Uuid) -> Wanted {
+        Wanted {
+            mailboxes: BTreeSet::from([mailbox_id]),
+            ..Wanted::default()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.me && !self.all && self.mailboxes.is_empty() && !self.revoked
+    }
+
+    fn merge(&mut self, other: Wanted) {
+        self.me |= other.me;
+        self.all |= other.all;
+        self.mailboxes.extend(other.mailboxes);
+        self.revoked |= other.revoked;
+    }
+}
+
 /// Which failure of several the loop acts on: the one that stops it, then
 /// one worth waiting for, then a bug.
 fn rank(failure: &Failure) -> u8 {
@@ -815,10 +1008,10 @@ fn describe(failure: &Failure) -> String {
     }
 }
 
-/// Waits `wait`, or for ever with no wait.
-async fn sleep(wait: Option<Duration>) {
-    match wait {
-        Some(wait) => tokio::time::sleep(wait).await,
+/// Waits until `deadline`, or for ever with none.
+async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
 }

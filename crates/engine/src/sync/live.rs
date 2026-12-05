@@ -1,0 +1,306 @@
+//! The live connection: one WebSocket to `/v1/live` while the loop runs,
+//! whose Nudges wake the loop (sync spec, section 8).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use posthouse_protocol::Nudge;
+use tokio::sync::Notify;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use super::backoff;
+use super::client::{Failure, Session};
+use super::mailbox;
+use super::transport::{LiveEvent, LiveSocket};
+use crate::engine::{Jitter, LONGEST_RETRY};
+use crate::store::Store;
+
+/// How long the engine waits to hear anything, a ping included, before it
+/// takes the connection for lost. The server pings every 30 seconds.
+pub(crate) const SILENCE: Duration = Duration::from_secs(75);
+
+/// The close code that means the access token expired, or the Device was
+/// revoked.
+const CLOSE_UNAUTHORIZED: u16 = 4001;
+
+/// What a wake asks the loop to sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// `/v1/me`, then each Mailbox it shows the store is behind on.
+    Me,
+    /// This Mailbox, which the store is behind on.
+    Mailbox(Uuid),
+    /// The server says the Device is revoked: sign out, with no request.
+    Revoked,
+}
+
+/// What the live connection needs from the loop it wakes.
+pub(crate) trait Loop: Send + Sync {
+    fn wake(&self, wake: Wake);
+    /// The store, until signed out.
+    fn store(&self) -> Option<Arc<Store>>;
+}
+
+/// How long a socket must stay open to prove itself, if it hears nothing
+/// first. One that has proved itself resets the backoff.
+const PROVEN_AFTER: Duration = Duration::from_secs(30);
+
+/// One run's live connection.
+pub(crate) struct Live<'a> {
+    pub(crate) session: Arc<Session>,
+    pub(crate) sync: &'a dyn Loop,
+    pub(crate) jitter: Jitter,
+    /// Set when the run stops.
+    pub(crate) stopping: &'a AtomicBool,
+    /// Notified when the run stops. Only the live connection waits on it.
+    pub(crate) stop: &'a Notify,
+    /// Cuts short a wait to reconnect that is under way when it is
+    /// notified: the network came back.
+    pub(crate) retry: &'a Notify,
+    /// Notified once the first try to open has ended, however it ended.
+    pub(crate) first_try: &'a Notify,
+}
+
+/// How a try to open the socket went.
+enum Opened {
+    Socket(LiveSocket, String),
+    /// The transport has no live connection.
+    Unavailable,
+    Stopped,
+    Failed(Failure),
+}
+
+/// How a socket ended.
+#[derive(Debug)]
+enum Ended {
+    Stopped,
+    /// The server closed it, with this code if it gave one.
+    Closed(Option<u16>),
+    /// The connection broke.
+    Lost,
+    /// Nothing was heard for [`SILENCE`].
+    Silent,
+}
+
+impl Live<'_> {
+    /// Keeps the live connection open until the run stops, reconnecting as
+    /// the spec says. A refresh is never cut short by a stop, since a new
+    /// pair the server has issued must reach the `TokenStore`.
+    ///
+    /// The backoff counts every socket that ends before it has proved
+    /// itself, so one that opens and closes at once can't reconnect in a
+    /// tight loop.
+    pub(crate) async fn run(self) {
+        let mut attempt: u32 = 0;
+        let mut wait = None;
+        let mut first = true;
+        loop {
+            if let Some(wait) = wait.take() {
+                tokio::select! {
+                    biased;
+                    () = self.stop.notified() => return,
+                    () = self.retry.notified() => attempt = 0,
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            let opened = self.open().await;
+            if std::mem::take(&mut first) {
+                self.first_try.notify_one();
+            }
+            let (socket, token) = match opened {
+                Opened::Socket(socket, token) => (socket, token),
+                Opened::Unavailable | Opened::Stopped => return,
+                Opened::Failed(failure) => {
+                    wait = Some(self.failed(failure, &mut attempt));
+                    continue;
+                }
+            };
+            tracing::info!("live connection open");
+            // Anything missed while disconnected shows in `/v1/me`'s
+            // versions.
+            self.sync.wake(Wake::Me);
+            let (ended, proven) = self.listen(socket).await;
+            if proven {
+                attempt = 0;
+            }
+            match ended {
+                Ended::Stopped => return,
+                Ended::Closed(Some(CLOSE_UNAUTHORIZED)) => {
+                    tracing::info!("live connection closed for its token; refreshing");
+                    if let Err(failure) = self.session.refresh_after(&token).await {
+                        wait = Some(self.failed(failure, &mut attempt));
+                        continue;
+                    }
+                    // The first reconnects at once; one after a socket that
+                    // didn't prove itself backs off.
+                    if let Some(before) = attempt.checked_sub(1) {
+                        wait = Some(backoff(before, (self.jitter)()));
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+                ended => {
+                    if let Ended::Closed(code) = ended {
+                        tracing::info!(?code, "live connection closed; reconnecting");
+                    } else {
+                        tracing::warn!(?ended, "live connection lost; reconnecting");
+                    }
+                    wait = Some(backoff(attempt, (self.jitter)()));
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// Opens the socket, refreshing the token and trying once more if the
+    /// server refuses it.
+    async fn open(&self) -> Opened {
+        match self.try_open().await {
+            Ok(opened) => opened,
+            Err(failure) => Opened::Failed(failure),
+        }
+    }
+
+    async fn try_open(&self) -> Result<Opened, Failure> {
+        let token = self.session.fresh_token().await?;
+        let Some(answer) = self.unless_stopped(self.session.live(&token)).await else {
+            return Ok(Opened::Stopped);
+        };
+        let (answer, token) = match answer {
+            Err(Failure::Unauthorized) => {
+                self.session.refresh_after(&token).await?;
+                let token = self.session.fresh_token().await?;
+                let Some(answer) = self.unless_stopped(self.session.live(&token)).await else {
+                    return Ok(Opened::Stopped);
+                };
+                (answer, token)
+            }
+            answer => (answer, token),
+        };
+        Ok(match answer? {
+            Some(socket) => Opened::Socket(socket, token),
+            None => Opened::Unavailable,
+        })
+    }
+
+    /// `future`'s output, or nothing if the run stops first.
+    async fn unless_stopped<T>(&self, future: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.stop.notified() => None,
+            output = future => Some(output),
+        }
+    }
+
+    /// How long to wait after the socket couldn't open.
+    fn failed(&self, failure: Failure, attempt: &mut u32) -> Duration {
+        if failure == Failure::Revoked {
+            // The loop signs out, without needing another request to work.
+            self.sync.wake(Wake::Revoked);
+        }
+        let wait = match failure {
+            Failure::Busy {
+                retry_after: Some(wait),
+                ..
+            } => wait.min(LONGEST_RETRY),
+            _ => backoff(*attempt, (self.jitter)()),
+        };
+        *attempt = attempt.saturating_add(1);
+        tracing::warn!(
+            ?failure,
+            wait_secs = wait.as_secs(),
+            "live connection failed; waiting"
+        );
+        wait
+    }
+
+    /// Hears the socket until it ends, the run stops, or it goes silent.
+    /// Says too whether the socket proved itself: it heard something, or
+    /// stayed open for [`PROVEN_AFTER`]. On a stop, it closes the socket.
+    async fn listen(&self, mut socket: LiveSocket) -> (Ended, bool) {
+        let opened = Instant::now();
+        let mut heard = false;
+        let ended = loop {
+            let event = tokio::select! {
+                biased;
+                () = self.stop.notified() => {
+                    socket.close().await;
+                    break Ended::Stopped;
+                }
+                event = tokio::time::timeout(SILENCE, socket.next()) => event,
+            };
+            match event {
+                Err(_) => break Ended::Silent,
+                Ok(None) => break Ended::Lost,
+                Ok(Some(LiveEvent::Closed(code))) => break Ended::Closed(code),
+                Ok(Some(LiveEvent::Heard)) => heard = true,
+                Ok(Some(LiveEvent::Text(text))) => {
+                    heard = true;
+                    self.nudged(&text).await;
+                }
+            }
+        };
+        (ended, heard || opened.elapsed() >= PROVEN_AFTER)
+    }
+
+    /// Wakes the loop if the Nudge tells of something the store doesn't
+    /// have yet.
+    async fn nudged(&self, text: &str) {
+        let nudge = match serde_json::from_str::<Nudge>(text) {
+            Ok(nudge) => nudge,
+            // Perhaps a kind of Nudge from a later server: not a reason to
+            // drop the connection.
+            Err(error) => {
+                tracing::warn!(error = ?error.classify(), "a Nudge the engine can't read");
+                return;
+            }
+        };
+        match nudge {
+            Nudge::Me => self.sync.wake(Wake::Me),
+            Nudge::Mailbox {
+                mailbox_id,
+                version,
+            } => {
+                let Some(store) = self.sync.store() else {
+                    return;
+                };
+                match behind(&store, mailbox_id, version).await {
+                    Ok(Behind::NotStored) => self.sync.wake(Wake::Me),
+                    Ok(Behind::Yes) => self.sync.wake(Wake::Mailbox(mailbox_id)),
+                    Ok(Behind::No) => {}
+                    Err(failure) => {
+                        tracing::warn!(?failure, "couldn't read a synced version");
+                        self.sync.wake(Wake::Mailbox(mailbox_id));
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum Behind {
+    /// The store doesn't have the Mailbox: `/v1/me` may list it.
+    NotStored,
+    Yes,
+    No,
+}
+
+/// Whether the store's copy of the Mailbox is older than `version`. One
+/// that has never finished a first sync is.
+async fn behind(store: &Arc<Store>, mailbox_id: Uuid, version: i64) -> Result<Behind, Failure> {
+    mailbox::read(store, move |s| {
+        if !s.mailboxes()?.iter().any(|m| m.id == mailbox_id) {
+            return Ok(Behind::NotStored);
+        }
+        Ok(match s.synced_version(mailbox_id)? {
+            // A version below the stored one means a server restore.
+            Some(synced) if synced == version => Behind::No,
+            _ => Behind::Yes,
+        })
+    })
+    .await
+}

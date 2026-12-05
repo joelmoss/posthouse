@@ -1,12 +1,21 @@
-//! The seam every request goes through. `ReqwestTransport` sends it over
-//! HTTPS; the tests put a fake server here. Headers are set above the seam,
-//! so a transport only carries them.
+//! The seam every request goes through, and the live connection.
+//! `ReqwestTransport` sends requests over HTTPS and opens the live
+//! connection as a WebSocket; the tests put a fake server here. Headers are
+//! set above the seam, so a transport only carries them.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures::Stream;
+use futures::{Stream, StreamExt};
+use rustls_platform_verifier::BuilderVerifierExt;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 /// A future a transport returns.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -105,6 +114,61 @@ impl Streamed {
     }
 }
 
+/// Something the server said on the live connection (sync spec, section 8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveEvent {
+    /// A text message: a Nudge.
+    Text(String),
+    /// Anything else, such as a ping: the server is still there.
+    Heard,
+    /// The server closed the socket, with this code if it gave one.
+    Closed(Option<u16>),
+}
+
+/// An open live connection: what the server says, in order, and a way to
+/// close it. The events end when the connection is lost; dropping it
+/// closes the connection without a word.
+pub struct LiveSocket {
+    events: futures::stream::BoxStream<'static, LiveEvent>,
+    close: Box<dyn FnOnce() -> BoxFuture<()> + Send>,
+}
+
+impl LiveSocket {
+    /// A socket that says `events`, and calls `close` to close it.
+    pub fn new(
+        events: impl futures::Stream<Item = LiveEvent> + Send + 'static,
+        close: impl FnOnce() -> BoxFuture<()> + Send + 'static,
+    ) -> LiveSocket {
+        LiveSocket {
+            events: Box::pin(events),
+            close: Box::new(close),
+        }
+    }
+
+    /// The next thing the server says, or nothing once the connection is
+    /// lost.
+    pub async fn next(&mut self) -> Option<LiveEvent> {
+        self.events.next().await
+    }
+
+    /// Sends a Close and waits a moment for the server's answer.
+    pub async fn close(self) {
+        // Drops any read on its way first, which may hold the socket.
+        drop(self.events);
+        (self.close)().await;
+    }
+}
+
+/// How the server answered a request to open the live connection.
+pub enum LiveAnswer {
+    Open(LiveSocket),
+    /// Refused before the socket opened, such as with `401 unauthorized`.
+    Refused(Response),
+    /// The transport has no live connection, so the engine syncs only when
+    /// asked.
+    Unavailable,
+}
+
 /// Sends requests to the server.
 pub trait Transport: Send + Sync + 'static {
     fn send(&self, request: Request) -> BoxFuture<Result<Response, TransportError>>;
@@ -123,6 +187,13 @@ pub trait Transport: Send + Sync + 'static {
             })
         })
     }
+
+    /// Opens the live connection, `GET /v1/live`, with the request's
+    /// headers. A transport without one answers `Unavailable`.
+    fn live(&self, request: Request) -> BoxFuture<Result<LiveAnswer, TransportError>> {
+        let _ = request;
+        Box::pin(std::future::ready(Ok(LiveAnswer::Unavailable)))
+    }
 }
 
 /// HTTPS through `reqwest`, with rustls and the platform's certificate
@@ -131,6 +202,9 @@ pub struct ReqwestTransport {
     client: reqwest::Client,
     /// Such as `https://posthouse.email`, with no `/` at the end.
     server_url: String,
+    /// The live connection's: `wss`, or `ws` to a loopback host.
+    live_url: String,
+    live_tls: Connector,
 }
 
 impl ReqwestTransport {
@@ -139,35 +213,62 @@ impl ReqwestTransport {
     /// `127.0.0.1` or `::1`), as the local stack and the tests use, may be
     /// `http`.
     pub fn new(server_url: &str) -> Result<ReqwestTransport, TransportError> {
-        let https = check_url(server_url)?;
+        let (url, https) = check_url(server_url)?;
         let client = reqwest::Client::builder()
             .https_only(https)
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| TransportError(e.without_url().to_string()))?;
+        let mut live = url.clone();
+        let (scheme, live_tls) = if https {
+            ("wss", Connector::Rustls(Arc::new(tls_config()?)))
+        } else {
+            ("ws", Connector::Plain)
+        };
+        // `https` to `wss` and `http` to `ws` are both allowed.
+        live.set_scheme(scheme)
+            .map_err(|()| TransportError("the live URL can't be made".into()))?;
         Ok(ReqwestTransport {
             client,
-            server_url: server_url.trim_end_matches('/').to_owned(),
+            server_url: url.as_str().trim_end_matches('/').to_owned(),
+            live_url: live.as_str().trim_end_matches('/').to_owned(),
+            live_tls,
         })
     }
 }
 
-/// Whether the server URL is `https`; an error unless it is, or is `http`
-/// to a loopback host.
-fn check_url(server_url: &str) -> Result<bool, TransportError> {
+/// TLS for the live connection, as reqwest has it: rustls with aws-lc-rs and
+/// the platform's certificate verifier.
+fn tls_config() -> Result<rustls::ClientConfig, TransportError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let failed = |e: rustls::Error| TransportError(format!("couldn't set up TLS: {e}"));
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(failed)?
+        .with_platform_verifier()
+        .map_err(failed)?
+        .with_no_client_auth())
+}
+
+/// The server URL as read, and whether it is `https`; an error unless it
+/// is, or is `http` to a loopback host.
+fn check_url(server_url: &str) -> Result<(reqwest::Url, bool), TransportError> {
     let url = reqwest::Url::parse(server_url)
         .map_err(|e| TransportError(format!("the server URL can't be read: {e}")))?;
     // The URL parser lowers a host's case and writes IP addresses one way,
     // with brackets round IPv6.
     let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    match url.scheme() {
-        "https" => Ok(true),
-        "http" if loopback => Ok(false),
-        scheme => Err(TransportError(format!(
-            "the server URL must be https, not {scheme}"
-        ))),
-    }
+    let https = match url.scheme() {
+        "https" => true,
+        "http" if loopback => false,
+        scheme => {
+            return Err(TransportError(format!(
+                "the server URL must be https, not {scheme}"
+            )));
+        }
+    };
+    Ok((url, https))
 }
 
 impl ReqwestTransport {
@@ -237,6 +338,102 @@ impl Transport for ReqwestTransport {
             })
         })
     }
+
+    fn live(&self, request: Request) -> BoxFuture<Result<LiveAnswer, TransportError>> {
+        let url = format!("{}{}", self.live_url, request.path);
+        let tls = self.live_tls.clone();
+        Box::pin(async move {
+            let failed = |e: tungstenite::Error| TransportError(e.to_string());
+            let mut handshake = url.as_str().into_client_request().map_err(failed)?;
+            for (name, value) in &request.headers {
+                let name = HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| TransportError("a header name that can't be sent".into()))?;
+                let value = HeaderValue::from_str(value)
+                    .map_err(|_| TransportError("a header value that can't be sent".into()))?;
+                handshake.headers_mut().insert(name, value);
+            }
+            // A Nudge is a line of JSON.
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(LIVE_MESSAGE_LIMIT))
+                .max_frame_size(Some(LIVE_MESSAGE_LIMIT));
+            let connecting = tokio_tungstenite::connect_async_tls_with_config(
+                handshake,
+                Some(config),
+                true,
+                Some(tls),
+            );
+            let limit = request.timeout.unwrap_or(LIVE_CONNECT_TIMEOUT);
+            match tokio::time::timeout(limit, connecting).await {
+                Err(_) => Err(TransportError(
+                    "timed out opening the live connection".into(),
+                )),
+                Ok(Err(tungstenite::Error::Http(response))) => {
+                    let (parts, body) = response.into_parts();
+                    let headers = parts
+                        .headers
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+                        })
+                        .collect();
+                    Ok(LiveAnswer::Refused(Response {
+                        status: parts.status.as_u16(),
+                        headers,
+                        body: body.unwrap_or_default(),
+                    }))
+                }
+                Ok(Err(e)) => Err(failed(e)),
+                Ok(Ok((socket, _))) => Ok(LiveAnswer::Open(events(socket))),
+            }
+        })
+    }
+}
+
+/// The most a message on the live connection may be.
+const LIVE_MESSAGE_LIMIT: usize = 64 * 1024;
+
+/// How long opening the live connection may take.
+const LIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long closing the live connection may take.
+const LIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// What the server says on the socket. Reading it also sends the pongs that
+/// answer the server's pings, and the answer to the server's Close.
+fn events(socket: Socket) -> LiveSocket {
+    // Reading holds the lock only while it waits for a message, and
+    // `LiveSocket::close` drops the reading before it closes.
+    let socket = Arc::new(tokio::sync::Mutex::new(socket));
+    let reading = Arc::clone(&socket);
+    let events = futures::stream::unfold(Some(reading), |reading| async move {
+        let reading = reading?;
+        let mut socket = Arc::clone(&reading).lock_owned().await;
+        let event = match socket.next().await? {
+            Ok(Message::Text(text)) => LiveEvent::Text(text.as_str().to_owned()),
+            Ok(Message::Close(frame)) => {
+                // tungstenite has queued the answering Close: send it.
+                let flush = futures::SinkExt::flush(&mut *socket);
+                let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, flush).await;
+                let code = frame.map(|f| u16::from(f.code));
+                return Some((LiveEvent::Closed(code), None));
+            }
+            Ok(_) => LiveEvent::Heard,
+            Err(error) => {
+                tracing::debug!(%error, "lost the live connection");
+                return None;
+            }
+        };
+        drop(socket);
+        Some((event, Some(reading)))
+    });
+    LiveSocket::new(events, move || {
+        Box::pin(async move {
+            let mut socket = socket.lock().await;
+            let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, socket.close(None)).await;
+        })
+    })
 }
 
 /// A response's headers, names in lower case. Values that aren't text are
@@ -257,6 +454,7 @@ mod tests {
 
     #[test]
     fn https_is_allowed_and_http_only_to_a_loopback_host() {
+        let check_url = |url| check_url(url).map(|(_, https)| https);
         assert_eq!(check_url("https://posthouse.email"), Ok(true));
         assert_eq!(check_url("https://posthouse.localhost/"), Ok(true));
         assert_eq!(check_url("http://localhost:3000"), Ok(false));
@@ -268,6 +466,22 @@ mod tests {
         assert!(check_url("ftp://localhost").is_err());
         assert!(check_url("posthouse.email").is_err());
         assert!(ReqwestTransport::new("http://posthouse.email").is_err());
+    }
+
+    #[test]
+    fn the_live_connection_is_wss_or_ws_to_a_loopback_host() {
+        let live_url = |url| ReqwestTransport::new(url).unwrap().live_url;
+        assert_eq!(
+            live_url("https://posthouse.email/"),
+            "wss://posthouse.email"
+        );
+        assert_eq!(live_url("http://127.0.0.1:3000"), "ws://127.0.0.1:3000");
+        assert_eq!(live_url("http://localhost:3000"), "ws://localhost:3000");
+        assert_eq!(live_url("HTTPS://posthouse.email"), "wss://posthouse.email");
+        // Forms the URL parser reads as the same server.
+        assert_eq!(live_url("https:posthouse.email"), "wss://posthouse.email");
+        assert_eq!(live_url("https:/posthouse.email/"), "wss://posthouse.email");
+        assert_eq!(live_url("http:127.0.0.1:3000"), "ws://127.0.0.1:3000");
     }
 
     #[test]
@@ -290,5 +504,81 @@ mod tests {
             Some(&Duration::from_secs(15))
         );
         assert_eq!(plain.build().unwrap().timeout(), None);
+    }
+
+    /// A WebSocket server on a loopback port that accepts one socket, and
+    /// the transport that reaches it.
+    async fn loopback() -> (
+        ReqwestTransport,
+        tokio::task::JoinHandle<WebSocketStream<TcpStream>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        (ReqwestTransport::new(&url).unwrap(), server)
+    }
+
+    fn live_request() -> Request {
+        Request {
+            method: Method::Get,
+            path: "/v1/live".into(),
+            query: Vec::new(),
+            headers: vec![("authorization".into(), "Bearer pha_1".into())],
+            body: None,
+            timeout: None,
+        }
+    }
+
+    async fn open(transport: &ReqwestTransport) -> LiveSocket {
+        match transport.live(live_request()).await.unwrap() {
+            LiveAnswer::Open(socket) => socket,
+            _ => panic!("the socket didn't open"),
+        }
+    }
+
+    /// The next frame the server reads, within 10 seconds.
+    async fn read(server: &mut WebSocketStream<TcpStream>) -> Option<Message> {
+        let read = tokio::time::timeout(Duration::from_secs(10), server.next());
+        read.await.ok().flatten().and_then(Result::ok)
+    }
+
+    #[tokio::test]
+    async fn a_close_from_the_server_is_answered() {
+        let (transport, server) = loopback().await;
+        let mut socket = open(&transport).await;
+        let mut server = server.await.unwrap();
+
+        server.close(None).await.unwrap();
+        assert_eq!(socket.next().await, Some(LiveEvent::Closed(None)));
+
+        assert!(matches!(read(&mut server).await, Some(Message::Close(_))));
+    }
+
+    #[tokio::test]
+    async fn closing_sends_a_close() {
+        let (transport, server) = loopback().await;
+        let socket = open(&transport).await;
+        let mut server = server.await.unwrap();
+
+        socket.close().await;
+
+        assert!(matches!(read(&mut server).await, Some(Message::Close(_))));
+    }
+
+    #[tokio::test]
+    async fn closing_while_a_read_waits_sends_a_close() {
+        let (transport, server) = loopback().await;
+        let mut socket = open(&transport).await;
+        let mut server = server.await.unwrap();
+        // A read the engine gave up on, as a stop does.
+        let waiting = tokio::time::timeout(Duration::from_millis(50), socket.next()).await;
+        assert!(waiting.is_err());
+
+        socket.close().await;
+
+        assert!(matches!(read(&mut server).await, Some(Message::Close(_))));
     }
 }

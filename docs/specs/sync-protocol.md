@@ -620,7 +620,8 @@ The User's Workspaces, Mailboxes or settings changed. The app fetches
   [section 10](#10-errors-and-busy-servers).
 - **Keeping it alive:** the server sends a WebSocket ping every 30 seconds. An
   app that hears nothing for 75 seconds reconnects.
-- The app sends nothing on the socket.
+- The app sends nothing on the socket but WebSocket control frames: pongs, and a
+  Close when it disconnects.
 
 ### Silent push
 

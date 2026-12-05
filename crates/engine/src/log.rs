@@ -1,5 +1,6 @@
 //! The engine logs through `tracing`. Each engine has its own subscriber,
-//! which passes events at or above its level to the app's `Logger`.
+//! which passes events at or above its level to the app's `Logger`. Other
+//! crates' events pass only as warnings and errors.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -56,6 +57,9 @@ pub(crate) fn dispatch(logger: Arc<dyn Logger>, level: LogLevel) -> Dispatch {
     Dispatch::new(tracing_subscriber::registry().with(layer))
 }
 
+/// The target of the engine's own events, and its modules'.
+const OWN_TARGET: &str = "posthouse_engine";
+
 struct ToLogger {
     logger: Arc<dyn Logger>,
     level: tracing::Level,
@@ -66,6 +70,13 @@ impl<S: Subscriber> Layer<S> for ToLogger {
         let level = *event.metadata().level();
         // More verbose levels are greater.
         if level > self.level {
+            return;
+        }
+        // Other crates' debug and trace events can carry what the engine's
+        // never do: tungstenite's handshake trace has the access token. A
+        // `log` record bridged to `tracing` has the target `log`, so this
+        // catches those too.
+        if level > tracing::Level::WARN && !event.metadata().target().starts_with(OWN_TARGET) {
             return;
         }
         let mut line = Line::default();

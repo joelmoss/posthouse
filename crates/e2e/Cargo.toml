@@ -1,0 +1,22 @@
+[package]
+name = "posthouse-e2e"
+description = "Tests of the engine and the server together. Nothing else depends on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+axum = "0.8.9"
+bytes = "1.12.2"
+posthouse-engine = { path = "../engine" }
+posthouse-protocol = { path = "../protocol" }
+posthouse-server = { path = "../server" }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-none", "postgres", "uuid", "macros", "migrate"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time"] }
+uuid = { version = "1.29.3", features = ["v4"] }

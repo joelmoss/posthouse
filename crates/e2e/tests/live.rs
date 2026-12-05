@@ -1,0 +1,333 @@
+//! The engine against the real server: mail delivered to a local Address
+//! reaches the engine's store through a Nudge on the live connection.
+//!
+//! The server runs in-process on a loopback port, against the local
+//! Postgres, as the server's own tests run it (crates/server/tests/common).
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use posthouse_engine::auth::Auth;
+use posthouse_engine::engine::{
+    Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenStore,
+};
+use posthouse_engine::log::{LogLevel, Logger};
+use posthouse_engine::store::{Store, View};
+use posthouse_engine::sync::AppVersion;
+use posthouse_protocol::{NewDevice, Platform, TokenPair};
+use posthouse_server::auth::password;
+use posthouse_server::db::MIGRATOR;
+use posthouse_server::http::router;
+use posthouse_server::ingest::{Ingest, Outcome};
+use posthouse_server::live::{self, Live};
+use posthouse_server::master_key::MasterKey;
+use posthouse_server::state::{AppState, Settings};
+use posthouse_server::storage::Storage;
+use posthouse_server::storage::blobs::Memory;
+use sqlx::{PgConnection, PgPool};
+use tokio::sync::{Notify, watch};
+use uuid::Uuid;
+
+const SIGN_IN_ADDRESS: &str = "joel@example.net";
+const PASSWORD: &str = "correct horse battery staple";
+const ADDRESS: &str = "joel@example.com";
+
+/// How often the server pings: far more often than the real 30 seconds, so
+/// an engine that didn't answer pings would lose its connection during the
+/// test. The server drops a socket after three pings unanswered, so a
+/// second leaves room for a busy machine.
+const PING: Duration = Duration::from_secs(1);
+
+/// How long the test waits for something that should happen.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_sent_to_a_local_address_reaches_the_store_through_a_nudge(db: PgPool) {
+    let mailbox = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    let app = app();
+    let auth = Auth::new(&server.url, app.clone()).unwrap();
+    let tokens = auth
+        .sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let config = EngineConfig {
+        data_dir: dir.path().join("engine"),
+        server_url: server.url.clone(),
+        app,
+    };
+    let engine = Engine::open(
+        config,
+        tokens,
+        recorder.clone(),
+        recorder.clone(),
+        recorder.clone(),
+    )
+    .unwrap();
+    engine.start();
+    recorder.wait_for(|| recorder.idle()).await;
+    let store = engine.store().unwrap();
+
+    // The first arrives through a Nudge, or through the catch-up as the live
+    // connection opens. Either way, the connection is open once it is in.
+    server.deliver("Lunch on Friday?").await;
+    recorder
+        .wait_for(|| subjects(&store, mailbox).contains(&"Lunch on Friday?".to_owned()))
+        .await;
+    // The loop is woken, not polled, and the connection is open, so only a
+    // Nudge can bring the second.
+    server.deliver("Dinner on Saturday?").await;
+    recorder
+        .wait_for(|| subjects(&store, mailbox).contains(&"Dinner on Saturday?".to_owned()))
+        .await;
+    // Five of the server's pings. Unanswered, the server would drop the
+    // connection after three, and the engine would warn.
+    tokio::time::sleep(PING * 5).await;
+
+    engine.stop().await;
+    let warnings = recorder.warnings.lock().unwrap().clone();
+    assert!(warnings.is_empty(), "{warnings:#?}");
+}
+
+fn app() -> AppVersion {
+    AppVersion {
+        platform: Platform::Mac,
+        version: "1.4.0".into(),
+        build: "212".into(),
+    }
+}
+
+fn device() -> NewDevice {
+    NewDevice {
+        name: "Joel's MacBook Pro".into(),
+        platform: Platform::Mac,
+    }
+}
+
+/// The subjects of the Mailbox's Messages in its Inbox.
+fn subjects(store: &Store, mailbox: Uuid) -> Vec<String> {
+    let Some(inbox) = store
+        .labels(mailbox)
+        .unwrap()
+        .into_iter()
+        .find(|l| l.name == "Inbox")
+    else {
+        return Vec::new();
+    };
+    let view = View {
+        mailbox_id: mailbox,
+        label_id: inbox.id,
+    };
+    store
+        .rows(view, 0, 100)
+        .unwrap()
+        .into_iter()
+        .flat_map(|row| store.thread(mailbox, row.thread_id).unwrap())
+        .map(|m| m.subject)
+        .collect()
+}
+
+/// The observer, token store and logger.
+#[derive(Default)]
+struct Recorder {
+    idle: Mutex<bool>,
+    /// The warnings and errors logged, and any sign-out.
+    warnings: Mutex<Vec<String>>,
+    changed: Notify,
+}
+
+impl Recorder {
+    fn idle(&self) -> bool {
+        *self.idle.lock().unwrap()
+    }
+
+    /// Waits until `done` holds, checking each time the engine reports
+    /// something, for [`PATIENCE`] at most.
+    async fn wait_for(&self, done: impl Fn() -> bool) {
+        let waiting = async {
+            loop {
+                let changed = self.changed.notified();
+                if done() {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(PATIENCE, waiting)
+            .await
+            .expect("it never happened");
+    }
+}
+
+impl Observer for Recorder {
+    fn views_changed(&self, _: Vec<View>) {
+        self.changed.notify_waiters();
+    }
+    fn status(&self, status: SyncStatus) {
+        *self.idle.lock().unwrap() = status == SyncStatus::Idle;
+        self.changed.notify_waiters();
+    }
+    fn signed_out(&self, reason: SignedOutReason) {
+        let heard = format!("signed out: {reason:?}");
+        self.warnings.lock().unwrap().push(heard);
+    }
+}
+
+impl TokenStore for Recorder {
+    fn save(&self, _: TokenPair) {}
+}
+
+impl Logger for Recorder {
+    fn log(&self, level: LogLevel, message: String) {
+        self.warnings
+            .lock()
+            .unwrap()
+            .push(format!("{level:?} {message}"));
+    }
+}
+
+/// The server, serving on a loopback port until it is dropped, with its
+/// Nudge listener running.
+struct Server {
+    url: String,
+    db: PgPool,
+    storage: Storage,
+    _stop: watch::Sender<bool>,
+}
+
+impl Server {
+    /// Delivers a message to [`ADDRESS`], as Postfix hands it over.
+    async fn deliver(&self, subject: &str) {
+        let raw = format!(
+            "Received: from mail.example.org (mail.example.org [192.0.2.1])\r\n\
+             \tby mx.posthouse.test (Postfix) with ESMTP id 17B40C6D19\r\n\
+             \tfor <{ADDRESS}>; Fri, 04 Dec 2026 19:26:09 +0000 (UTC)\r\n\
+             From: Ada Lovelace <ada@example.org>\r\n\
+             To: {ADDRESS}\r\n\
+             Subject: {subject}\r\n\
+             Message-ID: <{}@example.org>\r\n\
+             Date: Fri, 04 Dec 2026 09:00:00 +0000\r\n\
+             X-Rspamd-Action: no action\r\n\
+             X-Spamd-Result: default: False [0.40 / 15.00];\r\n\
+             \r\n\
+             Are we still on?\r\n",
+            Uuid::new_v4()
+        );
+        let outcomes = Ingest::new(self.db.clone(), self.storage.clone())
+            .deliver(Bytes::from(raw), &[ADDRESS.into()])
+            .await;
+        assert_eq!(outcomes, [Outcome::Delivered]);
+    }
+}
+
+async fn serve(db: &PgPool) -> Server {
+    let mut state = AppState::new(db.clone(), Settings::default()).expect("valid settings");
+    let storage = Storage {
+        blobs: Arc::new(Memory::default()),
+        master_key: MasterKey::local(),
+    };
+    state.storage = storage.clone();
+    state.live = Arc::new(Live::new(PING));
+    let (stop, stopping) = watch::channel(false);
+    live::listen(state.db.clone(), state.live.clone(), stopping.clone())
+        .await
+        .expect("listening for Nudges");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move {
+        let mut stopping = stopping;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stopping.wait_for(|stop| *stop).await;
+            })
+            .await
+            .unwrap();
+    });
+    Server {
+        url: format!("http://{address}"),
+        db: db.clone(),
+        storage,
+        _stop: stop,
+    }
+}
+
+/// A connection for the test's setup, acting as an operator would.
+async fn setup(db: &PgPool) -> PgConnection {
+    let mut conn = db.acquire().await.unwrap().detach();
+    sqlx::query("SET posthouse.actor = 'operator: test setup'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn
+}
+
+/// A User who signs in with a password, and their Mailbox, with an Inbox,
+/// and `address` as its primary Address at a Verified Domain.
+async fn mailbox_at(db: &PgPool, address: &str) -> Uuid {
+    let conn = &mut setup(db).await;
+    let hash = password::hash_password(PASSWORD).await;
+    let user: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (sign_in_address, password_hash) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(SIGN_IN_ADDRESS)
+    .bind(hash)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    let workspace: Uuid =
+        sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ('Moss household') RETURNING id")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    let mailbox: Uuid =
+        sqlx::query_scalar("INSERT INTO mailboxes (workspace_id) VALUES ($1) RETURNING id")
+            .bind(workspace)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    let (local_part, domain) = address.split_once('@').unwrap();
+    sqlx::query(
+        "WITH member AS (
+             INSERT INTO workspace_members (workspace_id, user_id) VALUES ($1, $3)
+         ), access AS (
+             INSERT INTO mailbox_access (workspace_id, mailbox_id, user_id) VALUES ($1, $2, $3)
+         ), domain AS (
+             INSERT INTO domains (workspace_id, name, stage, dbl_clean_at)
+             VALUES ($1, $4, 'verified', now())
+             RETURNING id
+         )
+         INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part, is_primary)
+         SELECT $1, id, $2, $5, true FROM domain",
+    )
+    .bind(workspace)
+    .bind(mailbox)
+    .bind(user)
+    .bind(domain)
+    .bind(local_part)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    for (name, role) in [("Inbox", "inbox"), ("Junk", "junk")] {
+        // Each Label takes the Mailbox's next version, as a `MailboxWrite`
+        // would give it.
+        sqlx::query(
+            "WITH bumped AS (
+                 UPDATE mailboxes SET version = version + 1 WHERE id = $1 RETURNING version
+             )
+             INSERT INTO labels (mailbox_id, version, name, role)
+             SELECT $1, version, $2, $3 FROM bumped",
+        )
+        .bind(mailbox)
+        .bind(name)
+        .bind(role)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    mailbox
+}

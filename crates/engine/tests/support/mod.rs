@@ -9,15 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use posthouse_engine::sync::transport::{
-    BoxFuture, Method, Request, Response, Streamed, Transport, TransportError,
+    BoxFuture, LiveAnswer, LiveEvent, LiveSocket, Method, Request, Response, Streamed, Transport,
+    TransportError,
 };
 use posthouse_protocol::{
     Changes, Deleted, DeletedKind, Flag, Label, LabelRole, Labels, MailboxSummary, Me, Message,
-    Messages, PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions, Refresh,
+    Messages, Nudge, PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions, Refresh,
     TokenPair, UserSummary, WorkspaceSummary,
 };
 use serde::Serialize;
-use tokio::sync::{Barrier, oneshot};
+use tokio::sync::{Barrier, Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -103,6 +104,23 @@ struct State {
     cuts: Vec<Cut>,
     /// Every request goes unanswered.
     offline: bool,
+    live: LiveState,
+}
+
+/// The fake live endpoint. Off until a test calls `accept_live`: until then
+/// a live connection never opens, as with a transport that has none.
+#[derive(Default)]
+struct LiveState {
+    accepting: bool,
+    /// The open socket's end, as the server writes to it.
+    socket: Option<mpsc::UnboundedSender<LiveEvent>>,
+    /// Each socket opened: when, and with which access token.
+    opened: Vec<(Instant, String)>,
+    changed: Arc<Notify>,
+    /// How long opening a socket takes.
+    delay: Duration,
+    /// How many sockets the engine closed with a Close.
+    closes: usize,
 }
 
 #[derive(Clone)]
@@ -129,6 +147,7 @@ impl FakeServer {
                 raws: BTreeMap::new(),
                 cuts: Vec::new(),
                 offline: false,
+                live: LiveState::default(),
             })),
             events: Arc::new(Mutex::new(Vec::new())),
         }
@@ -394,6 +413,78 @@ impl FakeServer {
             .collect()
     }
 
+    /// Opens live connections from now on.
+    pub fn accept_live(&self) {
+        self.state().live.accepting = true;
+    }
+
+    /// Opening a socket takes this long from now on.
+    pub fn delay_live(&self, delay: Duration) {
+        self.state().live.delay = delay;
+    }
+
+    /// Each live connection opened: when, and with which access token.
+    pub fn live_opened(&self) -> Vec<(Instant, String)> {
+        self.state().live.opened.clone()
+    }
+
+    /// Waits until `n` live connections have opened.
+    pub async fn live_opens(&self, n: usize) {
+        loop {
+            let changed = Arc::clone(&self.state().live.changed);
+            let notified = changed.notified();
+            if self.state().live.opened.len() >= n {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Says this on the open live connection.
+    pub fn say_live(&self, event: LiveEvent) {
+        let state = self.state();
+        let socket = state.live.socket.as_ref().expect("a live connection");
+        let _ = socket.send(event);
+    }
+
+    pub fn nudge(&self, nudge: &Nudge) {
+        self.say_live(LiveEvent::Text(serde_json::to_string(nudge).unwrap()));
+    }
+
+    /// Nudges the Mailbox at its current version.
+    pub fn nudge_mailbox(&self, mailbox: Uuid) {
+        let version = self.version(mailbox);
+        self.nudge(&Nudge::Mailbox {
+            mailbox_id: mailbox,
+            version,
+        });
+    }
+
+    /// Closes the live connection with this code.
+    pub fn close_live(&self, code: u16) {
+        self.say_live(LiveEvent::Closed(Some(code)));
+        self.state().live.socket = None;
+    }
+
+    /// Breaks the live connection, as a network failure would.
+    pub fn lose_live(&self) {
+        self.state().live.socket = None;
+    }
+
+    /// How many sockets the engine has closed with a Close.
+    pub fn live_closes(&self) -> usize {
+        self.state().live.closes
+    }
+
+    /// Whether the engine still holds the live connection open.
+    pub fn live_is_open(&self) -> bool {
+        self.state()
+            .live
+            .socket
+            .as_ref()
+            .is_some_and(|socket| !socket.is_closed())
+    }
+
     fn event(&self, event: String) {
         self.events.lock().unwrap().push(event);
     }
@@ -557,6 +648,70 @@ impl Transport for FakeServer {
             }
             Ok(answer)
         })
+    }
+
+    fn live(&self, request: Request) -> BoxFuture<Result<LiveAnswer, TransportError>> {
+        let server = self.clone();
+        Box::pin(async move { server.open_live(request).await })
+    }
+}
+
+impl FakeServer {
+    /// `GET /v1/live`: refused without a current access token, as the real
+    /// server does before the socket opens. A new socket closes the
+    /// Device's older one with `1000`.
+    async fn open_live(&self, request: Request) -> Result<LiveAnswer, TransportError> {
+        let bearer = request
+            .header("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::to_owned);
+        if !self.state().live.accepting {
+            return Ok(LiveAnswer::Unavailable);
+        }
+        self.event(format!("live {}", bearer.as_deref().unwrap_or("-")));
+        let delay = self.state().live.delay;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let changed = {
+            let mut state = self.state();
+            state.seen.push(Seen {
+                method: request.method,
+                path: request.path.clone(),
+                query: request.query.clone(),
+                app: request.header("posthouse-app").map(str::to_owned),
+                bearer: bearer.clone(),
+                timeout: request.timeout,
+                range: None,
+                at: Instant::now(),
+            });
+            if let Some(i) = state.scripted.iter().position(|s| (s.matches)(&request)) {
+                return state.scripted.remove(i).answer.map(LiveAnswer::Refused);
+            }
+            if !valid_app(request.header("posthouse-app")) {
+                return Ok(LiveAnswer::Refused(problem(400, "bad-request", None)));
+            }
+            let Some(bearer) = bearer.filter(|b| state.access.contains(b)) else {
+                return Ok(LiveAnswer::Refused(problem(401, "unauthorized", None)));
+            };
+            let (socket, events) = mpsc::unbounded_channel();
+            if let Some(older) = state.live.socket.replace(socket) {
+                let _ = older.send(LiveEvent::Closed(Some(1000)));
+            }
+            state.live.opened.push((Instant::now(), bearer));
+            let changed = Arc::clone(&state.live.changed);
+            let stream = futures::stream::unfold(events, |mut events| async move {
+                let event = events.recv().await?;
+                Some((event, events))
+            });
+            (changed, stream)
+        };
+        let (changed, stream) = changed;
+        changed.notify_waiters();
+        let server = self.clone();
+        Ok(LiveAnswer::Open(LiveSocket::new(stream, move || {
+            Box::pin(async move { server.state().live.closes += 1 })
+        })))
     }
 }
 

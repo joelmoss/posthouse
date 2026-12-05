@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::transport::{Method, Request, Response, Streamed, Transport};
+use super::transport::{LiveAnswer, LiveSocket, Method, Request, Response, Streamed, Transport};
 use crate::engine::{LONGEST_RETRY, TokenStore};
 
 /// How long before its access token expires a pair is refreshed.
@@ -198,6 +198,33 @@ impl Api {
         read(&self.send(request).await?)
     }
 
+    /// Opens the live connection, or nothing if the transport has none. A
+    /// refusal is a [`Failure`], as a request's would be.
+    async fn live(&self, request: Request) -> Result<Option<LiveSocket>, Failure> {
+        let answer = self
+            .transport
+            .live(request)
+            .await
+            .map_err(|e| Failure::Offline(e.0))?;
+        match answer {
+            LiveAnswer::Open(socket) => Ok(Some(socket)),
+            LiveAnswer::Unavailable => Ok(None),
+            LiveAnswer::Refused(response) if response.status >= 400 => {
+                let failure = Failure::from_response(&response);
+                tracing::debug!(
+                    status = response.status,
+                    ?failure,
+                    "live connection refused"
+                );
+                Err(failure)
+            }
+            LiveAnswer::Refused(response) => Err(Failure::Bug(format!(
+                "the live connection answered status {}",
+                response.status
+            ))),
+        }
+    }
+
     async fn refresh(&self, refresh_token: String) -> Result<TokenPair, Failure> {
         let mut request = self.post("/v1/auth/refresh", &Refresh { refresh_token })?;
         request.timeout = Some(REFRESH_TIMEOUT);
@@ -340,6 +367,31 @@ impl Session {
             }
             answer => answer,
         }
+    }
+
+    /// The access token to send, refreshed first if it is about to expire.
+    pub(crate) async fn fresh_token(&self) -> Result<String, Failure> {
+        let (token, expires) = self.current();
+        if Instant::now() + REFRESH_MARGIN >= expires {
+            self.refresh(&token).await?;
+            return Ok(self.current().0);
+        }
+        Ok(token)
+    }
+
+    /// Refreshes the pair after the server refused the access token
+    /// `stale`, unless it has been replaced already. It goes through the one
+    /// refresh every caller shares.
+    pub(crate) async fn refresh_after(&self, stale: &str) -> Result<(), Failure> {
+        self.refresh(stale).await
+    }
+
+    /// Opens the live connection with this access token, or nothing if the
+    /// transport has none. It doesn't refresh: a refusal comes back as
+    /// `Unauthorized`.
+    pub(crate) async fn live(&self, token: &str) -> Result<Option<LiveSocket>, Failure> {
+        let request = self.api.request(Method::Get, "/v1/live".into());
+        self.api.live(signed(request, token)).await
     }
 
     async fn get<T: DeserializeOwned>(
