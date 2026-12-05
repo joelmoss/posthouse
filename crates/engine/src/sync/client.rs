@@ -14,9 +14,8 @@ use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::LONGEST_WAIT;
 use super::transport::{Method, Request, Response, Transport};
-use crate::engine::TokenStore;
+use crate::engine::{LONGEST_RETRY, TokenStore};
 
 /// How long before its access token expires a pair is refreshed.
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
@@ -80,12 +79,12 @@ impl Failure {
     fn from_response(response: &Response) -> Failure {
         let problem: Option<Problem> = serde_json::from_slice(&response.body).ok();
         let name = problem.as_ref().and_then(|p| p.name());
-        // Never longer than the longest backoff, so a huge value can't
-        // stall sync or overflow a clock.
+        // Followed as given, as section 10 says, but never past a day, so a
+        // huge value can't stall sync for good or overflow a clock.
         let retry_after = response
             .header("retry-after")
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .map(|seconds| Duration::from_secs(seconds).min(LONGEST_WAIT));
+            .map(|seconds| Duration::from_secs(seconds).min(LONGEST_RETRY));
         match (response.status, name) {
             (401, Some("device-revoked")) => Failure::Revoked,
             (401, Some("sign-in-failed")) => Failure::SignInFailed,

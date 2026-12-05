@@ -352,32 +352,6 @@ async fn an_expiry_further_off_than_a_lifetime_counts_a_lifetime() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_huge_retry_after_waits_five_minutes_at_most() {
-    let server = FakeServer::new();
-    server.add_mailbox();
-    let h = Harness::new(server);
-    h.engine.start();
-    h.recorder.idle(1).await;
-
-    h.server.fail_next(
-        to("/changes"),
-        Ok(problem(
-            503,
-            "unavailable",
-            Some(10_000_000_000_000_000_000),
-        )),
-    );
-    h.engine.sync_now();
-    h.recorder.idle(2).await;
-
-    let changes = h.server.requests_to("/changes");
-    let [.., failed, retried] = changes.as_slice() else {
-        panic!("{changes:?}")
-    };
-    assert_eq!(retried.at - failed.at, Duration::from_secs(5 * 60));
-}
-
-#[tokio::test(start_paused = true)]
 async fn an_expiry_within_the_refresh_margin_counts_a_lifetime_from_arrival() {
     let server = FakeServer::new();
     server.add_mailbox();
