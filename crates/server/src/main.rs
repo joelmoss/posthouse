@@ -21,13 +21,15 @@
 //! `POSTHOUSE_CLOUDFLARE_ZONE_ID` to publish them, which the local stack
 //! replaces with `POSTHOUSE_DKIM_PUBLISH=log`. Stored mail needs the object
 //! storage's `POSTHOUSE_S3_*` settings (see `Settings::from_env`). Logs go to standard error,
-//! filtered by `RUST_LOG` (default `info`). The server never migrates on its
-//! own when it starts: the deploy runs `migrate` first (docs/adr/0011).
+//! filtered by `RUST_LOG` (default `info`), and their warnings and errors,
+//! and any panic, to Sentry when `SENTRY_DSN` is set (`report`). The server
+//! never migrates on its own when it starts: the deploy runs `migrate` first
+//! (docs/adr/0011).
 
 use posthouse_server::ingest::Ingest;
 use posthouse_server::lmtp::Lmtp;
 use posthouse_server::state::{AppState, Settings};
-use posthouse_server::{audit, cleanup, db, http, jobs, live, socketmap};
+use posthouse_server::{audit, cleanup, db, http, jobs, live, report, socketmap};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -39,17 +41,43 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 const USAGE: &str = "usage: posthouse-server migrate | serve";
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    start_logging();
-    let command = std::env::args().nth(1);
-    let result = match command.as_deref() {
-        Some("migrate") => migrate().await,
-        Some("serve") => serve().await,
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
+fn main() -> ExitCode {
+    let dsn = match std::env::var("SENTRY_DSN")
+        .ok()
+        .map(|dsn| dsn.parse())
+        .transpose()
+    {
+        Ok(dsn) => dsn,
+        Err(error) => {
+            eprintln!("posthouse-server: SENTRY_DSN is not a DSN: {error}");
+            return ExitCode::FAILURE;
         }
+    };
+    // Before the runtime starts, so its threads report to the same client.
+    // Dropped last, which sends what is still queued.
+    let _sentry = sentry::init(report::options(dsn));
+    start_logging();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("posthouse-server: couldn't start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let command = std::env::args().nth(1);
+    let result = runtime.block_on(async {
+        match command.as_deref() {
+            Some("migrate") => Some(migrate().await),
+            Some("serve") => Some(serve().await),
+            _ => None,
+        }
+    });
+    let Some(result) = result else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -63,7 +91,8 @@ async fn main() -> ExitCode {
 /// Logs to standard error what `RUST_LOG` asks for, or `info`, but never
 /// the DNS resolver's own logs: they name each query, and a blocklist query
 /// carries Spamhaus's key. That is a filter of its own, so no `RUST_LOG`
-/// directive, however specific, can turn them back on.
+/// directive, however specific, can turn them back on. Warnings and errors
+/// go to Sentry too, without the resolver's.
 fn start_logging() {
     let asked = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let not_resolver = filter_fn(|metadata| !metadata.target().starts_with("hickory"));
@@ -74,6 +103,7 @@ fn start_logging() {
                 .with_writer(std::io::stderr)
                 .with_filter(not_resolver),
         )
+        .with(report::layer())
         .init();
 }
 

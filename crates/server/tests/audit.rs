@@ -23,6 +23,10 @@ use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 const EXEMPT: &[(&str, &str)] = &[
     ("_sqlx_migrations", "sqlx's record of the migrations run"),
     ("audit_entries", "the trail itself"),
+    (
+        "heartbeats",
+        "the server's own bookkeeping, rewritten every minute",
+    ),
     ("auth_challenges", "short-lived: half of a passkey ceremony"),
     (
         "access_tokens",

@@ -1,0 +1,73 @@
+//! What reaches Sentry from the server's logs. In a test binary of its own:
+//! each test sets a subscriber for its own thread, and tracing can decide
+//! that no one wants a log line if another test on a thread with no
+//! subscriber reaches it at the same moment.
+
+use posthouse_server::report;
+use tracing_subscriber::layer::SubscriberExt;
+use uuid::Uuid;
+
+/// The events Sentry would get while `log` runs, through the server's own
+/// options and layer, as JSON.
+fn reported(log: impl FnOnce()) -> Vec<String> {
+    let mut options = report::options(None);
+    // The test transport needs a DSN to send anything.
+    options.dsn = Some("https://public@sentry.invalid/1".parse().unwrap());
+    let events = sentry::test::with_captured_events_options(
+        || {
+            let subscriber = tracing_subscriber::registry().with(report::layer());
+            tracing::subscriber::with_default(subscriber, log);
+        },
+        options,
+    );
+    events
+        .iter()
+        .map(|event| serde_json::to_string(event).unwrap())
+        .collect()
+}
+
+#[test]
+fn an_error_arrives_redacted_with_only_allow_listed_fields() {
+    let mailbox_id = Uuid::now_v7();
+    let token = format!("phr_{}", "x".repeat(43));
+
+    let events = reported(|| {
+        tracing::error!(
+            %mailbox_id,
+            kind = "domain-check",
+            address = "unlisted-field",
+            details = "unlisted-field",
+            error = format!("refused joel@example.com\nDETAIL:  Key (name)=(joel) exists, {token}"),
+            "couldn't deliver to joel@example.com"
+        );
+    });
+
+    let [event] = events.as_slice() else {
+        panic!("expected one event, got {events:?}");
+    };
+    assert!(event.contains(&mailbox_id.to_string()), "{event}");
+    assert!(event.contains("domain-check"), "{event}");
+    assert!(event.contains("couldn't deliver to [address]"), "{event}");
+    assert!(event.contains("refused [address]"), "{event}");
+    for kept_out in ["joel@example.com", "unlisted-field", "(joel)", &token] {
+        assert!(!event.contains(kept_out), "{kept_out} in {event}");
+    }
+}
+
+#[test]
+fn warnings_are_reported_but_not_info() {
+    let events = reported(|| {
+        tracing::info!("all is well");
+        tracing::warn!("a domain dropped back a stage");
+    });
+
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].contains("a domain dropped back a stage"));
+}
+
+#[test]
+fn without_a_dsn_nothing_is_sent() {
+    let guard = sentry::init(report::options(None));
+
+    assert!(!guard.is_enabled());
+}

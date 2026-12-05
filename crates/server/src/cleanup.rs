@@ -11,6 +11,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::audit::{self, Actor, Event, Via};
+use crate::heartbeat;
 use crate::state::AppState;
 
 /// How long deletion markers are kept (docs/specs/sync-protocol.md, section 4).
@@ -127,7 +128,9 @@ async fn clean_device(db: &PgPool, device_id: Uuid) -> sqlx::Result<()> {
     tx.commit().await
 }
 
-/// Runs the clean-up every hour, for as long as the server runs.
+/// Runs the clean-up every hour, for as long as the server runs, recording
+/// its heartbeat after each run, whether it worked or not: a failure is
+/// logged as an error, and the heartbeat says only that it still runs.
 pub async fn every_hour(state: AppState) {
     let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
     loop {
@@ -141,5 +144,8 @@ pub async fn every_hour(state: AppState) {
             tracing::error!("clean-up failed: {error}");
         }
         state.limiter.prune();
+        if let Err(error) = heartbeat::beat(&state.db, heartbeat::CLEAN_UP).await {
+            tracing::warn!(%error, "couldn't record the clean-up's heartbeat");
+        }
     }
 }

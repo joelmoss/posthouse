@@ -517,16 +517,16 @@ pub async fn apply(
             tracing::warn!(
                 %domain_id,
                 domain = domain.name,
-                from = current.as_str(),
-                to = stage.as_str(),
+                from_stage = current.as_str(),
+                to_stage = stage.as_str(),
                 "a domain dropped back a stage"
             );
         } else {
             tracing::info!(
                 %domain_id,
                 domain = domain.name,
-                from = current.as_str(),
-                to = stage.as_str(),
+                from_stage = current.as_str(),
+                to_stage = stage.as_str(),
                 "a domain moved up a stage"
             );
         }
