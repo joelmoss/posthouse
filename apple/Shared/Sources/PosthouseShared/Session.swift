@@ -68,7 +68,10 @@ public final class Session {
     @ObservationIgnored private let openEngine: OpenEngine
     /// Watches the network while the engine runs.
     @ObservationIgnored private var network: NWPathMonitor?
-    @ObservationIgnored private var networkWasUp: Bool?
+    /// Whether the monitor has said how the network is yet.
+    @ObservationIgnored private var networkSeen = false
+    /// The interfaces the network last used, or nil while it is down.
+    @ObservationIgnored private var networkInterfaces: [String]?
 
     public init(
         settings: Settings,
@@ -196,20 +199,24 @@ public final class Session {
         }
     }
 
-    /// When the network comes back, the engine syncs at once, rather than
-    /// after its backoff, which can be up to 5 minutes.
+    /// When the network comes back, or moves, as from Wi-Fi to Ethernet,
+    /// the engine syncs and reconnects at once, rather than after its
+    /// backoff, which can be up to 5 minutes.
     private func watchNetwork(for engine: Engine) {
         network?.cancel()
-        networkWasUp = nil
+        networkSeen = false
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            let isUp = path.status == .satisfied
+            let interfaces: [String]? =
+                path.status == .satisfied ? path.availableInterfaces.map(\.name) : nil
             Task { @MainActor in
                 guard let self, self.engine === engine else { return }
-                if isUp && self.networkWasUp == false {
+                // The first update only says how the network is at the start.
+                if self.networkSeen, let interfaces, interfaces != self.networkInterfaces {
                     engine.networkChanged()
                 }
-                self.networkWasUp = isUp
+                self.networkSeen = true
+                self.networkInterfaces = interfaces
             }
         }
         monitor.start(queue: DispatchQueue(label: "email.posthouse.network"))

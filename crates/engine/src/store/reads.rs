@@ -73,6 +73,27 @@ impl Store {
         })
     }
 
+    /// Where the Thread is among the View's rows, counting from 0, or `None`
+    /// when the View doesn't hold it. It counts the rows `rows` lists before
+    /// it, through the View's index.
+    pub fn thread_index(&self, view: View, thread_id: Uuid) -> Result<Option<u32>> {
+        self.readers.read(|conn| {
+            let index = conn
+                .prepare_cached(
+                    "SELECT (SELECT count(*) FROM view_threads o
+                             WHERE o.mailbox_id = v.mailbox_id AND o.label_id = v.label_id
+                               AND (o.sorted_at, o.thread_id) > (v.sorted_at, v.thread_id))
+                     FROM view_threads v
+                     WHERE v.mailbox_id = ?1 AND v.label_id = ?2 AND v.thread_id = ?3",
+                )?
+                .query_row(params![view.mailbox_id, view.label_id, thread_id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(index)
+        })
+    }
+
     /// Up to `limit` of the View's Threads, newest first, skipping the first
     /// `offset`.
     pub fn rows(&self, view: View, offset: u32, limit: u32) -> Result<Vec<Row>> {

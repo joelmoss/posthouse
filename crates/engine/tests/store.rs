@@ -246,6 +246,25 @@ fn rows_page_newest_first() {
 }
 
 #[test]
+fn a_threads_index_is_where_rows_list_it() {
+    let f = fixture();
+    // Two share a time, so the order between them comes from their IDs.
+    let times = ["2026-12-01", "2026-12-02", "2026-12-02", "2026-12-03"];
+    let threads: Vec<Uuid> = times.iter().map(|_| Uuid::now_v7()).collect();
+    for (thread, day) in threads.iter().zip(times) {
+        f.apply(&message(*thread, 1, &format!("{day}T09:00:00Z"), &[INBOX]));
+    }
+
+    let rows = f.rows(INBOX);
+    for (index, row) in rows.iter().enumerate() {
+        let found = f.store.thread_index(f.view(INBOX), row.thread_id).unwrap();
+        assert_eq!(found, Some(index as u32));
+    }
+    let elsewhere = f.store.thread_index(f.view(WORK), threads[0]).unwrap();
+    assert_eq!(elsewhere, None);
+}
+
+#[test]
 fn row_lists_everyone_in_the_thread_once() {
     let f = fixture();
     let thread = Uuid::now_v7();

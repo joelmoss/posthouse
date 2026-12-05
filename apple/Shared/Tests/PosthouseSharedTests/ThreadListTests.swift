@@ -39,6 +39,51 @@ import Testing
 }
 
 @MainActor
+@Test func theRowsInViewHoldStillWhenAReplyLiftsTheTopOne() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let rows = (0..<8).map { _ in aRow() }
+    engine.inboxRows = rows
+    let list = ThreadList(session: session)
+    // Rows 4 to 7 are in view.
+    let visible = rows[4...].map(\.threadId)
+
+    // A reply lifts row 4 to the top, and new mail arrives above it.
+    let new = aRow()
+    engine.inboxRows = [new, rows[4]] + rows[0..<4] + rows[5...]
+    list.reload()
+
+    // The other three each moved down by one, the new mail.
+    #expect(list.shift(of: visible, from: 4) == 1)
+    #expect(list.shift(of: [rows[0].threadId], from: 0) == 2)
+    #expect(list.shift(of: [UUID()], from: 0) == nil)
+}
+
+@MainActor
+@Test func theListFollowsAnInboxLabelThatIsReplaced() throws {
+    let (session, engine, _) = try aSignedInSession()
+    engine.inboxRows = [aRow()]
+    let list = ThreadList(session: session)
+
+    engine.inboxLabel = MailLabel(id: UUID(), version: 2, name: "Inbox", role: .inbox)
+    list.reload()
+
+    #expect(list.view == engine.inbox)
+    #expect(list.count == 1)
+}
+
+@MainActor
+@Test func aSessionWithNoMailboxStopsGettingMailOnceSynced() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    engine.hasMailbox = false
+    let list = ThreadList(session: session)
+    #expect(list.isGettingMail)
+
+    events.yield(.status(.idle))
+    await waitUntil { !list.isGettingMail }
+    #expect(list.count == 0)
+}
+
+@MainActor
 @Test func theListSaysItIsGettingMailUntilTheFirstSyncIsDone() async throws {
     let (session, engine, events) = try aSignedInSession()
     engine.firstSyncDone = false

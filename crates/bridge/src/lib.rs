@@ -156,6 +156,16 @@ impl Engine {
         Ok(self.store()?.row_count(view.into())?)
     }
 
+    /// Where the Thread is among the View's rows, counting from 0, or `None`
+    /// when the View doesn't hold it.
+    pub fn thread_index(
+        &self,
+        view: MailView,
+        thread_id: Uuid,
+    ) -> Result<Option<u32>, EngineError> {
+        Ok(self.store()?.thread_index(view.into(), thread_id)?)
+    }
+
     /// Up to `limit` of the View's Threads, newest first, skipping the first
     /// `offset`.
     pub fn rows(&self, view: MailView, offset: u32, limit: u32) -> Result<Vec<Row>, EngineError> {

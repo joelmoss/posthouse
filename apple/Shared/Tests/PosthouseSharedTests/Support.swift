@@ -120,16 +120,18 @@ final class FakeEngine: Engine, @unchecked Sendable {
 
     // MARK: Mail
 
-    /// One Mailbox, with an Inbox whose Threads are `inboxRows`.
+    /// One Mailbox, unless `hasMailbox` is false, with an Inbox whose
+    /// Threads are `inboxRows`.
     let mailbox = Mailbox(
         id: UUID(), workspaceId: UUID(), primaryAddress: "joel@example.com", version: 1)
-    let inboxLabel = MailLabel(id: UUID(), version: 1, name: "Inbox", role: .inbox)
+    var hasMailbox = true
+    var inboxLabel = MailLabel(id: UUID(), version: 1, name: "Inbox", role: .inbox)
     var inbox: MailView { MailView(mailboxId: mailbox.id, labelId: inboxLabel.id) }
     var firstSyncDone = true
     var inboxRows: [Row] = []
 
     override func mailboxes() throws -> [Mailbox] {
-        [mailbox]
+        hasMailbox ? [mailbox] : []
     }
 
     override func firstSyncDone(mailboxId: Uuid) throws -> Bool {
@@ -142,6 +144,11 @@ final class FakeEngine: Engine, @unchecked Sendable {
 
     override func rowCount(view: MailView) throws -> UInt32 {
         view == inbox ? UInt32(inboxRows.count) : 0
+    }
+
+    override func threadIndex(view: MailView, threadId: Uuid) throws -> UInt32? {
+        guard view == inbox else { return nil }
+        return inboxRows.firstIndex { $0.threadId == threadId }.map(UInt32.init)
     }
 
     override func rows(view: MailView, offset: UInt32, limit: UInt32) throws -> [Row] {

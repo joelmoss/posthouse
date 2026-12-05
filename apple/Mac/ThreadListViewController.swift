@@ -12,12 +12,13 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     private let scrollView = NSScrollView()
     private let gettingMail = GettingMailView()
     private let noMail = NSTextField(labelWithString: "No Mail")
-    /// The Thread at the top of the visible rows, and how far it is scrolled
-    /// past, so a reload can keep it there. Nil while scrolled to the top,
-    /// where new mail should show.
-    private var anchor: (threadID: Uuid, index: Int, offset: CGFloat)?
+    /// The Threads in view, so a reload can keep them there. Nil while
+    /// scrolled to the top, where new mail should show.
+    private var anchor: ScrollAnchor?
     /// Selection changes made by a reload, not the person.
     private var isRestoring = false
+    private var dayObserver: (any NSObjectProtocol)?
+    private var hasAppeared = false
 
     init(session: Session) {
         list = ThreadList(session: session)
@@ -74,12 +75,29 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         NotificationCenter.default.addObserver(
             self, selector: #selector(scrolled(_:)), name: NSView.boundsDidChangeNotification,
             object: scrollView.contentView)
-        // "Today" moves on at midnight, so the dates are written again.
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(dayChanged(_:)), name: .NSCalendarDayChanged, object: nil)
+        // "Today" moves on at midnight, so the dates are written again. The
+        // notification can come on any thread, so it is heard on the main one.
+        dayObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dayChanged() }
+        }
 
         list.onReload = { [weak self] in self?.listReloaded() }
         listReloaded()
+    }
+
+    isolated deinit {
+        if let dayObserver { NotificationCenter.default.removeObserver(dayObserver) }
+    }
+
+    /// The list takes the keyboard when the window first shows, so `j`, `k`
+    /// and the arrows work at once.
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        guard !hasAppeared else { return }
+        hasAppeared = true
+        view.window?.makeFirstResponder(tableView)
     }
 
     // MARK: - Reloading
@@ -95,9 +113,11 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         } else {
             tableView.deselectAll(nil)
         }
-        if let anchor, let index = list.index(of: anchor.threadID, near: anchor.index) {
+        // The Threads in view move together by the rows added or removed
+        // above them, so the list scrolls by as much and they hold still.
+        if let anchor, let shift = list.shift(of: anchor.threadIDs, from: anchor.firstIndex) {
             let clip = scrollView.contentView
-            let y = tableView.rect(ofRow: index).minY + anchor.offset
+            let y = tableView.rect(ofRow: anchor.firstIndex + shift).minY + anchor.offset
             clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
             scrollView.reflectScrolledClipView(clip)
         }
@@ -112,7 +132,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         noteAnchor()
     }
 
-    @objc private func dayChanged(_ notification: Notification) {
+    private func dayChanged() {
         let visible = tableView.rows(in: tableView.visibleRect)
         guard visible.length > 0 else { return }
         tableView.reloadData(
@@ -122,15 +142,23 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
 
     private func noteAnchor() {
         let clip = scrollView.contentView
-        let top = clip.bounds.minY + clip.contentInsets.top
-        let index = tableView.row(at: NSPoint(x: 0, y: top))
-        guard clip.bounds.minY > -clip.contentInsets.top + 1, index >= 0,
-            let row = list.row(at: index)
-        else {
+        let visible = tableView.rows(in: clip.bounds)
+        guard clip.bounds.minY > -clip.contentInsets.top + 1, visible.length > 0 else {
             anchor = nil
             return
         }
-        anchor = (row.threadId, index, clip.bounds.minY - tableView.rect(ofRow: index).minY)
+        let first = visible.location
+        // Rows in order from the top one, up to any whose page came back
+        // short, since `shift` counts each from `firstIndex`.
+        var threadIDs: [Uuid] = []
+        for index in first..<NSMaxRange(visible) {
+            guard let row = list.row(at: index) else { break }
+            threadIDs.append(row.threadId)
+        }
+        anchor = ScrollAnchor(
+            threadIDs: threadIDs,
+            firstIndex: first,
+            offset: clip.bounds.minY - tableView.rect(ofRow: first).minY)
     }
 
     // MARK: - Table
@@ -154,7 +182,21 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         guard !isRestoring else { return }
         let row = tableView.selectedRow
         list.select(index: row >= 0 ? row : nil)
+        // A row whose page came back short can't be selected.
+        if row >= 0 && list.selectedIndex == nil {
+            isRestoring = true
+            tableView.deselectAll(nil)
+            isRestoring = false
+        }
     }
+}
+
+/// The Threads in view, from the top one down, and how far the top one is
+/// scrolled past.
+struct ScrollAnchor {
+    var threadIDs: [Uuid]
+    var firstIndex: Int
+    var offset: CGFloat
 }
 
 /// The table, with `j` and `k` moving down and up as the arrow keys do.
