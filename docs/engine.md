@@ -696,6 +696,16 @@ for await event in events {
 }
 ```
 
+`Session` in `PosthouseShared` does steps 1 to 4 and 6 for both apps, after
+`Auth` has signed in. At launch `restore()` reads the pair and opens the
+engine, or leaves the app signed out. `signIn(with:)` keeps a new pair,
+then opens the engine. It saves each refreshed pair, reporting a failed
+save as an error. On `signedOut` it deletes the pair and returns to
+sign-in, with a line saying why when the Device was revoked. The app shows
+its `state` and `status`, and reads through its `engine`. The shared
+`SignInView` is the sign-in screen: a passkey first, then a Sign-in
+address and password.
+
 ### The token Keychain
 
 `TokenKeychain` in `PosthouseShared` keeps the token pair as one Keychain

@@ -1,15 +1,22 @@
 import AppKit
+import Observation
 import PosthouseShared
+import SystemConfiguration
+import os
 
-/// The Mac app's entry point. An empty window for now: the mail list, reader
-/// and sign-in arrive once the engine and the sync protocol exist.
+/// The Mac app's entry point. It shows sign-in while signed out and the main
+/// window while signed in, as the session's state says.
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var window: NSWindow?
-    #if DEBUG
-    private var passkeyProbe: PasskeyProbe?
-    #endif
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    private let session: Session
+    private var signInWindow: SignInWindowController?
+    private var mainWindow: MainWindowController?
+    private var shownState: Session.State?
+
+    /// Where the app's own errors and the engine's warnings go, until
+    /// Sentry (#74).
+    nonisolated private static let logger = Logger(subsystem: "email.posthouse.mac", category: "app")
 
     static func main() {
         let app = NSApplication.shared
@@ -19,25 +26,157 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         app.run()
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 720),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
+    override init() {
+        session = Session(
+            settings: Session.Settings(
+                dataDirectory: Self.engineDirectory,
+                serverURL: Self.serverURL,
+                app: Self.appVersion
+            ),
+            keychain: TokenKeychain(accessGroup: Posthouse.keychainAccessGroup),
+            report: { level, message in Self.report(level, message) }
         )
-        window.title = Posthouse.name
-        window.setFrameAutosaveName("Main")
-        window.center()
-        #if DEBUG
-        passkeyProbe = PasskeyProbe(window: window)
-        #endif
-        window.makeKeyAndOrderFront(nil)
-        self.window = window
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.mainMenu = MainMenu.make()
+        session.restore()
+        showWindowForState()
         NSApp.activate()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    /// Stops the engine's loop and live connection before quitting, so no
+    /// request is cut off halfway.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let engine = session.engine else { return .terminateNow }
+        Task {
+            await engine.stop()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    // MARK: - Windows
+
+    /// Shows the window for the session's state, then watches for it to
+    /// change.
+    private func showWindowForState() {
+        let state = withObservationTracking {
+            session.state
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.showWindowForState() }
+        }
+        guard state != shownState else { return }
+        shownState = state
+
+        switch state {
+        case .signedIn:
+            let main = MainWindowController(session: session)
+            mainWindow = main
+            main.showWindow(nil)
+            signInWindow?.close()
+            signInWindow = nil
+        case .signedOut:
+            // A new screen each time, so no address or password is left over.
+            if signInWindow == nil {
+                let signIn = SignInWindowController(session: session, device: Self.device)
+                signInWindow = signIn
+                signIn.showWindow(nil)
+            }
+            mainWindow?.close()
+            mainWindow = nil
+        }
+    }
+
+    // MARK: - Signing out
+
+    @objc func signOut(_ sender: Any?) {
+        guard let window = mainWindow?.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Sign out of Posthouse on this Mac?"
+        alert.informativeText =
+            "The mail Posthouse keeps on this Mac is deleted. Your mail stays on the server, "
+            + "and signing in again downloads it."
+        alert.addButton(withTitle: "Sign Out")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            Task { @MainActor in await self?.confirmSignOut() }
+        }
+    }
+
+    private func confirmSignOut() async {
+        do {
+            try await session.signOut()
+        } catch {
+            guard let window = mainWindow?.window else { return }
+            let alert = NSAlert()
+            if case EngineError.Offline = error {
+                alert.messageText = "Posthouse couldn’t sign out"
+                alert.informativeText =
+                    "The server can’t be reached. Try again once this Mac is online."
+            } else {
+                alert.messageText = "Posthouse couldn’t sign out"
+                alert.informativeText = "Something went wrong. Try again."
+            }
+            await alert.beginSheetModal(for: window)
+        }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(signOut(_:)) {
+            return session.state == .signedIn
+        }
+        return true
+    }
+
+    // MARK: - Facts about this app and Mac
+
+    /// The container's `Application Support/Engine`: the app is sandboxed, so
+    /// Application Support is inside its container.
+    private static var engineDirectory: URL {
+        URL.applicationSupportDirectory.appending(path: "Engine", directoryHint: .isDirectory)
+    }
+
+    private static var serverURL: String {
+        #if DEBUG
+            "https://posthouse.localhost"
+        #else
+            "https://posthouse.email"
+        #endif
+    }
+
+    private static var appVersion: AppVersion {
+        let info = Bundle.main.infoDictionary ?? [:]
+        return AppVersion(
+            platform: .mac,
+            version: info["CFBundleShortVersionString"] as? String ?? "0.0.0",
+            build: info["CFBundleVersion"] as? String ?? "0"
+        )
+    }
+
+    /// Named after the Mac's name in Sharing settings, which, unlike
+    /// `Host.current()`, never waits on DNS.
+    private static var device: NewDevice {
+        let name = SCDynamicStoreCopyComputerName(nil, nil) as String? ?? "Mac"
+        return NewDevice(name: name, platform: .mac)
+    }
+
+    nonisolated private static func report(_ level: LogLevel, _ message: String) {
+        switch level {
+        case .error:
+            logger.error("\(message, privacy: .public)")
+        case .warn:
+            logger.warning("\(message, privacy: .public)")
+        case .info:
+            logger.info("\(message, privacy: .public)")
+        case .debug, .trace:
+            logger.debug("\(message, privacy: .public)")
+        }
     }
 }

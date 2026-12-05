@@ -1,0 +1,184 @@
+import Foundation
+import Observation
+
+/// Whether the app is signed in, and the engine it runs while it is.
+///
+/// It keeps the token pair in the Keychain, opens and starts the engine with
+/// it, and returns to sign-in when the engine signs out. The app shows
+/// `state` and `status`, and reports what `report` gets.
+@MainActor
+@Observable
+public final class Session {
+    /// What the engine needs besides the tokens.
+    public struct Settings: Sendable {
+        /// The engine's own directory, deleted on sign-out.
+        public var dataDirectory: URL
+        /// Such as `https://posthouse.email`.
+        public var serverURL: String
+        public var app: AppVersion
+
+        public init(dataDirectory: URL, serverURL: String, app: AppVersion) {
+            self.dataDirectory = dataDirectory
+            self.serverURL = serverURL
+            self.app = app
+        }
+    }
+
+    public enum State: Equatable, Sendable {
+        /// Show sign-in, with a line saying why when there is one.
+        case signedOut(SignedOutNotice?)
+        case signedIn
+    }
+
+    /// Opens an engine, as `Engine.open` does. Tests open a fake.
+    public typealias OpenEngine = @Sendable (
+        EngineConfig,
+        TokenPair,
+        @escaping @Sendable (TokenPair) throws -> Void,
+        @escaping @Sendable (LogLevel, String) -> Void
+    ) throws -> (Engine, AsyncStream<EngineEvent>)
+
+    public private(set) var state: State = .signedOut(nil)
+    public private(set) var status: SyncStatus = .idle
+    /// The running engine, while signed in.
+    public private(set) var engine: Engine?
+
+    @ObservationIgnored public let settings: Settings
+    @ObservationIgnored private let keychain: TokenKeychain
+    @ObservationIgnored let report: @Sendable (LogLevel, String) -> Void
+    @ObservationIgnored private let openEngine: OpenEngine
+
+    public init(
+        settings: Settings,
+        keychain: TokenKeychain,
+        report: @escaping @Sendable (LogLevel, String) -> Void,
+        open: @escaping OpenEngine = { config, tokens, saveTokens, log in
+            try Engine.open(config: config, tokens: tokens, saveTokens: saveTokens, log: log)
+        }
+    ) {
+        self.settings = settings
+        self.keychain = keychain
+        self.report = report
+        self.openEngine = open
+    }
+
+    /// At launch: opens the engine with the saved pair, or shows sign-in
+    /// when there is none.
+    public func restore() {
+        let tokens: TokenPair?
+        do {
+            tokens = try keychain.read()
+        } catch {
+            report(.error, String(describing: error))
+            state = .signedOut(.keychainFailed)
+            return
+        }
+        guard let tokens else {
+            state = .signedOut(nil)
+            return
+        }
+        open(with: tokens)
+    }
+
+    /// After `Auth` signs in: keeps the pair, then opens the engine with it.
+    /// Throws when the Keychain won't keep it, after reporting that, and
+    /// stays signed out: without the pair the next launch couldn't sign in.
+    public func signIn(with tokens: TokenPair) throws(TokenKeychainError) {
+        do {
+            try keychain.save(tokens)
+        } catch {
+            report(.error, String(describing: error))
+            throw error
+        }
+        open(with: tokens)
+    }
+
+    /// Signs this Device out. The engine deletes its data, then its
+    /// `signedOut` event returns the app to sign-in and deletes the tokens.
+    /// Throws `Offline` when the server can't be reached, keeping everything,
+    /// so the person can try again.
+    public func signOut() async throws {
+        guard let engine else { return }
+        do {
+            try await engine.signOut()
+        } catch let error as EngineError {
+            if case .Bug = error {
+                report(.error, "couldn't sign out: \(error)")
+            }
+            throw error
+        }
+    }
+
+    private func open(with tokens: TokenPair) {
+        let config = EngineConfig(
+            dataDir: settings.dataDirectory.path,
+            serverUrl: settings.serverURL,
+            app: settings.app
+        )
+        // Each refreshed pair is kept before the engine uses it. A save the
+        // Keychain refuses is an error, not only the engine's warning: with
+        // this class it means something is misconfigured (ADR 0023).
+        let saveTokens: @Sendable (TokenPair) throws -> Void = {
+            [keychain, report] pair in
+            do {
+                try keychain.save(pair)
+            } catch {
+                report(.error, String(describing: error))
+                throw error
+            }
+        }
+        do {
+            let (engine, events) = try openEngine(config, tokens, saveTokens, report)
+            self.engine = engine
+            listen(to: events, from: engine)
+            engine.start()
+            state = .signedIn
+        } catch {
+            report(.error, "couldn't open the engine: \(error)")
+            state = .signedOut(.engineFailed)
+        }
+    }
+
+    /// Hears the engine until it signs out. The loop holds the engine, so it
+    /// ends there, letting the engine go as `signedOut` requires. An event
+    /// from an engine that is no longer the session's is ignored.
+    private func listen(to events: AsyncStream<EngineEvent>, from engine: Engine) {
+        Task { [weak self] in
+            for await event in events {
+                guard let self, self.engine === engine else { return }
+                self.handle(event)
+                if case .signedOut = event { return }
+            }
+        }
+    }
+
+    private func handle(_ event: EngineEvent) {
+        switch event {
+        case .viewsChanged:
+            break
+        case .status(let status):
+            self.status = status
+        case .signedOut(let reason):
+            // The engine has deleted its data. The tokens go too, so the
+            // next launch shows sign-in.
+            do {
+                try keychain.delete()
+            } catch {
+                report(.error, String(describing: error))
+            }
+            engine = nil
+            status = .idle
+            state = .signedOut(reason == .deviceRevoked ? .deviceRevoked : nil)
+        }
+    }
+}
+
+/// Why the app is back at sign-in, for the one line it shows there.
+public enum SignedOutNotice: Equatable, Sendable {
+    /// The website revoked this Device, or its sign-in ran out.
+    case deviceRevoked
+    /// The Keychain couldn't read or keep the sign-in.
+    case keychainFailed
+    /// The engine couldn't open its data.
+    case engineFailed
+}
