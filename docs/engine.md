@@ -135,7 +135,8 @@ The sync client keeps the store up to date with the server, as the
 - `passkey_finish(assertion, device)` answers that challenge, and
   `sign_in_password(address, password, device)` signs in with a password.
   Each returns a token pair, which the app keeps in the Keychain.
-- A wrong password or passkey, or too many tries, fails with `SignedOut`.
+- A wrong password or passkey fails with `SignedOut`, as does a password
+  sign-in refused for too many tries.
 
 ### Opening the engine
 

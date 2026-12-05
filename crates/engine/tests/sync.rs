@@ -619,3 +619,46 @@ async fn a_sync_over_fixture_mail_logs_no_subjects_addresses_or_tokens() {
         assert!(!line.contains("pha_") && !line.contains("phr_"), "{line}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_mailbox_not_found_fetches_me_again() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    assert_eq!(h.server.requests_to("/v1/me").len(), 1);
+
+    h.server
+        .fail_next(to("/changes"), Ok(problem(404, "not-found", None)));
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    assert_eq!(h.server.requests_to("/v1/me").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sign_out_with_no_answer_fails_offline_and_keeps_everything() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server.fail_next(
+        to("/auth/sign-out"),
+        Err(posthouse_engine::sync::transport::TransportError(
+            "no route".into(),
+        )),
+    );
+
+    assert_eq!(h.engine.sign_out().await, Err(EngineError::Offline));
+    assert!(h.data_dir().join("store.sqlite").exists());
+    assert!(h.engine.store().is_ok());
+    assert!(
+        !h.recorder
+            .heard()
+            .iter()
+            .any(|heard| matches!(heard, Heard::SignedOut(_)))
+    );
+}
