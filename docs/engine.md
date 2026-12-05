@@ -154,8 +154,8 @@ engine.start();
 
 - `EngineConfig` names the engine's data directory, the server's URL and
   the app's version.
-- The store is `store.sqlite` in that directory. Bodies will go in its
-  `bodies/` folder.
+- The store is `store.sqlite` in that directory. Bodies go in its
+  `bodies/` folder (see [Bodies](#bodies)).
 - The engine runs on its own tokio runtime, shared by every engine and
   `Auth`.
 - Its calls that wait, such as `sign_out()` and `stop()`, are `async`. They
@@ -225,7 +225,7 @@ tests use.
   Label and Message wins, whatever its version, since rows from a first
   sync that stopped, or from before a server restore, can't be trusted. The
   last page also removes every Message and Label the listing didn't return.
-  It deletes nothing outside the store, so bodies stay on disk.
+  Bodies no Message refers to any more are deleted once the pass ends.
 - **Changes** since the synced version, page by page. The new version is
   saved with the last page, so a sync stopped part-way starts again from the
   old version.
@@ -310,6 +310,78 @@ The tests in `crates/engine/tests/sync.rs` and `tests/snapshot.rs` run the engin
 types. They run on tokio's paused clock, with no jitter, so a wait of 30
 seconds is exactly 30 seconds. `Engine::open_with` takes these seams: the
 transport, the runtime, the jitter and the log level.
+
+## Bodies
+
+A Message's body is its raw message, downloaded once and cached on the
+device by content hash. The code is `crates/engine/src/bodies.rs` and
+`crates/engine/src/store/bodies.rs`.
+
+**Calling it.**
+
+- `body(message_id, allow_remote)` returns a `Body`: the sanitiser's `html`
+  and `has_remote_content`. It downloads the raw message first if it isn't
+  cached, parses it with `mime`, and sanitises its HTML part, or its text if
+  it has no HTML.
+- `part(message_id, part)` returns a `Part`: one MIME part, such as `1.2`,
+  decoded, with its `content_type` and `charset`. It is the engine's side of
+  the web view's `posthouse-part:` scheme. It reads only the raw message of
+  the Message named, so a URL can't reach another Message's parts.
+- Both fail with `NotFound` for an unknown Message or part, and with
+  `Offline` when the raw message isn't cached and the server can't be
+  reached. A cached body needs no network.
+- A Message ID names one Message. The store keys Messages by Mailbox and
+  ID, so if two Mailboxes held the same ID, the first by Mailbox ID is used.
+
+**`content_ids`.** `mime::body(raw)` gives the body and a map from each
+part's Content-ID, in lower case without angle brackets, to its part
+number. The engine passes that map to the sanitiser as `content_ids`, so
+`cid:` images become `posthouse-part:` URLs that `part()` serves.
+
+**Files.**
+
+- Raw messages are files in `<data_dir>/bodies/`, each named by its
+  SHA-256 in hex. The store's `bodies` table lists the hashes whose files
+  are complete.
+- A download writes `<hash>.part`, hashing as it writes, and renames it to
+  `<hash>` only once the hash matches. Bytes that don't match are deleted,
+  and `body()` fails with `Bug`; the next call downloads again. A cut-off
+  download never looks complete.
+- A download cut off keeps its `.part` file. The next one asks for the rest
+  with `Range` and `If-Range`, and appends a `206`. A `200` starts again.
+- Two calls for the same hash share one download. It runs as its own task,
+  so it finishes even if its callers stop waiting.
+- A file the store lists but which is missing is downloaded again.
+- Downloads may take 10 minutes, not the usual 60 seconds; a longer one is
+  cut off and resumes.
+
+**Prefetch.**
+
+- After each pass in which every Mailbox synced, the engine queues the
+  bodies not yet cached of Messages received in the last 30 days, in
+  Mailboxes whose first sync has finished, newest first.
+- It downloads them two at a time.
+- `body()` jumps the queue: its download starts at once, without waiting
+  for one of the two slots, and its Message leaves the queue.
+- Prefetch pauses while the loop backs off, and when one of its own
+  downloads gets no answer or a busy server. It goes on after the next pass
+  that syncs every Mailbox.
+- A body the server doesn't have, or whose bytes don't match, isn't
+  prefetched again until the engine is opened again. `body()` still tries.
+- `stop()` empties the queue. Dropping the engine or signing out stops
+  prefetch, and downloads on their way keep nothing.
+
+**Deleting.** After each pass in which every Mailbox synced, files no
+Message in the store refers to are deleted. That covers a Resync, a
+Mailbox's removal and a deletion. The first such pass after opening also
+checks every file in the folder, for those a crash or an older store left.
+The `.part` file of a download on its way is never deleted, and that of a
+Message still in the store is kept to resume. Sign-out deletes the whole
+data directory.
+
+**Testing.** `crates/engine/tests/bodies.rs` runs against `FakeServer`,
+which serves raw messages with `Range`, can serve bytes that don't match,
+hold a download, cut one off, or go offline.
 
 ## The sanitiser
 
