@@ -629,6 +629,50 @@ supports macOS 26 and later.
 - **Accessibility.** It comes from the native controls. A VoiceOver
   read-through by a person is still pending.
 
+### The Mac app in M1
+
+M1's app reads mail and changes nothing on the server: Actions and composing
+arrive in M2.
+
+- **Sandboxed** from the start, with only the outgoing network allowed, so
+  the store never has to move into a container later. The engine's data is
+  in the container's `Application Support/Engine`.
+- **One window, three panes** in an `NSSplitViewController`: a sidebar of
+  each Mailbox with its Labels, the Thread list, and the reader. Pane sizes
+  and the sidebar's collapsed state are remembered.
+- **A Thread list row** shows its people without the Mailbox's primary
+  address ("me" if no one else is left), a count when the Thread has more
+  than one Message, the subject, the snippet in grey, and the date: the time
+  today, otherwise the weekday or date. Unread rows are bold, with a blue
+  dot.
+- **The reader** gives each Message a native header and, once it is opened,
+  its own `WKWebView`, since the sanitiser makes one page per body. The
+  newest Message is open; earlier ones are one line each until clicked.
+- **Remote images** stay hidden behind a bar whose "Load images" allows them
+  for that open only. Every link goes to the default browser; the web view
+  never navigates, and `mailto:` does nothing until M2.
+- **Keys:** `j`/`k` and the arrows move, Return or Space opens, Tab moves
+  between panes, `⌘R` syncs now.
+- **The sidebar** heads each Mailbox with its primary address ("Mailbox"
+  without one), then lists its System labels in a fixed order (Inbox, Sent,
+  Drafts, Junk, Trash) and its Labels A–Z, with no counts.
+- **Empty Views** say "Getting your mail…" until first sync is done, then
+  "No mail in Junk" and so on.
+- **Live changes** keep the selection on the same Thread and hold the
+  scroll position. A Thread that leaves the View stays in the reader until
+  another is picked.
+- **Dark mode** applies everywhere but mail bodies, which keep a white page.
+- **Sync status** sits at the foot of the sidebar, never as an alert. A
+  revoked Device returns to the sign-in screen with a line saying why.
+- **Signing out** is in the Posthouse menu and asks first.
+- **The Device** is named after the Mac's name, with platform `mac`.
+- **Sentry:** the app has its own project, with the DSN in its Info.plist and
+  releases named `mac@<version>+<build>`. The engine's errors are events and
+  its warnings breadcrumbs, which never carry mail content.
+- **Tests** cover the app's own logic (row formatting, sidebar order, keeping
+  the selection) and one test per point where it uses the engine. Apple CI
+  builds the app. VoiceOver and Japanese input are checked by hand.
+
 ## iOS app
 
 The iPhone app has its own screens on the same shared Swift package and Rust

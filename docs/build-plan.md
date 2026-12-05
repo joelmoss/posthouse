@@ -326,14 +326,29 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    - **The Swift bridge.** UniFFI exports, a build script that makes the
      XCFramework for macOS on Apple silicon (iOS joins in M4), a thin wrapper
      in `apple/Shared`, one Swift test, and CI on a macOS runner.
-9. **The Mac app.** A new app, with the spike as reference: sign in with the
-   same passkey (it works across the website and app through the
-   posthouse.email domain), the message list in an NSTableView, the message in
-   a web view, and new mail appearing live. Its Sentry reports carry crashes
-   and handled errors only, redacted as the server's are: no screenshots, no
-   view hierarchy, no breadcrumbs with text from the screen or URLs with
-   query strings, and no user context beyond the User ID. The SDK sends
-   several of these by default, so each is turned off.
+9. **The Mac app.** A new app, with the spike as reference, signed with
+   Posthouse's Apple Developer team. It signs in with the same passkey (it
+   works across the website and app through the posthouse.email domain), or
+   with a password. A sidebar lists each Mailbox with its Labels, the Thread
+   list is an NSTableView, the reader shows a Thread's Messages in a web view,
+   and new mail appears live. Opening a Message doesn't mark it Read: that is
+   an Action, which waits for M2. Step 9 is done when all this works against
+   the local stack, including mail sent with `bin/send-mail` arriving live
+   and the network going off and back; the milestone's checks below need
+   step 10. Its pull requests, in order:
+   - **Signing and passkeys.** The app is signed with the team, and proves
+     that a passkey for `posthouse.localhost` works from the app, through
+     `webcredentials:posthouse.localhost?mode=developer` and Caddy's local
+     certificate. If it can't, local work signs in with a password.
+   - **Sign-in and the engine.** The sign-in screens, opening and starting
+     the engine, and signing out.
+   - **The sidebar and the Thread list.**
+   - **The reader.** The web view and its `posthouse-part:` scheme.
+   - **Sentry.** Its reports carry crashes and handled errors only, redacted
+     as the server's are: no screenshots, no view hierarchy, no breadcrumbs
+     with text from the screen or URLs with query strings, and no user
+     context beyond the User ID. The SDK sends several of these by default,
+     so each is turned off.
 10. **Production.** The new server set up by Ansible, the first deploy, database
     archiving and alerts in place (see
     [Servers and running it](#servers-and-running-it)). Postgres is created with
