@@ -1,6 +1,7 @@
 //! The engine logs through `tracing`. Each engine has its own subscriber,
-//! which passes events at or above its level to the app's `Logger`, except
-//! tungstenite's, which never pass.
+//! which passes events at or above its level to the app's `Logger`. Other
+//! crates' events pass only as warnings and errors, unless the crate is
+//! listed in [`LISTED_CRATES`]; tungstenite's never pass.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -57,14 +58,32 @@ pub(crate) fn dispatch(logger: Arc<dyn Logger>, level: LogLevel) -> Dispatch {
     Dispatch::new(tracing_subscriber::registry().with(layer))
 }
 
+/// The crates whose debug and trace events reach the `Logger` too: the
+/// engine and the network, TLS and database crates, whose detail explains a
+/// failing sync. Another crate's may carry mail content or tokens, such as
+/// html5ever's trace of the HTML it parses, so it passes only as warnings
+/// and errors. Check what a crate logs before listing it.
+const LISTED_CRATES: [&str; 7] = [
+    "posthouse_engine",
+    "reqwest",
+    "hyper",
+    "hyper_util",
+    "h2",
+    "rustls",
+    "rusqlite",
+];
+
 /// The crates whose events never reach the `Logger`: tungstenite's
 /// handshake trace holds the `Authorization` header, so the access token.
 const HIDDEN_CRATES: [&str; 2] = ["tungstenite", "tokio_tungstenite"];
 
-/// Whether an event from `target`, a module path, is from a hidden crate.
-fn hidden(target: &str) -> bool {
+/// Whether an event from `target`, a module path, at `level` reaches the
+/// `Logger`, given that `level` is at or above the `Logger`'s.
+fn passes(target: &str, level: tracing::Level) -> bool {
     let krate = target.split("::").next().unwrap_or(target);
-    HIDDEN_CRATES.contains(&krate)
+    // More verbose levels are greater.
+    !HIDDEN_CRATES.contains(&krate)
+        && (level <= tracing::Level::WARN || LISTED_CRATES.contains(&krate))
 }
 
 struct ToLogger {
@@ -84,7 +103,7 @@ impl<S: Subscriber> Layer<S> for ToLogger {
         // A `log` record bridged to `tracing` has the target `log`, and its
         // own in the `log.target` field.
         let target = line.target.as_deref().unwrap_or(event.metadata().target());
-        if hidden(target) {
+        if !passes(target, level) {
             return;
         }
         self.logger.log(LogLevel::from_tracing(level), line.text);
@@ -153,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn other_crates_debug_and_trace_events_reach_the_logger() {
+    fn the_listed_crates_debug_and_trace_events_reach_the_logger() {
         let logs = logged(|| {
             tracing::debug!(target: "hyper_util::client", "connecting");
             log::trace!(target: "rustls::client::hs", "sending ClientHello");
@@ -181,9 +200,33 @@ mod tests {
     }
 
     #[test]
-    fn a_crate_whose_name_starts_like_tungstenites_still_logs() {
-        let logs = logged(|| log::debug!(target: "tungstenite_extra", "kept"));
+    fn other_crates_pass_only_warnings_and_errors() {
+        let logs = logged(|| {
+            log::trace!(target: "html5ever::tokenizer", "got characters \"Lunch\"");
+            tracing::debug!(target: "ammonia", "cleaning");
+            log::warn!(target: "html5ever::tree_builder", "unexpected token");
+            tracing::error!(target: "ammonia", "failed");
+        });
 
-        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!(
+            logs,
+            [
+                "Warn unexpected token log.target=html5ever::tree_builder",
+                "Error failed",
+            ]
+        );
+    }
+
+    #[test]
+    fn crates_are_matched_by_their_whole_name() {
+        let logs = logged(|| {
+            log::debug!(target: "rustls_pemfile", "a crate not listed");
+            log::warn!(target: "tungstenite_extra", "a crate not hidden");
+        });
+
+        assert_eq!(
+            logs,
+            ["Warn a crate not hidden log.target=tungstenite_extra"]
+        );
     }
 }
