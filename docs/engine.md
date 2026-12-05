@@ -180,11 +180,12 @@ tests use.
   working.
 - **A save that fails returns `TokenSaveError`**, such as while the
   Keychain is locked. The engine still uses the new pair, because the
-  server has already taken the old refresh token. It logs a warning with
+  server has already taken the old refresh token. It logs one warning with
   the error's reason, which must not hold the tokens, and offers the pair
-  again before each request it sends, and every 30 seconds while it runs.
-  A refresh in the meantime replaces the unsaved pair, and the newer pair is
-  the one saved. If the app quits before a save works, its next launch
+  again before each request it sends, every 30 seconds while it runs, and
+  once more when it stops. A refresh in the meantime replaces the unsaved
+  pair, and the newer pair is the one saved. Saves happen one at a time,
+  so an older pair never lands after a newer one. If the app quits before a save works, its next launch
   sends a used refresh token and the server revokes the Device (#57).
 - **A few minutes early.** Before each request, the engine refreshes if the
   access token expires within five minutes.
@@ -610,6 +611,7 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
   `rows(view, offset, limit)` and `thread(mailbox_id, thread_id)`, the
   Thread's Messages. The app reads through `Engine`, with no store object.
 - `TokenStore`, `Observer` and `EngineLogger`, as traits the app implements.
+  `TokenStore.save` throws a `TokenSaveError` when it can't keep a pair.
 - Records for the token pair, Mailboxes, Labels (`MailLabel`), Views
   (`MailView`), rows, Messages, bodies and parts, and enums for the status,
   the sign-out reason and `EngineError`.

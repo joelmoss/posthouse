@@ -819,3 +819,55 @@ async fn an_idle_engine_tries_an_unsaved_pair_again_within_a_minute() {
     // Nothing else made the engine try: it sent no request.
     assert_eq!(h.server.requests().len(), requests);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_body_download_saves_an_unsaved_pair_first() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let inbox = server.label(mailbox, LabelRole::Inbox);
+    // Too old for prefetch to fetch it first.
+    let message = server.deliver_raw(
+        mailbox,
+        b"From: ann@example.org\r\nSubject: Hi\r\n\r\nSee you Thursday\r\n",
+        std::time::SystemTime::now() - Duration::from_secs(40 * 86400),
+        &[inbox],
+    );
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.server.expire_access_tokens();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    let from = h.server.events.lock().unwrap().len();
+    h.engine.body(message.id, false).await.unwrap();
+
+    let events = h.server.events.lock().unwrap()[from..].to_vec();
+    assert_eq!(saves(&h, from), ["saved pha_2"], "{events:#?}");
+    let saved = events.iter().position(|e| e == "saved pha_2").unwrap();
+    let download = events.iter().position(|e| e.contains("/raw/")).unwrap();
+    assert!(saved < download, "{events:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_tries_an_unsaved_pair_one_last_time() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.server.expire_access_tokens();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    let from = h.server.events.lock().unwrap().len();
+    h.engine.stop().await;
+
+    assert_eq!(saves(&h, from), ["saved pha_2"]);
+}
