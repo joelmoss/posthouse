@@ -615,8 +615,11 @@ impl Core {
 
     /// Wakes the loop to sync `wanted` too.
     fn want(&self, wanted: Wanted) {
-        lock(&self.wanted).merge(wanted);
-        self.wakes.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut held = lock(&self.wanted);
+            held.merge(wanted);
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
         self.wake.notify_one();
     }
 
@@ -634,7 +637,15 @@ impl Core {
         }
         let mut attempt: u32 = 0;
         while !stop.is_set() {
-            let work = std::mem::take(&mut *lock(&self.wanted));
+            // The work and the wakes that asked for it, read together: a
+            // wake adds its work and counts itself under the same lock.
+            let (work, seen) = {
+                let mut wanted = lock(&self.wanted);
+                (
+                    std::mem::take(&mut *wanted),
+                    self.wakes.load(Ordering::SeqCst),
+                )
+            };
             if work.is_empty() {
                 // A wake whose work an earlier pass did.
                 tokio::select! {
@@ -643,8 +654,6 @@ impl Core {
                 }
                 continue;
             }
-            // Wakes up to here asked for the work just taken.
-            let seen = self.wakes.load(Ordering::SeqCst);
             let outcome = if work.revoked {
                 Err(Failure::Revoked)
             } else {
@@ -782,8 +791,8 @@ impl Core {
 
     /// Fetches `/v1/me`, keeps each Mailbox it lists, and removes any it
     /// doesn't. Returns the Mailboxes the store is behind on: a server
-    /// version above the synced one, or no synced version, as a new Mailbox
-    /// has.
+    /// version other than the synced one, or no synced version, as a new
+    /// Mailbox has.
     async fn sync_me(&self, cx: &Context) -> Result<Vec<Uuid>, Failure> {
         let me = cx.session.me().await?;
         let stored = mailbox::read(&cx.store, |s| s.mailboxes()).await?;
