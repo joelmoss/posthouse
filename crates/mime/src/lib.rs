@@ -3,7 +3,7 @@
 //! Plain library, no I/O, shared by the engine and the server. The rules it
 //! follows are in docs/receiving-mail.md.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use mail_parser::{DateTime, Encoding, MessageParser, MessagePart, MessageRef, PartKind};
 pub use posthouse_protocol::{Attachment, Person};
@@ -125,6 +125,70 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
         attachment_spans: attachment_spans(&root),
         subject,
     }
+}
+
+/// What a message shows as its body, and the parts its HTML can refer to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageBody {
+    pub text: BodyText,
+    /// Each part with a Content-ID, by that Content-ID in lower case without
+    /// angle brackets, mapped to its IMAP part number, as [`decode_part`]
+    /// takes it. Parts of a message forwarded inside it aren't included.
+    pub content_ids: BTreeMap<String, String>,
+}
+
+/// A message's body, decoded from its charset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyText {
+    /// The HTML parts of its HTML body, in order.
+    Html(String),
+    /// The text parts of its text body, in order, when it has no HTML.
+    Text(String),
+}
+
+impl Default for BodyText {
+    fn default() -> BodyText {
+        BodyText::Text(String::new())
+    }
+}
+
+/// The body a message shows: its HTML if it has any, else its text. It
+/// never fails: bytes that aren't a message give an empty text body.
+pub fn body(raw: &[u8]) -> MessageBody {
+    let Some(message) = MessageParser::new().parse(raw) else {
+        return MessageBody::default();
+    };
+    let root = message.root();
+    let joined = |parts: Vec<MessagePart<'_>>| {
+        parts
+            .iter()
+            .map(|part| part.text().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let html: Vec<_> = root
+        .html_body()
+        .filter(|part| matches!(part.kind(), PartKind::Html))
+        .collect();
+    let text = if html.is_empty() {
+        BodyText::Text(joined(
+            root.text_body()
+                .filter(|part| matches!(part.kind(), PartKind::Text))
+                .collect(),
+        ))
+    } else {
+        BodyText::Html(joined(html))
+    };
+    let content_ids = leaf_parts(&root)
+        .into_iter()
+        .filter_map(|(number, part)| {
+            let id = part.content_id()?.trim();
+            let id = id.strip_prefix('<').unwrap_or(id);
+            let id = id.strip_suffix('>').unwrap_or(id);
+            (!id.is_empty()).then(|| (id.to_lowercase(), number))
+        })
+        .collect();
+    MessageBody { text, content_ids }
 }
 
 /// The key a reply's subject is compared against, to tell whether it
