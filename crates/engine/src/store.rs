@@ -5,6 +5,7 @@
 //! through a pool of read-only connections, and with SQLite in WAL mode they
 //! never wait on a write.
 
+mod bodies;
 mod reads;
 mod writes;
 
@@ -20,11 +21,15 @@ use posthouse_protocol::{LabelRole, Person};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use uuid::Uuid;
 
+pub use bodies::BodySource;
 pub use writes::Writes;
 
 /// The migrations, in order. A store's `user_version` is how many of them it
 /// has run.
-const MIGRATIONS: &[&str] = &[include_str!("store/migrations/0001_store.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("store/migrations/0001_store.sql"),
+    include_str!("store/migrations/0002_bodies.sql"),
+];
 
 /// How many read-only connections the pool keeps.
 const READERS: usize = 4;

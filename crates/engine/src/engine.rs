@@ -14,6 +14,7 @@ use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
+use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::store::{Store, View};
 use crate::sync::client::{Api, Failure, Session};
@@ -21,7 +22,7 @@ use crate::sync::mailbox::{self, Context};
 use crate::sync::transport::{ReqwestTransport, Transport};
 use crate::sync::{AppVersion, backoff};
 
-/// The folder, inside the data directory, that bodies will be kept in.
+/// The folder, inside the data directory, that bodies are kept in.
 pub const BODIES_DIR: &str = "bodies";
 
 /// The store's file, inside the data directory.
@@ -197,13 +198,22 @@ impl Engine {
         logger: Arc<dyn Logger>,
         seams: Seams,
     ) -> Result<Engine, EngineError> {
-        std::fs::create_dir_all(&config.data_dir).map_err(EngineError::bug)?;
+        std::fs::create_dir_all(config.data_dir.join(BODIES_DIR)).map_err(EngineError::bug)?;
         let store = Store::open(config.data_dir.join(STORE_FILE)).map_err(EngineError::bug)?;
         let api = Api::new(seams.transport, &config.app);
         let dropped = Arc::new(AtomicBool::new(false));
+        let session = Arc::new(Session::new(api, tokens, token_store));
+        let dispatch = log::dispatch(logger, seams.log_level);
+        let bodies = Arc::new(Bodies::new(
+            config.data_dir.join(BODIES_DIR),
+            Arc::clone(&session),
+            seams.runtime.clone(),
+            dispatch.clone(),
+        ));
         Ok(Engine {
             core: Arc::new(Core {
-                session: Arc::new(Session::new(api, tokens, token_store)),
+                session,
+                bodies,
                 store: Mutex::new(Some(Arc::new(store))),
                 data_dir: config.data_dir,
                 observer: Arc::new(Guarded {
@@ -213,7 +223,7 @@ impl Engine {
                 dropped,
                 jitter: seams.jitter,
                 handle: seams.runtime,
-                dispatch: log::dispatch(logger, seams.log_level),
+                dispatch,
                 wake: Notify::new(),
                 me_wanted: AtomicBool::new(true),
                 signed_out: AtomicBool::new(false),
@@ -308,6 +318,31 @@ impl Engine {
     pub fn store(&self) -> Result<Arc<Store>, EngineError> {
         self.core.store().ok_or(EngineError::SignedOut)
     }
+
+    /// The Message's body, sanitised for the web view, with remote content
+    /// allowed for this open if `allow_remote`. Its raw message is
+    /// downloaded first if it isn't cached (docs/engine.md, "Bodies").
+    pub async fn body(&self, message_id: Uuid, allow_remote: bool) -> Result<Body, EngineError> {
+        let core = Arc::clone(&self.core);
+        self.core
+            .on_runtime(async move {
+                let store = core.store().ok_or(EngineError::SignedOut)?;
+                core.bodies.body(&store, message_id, allow_remote).await
+            })
+            .await
+    }
+
+    /// One part of the Message, such as `1.2`, for the web view's
+    /// `posthouse-part:` scheme. Only parts of the Message named are served.
+    pub async fn part(&self, message_id: Uuid, part: String) -> Result<Part, EngineError> {
+        let core = Arc::clone(&self.core);
+        self.core
+            .on_runtime(async move {
+                let store = core.store().ok_or(EngineError::SignedOut)?;
+                core.bodies.part(&store, message_id, part).await
+            })
+            .await
+    }
 }
 
 impl Drop for Engine {
@@ -316,6 +351,7 @@ impl Drop for Engine {
     /// now use the data directory.
     fn drop(&mut self) {
         self.core.dropped.store(true, Ordering::SeqCst);
+        self.core.bodies.halt();
         if let Some(run) = lock(&self.core.run).as_ref() {
             run.stop.set();
         }
@@ -413,6 +449,7 @@ impl Stop {
 
 struct Core {
     session: Arc<Session>,
+    bodies: Arc<Bodies>,
     /// `None` once signed out.
     store: Mutex<Option<Arc<Store>>>,
     data_dir: PathBuf,
@@ -440,6 +477,18 @@ struct Core {
 impl Core {
     fn store(&self) -> Option<Arc<Store>> {
         lock(&self.store).clone()
+    }
+
+    /// Runs `task` on the engine's runtime, logging to its subscriber,
+    /// whatever calls it.
+    async fn on_runtime<T: Send + 'static>(
+        &self,
+        task: impl Future<Output = Result<T, EngineError>> + Send + 'static,
+    ) -> Result<T, EngineError> {
+        self.handle
+            .spawn(task.with_subscriber(self.dispatch.clone()))
+            .await
+            .unwrap_or_else(|_| Err(EngineError::bug("the engine's task failed")))
     }
 
     /// Signed out, or signed out on the server with the data directory
@@ -553,6 +602,7 @@ impl Core {
                     };
                     attempt = attempt.saturating_add(1);
                     tracing::warn!(?failure, wait_secs = wait.as_secs(), "sync failed; waiting");
+                    self.bodies.pause();
                     let status = match failure {
                         Failure::Offline(_) | Failure::Busy { .. } => SyncStatus::Offline {
                             retry_at: time_after(wait),
@@ -571,6 +621,7 @@ impl Core {
                 () = sleep(wait) => {}
             }
         }
+        self.bodies.stop_prefetch();
     }
 
     /// `/v1/me` if wanted, then every Mailbox at once. Returns the failure
@@ -605,6 +656,9 @@ impl Core {
                 Err(held) => worse(held, failure),
                 Ok(()) => failure,
             });
+        }
+        if worst.is_ok() {
+            self.bodies.synced(&cx.store).await;
         }
         worst
     }
@@ -658,6 +712,7 @@ impl Core {
             return Ok(());
         }
         let reason = *lock(&self.cleanup).get_or_insert(reason);
+        self.bodies.halt();
         if let Some(run) = lock(&self.run).as_ref() {
             run.stop.set();
         }

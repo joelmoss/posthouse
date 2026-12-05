@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use posthouse_engine::sync::transport::{
-    BoxFuture, Method, Request, Response, Transport, TransportError,
+    BoxFuture, Method, Request, Response, Streamed, Transport, TransportError,
 };
 use posthouse_protocol::{
     Changes, Deleted, DeletedKind, Flag, Label, LabelRole, Labels, MailboxSummary, Me, Message,
@@ -36,6 +36,8 @@ pub struct Seen {
     pub bearer: Option<String>,
     /// The request's own timeout, if it has one.
     pub timeout: Option<Duration>,
+    /// Its `Range` header, if it has one.
+    pub range: Option<String>,
     pub at: Instant,
 }
 
@@ -72,6 +74,11 @@ struct Scripted {
     answer: Result<Response, TransportError>,
 }
 
+struct Cut {
+    matches: Box<dyn Fn(&Request) -> bool + Send>,
+    after: usize,
+}
+
 struct Gate {
     matches: Box<dyn Fn(&Request) -> bool + Send>,
     arrived: Option<oneshot::Sender<()>>,
@@ -91,6 +98,11 @@ struct State {
     barrier: Option<(usize, Arc<Barrier>)>,
     seen: Vec<Seen>,
     clock: u32,
+    /// Raw messages, by the hash they are served under.
+    raws: BTreeMap<String, Vec<u8>>,
+    cuts: Vec<Cut>,
+    /// Every request goes unanswered.
+    offline: bool,
 }
 
 #[derive(Clone)]
@@ -114,6 +126,9 @@ impl FakeServer {
                 barrier: None,
                 seen: Vec::new(),
                 clock: 0,
+                raws: BTreeMap::new(),
+                cuts: Vec::new(),
+                offline: false,
             })),
             events: Arc::new(Mutex::new(Vec::new())),
         }
@@ -222,6 +237,51 @@ impl FakeServer {
         };
         mailbox.messages.push(message.clone());
         message
+    }
+
+    /// New mail whose raw message is `raw`, received at `received_at`.
+    pub fn deliver_raw(
+        &self,
+        mailbox: Uuid,
+        raw: &[u8],
+        received_at: SystemTime,
+        labels: &[Uuid],
+    ) -> Message {
+        let hash = sha256(raw);
+        let message = self.deliver(mailbox, "Raw", "ann@example.org", labels);
+        let received_at = humantime::format_rfc3339_seconds(received_at).to_string();
+        let mut state = self.state();
+        state.raws.insert(hash.clone(), raw.to_vec());
+        let stored = state
+            .mailboxes
+            .get_mut(&mailbox)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|m| m.id == message.id)
+            .unwrap();
+        stored.raw = hash;
+        stored.size = raw.len() as i64;
+        stored.received_at = received_at;
+        stored.clone()
+    }
+
+    /// Serves `raw` under `hash`, whether or not it matches.
+    pub fn serve_raw(&self, hash: &str, raw: &[u8]) {
+        self.state().raws.insert(hash.to_owned(), raw.to_vec());
+    }
+
+    /// Every request from now on goes unanswered, or answered again.
+    pub fn set_offline(&self, offline: bool) {
+        self.state().offline = offline;
+    }
+
+    /// Cuts the next matching download off after `after` bytes of its body.
+    pub fn cut_next(&self, matches: impl Fn(&Request) -> bool + Send + 'static, after: usize) {
+        self.state().cuts.push(Cut {
+            matches: Box::new(matches),
+            after,
+        });
     }
 
     /// Changes a Message at a new version.
@@ -333,6 +393,15 @@ impl FakeServer {
     }
 }
 
+/// A hash as the sync API writes it.
+pub fn sha256(raw: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(raw)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// A request to this path.
 pub fn to(suffix: &'static str) -> impl Fn(&Request) -> bool + Send + 'static {
     move |request: &Request| request.path.ends_with(suffix)
@@ -385,6 +454,37 @@ fn issue(state: &mut State) -> TokenPair {
 }
 
 impl Transport for FakeServer {
+    /// The answer in chunks of up to 64 bytes, cut off where a test asks.
+    fn download(&self, request: Request) -> BoxFuture<Result<Streamed, TransportError>> {
+        let cut = {
+            let mut state = self.state();
+            state
+                .cuts
+                .iter()
+                .position(|c| (c.matches)(&request))
+                .map(|i| state.cuts.remove(i).after)
+        };
+        let answer = self.send(request);
+        Box::pin(async move {
+            let response = answer.await?;
+            let mut body = response.body;
+            let cut_off = cut.is_some_and(|after| after < body.len());
+            if let Some(after) = cut {
+                body.truncate(after);
+            }
+            let mut chunks: Vec<Result<Vec<u8>, TransportError>> =
+                body.chunks(64).map(|c| Ok(c.to_vec())).collect();
+            if cut_off {
+                chunks.push(Err(TransportError("cut off".into())));
+            }
+            Ok(Streamed {
+                status: response.status,
+                headers: response.headers,
+                body: Box::pin(futures::stream::iter(chunks)),
+            })
+        })
+    }
+
     fn send(&self, request: Request) -> BoxFuture<Result<Response, TransportError>> {
         let server = self.clone();
         Box::pin(async move {
@@ -406,6 +506,7 @@ impl Transport for FakeServer {
                     app: request.header("posthouse-app").map(str::to_owned),
                     bearer: bearer.clone(),
                     timeout: request.timeout,
+                    range: request.header("range").map(str::to_owned),
                     at: Instant::now(),
                 });
                 let gate = state
@@ -436,6 +537,9 @@ impl Transport for FakeServer {
             // Let other requests in before answering, as a network would.
             tokio::task::yield_now().await;
             let mut state = server.state();
+            if state.offline {
+                return Err(TransportError("offline".into()));
+            }
             if let Some(i) = state.scripted.iter().position(|s| (s.matches)(&request)) {
                 return state.scripted.remove(i).answer;
             }
@@ -554,7 +658,53 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                 _ => problem(404, "not-found", None),
             }
         }
+        (Method::Get, ["v1", "mailboxes", id, "raw", hash]) => {
+            let held = id
+                .parse::<Uuid>()
+                .ok()
+                .and_then(|id| state.mailboxes.get(&id))
+                .is_some_and(|m| m.messages.iter().any(|m| m.raw == *hash));
+            match state.raws.get(*hash) {
+                Some(raw) if held => raw_answer(raw, hash, request),
+                _ => problem(404, "not-found", None),
+            }
+        }
         _ => problem(404, "not-found", None),
+    }
+}
+
+/// A raw message, whole or from the byte a `Range` asks for, as the
+/// server's handler answers.
+fn raw_answer(raw: &[u8], hash: &str, request: &Request) -> Response {
+    let tag = format!("\"{hash}\"");
+    let from = request
+        .header("range")
+        .filter(|_| request.header("if-range").is_none_or(|t| t == tag))
+        .and_then(|r| r.strip_prefix("bytes="))
+        .and_then(|r| r.strip_suffix('-'))
+        .and_then(|from| from.parse::<usize>().ok());
+    let mut headers = vec![
+        ("content-type".to_owned(), "message/rfc822".to_owned()),
+        ("etag".to_owned(), tag),
+    ];
+    match from {
+        Some(from) if from >= raw.len() => problem(416, "range-not-satisfiable", None),
+        Some(from) => {
+            headers.push((
+                "content-range".into(),
+                format!("bytes {from}-{}/{}", raw.len() - 1, raw.len()),
+            ));
+            Response {
+                status: 206,
+                headers,
+                body: raw[from..].to_vec(),
+            }
+        }
+        None => Response {
+            status: 200,
+            headers,
+            body: raw.to_vec(),
+        },
     }
 }
 

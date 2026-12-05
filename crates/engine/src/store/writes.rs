@@ -18,7 +18,7 @@ use super::{Error, Result, View, role_name};
 ///
 /// [`Store::write`]: super::Store::write
 pub struct Writes<'a> {
-    tx: &'a Transaction<'a>,
+    pub(super) tx: &'a Transaction<'a>,
     /// The (Mailbox, Thread) pairs to work out again before committing.
     touched: RefCell<BTreeSet<(Uuid, Uuid)>>,
     /// The Views the write changed.

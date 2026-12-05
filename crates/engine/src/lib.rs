@@ -2,6 +2,7 @@
 //! exported to the apps through UniFFI.
 
 pub mod auth;
+pub mod bodies;
 pub mod engine;
 pub mod log;
 pub mod sanitise;

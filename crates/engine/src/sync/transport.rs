@@ -6,8 +6,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use futures::Stream;
+
 /// A future a transport returns.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// A download's body, a chunk at a time. An error cuts it off.
+pub type BodyStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, TransportError>> + Send + 'static>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -73,9 +78,51 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
 #[error("no answer: {0}")]
 pub struct TransportError(pub String);
 
+/// An answer whose body comes a chunk at a time, so a download that is cut
+/// off keeps what it got.
+pub struct Streamed {
+    pub status: u16,
+    /// Names in lower case.
+    pub headers: Vec<(String, String)>,
+    pub body: BodyStream,
+}
+
+impl Streamed {
+    /// The value of a header, by its name in any case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find_header(&self.headers, name)
+    }
+
+    /// The whole body, as a [`Response`].
+    pub async fn collect(self) -> Result<Response, TransportError> {
+        use futures::TryStreamExt;
+        let body = self.body.try_concat().await?;
+        Ok(Response {
+            status: self.status,
+            headers: self.headers,
+            body,
+        })
+    }
+}
+
 /// Sends requests to the server.
 pub trait Transport: Send + Sync + 'static {
     fn send(&self, request: Request) -> BoxFuture<Result<Response, TransportError>>;
+
+    /// Sends a request whose answer may be large, such as a raw message,
+    /// and gives its body as it comes. By default, the whole answer comes
+    /// as one chunk.
+    fn download(&self, request: Request) -> BoxFuture<Result<Streamed, TransportError>> {
+        let answer = self.send(request);
+        Box::pin(async move {
+            let response = answer.await?;
+            Ok(Streamed {
+                status: response.status,
+                headers: response.headers,
+                body: Box::pin(futures::stream::iter([Ok(response.body)])),
+            })
+        })
+    }
 }
 
 /// HTTPS through `reqwest`, with rustls and the platform's certificate
@@ -149,6 +196,30 @@ impl ReqwestTransport {
 }
 
 impl Transport for ReqwestTransport {
+    fn download(&self, request: Request) -> BoxFuture<Result<Streamed, TransportError>> {
+        let builder = self.build(request);
+        let failed = |e: reqwest::Error| TransportError(e.without_url().to_string());
+        Box::pin(async move {
+            let response = builder.send().await.map_err(failed)?;
+            let status = response.status().as_u16();
+            let headers = headers(&response);
+            // Ends after the first error, which cuts the body off.
+            let body = futures::stream::unfold(Some(response), move |response| async move {
+                let mut response = response?;
+                match response.chunk().await {
+                    Ok(Some(chunk)) => Some((Ok(chunk.to_vec()), Some(response))),
+                    Ok(None) => None,
+                    Err(e) => Some((Err(failed(e)), None)),
+                }
+            });
+            Ok(Streamed {
+                status,
+                headers,
+                body: Box::pin(body),
+            })
+        })
+    }
+
     fn send(&self, request: Request) -> BoxFuture<Result<Response, TransportError>> {
         let builder = self.build(request);
         // Errors drop the URL: its query can hold a cursor, which is fine,
@@ -157,13 +228,7 @@ impl Transport for ReqwestTransport {
         Box::pin(async move {
             let response = builder.send().await.map_err(failed)?;
             let status = response.status().as_u16();
-            let headers = response
-                .headers()
-                .iter()
-                .filter_map(|(name, value)| {
-                    Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
-                })
-                .collect();
+            let headers = headers(&response);
             let body = response.bytes().await.map_err(failed)?.to_vec();
             Ok(Response {
                 status,
@@ -172,6 +237,18 @@ impl Transport for ReqwestTransport {
             })
         })
     }
+}
+
+/// A response's headers, names in lower case. Values that aren't text are
+/// left out.
+fn headers(response: &reqwest::Response) -> Vec<(String, String)> {
+    response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
