@@ -1,5 +1,6 @@
 //! Body files against a fake server: what a download writes and deletes,
-//! and what `part()` reads (docs/engine.md, "Bodies").
+//! what `part()` reads, and a revoke seen by a download (docs/engine.md,
+//! "Bodies").
 
 mod support;
 
@@ -179,6 +180,24 @@ fn plain(text: &str) -> Vec<u8> {
 /// A `'static` copy of a path, for `to`.
 fn leak(path: String) -> &'static str {
     Box::leak(path.into_boxed_str())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoke_seen_by_a_download_signs_out_with_the_loop_idle() {
+    let h = harness();
+    let message = h.deliver("Hello");
+    h.start().await;
+
+    h.server.revoke();
+    let revoked = h.engine.body(message.id, false).await;
+
+    assert_eq!(revoked, Err(EngineError::SignedOut));
+    assert!(!h.data_dir().exists(), "the data directory is still there");
+    assert_eq!(
+        *h.recorder.signed_out.lock().unwrap(),
+        [SignedOutReason::DeviceRevoked]
+    );
+    assert!(matches!(h.engine.store(), Err(EngineError::SignedOut)));
 }
 
 #[tokio::test(start_paused = true)]

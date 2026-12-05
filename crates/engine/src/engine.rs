@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use futures::future::join_all;
+use futures::future::{FutureExt, join_all};
 use posthouse_protocol::TokenPair;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Notify, watch};
@@ -210,28 +210,38 @@ impl Engine {
             seams.runtime.clone(),
             dispatch.clone(),
         ));
-        Ok(Engine {
-            core: Arc::new(Core {
-                session,
-                bodies,
-                store: Mutex::new(Some(Arc::new(store))),
-                data_dir: config.data_dir,
-                observer: Arc::new(Guarded {
-                    inner: observer,
-                    dropped: Arc::clone(&dropped),
-                }),
-                dropped,
-                jitter: seams.jitter,
-                handle: seams.runtime,
-                dispatch,
-                wake: Notify::new(),
-                me_wanted: AtomicBool::new(true),
-                signed_out: AtomicBool::new(false),
-                cleanup: Mutex::new(None),
-                signing_out: AtomicBool::new(false),
-                run: Mutex::new(None),
+        let core = Arc::new(Core {
+            session,
+            bodies,
+            store: Mutex::new(Some(Arc::new(store))),
+            data_dir: config.data_dir,
+            observer: Arc::new(Guarded {
+                inner: observer,
+                dropped: Arc::clone(&dropped),
             }),
-        })
+            dropped,
+            jitter: seams.jitter,
+            handle: seams.runtime,
+            dispatch,
+            wake: Notify::new(),
+            me_wanted: AtomicBool::new(true),
+            signed_out: AtomicBool::new(false),
+            cleanup: Mutex::new(None),
+            signing_out: AtomicBool::new(false),
+            finishing: Mutex::new(()),
+            run: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&core);
+        core.bodies.on_revoked(Box::new(move || {
+            let core = weak.clone();
+            async move {
+                if let Some(core) = core.upgrade() {
+                    core.revoked().await;
+                }
+            }
+            .boxed()
+        }));
+        Ok(Engine { core })
     }
 
     /// Starts the sync loop: `/v1/me`, then every Mailbox, then waiting to
@@ -473,6 +483,9 @@ struct Core {
     cleanup: Mutex<Option<SignedOutReason>>,
     /// A `sign_out()` is on its way.
     signing_out: AtomicBool,
+    /// Held while `finish_sign_out` runs, which the loop and a download
+    /// may both call.
+    finishing: Mutex<()>,
     run: Mutex<Option<Run>>,
 }
 
@@ -569,19 +582,7 @@ impl Core {
                 }
                 Err(Failure::Stopped) => break,
                 Err(Failure::Revoked) => {
-                    // During `sign_out()`, the revoke is the sign-out's own.
-                    let reason = if self.signing_out.load(Ordering::SeqCst) {
-                        SignedOutReason::SignedOut
-                    } else {
-                        tracing::warn!("device revoked; signing out");
-                        SignedOutReason::DeviceRevoked
-                    };
-                    if let Err(error) = self.finish_sign_out(reason) {
-                        // `sign_out()` tries the cleanup again.
-                        self.observer.status(SyncStatus::Failing {
-                            reason: error.to_string(),
-                        });
-                    }
+                    self.sign_out_revoked();
                     break;
                 }
                 Err(Failure::UpgradeRequired) => {
@@ -704,12 +705,40 @@ impl Core {
         Ok(())
     }
 
+    /// A download found the Device revoked: stops the loop, then signs out
+    /// as the loop does.
+    async fn revoked(&self) {
+        if self.dropped.load(Ordering::SeqCst) || self.signed_out.load(Ordering::SeqCst) {
+            return;
+        }
+        self.stop().await;
+        self.sign_out_revoked();
+    }
+
+    /// Signs out after a `device-revoked`. If the data directory won't
+    /// delete, the status says `Failing`, and `sign_out()` tries again.
+    fn sign_out_revoked(&self) {
+        // During `sign_out()`, the revoke is the sign-out's own.
+        let reason = if self.signing_out.load(Ordering::SeqCst) {
+            SignedOutReason::SignedOut
+        } else {
+            tracing::warn!("device revoked; signing out");
+            SignedOutReason::DeviceRevoked
+        };
+        if let Err(error) = self.finish_sign_out(reason) {
+            self.observer.status(SyncStatus::Failing {
+                reason: error.to_string(),
+            });
+        }
+    }
+
     /// Deletes the data directory, then tells the app, once. If the
     /// directory won't delete, it fails and keeps the reason, so a later
     /// `sign_out()` can try again. The loop is stopped by the caller, or is
     /// the caller. A dropped engine's loop does nothing here: a new engine
     /// may now use the directory.
     fn finish_sign_out(&self, reason: SignedOutReason) -> Result<(), EngineError> {
+        let _finishing = lock(&self.finishing);
         if self.dropped.load(Ordering::SeqCst) || self.signed_out.load(Ordering::SeqCst) {
             return Ok(());
         }

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
@@ -59,6 +59,10 @@ pub struct Part {
 /// A download on its way, which every caller for its hash shares.
 type Download = Shared<BoxFuture<'static, Result<(), Failure>>>;
 
+/// What runs when a download finds the Device revoked: the engine's
+/// sign-out clean-up.
+pub(crate) type OnRevoked = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
 pub(crate) struct Bodies {
     /// `<data_dir>/bodies`.
     dir: PathBuf,
@@ -81,6 +85,8 @@ pub(crate) struct Bodies {
     halted: Arc<AtomicBool>,
     /// The folder has been checked for files no Message refers to.
     swept: AtomicBool,
+    /// Signs out, once a download finds the Device revoked.
+    on_revoked: OnceLock<OnRevoked>,
 }
 
 impl Bodies {
@@ -103,7 +109,13 @@ impl Bodies {
             slots: Arc::new(Semaphore::new(PREFETCH_AT_ONCE)),
             halted: Arc::new(AtomicBool::new(false)),
             swept: AtomicBool::new(false),
+            on_revoked: OnceLock::new(),
         }
+    }
+
+    /// Sets what runs when a download finds the Device revoked.
+    pub(crate) fn on_revoked(&self, on_revoked: OnRevoked) {
+        let _ = self.on_revoked.set(on_revoked);
     }
 
     fn halted(&self) -> bool {
@@ -247,7 +259,8 @@ impl Bodies {
 
     /// Downloads the raw message, or joins its download if one is on its
     /// way. The download runs as its own task, so it finishes even if its
-    /// callers stop waiting. It holds the store only to record the file.
+    /// callers stop waiting. It holds the store only to record the file. A
+    /// revoked Device signs out before the download ends.
     fn download(self: &Arc<Self>, store: &Arc<Store>, source: BodySource) -> Download {
         let mut in_flight = lock(&self.in_flight);
         if let Some(download) = in_flight.get(&source.hash) {
@@ -261,6 +274,11 @@ impl Bodies {
         let task = async move {
             let outcome = bodies.fetch(&store, &source).await;
             lock(&bodies.in_flight).remove(&source.hash);
+            if outcome == Err(Failure::Revoked)
+                && let Some(on_revoked) = bodies.on_revoked.get()
+            {
+                on_revoked().await;
+            }
             outcome
         };
         let task = self
