@@ -28,8 +28,10 @@ public struct TokenKeychain: Sendable {
         self.items = items
     }
 
-    /// The pair, or `nil` only when there is no item. Any other failure
-    /// throws, so a Keychain that can't be read never looks like no tokens.
+    /// The pair, or `nil` when there is none. An item that isn't a pair,
+    /// such as one an older build wrote differently, can never be used, so
+    /// it is removed and gives `nil` too. Any other failure throws, so a
+    /// Keychain that can't be read never looks like no tokens.
     public func read() throws(TokenKeychainError) -> TokenPair? {
         var search = query
         search[kSecReturnData as String] = true
@@ -38,14 +40,17 @@ public struct TokenKeychain: Sendable {
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else { throw .failed(.read, status) }
         guard let data, let stored = try? JSONDecoder().decode(StoredPair.self, from: data)
-        else { throw .unreadable }
+        else {
+            try delete()
+            return nil
+        }
         return stored.pair
     }
 
     /// Keeps the pair before returning, or throws.
     public func save(_ tokens: TokenPair) throws(TokenKeychainError) {
         guard let data = try? JSONEncoder().encode(StoredPair(tokens)) else {
-            throw .unreadable
+            throw .unencodable
         }
         let status = update(data)
         guard status == errSecItemNotFound else {
@@ -101,16 +106,16 @@ public enum TokenKeychainError: Error, Equatable, CustomStringConvertible {
     }
 
     case failed(Call, OSStatus)
-    /// The item holds something that isn't a token pair.
-    case unreadable
+    /// The pair couldn't be encoded for the item.
+    case unencodable
 
     public var description: String {
         switch self {
         case let .failed(call, status):
             let message = SecCopyErrorMessageString(status, nil) as String? ?? "unknown"
             return "Keychain \(call.rawValue) failed: \(status) (\(message))"
-        case .unreadable:
-            return "Keychain token pair is unreadable"
+        case .unencodable:
+            return "Keychain token pair couldn't be encoded"
         }
     }
 }

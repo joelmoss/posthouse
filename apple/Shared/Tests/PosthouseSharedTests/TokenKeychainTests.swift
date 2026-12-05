@@ -103,6 +103,33 @@ private func aPair(refresh: String = "secret-refresh-1") -> TokenPair {
     #expect(throws: TokenKeychainError.self) { try keychain.read() }
 }
 
+/// An item that isn't a pair can never be used, and would fail every
+/// launch: it goes, and the app shows sign-in.
+@Test func readRemovesAnItemThatIsNotAPair() throws {
+    let items = FakeSecItems()
+    let keychain = TokenKeychain(accessGroup: group, items: items)
+    try keychain.save(aPair())
+    items.corrupt()
+
+    #expect(try keychain.read() == nil)
+
+    #expect(items.calls.suffix(2) == ["copyMatching", "delete"])
+    #expect(try keychain.read() == nil)
+}
+
+/// Two first saves at once: the one whose add finds the other's item
+/// updates that item instead.
+@Test func aFirstSaveThatLosesARaceUpdatesTheOtherItem() throws {
+    let items = FakeSecItems()
+    let keychain = TokenKeychain(accessGroup: group, items: items)
+    items.loseNextAdd()
+
+    try keychain.save(aPair(refresh: "secret-refresh-2"))
+
+    #expect(items.calls == ["update", "add", "update"])
+    #expect(try keychain.read()?.refreshToken == "secret-refresh-2")
+}
+
 @Test func deleteRemovesTheItem() throws {
     let items = FakeSecItems()
     let keychain = TokenKeychain(accessGroup: group, items: items)
@@ -137,6 +164,7 @@ final class FakeSecItems: SecItems, @unchecked Sendable {
     private var stored: Data?
     private var storedAs: String?
     private var failing: [String: OSStatus] = [:]
+    private var losing = false
 
     var calls: [String] { lock.withLock { _calls } }
     var added: [[String: Any]] { lock.withLock { _added } }
@@ -144,6 +172,16 @@ final class FakeSecItems: SecItems, @unchecked Sendable {
     /// Makes `call` return `status` from now on.
     func fail(_ call: String, with status: OSStatus) {
         lock.withLock { failing[call] = status }
+    }
+
+    /// Replaces the item's data with something that isn't a pair.
+    func corrupt() {
+        lock.withLock { stored = Data("not a pair".utf8) }
+    }
+
+    /// Makes the next add find an item another save has just added.
+    func loseNextAdd() {
+        lock.withLock { losing = true }
     }
 
     func copyMatching(_ query: [String: Any]) -> (OSStatus, Data?) {
@@ -172,6 +210,12 @@ final class FakeSecItems: SecItems, @unchecked Sendable {
         lock.withLock {
             _calls.append("add")
             if let status = failing["add"] { return status }
+            if losing {
+                losing = false
+                stored = Data("the other save's pair".utf8)
+                storedAs = identity(attributes)
+                return errSecDuplicateItem
+            }
             guard stored == nil else { return errSecDuplicateItem }
             _added.append(attributes)
             stored = attributes[kSecValueData as String] as? Data
