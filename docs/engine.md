@@ -152,12 +152,16 @@ let engine = Engine::open(config, tokens, token_store, observer, logger)?;
 engine.start();
 ```
 
-`EngineConfig` names the engine's data directory, the server's URL and the
-app's version. The engine keeps its store in `store.sqlite` in that
-directory, and bodies will go in its `bodies/` folder. It runs on its own
-tokio runtime, shared by every engine and `Auth`. Its calls that wait, such
-as `sign_out()` and `stop()`, are `async`, and run on that runtime whatever
-calls them.
+- `EngineConfig` names the engine's data directory, the server's URL and
+  the app's version.
+- The store is `store.sqlite` in that directory. Bodies will go in its
+  `bodies/` folder.
+- The engine runs on its own tokio runtime, shared by every engine and
+  `Auth`.
+- Its calls that wait, such as `sign_out()` and `stop()`, are `async`. They
+  run on that runtime whatever calls them.
+- Dropping the `Engine` stops its loop, which exits at its next check.
+  Until then it calls the observer no more and deletes nothing.
 
 Every request carries `Posthouse-App`, such as `mac 1.4.0 (212)`, made from
 `AppVersion`. Requests go through the `Transport` trait.
@@ -198,7 +202,9 @@ tests use.
   it.
 - `sync_now()` and `network_changed()` wake it now, and reset the backoff.
 - `refresh_mailboxes()` fetches `/v1/me` again before the next pass.
-- `stop()` stops the loop between pages, and returns once it has.
+- `stop()` stops the loop between pages, and returns once it has. A second
+  `stop()` meanwhile waits too. A `start()` meanwhile starts a new loop once
+  the old one has exited, so two loops never share the store.
 
 ### Mailboxes
 
@@ -236,6 +242,7 @@ The engine acts on each problem's `type`:
 | `404 not-found` | Fetches `/v1/me`, and waits as above |
 | `410 changes-expired` | Runs a Resync, at most twice in a row |
 | `426` | Status `UpgradeRequired`; waits until woken |
+| `429` on a sign-in | `Auth` fails with `TryLater { retry_at }` |
 | `400`, an unreadable answer | Logs an error; status `Failing`; waits until woken |
 
 Each backoff wait is shortened by up to half at random, so Devices don't
@@ -262,11 +269,22 @@ change the status.
 
 ### Signing out
 
-`sign_out()` sends `POST /v1/auth/sign-out`. Then, as on `device-revoked`,
-the engine stops its loop, closes the store, deletes its data directory and
-calls `signed_out`. The app deletes the tokens. With no answer from the
-server, `sign_out()` fails with `Offline` and keeps everything, so the
-person can try again.
+`sign_out()` stops the loop, then sends `POST /v1/auth/sign-out`, so a
+request already on its way can't come back `device-revoked`. Then, as on
+`device-revoked`, the engine closes the store, deletes its data directory
+and calls `signed_out`. The app deletes the tokens.
+
+- With no answer, or a busy server (`429`, `5xx`), `sign_out()` fails with
+  `Offline`, keeps everything and starts the loop again, so the person can
+  try again.
+- Any other answer, such as `426`, `404` or `400`, still signs out here:
+  the server will never accept it from this app.
+- `signed_out` is called only once the data directory is gone. If it won't
+  delete, `sign_out()` fails with `Bug`, and the next call tries the delete
+  again without asking the server. After a `device-revoked`, the status
+  says `Failing` and the app calls `sign_out()` to try again.
+- Sign-out deletes the store's files even while the app holds a store
+  handle, so the app must drop its handles on `signed_out`.
 
 ### Logs
 
