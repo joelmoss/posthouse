@@ -178,6 +178,14 @@ tests use.
 - **Every new pair goes to `TokenStore::save` before the engine uses it.**
   The app must keep it before returning: the old refresh token stops
   working.
+- **A save that fails returns `TokenSaveError`**, such as while the
+  Keychain is locked. The engine still uses the new pair, because the
+  server has already taken the old refresh token. It logs a warning with
+  the error's reason, which must not hold the tokens, and offers the pair
+  again before each request it sends, and every 30 seconds while it runs.
+  A refresh in the meantime replaces the unsaved pair, and the newer pair is
+  the one saved. If the app quits before a save works, its next launch
+  sends a used refresh token and the server revokes the Device (#57).
 - **A few minutes early.** Before each request, the engine refreshes if the
   access token expires within five minutes.
 - **After a `401 unauthorized`**, it refreshes and retries the request once.
@@ -653,7 +661,8 @@ Device ID, never a token.
    connection open.
 4. **Observe.** Read the event stream. Reload the Views in `viewsChanged`,
    show each `status`, and on `signedOut` delete the tokens and show the
-   sign-in screen. Save each pair `saveTokens` gets before returning.
+   sign-in screen. Save each pair `saveTokens` gets before returning, or
+   throw if the Keychain refuses it: the engine offers the pair again.
 5. **Read.** Call `rowCount` and `rows` for the visible part of a View,
    `thread` for a Thread's Messages, and `body` and `part` for the reader.
 6. **Sign out.** Call `signOut()`. The engine deletes its data and the
@@ -668,7 +677,7 @@ keychain.save(tokens)
 let (engine, events) = try Engine.open(
     config: EngineConfig(dataDir: dir, serverUrl: url, app: app),
     tokens: tokens,
-    saveTokens: { keychain.save($0) },
+    saveTokens: { try keychain.save($0) },
     log: { level, message in report(level, message) })
 engine.start()
 for await event in events {

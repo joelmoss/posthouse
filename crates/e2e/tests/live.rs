@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use posthouse_engine::auth::Auth;
 use posthouse_engine::engine::{
-    Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenStore,
+    Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{Store, View};
@@ -178,7 +178,9 @@ impl Observer for Recorder {
 }
 
 impl TokenStore for Recorder {
-    fn save(&self, _: TokenPair) {}
+    fn save(&self, _: TokenPair) -> Result<(), TokenSaveError> {
+        Ok(())
+    }
 }
 
 impl Logger for Recorder {

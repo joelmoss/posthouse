@@ -24,6 +24,6 @@ func everyExportedName(
     _: EngineConfig, _: MailLabel, _: MailView, _: Mailbox, _: Message,
     _: NewDevice, _: Part, _: PasskeyOptions, _: Person, _: Row, _: TokenPair,
     _: Flag, _: LabelRole, _: LogLevel, _: Platform, _: SignedOutReason,
-    _: SyncStatus, _: EngineError, _: any EngineLogger, _: any Observer,
-    _: any TokenStore
+    _: SyncStatus, _: EngineError, _: TokenSaveError, _: any EngineLogger,
+    _: any Observer, _: any TokenStore
 ) {}

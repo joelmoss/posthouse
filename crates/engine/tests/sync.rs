@@ -4,11 +4,13 @@
 mod support;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use posthouse_engine::engine::{
-    Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus, TokenStore,
+    Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus,
+    TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{Store, View};
@@ -33,6 +35,8 @@ struct Recorder {
     changed: Notify,
     logs: Mutex<Vec<String>>,
     events: Mutex<Option<Events>>,
+    /// Whether `save` fails, as it does while the Keychain is locked.
+    saves_fail: AtomicBool,
 }
 
 impl Recorder {
@@ -80,13 +84,19 @@ impl Observer for Recorder {
 }
 
 impl TokenStore for Recorder {
-    fn save(&self, tokens: TokenPair) {
+    fn save(&self, tokens: TokenPair) -> Result<(), TokenSaveError> {
+        let fails = self.saves_fail.load(Ordering::SeqCst);
         if let Some(events) = &*self.events.lock().unwrap() {
+            let outcome = if fails { "couldn't save" } else { "saved" };
             events
                 .lock()
                 .unwrap()
-                .push(format!("saved {}", tokens.access_token));
+                .push(format!("{outcome} {}", tokens.access_token));
         }
+        if fails {
+            return Err(TokenSaveError("the Keychain is locked".into()));
+        }
+        Ok(())
     }
 }
 
@@ -700,4 +710,112 @@ async fn sign_out_with_no_answer_fails_offline_and_keeps_everything() {
             .iter()
             .any(|heard| matches!(heard, Heard::SignedOut(_)))
     );
+}
+
+/// The events since `from` that are saves, failed or not.
+fn saves(h: &Harness, from: usize) -> Vec<String> {
+    h.server.events.lock().unwrap()[from..]
+        .iter()
+        .filter(|e| e.starts_with("saved ") || e.starts_with("couldn't save "))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pair_the_app_couldnt_save_is_still_used_and_saved_before_the_next_request() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.server.expire_access_tokens();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    // The server has taken the old refresh token, so the new pair is the
+    // only one that works: the engine goes on with it, and refreshes once.
+    assert_eq!(h.server.requests_to("/auth/refresh").len(), 1);
+    let last = h.server.requests().pop().unwrap();
+    assert_eq!(last.bearer.as_deref(), Some("pha_2"));
+    assert!(
+        !h.recorder
+            .heard()
+            .iter()
+            .any(|heard| matches!(heard, Heard::SignedOut(_)))
+    );
+    let logs = h.recorder.logs.lock().unwrap().clone();
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("Warn ") && l.contains("couldn't save the token pair")),
+        "{logs:#?}"
+    );
+    assert!(
+        logs.iter()
+            .all(|l| !l.contains("pha_") && !l.contains("phr_"))
+    );
+
+    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    let from = h.server.events.lock().unwrap().len();
+    h.engine.sync_now();
+    h.recorder.idle(3).await;
+
+    let events = h.server.events.lock().unwrap()[from..].to_vec();
+    assert_eq!(saves(&h, from), ["saved pha_2"], "{events:#?}");
+    let saved = events.iter().position(|e| e == "saved pha_2").unwrap();
+    let first_request = events
+        .iter()
+        .position(|e| e.starts_with("request"))
+        .unwrap();
+    assert!(saved < first_request, "{events:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_while_a_pair_is_unsaved_saves_the_newer_pair() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.server.expire_access_tokens();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+    h.server.expire_access_tokens();
+    h.engine.sync_now();
+    h.recorder.idle(3).await;
+    assert_eq!(h.server.requests_to("/auth/refresh").len(), 2);
+
+    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    let from = h.server.events.lock().unwrap().len();
+    h.engine.sync_now();
+    h.recorder.idle(4).await;
+
+    assert_eq!(saves(&h, from), ["saved pha_3"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_engine_tries_an_unsaved_pair_again_within_a_minute() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    server.accept_live();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.server.expire_access_tokens();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    let from = h.server.events.lock().unwrap().len();
+    let requests = h.server.requests().len();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+
+    assert_eq!(saves(&h, from), ["saved pha_2"]);
+    // Nothing else made the engine try: it sent no request.
+    assert_eq!(h.server.requests().len(), requests);
 }

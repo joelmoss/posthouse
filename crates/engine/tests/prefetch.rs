@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use posthouse_engine::engine::{
-    BODIES_DIR, Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus, TokenStore,
+    BODIES_DIR, Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError,
+    TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::View;
@@ -58,7 +59,9 @@ impl Observer for Recorder {
 }
 
 impl TokenStore for Recorder {
-    fn save(&self, _tokens: TokenPair) {}
+    fn save(&self, _tokens: TokenPair) -> Result<(), TokenSaveError> {
+        Ok(())
+    }
 }
 
 impl Logger for Recorder {
