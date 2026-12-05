@@ -4,7 +4,7 @@
 mod support;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,8 +35,8 @@ struct Recorder {
     changed: Notify,
     logs: Mutex<Vec<String>>,
     events: Mutex<Option<Events>>,
-    /// Whether `save` fails, as it does while the Keychain is locked.
-    saves_fail: AtomicBool,
+    /// How many more saves fail, as they do while the Keychain is locked.
+    saves_fail: AtomicUsize,
 }
 
 impl Recorder {
@@ -85,7 +85,10 @@ impl Observer for Recorder {
 
 impl TokenStore for Recorder {
     fn save(&self, tokens: TokenPair) -> Result<(), TokenSaveError> {
-        let fails = self.saves_fail.load(Ordering::SeqCst);
+        let fails = self
+            .saves_fail
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
         if let Some(events) = &*self.events.lock().unwrap() {
             let outcome = if fails { "couldn't save" } else { "saved" };
             events
@@ -729,7 +732,7 @@ async fn a_pair_the_app_couldnt_save_is_still_used_and_saved_before_the_next_req
     h.engine.start();
     h.recorder.idle(1).await;
 
-    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.recorder.saves_fail.store(usize::MAX, Ordering::SeqCst);
     h.server.expire_access_tokens();
     h.engine.sync_now();
     h.recorder.idle(2).await;
@@ -756,7 +759,7 @@ async fn a_pair_the_app_couldnt_save_is_still_used_and_saved_before_the_next_req
             .all(|l| !l.contains("pha_") && !l.contains("phr_"))
     );
 
-    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    h.recorder.saves_fail.store(0, Ordering::SeqCst);
     let from = h.server.events.lock().unwrap().len();
     h.engine.sync_now();
     h.recorder.idle(3).await;
@@ -779,7 +782,7 @@ async fn a_refresh_while_a_pair_is_unsaved_saves_the_newer_pair() {
     h.engine.start();
     h.recorder.idle(1).await;
 
-    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.recorder.saves_fail.store(usize::MAX, Ordering::SeqCst);
     h.server.expire_access_tokens();
     h.engine.sync_now();
     h.recorder.idle(2).await;
@@ -788,7 +791,7 @@ async fn a_refresh_while_a_pair_is_unsaved_saves_the_newer_pair() {
     h.recorder.idle(3).await;
     assert_eq!(h.server.requests_to("/auth/refresh").len(), 2);
 
-    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    h.recorder.saves_fail.store(0, Ordering::SeqCst);
     let from = h.server.events.lock().unwrap().len();
     h.engine.sync_now();
     h.recorder.idle(4).await;
@@ -805,12 +808,12 @@ async fn an_idle_engine_tries_an_unsaved_pair_again_within_a_minute() {
     h.engine.start();
     h.recorder.idle(1).await;
 
-    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.recorder.saves_fail.store(usize::MAX, Ordering::SeqCst);
     h.server.expire_access_tokens();
     h.engine.sync_now();
     h.recorder.idle(2).await;
 
-    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    h.recorder.saves_fail.store(0, Ordering::SeqCst);
     let from = h.server.events.lock().unwrap().len();
     let requests = h.server.requests().len();
     tokio::time::sleep(Duration::from_secs(61)).await;
@@ -836,12 +839,12 @@ async fn a_body_download_saves_an_unsaved_pair_first() {
     h.engine.start();
     h.recorder.idle(1).await;
 
-    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.recorder.saves_fail.store(usize::MAX, Ordering::SeqCst);
     h.server.expire_access_tokens();
     h.engine.sync_now();
     h.recorder.idle(2).await;
 
-    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    h.recorder.saves_fail.store(0, Ordering::SeqCst);
     let from = h.server.events.lock().unwrap().len();
     h.engine.body(message.id, false).await.unwrap();
 
@@ -860,14 +863,63 @@ async fn stopping_tries_an_unsaved_pair_one_last_time() {
     h.engine.start();
     h.recorder.idle(1).await;
 
-    h.recorder.saves_fail.store(true, Ordering::SeqCst);
+    h.recorder.saves_fail.store(usize::MAX, Ordering::SeqCst);
     h.server.expire_access_tokens();
     h.engine.sync_now();
     h.recorder.idle(2).await;
 
-    h.recorder.saves_fail.store(false, Ordering::SeqCst);
+    h.recorder.saves_fail.store(0, Ordering::SeqCst);
     let from = h.server.events.lock().unwrap().len();
     h.engine.stop().await;
 
     assert_eq!(saves(&h, from), ["saved pha_2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_that_ends_while_the_engine_stops_has_its_pair_tried_last() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server.expire_access_tokens();
+    let (arrived, release) = h.server.gate(to("/auth/refresh"));
+    h.engine.sync_now();
+    arrived.await.unwrap();
+    let from = h.server.events.lock().unwrap().len();
+    // The refresh's own save fails; the Keychain is back for the last try.
+    h.recorder.saves_fail.store(1, Ordering::SeqCst);
+    let finish_refresh = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        release.send(()).unwrap();
+    };
+    tokio::join!(h.engine.stop(), finish_refresh);
+
+    assert_eq!(saves(&h, from), ["couldn't save pha_2", "saved pha_2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_engine_keeps_trying_a_pair_left_unsaved() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.recorder.saves_fail.store(usize::MAX, Ordering::SeqCst);
+    h.server.expire_access_tokens();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+    h.engine.stop().await;
+    h.engine.start();
+    h.recorder.idle(3).await;
+
+    h.recorder.saves_fail.store(0, Ordering::SeqCst);
+    let from = h.server.events.lock().unwrap().len();
+    let requests = h.server.requests().len();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+
+    assert_eq!(saves(&h, from), ["saved pha_2"]);
+    assert_eq!(h.server.requests().len(), requests);
 }

@@ -600,6 +600,11 @@ impl Core {
             // hold the store.
             if revoked {
                 core.sign_out_revoked();
+            } else {
+                // Nothing can refresh now, so this is the last pair: an app
+                // stopping for the background may be killed before it runs
+                // again.
+                core.session.retry_save();
             }
         };
         self.handle
