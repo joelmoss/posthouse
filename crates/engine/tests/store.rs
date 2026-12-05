@@ -722,3 +722,44 @@ fn removing_what_a_resync_didnt_return_keeps_the_rest() {
     assert_eq!(f.rows(WORK), vec![]);
     assert_eq!(views, vec![f.view(WORK)]);
 }
+
+#[test]
+fn replacing_keeps_the_given_copy_whatever_version_is_held() {
+    let f = fixture();
+    let mailbox = f.mailbox;
+    let thread = Uuid::now_v7();
+    let held = message(thread, 8, "2026-12-01T09:00:00Z", &[INBOX]);
+    f.apply(&held);
+    let work = Label {
+        id: WORK,
+        version: 8,
+        name: "Work".into(),
+        role: None,
+    };
+    let held_label = work.clone();
+    f.store
+        .write(move |w| w.apply_label(mailbox, &held_label))
+        .unwrap();
+
+    let mut restored = held.clone();
+    restored.version = 3;
+    restored.subject = "Restored".into();
+    restored.flags = vec![];
+    let restored_label = Label {
+        version: 3,
+        name: "Jobs".into(),
+        ..work
+    };
+    let (m, l) = (restored.clone(), restored_label.clone());
+    f.store
+        .write(move |w| {
+            w.replace_message(mailbox, &m)?;
+            w.replace_label(mailbox, &l)
+        })
+        .unwrap();
+
+    assert_eq!(f.thread(thread), vec![restored]);
+    assert_eq!(f.store.labels(mailbox).unwrap(), vec![restored_label]);
+    assert_eq!(f.rows(INBOX)[0].subject, "Restored");
+    assert!(f.rows(INBOX)[0].unread);
+}

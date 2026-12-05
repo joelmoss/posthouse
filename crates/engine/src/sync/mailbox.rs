@@ -78,33 +78,49 @@ fn store_failure(error: store::Error) -> Failure {
     Failure::Bug(format!("store: {reason}"))
 }
 
+/// How many more times a first sync runs when the changes that end it have
+/// expired already.
+const MORE_FIRST_SYNCS: u32 = 1;
+
 /// Brings the Mailbox up to date: a first sync if it has never finished
 /// one, changes otherwise, and a Resync if the changes have expired.
 pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let synced = read(&cx.store, move |s| s.synced_version(mailbox_id)).await?;
-    let Some(since) = synced else {
-        tracing::info!(%mailbox_id, "first sync");
-        return first_sync(cx, mailbox_id, false).await;
-    };
-    match changes(cx, mailbox_id, since).await {
-        Err(Failure::ChangesExpired) => {
-            tracing::warn!(%mailbox_id, since, "changes expired; resyncing");
-            first_sync(cx, mailbox_id, true).await
-        }
-        outcome => outcome,
+    match synced {
+        None => tracing::info!(%mailbox_id, "first sync"),
+        Some(since) => match changes(cx, mailbox_id, since).await {
+            Err(Failure::ChangesExpired) => {
+                tracing::warn!(%mailbox_id, since, "changes expired; resyncing");
+            }
+            outcome => return outcome,
+        },
     }
+    let mut outcome = first_sync(cx, mailbox_id).await;
+    for _ in 0..MORE_FIRST_SYNCS {
+        if outcome != Err(Failure::ChangesExpired) {
+            break;
+        }
+        tracing::warn!(%mailbox_id, "changes expired as a first sync ended; resyncing");
+        outcome = first_sync(cx, mailbox_id).await;
+    }
+    outcome
 }
 
 /// Labels and the version `V`, then Messages page by page, then changes
 /// since `V`. `V` is saved with the last page, so a first sync stopped
-/// part-way starts again. A Resync then removes whatever it didn't return.
-async fn first_sync(cx: &Context, mailbox_id: Uuid, resync: bool) -> Result<(), Failure> {
+/// part-way starts again.
+///
+/// The server's copy replaces the store's whatever its version: rows held
+/// from a first sync that stopped, or from before a server restore, can't
+/// be trusted. The last page also removes whatever the listing didn't
+/// return.
+async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let labels = cx.session.labels(mailbox_id).await?;
     let version = labels.version;
     let label_ids: Vec<Uuid> = labels.labels.iter().map(|l| l.id).collect();
     cx.write(move |w| {
         for label in &labels.labels {
-            w.apply_label(mailbox_id, label)?;
+            w.replace_label(mailbox_id, label)?;
         }
         Ok(())
     })
@@ -116,20 +132,15 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid, resync: bool) -> Result<(), 
         cx.check_stop()?;
         let page = cx.session.messages(mailbox_id, cursor).await?;
         let last = page.next_cursor.is_none();
-        if resync {
-            message_ids.extend(page.messages.iter().map(|m| m.id));
-        }
-        // A Resync's last page also removes what it didn't return.
-        let keep = (last && resync).then(|| (label_ids.clone(), message_ids.clone()));
+        message_ids.extend(page.messages.iter().map(|m| m.id));
+        let keep = last.then(|| (label_ids.clone(), std::mem::take(&mut message_ids)));
         cursor = page.next_cursor;
         cx.write(move |w| {
             for message in &page.messages {
-                w.apply_message(mailbox_id, message)?;
+                w.replace_message(mailbox_id, message)?;
             }
             if let Some((labels, messages)) = keep {
                 w.remove_absent(mailbox_id, &labels, &messages)?;
-            }
-            if last {
                 w.set_synced_version(mailbox_id, version)?;
             }
             Ok(())
@@ -139,7 +150,7 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid, resync: bool) -> Result<(), 
             break;
         }
     }
-    tracing::info!(%mailbox_id, version, resync, "first sync done");
+    tracing::info!(%mailbox_id, version, "first sync done");
     changes(cx, mailbox_id, version).await
 }
 
