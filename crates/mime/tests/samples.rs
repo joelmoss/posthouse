@@ -4,8 +4,8 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use posthouse_mime::{
-    Attachment, ParsedMessage, Person, TransferEncoding, decode_part, decode_span, parse,
-    subject_key,
+    Attachment, BodyText, ParsedMessage, Person, TransferEncoding, body, decode_part, decode_span,
+    parse, subject_key,
 };
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
@@ -599,4 +599,47 @@ JVBERi0xLjQgc2Nhbg==\r\n";
         undo(span.encoding, &raw[span.start as usize..span.end as usize]),
         b"%PDF-1.4 scan"
     );
+}
+
+#[test]
+fn the_body_is_the_html_part_and_names_each_content_ids_part() {
+    let shown = body(INLINE_IMAGES);
+
+    let BodyText::Html(html) = &shown.text else {
+        panic!("expected HTML, got {:?}", shown.text);
+    };
+    assert!(html.contains(r#"<img src="CID:Logo.Part1@example.com">"#));
+    assert!(!html.contains("Ann"), "the text attachment isn't the body");
+    // Each part number names the part `decode_part` gives back.
+    assert_eq!(
+        shown.content_ids.into_iter().collect::<Vec<_>>(),
+        [
+            ("logo.part1@example.com".to_owned(), "1.2".to_owned()),
+            ("spare@example.com".to_owned(), "1.3".to_owned()),
+        ]
+    );
+    assert_eq!(decode_part(INLINE_IMAGES, "1.3").unwrap().body, LOGO_GIF);
+}
+
+#[test]
+fn a_message_with_no_html_has_a_text_body() {
+    let shown = body(PLAIN);
+
+    let BodyText::Text(text) = &shown.text else {
+        panic!("expected text, got {:?}", shown.text);
+    };
+    assert!(text.starts_with("Are we still on for Thursday?"));
+    assert!(text.contains("> Shall we meet on Thursday?"));
+    assert!(shown.content_ids.is_empty());
+}
+
+#[test]
+fn multipart_alternative_shows_its_html() {
+    assert!(matches!(body(ALTERNATIVE).text, BodyText::Html(_)));
+    assert!(matches!(body(HTML_ONLY).text, BodyText::Html(_)));
+}
+
+#[test]
+fn bytes_that_arent_a_message_have_an_empty_text_body() {
+    assert_eq!(body(b"").text, BodyText::Text(String::new()));
 }
