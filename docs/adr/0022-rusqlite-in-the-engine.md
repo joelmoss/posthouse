@@ -19,7 +19,11 @@ bundled SQLite, in plain SQL. The server uses sqlx
 
 The SQL stays plain, as on the server, and migrations are numbered `.sql`
 files in `crates/engine/src/store/migrations/`, tracked by
-`PRAGMA user_version`.
+`PRAGMA user_version`. The server's migrations are named by time because
+branches built at once share one local database
+([ADR 0020](0020-migrations-named-by-time.md)). A store is one file, with one
+writer, that only the engine built into the app opens, so a count in the
+file's header is enough.
 
 ## Considered options
 

@@ -13,10 +13,10 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
-use posthouse_protocol::Person;
+use posthouse_protocol::{LabelRole, Person};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use uuid::Uuid;
 
@@ -35,7 +35,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Error {
     #[error("SQLite failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("couldn't remove the old store: {0}")]
+    #[error("an I/O call failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("the store holds JSON it can't read: {0}")]
     Json(#[from] serde_json::Error),
@@ -43,6 +43,18 @@ pub enum Error {
     UnknownMailbox(Uuid),
     #[error("the store's writer has stopped")]
     WriterStopped,
+    /// `Store::write` was called from inside a write, where it would wait
+    /// on itself forever.
+    #[error("a write can't start inside another write")]
+    NestedWrite,
+    /// SQLite refused WAL mode, as it does for an in-memory database or a
+    /// file system without shared memory.
+    #[error("the store needs WAL mode, but SQLite chose {0}")]
+    NotWal(String),
+    /// A store at a version this engine doesn't know appeared again after
+    /// the old one was removed.
+    #[error("the store is at version {0}, which this engine doesn't know")]
+    UnknownVersion(i64),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -81,6 +93,9 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 pub struct Store {
     writer: Option<mpsc::Sender<Job>>,
     writer_thread: Option<JoinHandle<()>>,
+    /// The writer thread's ID, so a write started on it fails rather than
+    /// waiting on itself.
+    writer_id: ThreadId,
     readers: Readers,
 }
 
@@ -92,15 +107,14 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         let path = path.as_ref();
         let mut conn = open_writer(path)?;
-        let mut version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let known = MIGRATIONS.len() as i64;
-        if version > known {
+        if migrate(&mut conn)?.is_some() {
             drop(conn);
             wipe(path)?;
             conn = open_writer(path)?;
-            version = 0;
+            if let Some(version) = migrate(&mut conn)? {
+                return Err(Error::UnknownVersion(version));
+            }
         }
-        migrate(&mut conn, version)?;
 
         let readers = Readers::open(path)?;
         let (writer, jobs) = mpsc::channel::<Job>();
@@ -114,6 +128,7 @@ impl Store {
 
         Ok(Store {
             writer: Some(writer),
+            writer_id: writer_thread.thread().id(),
             writer_thread: Some(writer_thread),
             readers,
         })
@@ -121,18 +136,26 @@ impl Store {
 
     /// Runs `f` on the writer thread, inside one transaction, and waits for
     /// it. The transaction commits if `f` returns `Ok`, and rolls back if it
-    /// returns an error or panics.
+    /// returns an error or panics. The Threads it touched are worked out
+    /// again just before it commits.
+    ///
+    /// Calling `write` from inside `f` fails with [`Error::NestedWrite`].
     pub fn write<R, F>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&Writes<'_>) -> Result<R> + Send + 'static,
         R: Send + 'static,
     {
+        if std::thread::current().id() == self.writer_id {
+            return Err(Error::NestedWrite);
+        }
         let (reply, answer) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |conn| {
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| -> Result<R> {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let writes = Writes::new(&tx);
                 let value = f(&writes)?;
+                writes.refresh_touched_threads()?;
+                drop(writes);
                 tx.commit()?;
                 Ok(value)
             }));
@@ -149,35 +172,58 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        // The readers close first, so the writer's connection is the last
+        // one open. Only a connection that can write checkpoints the WAL
+        // and removes the `-wal` file as it closes.
+        self.readers.close();
         // Closing the channel ends the writer thread once its queue is done.
         self.writer.take();
         if let Some(thread) = self.writer_thread.take() {
-            let _ = thread.join();
+            // A Store dropped on its own writer thread, by a write holding
+            // the last reference to it, can't wait for that thread.
+            if std::thread::current().id() != self.writer_id {
+                let _ = thread.join();
+            }
         }
     }
 }
 
 fn open_writer(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
-    conn.pragma_update(None, "foreign_keys", true)?;
+    // Before any pragma, so that one waits for another opener too.
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::NotWal(mode));
+    }
+    conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
 }
 
-/// Runs the migrations after the first `done`, each in its own transaction
-/// with the `user_version` it reaches.
-fn migrate(conn: &mut Connection, done: i64) -> Result<()> {
-    for (version, sql) in (1_i64..).zip(MIGRATIONS) {
-        if version <= done {
-            continue;
-        }
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", version)?;
-        tx.commit()?;
+/// Runs the migrations the store hasn't run, and sets its `user_version`.
+/// It reads the version and migrates inside one `IMMEDIATE` transaction, so
+/// a second opener of a new file waits, then sees the version reached.
+///
+/// Returns the store's version, changing nothing, if it is one this engine
+/// doesn't know.
+fn migrate(conn: &mut Connection) -> Result<Option<i64>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let done: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let known = MIGRATIONS.len() as i64;
+    if done > known {
+        return Ok(Some(done));
     }
-    Ok(())
+    for (version, sql) in (1_i64..).zip(MIGRATIONS) {
+        if version > done {
+            tx.execute_batch(sql)?;
+        }
+    }
+    if done < known {
+        tx.pragma_update(None, "user_version", known)?;
+    }
+    tx.commit()?;
+    Ok(None)
 }
 
 /// Removes the database and its `-wal` and `-shm` files.
@@ -191,6 +237,30 @@ fn wipe(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Each Label role, by the name the store keeps it under.
+const ROLES: [(LabelRole, &str); 5] = [
+    (LabelRole::Inbox, "inbox"),
+    (LabelRole::Sent, "sent"),
+    (LabelRole::Drafts, "drafts"),
+    (LabelRole::Junk, "junk"),
+    (LabelRole::Trash, "trash"),
+];
+
+fn role_name(role: LabelRole) -> &'static str {
+    ROLES
+        .iter()
+        .find(|(r, _)| *r == role)
+        .map(|(_, name)| *name)
+        .expect("every role is in ROLES")
+}
+
+fn role_from_name(name: &str) -> Option<LabelRole> {
+    ROLES
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map(|(role, _)| *role)
 }
 
 /// A fixed pool of read-only connections.
@@ -215,6 +285,12 @@ impl Readers {
             idle: Mutex::new(idle),
             returned: Condvar::new(),
         })
+    }
+
+    /// Closes every connection.
+    fn close(&self) {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        idle.clear();
     }
 
     /// Runs `f` on an idle connection, waiting for one if all are in use.

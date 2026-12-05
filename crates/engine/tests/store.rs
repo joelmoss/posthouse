@@ -1,9 +1,9 @@
 //! The store, through its public API (docs/engine.md, "The store").
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use posthouse_engine::store::{Row, Store, View};
+use posthouse_engine::store::{Error, Row, Store, View};
 use posthouse_protocol::{
     Deleted, DeletedKind, Flag, Label, LabelRole, MailboxSummary, Message, Person,
 };
@@ -516,4 +516,102 @@ fn the_store_is_in_wal_mode() {
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .unwrap();
     assert_eq!(mode, "wal");
+}
+
+#[test]
+fn one_write_of_many_messages_leaves_the_thread_row_right() {
+    let f = fixture();
+    let (mailbox, thread) = (f.mailbox, Uuid::now_v7());
+    let messages: Vec<Message> = (1..=50)
+        .map(|i| {
+            let mut m = message(thread, i, &format!("2026-12-01T09:{:02}:00Z", i), &[INBOX]);
+            if i == 7 {
+                m.flags = vec![];
+            }
+            m
+        })
+        .collect();
+    f.store
+        .write(move |w| {
+            for m in &messages {
+                w.apply_message(mailbox, m)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let rows = f.rows(INBOX);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.message_count, 50);
+    assert!(row.unread);
+    assert_eq!(row.received_at, "2026-12-01T09:50:00Z");
+    assert_eq!(row.sorted_at, "2026-12-01T09:50:00Z");
+    assert_eq!(row.snippet, "Sent at 2026-12-01T09:50:00Z");
+}
+
+#[test]
+fn deleting_a_label_takes_it_off_its_messages() {
+    let f = fixture();
+    let mailbox = f.mailbox;
+    let thread = Uuid::now_v7();
+    let m = message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX, WORK]);
+    f.apply(&m);
+    f.store
+        .write(move |w| {
+            w.apply_label(
+                mailbox,
+                &Label {
+                    id: WORK,
+                    version: 5,
+                    name: "Work".into(),
+                    role: None,
+                },
+            )
+        })
+        .unwrap();
+
+    f.delete(DeletedKind::Label, WORK, 6);
+
+    assert_eq!(f.store.row_count(f.view(WORK)).unwrap(), 0);
+    assert_eq!(f.store.row_count(f.view(INBOX)).unwrap(), 1);
+    assert_eq!(f.thread(thread)[0].labels, vec![INBOX]);
+}
+
+#[test]
+fn a_write_inside_a_write_fails_rather_than_waiting_forever() {
+    let f = fixture();
+    let store = Arc::new(f.store);
+    let inner = Arc::clone(&store);
+    let nested = store.write(move |_| Ok(inner.write(|_| Ok(())))).unwrap();
+    assert!(matches!(nested, Err(Error::NestedWrite)));
+}
+
+#[test]
+fn a_closed_store_leaves_no_wal_file() {
+    let f = fixture();
+    f.apply(&message(
+        Uuid::now_v7(),
+        1,
+        "2026-12-01T09:00:00Z",
+        &[INBOX],
+    ));
+    // A read, so the readers hold the WAL open too.
+    assert_eq!(f.rows(INBOX).len(), 1);
+    let Fixture {
+        _dir, path, store, ..
+    } = f;
+    drop(store);
+
+    let mut wal = path.into_os_string();
+    wal.push("-wal");
+    assert!(!std::path::Path::new(&wal).exists());
+}
+
+#[test]
+fn a_store_that_cant_use_wal_fails_to_open() {
+    assert!(matches!(
+        Store::open(":memory:"),
+        Err(Error::NotWal(mode)) if mode == "memory"
+    ));
 }
