@@ -155,7 +155,7 @@ else is removed, including:
 
 - scripts, event handlers such as `onload`, and forms with all they hold;
 - `<iframe>`, `<object>`, `<embed>`, `<base>`, `<meta>` and `<link>`;
-- `<title>`, `<textarea>` and `<select>`, with their text.
+- `<title>`, `<noscript>`, `<textarea>` and `<select>`, with their text.
 
 **Links.** A link keeps its target if it is `http:`, `https:`, `mailto:`,
 `tel:` or a `#` within the body. Any other target, such as `javascript:`,
@@ -177,10 +177,15 @@ is removed.
 it. Even then, only `https:` images load: `http:` ones stay blocked.
 Whether allowed or not, the body has remote content when it has a `http:`,
 `https:` or `//` URL in an image's `src`, `srcset` or `background`, or in
-a `url()` or `@import` in a `style` attribute or a `<style>` element. Links
-never count. Removed elements never count either, so a
-`<link rel=stylesheet>` doesn't: it is always removed, as allowing remote
-content would not load it.
+a `url()` or `@import` in a `style` attribute or a `<style>` element. CSS
+is read loosely, so it can say yes for a font or stylesheet that allowing
+would still not load. Links never count. Removed elements never count
+either, so a `<link rel=stylesheet>` doesn't: it is always removed.
+
+CSS is not rewritten. A `url()` in it keeps whatever it names, `cid:` and
+`posthouse-part:` among them, and the CSP decides what loads. So the
+engine, when it serves a `posthouse-part:` URL, should check it names the
+Message on show.
 
 **Stylesheets.** `<style>` elements are kept as they are: much mail needs
 them, and a browser runs no script from CSS. The CSP stops anything they
