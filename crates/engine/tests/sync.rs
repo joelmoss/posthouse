@@ -245,6 +245,50 @@ async fn two_401s_at_once_cause_one_refresh_whose_pair_is_saved_before_either_re
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refresh_times_out_inside_the_servers_grace_and_is_tried_again_at_once() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server.expire_access_tokens();
+    h.server.fail_next(
+        to("/auth/refresh"),
+        Err(posthouse_engine::sync::transport::TransportError(
+            "timed out".into(),
+        )),
+    );
+    let heard = h.recorder.heard().len();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    // The server keeps a used refresh token's successor for 60 seconds, so
+    // the retry must reach it well inside that.
+    let refreshes = h.server.requests_to("/auth/refresh");
+    let [lost, retried] = refreshes.as_slice() else {
+        panic!("{refreshes:?}")
+    };
+    assert_eq!(retried.at, lost.at);
+    assert!(
+        refreshes
+            .iter()
+            .all(|r| r.timeout == Some(Duration::from_secs(15)))
+    );
+    assert!(
+        h.server
+            .requests()
+            .iter()
+            .filter(|r| !r.path.ends_with("/auth/refresh"))
+            .all(|r| r.timeout.is_none())
+    );
+    let offline = h.recorder.heard()[heard..]
+        .iter()
+        .any(|h| matches!(h, Heard::Status(SyncStatus::Offline { .. })));
+    assert!(!offline, "{:?}", h.recorder.heard());
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_pair_is_refreshed_a_few_minutes_before_it_expires() {
     let server = FakeServer::new();
     server.add_mailbox();

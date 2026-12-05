@@ -27,6 +27,9 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     /// A JSON body.
     pub body: Option<Vec<u8>>,
+    /// How long this request may take, in place of the transport's own
+    /// limit.
+    pub timeout: Option<Duration>,
 }
 
 impl Request {
@@ -120,8 +123,8 @@ fn check_url(server_url: &str) -> Result<bool, TransportError> {
     }
 }
 
-impl Transport for ReqwestTransport {
-    fn send(&self, request: Request) -> BoxFuture<Result<Response, TransportError>> {
+impl ReqwestTransport {
+    fn build(&self, request: Request) -> reqwest::RequestBuilder {
         let method = match request.method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
@@ -138,6 +141,16 @@ impl Transport for ReqwestTransport {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body);
         }
+        if let Some(timeout) = request.timeout {
+            builder = builder.timeout(timeout);
+        }
+        builder
+    }
+}
+
+impl Transport for ReqwestTransport {
+    fn send(&self, request: Request) -> BoxFuture<Result<Response, TransportError>> {
+        let builder = self.build(request);
         // Errors drop the URL: its query can hold a cursor, which is fine,
         // but nothing in a log should need checking.
         let failed = |e: reqwest::Error| TransportError(e.without_url().to_string());
@@ -178,5 +191,27 @@ mod tests {
         assert!(check_url("ftp://localhost").is_err());
         assert!(check_url("posthouse.email").is_err());
         assert!(ReqwestTransport::new("http://posthouse.email").is_err());
+    }
+
+    #[test]
+    fn a_request_with_its_own_timeout_is_sent_with_it() {
+        let transport = ReqwestTransport::new("https://posthouse.email").unwrap();
+        let request = |timeout| Request {
+            method: Method::Post,
+            path: "/v1/auth/refresh".into(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: None,
+            timeout,
+        };
+
+        let short = transport.build(request(Some(Duration::from_secs(15))));
+        let plain = transport.build(request(None));
+
+        assert_eq!(
+            short.build().unwrap().timeout(),
+            Some(&Duration::from_secs(15))
+        );
+        assert_eq!(plain.build().unwrap().timeout(), None);
     }
 }

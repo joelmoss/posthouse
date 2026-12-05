@@ -23,6 +23,12 @@ const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// How long the server's access tokens last (sync spec, section 2).
 const ACCESS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
+/// How long a refresh may take. The server lets a refresh token whose
+/// answer was lost be sent again for 60 seconds after its first use (sync
+/// spec, section 2); after that, sending it again revokes the Device. Two
+/// tries of 15 seconds both reach the server well inside that.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The app and its version, sent as `Posthouse-App` on every request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppVersion {
@@ -123,6 +129,7 @@ impl Api {
             query: Vec::new(),
             headers: vec![("posthouse-app".into(), self.app.clone())],
             body: None,
+            timeout: None,
         }
     }
 
@@ -168,7 +175,8 @@ impl Api {
     }
 
     async fn refresh(&self, refresh_token: String) -> Result<TokenPair, Failure> {
-        let request = self.post("/v1/auth/refresh", &Refresh { refresh_token })?;
+        let mut request = self.post("/v1/auth/refresh", &Refresh { refresh_token })?;
+        request.timeout = Some(REFRESH_TIMEOUT);
         read(&self.send(request).await?)
     }
 }
@@ -273,7 +281,14 @@ impl Session {
             }
             current.pair.refresh_token.clone()
         };
-        let pair = match self.api.refresh(refresh_token).await {
+        // With no answer, the server may have used the token anyway, so the
+        // same token goes again at once, inside the server's grace, rather
+        // than after the loop's backoff.
+        let answer = match self.api.refresh(refresh_token.clone()).await {
+            Err(Failure::Offline(_)) => self.api.refresh(refresh_token).await,
+            answer => answer,
+        };
+        let pair = match answer {
             Ok(pair) => pair,
             // The server answers `unauthorized` only for an access token.
             Err(Failure::Unauthorized) => return Err(Failure::Revoked),
