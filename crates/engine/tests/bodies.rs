@@ -253,6 +253,29 @@ async fn a_body_shows_its_inline_parts_by_the_part_number_part_serves() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn two_calls_for_one_body_share_its_download() {
+    let h = harness();
+    let message = h.deliver("Shared", 40 * DAY);
+    h.start().await;
+    let (arrived, release) = h.server.gate(to(leak(raw_path(&message))));
+
+    let (first, second, ()) = tokio::join!(
+        h.engine.body(message.id, false),
+        h.engine.body(message.id, true),
+        async {
+            arrived.await.unwrap();
+            // Let the second call find the download on its way.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            release.send(()).unwrap();
+        },
+    );
+
+    assert!(first.unwrap().html.contains("Shared"));
+    assert!(second.unwrap().html.contains("Shared"));
+    assert_eq!(h.downloads(&message), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn bytes_that_dont_match_the_hash_leave_no_file_and_the_next_call_fetches_again() {
     let h = harness();
     let message = h.deliver("The real one", 40 * DAY);
