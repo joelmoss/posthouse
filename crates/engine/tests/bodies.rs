@@ -380,9 +380,17 @@ async fn prefetch_runs_newest_first_two_at_a_time_and_body_jumps_the_queue() {
     let body = h.engine.body(d.id, false).await.unwrap();
 
     assert!(body.html.contains('D'));
+    // The two newest start together, so which asks first is up to the file
+    // calls before each request.
+    let newest = |mut order: Vec<String>| {
+        order[..2].sort();
+        order
+    };
+    let mut a_and_b = [a.raw.clone(), b.raw.clone()];
+    a_and_b.sort();
     assert_eq!(
-        h.download_order(),
-        [a.raw.clone(), b.raw.clone(), d.raw.clone()]
+        newest(h.download_order()),
+        [a_and_b[0].clone(), a_and_b[1].clone(), d.raw.clone()]
     );
 
     a_release.send(()).unwrap();
@@ -392,8 +400,13 @@ async fn prefetch_runs_newest_first_two_at_a_time_and_body_jumps_the_queue() {
     })
     .await;
     assert_eq!(
-        h.download_order(),
-        [a.raw.clone(), b.raw.clone(), d.raw.clone(), c.raw.clone()]
+        newest(h.download_order()),
+        [
+            a_and_b[0].clone(),
+            a_and_b[1].clone(),
+            d.raw.clone(),
+            c.raw.clone()
+        ]
     );
 }
 
