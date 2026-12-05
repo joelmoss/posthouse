@@ -38,3 +38,7 @@ targets:
         DEVELOPMENT_TEAM: B898J443L9
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_ENTITLEMENTS: Mac/Posthouse.entitlements
+      configs:
+        # Only Debug builds claim posthouse.localhost for passkeys.
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: Mac/Posthouse-Debug.entitlements

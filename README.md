@@ -35,6 +35,20 @@ bin/build-bridge # the engine as an XCFramework, for the apps
 cd apple && xcodegen && open Posthouse.xcodeproj
 ```
 
+The Mac app is signed with Posthouse's Apple Developer team, so building it
+needs Xcode signed in to an Apple ID on that team. The first build makes the
+provisioning profile: in Xcode, or with `xcodebuild -allowProvisioningUpdates
+-allowProvisioningDeviceRegistration`. Run the app from Xcode's own build
+folder: the system skips associated domains for an app in a temporary folder.
+
+For the app's passkeys to work against `https://posthouse.localhost`, turn on
+associated domains' developer mode once, so the Mac fetches the domain's
+`apple-app-site-association` straight from your server:
+
+```sh
+sudo swcutil developer-mode -e true
+```
+
 `bin/dev` with no arguments lists every command.
 
 ## Licence

@@ -14,12 +14,12 @@
 	<array>
 		<string>$(AppIdentifierPrefix)email.posthouse.shared</string>
 	</array>
-	<!-- Passkeys made on the website work in the app. posthouse.localhost
-	     is for local work, and needs `sudo swcutil developer-mode -e true`. -->
+	<!-- Passkeys made on the website work in the app. Debug builds use
+	     Posthouse-Debug.entitlements, which adds posthouse.localhost and
+	     keeps the rest of this file the same. -->
 	<key>com.apple.developer.associated-domains</key>
 	<array>
 		<string>webcredentials:posthouse.email</string>
-		<string>webcredentials:posthouse.localhost?mode=developer</string>
 	</array>
 </dict>
 </plist>

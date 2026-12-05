@@ -97,15 +97,17 @@ async fn passkey_script() -> impl IntoResponse {
     )
 }
 
+/// The Mac app's ID: the team ID, then the bundle ID, as `apple/project.yml`
+/// sets them. A change to either there must change this too.
+const MAC_APP_ID: &str = "B898J443L9.email.posthouse.mac";
+
 /// Names the apps that may use passkeys for this domain, so the Mac app's
 /// passkey sheet offers the passkeys made on the website. Apple's devices
 /// fetch it, through Apple's cache or, for posthouse.localhost in developer
 /// mode, straight from here. It must be JSON and never a redirect.
 async fn apple_app_site_association() -> impl IntoResponse {
-    (
-        [(CONTENT_TYPE, "application/json")],
-        r#"{"webcredentials":{"apps":["B898J443L9.email.posthouse.mac"]}}"#,
-    )
+    let file = serde_json::json!({ "webcredentials": { "apps": [MAC_APP_ID] } });
+    ([(CONTENT_TYPE, "application/json")], file.to_string())
 }
 
 async fn records_script() -> impl IntoResponse {
