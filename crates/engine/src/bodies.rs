@@ -428,6 +428,13 @@ impl Bodies {
         if hex(&hasher.finalize()) != *hash {
             self.remove(&partial).await?;
             tracing::warn!(mailbox_id = %source.mailbox_id, "a raw message didn't match its hash");
+            if resumed && have > 0 {
+                // The partial file may have been the bad part: start again
+                // from zero.
+                return Err(Failure::Bug(
+                    "a resumed raw message didn't match its hash".into(),
+                ));
+            }
             return Err(Failure::HashMismatch);
         }
         self.finish(store, hash).await
@@ -588,15 +595,16 @@ impl Bodies {
             }));
         }
         self.prefetching.store(true, Ordering::SeqCst);
-        self.start_worker(store);
+        self.start_worker(&Arc::downgrade(store));
         Ok(())
     }
 
-    /// Starts a prefetch worker, unless one is running.
-    fn start_worker(self: &Arc<Self>, store: &Arc<Store>) {
+    /// Starts a prefetch worker, unless one is running. It holds the store
+    /// weakly, so a sign-out can close it while prefetch waits.
+    fn start_worker(self: &Arc<Self>, store: &Weak<Store>) {
         if !self.working.swap(true, Ordering::SeqCst) {
             let bodies = Arc::clone(self);
-            let store = Arc::clone(store);
+            let store = Weak::clone(store);
             self.handle.spawn(
                 bodies
                     .prefetch(store)
@@ -607,13 +615,19 @@ impl Bodies {
 
     /// Downloads the queue, two at a time, waiting while held. Ends when
     /// the queue is empty.
-    async fn prefetch(self: Arc<Self>, store: Arc<Store>) {
+    async fn prefetch(self: Arc<Self>, store: Weak<Store>) {
         loop {
             while let Some(source) = self.next_queued().await {
                 let (source, permit) = source;
-                let download = self.download(&store, source.clone());
+                let Some(open) = store.upgrade() else {
+                    // The store is closed: signed out, or the engine dropped.
+                    self.working.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let download = self.download(&open, source.clone());
+                drop(open);
                 let bodies = Arc::clone(&self);
-                let store = Arc::clone(&store);
+                let store = Weak::clone(&store);
                 let task = async move {
                     let outcome = download.await;
                     drop(permit);
@@ -677,7 +691,7 @@ impl Bodies {
     ///   start.
     fn prefetched(
         self: &Arc<Self>,
-        store: &Arc<Store>,
+        store: &Weak<Store>,
         source: BodySource,
         outcome: Result<(), Failure>,
     ) {
@@ -715,7 +729,7 @@ impl Bodies {
 
     /// Puts a body back at the front of the queue, and makes sure a worker
     /// is there to wait for it, unless prefetch has stopped.
-    fn requeue(self: &Arc<Self>, store: &Arc<Store>, source: BodySource) {
+    fn requeue(self: &Arc<Self>, store: &Weak<Store>, source: BodySource) {
         if self.halted() || !self.prefetching.load(Ordering::SeqCst) {
             return;
         }
