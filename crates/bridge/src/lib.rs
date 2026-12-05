@@ -1,0 +1,189 @@
+//! The bridge from the engine to Swift: every UniFFI export, over
+//! `posthouse-engine`'s own Rust API (docs/engine.md, "The Swift bridge").
+//!
+//! **Async.** UniFFI polls a Rust future from Swift's side, on no tokio
+//! runtime. Every async call here goes straight to an engine call that
+//! already runs where tokio is: `body`, `part`, `sign_out` and `Auth`'s calls
+//! spawn their work onto the engine's own runtime and await its
+//! `JoinHandle`, which any executor can poll, and `stop` only sets a flag and
+//! awaits a channel. So the bridge needs neither UniFFI's tokio feature nor
+//! a runtime of its own, and it must never call tokio itself.
+
+mod callbacks;
+mod records;
+
+use std::sync::Arc;
+
+use posthouse_engine::auth as engine_auth;
+use posthouse_engine::engine as eng;
+use posthouse_engine::store::Store;
+
+pub use callbacks::{Logger, Observer, TokenStore};
+pub use records::*;
+
+uniffi::setup_scaffolding!();
+
+/// Signs in, before there is an engine. Keeps nothing on disk.
+#[derive(uniffi::Object)]
+pub struct Auth {
+    inner: engine_auth::Auth,
+}
+
+#[uniffi::export]
+impl Auth {
+    #[uniffi::constructor]
+    pub fn new(server_url: String, app: AppVersion) -> Result<Arc<Auth>, EngineError> {
+        let inner = engine_auth::Auth::new(&server_url, app.into())?;
+        Ok(Arc::new(Auth { inner }))
+    }
+
+    /// The WebAuthn options the system's passkey sheet needs.
+    pub async fn passkey_begin(&self) -> Result<PasskeyOptions, EngineError> {
+        Ok(self.inner.passkey_begin().await?.into())
+    }
+
+    /// Signs in with the assertion the passkey sheet returned for the last
+    /// `passkey_begin`.
+    pub async fn passkey_finish(
+        &self,
+        assertion: Assertion,
+        device: NewDevice,
+    ) -> Result<TokenPair, EngineError> {
+        let pair = self
+            .inner
+            .passkey_finish(assertion.into(), device.into())
+            .await?;
+        Ok(pair.into())
+    }
+
+    /// Signs in with a Sign-in address and password.
+    pub async fn sign_in_password(
+        &self,
+        sign_in_address: String,
+        password: String,
+        device: NewDevice,
+    ) -> Result<TokenPair, EngineError> {
+        let pair = self
+            .inner
+            .sign_in_password(sign_in_address, password, device.into())
+            .await?;
+        Ok(pair.into())
+    }
+}
+
+/// The engine an app opens once signed in. The app reads through it too.
+#[derive(uniffi::Object)]
+pub struct Engine {
+    inner: eng::Engine,
+}
+
+#[uniffi::export]
+impl Engine {
+    /// Opens the store in `config.data_dir`, signed in with `tokens`.
+    /// Nothing is sent until `start()`.
+    #[uniffi::constructor]
+    pub fn open(
+        config: EngineConfig,
+        tokens: TokenPair,
+        token_store: Arc<dyn TokenStore>,
+        observer: Arc<dyn Observer>,
+        logger: Arc<dyn Logger>,
+    ) -> Result<Arc<Engine>, EngineError> {
+        let inner = eng::Engine::open(
+            config.into(),
+            tokens.try_into()?,
+            callbacks::token_store(token_store),
+            callbacks::observer(observer),
+            callbacks::logger(logger),
+        )?;
+        Ok(Arc::new(Engine { inner }))
+    }
+
+    /// Starts the sync loop and opens the live connection.
+    pub fn start(&self) {
+        self.inner.start();
+    }
+
+    /// Stops the sync loop and the live connection, and returns once both
+    /// have.
+    pub async fn stop(&self) {
+        self.inner.stop().await;
+    }
+
+    /// Syncs every Mailbox now, cutting short any wait.
+    pub fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+
+    /// The network came back or changed: syncs now.
+    pub fn network_changed(&self) {
+        self.inner.network_changed();
+    }
+
+    /// Fetches the Mailboxes again, then syncs every one.
+    pub fn refresh_mailboxes(&self) {
+        self.inner.refresh_mailboxes();
+    }
+
+    /// Signs the Device out, deletes the data directory and calls
+    /// `signed_out`. Fails with `Offline`, keeping everything, when the
+    /// server can't be reached.
+    pub async fn sign_out(&self) -> Result<(), EngineError> {
+        Ok(self.inner.sign_out().await?)
+    }
+
+    /// Every Mailbox in the store.
+    pub fn mailboxes(&self) -> Result<Vec<Mailbox>, EngineError> {
+        let mailboxes = self.store()?.mailboxes()?;
+        Ok(mailboxes.into_iter().map(Into::into).collect())
+    }
+
+    /// The Mailbox's Labels, by name.
+    pub fn labels(&self, mailbox_id: String) -> Result<Vec<Label>, EngineError> {
+        let labels = self.store()?.labels(id(&mailbox_id)?)?;
+        Ok(labels.into_iter().map(Into::into).collect())
+    }
+
+    /// How many Threads the View holds.
+    pub fn row_count(&self, view: View) -> Result<u32, EngineError> {
+        Ok(self.store()?.row_count((&view).try_into()?)?)
+    }
+
+    /// Up to `limit` of the View's Threads, newest first, skipping the first
+    /// `offset`.
+    pub fn rows(&self, view: View, offset: u32, limit: u32) -> Result<Vec<Row>, EngineError> {
+        let rows = self.store()?.rows((&view).try_into()?, offset, limit)?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// The Thread's Messages, oldest first.
+    pub fn thread(
+        &self,
+        mailbox_id: String,
+        thread_id: String,
+    ) -> Result<Vec<Message>, EngineError> {
+        let messages = self.store()?.thread(id(&mailbox_id)?, id(&thread_id)?)?;
+        messages.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// The Message's body, sanitised for the web view. Its raw message is
+    /// downloaded first if it isn't cached.
+    pub async fn body(&self, message_id: String, allow_remote: bool) -> Result<Body, EngineError> {
+        let body = self.inner.body(id(&message_id)?, allow_remote).await?;
+        Ok(body.into())
+    }
+
+    /// One part of the Message, such as `1.2`, from its cached raw message.
+    pub async fn part(&self, message_id: String, part: String) -> Result<Part, EngineError> {
+        let part = self.inner.part(id(&message_id)?, part).await?;
+        Ok(part.into())
+    }
+}
+
+impl Engine {
+    /// The store, for one read. The handle isn't kept: sign-out closes the
+    /// store, and a read after it fails with `SignedOut`.
+    fn store(&self) -> Result<Arc<Store>, EngineError> {
+        Ok(self.inner.store()?)
+    }
+}

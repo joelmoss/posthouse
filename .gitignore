@@ -8,6 +8,11 @@
 DerivedData/
 xcuserdata/
 
+# Built by bin/build-bridge: the engine's XCFramework, with its generated
+# header and module map, and the generated Swift bindings
+/apple/Shared/PosthouseEngine.xcframework/
+/apple/Shared/Sources/PosthouseEngine/
+
 # Production Rspamd overlay (thresholds, rules). Never committed: see docs/adr/0003.
 /edge/rspamd/override.d/
 

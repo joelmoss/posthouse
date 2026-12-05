@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Builds the engine for the Apple apps: compiles crates/bridge for macOS on
+# Apple silicon, generates its Swift bindings, and packs them into
+# apple/Shared/PosthouseEngine.xcframework, which apple/Shared links. The
+# generated Swift goes in apple/Shared/Sources/PosthouseEngine/. Neither is
+# committed. iOS and the simulator join in M4.
+#
+#   bin/build-bridge          build in release mode
+#   bin/build-bridge --debug  build in debug mode, faster to compile
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+target=aarch64-apple-darwin
+# The apps' oldest macOS (apple/project.yml), so the C code the engine
+# bundles, such as SQLite, links without warnings.
+export MACOSX_DEPLOYMENT_TARGET=26.0
+framework="$root/apple/Shared/PosthouseEngine.xcframework"
+swift_dir="$root/apple/Shared/Sources/PosthouseEngine"
+
+profile=release
+cargo_profile=(--release)
+case "${1:-}" in
+  "") ;;
+  --debug) profile=debug; cargo_profile=() ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
+
+cd "$root"
+target_dir="$(cargo metadata --format-version 1 --no-deps \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+library="$target_dir/$target/$profile/libposthouse_bridge.a"
+
+echo "Compiling the engine for $target ($profile)"
+cargo build --locked --package posthouse-bridge --lib --target "$target" ${cargo_profile[@]+"${cargo_profile[@]}"}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+echo "Generating the Swift bindings"
+# The bindings generator is the bridge's own binary, so its UniFFI version
+# always matches the library's. Given a library, it reads the exports from it.
+cargo run --locked --quiet --package posthouse-bridge --features cli --bin uniffi-bindgen -- \
+  generate "$library" --language swift --out-dir "$tmp/generated"
+
+# The XCFramework's headers: the C header and a module map, which must be
+# called module.modulemap.
+mkdir -p "$tmp/headers"
+cp "$tmp/generated/PosthouseEngineFFI.h" "$tmp/headers/"
+cp "$tmp/generated/PosthouseEngineFFI.modulemap" "$tmp/headers/module.modulemap"
+
+echo "Packing $framework"
+rm -rf "$framework"
+xcodebuild -create-xcframework -library "$library" -headers "$tmp/headers" \
+  -output "$framework" >/dev/null
+
+mkdir -p "$swift_dir"
+cp "$tmp/generated/PosthouseEngine.swift" "$swift_dir/PosthouseEngine.swift"
+echo "Done."
