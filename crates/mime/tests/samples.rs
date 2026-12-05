@@ -16,6 +16,7 @@ const INLINE_IMAGES: &[u8] = include_bytes!("samples/inline-images.eml");
 const ENCODED_HEADERS: &[u8] = include_bytes!("samples/encoded-headers.eml");
 const ISO_2022_JP: &[u8] = include_bytes!("samples/iso-2022-jp.eml");
 const MALFORMED: &[u8] = include_bytes!("samples/malformed.eml");
+const LIST_FOOTER: &[u8] = include_bytes!("samples/list-footer.eml");
 
 const AGENDA_PDF: &[u8] = include_bytes!("samples/agenda.pdf");
 const LOGO_GIF: &[u8] = include_bytes!("samples/logo.gif");
@@ -29,6 +30,7 @@ const ALL: &[&[u8]] = &[
     ENCODED_HEADERS,
     ISO_2022_JP,
     MALFORMED,
+    LIST_FOOTER,
 ];
 
 fn person(name: Option<&str>, address: &str) -> Person {
@@ -642,4 +644,78 @@ fn multipart_alternative_shows_its_html() {
 #[test]
 fn bytes_that_arent_a_message_have_an_empty_text_body() {
     assert_eq!(body(b"").text, BodyText::Text(String::new()));
+}
+
+#[test]
+fn a_text_part_beside_the_html_shows_in_order_escaped_once() {
+    // A mailing list's footer, added after `multipart/alternative`.
+    let shown = body(LIST_FOOTER);
+
+    let BodyText::Html(html) = &shown.text else {
+        panic!("expected HTML, got {:?}", shown.text);
+    };
+    let main = html.find("<b>Thursday</b>").expect(html);
+    let footer = html
+        .find(r#"<div style="white-space: pre-wrap">Tea mailing list &lt;list@example.org&gt;"#)
+        .expect(html);
+    assert!(main < footer, "{html}");
+    assert!(
+        html.contains(r#"write "&amp;lt;stop&amp;gt;" to us</div>"#),
+        "{html}"
+    );
+    assert!(
+        !html.contains("The tasting is on Thursday."),
+        "the text alternative shows too"
+    );
+}
+
+#[test]
+fn inline_media_nothing_refers_to_is_an_attachment() {
+    let message = parse(LIST_FOOTER);
+
+    assert_eq!(
+        message.attachments,
+        vec![attachment("2", None, "image/gif", LOGO_GIF.len())]
+    );
+    // Media the HTML uses by `cid:` stays out.
+    assert!(
+        !parse(INLINE_IMAGES)
+            .attachments
+            .iter()
+            .any(|attachment| attachment.part == "1.2")
+    );
+}
+
+#[test]
+fn of_two_parts_with_one_content_id_the_first_is_kept() {
+    let raw = message(
+        "Content-Type: multipart/related; boundary=b
+
+--b
+Content-Type: text/html
+
+<img src=\"cid:logo@example.com\">
+--b
+Content-Type: image/gif
+Content-ID: <logo@example.com>
+
+first
+--b
+Content-Type: image/gif
+Content-ID: <LOGO@example.com>
+
+second
+--b--
+",
+    );
+
+    let shown = body(&raw);
+
+    assert_eq!(
+        shown
+            .content_ids
+            .get("logo@example.com")
+            .map(String::as_str),
+        Some("2")
+    );
 }

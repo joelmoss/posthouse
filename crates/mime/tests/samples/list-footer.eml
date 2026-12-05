@@ -1,0 +1,34 @@
+From: Ann Lee <ann@example.com>
+To: list@example.org
+Subject: [Tea] Thursday tasting
+Date: Sat, 5 Dec 2026 09:00:00 +0000
+Message-ID: <footer1@lists.example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mixed"
+
+--mixed
+Content-Type: multipart/alternative; boundary="alt"
+
+--alt
+Content-Type: text/plain; charset=us-ascii
+
+The tasting is on Thursday.
+--alt
+Content-Type: text/html; charset=us-ascii
+
+<p>The tasting is on <b>Thursday</b>.</p>
+--alt--
+
+--mixed
+Content-Type: image/gif
+Content-Disposition: inline
+Content-Transfer-Encoding: base64
+
+R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
+--mixed
+Content-Type: text/plain; charset=us-ascii
+Content-Disposition: inline
+
+Tea mailing list <list@example.org>
+Unsubscribe: write "&lt;stop&gt;" to us
+--mixed--
