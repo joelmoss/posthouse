@@ -384,9 +384,11 @@ number. The engine passes that map to the sanitiser as `content_ids`, so
   does: from 1 second, doubling, up to 5 minutes. A success resets it.
   Prefetch then goes on by itself, and a cut-off download resumes with
   `Range`. Either way the body goes back at the front of the queue.
-- A body the server doesn't have (`404`), or whose bytes don't match, isn't
-  prefetched again until the engine is opened again. `body()` still tries.
-- After any other failure, such as a `416` for a resume or a full disk, the
+- A body the server doesn't have (`404`), or whose bytes don't match when
+  downloaded from the start, isn't prefetched again until the engine is
+  opened again. `body()` still tries.
+- After any other failure, such as a `416` for a resume, a resume whose
+  bytes don't match, or a full disk, the
   body is queued again on the next pass that syncs every Mailbox, and
   downloads from the start if its `.part` file was deleted.
 - `stop()` empties the queue. Dropping the engine or signing out stops

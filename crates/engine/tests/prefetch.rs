@@ -265,3 +265,23 @@ async fn a_cut_off_prefetch_backs_off_on_its_own_and_resumes_with_range() {
     assert!(at[1] < at[0] + Duration::from_secs(2), "{at:?}");
     assert!(at[2] >= at[1] + Duration::from_secs(2), "{at:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_onto_a_damaged_partial_file_is_fetched_whole_on_the_next_pass() {
+    let h = harness();
+    let raw = long("Damaged. ");
+    let message = h.deliver(&raw);
+    std::fs::write(
+        h.bodies().join(format!("{}.part", message.raw)),
+        b"not these",
+    )
+    .unwrap();
+
+    h.start().await;
+    until("the resume is tried", || h.downloads(&message).len() == 1).await;
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+    until("the body is cached", || h.has_file(&message)).await;
+
+    assert_eq!(h.ranges(&message), [Some("bytes=9-".into()), None]);
+}
