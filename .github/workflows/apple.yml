@@ -9,6 +9,9 @@ on:
       - "crates/engine/**"
       - "crates/protocol/**"
       - "crates/mime/**"
+      - "crates/bridge/**"
+      - "bin/build-bridge"
+      - "Cargo.lock"
       - ".github/workflows/apple.yml"
   pull_request:
     paths:
@@ -16,6 +19,9 @@ on:
       - "crates/engine/**"
       - "crates/protocol/**"
       - "crates/mime/**"
+      - "crates/bridge/**"
+      - "bin/build-bridge"
+      - "Cargo.lock"
       - ".github/workflows/apple.yml"
 
 concurrency:
@@ -27,6 +33,15 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      # The app links the package, which links the engine's XCFramework, so
+      # it is built first.
+      - run: bin/build-bridge
+      - run: swift test
+        working-directory: apple/Shared
       - run: brew install xcodegen
       - run: xcodegen
         working-directory: apple
