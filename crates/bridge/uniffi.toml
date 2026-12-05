@@ -4,3 +4,10 @@
 module_name = "PosthouseEngine"
 ffi_module_name = "PosthouseEngineFFI"
 ffi_module_filename = "PosthouseEngineFFI"
+
+# Engine IDs cross as Foundation's UUID (src/records.rs).
+[bindings.swift.custom_types.Uuid]
+type_name = "UUID"
+imports = ["Foundation"]
+lift = "UUID(uuidString: {})!"
+lower = "{}.uuidString"

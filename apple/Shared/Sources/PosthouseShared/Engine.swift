@@ -1,11 +1,13 @@
 import Foundation
-import PosthouseEngine
+// The bindings' names don't clash with SwiftUI's, Foundation's or os's, so
+// an app file needs only `import PosthouseShared`.
+@_exported import PosthouseEngine
 
 /// What the engine reports in the background: the `Observer`'s calls, as
 /// values on a stream.
 public enum EngineEvent: Sendable, Equatable {
     /// These Views have new rows, or rows that changed or went.
-    case viewsChanged([View])
+    case viewsChanged([MailView])
     case status(SyncStatus)
     /// The engine has deleted its data. Delete the tokens and show the
     /// sign-in screen.
@@ -16,8 +18,9 @@ extension Engine {
     /// Opens the engine, with closures for the tokens and the logs, and its
     /// events as a stream, which ends once the engine is released.
     ///
-    /// It throws an `EngineError`. `saveTokens` must keep each pair, in the Keychain, before it returns:
-    /// the engine uses the pair only once it has.
+    /// It throws an `EngineError`. `saveTokens` must keep each pair, in the
+    /// Keychain, before it returns: the engine uses the pair only once it
+    /// has.
     public static func open(
         config: EngineConfig,
         tokens: TokenPair,
@@ -48,7 +51,7 @@ private final class SavesTokens: TokenStore {
     }
 }
 
-private final class Logs: Logger {
+private final class Logs: EngineLogger {
     let write: @Sendable (LogLevel, String) -> Void
 
     init(_ write: @escaping @Sendable (LogLevel, String) -> Void) {
@@ -72,7 +75,7 @@ private final class StreamsEvents: Observer {
         continuation.finish()
     }
 
-    func viewsChanged(views: [View]) {
+    func viewsChanged(views: [MailView]) {
         continuation.yield(.viewsChanged(views))
     }
 

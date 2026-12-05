@@ -1,7 +1,6 @@
 import Foundation
 import Testing
 
-import PosthouseEngine
 import PosthouseShared
 
 /// Proves the bridge: an engine opens through the bindings and answers a
@@ -18,7 +17,7 @@ import PosthouseShared
             app: AppVersion(platform: .mac, version: "0.1.0", build: "1")
         ),
         tokens: TokenPair(
-            deviceId: UUID().uuidString,
+            deviceId: UUID(),
             accessToken: "made-up-access",
             accessExpiresAt: "2026-12-05T12:00:00Z",
             refreshToken: "made-up-refresh",
@@ -28,7 +27,7 @@ import PosthouseShared
         log: { _, _ in }
     )
 
-    let view = View(mailboxId: UUID().uuidString, labelId: UUID().uuidString)
+    let view = MailView(mailboxId: UUID(), labelId: UUID())
     #expect(try engine.rowCount(view: view) == 0)
     #expect(try engine.rows(view: view, offset: 0, limit: 50).isEmpty)
     #expect(try engine.mailboxes().isEmpty)
