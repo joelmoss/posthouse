@@ -31,7 +31,7 @@ let package = Package(
         .binaryTarget(name: "PosthouseEngineFFI", path: "PosthouseEngine.xcframework"),
         .testTarget(
             name: "PosthouseSharedTests",
-            dependencies: ["PosthouseShared", "PosthouseEngine"]
+            dependencies: ["PosthouseShared"]
         ),
     ]
 )

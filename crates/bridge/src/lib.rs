@@ -17,8 +17,9 @@ use std::sync::Arc;
 use posthouse_engine::auth as engine_auth;
 use posthouse_engine::engine as eng;
 use posthouse_engine::store::Store;
+use uuid::Uuid;
 
-pub use callbacks::{Logger, Observer, TokenStore};
+pub use callbacks::{EngineLogger, Observer, TokenStore};
 pub use records::*;
 
 uniffi::setup_scaffolding!();
@@ -87,11 +88,11 @@ impl Engine {
         tokens: TokenPair,
         token_store: Arc<dyn TokenStore>,
         observer: Arc<dyn Observer>,
-        logger: Arc<dyn Logger>,
+        logger: Arc<dyn EngineLogger>,
     ) -> Result<Arc<Engine>, EngineError> {
         let inner = eng::Engine::open(
             config.into(),
-            tokens.try_into()?,
+            tokens.into(),
             callbacks::token_store(token_store),
             callbacks::observer(observer),
             callbacks::logger(logger),
@@ -139,43 +140,39 @@ impl Engine {
     }
 
     /// The Mailbox's Labels, by name.
-    pub fn labels(&self, mailbox_id: String) -> Result<Vec<Label>, EngineError> {
-        let labels = self.store()?.labels(id(&mailbox_id)?)?;
+    pub fn labels(&self, mailbox_id: Uuid) -> Result<Vec<MailLabel>, EngineError> {
+        let labels = self.store()?.labels(mailbox_id)?;
         Ok(labels.into_iter().map(Into::into).collect())
     }
 
     /// How many Threads the View holds.
-    pub fn row_count(&self, view: View) -> Result<u32, EngineError> {
-        Ok(self.store()?.row_count((&view).try_into()?)?)
+    pub fn row_count(&self, view: MailView) -> Result<u32, EngineError> {
+        Ok(self.store()?.row_count(view.into())?)
     }
 
     /// Up to `limit` of the View's Threads, newest first, skipping the first
     /// `offset`.
-    pub fn rows(&self, view: View, offset: u32, limit: u32) -> Result<Vec<Row>, EngineError> {
-        let rows = self.store()?.rows((&view).try_into()?, offset, limit)?;
+    pub fn rows(&self, view: MailView, offset: u32, limit: u32) -> Result<Vec<Row>, EngineError> {
+        let rows = self.store()?.rows(view.into(), offset, limit)?;
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
     /// The Thread's Messages, oldest first.
-    pub fn thread(
-        &self,
-        mailbox_id: String,
-        thread_id: String,
-    ) -> Result<Vec<Message>, EngineError> {
-        let messages = self.store()?.thread(id(&mailbox_id)?, id(&thread_id)?)?;
+    pub fn thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>, EngineError> {
+        let messages = self.store()?.thread(mailbox_id, thread_id)?;
         messages.into_iter().map(TryInto::try_into).collect()
     }
 
     /// The Message's body, sanitised for the web view. Its raw message is
     /// downloaded first if it isn't cached.
-    pub async fn body(&self, message_id: String, allow_remote: bool) -> Result<Body, EngineError> {
-        let body = self.inner.body(id(&message_id)?, allow_remote).await?;
+    pub async fn body(&self, message_id: Uuid, allow_remote: bool) -> Result<Body, EngineError> {
+        let body = self.inner.body(message_id, allow_remote).await?;
         Ok(body.into())
     }
 
     /// One part of the Message, such as `1.2`, from its cached raw message.
-    pub async fn part(&self, message_id: String, part: String) -> Result<Part, EngineError> {
-        let part = self.inner.part(id(&message_id)?, part).await?;
+    pub async fn part(&self, message_id: Uuid, part: String) -> Result<Part, EngineError> {
+        let part = self.inner.part(message_id, part).await?;
         Ok(part.into())
     }
 }

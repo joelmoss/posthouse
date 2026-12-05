@@ -601,18 +601,23 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
   reads: `mailboxes()`, `labels(mailbox_id)`, `row_count(view)`,
   `rows(view, offset, limit)` and `thread(mailbox_id, thread_id)`, the
   Thread's Messages. The app reads through `Engine`, with no store object.
-- `TokenStore`, `Observer` and `Logger`, as traits the app implements.
-- Records for the token pair, Mailboxes, Labels, Views, rows, Messages,
-  bodies and parts, and enums for the status, the sign-out reason and
-  `EngineError`.
+- `TokenStore`, `Observer` and `EngineLogger`, as traits the app implements.
+- Records for the token pair, Mailboxes, Labels (`MailLabel`), Views
+  (`MailView`), rows, Messages, bodies and parts, and enums for the status,
+  the sign-out reason and `EngineError`.
 - Async calls, such as `body()` and `sign_out()`, are Swift `async`. UniFFI
   polls them from Swift, with no tokio runtime there, so each runs on the
   engine's runtime, as the engine's calls already do.
 
-IDs cross as strings. An ID that won't parse fails with `NotFound`, and a
-token pair whose Device ID won't parse fails with `SignedOut`. Times cross
-as Swift `Date`s, before 1970 too. A Message's `date` is `nil` only when its
-`Date` header is missing or unreadable. The token pair's expiry times stay
+No exported name clashes with SwiftUI's, Foundation's or os's: a View is a
+`MailView`, a Label a `MailLabel`, and the logger trait `EngineLogger`. A
+Swift test file imports SwiftUI with the bindings to keep it so.
+
+IDs cross as Foundation `UUID`s, through their strings, so a `MailView` the
+app builds equals one `viewsChanged` reports, and no ID from Swift can fail
+to parse. That includes the token pair's Device ID. Times cross as Swift
+`Date`s, before 1970 too. A Message's `date` is `nil` only when its `Date`
+header is missing or unreadable. The token pair's expiry times stay
 strings: the app only keeps the pair and hands it back.
 
 ### Building it
@@ -622,7 +627,8 @@ strings: the app only keeps the pair and hands it back.
 `apple/Shared/PosthouseEngine.xcframework`. The generated Swift goes in
 `apple/Shared/Sources/PosthouseEngine/`. Neither is committed, so run the
 script before building `apple/Shared` or the app. `--debug` builds faster.
-iOS and the simulator join in M4.
+iOS and the simulator join in M4. `crates/bridge/uniffi.toml` names the
+Swift module and maps IDs to `UUID`.
 
 The bindings come from the bridge's own `uniffi-bindgen` binary, so its
 version always matches the library's. `swift test` in `apple/Shared` runs
@@ -630,7 +636,8 @@ the Swift test, which opens an engine and reads an empty View.
 
 ### How an app drives the engine
 
-`PosthouseShared` wraps the bindings thinly. `Engine.open` there takes
+`PosthouseShared` wraps the bindings thinly and re-exports them, so an app
+file needs only `import PosthouseShared`. `Engine.open` there takes
 closures for the tokens and the logs, and returns the engine with its
 `Observer` events as an `AsyncStream`.
 

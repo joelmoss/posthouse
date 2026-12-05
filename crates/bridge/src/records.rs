@@ -1,7 +1,8 @@
 //! The records and enums that cross to Swift, and their conversions from
 //! and to the engine's own types.
 //!
-//! IDs cross as `String`, and are parsed here. Times cross as UniFFI's
+//! IDs cross as Foundation's `UUID`, which a custom type maps to `Uuid`
+//! through its string, so the app can't send one that won't parse. Times cross as UniFFI's
 //! timestamp, a Swift `Date`: the engine's own `SystemTime`s as they are, and
 //! the protocol's RFC 3339 times, such as a Row's `received_at`, parsed. A
 //! token pair's expiry times stay strings: the app only keeps the pair and
@@ -56,11 +57,13 @@ impl From<engine_store::Error> for EngineError {
     }
 }
 
-/// An ID from the app. One that won't parse names nothing the engine
-/// holds, so it is `NotFound`.
-pub(crate) fn id(text: &str) -> Result<Uuid, EngineError> {
-    Uuid::parse_str(text).map_err(|_| EngineError::NotFound)
-}
+// Swift's side, `UUID`, is set in uniffi.toml. Swift sends `uuidString`,
+// in upper case, which parses as well as the engine's lower case.
+uniffi::custom_type!(Uuid, String, {
+    remote,
+    lower: |id| id.to_string(),
+    try_lift: |text| Ok(Uuid::parse_str(&text)?),
+});
 
 /// A time the server sent, as the store keeps it: RFC 3339, in UTC.
 fn time(text: &str) -> Result<SystemTime, EngineError> {
@@ -139,7 +142,7 @@ impl From<EngineConfig> for eng::EngineConfig {
 /// The tokens a sign-in returns, which the app keeps in the Keychain.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TokenPair {
-    pub device_id: String,
+    pub device_id: Uuid,
     pub access_token: String,
     pub access_expires_at: String,
     pub refresh_token: String,
@@ -157,7 +160,7 @@ impl std::fmt::Debug for TokenPair {
 impl From<protocol::TokenPair> for TokenPair {
     fn from(pair: protocol::TokenPair) -> TokenPair {
         TokenPair {
-            device_id: pair.device_id.to_string(),
+            device_id: pair.device_id,
             access_token: pair.access_token,
             access_expires_at: pair.access_expires_at,
             refresh_token: pair.refresh_token,
@@ -166,19 +169,15 @@ impl From<protocol::TokenPair> for TokenPair {
     }
 }
 
-impl TryFrom<TokenPair> for protocol::TokenPair {
-    type Error = EngineError;
-
-    /// A pair whose Device ID won't parse can't sign anything in, so it is
-    /// `SignedOut`: the app shows the sign-in screen.
-    fn try_from(pair: TokenPair) -> Result<Self, EngineError> {
-        Ok(Self {
-            device_id: Uuid::parse_str(&pair.device_id).map_err(|_| EngineError::SignedOut)?,
+impl From<TokenPair> for protocol::TokenPair {
+    fn from(pair: TokenPair) -> Self {
+        Self {
+            device_id: pair.device_id,
             access_token: pair.access_token,
             access_expires_at: pair.access_expires_at,
             refresh_token: pair.refresh_token,
             refresh_expires_at: pair.refresh_expires_at,
-        })
+        }
     }
 }
 
@@ -202,7 +201,7 @@ impl From<NewDevice> for protocol::NewDevice {
 /// The WebAuthn request options the system's passkey sheet needs.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PasskeyOptions {
-    pub challenge_id: String,
+    pub challenge_id: Uuid,
     pub challenge: String,
     pub rp_id: String,
     pub timeout_ms: u32,
@@ -212,7 +211,7 @@ pub struct PasskeyOptions {
 impl From<protocol::PasskeyOptions> for PasskeyOptions {
     fn from(options: protocol::PasskeyOptions) -> PasskeyOptions {
         PasskeyOptions {
-            challenge_id: options.challenge_id.to_string(),
+            challenge_id: options.challenge_id,
             challenge: options.public_key.challenge,
             rp_id: options.public_key.rp_id,
             timeout_ms: options.public_key.timeout_ms,
@@ -246,8 +245,8 @@ impl From<Assertion> for protocol::Assertion {
 /// A Mailbox the store holds.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Mailbox {
-    pub id: String,
-    pub workspace_id: String,
+    pub id: Uuid,
+    pub workspace_id: Uuid,
     /// `None` while the Mailbox has no primary address.
     pub primary_address: Option<String>,
     pub version: i64,
@@ -256,8 +255,8 @@ pub struct Mailbox {
 impl From<protocol::MailboxSummary> for Mailbox {
     fn from(m: protocol::MailboxSummary) -> Mailbox {
         Mailbox {
-            id: m.id.to_string(),
-            workspace_id: m.workspace_id.to_string(),
+            id: m.id,
+            workspace_id: m.workspace_id,
             primary_address: m.primary_address,
             version: m.version,
         }
@@ -286,9 +285,10 @@ impl From<protocol::LabelRole> for LabelRole {
     }
 }
 
+/// A Label, named `MailLabel` so it doesn't clash with SwiftUI's `Label`.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct Label {
-    pub id: String,
+pub struct MailLabel {
+    pub id: Uuid,
     pub version: i64,
     /// `/` nests one Label under another.
     pub name: String,
@@ -296,10 +296,10 @@ pub struct Label {
     pub role: Option<LabelRole>,
 }
 
-impl From<protocol::Label> for Label {
-    fn from(l: protocol::Label) -> Label {
-        Label {
-            id: l.id.to_string(),
+impl From<protocol::Label> for MailLabel {
+    fn from(l: protocol::Label) -> MailLabel {
+        MailLabel {
+            id: l.id,
             version: l.version,
             name: l.name,
             role: l.role.map(Into::into),
@@ -307,30 +307,29 @@ impl From<protocol::Label> for Label {
     }
 }
 
-/// One Label of one Mailbox, as the app lists it.
+/// A View: one Label of one Mailbox, as the app lists it. Named
+/// `MailView` so it doesn't clash with SwiftUI's `View`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
-pub struct View {
-    pub mailbox_id: String,
-    pub label_id: String,
+pub struct MailView {
+    pub mailbox_id: Uuid,
+    pub label_id: Uuid,
 }
 
-impl From<engine_store::View> for View {
-    fn from(v: engine_store::View) -> View {
-        View {
-            mailbox_id: v.mailbox_id.to_string(),
-            label_id: v.label_id.to_string(),
+impl From<engine_store::View> for MailView {
+    fn from(v: engine_store::View) -> MailView {
+        MailView {
+            mailbox_id: v.mailbox_id,
+            label_id: v.label_id,
         }
     }
 }
 
-impl TryFrom<&View> for engine_store::View {
-    type Error = EngineError;
-
-    fn try_from(v: &View) -> Result<Self, EngineError> {
-        Ok(Self {
-            mailbox_id: id(&v.mailbox_id)?,
-            label_id: id(&v.label_id)?,
-        })
+impl From<MailView> for engine_store::View {
+    fn from(v: MailView) -> Self {
+        Self {
+            mailbox_id: v.mailbox_id,
+            label_id: v.label_id,
+        }
     }
 }
 
@@ -357,7 +356,7 @@ fn people(people: Vec<protocol::Person>) -> Vec<Person> {
 /// A Thread as a View lists it.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Row {
-    pub thread_id: String,
+    pub thread_id: Uuid,
     /// What the View sorts by: the newest `received_at` among the Messages
     /// carrying its Label.
     pub sorted_at: SystemTime,
@@ -377,7 +376,7 @@ impl TryFrom<engine_store::Row> for Row {
 
     fn try_from(r: engine_store::Row) -> Result<Row, EngineError> {
         Ok(Row {
-            thread_id: r.thread_id.to_string(),
+            thread_id: r.thread_id,
             sorted_at: time(&r.sorted_at)?,
             received_at: time(&r.received_at)?,
             subject: r.subject,
@@ -429,8 +428,8 @@ impl From<protocol::Attachment> for Attachment {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Message {
-    pub id: String,
-    pub thread_id: String,
+    pub id: Uuid,
+    pub thread_id: Uuid,
     pub version: i64,
     /// The raw message's size, in bytes.
     pub size: i64,
@@ -447,7 +446,7 @@ pub struct Message {
     pub snippet: String,
     pub attachments: Vec<Attachment>,
     /// The IDs of the Labels it carries.
-    pub labels: Vec<String>,
+    pub labels: Vec<Uuid>,
     pub flags: Vec<Flag>,
 }
 
@@ -456,8 +455,8 @@ impl TryFrom<protocol::Message> for Message {
 
     fn try_from(m: protocol::Message) -> Result<Message, EngineError> {
         Ok(Message {
-            id: m.id.to_string(),
-            thread_id: m.thread_id.to_string(),
+            id: m.id,
+            thread_id: m.thread_id,
             version: m.version,
             size: m.size,
             received_at: time(&m.received_at)?,
@@ -470,7 +469,7 @@ impl TryFrom<protocol::Message> for Message {
             message_id: m.message_id,
             snippet: m.snippet,
             attachments: m.attachments.into_iter().map(Into::into).collect(),
-            labels: m.labels.iter().map(Uuid::to_string).collect(),
+            labels: m.labels,
             flags: m.flags.into_iter().map(Into::into).collect(),
         })
     }
@@ -585,19 +584,6 @@ impl From<engine_log::LogLevel> for LogLevel {
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_id_that_wont_parse_is_not_found() {
-        assert_eq!(id("not-a-uuid"), Err(EngineError::NotFound));
-        let view = View {
-            mailbox_id: Uuid::nil().to_string(),
-            label_id: "nope".into(),
-        };
-        assert_eq!(
-            engine_store::View::try_from(&view),
-            Err(EngineError::NotFound)
-        );
-    }
-
     fn message(date: Option<&str>) -> protocol::Message {
         protocol::Message {
             id: Uuid::nil(),
@@ -648,20 +634,5 @@ mod tests {
         let date = |text| Message::try_from(message(Some(text))).unwrap().date;
         assert_eq!(date("yesterday"), None);
         assert_eq!(date("1968-13-01T00:00:00Z"), None);
-    }
-
-    #[test]
-    fn a_token_pair_whose_device_id_wont_parse_is_signed_out() {
-        let pair = TokenPair {
-            device_id: "nope".into(),
-            access_token: String::new(),
-            access_expires_at: String::new(),
-            refresh_token: String::new(),
-            refresh_expires_at: String::new(),
-        };
-        assert_eq!(
-            protocol::TokenPair::try_from(pair).err(),
-            Some(EngineError::SignedOut)
-        );
     }
 }
