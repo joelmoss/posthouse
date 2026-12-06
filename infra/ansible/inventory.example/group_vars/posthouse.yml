@@ -4,7 +4,8 @@
 # The Google Cloud project that holds the secrets in Secret Manager.
 posthouse_secrets_project: example-secrets-project
 
-# The one admin user, and the public keys it signs in with.
+# The one admin user, and the public keys it signs in with. Don't set
+# ansible_user: site.yml chooses between root and the admin user itself.
 posthouse_admin_user: example-admin
 posthouse_admin_ssh_keys:
   - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyExampleKeyExampleKeyExampleKey12 admin@example

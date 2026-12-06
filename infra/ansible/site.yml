@@ -17,31 +17,40 @@
   gather_facts: false
   become: false
   tasks:
-    - name: Try signing in as the admin user
-      ansible.builtin.command:
-        argv:
-          - ssh
-          - -o
-          - BatchMode=yes
-          - -o
-          - ConnectTimeout=10
-          - -o
-          - StrictHostKeyChecking=accept-new
-          - -p
-          - "{{ ansible_port | default(22) }}"
-          - "{{ posthouse_admin_user }}@{{ ansible_host | default(inventory_hostname) }}"
-          - "true"
-      delegate_to: localhost
+    # Through Ansible's own connection, so the inventory's key, ssh options
+    # and host key checks all apply. sudo is part of the check: a run that
+    # stopped before the admin user got sudo falls back to root, which sshd
+    # still accepts until the base role is done.
+    - name: Try signing in as the admin user, and using sudo
+      ansible.builtin.raw: sudo -n true
+      vars:
+        ansible_user: "{{ posthouse_admin_user }}"
+        ansible_become: false
       register: site_admin_sign_in
+      ignore_unreachable: true
       check_mode: false
       changed_when: false
       failed_when: false
 
-    # Root needs no sudo, which a blank server may not have yet.
+    # Only a refused sign-in means the admin user isn't set up yet. Anything
+    # else (a timeout, a changed host key) would fail again as root, with a
+    # message that points away from the cause, so it stops the run here.
+    - name: Stop when the server can't be reached at all
+      ansible.builtin.fail:
+        msg: "Couldn't reach {{ inventory_hostname }} as {{ posthouse_admin_user }}: {{ site_admin_sign_in.msg | default('') }}"
+      when:
+        - site_admin_sign_in.unreachable | default(false)
+        - "'Permission denied' not in site_admin_sign_in.msg | default('')"
+
+    # group_vars/posthouse/connection.yml turns this into ansible_user and
+    # ansible_become.
     - name: Sign in as root on a blank server
       ansible.builtin.set_fact:
-        ansible_user: "{{ posthouse_admin_user if site_admin_sign_in.rc == 0 else 'root' }}"
-        ansible_become: "{{ site_admin_sign_in.rc == 0 }}"
+        posthouse_sign_in_as: "{{ 'admin' if site_admin_ready else 'root' }}"
+      vars:
+        site_admin_ready: >-
+          {{ not (site_admin_sign_in.unreachable | default(false))
+             and site_admin_sign_in.rc | default(1) == 0 }}
 
     # Hetzner's Debian images have Python, but install it if one doesn't. Only
     # a blank server could lack it, and there this runs as root.

@@ -19,6 +19,8 @@ FAKE_GCLOUD = """#!/bin/sh
 printf '%s\\n' "$@" > "$GCLOUD_ARGS"
 case "$*" in
   *--secret=missing*) echo "ERROR: NOT_FOUND: Secret [missing] not found" >&2; exit 1 ;;
+  *--secret=crlf*) printf 'one\\r\\ntwo\\rthree'; exit 0 ;;
+  *--secret=binary*) printf '\\377\\376'; exit 0 ;;
 esac
 printf 'value of the secret\\n  with a second line'
 """
@@ -54,7 +56,19 @@ def test_returns_the_latest_version_exactly(gcloud):
         "latest",
         "--secret=hcloud-token",
         "--project=secrets-project",
+        "--quiet",
     ]
+
+
+def test_keeps_carriage_returns(gcloud):
+    values = lookup("crlf", variables={"posthouse_secrets_project": "secrets-project"})
+
+    assert values == ["one\r\ntwo\rthree"]
+
+
+def test_refuses_a_value_that_is_not_text(gcloud):
+    with pytest.raises(AnsibleError, match="isn't UTF-8 text"):
+        lookup("binary", variables={"posthouse_secrets_project": "secrets-project"})
 
 
 def test_reads_a_pinned_version(gcloud):

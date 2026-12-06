@@ -19,6 +19,8 @@ if [[ ! -d "$ops/inventory" ]]; then
   echo "No inventory at $ops/inventory. Clone posthouse-ops beside this repository, or set POSTHOUSE_OPS." >&2
   exit 1
 fi
+# Absolute, since the playbook runs from infra/ansible.
+ops="$(cd "$ops" && pwd)"
 
 cd "$root/infra/ansible"
 with_ansible() {

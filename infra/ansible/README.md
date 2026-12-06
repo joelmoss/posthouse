@@ -22,8 +22,12 @@ This folder is public, so it holds no real names, addresses or secrets:
    `posthouse_admin_allowlist`. All other incoming traffic is dropped, and
    outgoing traffic is open.
 2. **Choosing who to sign in as.** A blank server only accepts root. The
-   playbook tries the admin user first and falls back to root, so the same
-   command builds a new server and updates one that is already built.
+   playbook tries the admin user, with sudo, first. It falls back to root
+   only when the admin user is refused, so the same command builds a new
+   server and updates one that is already built. Any other failure, such as
+   a timeout or a changed host key, stops the run with ssh's own message.
+   On a new server, the base role proves the admin user can sign in and use
+   sudo before it turns root's sign-in off.
 3. **`base`**:
    - One admin user (`posthouse_admin_user`) with its SSH keys and
      passwordless sudo. Root can't sign in, nobody can sign in with a
@@ -36,9 +40,9 @@ This folder is public, so it holds no real names, addresses or secrets:
      is told to leave the hostname alone.
 
 **`secret_file`** installs one secret from Secret Manager on the server as a
-file only root can read, in `/etc/posthouse/secrets/` by default. A systemd
-service loads the file with `LoadCredential=`. The roles that come next use
-it like this:
+file only root can read, in `/etc/posthouse/secrets/`, under its own name.
+A systemd service loads the file with `LoadCredential=`. The roles that come
+next use it like this:
 
 ```yaml
 - name: Install the master key
@@ -67,6 +71,10 @@ gcloud auth login        # when the sign-in has run out
 bin/provision --check --diff
 bin/provision
 ```
+
+`--check` previews changes to a server that is already built. On a blank
+server it stops early, since most steps depend on earlier ones having really
+run, so build a new server without it.
 
 `bin/provision` installs the pinned Ansible (`requirements.txt`) and its
 collections (`requirements.yml`), then runs `site.yml`. Any

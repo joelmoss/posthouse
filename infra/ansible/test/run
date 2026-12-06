@@ -5,8 +5,9 @@
 #   test/run lint       ansible-lint over the playbook and roles
 #   test/run unit       the posthouse_secret lookup's tests
 #   test/run container  the base role, twice, on a Debian 13 container running
-#                       systemd: the second run must change nothing, and the
-#                       container is then checked (test/verify.yml)
+#                       systemd: the second run must change nothing, nor must
+#                       a --check run after it, and the container is then
+#                       checked (test/verify.yml)
 #
 # A container can't take swap or a new hostname, and won't run timesyncd, so
 # those tasks are skipped here; the Cloud Firewall needs Hetzner. Those are
@@ -41,20 +42,20 @@ container() {
   collections
   docker build --quiet --tag "$image" test/container >/dev/null
   docker rm --force "$container" >/dev/null 2>&1 || true
-  docker run --detach --name "$container" --privileged --cgroupns=host \
-    --volume /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
-    "$image" >/dev/null
-  trap 'docker rm --force "$container" >/dev/null 2>&1 || true' EXIT
-
   # A stand-in for gcloud, so secret_file's lookup has something to read.
-  local fake_bin
+  # Not local: the EXIT trap removes it after this function has returned.
   fake_bin="$(mktemp -d)"
   printf '#!/bin/sh\nprintf "a test secret"\n' >"$fake_bin/gcloud"
   chmod +x "$fake_bin/gcloud"
+  trap 'docker rm --force "$container" >/dev/null 2>&1 || true; rm -rf "$fake_bin"' EXIT
+
+  docker run --detach --name "$container" --privileged --cgroupns=host \
+    --volume /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
+    "$image" >/dev/null
 
   converge() {
     PATH="$fake_bin:$PATH" with_ansible ansible-playbook -i test/inventory.yml \
-      test/converge.yml --skip-tags swap,hostname,timesync
+      test/converge.yml --skip-tags swap,hostname,timesync "$@"
   }
 
   echo "First run:"
@@ -64,6 +65,13 @@ container() {
   second="$(converge | tee /dev/stderr)"
   if ! grep -Eq "^${container} +: ok=[0-9]+ +changed=0 " <<<"$second"; then
     echo "The second run changed something." >&2
+    exit 1
+  fi
+  echo "A check run, which must work on a built server and find nothing to change:"
+  local check
+  check="$(converge --check --diff | tee /dev/stderr)"
+  if ! grep -Eq "^${container} +: ok=[0-9]+ +changed=0 " <<<"$check"; then
+    echo "The check run failed or found changes." >&2
     exit 1
   fi
   with_ansible ansible-playbook -i test/inventory.yml test/verify.yml

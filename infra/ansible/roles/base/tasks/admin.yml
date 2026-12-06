@@ -23,3 +23,16 @@
     group: root
     mode: "0440"
     validate: visudo -cf %s
+
+# Before SSH is locked down, while this run is still signed in as root: a key
+# that doesn't work, or sudo that asks for a password, stops the run here
+# instead of leaving a server nobody can sign in to.
+- name: Prove the admin user can sign in and use sudo
+  ansible.builtin.raw: sudo -n true
+  vars:
+    ansible_user: "{{ posthouse_admin_user }}"
+    ansible_become: false
+  changed_when: false
+  when:
+    - posthouse_sign_in_as | default('') == 'root'
+    - not ansible_check_mode

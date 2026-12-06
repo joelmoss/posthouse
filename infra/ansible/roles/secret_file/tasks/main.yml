@@ -1,7 +1,17 @@
 ---
-- name: Make the folder for {{ secret_file_name }}
+# /etc/posthouse stays readable, for config that isn't secret; only its
+# secrets folder is root's alone.
+- name: Make /etc/posthouse
   ansible.builtin.file:
-    path: "{{ secret_file_path | dirname }}"
+    path: /etc/posthouse
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Make the folder for secrets
+  ansible.builtin.file:
+    path: /etc/posthouse/secrets
     state: directory
     owner: root
     group: root
@@ -10,7 +20,7 @@
 - name: Install the secret {{ secret_file_name }}
   ansible.builtin.copy:
     content: "{{ lookup('posthouse_secret', secret_file_name) }}"
-    dest: "{{ secret_file_path }}"
+    dest: /etc/posthouse/secrets/{{ secret_file_name }}
     owner: root
     group: root
     mode: "0600"

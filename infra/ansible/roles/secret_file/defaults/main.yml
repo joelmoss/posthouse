@@ -1,2 +1,0 @@
----
-secret_file_path: /etc/posthouse/secrets/{{ secret_file_name }}

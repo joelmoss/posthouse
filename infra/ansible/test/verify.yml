@@ -48,6 +48,15 @@
              | select('match', 'Unattended-Upgrade::Origins-Pattern:: ')
              | list }}
 
+    - name: Read /etc/posthouse's details
+      ansible.builtin.stat:
+        path: /etc/posthouse
+      register: verify_config_folder
+
+    - name: Config that isn't secret can still be read in /etc/posthouse
+      ansible.builtin.assert:
+        that: verify_config_folder.stat.mode == '0755'
+
     - name: Read the installed secret's details
       ansible.builtin.stat:
         path: /etc/posthouse/secrets/test-secret
