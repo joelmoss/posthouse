@@ -148,6 +148,7 @@ fn open(server: &FakeServer, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
         transport: Arc::new(server.clone()),
         runtime: tokio::runtime::Handle::current(),
         jitter: Arc::new(|| 0.0),
+        clock: Arc::new(std::time::SystemTime::now),
         log_level: LogLevel::Warn,
     };
     let engine = Engine::open_with(

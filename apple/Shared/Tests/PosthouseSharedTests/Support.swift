@@ -39,7 +39,8 @@ func aSession(
     keychain: TokenKeychain,
     engines: FakeEngines,
     reports: Reports = Reports(),
-    dataDirectory: URL = URL(fileURLWithPath: "/nonexistent/Engine")
+    dataDirectory: URL = URL(fileURLWithPath: "/nonexistent/Engine"),
+    wakes: NotificationCenter = NotificationCenter()
 ) -> Session {
     Session(
         settings: Session.Settings(
@@ -49,6 +50,7 @@ func aSession(
         ),
         keychain: keychain,
         report: reports.report,
+        wakes: wakes,
         open: engines.open
     )
 }

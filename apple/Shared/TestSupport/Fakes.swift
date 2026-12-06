@@ -60,6 +60,12 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     public override func stop() async {}
 
+    public private(set) var wokeCalls = 0
+
+    public override func woke() {
+        wokeCalls += 1
+    }
+
     public override func signOut() async throws {
         signOutCalls += 1
         if let signOutError { throw signOutError }

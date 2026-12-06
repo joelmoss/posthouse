@@ -121,6 +121,12 @@ impl Engine {
         self.inner.network_changed();
     }
 
+    /// The Mac woke from sleep: a wait for a retry keeps to its `retry_at`,
+    /// retrying at once when that passed while asleep.
+    pub fn woke(&self) {
+        self.inner.woke();
+    }
+
     /// Fetches the Mailboxes again, then syncs every one.
     pub fn refresh_mailboxes(&self) {
         self.inner.refresh_mailboxes();

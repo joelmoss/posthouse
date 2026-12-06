@@ -141,15 +141,18 @@ impl From<Failure> for EngineError {
 /// long instead.
 pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The time `wait` from now, bounded so a huge wait from the server can't
-/// overflow the clock.
-pub(crate) fn time_after(wait: Duration) -> SystemTime {
-    let now = SystemTime::now();
+/// The time `wait` after `now`, bounded so a huge wait from the server
+/// can't overflow the clock.
+pub(crate) fn time_after(now: SystemTime, wait: Duration) -> SystemTime {
     now.checked_add(wait).unwrap_or_else(|| now + LONGEST_RETRY)
 }
 
 /// A number from 0 to 1 that shortens each backoff wait.
 pub type Jitter = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+/// The wall clock, which the `retry_at` the engine reports is read against.
+/// Unlike tokio's clock, it goes on while the Mac sleeps.
+pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 /// What `Engine::open` sets up for itself, for tests to replace.
 pub struct Seams {
@@ -157,6 +160,7 @@ pub struct Seams {
     /// The runtime the engine's tasks run on.
     pub runtime: Handle,
     pub jitter: Jitter,
+    pub clock: Clock,
     /// The least an event must matter to reach the `Logger`.
     pub log_level: LogLevel,
 }
@@ -196,6 +200,7 @@ impl Engine {
             transport: Arc::new(transport),
             runtime: runtime()?.handle().clone(),
             jitter: Arc::new(fastrand::f64),
+            clock: Arc::new(SystemTime::now),
             log_level: LogLevel::Warn,
         };
         Engine::open_with(config, tokens, token_store, observer, logger, seams)
@@ -234,11 +239,13 @@ impl Engine {
             }),
             dropped,
             jitter: seams.jitter,
+            clock: seams.clock,
             handle: seams.runtime,
             dispatch,
             wake: Notify::new(),
             wakes: AtomicU64::new(0),
             live_retry: Notify::new(),
+            woken: Notify::new(),
             wanted: Mutex::new(Wanted::default()),
             signed_out: AtomicBool::new(false),
             cleanup: Mutex::new(None),
@@ -290,6 +297,13 @@ impl Engine {
     /// including one the live connection is in.
     pub fn network_changed(&self) {
         self.sync_now();
+    }
+
+    /// The Mac woke from sleep. A wait for a retry doesn't count the time
+    /// asleep, so this ends one whose `retry_at` has passed, and sets the
+    /// rest to end at their `retry_at`.
+    pub fn woke(&self) {
+        self.core.woken.notify_waiters();
     }
 
     /// Fetches `/v1/me` again, then syncs every Mailbox. A new Mailbox gets
@@ -506,6 +520,7 @@ struct Core {
     /// The `Engine` is gone; its loop is on its way out.
     dropped: Arc<AtomicBool>,
     jitter: Jitter,
+    clock: Clock,
     handle: Handle,
     dispatch: Dispatch,
     /// Wakes the loop: `sync_now()`, `network_changed()` and Nudges.
@@ -515,6 +530,8 @@ struct Core {
     wakes: AtomicU64,
     /// Cuts short a wait to reconnect the live connection has under way.
     live_retry: Notify,
+    /// The Mac woke: a wait for a retry checks the wall clock again.
+    woken: Notify,
     /// What the next pass syncs.
     wanted: Mutex<Wanted>,
     /// Signed out, and the data directory is gone.
@@ -714,22 +731,32 @@ impl Core {
                     attempt = attempt.saturating_add(1);
                     tracing::warn!(?failure, wait_secs = wait.as_secs(), "sync failed; waiting");
                     self.bodies.pause();
+                    let retry_at = time_after((self.clock)(), wait);
                     let status = match failure {
-                        Failure::Offline(_) | Failure::Busy { .. } => SyncStatus::Offline {
-                            retry_at: time_after(wait),
-                        },
+                        Failure::Offline(_) | Failure::Busy { .. } => {
+                            SyncStatus::Offline { retry_at }
+                        }
                         other => SyncStatus::Failing {
                             reason: describe(&other),
                         },
                     };
                     self.observer.status(status);
-                    Some(wait)
+                    Some((wait, retry_at))
                 }
             };
-            let deadline = wait.map(|wait| tokio::time::Instant::now() + wait);
+            let mut deadline = wait.map(|(wait, _)| tokio::time::Instant::now() + wait);
             loop {
                 tokio::select! {
                     () = stop.notify.notified() => break,
+                    // tokio's clock stops while the Mac sleeps, the wall
+                    // clock doesn't: the retry keeps to its `retry_at`.
+                    () = self.woken.notified(), if wait.is_some() => {
+                        let Some((_, retry_at)) = wait else { continue };
+                        match retry_at.duration_since((self.clock)()) {
+                            Ok(left) => deadline = Some(tokio::time::Instant::now() + left),
+                            Err(_) => break,
+                        }
+                    }
                     () = self.wake.notified() => {
                         // A wake whose work this pass took, such as the
                         // live connection's first open, doesn't cut a
