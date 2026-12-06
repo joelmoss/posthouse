@@ -13,6 +13,9 @@ enum MainMenu {
         let window = windowMenu()
         menu.addItem(submenu(window))
         NSApp.windowsMenu = window
+        #if DEBUG
+            menu.addItem(submenu(debugMenu()))
+        #endif
         let help = NSMenu(title: "Help")
         menu.addItem(submenu(help))
         NSApp.helpMenu = help
@@ -49,6 +52,20 @@ enum MainMenu {
             keyEquivalent: "q")
         return menu
     }
+
+    #if DEBUG
+        /// Checks that reports reach Sentry. Never in Release builds.
+        private static func debugMenu() -> NSMenu {
+            let menu = NSMenu(title: "Debug")
+            menu.addItem(
+                withTitle: "Report a Test Error",
+                action: #selector(AppDelegate.reportTestError(_:)), keyEquivalent: "")
+            menu.addItem(
+                withTitle: "Crash", action: #selector(AppDelegate.crashForTest(_:)),
+                keyEquivalent: "")
+            return menu
+        }
+    #endif
 
     private static func fileMenu() -> NSMenu {
         let menu = NSMenu(title: "File")

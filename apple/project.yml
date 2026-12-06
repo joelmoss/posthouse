@@ -16,7 +16,9 @@ targets:
   Posthouse:
     type: application
     platform: macOS
-    sources: [Mac]
+    sources:
+      - path: Mac
+        excludes: [Info.plist]
     dependencies:
       - package: PosthouseShared
     settings:
@@ -26,6 +28,8 @@ targets:
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: YES
+        # The Sentry DSN, which no INFOPLIST_KEY_ setting can add.
+        INFOPLIST_FILE: Mac/Info.plist
         INFOPLIST_KEY_NSPrincipalClass: NSApplication
         INFOPLIST_KEY_CFBundleDisplayName: Posthouse
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity

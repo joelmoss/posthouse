@@ -671,8 +671,13 @@ arrive in M2.
 - **Signing out** is in the Posthouse menu and asks first.
 - **The Device** is named after the Mac's name, with platform `mac`.
 - **Sentry:** the app has its own project, with the DSN in its Info.plist and
-  releases named `mac@<version>+<build>`. The engine's errors are events and
-  its warnings breadcrumbs, which never carry mail content.
+  releases named `mac@<version>+<build>`. Debug builds report as the
+  `development` environment. Reports carry crashes and the errors the app and
+  the engine report, with their warnings before them as breadcrumbs, and
+  nothing else: no sessions, hangs, tracing, screenshots, the SDK's own
+  breadcrumbs or user context. Every event is scrubbed as the server's are:
+  addresses, URLs, our tokens, IP addresses and home folder names are
+  replaced, and what a crash or exception said is removed.
 - **Tests** cover the app's own logic (row formatting, sidebar order, keeping
   the selection) and one test per point where it uses the engine, and the
   views' wiring in a test bundle with no host app. Apple CI builds the app

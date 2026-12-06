@@ -14,9 +14,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var mainWindow: MainWindowController?
     private var shownState: Session.State?
 
-    /// Where the app's own errors and the engine's warnings go, until
-    /// Sentry (#74).
-    nonisolated private static let logger = Logger(subsystem: "email.posthouse.mac", category: "app")
+    /// Where everything the app and the engine report goes on this Mac.
+    /// Errors and warnings go to Sentry too.
+    nonisolated private static let logger = Logger(
+        subsystem: "email.posthouse.mac", category: "app")
 
     static func main() {
         let app = NSApplication.shared
@@ -27,6 +28,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     override init() {
+        // First, so a crash or error from here on is reported.
+        ErrorReports.start(
+            ErrorReports.Settings(
+                dsn: Bundle.main.object(forInfoDictionaryKey: "SentryDSN") as? String,
+                app: Self.appVersion,
+                environment: Self.environment))
         // Each server has its own sign-in and engine folder, so Debug builds,
         // which use the local server, never share them with Release builds.
         session = Session(
@@ -47,6 +54,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         session.restore()
         showWindowForState()
         NSApp.activate()
+        #if DEBUG
+            // `-PosthouseReportTest error` or `crash` does what the Debug
+            // menu's item does, for a check from the command line.
+            switch UserDefaults.standard.string(forKey: "PosthouseReportTest") {
+            case "error": reportTestError(nil)
+            case "crash": crashForTest(nil)
+            default: break
+            }
+        #endif
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -149,6 +165,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return true
     }
 
+    // MARK: - Checking reports
+
+    #if DEBUG
+        /// Sends an error to Sentry, from the Debug menu.
+        @objc func reportTestError(_ sender: Any?) {
+            Self.report(.warn, "a test warning from the Debug menu, before the error")
+            Self.report(.error, "a test error from the Debug menu")
+        }
+
+        /// Crashes, from the Debug menu. The report is sent the next time
+        /// Posthouse opens, if no debugger was attached.
+        @objc func crashForTest(_ sender: Any?) {
+            fatalError("a test crash from the Debug menu")
+        }
+    #endif
+
     // MARK: - Facts about this app and Mac
 
     private static var serverURL: String {
@@ -156,6 +188,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             "https://posthouse.localhost"
         #else
             "https://posthouse.email"
+        #endif
+    }
+
+    /// Debug builds report apart from the builds people use.
+    private static var environment: String {
+        #if DEBUG
+            "development"
+        #else
+            "production"
         #endif
     }
 
@@ -176,6 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     nonisolated private static func report(_ level: LogLevel, _ message: String) {
+        ErrorReports.report(level, message)
         switch level {
         case .error:
             logger.error("\(message, privacy: .public)")
