@@ -382,8 +382,9 @@ payment, the iPhone app, search, import, actions such as archive and labels.
     tried on a throwaway server; their issues are public and never carry
     real addresses, bucket names or secrets.
 
-    1. **Ansible base:** the admin user, SSH, the firewall, swap, log limits
-       and automatic security updates; Secret Manager's audit logs turned on.
+    1. **Ansible base:** the admin user, SSH over Tailscale, the firewall,
+       swap, log limits and automatic security updates; Secret Manager's
+       audit logs turned on.
     2. **Database:** Postgres 18, peer authentication, the three roles, and
        pgBackRest's backups.
     3. **Backend and `bin/deploy`:** the systemd service, Caddy, and
@@ -471,9 +472,14 @@ anywhere, because it has no public mail IPs.
   the code they run; the inventory and the private variables live in
   `posthouse-ops`.
 - **The server's base.** SSH by key only, with no root login, through one
-  admin user. Hetzner's firewall lets in 25, 80 and 443 from anywhere and SSH
-  only from the admin allowlist. A 2 GB swap file absorbs memory spikes, and
-  the system log is capped at 1 GB.
+  admin user, and only over Tailscale: Hetzner's firewall lets in 25, 80 and
+  443 from anywhere, and keeps SSH shut to the internet. Joel's address
+  changes as he moves between networks, so an allowlist alone would keep
+  shutting him out. Port 22 opens to the admin allowlist only for a run that
+  needs it: a new server's first, before it has joined the tailnet, or the
+  way back in if Tailscale fails. That run shuts it again once it has signed
+  in over the tailnet. A 2 GB swap file absorbs memory spikes, and the system
+  log is capped at 1 GB.
 - **Deploys.** `bin/deploy` builds `posthouse-server` for Linux on Joel's Mac
   with `cargo zigbuild`, copies it beside the running binary, runs
   `posthouse-server migrate` as the admin role, then restarts the service and
