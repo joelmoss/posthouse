@@ -23,16 +23,23 @@ import PosthouseShared
     #expect(label(.failing(reason: "a 400 from /v1/me")) == "Can’t sync right now")
 }
 
-@Test func aRetryUnderAMinuteAwayIsSoonNotAMinuteThatLooksPast() {
-    // 11:05:59 in London on 6 December 2026, seen at 11:05:44.
+@Test func aRetryAMinuteAwayOrLessIsSoonNotAMinuteThatLooksPast() {
+    let london = TimeZone(identifier: "Europe/London")!
+    let britain = Locale(identifier: "en_GB")
+    // 11:05:59 in London on 6 December 2026.
     let retryAt = Date(timeIntervalSince1970: 1_796_555_159)
-    let status = SyncStatus.offline(retryAt: retryAt)
 
-    #expect(
-        status.label(
-            now: retryAt.addingTimeInterval(-15),
-            timeZone: TimeZone(identifier: "Europe/London")!,
-            locale: Locale(identifier: "en_GB")
-        ) == "Offline, retrying soon"
-    )
+    func label(secondsBefore: TimeInterval) -> String {
+        SyncStatus.offline(retryAt: retryAt).label(
+            now: retryAt.addingTimeInterval(-secondsBefore),
+            timeZone: london,
+            locale: britain
+        )
+    }
+
+    #expect(label(secondsBefore: 61) == "Offline, retrying at 11:05")
+    // The footer redraws exactly a minute before, and must say "soon" then.
+    #expect(label(secondsBefore: 60) == "Offline, retrying soon")
+    #expect(label(secondsBefore: 15) == "Offline, retrying soon")
+    #expect(label(secondsBefore: -30) == "Offline, retrying soon")
 }
