@@ -16,8 +16,12 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     /// The rows, rebuilt on each reload. Items are objects, as the outline
     /// view keeps them by identity.
     private var mailboxItems: [MailboxItem] = []
-    /// Selection changes made here, not by the person.
+    /// Selection and expansion changes made here, not by the person.
     private var isRestoring = false
+    /// The Mailboxes the person has collapsed, kept through reloads.
+    private var collapsed: Set<Uuid> = []
+    /// How many times the rows were rebuilt after a change.
+    private(set) var reloads = 0
 
     init(session: Session, list: ThreadList) {
         self.session = session
@@ -67,7 +71,10 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
         ])
         self.view = view
 
-        sidebar.onReload = { [weak self] in self?.reload() }
+        sidebar.onReload = { [weak self] in
+            self?.reloads += 1
+            self?.reload()
+        }
         list.onViewChange = { [weak self] in self?.selectShownView() }
         reload()
     }
@@ -77,6 +84,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     private func reload() {
         mailboxItems = sidebar.sections.map { section in
             MailboxItem(
+                id: section.mailbox.id,
                 title: section.title,
                 labels: section.labels.map { label in
                     LabelItem(label: label, view: section.view(of: label))
@@ -84,7 +92,9 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
         }
         isRestoring = true
         outlineView.reloadData()
-        outlineView.expandItem(nil, expandChildren: true)
+        for item in mailboxItems where !collapsed.contains(item.id) {
+            outlineView.expandItem(item)
+        }
         isRestoring = false
         selectShownView()
     }
@@ -154,18 +164,36 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
-        guard !isRestoring,
-            let item = outlineView.item(atRow: outlineView.selectedRow) as? LabelItem
-        else { return }
+        guard !isRestoring else { return }
+        guard let item = outlineView.item(atRow: outlineView.selectedRow) as? LabelItem else {
+            // Nothing selected, as after a ⌘-click: the list still shows its
+            // View, so the sidebar says so.
+            selectShownView()
+            return
+        }
         list.show(item.view)
+    }
+
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        guard !isRestoring, let item = notification.userInfo?["NSObject"] as? MailboxItem
+        else { return }
+        collapsed.insert(item.id)
+    }
+
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        guard !isRestoring, let item = notification.userInfo?["NSObject"] as? MailboxItem
+        else { return }
+        collapsed.remove(item.id)
     }
 }
 
 private final class MailboxItem {
+    let id: Uuid
     let title: String
     let labels: [LabelItem]
 
-    init(title: String, labels: [LabelItem]) {
+    init(id: Uuid, title: String, labels: [LabelItem]) {
+        self.id = id
         self.title = title
         self.labels = labels
     }
@@ -241,7 +269,8 @@ final class LabelCell: NSTableCellView {
 
     func show(_ label: MailLabel) {
         textField?.stringValue = label.name
-        imageView?.image = NSImage(systemSymbolName: Self.symbol(for: label.role), accessibilityDescription: nil)
+        imageView?.image = NSImage(
+            systemSymbolName: Self.symbol(for: label.role), accessibilityDescription: nil)
     }
 
     private static func symbol(for role: LabelRole?) -> String {

@@ -84,6 +84,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var viewRows: [MailView: [Row]] = [:]
     /// The next page read throws, as a busy store's can.
     public var failNextRows = false
+    /// The next Label read throws.
+    public var failNextLabels = false
     /// Runs just after the row count is read, as sync can write then.
     public var afterRowCount: () -> Void = {}
 
@@ -96,6 +98,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func labels(mailboxId: Uuid) throws -> [MailLabel] {
+        if failNextLabels {
+            failNextLabels = false
+            throw EngineError.Bug(reason: "the store is busy")
+        }
         if mailboxId == mailbox.id { return [inboxLabel] + moreLabels }
         return moreMailboxes.first { $0.0.id == mailboxId }?.1 ?? []
     }

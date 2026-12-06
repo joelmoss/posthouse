@@ -203,11 +203,11 @@ func withNoMailboxTheListGetsMailOnlyWhileItCan(status: SyncStatus, gettingMail:
     let junk = aLabel("Junk", .junk)
     engine.moreLabels = [junk]
     let list = ThreadList(session: session)
-    #expect(list.emptyText == "No mail in Inbox")
+    #expect(list.emptyText == "No Mail in Inbox")
 
     list.show(MailView(mailboxId: engine.mailbox.id, labelId: junk.id))
 
-    #expect(list.emptyText == "No mail in Junk")
+    #expect(list.emptyText == "No Mail in Junk")
 }
 
 @MainActor
@@ -222,4 +222,57 @@ func withNoMailboxTheListGetsMailOnlyWhileItCan(status: SyncStatus, gettingMail:
     list.reload()
 
     #expect(list.view == engine.inbox)
+}
+
+@MainActor
+@Test func aPickedLabelThatASyncRemovesFallsBackToTheInboxAndSaysSo() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let travel = aLabel("Travel")
+    engine.moreLabels = [travel]
+    let list = ThreadList(session: session)
+    list.show(MailView(mailboxId: engine.mailbox.id, labelId: travel.id))
+    var viewChanges = 0
+    list.onViewChange = { viewChanges += 1 }
+
+    engine.moreLabels = []
+    events.yield(.status(.idle))
+
+    await waitUntil { list.view == engine.inbox }
+    #expect(viewChanges == 1)
+}
+
+@MainActor
+@Test func aLabelRenamedOnASyncIsShownByItsNewName() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    events.yield(.status(.idle))
+    await waitUntil { session.status == .idle }
+    let travel = aLabel("Travel")
+    engine.moreLabels = [travel]
+    let list = ThreadList(session: session)
+    list.show(MailView(mailboxId: engine.mailbox.id, labelId: travel.id))
+
+    // A sync that only renames a Label changes no View, and its two
+    // statuses can arrive before the list hears either.
+    engine.moreLabels = [MailLabel(id: travel.id, version: 2, name: "Trips", role: nil)]
+    events.yield(.status(.syncing))
+    events.yield(.status(.idle))
+
+    await waitUntil { list.emptyText == "No Mail in Trips" }
+    #expect(list.emptyText == "No Mail in Trips")
+}
+
+@MainActor
+@Test func aFailedLabelReadKeepsThePickedView() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let travel = aLabel("Travel")
+    engine.moreLabels = [travel]
+    let travelView = MailView(mailboxId: engine.mailbox.id, labelId: travel.id)
+    let list = ThreadList(session: session)
+    list.show(travelView)
+
+    engine.failNextLabels = true
+    list.reload()
+    list.reload()
+
+    #expect(list.view == travelView)
 }

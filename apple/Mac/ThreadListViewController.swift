@@ -20,6 +20,8 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     private var isRestoring = false
     private var dateObservers: [any NSObjectProtocol] = []
     private var hasAppeared = false
+    /// The View the table last showed, so a new one opens at its top.
+    private var shownView: MailView?
 
     init(list: ThreadList) {
         self.list = list
@@ -110,6 +112,14 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     // MARK: - Reloading
 
     private func listReloaded() {
+        // Another View has nothing to hold still, and opens at its top.
+        if list.view != shownView {
+            shownView = list.view
+            anchor = nil
+            let clip = scrollView.contentView
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: -clip.contentInsets.top))
+            scrollView.reflectScrolledClipView(clip)
+        }
         let anchor = anchor
         isRestoring = true
         defer { isRestoring = false }
