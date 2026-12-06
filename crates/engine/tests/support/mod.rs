@@ -760,6 +760,8 @@ impl FakeServer {
                 return Ok(LiveAnswer::Refused(problem(401, "unauthorized", None)));
             };
             let (socket, events) = mpsc::unbounded_channel();
+            // Weak, so a socket the server has let go of can still end.
+            let this_socket = socket.downgrade();
             if let Some(older) = state.live.socket.replace(socket) {
                 let _ = older.send(LiveEvent::Closed(Some(1000)));
             }
@@ -769,27 +771,26 @@ impl FakeServer {
                 let event = events.recv().await?;
                 Some((event, events))
             });
-            (changed, stream)
+            (changed, stream, this_socket)
         };
-        let (changed, stream) = changed;
+        let (changed, stream, this_socket) = changed;
         changed.notify_waiters();
         let server = self.clone();
         let pinged = self.clone();
-        // Weak, so a socket the server has let go of can still end.
-        let this_socket = self.state().live.socket.as_ref().unwrap().downgrade();
         let ping = move || -> BoxFuture<bool> {
             let (server, this_socket) = (pinged.clone(), this_socket.clone());
             Box::pin(async move {
                 let mut state = server.state();
                 state.live.pings += 1;
-                // Answered only while this is the server's open socket.
-                if let (Some(socket), Some(current)) =
-                    (this_socket.upgrade(), state.live.socket.as_ref())
-                    && socket.same_channel(current)
-                {
-                    let _ = socket.send(LiveEvent::Heard);
+                // Answered only while this is the server's open socket;
+                // one the server let go of can't be sent to.
+                match (this_socket.upgrade(), state.live.socket.as_ref()) {
+                    (Some(socket), Some(current)) if socket.same_channel(current) => {
+                        let _ = socket.send(LiveEvent::Pong);
+                        true
+                    }
+                    _ => false,
                 }
-                true
             })
         };
         Ok(LiveAnswer::Open(LiveSocket::new(stream, ping, move || {
