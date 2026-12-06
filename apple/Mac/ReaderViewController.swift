@@ -265,7 +265,7 @@ final class MessageView: NSView {
     private var message: Message
     private weak var reader: Reader?
     private let makeWebView: () -> MessageWebView?
-    private let header = MessageHeaderView()
+    let header = MessageHeaderView()
     private let stack = NSStackView()
     private let bodyState = BodyStateView()
     private let separator = NSBox()
@@ -321,7 +321,7 @@ final class MessageView: NSView {
     }
 
     /// The buttons Tab can reach, in order.
-    var keyViews: [NSView] { [remoteBar.button, bodyState.retry] }
+    var keyViews: [NSView] { [header, remoteBar.button, bodyState.retry] }
 
     /// Shows the Message as the reader has it now.
     func update() {
@@ -463,6 +463,7 @@ final class MessageHeaderView: NSView {
         ]
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
+        focusRingType = .default
     }
 
     @available(*, unavailable)
@@ -500,6 +501,29 @@ final class MessageHeaderView: NSView {
 
     // Takes the click, so a drag starting here doesn't select text.
     override func mouseDown(with event: NSEvent) {}
+
+    // MARK: - Keyboard
+
+    /// A header that can open or close its Message takes the keyboard, so
+    /// Tab reaches it and Return or Space opens or closes it.
+    override var acceptsFirstResponder: Bool { canToggle }
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
+        switch (event.charactersIgnoringModifiers, modifiers.isEmpty) {
+        case ("\r", true), ("\u{3}", true), (" ", true): onClick()
+        default: super.keyDown(with: event)
+        }
+    }
+
+    override var focusRingMaskBounds: NSRect {
+        bounds.insetBy(dx: 12, dy: 4)
+    }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 6, yRadius: 6).fill()
+    }
 
     override func accessibilityPerformPress() -> Bool {
         guard canToggle else { return false }
