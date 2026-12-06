@@ -61,6 +61,7 @@ targets:
       - Mac/ThreadListViewController.swift
       - Mac/SidebarViewController.swift
       - Mac/MainWindowController.swift
+      - Mac/ReaderViewController.swift
     dependencies:
       - package: PosthouseShared
         products: [PosthouseShared, PosthouseTestSupport]

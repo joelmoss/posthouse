@@ -35,7 +35,9 @@ public struct ThreadRowText: Equatable, Sendable {
         unread = row.unread
     }
 
-    private static func date(_ date: Date, now: Date, calendar: Calendar, locale: Locale)
+    /// The time for today, the weekday for the past week, and the date
+    /// before that, as rows and closed Messages show it.
+    static func date(_ date: Date, now: Date, calendar: Calendar, locale: Locale)
         -> String
     {
         var style: Date.FormatStyle

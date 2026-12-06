@@ -1,0 +1,627 @@
+import AppKit
+import PosthouseShared
+
+/// The reader: the opened Thread's subject, then each of its Messages,
+/// oldest first, in one scroll view. An open Message has a native header and
+/// its own web view; a closed one is a single line, opened by a click.
+@MainActor
+final class ReaderViewController: NSViewController {
+    let reader: Reader
+    let scrollView = NSScrollView()
+    let documentView = ReaderDocumentView()
+    private let session: Session
+    private let stack = NSStackView()
+    private let subject = NSTextField(wrappingLabelWithString: "")
+    private let nothingOpen = NSTextField(labelWithString: "No Thread Selected")
+    private(set) var messageViews: [MessageView] = []
+    /// Opens a web link clicked in a body.
+    private let openURL: @MainActor (URL) -> Void
+    /// The Thread the views show, so another opens at its top.
+    private var shownThread: Uuid?
+
+    init(
+        session: Session, reader: Reader,
+        openURL: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
+    ) {
+        self.session = session
+        self.reader = reader
+        self.openURL = openURL
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    override func loadView() {
+        subject.font = .systemFont(ofSize: 20, weight: .semibold)
+        subject.textColor = .labelColor
+        subject.isSelectable = true
+        subject.setAccessibilityRole(.staticText)
+
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 24, right: 0)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        documentView.translatesAutoresizingMaskIntoConstraints = false
+        documentView.addSubview(stack)
+        documentView.reader = reader
+
+        scrollView.documentView = documentView
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.automaticallyAdjustsContentInsets = true
+
+        nothingOpen.font = .preferredFont(forTextStyle: .title3)
+        nothingOpen.textColor = .tertiaryLabelColor
+
+        let view = NSView()
+        for subview in [scrollView, nothingOpen] as [NSView] {
+            subview.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(subview)
+        }
+        let clip = scrollView.contentView
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: view.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            documentView.topAnchor.constraint(equalTo: clip.topAnchor),
+            documentView.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            documentView.widthAnchor.constraint(equalTo: clip.widthAnchor),
+            stack.topAnchor.constraint(equalTo: documentView.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: documentView.bottomAnchor),
+            nothingOpen.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            nothingOpen.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+        ])
+        self.view = view
+
+        reader.onReload = { [weak self] in self?.reload() }
+        reader.onMessageChange = { [weak self] id in
+            self?.messageViews.first { $0.messageID == id }?.update()
+        }
+        reload()
+    }
+
+    // MARK: - Showing the Thread
+
+    /// Builds a view for each Message, keeping those it already has, so an
+    /// open body isn't loaded again when new mail joins the Thread.
+    private func reload() {
+        let threadID = reader.shown?.threadID
+        let newThread = threadID != shownThread
+        shownThread = threadID
+        let kept =
+            newThread
+            ? [:]
+            : Dictionary(
+                messageViews.map { ($0.messageID, $0) }, uniquingKeysWith: { first, _ in first })
+
+        for view in stack.arrangedSubviews {
+            stack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        nothingOpen.isHidden = !reader.messages.isEmpty
+        scrollView.isHidden = reader.messages.isEmpty
+        guard !reader.messages.isEmpty else {
+            messageViews = []
+            return
+        }
+
+        subject.stringValue = reader.subject ?? ""
+        let heading = NSView()
+        subject.translatesAutoresizingMaskIntoConstraints = false
+        heading.addSubview(subject)
+        NSLayoutConstraint.activate([
+            subject.topAnchor.constraint(equalTo: heading.topAnchor, constant: 18),
+            subject.bottomAnchor.constraint(equalTo: heading.bottomAnchor, constant: -10),
+            subject.leadingAnchor.constraint(equalTo: heading.leadingAnchor, constant: 20),
+            subject.trailingAnchor.constraint(equalTo: heading.trailingAnchor, constant: -20),
+        ])
+        add(heading)
+
+        let primaryAddress = session.engine.flatMap { try? $0.mailboxes() }?
+            .first { $0.id == reader.shown?.mailboxID }?.primaryAddress
+        messageViews = reader.messages.map { message in
+            let view =
+                kept[message.id]
+                ?? MessageView(
+                    message: message, reader: reader,
+                    makeWebView: { [weak self] in
+                        self?.makeWebView(for: message.id)
+                    })
+            view.primaryAddress = primaryAddress
+            view.update()
+            return view
+        }
+        for view in messageViews { add(view) }
+        if newThread {
+            let clip = scrollView.contentView
+            clip.scroll(to: NSPoint(x: 0, y: -clip.contentInsets.top))
+            scrollView.reflectScrolledClipView(clip)
+        }
+    }
+
+    private func add(_ view: NSView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(view)
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    private func makeWebView(for messageID: Uuid) -> MessageWebView? {
+        guard let engine = session.engine else { return nil }
+        return MessageWebView(messageID: messageID, engine: engine, openURL: openURL)
+    }
+}
+
+/// The reader's scrolling content. It takes the keyboard once a Thread is
+/// shown, so Space, the arrows and Page Up and Down scroll it.
+@MainActor
+final class ReaderDocumentView: NSView {
+    weak var reader: Reader?
+    private static let line: CGFloat = 40
+
+    override var isFlipped: Bool { true }
+
+    override var acceptsFirstResponder: Bool {
+        reader?.messages.isEmpty == false
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
+        if event.charactersIgnoringModifiers == " " && modifiers.subtracting(.shift).isEmpty {
+            scroll(byPages: modifiers.contains(.shift) ? -1 : 1)
+        } else {
+            interpretKeyEvents([event])
+        }
+    }
+
+    override func moveDown(_ sender: Any?) { scroll(by: Self.line) }
+    override func moveUp(_ sender: Any?) { scroll(by: -Self.line) }
+    override func scrollLineDown(_ sender: Any?) { scroll(by: Self.line) }
+    override func scrollLineUp(_ sender: Any?) { scroll(by: -Self.line) }
+    override func pageDown(_ sender: Any?) { scroll(byPages: 1) }
+    override func pageUp(_ sender: Any?) { scroll(byPages: -1) }
+    override func scrollPageDown(_ sender: Any?) { scroll(byPages: 1) }
+    override func scrollPageUp(_ sender: Any?) { scroll(byPages: -1) }
+    override func scrollToBeginningOfDocument(_ sender: Any?) {
+        scroll(by: -.greatestFiniteMagnitude)
+    }
+    override func scrollToEndOfDocument(_ sender: Any?) { scroll(by: .greatestFiniteMagnitude) }
+    override func moveToBeginningOfDocument(_ sender: Any?) {
+        scroll(by: -.greatestFiniteMagnitude)
+    }
+    override func moveToEndOfDocument(_ sender: Any?) { scroll(by: .greatestFiniteMagnitude) }
+
+    /// Unhandled keys go up the chain rather than beeping here.
+    override func doCommand(by selector: Selector) {
+        if responds(to: selector) {
+            perform(selector, with: nil)
+        } else {
+            nextResponder?.doCommand(by: selector)
+        }
+    }
+
+    private func scroll(byPages pages: CGFloat) {
+        guard let clip = enclosingScrollView?.contentView else { return }
+        // A page keeps a line of what was in view, as a browser does.
+        scroll(by: pages * max(clip.bounds.height - Self.line, Self.line))
+    }
+
+    private func scroll(by delta: CGFloat) {
+        guard let scrollView = enclosingScrollView else { return }
+        let clip = scrollView.contentView
+        let top = -clip.contentInsets.top
+        let bottom = max(top, bounds.height - clip.bounds.height + clip.contentInsets.bottom)
+        let y = min(max(clip.bounds.minY + delta, top), bottom)
+        clip.animator().setBoundsOrigin(NSPoint(x: clip.bounds.minX, y: y))
+        scrollView.reflectScrolledClipView(clip)
+    }
+}
+
+/// One Message in the reader: its header, then, while it is open, the bar
+/// over hidden remote images and its body.
+@MainActor
+final class MessageView: NSView {
+    let messageID: Uuid
+    var primaryAddress: String?
+    /// The body, made when the Message opens and dropped when it closes.
+    private(set) var webView: MessageWebView?
+    let remoteBar = RemoteImagesBar()
+
+    private var message: Message
+    private weak var reader: Reader?
+    private let makeWebView: () -> MessageWebView?
+    private let header = MessageHeaderView()
+    private let stack = NSStackView()
+    private let bodyState = BodyStateView()
+    private let separator = NSBox()
+    private var webHeight: NSLayoutConstraint?
+    /// The body the web view shows, so the same one isn't shown again.
+    private var shownBody: Body?
+
+    init(message: Message, reader: Reader, makeWebView: @escaping () -> MessageWebView?) {
+        self.message = message
+        self.messageID = message.id
+        self.reader = reader
+        self.makeWebView = makeWebView
+        super.init(frame: .zero)
+
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        separator.boxType = .separator
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(separator)
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            separator.topAnchor.constraint(equalTo: topAnchor),
+            separator.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            separator.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: separator.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        for view in [header, remoteBar, bodyState] as [NSView] {
+            add(view)
+        }
+
+        header.onClick = { [weak self] in
+            guard let self else { return }
+            self.reader?.toggle(self.messageID)
+        }
+        remoteBar.onLoad = { [weak self] in
+            guard let self else { return }
+            self.reader?.loadImages(of: self.messageID)
+        }
+        bodyState.onRetry = { [weak self] in
+            guard let self else { return }
+            self.reader?.retry(self.messageID)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    var isOpen: Bool { reader?.isOpen(messageID) == true }
+
+    /// Shows the Message as the reader has it now.
+    func update() {
+        guard let reader else { return }
+        if let current = reader.messages.first(where: { $0.id == messageID }) {
+            message = current
+        }
+        let open = reader.isOpen(messageID)
+        header.show(
+            MessageHeaderText(message, primaryAddress: primaryAddress), snippet: message.snippet,
+            open: open, canClose: reader.messages.count > 1)
+        remoteBar.isHidden = !open || !reader.hidesRemoteContent(of: messageID)
+
+        guard open else {
+            dropWebView()
+            bodyState.isHidden = true
+            return
+        }
+        switch reader.body(of: messageID) {
+        case .loaded(let body):
+            showBody(body)
+        case .failed(let failure):
+            dropWebView()
+            bodyState.show(failure)
+        case .loading, nil:
+            // A body already shown stays while another loads.
+            if webView == nil { bodyState.showLoading() }
+        }
+    }
+
+    private func showBody(_ body: Body) {
+        let webView = webView ?? addWebView()
+        guard let webView else { return }
+        guard body != shownBody else { return }
+        shownBody = body
+        // Hidden until it has measured its content, so it never shows at a
+        // wrong height.
+        if webView.contentHeight == nil {
+            bodyState.showLoading()
+        }
+        webView.show(body.html)
+    }
+
+    private func addWebView() -> MessageWebView? {
+        guard let webView = makeWebView() else { return nil }
+        self.webView = webView
+        webView.isHidden = true
+        add(webView)
+        let height = webView.heightAnchor.constraint(equalToConstant: 0)
+        height.isActive = true
+        webHeight = height
+        webView.onHeightChange = { [weak self, weak webView] height in
+            guard let self, let webView else { return }
+            self.webHeight?.constant = height
+            webView.isHidden = false
+            self.bodyState.isHidden = true
+        }
+        return webView
+    }
+
+    private func dropWebView() {
+        guard let webView else { return }
+        stack.removeArrangedSubview(webView)
+        webView.removeFromSuperview()
+        self.webView = nil
+        webHeight = nil
+        shownBody = nil
+    }
+
+    private func add(_ view: NSView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(view)
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+}
+
+/// A Message's header. Open, it names the sender, who it went to and when;
+/// closed, it is one line: the sender, the snippet and the date. A click
+/// opens or closes the Message.
+@MainActor
+final class MessageHeaderView: NSView {
+    var onClick: () -> Void = {}
+
+    private let sender = NSTextField(labelWithString: "")
+    private let address = NSTextField(labelWithString: "")
+    private let date = NSTextField(labelWithString: "")
+    private let recipients = NSTextField(labelWithString: "")
+    private let snippet = NSTextField(labelWithString: "")
+    private var canToggle = false
+    private var openConstraints: [NSLayoutConstraint] = []
+    private var closedConstraints: [NSLayoutConstraint] = []
+
+    init() {
+        super.init(frame: .zero)
+        sender.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        for label in [address, date, recipients, snippet] {
+            label.font = .systemFont(ofSize: NSFont.smallSystemFontSize + 1)
+            label.textColor = .secondaryLabelColor
+        }
+        for label in [sender, address, recipients, snippet] {
+            label.lineBreakMode = .byTruncatingTail
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+        address.setContentCompressionResistancePriority(.defaultLow - 1, for: .horizontal)
+        snippet.setContentCompressionResistancePriority(.defaultLow - 1, for: .horizontal)
+        date.setContentCompressionResistancePriority(.required, for: .horizontal)
+        date.setContentHuggingPriority(.required, for: .horizontal)
+        sender.setContentHuggingPriority(.required, for: .horizontal)
+        address.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+
+        for label in [sender, address, date, recipients, snippet] {
+            label.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(label)
+        }
+        let inset: CGFloat = 20
+        let shared = [
+            sender.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+            sender.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            date.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
+            date.firstBaselineAnchor.constraint(equalTo: sender.firstBaselineAnchor),
+        ]
+        NSLayoutConstraint.activate(shared)
+        openConstraints = [
+            address.leadingAnchor.constraint(equalTo: sender.trailingAnchor, constant: 6),
+            address.firstBaselineAnchor.constraint(equalTo: sender.firstBaselineAnchor),
+            address.trailingAnchor.constraint(
+                lessThanOrEqualTo: date.leadingAnchor, constant: -12),
+            recipients.leadingAnchor.constraint(equalTo: sender.leadingAnchor),
+            recipients.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
+            recipients.topAnchor.constraint(equalTo: sender.bottomAnchor, constant: 3),
+            recipients.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+        ]
+        closedConstraints = [
+            snippet.leadingAnchor.constraint(equalTo: sender.trailingAnchor, constant: 8),
+            snippet.firstBaselineAnchor.constraint(equalTo: sender.firstBaselineAnchor),
+            snippet.trailingAnchor.constraint(
+                lessThanOrEqualTo: date.leadingAnchor, constant: -12),
+            sender.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+        ]
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    func show(_ text: MessageHeaderText, snippet: String, open: Bool, canClose: Bool) {
+        sender.stringValue = text.sender
+        address.stringValue = text.senderAddress.map { "<\($0)>" } ?? ""
+        date.stringValue = open ? text.date : text.shortDate
+        recipients.stringValue = [text.to.map { "To: \($0)" }, text.cc.map { "Cc: \($0)" }]
+            .compactMap { $0 }.joined(separator: "   ")
+        self.snippet.stringValue = snippet
+        address.isHidden = !open
+        recipients.isHidden = !open
+        self.snippet.isHidden = open
+        NSLayoutConstraint.deactivate(open ? closedConstraints : openConstraints)
+        NSLayoutConstraint.activate(open ? openConstraints : closedConstraints)
+        canToggle = !open || canClose
+        setAccessibilityLabel(
+            open
+                ? [text.sender, text.to.map { "to \($0)" }, text.date].compactMap { $0 }
+                    .joined(separator: ", ")
+                : "\(text.sender), \(text.shortDate), \(snippet)")
+        setAccessibilityHelp(canToggle ? (open ? "Closes the message" : "Opens the message") : nil)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard canToggle, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        onClick()
+    }
+
+    // Takes the click, so a drag starting here doesn't select text.
+    override func mouseDown(with event: NSEvent) {}
+
+    override func accessibilityPerformPress() -> Bool {
+        guard canToggle else { return false }
+        onClick()
+        return true
+    }
+}
+
+/// "Remote images are hidden", with a button that loads them for this open.
+@MainActor
+final class RemoteImagesBar: NSView {
+    var onLoad: () -> Void = {}
+    let button = NSButton(title: "Load images", target: nil, action: nil)
+
+    init() {
+        super.init(frame: .zero)
+        let icon = NSImageView(
+            image: NSImage(systemSymbolName: "photo", accessibilityDescription: nil) ?? NSImage())
+        icon.contentTintColor = .secondaryLabelColor
+        let label = NSTextField(labelWithString: "Remote images are hidden")
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize + 1)
+        label.textColor = .secondaryLabelColor
+        button.controlSize = .small
+        button.bezelStyle = .push
+        button.target = self
+        button.action = #selector(load)
+
+        let row = NSStackView(views: [icon, label, NSView(), button])
+        row.orientation = .horizontal
+        row.spacing = 6
+        row.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 8)
+        row.wantsLayer = true
+        row.layer?.cornerRadius = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+        ])
+        self.row = row
+        applyColours()
+    }
+
+    private var row: NSStackView?
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColours()
+    }
+
+    private func applyColours() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            row?.layer?.backgroundColor = NSColor.quaternarySystemFill.cgColor
+        }
+    }
+
+    @objc private func load() {
+        onLoad()
+    }
+}
+
+/// What shows in place of a body that isn't ready: a spinner while it
+/// loads, or why it can't be shown.
+@MainActor
+final class BodyStateView: NSView {
+    var onRetry: () -> Void = {}
+    private let spinner = NSProgressIndicator()
+    private let label = NSTextField(wrappingLabelWithString: "")
+    private let retry = NSButton(title: "Try Again", target: nil, action: nil)
+    private var spinnerDelay: Task<Void, Never>?
+
+    init() {
+        super.init(frame: .zero)
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        label.textColor = .secondaryLabelColor
+        label.alignment = .center
+        retry.controlSize = .small
+        retry.target = self
+        retry.action = #selector(retryPressed)
+
+        let column = NSStackView(views: [spinner, label, retry])
+        column.orientation = .vertical
+        column.spacing = 8
+        column.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(column)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 72),
+            column.centerXAnchor.constraint(equalTo: centerXAnchor),
+            column.centerYAnchor.constraint(equalTo: centerYAnchor),
+            column.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 16),
+            column.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 20),
+            column.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -20),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    /// The spinner shows only if loading takes a moment, so a cached body
+    /// never flashes one.
+    func showLoading() {
+        isHidden = false
+        label.isHidden = true
+        retry.isHidden = true
+        spinnerDelay?.cancel()
+        spinnerDelay = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self, !self.isHidden, self.label.isHidden else { return }
+            self.spinner.startAnimation(nil)
+        }
+    }
+
+    func show(_ failure: Reader.BodyFailure) {
+        isHidden = false
+        spinnerDelay?.cancel()
+        spinner.stopAnimation(nil)
+        label.isHidden = false
+        switch failure {
+        case .offline:
+            label.stringValue = "This message hasn’t downloaded yet. It will once you’re online."
+            retry.isHidden = false
+        case .gone:
+            label.stringValue = "This message is no longer on the server."
+            retry.isHidden = true
+        case .broken:
+            label.stringValue = "This message couldn’t be shown."
+            retry.isHidden = false
+        }
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden {
+                spinnerDelay?.cancel()
+                spinner.stopAnimation(nil)
+            }
+        }
+    }
+
+    @objc private func retryPressed() {
+        onRetry()
+    }
+}
