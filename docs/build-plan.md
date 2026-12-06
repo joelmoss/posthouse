@@ -348,6 +348,14 @@ payment, the iPhone app, search, import, actions such as archive and labels.
      with text from the screen or URLs with query strings, and no user
      context beyond the User ID. The SDK sends several of these by default,
      so each is turned off.
+
+   **Done** on 2026-12-06, when the end-to-end check passed against the local
+   stack. Mail sent with `bin/send-mail` appeared in the Inbox about a second
+   later. Turning Wi-Fi off doesn't cut the app off, since it reaches
+   `posthouse.localhost` over loopback, so the network was taken away by
+   blocking loopback port 443 for two minutes. The app showed it was offline,
+   and mail sent during the block arrived about 20 seconds after it ended,
+   at the next retry.
 10. **Production.** The new server set up by Ansible, the first deploy, database
     archiving and alerts in place (see
     [Servers and running it](#servers-and-running-it)). Postgres is created with
