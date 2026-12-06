@@ -1,0 +1,7 @@
+---
+# Who Ansible signs in as, from the choice site.yml makes in its "Choose who
+# to sign in as" play. Set here rather than with set_fact, so a single task
+# can still override them (a set_fact would outrank the task's own vars).
+# Root needs no sudo, which a blank server may not have yet.
+ansible_user: "{{ 'root' if posthouse_sign_in_as | default('admin') == 'root' else posthouse_admin_user }}"
+ansible_become: "{{ posthouse_sign_in_as | default('admin') != 'root' }}"

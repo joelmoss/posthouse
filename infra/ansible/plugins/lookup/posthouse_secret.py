@@ -17,8 +17,9 @@ description:
     as whoever ran C(gcloud auth login) on this machine. Nothing is cached and
     no cloud credential reaches the server; Secret Manager's audit log records
     every read.
-  - Returns each value exactly as stored. Store secrets without a trailing
-    newline (C(printf %s ... | gcloud secrets create NAME --data-file=-)).
+  - Returns each value exactly as stored, which must be UTF-8 text. Store
+    binary values base64-encoded, and every secret without a trailing newline
+    (C(printf %s ... | gcloud secrets create NAME --data-file=-)).
   - Use it on a task with C(no_log) set, or through the secret_file role, so
     the value stays out of Ansible's output.
 options:
@@ -72,6 +73,8 @@ class LookupModule(LookupBase):
 
     @staticmethod
     def _read(gcloud, project, name, version):
+        # --quiet and no input: gcloud fails at once, with its reason on
+        # stderr, instead of waiting for an answer to a prompt nobody sees.
         result = subprocess.run(
             [
                 gcloud,
@@ -81,15 +84,23 @@ class LookupModule(LookupBase):
                 version,
                 f"--secret={name}",
                 f"--project={project}",
+                "--quiet",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
             check=False,
         )
         if result.returncode != 0:
             raise AnsibleLookupError(
                 f"Couldn't read the secret {name} from Google Secret Manager in "
-                f"{project}: {result.stderr.strip()} (if the sign-in has run out, "
-                "run gcloud auth login)"
+                f"{project}: {result.stderr.decode(errors='replace').strip()} (if "
+                "the sign-in has run out, run gcloud auth login)"
             )
-        return result.stdout
+        # Decoded by hand, not with text=True, which would turn \r\n into \n.
+        try:
+            return result.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise AnsibleLookupError(
+                f"The secret {name} isn't UTF-8 text. Store binary values "
+                "base64-encoded, and decode them where they're used."
+            ) from None
