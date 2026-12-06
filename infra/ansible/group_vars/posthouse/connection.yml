@@ -1,11 +1,19 @@
 ---
 # How Ansible reaches each server. Set here rather than with set_fact, so a
 # single task can still override them (a set_fact would outrank the task's
-# own vars). posthouse-ops' inventory must not set ansible_host or
-# ansible_user, which would outrank these.
+# own vars). posthouse-ops' inventory must not set ansible_host,
+# ansible_user or ansible_ssh_common_args, which would outrank these.
 
-# The server's name on the tailnet: its MagicDNS name.
-posthouse_tailnet_name: "{{ inventory_hostname.split('.') | first }}"
+# The server's full MagicDNS name. A bare name (mx1) could be answered by the
+# local network's DNS when the Mac isn't on the tailnet; the full name can't.
+posthouse_tailnet_name: "{{ inventory_hostname.split('.') | first }}.{{ posthouse_tailnet_domain }}"
+
+# The server's host key is recorded under its inventory name, whichever
+# address reaches it: the key learned on the first --public run is the one
+# checked over the tailnet, so another machine answering to the name is
+# refused. A rebuilt server has a new key: remove the old one first with
+# ssh-keygen -R <inventory name>.
+ansible_ssh_common_args: -o HostKeyAlias={{ inventory_hostname }}
 
 # bin/provision --public sets this, to reach a server by its public address
 # through port 22, opened to the admin allowlist for the run: a new server,
