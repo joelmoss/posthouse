@@ -179,3 +179,47 @@ func withNoMailboxTheListGetsMailOnlyWhileItCan(status: SyncStatus, gettingMail:
     await waitUntil { list.isGettingMail == gettingMail }
     #expect(list.isGettingMail == gettingMail)
 }
+
+@MainActor
+@Test func aPickedViewShowsItsThreads() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let junk = aLabel("Junk", .junk)
+    engine.moreLabels = [junk]
+    let junkView = MailView(mailboxId: engine.mailbox.id, labelId: junk.id)
+    let row = aRow()
+    engine.viewRows[junkView] = [row]
+    let list = ThreadList(session: session)
+
+    list.show(junkView)
+
+    #expect(list.view == junkView)
+    #expect(list.count == 1)
+    #expect(list.row(at: 0)?.threadId == row.threadId)
+}
+
+@MainActor
+@Test func anEmptyViewSaysSoByName() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let junk = aLabel("Junk", .junk)
+    engine.moreLabels = [junk]
+    let list = ThreadList(session: session)
+    #expect(list.emptyText == "No mail in Inbox")
+
+    list.show(MailView(mailboxId: engine.mailbox.id, labelId: junk.id))
+
+    #expect(list.emptyText == "No mail in Junk")
+}
+
+@MainActor
+@Test func aPickedViewWhoseLabelGoesFallsBackToTheInbox() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let travel = aLabel("Travel")
+    engine.moreLabels = [travel]
+    let list = ThreadList(session: session)
+    list.show(MailView(mailboxId: engine.mailbox.id, labelId: travel.id))
+
+    engine.moreLabels = []
+    list.reload()
+
+    #expect(list.view == engine.inbox)
+}

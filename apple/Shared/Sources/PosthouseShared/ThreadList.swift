@@ -1,7 +1,8 @@
 import Foundation
 import Observation
 
-/// The Threads of the first Mailbox's Inbox, as the Thread list shows them.
+/// The Threads of a View, as the Thread list shows them: the one picked in
+/// the sidebar, or the first Mailbox's Inbox.
 ///
 /// It reads rows from the engine a page at a time, as the list asks for
 /// them, and reloads when the engine says its View changed. The selection
@@ -10,6 +11,8 @@ import Observation
 public final class ThreadList {
     /// The View shown, once the store holds a Mailbox and its Inbox.
     public private(set) var view: MailView?
+    /// The shown View's Label's name.
+    public private(set) var labelName: String?
     /// The shown Mailbox's primary address, which rows leave out.
     public private(set) var primaryAddress: String?
     /// How many Threads the View holds.
@@ -22,8 +25,13 @@ public final class ThreadList {
     public private(set) var selectedIndex: Int?
     /// Called after each reload, for the table to reload too.
     public var onReload: (() -> Void)?
+    /// Called after a reload that changed the View, as when a picked one's
+    /// Label goes, for the sidebar to select the one shown.
+    public var onViewChange: (() -> Void)?
 
     private let session: Session
+    /// The View picked in the sidebar, shown while its Label is there.
+    private var picked: MailView?
     private let pageSize: Int
     /// Pages read since the last reload, by page number.
     private var pages: [Int: [Row]] = [:]
@@ -85,13 +93,25 @@ public final class ThreadList {
         return most
     }
 
+    /// What the list says when the View is empty, such as "No mail in Junk".
+    public var emptyText: String {
+        labelName.map { "No mail in \($0)" } ?? "No Mail"
+    }
+
+    /// Shows a View picked in the sidebar.
+    public func show(_ view: MailView) {
+        picked = view
+        reload()
+    }
+
     /// Reads the View again, and finds the selected Thread in it.
     public func reload() {
         let shown = view
         resolve()
         pages = [:]
         count = view.flatMap { view in engineRead { Int(try $0.rowCount(view: view)) } } ?? 0
-        if view != shown {
+        let viewChanged = view != shown
+        if viewChanged {
             selectedThreadID = nil
         }
         let index = selectedThreadID.flatMap(index(of:))
@@ -101,6 +121,7 @@ public final class ThreadList {
         // which selects it again.
         selectedIndex = index.flatMap { $0 < count ? $0 : nil }
         onReload?()
+        if viewChanged { onViewChange?() }
     }
 
     // MARK: - Hearing the engine
@@ -133,25 +154,37 @@ public final class ThreadList {
             // A first sync can end, or a Mailbox arrive, without changing
             // any View, so each status looks again. A change to another View
             // may be to a new Inbox, which replaced this one.
-            let before = (view, primaryAddress, isGettingMail)
+            let before = (view, labelName, primaryAddress, isGettingMail)
             resolve()
-            if (view, primaryAddress, isGettingMail) != before { reload() }
+            if (view, labelName, primaryAddress, isGettingMail) != before { reload() }
         }
     }
 
     // MARK: - Reading
 
-    /// Finds the first Mailbox's Inbox, and whether its first sync is done.
+    /// Finds the picked View, or the first Mailbox's Inbox once the picked
+    /// one's Label has gone, and whether its Mailbox's first sync is done.
     /// It looks each time, so a Mailbox or Label that is replaced is
     /// followed.
     private func resolve() {
-        let mailbox = engineRead { try $0.mailboxes() }?.first
-        let inbox = mailbox.flatMap { mailbox in
-            engineRead { try $0.labels(mailboxId: mailbox.id) }?.first { $0.role == .inbox }
+        let mailboxes = engineRead { try $0.mailboxes() } ?? []
+        func labels(of mailbox: Mailbox) -> [MailLabel] {
+            engineRead { try $0.labels(mailboxId: mailbox.id) } ?? []
         }
-        view = mailbox.flatMap { mailbox in
-            inbox.map { MailView(mailboxId: mailbox.id, labelId: $0.id) }
+        let pickedLabel: (Mailbox, MailLabel)? = picked.flatMap { picked in
+            mailboxes.first { $0.id == picked.mailboxId }.flatMap { mailbox in
+                labels(of: mailbox).first { $0.id == picked.labelId }.map { (mailbox, $0) }
+            }
         }
+        let shown: (Mailbox, MailLabel)? =
+            pickedLabel
+            ?? mailboxes.first.flatMap { mailbox in
+                labels(of: mailbox).first { $0.role == .inbox }.map { (mailbox, $0) }
+            }
+        if pickedLabel == nil { picked = nil }
+        let mailbox = shown?.0 ?? mailboxes.first
+        view = shown.map { MailView(mailboxId: $0.0.id, labelId: $0.1.id) }
+        labelName = shown?.1.name
         primaryAddress = mailbox?.primaryAddress
         if let mailbox {
             isGettingMail = engineRead { try $0.firstSyncDone(mailboxId: mailbox.id) } != true

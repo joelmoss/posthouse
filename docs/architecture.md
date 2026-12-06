@@ -672,8 +672,9 @@ arrive in M2.
   releases named `mac@<version>+<build>`. The engine's errors are events and
   its warnings breadcrumbs, which never carry mail content.
 - **Tests** cover the app's own logic (row formatting, sidebar order, keeping
-  the selection) and one test per point where it uses the engine. Apple CI
-  builds the app. VoiceOver and Japanese input are checked by hand.
+  the selection) and one test per point where it uses the engine, and the
+  views' wiring in a test bundle with no host app. Apple CI builds the app
+  and runs them. VoiceOver and Japanese input are checked by hand.
 
 ## iOS app
 

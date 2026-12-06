@@ -76,13 +76,19 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var inbox: MailView { MailView(mailboxId: mailbox.id, labelId: inboxLabel.id) }
     public var firstSyncDone = true
     public var inboxRows: [Row] = []
+    /// The first Mailbox's other Labels, after its Inbox.
+    public var moreLabels: [MailLabel] = []
+    /// Mailboxes after the first, with their Labels.
+    public var moreMailboxes: [(Mailbox, [MailLabel])] = []
+    /// The Threads of Views other than the Inbox.
+    public var viewRows: [MailView: [Row]] = [:]
     /// The next page read throws, as a busy store's can.
     public var failNextRows = false
     /// Runs just after the row count is read, as sync can write then.
     public var afterRowCount: () -> Void = {}
 
     public override func mailboxes() throws -> [Mailbox] {
-        hasMailbox ? [mailbox] : []
+        hasMailbox ? [mailbox] + moreMailboxes.map(\.0) : []
     }
 
     public override func firstSyncDone(mailboxId: Uuid) throws -> Bool {
@@ -90,17 +96,17 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func labels(mailboxId: Uuid) throws -> [MailLabel] {
-        mailboxId == mailbox.id ? [inboxLabel] : []
+        if mailboxId == mailbox.id { return [inboxLabel] + moreLabels }
+        return moreMailboxes.first { $0.0.id == mailboxId }?.1 ?? []
     }
 
     public override func rowCount(view: MailView) throws -> UInt32 {
         defer { afterRowCount() }
-        return view == inbox ? UInt32(inboxRows.count) : 0
+        return UInt32(threads(in: view).count)
     }
 
     public override func threadIndex(view: MailView, threadId: Uuid) throws -> UInt32? {
-        guard view == inbox else { return nil }
-        return inboxRows.firstIndex { $0.threadId == threadId }.map(UInt32.init)
+        threads(in: view).firstIndex { $0.threadId == threadId }.map(UInt32.init)
     }
 
     public override func rows(view: MailView, offset: UInt32, limit: UInt32) throws -> [Row] {
@@ -108,8 +114,11 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             failNextRows = false
             throw EngineError.Bug(reason: "the store is busy")
         }
-        guard view == inbox else { return [] }
-        return Array(inboxRows.dropFirst(Int(offset)).prefix(Int(limit)))
+        return Array(threads(in: view).dropFirst(Int(offset)).prefix(Int(limit)))
+    }
+
+    private func threads(in view: MailView) -> [Row] {
+        view == inbox ? inboxRows : viewRows[view] ?? []
     }
 }
 

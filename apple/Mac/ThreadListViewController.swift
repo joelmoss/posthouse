@@ -1,7 +1,8 @@
 import AppKit
 import PosthouseShared
 
-/// The Thread list: the first Mailbox's Inbox in a table with fixed row
+/// The Thread list: the View picked in the sidebar, or the first Mailbox's
+/// Inbox, in a table with fixed row
 /// heights and reused cells, reading rows a page at a time as they scroll
 /// into view. It reloads live as mail arrives, keeping the selected Thread
 /// selected and the Threads in view where they were.
@@ -11,7 +12,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     let tableView = ThreadTableView()
     let scrollView = NSScrollView()
     private let gettingMail = GettingMailView()
-    private let noMail = NSTextField(labelWithString: "No Mail")
+    private let noMail = NSTextField(labelWithString: "")
     /// The Threads in view, so a reload can keep them there. Nil while
     /// scrolled to the top, where new mail should show.
     private var anchor: ScrollAnchor?
@@ -20,9 +21,13 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     private var dateObservers: [any NSObjectProtocol] = []
     private var hasAppeared = false
 
-    init(session: Session) {
-        list = ThreadList(session: session)
+    init(list: ThreadList) {
+        self.list = list
         super.init(nibName: nil, bundle: nil)
+    }
+
+    convenience init(session: Session) {
+        self.init(list: ThreadList(session: session))
     }
 
     @available(*, unavailable)
@@ -132,6 +137,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
 
         gettingMail.isHidden = !list.isGettingMail
         scrollView.isHidden = list.isGettingMail
+        noMail.stringValue = list.emptyText
         noMail.isHidden = list.isGettingMail || list.count > 0
     }
 

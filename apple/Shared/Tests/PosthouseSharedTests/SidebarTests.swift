@@ -1,0 +1,53 @@
+import Foundation
+import Testing
+
+@testable import PosthouseShared
+import PosthouseTestSupport
+
+@MainActor
+@Test func eachMailboxListsItsSystemLabelsInOrderThenItsLabelsAToZ() throws {
+    let (session, engine, _) = try aSignedInSession()
+    engine.moreLabels = [
+        aLabel("Receipts"), aLabel("Trash", .trash), aLabel("bills"), aLabel("Junk", .junk),
+        aLabel("Travel"), aLabel("Sent", .sent), aLabel("Drafts", .drafts),
+    ]
+
+    let sidebar = Sidebar(session: session)
+
+    #expect(sidebar.sections.map(\.title) == ["joel@example.com"])
+    #expect(
+        sidebar.sections[0].labels.map(\.name) == [
+            "Inbox", "Sent", "Drafts", "Junk", "Trash", "bills", "Receipts", "Travel",
+        ])
+}
+
+@MainActor
+@Test func aMailboxWithNoPrimaryAddressIsCalledMailbox() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let other = Mailbox(id: UUID(), workspaceId: UUID(), primaryAddress: nil, version: 1)
+    engine.moreMailboxes = [(other, [aLabel("Inbox", .inbox)])]
+
+    let sidebar = Sidebar(session: session)
+
+    #expect(sidebar.sections.map(\.title) == ["joel@example.com", "Mailbox"])
+    #expect(sidebar.sections[1].view(of: sidebar.sections[1].labels[0]).mailboxId == other.id)
+}
+
+@MainActor
+@Test func theSidebarReadsAgainWhenASyncEnds() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let sidebar = Sidebar(session: session)
+    var reloads = 0
+    sidebar.onReload = { reloads += 1 }
+
+    engine.moreLabels = [aLabel("Travel")]
+    events.yield(.status(.syncing))
+    events.yield(.status(.idle))
+
+    await waitUntil { sidebar.sections.first?.labels.count == 2 }
+    #expect(reloads == 1)
+}
+
+func aLabel(_ name: String, _ role: LabelRole? = nil) -> MailLabel {
+    MailLabel(id: UUID(), version: 1, name: name, role: role)
+}
