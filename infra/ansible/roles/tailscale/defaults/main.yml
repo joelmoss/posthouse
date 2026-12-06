@@ -1,5 +1,6 @@
 ---
-# The server's name on the tailnet, which is also its MagicDNS name.
-tailscale_hostname: "{{ posthouse_tailnet_name | default(inventory_hostname.split('.') | first) }}"
+# The server's name on the tailnet: the first part of its host name (mx1),
+# which MagicDNS serves as mx1.<tailnet>.ts.net.
+tailscale_hostname: "{{ inventory_hostname.split('.') | first }}"
 # The Secret Manager secret holding the auth key that joins the server.
 tailscale_auth_key_secret: tailscale-auth-key

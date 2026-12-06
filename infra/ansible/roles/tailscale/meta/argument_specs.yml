@@ -15,7 +15,7 @@ argument_specs:
       tailscale_hostname:
         description: The server's name on the tailnet.
         type: str
-        default: posthouse_tailnet_name, or the first part of the host name
+        default: the first part of the host name
       tailscale_auth_key_secret:
         description: >-
           The Secret Manager secret holding a tagged, pre-approved auth key.

@@ -26,6 +26,13 @@ in over the tailnet to prove that works, and only then shuts 22 again. If
 that proof fails, 22 stays open to the allowlist and the run stops, so the
 next `--public` run can carry on.
 
+SSH records each server's host key under its inventory name
+(`HostKeyAlias`), whichever address reaches it. The key is learned on the
+first `--public` run and checked on every run after, over the tailnet too,
+so another machine answering to the server's name is refused. A rebuilt
+server has a new key: remove the old one first with
+`ssh-keygen -R mx1.example.net` (its inventory name).
+
 ## What it sets up
 
 `site.yml` runs these, in order:
@@ -52,8 +59,10 @@ next `--public` run can carry on.
 4. **`tailscale`**: Tailscale from its own apt repository. A server not on
    the tailnet yet joins it with the auth key from Secret Manager, which is
    read only then, and only kept in memory. Its tailnet name is the first
-   part of its host name (`mx1`). Tailscale is told not to change the
-   server's DNS, which the mail edge's blocklist lookups rely on.
+   part of its host name (`mx1`), and Ansible reaches it by its full MagicDNS
+   name, `mx1.<posthouse_tailnet_domain>`, never a bare name the local
+   network's DNS could answer. Tailscale is told not to change the server's
+   DNS, which the mail edge's blocklist lookups rely on.
 5. **Shutting SSH**: the admin user signs in over the tailnet, then
    `cloud_firewall` sets the firewall with 22 shut. It lets in 25, 80 and 443
    from anywhere, and ICMP so ping and path MTU discovery work. All other
