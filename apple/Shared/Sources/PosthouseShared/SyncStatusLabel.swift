@@ -2,8 +2,9 @@ import Foundation
 
 extension SyncStatus {
     /// How long before a retry the status stops naming its time, and says
-    /// "soon". The time shows only to the minute, so under a minute away it
-    /// would read as now, or as a minute already gone by.
+    /// "soon". The time shows only to the minute, so a minute away or less it
+    /// would read as now, or as a minute already gone by. Inclusive, so a
+    /// redraw due exactly this long before the retry says "soon".
     public static let retrySoonWindow: TimeInterval = 60
 
     /// The line at the foot of the sidebar. It never shows a failure's
@@ -19,7 +20,7 @@ extension SyncStatus {
         case .syncing:
             return "Syncing…"
         case .offline(let retryAt):
-            if retryAt.timeIntervalSince(now) < Self.retrySoonWindow {
+            if retryAt.timeIntervalSince(now) <= Self.retrySoonWindow {
                 return "Offline, retrying soon"
             }
             var style = Date.FormatStyle(date: .omitted, time: .shortened)

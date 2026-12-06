@@ -295,11 +295,19 @@ struct SyncStatusFooter: View {
                 .frame(width: 14, height: 14)
             // The label changes with the clock as well as the status, so it
             // redraws when a retry comes within a minute and turns to "soon".
-            TimelineView(.explicit(labelChanges)) { _ in
-                Text(session.status.label())
+            // Each retry time gets a timeline of its own, since a new
+            // schedule isn't promised to replace one already running.
+            TimelineView(.explicit(labelChanges)) { context in
+                // The redraw's own date, or the clock if that is later, so
+                // a redraw that runs early still sees the time it is for.
+                let label = session.status.label(now: max(context.date, .now))
+                Text(label)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .contentTransition(.opacity)
+                    .animation(.default, value: label)
             }
+            .id(labelChanges)
             Spacer(minLength: 0)
         }
         .font(.caption)
