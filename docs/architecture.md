@@ -650,7 +650,9 @@ arrive in M2.
   its own `WKWebView`, since the sanitiser makes one page per body. The
   newest Message is open; earlier ones are one line each until clicked.
 - **Remote images** stay hidden behind a bar whose "Load images" allows them
-  for that open only. Every link goes to the default browser; the web view
+  for that open only: they stay while the Thread is shown, even if their
+  Message is closed and opened again, and are hidden again once another
+  Thread is opened. Every link goes to the default browser; the web view
   never navigates, and `mailto:` does nothing until M2.
 - **Keys:** `j`/`k` and the arrows move, Return or Space opens, Tab moves
   between panes, `⇧⌘N` syncs now (as Mail's Get All New Mail), leaving `⌘R`
