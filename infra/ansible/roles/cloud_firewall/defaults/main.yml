@@ -5,3 +5,6 @@ cloud_firewall_name: posthouse
 cloud_firewall_token_secret: hcloud-token
 # The server's name in Hetzner Cloud. The inventory's host name by default.
 cloud_firewall_server: "{{ inventory_hostname }}"
+# Whether port 22 is open to the admin allowlist. Shut, SSH comes in only over
+# Tailscale. site.yml opens it for bin/provision --public.
+cloud_firewall_open_ssh: false

@@ -1,7 +1,20 @@
 ---
-# Who Ansible signs in as, from the choice site.yml makes in its "Choose who
-# to sign in as" play. Set here rather than with set_fact, so a single task
-# can still override them (a set_fact would outrank the task's own vars).
-# Root needs no sudo, which a blank server may not have yet.
+# How Ansible reaches each server. Set here rather than with set_fact, so a
+# single task can still override them (a set_fact would outrank the task's
+# own vars). posthouse-ops' inventory must not set ansible_host or
+# ansible_user, which would outrank these.
+
+# The server's name on the tailnet: its MagicDNS name.
+posthouse_tailnet_name: "{{ inventory_hostname.split('.') | first }}"
+
+# bin/provision --public sets this, to reach a server by its public address
+# through port 22, opened to the admin allowlist for the run: a new server,
+# which isn't on the tailnet yet, or one that has fallen off it. Otherwise
+# SSH goes over Tailscale.
+posthouse_public_ssh: false
+ansible_host: "{{ posthouse_public_ipv4 if posthouse_public_ssh | bool else posthouse_tailnet_name }}"
+
+# Who to sign in as, from site.yml's "Choose who to sign in as" play. Root
+# needs no sudo, which a blank server may not have yet.
 ansible_user: "{{ 'root' if posthouse_sign_in_as | default('admin') == 'root' else posthouse_admin_user }}"
 ansible_become: "{{ posthouse_sign_in_as | default('admin') != 'root' }}"

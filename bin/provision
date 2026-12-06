@@ -5,6 +5,12 @@
 #   bin/provision                 run infra/ansible/site.yml on every server
 #   bin/provision --check --diff  show what would change, changing nothing
 #   bin/provision --limit HOST    any other ansible-playbook options work too
+#   bin/provision --public ...    reach the servers by their public addresses,
+#                                 with port 22 opened to the admin allowlist
+#                                 for this run: for a new server, or one that
+#                                 has fallen off the tailnet
+#
+# SSH otherwise goes over Tailscale, so this Mac must be on the tailnet.
 #
 # The inventory and private variables come from the private posthouse-ops
 # repository, looked for beside this one; set POSTHOUSE_OPS to use another
@@ -27,4 +33,9 @@ with_ansible() {
   uv run --quiet --no-project --python 3.13 --with-requirements requirements.txt -- "$@"
 }
 with_ansible ansible-galaxy collection install -r requirements.yml -p collections >/dev/null
-with_ansible ansible-playbook -i "$ops/inventory" site.yml "$@"
+public=()
+if [[ "${1:-}" == --public ]]; then
+  shift
+  public=(--extra-vars '{"posthouse_public_ssh": true}')
+fi
+with_ansible ansible-playbook -i "$ops/inventory" site.yml ${public[@]+"${public[@]}"} "$@"

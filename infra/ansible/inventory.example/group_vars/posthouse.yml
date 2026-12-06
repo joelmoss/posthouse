@@ -10,8 +10,9 @@ posthouse_admin_user: example-admin
 posthouse_admin_ssh_keys:
   - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyExampleKeyExampleKeyExampleKey12 admin@example
 
-# The addresses SSH is open to, as CIDRs. Everything else is refused at
-# Hetzner's firewall before it reaches the server.
+# The addresses SSH is open to during bin/provision --public, as CIDRs: a
+# new server's first run, or the way back in when Tailscale fails. Otherwise
+# port 22 is shut, and SSH comes in over Tailscale.
 posthouse_admin_allowlist:
   - 198.51.100.7/32
   - 2001:db8:1234::/48

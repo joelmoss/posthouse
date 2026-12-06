@@ -76,3 +76,12 @@
     - name: The secret holds the value the lookup read
       ansible.builtin.assert:
         that: verify_secret_content.content | b64decode == 'a test secret'
+
+    - name: Read Tailscale's settings
+      ansible.builtin.command: tailscale debug prefs
+      register: verify_tailscale_prefs
+      changed_when: false
+
+    - name: Tailscale runs, and leaves the server's DNS alone
+      ansible.builtin.assert:
+        that: not (verify_tailscale_prefs.stdout | from_json).CorpDNS

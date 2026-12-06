@@ -12,15 +12,26 @@ This folder is public, so it holds no real names, addresses or secrets:
 - Secrets live in Google Secret Manager, in a project of its own
   ([ADR 0005](../../docs/adr/0005-secrets-and-private-config.md)).
 
+## How SSH reaches the server
+
+SSH comes in over Tailscale, a private network between Joel's Mac and the
+servers. Hetzner's firewall keeps port 22 shut to the internet, so the
+server's own address doesn't matter, and neither does where the Mac is.
+
+A new server isn't on the tailnet yet, and a server can fall off it.
+`bin/provision --public` is for those times. It opens port 22 to
+`posthouse_admin_allowlist`, and reaches the server at
+`posthouse_public_ipv4`. The run then joins the server to the tailnet, signs
+in over the tailnet to prove that works, and only then shuts 22 again. If
+that proof fails, 22 stays open to the allowlist and the run stops, so the
+next `--public` run can carry on.
+
 ## What it sets up
 
 `site.yml` runs these, in order:
 
-1. **`cloud_firewall`**: Hetzner's Cloud Firewall, set through Hetzner's API
-   from the Mac. It lets in 25, 80 and 443 from anywhere, and ICMP so ping
-   and path MTU discovery work. It lets in 22 only from
-   `posthouse_admin_allowlist`. All other incoming traffic is dropped, and
-   outgoing traffic is open.
+1. **Opening SSH**, with `--public` only: `cloud_firewall` with port 22 open
+   to the allowlist.
 2. **Choosing who to sign in as.** A blank server only accepts root. The
    playbook tries the admin user, with sudo, first. It falls back to root
    only when the admin user is refused, so the same command builds a new
@@ -38,6 +49,16 @@ This folder is public, so it holds no real names, addresses or secrets:
      moment.
    - The hostname (the inventory's host name), UTC, and time sync. cloud-init
      is told to leave the hostname alone.
+4. **`tailscale`**: Tailscale from its own apt repository. A server not on
+   the tailnet yet joins it with the auth key from Secret Manager, which is
+   read only then, and only kept in memory. Its tailnet name is the first
+   part of its host name (`mx1`). Tailscale is told not to change the
+   server's DNS, which the mail edge's blocklist lookups rely on.
+5. **Shutting SSH**: the admin user signs in over the tailnet, then
+   `cloud_firewall` sets the firewall with 22 shut. It lets in 25, 80 and 443
+   from anywhere, and ICMP so ping and path MTU discovery work. All other
+   incoming traffic is dropped, and outgoing traffic is open. The firewall
+   is set through Hetzner's API from the Mac.
 
 **`secret_file`** installs one secret from Secret Manager on the server as a
 file only root can read, in `/etc/posthouse/secrets/`, under its own name.
@@ -63,11 +84,13 @@ printf %s "$value" | gcloud secrets create NAME --data-file=- --project=PROJECT
 
 ## Running it
 
-You need `uv`, the Google Cloud CLI, and `posthouse-ops` cloned beside this
+You need `uv`, the Google Cloud CLI, Tailscale on the Mac, signed in to the
+same tailnet with MagicDNS on, and `posthouse-ops` cloned beside this
 repository (or set `POSTHOUSE_OPS` to its path).
 
 ```sh
 gcloud auth login        # when the sign-in has run out
+bin/provision --public   # a new server, or one that has fallen off the tailnet
 bin/provision --check --diff
 bin/provision
 ```
@@ -85,6 +108,7 @@ These secrets must be in Secret Manager:
 | Secret | What it is |
 | --- | --- |
 | `hcloud-token` | A Hetzner Cloud API token for the server's project, with read and write access. |
+| `tailscale-auth-key` | A Tailscale auth key, tagged and pre-approved, for joining a new server. A tagged device's key doesn't expire. The auth key itself lasts at most 90 days, so make a fresh one before building a server. |
 
 ## Checking it
 
@@ -93,18 +117,20 @@ infra/ansible/test/run
 ```
 
 This runs `ansible-lint` and the lookup's tests. It then applies the base
-role twice to a Debian 13 container running systemd. The second run must
-change nothing, and `test/verify.yml` then checks SSH, sudo, the log cap,
-the update settings and an installed secret. CI runs the same script.
+and Tailscale roles twice to a Debian 13 container running systemd. The
+second run must change nothing, nor must a `--check` run after it, and
+`test/verify.yml` then checks SSH, sudo, the log cap, the update settings,
+Tailscale's DNS setting and an installed secret. CI runs the same script.
 
-A container can't test swap, the hostname, time sync, the Cloud Firewall or
-the switch from root to the admin user. To check those, build a throwaway
-server from blank (posthouse-ops' runbook has the steps) and confirm:
+A container can't test swap, the hostname, time sync, the Cloud Firewall,
+joining the tailnet or the switch from root to the admin user. To check
+those, build a throwaway server from blank (posthouse-ops' runbook has the
+steps) and confirm:
 
-- `bin/provision` builds it, and a second `bin/provision` reports
-  `changed=0`.
-- `ssh root@HOST` and a password sign-in are both refused. From an address
-  outside the allowlist, port 22 doesn't answer at all.
+- `bin/provision --public` builds it, and then a plain `bin/provision`
+  reaches it over the tailnet and reports `changed=0`.
+- Port 22 doesn't answer on the server's public address, from anywhere.
+- Over the tailnet, `ssh root@mx1` and a password sign-in are both refused.
 - `swapon --show` lists the 2 GB swap file, `journalctl --disk-usage` stays
   under 1 GB, and `unattended-upgrade --dry-run --debug` lists only
   `Debian-Security` origins.

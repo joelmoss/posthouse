@@ -1,0 +1,24 @@
+---
+argument_specs:
+  main:
+    short_description: Tailscale, the way in for SSH
+    description:
+      - Installs Tailscale from Tailscale's own apt repository and joins the
+        server to the tailnet. SSH reaches the server only over the tailnet,
+        and Hetzner's firewall keeps port 22 shut to the internet.
+      - Joins only when the server isn't on the tailnet already, and only
+        then reads the auth key from Secret Manager. The key is written to
+        /run (memory, not disk) for the join and removed straight after.
+      - Tailscale doesn't change the server's DNS (--accept-dns=false), since the
+        mail edge's blocklist lookups depend on the server's own resolver.
+    options:
+      tailscale_hostname:
+        description: The server's name on the tailnet.
+        type: str
+        default: posthouse_tailnet_name, or the first part of the host name
+      tailscale_auth_key_secret:
+        description: >-
+          The Secret Manager secret holding a tagged, pre-approved auth key.
+          A tagged device's key doesn't expire.
+        type: str
+        default: tailscale-auth-key
