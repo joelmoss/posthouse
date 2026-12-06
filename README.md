@@ -64,8 +64,8 @@ a window or read the Keychain. You can also run them on your own Mac, in
 Xcode or with `xcodebuild test -scheme Posthouse
 -only-testing:PosthouseMacTests`.
 
-They include snapshots of the Thread list's rows, compared pixel by pixel with
-pictures in `apple/MacTests/__Snapshots__`. Text draws a little differently
+They include snapshots of the Thread list's rows, compared with pictures in
+`apple/MacTests/__Snapshots__`. The comparison allows only a tiny difference. Text draws a little differently
 from one macOS to the next, so:
 
 - The pictures are recorded on macOS 27, the `snapshotMacOS` in

@@ -70,8 +70,9 @@ public final class Session {
     @ObservationIgnored private var network: NWPathMonitor?
     /// Whether the monitor has said how the network is yet.
     @ObservationIgnored private var networkSeen = false
-    /// The interfaces the network last used, or nil while it is down.
-    @ObservationIgnored private var networkInterfaces: [String]?
+    /// The interfaces the network last used, or nil while it is down. A
+    /// set, since the same interfaces in a new order aren't a new network.
+    @ObservationIgnored private var networkInterfaces: Set<String>?
 
     public init(
         settings: Settings,
@@ -207,8 +208,8 @@ public final class Session {
         networkSeen = false
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            let interfaces: [String]? =
-                path.status == .satisfied ? path.availableInterfaces.map(\.name) : nil
+            let interfaces: Set<String>? =
+                path.status == .satisfied ? Set(path.availableInterfaces.map(\.name)) : nil
             Task { @MainActor in
                 guard let self, self.engine === engine else { return }
                 // The first update only says how the network is at the start.

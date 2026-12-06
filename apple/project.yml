@@ -54,7 +54,9 @@ targets:
     type: bundle.unit-test
     platform: macOS
     sources:
-      - MacTests
+      # The snapshots are read from the repo, not the bundle.
+      - path: MacTests
+        excludes: ["__Snapshots__/**"]
       - Mac/ThreadRowView.swift
       - Mac/ThreadListViewController.swift
     dependencies:

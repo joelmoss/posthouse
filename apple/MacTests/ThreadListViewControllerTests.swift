@@ -42,6 +42,64 @@ import Testing
     #expect(controller.list.row(at: 0)?.threadId == new.threadId)
 }
 
+@MainActor
+@Test func theListGoesToTheTopWhenTheTopOneLeavesNearIt() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let rows = (0..<40).map { _ in aRow() }
+    engine.inboxRows = rows
+    let (controller, window) = shown(ThreadListViewController(session: session))
+    defer { window.close() }
+    let top = controller.scrollView.contentView.bounds.minY
+    // Row 0 is partly scrolled past, so it is the top one in view.
+    let clip = controller.scrollView.contentView
+    clip.scroll(to: NSPoint(x: 0, y: controller.tableView.rect(ofRow: 0).minY + 20))
+    controller.scrollView.reflectScrolledClipView(clip)
+
+    engine.inboxRows.removeFirst()
+    controller.list.reload()
+
+    // The rest can't hold still without scrolling above the top, so the
+    // list shows its top, with row 1's Thread now first.
+    #expect(controller.list.row(at: 0)?.threadId == rows[1].threadId)
+    #expect(clip.bounds.minY == top)
+}
+
+@MainActor
+@Test func jMovesDownWithCapsLockOn() throws {
+    let (session, engine, _) = try aSignedInSession()
+    engine.inboxRows = (0..<3).map { _ in aRow() }
+    let (controller, window) = shown(ThreadListViewController(session: session))
+    defer { window.close() }
+
+    let event = try #require(
+        NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .capsLock, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "J",
+            charactersIgnoringModifiers: "J", isARepeat: false, keyCode: 38))
+    controller.tableView.keyDown(with: event)
+
+    #expect(controller.tableView.selectedRow == 0)
+}
+
+@MainActor
+@Test func theListTakesTheKeyboardOnceTheFirstSyncIsDone() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    engine.inboxRows = [aRow()]
+    engine.firstSyncDone = false
+    let (controller, window) = shown(ThreadListViewController(session: session))
+    defer { window.close() }
+    // The window shows while the table is hidden behind "Getting your mail…".
+    controller.viewDidAppear()
+
+    engine.firstSyncDone = true
+    events.yield(.status(.idle))
+    for _ in 0..<100 where window.firstResponder !== controller.tableView {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    #expect(window.firstResponder === controller.tableView)
+}
+
 /// Puts the controller in a window that is laid out but never shown.
 @MainActor
 private func shown(_ controller: ThreadListViewController) -> (
