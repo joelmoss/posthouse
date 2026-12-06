@@ -126,8 +126,6 @@ final class ReaderViewController: NSViewController {
         ])
         add(heading)
 
-        let primaryAddress = session.engine.flatMap { try? $0.mailboxes() }?
-            .first { $0.id == reader.shown?.mailboxID }?.primaryAddress
         messageViews = reader.messages.map { message in
             let view =
                 kept[message.id]
@@ -136,11 +134,12 @@ final class ReaderViewController: NSViewController {
                     makeWebView: { [weak self] in
                         self?.makeWebView(for: message.id)
                     })
-            view.primaryAddress = primaryAddress
+            view.primaryAddress = reader.primaryAddress
             view.update()
             return view
         }
         for view in messageViews { add(view) }
+        linkKeyViews()
         if newThread {
             let clip = scrollView.contentView
             clip.scroll(to: NSPoint(x: 0, y: -clip.contentInsets.top))
@@ -155,8 +154,24 @@ final class ReaderViewController: NSViewController {
     }
 
     private func makeWebView(for messageID: Uuid) -> MessageWebView? {
-        guard let engine = session.engine else { return nil }
-        return MessageWebView(messageID: messageID, engine: engine, openURL: openURL)
+        session.makeMessageWebView(for: messageID, openURL: openURL)
+    }
+
+    /// Where Tab goes after the reader and its buttons, such as the
+    /// sidebar.
+    var nextKeyViewAfterReader: NSView? {
+        didSet { linkKeyViews() }
+    }
+
+    /// Tab moves from the reader through each Message's buttons, such as
+    /// "Load images", then on. Hidden ones are skipped.
+    private func linkKeyViews() {
+        var last: NSView = documentView
+        for view in messageViews.flatMap(\.keyViews) {
+            last.nextKeyView = view
+            last = view
+        }
+        last.nextKeyView = nextKeyViewAfterReader
     }
 }
 
@@ -164,6 +179,8 @@ final class ReaderViewController: NSViewController {
 /// shown, so Space, the arrows and Page Up and Down scroll it.
 @MainActor
 final class ReaderDocumentView: NSView {
+    /// The reader whose Thread this shows, which says whether there is
+    /// anything to focus.
     weak var reader: Reader?
     private static let line: CGFloat = 40
 
@@ -183,6 +200,8 @@ final class ReaderDocumentView: NSView {
         }
     }
 
+    override func insertTab(_ sender: Any?) { window?.selectNextKeyView(self) }
+    override func insertBacktab(_ sender: Any?) { window?.selectPreviousKeyView(self) }
     override func moveDown(_ sender: Any?) { scroll(by: Self.line) }
     override func moveUp(_ sender: Any?) { scroll(by: -Self.line) }
     override func scrollLineDown(_ sender: Any?) { scroll(by: Self.line) }
@@ -212,16 +231,23 @@ final class ReaderDocumentView: NSView {
     private func scroll(byPages pages: CGFloat) {
         guard let clip = enclosingScrollView?.contentView else { return }
         // A page keeps a line of what was in view, as a browser does.
-        scroll(by: pages * max(clip.bounds.height - Self.line, Self.line))
+        scroll(by: pages * max(clip.bounds.height - Self.line, Self.line), animated: true)
     }
 
-    private func scroll(by delta: CGFloat) {
+    /// Scrolls by `delta`. Only pages animate: a held arrow key repeats
+    /// faster than an animation ends, which would cut each step short.
+    private func scroll(by delta: CGFloat, animated: Bool = false) {
         guard let scrollView = enclosingScrollView else { return }
         let clip = scrollView.contentView
         let top = -clip.contentInsets.top
         let bottom = max(top, bounds.height - clip.bounds.height + clip.contentInsets.bottom)
         let y = min(max(clip.bounds.minY + delta, top), bottom)
-        clip.animator().setBoundsOrigin(NSPoint(x: clip.bounds.minX, y: y))
+        let origin = NSPoint(x: clip.bounds.minX, y: y)
+        if animated {
+            clip.animator().setBoundsOrigin(origin)
+        } else {
+            clip.setBoundsOrigin(origin)
+        }
         scrollView.reflectScrolledClipView(clip)
     }
 }
@@ -294,7 +320,8 @@ final class MessageView: NSView {
         fatalError("not from a nib")
     }
 
-    var isOpen: Bool { reader?.isOpen(messageID) == true }
+    /// The buttons Tab can reach, in order.
+    var keyViews: [NSView] { [remoteBar.button, bodyState.retry] }
 
     /// Shows the Message as the reader has it now.
     func update() {
@@ -443,6 +470,8 @@ final class MessageHeaderView: NSView {
         fatalError("not from a nib")
     }
 
+    /// Shows the Message open or as one line. `canClose` is false for a
+    /// Thread's only Message, which stays open.
     func show(_ text: MessageHeaderText, snippet: String, open: Bool, canClose: Bool) {
         sender.stringValue = text.sender
         address.stringValue = text.senderAddress.map { "<\($0)>" } ?? ""
@@ -546,7 +575,7 @@ final class BodyStateView: NSView {
     var onRetry: () -> Void = {}
     private let spinner = NSProgressIndicator()
     private let label = NSTextField(wrappingLabelWithString: "")
-    private let retry = NSButton(title: "Try Again", target: nil, action: nil)
+    let retry = NSButton(title: "Try Again", target: nil, action: nil)
     private var spinnerDelay: Task<Void, Never>?
 
     init() {
@@ -594,6 +623,8 @@ final class BodyStateView: NSView {
         }
     }
 
+    /// Says why the body can't be shown, offering to try again when that
+    /// might help.
     func show(_ failure: Reader.BodyFailure) {
         isHidden = false
         spinnerDelay?.cancel()

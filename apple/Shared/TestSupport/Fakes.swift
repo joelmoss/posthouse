@@ -135,7 +135,12 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var bodies: [Uuid: Body] = [:]
     /// The bodies asked for, in order, with whether remote content was
     /// allowed.
-    public private(set) var bodyRequests: [(messageID: Uuid, allowRemote: Bool)] = []
+    public var bodyRequests: [(messageID: Uuid, allowRemote: Bool)] {
+        lock.withLock { _bodyRequests }
+    }
+    private var _bodyRequests: [(messageID: Uuid, allowRemote: Bool)] = []
+    /// `body` runs off the main actor, so two can run at once.
+    private let lock = NSLock()
     /// The parts `part` serves, by Message ID and part number.
     public var parts: [Uuid: [String: Part]] = [:]
 
@@ -144,7 +149,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func body(messageId: Uuid, allowRemote: Bool) async throws -> Body {
-        bodyRequests.append((messageId, allowRemote))
+        lock.withLock { _bodyRequests.append((messageId, allowRemote)) }
         guard let body = bodies[messageId] else { throw EngineError.Offline }
         return body
     }

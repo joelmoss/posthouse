@@ -26,14 +26,20 @@ public final class MessageWebView: WKWebView {
     private var measuring = false
     private var measureAgain = false
 
-    /// `openURL` opens a clicked web link, in the default browser.
-    public init(messageID: Uuid, engine: Engine, openURL: @escaping @MainActor (URL) -> Void) {
+    /// `openURL` opens a clicked web link, in the default browser, and
+    /// `report` hears parts the engine failed to serve.
+    public init(
+        messageID: Uuid, engine: Engine,
+        report: @escaping @Sendable (LogLevel, String) -> Void = { _, _ in },
+        openURL: @escaping @MainActor (URL) -> Void
+    ) {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
         // No cookies, storage or cache outlive the app.
         config.websiteDataStore = Self.dataStore
         config.setURLSchemeHandler(
-            PartSchemeHandler(messageID: messageID, engine: engine), forURLScheme: PartURL.scheme)
+            PartSchemeHandler(messageID: messageID, engine: engine, report: report),
+            forURLScheme: PartURL.scheme)
         config.userContentController.addUserScript(
             WKUserScript(
                 source: Self.defaultStyleScript, injectionTime: .atDocumentStart,
@@ -43,7 +49,10 @@ public final class MessageWebView: WKWebView {
         super.init(frame: .zero, configuration: config)
         navigationDelegate = navigator
         uiDelegate = navigator
-        navigator.measure = { [weak self] in self?.measure() }
+        navigator.measure = { [weak self] in
+            self?.hasLoaded = true
+            self?.measure()
+        }
         navigator.reload = { [weak self] in self?.reloadBody() }
         // A force click would preview the link's page.
         allowsLinkPreview = false
@@ -73,7 +82,7 @@ public final class MessageWebView: WKWebView {
 
     private func reloadBody() {
         guard let html else { return }
-        navigator.expectsLoad = true
+        navigator.expectedLoads += 1
         loadHTMLString(html, baseURL: nil)
     }
 
@@ -83,7 +92,7 @@ public final class MessageWebView: WKWebView {
         public override func setFrameSize(_ newSize: NSSize) {
             let widthChanged = newSize.width != frame.width
             super.setFrameSize(newSize)
-            if widthChanged && contentHeight != nil { measure() }
+            if widthChanged && hasLoaded { measure() }
         }
 
         /// Scrolling up and down moves the reader, which holds every
@@ -99,11 +108,13 @@ public final class MessageWebView: WKWebView {
         public override func layoutSubviews() {
             let width = bounds.width
             super.layoutSubviews()
-            if width != measuredWidth && contentHeight != nil { measure() }
+            if width != measuredWidth && hasLoaded { measure() }
         }
     #endif
 
     private var measuredWidth: CGFloat = 0
+    /// A body has finished loading, so there is content to measure.
+    private var hasLoaded = false
 
     /// Measures the content: the bottom of the body's contents, rather than
     /// the page's scroll height, which never shrinks below the view's own.
@@ -136,6 +147,8 @@ public final class MessageWebView: WKWebView {
     private static let dataStore = WKWebsiteDataStore.nonPersistent()
 
     private static let measureScript = """
+        // Web fonts that arrive after the load event change the height.
+        await document.fonts.ready;
         const body = document.body;
         if (!body) return 0;
         const range = document.createRange();
@@ -165,8 +178,8 @@ public final class MessageWebView: WKWebView {
 @MainActor
 private final class Navigator: NSObject, WKNavigationDelegate, WKUIDelegate {
     let openURL: @MainActor (URL) -> Void
-    /// The next navigation is the body's load, which is let through.
-    var expectsLoad = false
+    /// How many body loads are on their way, which are let through.
+    var expectedLoads = 0
     var measure: () -> Void = {}
     var reload: () -> Void = {}
 
@@ -178,8 +191,10 @@ private final class Navigator: NSObject, WKNavigationDelegate, WKUIDelegate {
         _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
         preferences: WKWebpagePreferences
     ) async -> (WKNavigationActionPolicy, WKWebpagePreferences) {
-        if expectsLoad, action.navigationType == .other, action.targetFrame?.isMainFrame == true {
-            expectsLoad = false
+        if expectedLoads > 0, action.navigationType == .other,
+            action.targetFrame?.isMainFrame == true
+        {
+            expectedLoads -= 1
             return (.allow, preferences)
         }
         if action.navigationType == .linkActivated, let url = action.request.url,
@@ -214,12 +229,17 @@ private final class Navigator: NSObject, WKNavigationDelegate, WKUIDelegate {
 final class PartSchemeHandler: NSObject, WKURLSchemeHandler {
     private let messageID: Uuid
     private weak var engine: Engine?
+    private let report: @Sendable (LogLevel, String) -> Void
     /// The tasks being served, which a stop cancels.
     private var serving: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    init(messageID: Uuid, engine: Engine) {
+    init(
+        messageID: Uuid, engine: Engine,
+        report: @escaping @Sendable (LogLevel, String) -> Void = { _, _ in }
+    ) {
         self.messageID = messageID
         self.engine = engine
+        self.report = report
     }
 
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
@@ -239,7 +259,14 @@ final class PartSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         let key = ObjectIdentifier(task)
         serving[key] = Task { [weak self] in
-            let found = try? await engine.part(messageId: part.messageID, part: part.part)
+            var found: Part?
+            do {
+                found = try await engine.part(messageId: part.messageID, part: part.part)
+            } catch EngineError.NotFound, EngineError.SignedOut {
+                // A part the Message lacks, or a window closing.
+            } catch {
+                self?.report(.error, "couldn't serve a part: \(error)")
+            }
             // A stopped task must never be answered.
             guard let self, !Task.isCancelled, self.serving.removeValue(forKey: key) != nil
             else { return }
