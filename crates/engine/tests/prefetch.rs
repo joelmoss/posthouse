@@ -182,6 +182,17 @@ async fn until(what: &str, done: impl Fn() -> bool) {
     panic!("never happened: {what}");
 }
 
+/// Waits until the Message has been downloaded `n` times and the engine
+/// has acted on the last answer. A download is seen as it is asked for,
+/// before the engine has the answer, so a test that sleeps or wakes the Mac
+/// next would otherwise do it before the engine holds prefetch.
+async fn answered(h: &Harness, message: &Message, n: usize, what: &str) {
+    until(what, || h.downloads(message).len() == n).await;
+    // The paused clock moves on only once every task waits, so this ends
+    // after the engine has handled the answer.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_text_part_beside_the_html_shows_in_the_body_escaped_once() {
     let h = harness();
@@ -235,10 +246,7 @@ async fn prefetch_waits_for_retry_after_even_when_a_pass_syncs_first() {
     );
 
     h.start().await;
-    until("prefetch is told to wait", || {
-        h.downloads(&message).len() == 1
-    })
-    .await;
+    answered(&h, &message, 1, "prefetch is told to wait").await;
     let refused = h.downloads(&message)[0].at;
     tokio::time::sleep(Duration::from_secs(10)).await;
     h.engine.sync_now();
@@ -260,10 +268,7 @@ async fn after_sleeping_past_a_retry_after_prefetch_goes_on_when_the_mac_wakes()
         Ok(problem(429, "rate-limited", Some(3600))),
     );
     h.start().await;
-    until("prefetch is told to wait", || {
-        h.downloads(&message).len() == 1
-    })
-    .await;
+    answered(&h, &message, 1, "prefetch is told to wait").await;
 
     h.clock.sleep_through(Duration::from_secs(2 * 60 * 60));
     let woke = tokio::time::Instant::now();
@@ -284,10 +289,7 @@ async fn waking_before_a_retry_after_ends_holds_prefetch_to_its_time_not_later()
         Ok(problem(429, "rate-limited", Some(3600))),
     );
     h.start().await;
-    until("prefetch is told to wait", || {
-        h.downloads(&message).len() == 1
-    })
-    .await;
+    answered(&h, &message, 1, "prefetch is told to wait").await;
     let refused = h.downloads(&message)[0].at;
 
     h.clock.sleep_through(Duration::from_secs(10 * 60));
@@ -311,10 +313,7 @@ async fn an_expired_holds_wall_clock_time_doesnt_outlast_a_newer_hold() {
         Ok(problem(429, "rate-limited", Some(3600))),
     );
     h.start().await;
-    until("prefetch is told to wait an hour", || {
-        h.downloads(&message).len() == 1
-    })
-    .await;
+    answered(&h, &message, 1, "prefetch is told to wait an hour").await;
     // NTP sets the clock back an hour, so the first hold's wall-clock time
     // is still ahead once it ends on tokio's clock.
     h.clock.set_back(Duration::from_secs(60 * 60));
@@ -322,10 +321,7 @@ async fn an_expired_holds_wall_clock_time_doesnt_outlast_a_newer_hold() {
         .fail_next(raw_of(&message), Ok(problem(429, "rate-limited", Some(60))));
     let refused = h.downloads(&message)[0].at;
     tokio::time::sleep_until(refused + Duration::from_secs(60 * 60)).await;
-    until("prefetch is told to wait a minute", || {
-        h.downloads(&message).len() == 2
-    })
-    .await;
+    answered(&h, &message, 2, "prefetch is told to wait a minute").await;
 
     h.clock.sleep_through(Duration::from_secs(10 * 60));
     let woke = tokio::time::Instant::now();
