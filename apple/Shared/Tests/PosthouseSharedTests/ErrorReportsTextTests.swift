@@ -69,3 +69,26 @@ import Testing
         ErrorReports.redact("Session.swift:9: Precondition failed: Subject: hello\n")
             == "Session.swift:9: Precondition failed: [message removed]")
 }
+
+// An engine panic reaches Swift as `rustPanic("…")`, without "panicked".
+
+@Test func redactRemovesWhatAnEnginePanicSaid() {
+    #expect(
+        ErrorReports.redact(
+            #"couldn't read a Thread: rustPanic("byte index 5 is inside 'é' of `Subject: hello`")"#)
+            == "couldn't read a Thread: rustPanic([message removed])")
+}
+
+@Test func redactKeepsLoopbackAsTheServerDoes() {
+    #expect(ErrorReports.redact("answered 127.1.2.3.4") == "answered 127.1.2.3.4")
+    #expect(ErrorReports.redact("from 10.0.0.1.") == "from [ip].")
+}
+
+@Test func anErrorFromSwiftIsGroupedByWhatFailed() {
+    #expect(
+        ErrorReports.headline(of: #"couldn't read a Thread: Bug(reason: "no thread 0192")"#)
+            == "couldn't read a Thread")
+    #expect(
+        ErrorReports.headline(of: "sync failed reason=couldn't deliver: offline")
+            == "sync failed")
+}
