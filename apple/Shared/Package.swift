@@ -13,10 +13,17 @@ let package = Package(
         // Fakes for tests, here and in the Mac app's test target.
         .library(name: "PosthouseTestSupport", targets: ["PosthouseTestSupport"]),
     ],
+    dependencies: [
+        // Crash and error reports (docs/architecture.md, "Sentry").
+        .package(url: "https://github.com/getsentry/sentry-cocoa", exact: "9.36.1")
+    ],
     targets: [
         .target(
             name: "PosthouseShared",
-            dependencies: ["PosthouseEngine"]
+            dependencies: [
+                "PosthouseEngine",
+                .product(name: "Sentry", package: "sentry-cocoa"),
+            ]
         ),
         // The Swift bindings UniFFI generates, over the engine's C module.
         .target(
