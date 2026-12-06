@@ -352,8 +352,9 @@ hides its tokens.
 The tests in `crates/engine/tests/sync.rs` and `tests/snapshot.rs` run the engine against
 `FakeServer`, in `tests/support/`, an in-memory server built on the protocol
 types. They run on tokio's paused clock, with no jitter, so a wait of 30
-seconds is exactly 30 seconds. `sync.rs` gives the engine a wall clock that
-follows tokio's, so a test can move it on as a sleep does, or set it back.
+seconds is exactly 30 seconds. `WallClock`, in `tests/support/`, gives the
+engine a wall clock that follows tokio's, so a test can move it on as a
+sleep does, or set it back; the sync, live and prefetch tests use it.
 `Engine::open_with` takes these seams: the transport, the runtime, the
 jitter, the wall clock and the log level.
 

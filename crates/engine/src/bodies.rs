@@ -193,14 +193,17 @@ impl Bodies {
 
     /// Prefetch waits `wait`, or longer if it already waits longer.
     fn hold_for(&self, wait: Duration) {
-        let until = Instant::now() + wait;
-        let until_wall = time_after((self.clock)(), wait);
         self.hold.send_modify(|hold| {
-            hold.until = Some(hold.until.map_or(until, |held| held.max(until)));
-            hold.until_wall = Some(
-                hold.until_wall
-                    .map_or(until_wall, |held| held.max(until_wall)),
-            );
+            // Both clocks read under the hold's lock, which `woke()` takes
+            // too, so a wake can't fall between reading and holding.
+            let until = Instant::now() + wait;
+            let until_wall = time_after((self.clock)(), wait);
+            // A hold that has ended is replaced, not merged: its wall-clock
+            // time may still be ahead, if the clock was set back.
+            let held = hold.until.filter(|held| *held > Instant::now());
+            let held_wall = held.and(hold.until_wall);
+            hold.until = Some(held.map_or(until, |held| held.max(until)));
+            hold.until_wall = Some(held_wall.map_or(until_wall, |held| held.max(until_wall)));
         });
     }
 
