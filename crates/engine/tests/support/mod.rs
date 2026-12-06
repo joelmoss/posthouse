@@ -168,6 +168,8 @@ struct LiveState {
     closes: usize,
     /// How many pings the engine sent.
     pings: usize,
+    /// The payload of the engine's last ping.
+    last_ping: Vec<u8>,
     /// Sockets the server dropped without a word: still open to the
     /// engine, which hears nothing more on them.
     silent: Vec<mpsc::UnboundedSender<LiveEvent>>,
@@ -531,6 +533,13 @@ impl FakeServer {
         }
     }
 
+    /// Answers the engine's last ping again on the open socket: a pong
+    /// from an earlier wake, still unread.
+    pub fn pong_again(&self) {
+        let last_ping = self.state().live.last_ping.clone();
+        self.say_live(LiveEvent::Pong(last_ping));
+    }
+
     /// How many pings the engine has sent on the live connection.
     pub fn live_pings(&self) -> usize {
         self.state().live.pings
@@ -777,16 +786,17 @@ impl FakeServer {
         changed.notify_waiters();
         let server = self.clone();
         let pinged = self.clone();
-        let ping = move || -> BoxFuture<bool> {
+        let ping = move |payload: Vec<u8>| -> BoxFuture<bool> {
             let (server, this_socket) = (pinged.clone(), this_socket.clone());
             Box::pin(async move {
                 let mut state = server.state();
                 state.live.pings += 1;
+                state.live.last_ping = payload.clone();
                 // Answered only while this is the server's open socket;
                 // one the server let go of can't be sent to.
                 match (this_socket.upgrade(), state.live.socket.as_ref()) {
                     (Some(socket), Some(current)) if socket.same_channel(current) => {
-                        let _ = socket.send(LiveEvent::Pong);
+                        let _ = socket.send(LiveEvent::Pong(payload));
                         true
                     }
                     _ => false,

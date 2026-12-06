@@ -235,11 +235,16 @@ impl Live<'_> {
     async fn listen(&self, mut socket: LiveSocket) -> (Ended, bool) {
         let opened = Instant::now();
         let mut heard = false;
-        // After a wake: when the socket must have answered its ping by.
-        // Only the answer clears it, not something sent before the sleep.
-        let mut answer_by: Option<Instant> = None;
+        // After a wake: when the socket must have answered its ping by,
+        // and that ping's payload. Only the pong to that ping clears it,
+        // not something sent before the sleep, nor a pong to an earlier
+        // wake's ping.
+        let mut answer_by: Option<(Instant, Vec<u8>)> = None;
+        let mut wakes: u64 = 0;
         let ended = loop {
-            let silent_at = answer_by.unwrap_or_else(|| Instant::now() + SILENCE);
+            let silent_at = answer_by
+                .as_ref()
+                .map_or_else(|| Instant::now() + SILENCE, |(by, _)| *by);
             let event = tokio::select! {
                 biased;
                 () = self.stop.notified() => {
@@ -250,15 +255,17 @@ impl Live<'_> {
                 // ping soon, or is given up. A ping that can't be sent
                 // changes nothing: a Close waiting to be read still is.
                 () = self.woken.notified() => {
+                    wakes += 1;
+                    let payload = wakes.to_be_bytes().to_vec();
                     tokio::select! {
                         biased;
                         () = self.stop.notified() => {
                             socket.close().await;
                             break Ended::Stopped;
                         }
-                        _ = socket.ping() => {}
+                        _ = socket.ping(payload.clone()) => {}
                     }
-                    answer_by = Some(Instant::now() + WOKEN_SILENCE);
+                    answer_by = Some((Instant::now() + WOKEN_SILENCE, payload));
                     continue;
                 }
                 event = tokio::time::timeout_at(silent_at, socket.next()) => event,
@@ -267,9 +274,11 @@ impl Live<'_> {
                 Err(_) => break Ended::Silent,
                 Ok(None) => break Ended::Lost,
                 Ok(Some(LiveEvent::Closed(code))) => break Ended::Closed(code),
-                Ok(Some(LiveEvent::Pong)) => {
+                Ok(Some(LiveEvent::Pong(payload))) => {
                     heard = true;
-                    answer_by = None;
+                    if answer_by.as_ref().is_some_and(|(_, sent)| *sent == payload) {
+                        answer_by = None;
+                    }
                 }
                 Ok(Some(LiveEvent::Heard)) => heard = true,
                 Ok(Some(LiveEvent::Text(text))) => {

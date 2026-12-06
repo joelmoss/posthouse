@@ -119,8 +119,8 @@ impl Streamed {
 pub enum LiveEvent {
     /// A text message: a Nudge.
     Text(String),
-    /// The answer to the engine's ping.
-    Pong,
+    /// The answer to the engine's ping, with that ping's payload.
+    Pong(Vec<u8>),
     /// Anything else, such as the server's ping: the server is still there.
     Heard,
     /// The server closed the socket, with this code if it gave one.
@@ -132,7 +132,7 @@ pub enum LiveEvent {
 /// dropping it closes the connection without a word.
 pub struct LiveSocket {
     events: futures::stream::BoxStream<'static, LiveEvent>,
-    ping: Box<dyn Fn() -> BoxFuture<bool> + Send + Sync>,
+    ping: Box<dyn Fn(Vec<u8>) -> BoxFuture<bool> + Send + Sync>,
     close: Box<dyn FnOnce() -> BoxFuture<()> + Send>,
 }
 
@@ -141,7 +141,7 @@ impl LiveSocket {
     /// `close` to close it.
     pub fn new(
         events: impl futures::Stream<Item = LiveEvent> + Send + 'static,
-        ping: impl Fn() -> BoxFuture<bool> + Send + Sync + 'static,
+        ping: impl Fn(Vec<u8>) -> BoxFuture<bool> + Send + Sync + 'static,
         close: impl FnOnce() -> BoxFuture<()> + Send + 'static,
     ) -> LiveSocket {
         LiveSocket {
@@ -151,10 +151,11 @@ impl LiveSocket {
         }
     }
 
-    /// Sends a ping, whose answer comes as an event. False if it couldn't
-    /// be sent.
-    pub fn ping(&self) -> BoxFuture<bool> {
-        (self.ping)()
+    /// Sends a ping with `payload`, whose answer comes as a
+    /// [`LiveEvent::Pong`] with the same payload. False if it couldn't be
+    /// sent.
+    pub fn ping(&self, payload: Vec<u8>) -> BoxFuture<bool> {
+        (self.ping)(payload)
     }
 
     /// The next thing the server says, or nothing once the connection is
@@ -436,7 +437,7 @@ fn events(socket: Socket) -> LiveSocket {
                     let code = frame.map(|f| u16::from(f.code));
                     return Some((LiveEvent::Closed(code), None));
                 }
-                Ok(Message::Pong(_)) => LiveEvent::Pong,
+                Ok(Message::Pong(payload)) => LiveEvent::Pong(payload.to_vec()),
                 Ok(_) => LiveEvent::Heard,
                 Err(error) => {
                     tracing::debug!(%error, "lost the live connection");
@@ -447,13 +448,13 @@ fn events(socket: Socket) -> LiveSocket {
         }
     });
     let pinging = Arc::clone(&sending);
-    let ping = move || -> BoxFuture<bool> {
+    let ping = move |payload: Vec<u8>| -> BoxFuture<bool> {
         let sending = Arc::clone(&pinging);
         // The wait for the sending half counts too: a read the engine
         // stopped polling may hold it, answering the server's Close.
         let ping = async move {
             let mut sending = sending.lock().await;
-            futures::SinkExt::send(&mut *sending, Message::Ping(Default::default())).await
+            futures::SinkExt::send(&mut *sending, Message::Ping(payload.into())).await
         };
         Box::pin(async move {
             matches!(
@@ -626,12 +627,12 @@ mod tests {
         let waiting = tokio::time::timeout(Duration::from_millis(50), socket.next()).await;
         assert!(waiting.is_err());
 
-        assert!(socket.ping().await);
+        assert!(socket.ping(b"7".to_vec()).await);
 
         assert!(matches!(read(&mut server).await, Some(Message::Ping(_))));
         // tungstenite sends the pong it queued as it reads.
         futures::SinkExt::flush(&mut server).await.unwrap();
         let heard = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
-        assert_eq!(heard.ok().flatten(), Some(LiveEvent::Pong));
+        assert_eq!(heard.ok().flatten(), Some(LiveEvent::Pong(b"7".to_vec())));
     }
 }

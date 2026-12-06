@@ -519,6 +519,24 @@ async fn after_waking_only_the_answer_to_the_ping_proves_the_socket() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn after_waking_a_pong_from_an_earlier_wake_doesnt_prove_the_socket() {
+    let h = started(FakeServer::new()).await;
+    h.engine.woke();
+    settle().await;
+    // The first wake's pong again, as if the Mac slept once more before
+    // reading it, and the server then dropped the socket.
+    h.server.pong_again();
+    h.server.drop_live_silently();
+
+    h.clock.sleep_through(Duration::from_secs(60 * 60));
+    let woke = Instant::now();
+    h.engine.woke();
+    h.server.live_opens(2).await;
+
+    assert_eq!(h.server.live_opened()[1].0 - woke, Duration::from_secs(11));
+}
+
+#[tokio::test(start_paused = true)]
 async fn after_waking_a_close_waiting_to_be_read_is_still_acted_on() {
     let server = FakeServer::new();
     server.add_mailbox();
