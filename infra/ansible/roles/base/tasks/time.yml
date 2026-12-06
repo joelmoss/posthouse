@@ -1,0 +1,12 @@
+---
+- name: Keep the time in UTC
+  community.general.timezone:
+    name: Etc/UTC
+
+# Tagged so test/run can skip it: timesyncd won't start in a container.
+- name: Sync the clock
+  tags: [timesync]
+  ansible.builtin.systemd_service:
+    name: systemd-timesyncd
+    state: started
+    enabled: true

@@ -1,0 +1,8 @@
+# Python packages for running and checking the playbook. bin/provision and
+# test/run install them with uv, so nothing is installed system-wide.
+ansible-core==2.22.1
+ansible-lint==26.11.1
+pytest==9.2.0
+# hetzner.hcloud's modules need these on the Mac running the playbook.
+python-dateutil==4.0.0
+requests==2.34.2

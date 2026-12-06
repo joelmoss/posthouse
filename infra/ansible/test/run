@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Checks infra/ansible without a real server. CI runs it too.
+#
+#   test/run            all of the below
+#   test/run lint       ansible-lint over the playbook and roles
+#   test/run unit       the posthouse_secret lookup's tests
+#   test/run container  the base role, twice, on a Debian 13 container running
+#                       systemd: the second run must change nothing, and the
+#                       container is then checked (test/verify.yml)
+#
+# A container can't take swap or a new hostname, and won't run timesyncd, so
+# those tasks are skipped here; the Cloud Firewall needs Hetzner. Those are
+# checked on a throwaway server (README.md).
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$here"
+
+image=posthouse-ansible-test
+container=posthouse-ansible-test
+
+# Ansible and its tools, pinned in requirements.txt, run through uv.
+with_ansible() {
+  uv run --quiet --no-project --python 3.13 --with-requirements requirements.txt -- "$@"
+}
+
+collections() {
+  with_ansible ansible-galaxy collection install --upgrade -r requirements.yml -p collections >/dev/null
+}
+
+lint() {
+  collections
+  with_ansible ansible-lint
+}
+
+unit() {
+  with_ansible pytest --quiet test
+}
+
+container() {
+  collections
+  docker build --quiet --tag "$image" test/container >/dev/null
+  docker rm --force "$container" >/dev/null 2>&1 || true
+  docker run --detach --name "$container" --privileged --cgroupns=host \
+    --volume /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
+    "$image" >/dev/null
+  trap 'docker rm --force "$container" >/dev/null 2>&1 || true' EXIT
+
+  # A stand-in for gcloud, so secret_file's lookup has something to read.
+  local fake_bin
+  fake_bin="$(mktemp -d)"
+  printf '#!/bin/sh\nprintf "a test secret"\n' >"$fake_bin/gcloud"
+  chmod +x "$fake_bin/gcloud"
+
+  converge() {
+    PATH="$fake_bin:$PATH" with_ansible ansible-playbook -i test/inventory.yml \
+      test/converge.yml --skip-tags swap,hostname,timesync
+  }
+
+  echo "First run:"
+  converge
+  echo "Second run, which must change nothing:"
+  local second
+  second="$(converge | tee /dev/stderr)"
+  if ! grep -Eq "^${container} +: ok=[0-9]+ +changed=0 " <<<"$second"; then
+    echo "The second run changed something." >&2
+    exit 1
+  fi
+  with_ansible ansible-playbook -i test/inventory.yml test/verify.yml
+}
+
+case "${1:-all}" in
+  lint) lint ;;
+  unit) unit ;;
+  container) container ;;
+  all) lint; unit; container ;;
+  *) sed -n '2,/^set /p' "$0" | sed '$d'; exit 1 ;;
+esac

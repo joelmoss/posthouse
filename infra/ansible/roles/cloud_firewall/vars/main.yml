@@ -1,0 +1,3 @@
+---
+# Every IPv4 and IPv6 address.
+cloud_firewall_anywhere: ["0.0.0.0/0", "::/0"]

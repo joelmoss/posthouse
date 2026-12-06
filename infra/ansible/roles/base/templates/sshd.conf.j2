@@ -1,0 +1,9 @@
+# Managed by Ansible, from infra/ansible/roles/base
+PermitRootLogin no
+AllowUsers {{ posthouse_admin_user }}
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+X11Forwarding no

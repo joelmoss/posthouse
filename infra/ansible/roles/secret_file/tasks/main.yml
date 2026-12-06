@@ -1,0 +1,17 @@
+---
+- name: Make the folder for {{ secret_file_name }}
+  ansible.builtin.file:
+    path: "{{ secret_file_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Install the secret {{ secret_file_name }}
+  ansible.builtin.copy:
+    content: "{{ lookup('posthouse_secret', secret_file_name) }}"
+    dest: "{{ secret_file_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true

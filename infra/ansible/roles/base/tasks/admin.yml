@@ -1,0 +1,25 @@
+---
+- name: Create the admin user
+  ansible.builtin.user:
+    name: "{{ posthouse_admin_user }}"
+    shell: /bin/bash
+    # Reading the system log without sudo.
+    groups: [adm, systemd-journal]
+    append: true
+    # No password at all: it signs in by key, and sudo doesn't ask for one.
+    password_lock: true
+
+- name: Give the admin user its SSH keys, and only those
+  ansible.posix.authorized_key:
+    user: "{{ posthouse_admin_user }}"
+    key: "{{ posthouse_admin_ssh_keys | join('\n') }}"
+    exclusive: true
+
+- name: Let the admin user use sudo without a password
+  ansible.builtin.copy:
+    content: "{{ posthouse_admin_user }} ALL=(ALL:ALL) NOPASSWD: ALL\n"
+    dest: /etc/sudoers.d/posthouse-admin
+    owner: root
+    group: root
+    mode: "0440"
+    validate: visudo -cf %s

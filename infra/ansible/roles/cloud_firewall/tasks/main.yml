@@ -1,0 +1,48 @@
+---
+# Read once, for both tasks below: each read is one line in the audit log.
+- name: Read the Hetzner Cloud API token
+  ansible.builtin.set_fact:
+    cloud_firewall_token: "{{ lookup('posthouse_secret', cloud_firewall_token_secret) }}"
+  run_once: true
+  no_log: true
+
+- name: Set the firewall's rules
+  hetzner.hcloud.firewall:
+    name: "{{ cloud_firewall_name }}"
+    api_token: "{{ cloud_firewall_token }}"
+    rules:
+      - description: Mail
+        direction: in
+        protocol: tcp
+        port: "25"
+        source_ips: "{{ cloud_firewall_anywhere }}"
+      - description: HTTP
+        direction: in
+        protocol: tcp
+        port: "80"
+        source_ips: "{{ cloud_firewall_anywhere }}"
+      - description: HTTPS
+        direction: in
+        protocol: tcp
+        port: "443"
+        source_ips: "{{ cloud_firewall_anywhere }}"
+      - description: SSH, from the admin allowlist only
+        direction: in
+        protocol: tcp
+        port: "22"
+        source_ips: "{{ posthouse_admin_allowlist }}"
+      - description: Ping and path MTU discovery
+        direction: in
+        protocol: icmp
+        source_ips: "{{ cloud_firewall_anywhere }}"
+    state: present
+  delegate_to: localhost
+  run_once: true
+
+- name: Put the firewall in front of the server
+  hetzner.hcloud.firewall_resource:
+    firewall: "{{ cloud_firewall_name }}"
+    api_token: "{{ cloud_firewall_token }}"
+    servers: ["{{ cloud_firewall_server }}"]
+    state: present
+  delegate_to: localhost

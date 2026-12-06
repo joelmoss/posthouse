@@ -1,0 +1,16 @@
+---
+# The shape of posthouse-ops' inventory/group_vars/posthouse.yml.
+
+# The Google Cloud project that holds the secrets in Secret Manager.
+posthouse_secrets_project: example-secrets-project
+
+# The one admin user, and the public keys it signs in with.
+posthouse_admin_user: example-admin
+posthouse_admin_ssh_keys:
+  - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyExampleKeyExampleKeyExampleKey12 admin@example
+
+# The addresses SSH is open to, as CIDRs. Everything else is refused at
+# Hetzner's firewall before it reaches the server.
+posthouse_admin_allowlist:
+  - 198.51.100.7/32
+  - 2001:db8:1234::/48

@@ -1,0 +1,35 @@
+---
+- name: Install the base's packages
+  ansible.builtin.apt:
+    name:
+      - openssh-server
+      - sudo
+      - systemd-timesyncd
+      - unattended-upgrades
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Set up the admin user
+  ansible.builtin.import_tasks: admin.yml
+
+# After the admin user, so the run never shuts out the one user that can sign in.
+- name: Lock down SSH
+  ansible.builtin.import_tasks: ssh.yml
+
+- name: Set the hostname
+  ansible.builtin.import_tasks: hostname.yml
+  tags: [hostname]
+
+- name: Keep the clock in time
+  ansible.builtin.import_tasks: time.yml
+
+- name: Add swap
+  ansible.builtin.import_tasks: swap.yml
+  tags: [swap]
+
+- name: Cap the system log
+  ansible.builtin.import_tasks: journal.yml
+
+- name: Install security updates automatically
+  ansible.builtin.import_tasks: updates.yml

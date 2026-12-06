@@ -1,0 +1,50 @@
+---
+- name: Make the swap file
+  ansible.builtin.command:
+    cmd: fallocate --length {{ base_swap_size }} {{ base_swap_file }}
+    creates: "{{ base_swap_file }}"
+
+- name: Let only root read the swap file
+  ansible.builtin.file:
+    path: "{{ base_swap_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+
+# Checked rather than done only when the file is new, so a run that stopped
+# halfway still finishes the job next time.
+- name: Check whether the swap file is formatted
+  ansible.builtin.command:
+    cmd: blkid --match-tag TYPE --output value {{ base_swap_file }}
+  register: base_swap_type
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Format the swap file
+  ansible.builtin.command:
+    cmd: mkswap {{ base_swap_file }}
+  when: base_swap_type.stdout != "swap"
+  changed_when: true
+
+- name: Turn the swap on at boot
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^{{ base_swap_file | regex_escape }}\s'
+    line: "{{ base_swap_file }} none swap sw 0 0"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Check whether the swap is on
+  ansible.builtin.command:
+    cmd: swapon --show=NAME --noheadings
+  register: base_swap_on
+  check_mode: false
+  changed_when: false
+
+- name: Turn the swap on
+  ansible.builtin.command:
+    cmd: swapon {{ base_swap_file }}
+  when: base_swap_file not in base_swap_on.stdout_lines
+  changed_when: true

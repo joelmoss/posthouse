@@ -1,0 +1,19 @@
+---
+argument_specs:
+  main:
+    short_description: Install one secret from Google Secret Manager as a root-only file
+    description:
+      - Reads the secret on the Mac running Ansible, with the posthouse_secret
+        lookup, and writes it to the server, readable only by root. A systemd
+        service loads it with LoadCredential=, so the service's own user never
+        needs to read the file (docs/adr/0005-secrets-and-private-config.md).
+      - The value never shows in Ansible's output, even with --diff.
+    options:
+      secret_file_name:
+        description: The secret's name in Secret Manager.
+        type: str
+        required: true
+      secret_file_path:
+        description: Where the file goes on the server.
+        type: str
+        default: /etc/posthouse/secrets/<secret_file_name>

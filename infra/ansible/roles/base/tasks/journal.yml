@@ -1,0 +1,21 @@
+---
+- name: Make journald's folder for settings
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Keep the system log on disk, up to its cap
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible, from infra/ansible/roles/base
+      [Journal]
+      Storage=persistent
+      SystemMaxUse={{ base_journal_max_use }}
+    dest: /etc/systemd/journald.conf.d/00-posthouse.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart journald

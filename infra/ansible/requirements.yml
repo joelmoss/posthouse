@@ -1,0 +1,13 @@
+---
+# Collections, installed into collections/ (ignored by git) by bin/provision
+# and test/run.
+collections:
+  - name: ansible.posix
+    version: 2.2.2
+  - name: community.general
+    version: 14.1.0
+  - name: hetzner.hcloud
+    version: 7.3.0
+  # Only test/run uses it, to reach the test container.
+  - name: community.docker
+    version: 5.4.1
