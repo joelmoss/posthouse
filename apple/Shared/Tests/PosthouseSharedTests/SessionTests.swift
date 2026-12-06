@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 
@@ -126,4 +127,17 @@ import PosthouseTestSupport
     #expect(session.state == .signedIn)
     #expect(!FileManager.default.fileExists(atPath: leftover.path))
     #expect(reports.entries.count == 1)
+}
+
+@MainActor
+@Test func whenTheMacWakesTheEngineIsTold() throws {
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let wakes = NotificationCenter()
+    let session = aSession(keychain: keychain, engines: engines, wakes: wakes)
+    try session.signIn(with: aPair())
+
+    wakes.post(name: NSWorkspace.didWakeNotification, object: nil)
+
+    #expect(engines.opened?.engine.wokeCalls == 1)
 }

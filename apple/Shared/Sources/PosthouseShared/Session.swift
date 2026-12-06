@@ -1,3 +1,6 @@
+#if canImport(AppKit)
+import AppKit
+#endif
 import Foundation
 import Network
 import Observation
@@ -73,11 +76,16 @@ public final class Session {
     /// The interfaces the network last used, or nil while it is down. A
     /// set, since the same interfaces in a new order aren't a new network.
     @ObservationIgnored private var networkInterfaces: Set<String>?
+    /// Where the Mac says it woke from sleep.
+    @ObservationIgnored private let wakes: NotificationCenter
+    /// Listens on `wakes` while the engine runs.
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
 
     public init(
         settings: Settings,
         keychain: TokenKeychain,
         report: @escaping @Sendable (LogLevel, String) -> Void,
+        wakes: NotificationCenter = Session.systemWakes,
         open: @escaping OpenEngine = { config, tokens, saveTokens, log in
             try Engine.open(config: config, tokens: tokens, saveTokens: saveTokens, log: log)
         }
@@ -85,7 +93,17 @@ public final class Session {
         self.settings = settings
         self.keychain = keychain
         self.report = report
+        self.wakes = wakes
         self.openEngine = open
+    }
+
+    /// The center the system posts its wake from sleep to.
+    public static var systemWakes: NotificationCenter {
+        #if canImport(AppKit)
+        NSWorkspace.shared.notificationCenter
+        #else
+        NotificationCenter.default
+        #endif
     }
 
     /// At launch: opens the engine with the saved pair, or shows sign-in
@@ -192,6 +210,7 @@ public final class Session {
         status = .syncing
         listen(to: events, from: engine)
         watchNetwork(for: engine)
+        watchWakes(for: engine)
         engine.start()
         state = .signedIn
     }
@@ -233,6 +252,27 @@ public final class Session {
         network = monitor
     }
 
+    /// The engine's waits don't count time asleep, so after a sleep it
+    /// checks the clock: a retry whose time passed happens at once.
+    private func watchWakes(for engine: Engine) {
+        stopWatchingWakes()
+        #if canImport(AppKit)
+        wakeObserver = wakes.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.engine === engine else { return }
+                engine.woke()
+            }
+        }
+        #endif
+    }
+
+    private func stopWatchingWakes() {
+        if let wakeObserver { wakes.removeObserver(wakeObserver) }
+        wakeObserver = nil
+    }
+
     private func handle(_ event: EngineEvent) {
         switch event {
         case .viewsChanged(let views):
@@ -250,6 +290,7 @@ public final class Session {
             engine = nil
             network?.cancel()
             network = nil
+            stopWatchingWakes()
             status = .idle
             state = .signedOut(reason == .deviceRevoked ? .deviceRevoked : nil)
         }

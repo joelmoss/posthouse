@@ -2,7 +2,7 @@
 //! in a token pair (sync spec, section 2). `Auth` keeps nothing on disk.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use posthouse_protocol::{
     Assertion, NewDevice, PasskeyOptions, PasskeySignIn, PasswordSignIn, TokenPair,
@@ -119,7 +119,7 @@ impl Auth {
                     status: 429,
                     retry_after,
                 } => EngineError::TryLater {
-                    retry_at: time_after(retry_after.unwrap_or(TRY_LATER)),
+                    retry_at: time_after(SystemTime::now(), retry_after.unwrap_or(TRY_LATER)),
                 },
                 failure => EngineError::from(failure),
             })

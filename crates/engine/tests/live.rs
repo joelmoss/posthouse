@@ -95,6 +95,7 @@ async fn started(server: FakeServer) -> Harness {
         transport: Arc::new(server.clone()),
         runtime: tokio::runtime::Handle::current(),
         jitter: Arc::new(|| 0.0),
+        clock: Arc::new(std::time::SystemTime::now),
         log_level: LogLevel::Warn,
     };
     let engine = Engine::open_with(
@@ -751,6 +752,7 @@ async fn a_live_connect_at_trace_level_logs_no_tokens() {
         transport: Arc::new(ReqwestTransport::new(&url).unwrap()),
         runtime: tokio::runtime::Handle::current(),
         jitter: Arc::new(|| 0.0),
+        clock: Arc::new(std::time::SystemTime::now),
         log_level: LogLevel::Trace,
     };
     let engine = Engine::open_with(
