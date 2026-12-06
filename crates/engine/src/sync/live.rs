@@ -14,7 +14,7 @@ use super::backoff;
 use super::client::{Failure, Session};
 use super::mailbox;
 use super::transport::{LiveEvent, LiveSocket};
-use crate::engine::{Jitter, LONGEST_RETRY};
+use crate::engine::{Clock, Jitter, LONGEST_RETRY, sleep_by_wall_clock};
 use crate::store::Store;
 
 /// How long the engine waits to hear anything, a ping included, before it
@@ -59,6 +59,10 @@ pub(crate) struct Live<'a> {
     /// Cuts short a wait to reconnect that is under way when it is
     /// notified: the network came back.
     pub(crate) retry: &'a Notify,
+    /// The wall clock, which a wait to reconnect keeps to after a sleep.
+    pub(crate) clock: Clock,
+    /// Notified when the Mac wakes from sleep.
+    pub(crate) woken: &'a Notify,
     /// Notified once the first try to open has ended, however it ended.
     pub(crate) first_try: &'a Notify,
 }
@@ -102,7 +106,7 @@ impl Live<'_> {
                     biased;
                     () = self.stop.notified() => return,
                     () = self.retry.notified() => attempt = 0,
-                    () = tokio::time::sleep(wait) => {}
+                    () = sleep_by_wall_clock(wait, &self.clock, self.woken) => {}
                 }
             }
             if self.stopping.load(Ordering::SeqCst) {

@@ -147,6 +147,24 @@ pub(crate) fn time_after(now: SystemTime, wait: Duration) -> SystemTime {
     now.checked_add(wait).unwrap_or_else(|| now + LONGEST_RETRY)
 }
 
+/// Waits `wait`, a time on tokio's clock, which stops while the Mac
+/// sleeps. When `woken` says the Mac woke, it checks the wall clock: past
+/// `wait` from the start by that clock, it ends at once; otherwise it ends
+/// then, never later than it would have.
+pub(crate) async fn sleep_by_wall_clock(wait: Duration, clock: &Clock, woken: &Notify) {
+    let until = time_after(clock(), wait);
+    let mut deadline = tokio::time::Instant::now() + wait;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => return,
+            () = woken.notified() => match until.duration_since(clock()) {
+                Ok(left) => deadline = deadline.min(tokio::time::Instant::now() + left),
+                Err(_) => return,
+            },
+        }
+    }
+}
+
 /// A number from 0 to 1 that shortens each backoff wait.
 pub type Jitter = Arc<dyn Fn() -> f64 + Send + Sync>;
 
@@ -227,6 +245,7 @@ impl Engine {
             seams.runtime.clone(),
             dispatch.clone(),
             Arc::clone(&seams.jitter),
+            Arc::clone(&seams.clock),
         ));
         let core = Arc::new(Core {
             session,
@@ -246,6 +265,7 @@ impl Engine {
             wakes: AtomicU64::new(0),
             live_retry: Notify::new(),
             woken: Notify::new(),
+            live_woken: Notify::new(),
             wanted: Mutex::new(Wanted::default()),
             signed_out: AtomicBool::new(false),
             cleanup: Mutex::new(None),
@@ -301,12 +321,16 @@ impl Engine {
 
     /// The Mac woke from sleep. The sync loop's wait for a retry doesn't
     /// count the time asleep, so this ends it when its `retry_at` has
-    /// passed, or sets it to end at its `retry_at`. Other waits, such as
-    /// the live connection's, still count only time awake.
+    /// passed, or sets it to end at its `retry_at`. The live connection's
+    /// wait to reconnect, and the hold on body downloads, keep to the wall
+    /// clock the same way.
     pub fn woke(&self) {
-        // Kept until the loop next waits, so a wake just before it starts
-        // waiting isn't lost. One kept from an earlier wait only rechecks.
+        // Each kept until its waiter next waits, so a wake just before a
+        // wait starts isn't lost. One kept from an earlier wait only
+        // rechecks.
         self.core.woken.notify_one();
+        self.core.live_woken.notify_one();
+        self.core.bodies.woke();
     }
 
     /// Fetches `/v1/me` again, then syncs every Mailbox. A new Mailbox gets
@@ -535,6 +559,8 @@ struct Core {
     live_retry: Notify,
     /// The Mac woke: a wait for a retry checks the wall clock again.
     woken: Notify,
+    /// The same, for the live connection's wait to reconnect.
+    live_woken: Notify,
     /// What the next pass syncs.
     wanted: Mutex<Wanted>,
     /// Signed out, and the data directory is gone.
@@ -612,6 +638,8 @@ impl Core {
                 stopping: &looping.stopping,
                 stop: &looping.live,
                 retry: &core.live_retry,
+                clock: Arc::clone(&core.clock),
+                woken: &core.live_woken,
                 first_try: &looping.first_try,
             };
             let saving = core.session.keep_saving(&looping.saving);

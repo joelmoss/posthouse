@@ -6,7 +6,7 @@ mod support;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use posthouse_engine::engine::{
     Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus,
@@ -16,7 +16,7 @@ use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{LabelRole, Platform, TokenPair};
-use support::{APP, Events, FakeServer, problem, to};
+use support::{APP, Events, FakeServer, WallClock, problem, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -124,23 +124,10 @@ struct Harness {
     engine: Arc<Engine>,
     recorder: Arc<Recorder>,
     dir: TempDir,
-    /// How far the wall clock has run ahead of tokio's, as in a sleep.
-    slept: Arc<Mutex<Duration>>,
-    /// How far the wall clock has been set back, as by NTP.
-    set_back: Arc<Mutex<Duration>>,
+    clock: WallClock,
 }
 
 impl Harness {
-    /// The Mac sleeps for `long`: the wall clock moves on, tokio's doesn't.
-    fn sleep_through(&self, long: Duration) {
-        *self.slept.lock().unwrap() += long;
-    }
-
-    /// The wall clock is corrected backwards by `by`.
-    fn set_clock_back(&self, by: Duration) {
-        *self.set_back.lock().unwrap() += by;
-    }
-
     fn data_dir(&self) -> PathBuf {
         self.dir.path().join("engine")
     }
@@ -192,19 +179,12 @@ fn harness_logging(server: FakeServer, log_level: LogLevel) -> Harness {
         server_url: "https://posthouse.test".into(),
         app: app(),
     };
-    // The wall clock follows tokio's paused clock, plus any sleep.
-    let slept = Arc::new(Mutex::new(Duration::ZERO));
-    let set_back = Arc::new(Mutex::new(Duration::ZERO));
-    let (wall, tokio_start) = (SystemTime::now(), tokio::time::Instant::now());
-    let clock = {
-        let (slept, set_back) = (Arc::clone(&slept), Arc::clone(&set_back));
-        move || wall + tokio_start.elapsed() + *slept.lock().unwrap() - *set_back.lock().unwrap()
-    };
+    let clock = WallClock::new();
     let seams = Seams {
         transport: Arc::new(server.clone()),
         runtime: tokio::runtime::Handle::current(),
         jitter: Arc::new(|| 0.0),
-        clock: Arc::new(clock),
+        clock: clock.seam(),
         log_level,
     };
     let engine = Engine::open_with(
@@ -221,8 +201,7 @@ fn harness_logging(server: FakeServer, log_level: LogLevel) -> Harness {
         engine: Arc::new(engine),
         recorder,
         dir,
-        slept,
-        set_back,
+        clock,
     }
 }
 
@@ -576,7 +555,7 @@ async fn after_sleeping_past_its_retry_time_the_engine_retries_on_waking() {
                 .any(|h| matches!(h, Heard::Status(SyncStatus::Offline { .. })))
         })
         .await;
-    h.sleep_through(Duration::from_secs(60 * 60));
+    h.clock.sleep_through(Duration::from_secs(60 * 60));
     h.engine.woke();
     h.recorder.idle(2).await;
 
@@ -605,7 +584,7 @@ async fn waking_before_its_retry_time_retries_at_that_time_not_later() {
                 .any(|h| matches!(h, Heard::Status(SyncStatus::Offline { .. })))
         })
         .await;
-    h.sleep_through(Duration::from_secs(60));
+    h.clock.sleep_through(Duration::from_secs(60));
     h.engine.woke();
     h.recorder.idle(2).await;
 
@@ -628,10 +607,10 @@ async fn a_wake_just_before_the_wait_begins_is_not_lost() {
     // The Mac sleeps and wakes after the engine sets its retry time, but
     // before it starts waiting: inside its call to say it is offline.
     let engine = Arc::downgrade(&h.engine);
-    let slept = Arc::clone(&h.slept);
+    let clock = h.clock.clone();
     *h.recorder.on_status.lock().unwrap() = Some(Box::new(move |status| {
         if matches!(status, SyncStatus::Offline { .. }) {
-            *slept.lock().unwrap() += Duration::from_secs(60 * 60);
+            clock.sleep_through(Duration::from_secs(60 * 60));
             if let Some(engine) = engine.upgrade() {
                 engine.woke();
             }
@@ -667,7 +646,7 @@ async fn a_clock_set_back_on_waking_never_makes_the_wait_longer() {
                 .any(|h| matches!(h, Heard::Status(SyncStatus::Offline { .. })))
         })
         .await;
-    h.set_clock_back(Duration::from_secs(2 * 60 * 60));
+    h.clock.set_back(Duration::from_secs(2 * 60 * 60));
     h.engine.woke();
     h.recorder.idle(2).await;
 

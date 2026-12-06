@@ -14,7 +14,7 @@ use posthouse_engine::store::View;
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{LiveEvent, ReqwestTransport, TransportError};
 use posthouse_protocol::{LabelRole, Nudge, Platform, TokenPair};
-use support::{Events, FakeServer, Seen, problem, to};
+use support::{Events, FakeServer, Seen, WallClock, problem, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -72,6 +72,7 @@ struct Harness {
     recorder: Arc<Recorder>,
     data_dir: std::path::PathBuf,
     _dir: TempDir,
+    clock: WallClock,
 }
 
 /// An engine against a fake server that accepts live connections, started,
@@ -91,11 +92,12 @@ async fn started(server: FakeServer) -> Harness {
             build: "212".into(),
         },
     };
+    let clock = WallClock::new();
     let seams = Seams {
         transport: Arc::new(server.clone()),
         runtime: tokio::runtime::Handle::current(),
         jitter: Arc::new(|| 0.0),
-        clock: Arc::new(std::time::SystemTime::now),
+        clock: clock.seam(),
         log_level: LogLevel::Warn,
     };
     let engine = Engine::open_with(
@@ -116,6 +118,7 @@ async fn started(server: FakeServer) -> Harness {
         recorder,
         data_dir,
         _dir: dir,
+        clock,
     }
 }
 
@@ -414,6 +417,43 @@ async fn network_changed_cuts_the_wait_to_reconnect_short() {
     h.server.live_opens(2).await;
 
     assert_eq!(h.server.live_opened()[1].0, changed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_sleeping_past_a_retry_after_the_live_connection_reconnects_on_waking() {
+    let h = started(FakeServer::new()).await;
+    h.server
+        .fail_next(to("/v1/live"), Ok(problem(503, "unavailable", Some(600))));
+    h.server.lose_live();
+    // The first try, a second after losing it, is told to wait 10 minutes.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    h.clock.sleep_through(Duration::from_secs(60 * 60));
+    let woke = Instant::now();
+    h.engine.woke();
+    h.server.live_opens(2).await;
+
+    assert_eq!(h.server.live_opened()[1].0, woke);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waking_before_a_retry_after_reconnects_at_its_time_not_later() {
+    let h = started(FakeServer::new()).await;
+    h.server
+        .fail_next(to("/v1/live"), Ok(problem(503, "unavailable", Some(600))));
+    h.server.lose_live();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let refused = h.server.requests_to("/v1/live")[1].at;
+
+    h.clock.sleep_through(Duration::from_secs(60));
+    h.engine.woke();
+    h.server.live_opens(2).await;
+
+    // Ten minutes after the refusal by the wall clock: one of them asleep.
+    assert_eq!(
+        h.server.live_opened()[1].0,
+        refused + Duration::from_secs(540)
+    );
 }
 
 // Keeping it alive

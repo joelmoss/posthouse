@@ -17,7 +17,7 @@ use posthouse_engine::store::View;
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::Request;
 use posthouse_protocol::{LabelRole, Message, Platform, TokenPair};
-use support::{FakeServer, problem};
+use support::{FakeServer, WallClock, problem};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -75,6 +75,7 @@ struct Harness {
     dir: TempDir,
     mailbox: Uuid,
     inbox: Uuid,
+    clock: WallClock,
 }
 
 impl Harness {
@@ -126,11 +127,12 @@ fn harness() -> Harness {
             build: "212".into(),
         },
     };
+    let clock = WallClock::new();
     let seams = Seams {
         transport: Arc::new(server.clone()),
         runtime: tokio::runtime::Handle::current(),
         jitter: Arc::new(|| 0.0),
-        clock: Arc::new(std::time::SystemTime::now),
+        clock: clock.seam(),
         log_level: LogLevel::Warn,
     };
     let engine = Engine::open_with(
@@ -149,6 +151,7 @@ fn harness() -> Harness {
         dir,
         mailbox,
         inbox,
+        clock,
     }
 }
 
@@ -246,6 +249,28 @@ async fn prefetch_waits_for_retry_after_even_when_a_pass_syncs_first() {
 
     until("the body is cached", || h.has_file(&message)).await;
     assert!(h.downloads(&message)[1].at >= refused + Duration::from_secs(3600));
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_sleeping_past_a_retry_after_prefetch_goes_on_when_the_mac_wakes() {
+    let h = harness();
+    let message = h.deliver(&long("Later. "));
+    h.server.fail_next(
+        raw_of(&message),
+        Ok(problem(429, "rate-limited", Some(3600))),
+    );
+    h.start().await;
+    until("prefetch is told to wait", || {
+        h.downloads(&message).len() == 1
+    })
+    .await;
+
+    h.clock.sleep_through(Duration::from_secs(2 * 60 * 60));
+    let woke = tokio::time::Instant::now();
+    h.engine.woke();
+    until("the body is cached", || h.has_file(&message)).await;
+
+    assert!(h.downloads(&message)[1].at - woke < Duration::from_secs(1));
 }
 
 #[tokio::test(start_paused = true)]
