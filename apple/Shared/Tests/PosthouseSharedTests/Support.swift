@@ -1,22 +1,24 @@
 import Foundation
+import PosthouseTestSupport
 import Testing
 
 @testable import PosthouseShared
-import PosthouseTestSupport
 
 // MARK: - Fakes
 
 /// Lets the session's event loop run until `condition` holds, or fails
-/// the test after a second.
+/// the test after `seconds`.
 @MainActor
-func waitUntil(_ condition: () -> Bool) async {
-    let deadline = ContinuousClock.now + .seconds(1)
+func waitUntil(seconds: Int = 1, _ condition: () -> Bool) async {
+    let deadline = ContinuousClock.now + .seconds(seconds)
     while !condition() {
         guard ContinuousClock.now < deadline else {
             Issue.record("timed out waiting")
             return
         }
-        await Task.yield()
+        // A web view answers on the main run loop, which yielding alone
+        // doesn't turn.
+        try? await Task.sleep(for: .milliseconds(1))
     }
 }
 

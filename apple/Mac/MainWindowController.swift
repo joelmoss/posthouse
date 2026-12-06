@@ -8,6 +8,7 @@ import PosthouseShared
 final class MainWindowController: NSWindowController, NSToolbarDelegate {
     let sidebarController: SidebarViewController
     let listController: ThreadListViewController
+    let readerController: ReaderViewController
 
     init(session: Session) {
         let split = NSSplitViewController()
@@ -24,11 +25,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         sidebar.maximumThickness = 320
         sidebar.canCollapse = true
 
-        // The reader (#73) fills the last pane.
+        // The reader shows the Thread opened from the list until another
+        // is, even after it leaves the View.
+        readerController = ReaderViewController(session: session, reader: Reader(session: session))
+        listController.onOpen = { [readerController] mailboxID, threadID in
+            readerController.reader.open(mailboxID: mailboxID, threadID: threadID)
+        }
         let list = NSSplitViewItem(contentListWithViewController: listController)
         list.minimumThickness = 280
-        let reader = NSSplitViewItem(
-            viewController: EmptyPaneViewController(text: "No Thread Selected"))
+        let reader = NSSplitViewItem(viewController: readerController)
         reader.minimumThickness = 360
 
         split.splitViewItems = [sidebar, list, reader]
@@ -52,13 +57,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         window.center()
         window.setFrameAutosaveName("Main")
 
-        // Tab moves between the sidebar and the Thread list; the reader
-        // (#73) joins the loop when it has something to focus.
+        // Tab moves from the sidebar to the Thread list, then to the reader
+        // once it shows a Thread.
         _ = sidebarController.view
         _ = listController.view
+        _ = readerController.view
         window.autorecalculatesKeyViewLoop = false
         sidebarController.outlineView.nextKeyView = listController.tableView
-        listController.tableView.nextKeyView = sidebarController.outlineView
+        listController.tableView.nextKeyView = readerController.documentView
+        readerController.documentView.nextKeyView = sidebarController.outlineView
     }
 
     @available(*, unavailable)
@@ -81,37 +88,5 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
         nil
-    }
-}
-
-/// A pane with nothing to show yet, with an optional centred line.
-@MainActor
-final class EmptyPaneViewController: NSViewController {
-    private let text: String?
-
-    init(text: String?) {
-        self.text = text
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("not from a nib")
-    }
-
-    override func loadView() {
-        let view = NSView()
-        if let text {
-            let label = NSTextField(labelWithString: text)
-            label.font = .preferredFont(forTextStyle: .title3)
-            label.textColor = .tertiaryLabelColor
-            label.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(label)
-            NSLayoutConstraint.activate([
-                label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-                label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            ])
-        }
-        self.view = view
     }
 }

@@ -22,6 +22,8 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     private var hasAppeared = false
     /// The View the table last showed, so a new one opens at its top.
     private var shownView: MailView?
+    /// Opens a Thread in the reader: a click, Return or Space on its row.
+    var onOpen: ((_ mailboxID: Uuid, _ threadID: Uuid) -> Void)?
 
     init(list: ThreadList) {
         self.list = list
@@ -52,6 +54,9 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         tableView.setAccessibilityLabel("Threads")
         tableView.dataSource = self
         tableView.delegate = self
+        tableView.target = self
+        tableView.action = #selector(clicked)
+        tableView.onOpen = { [weak self] in self?.openSelected() }
 
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = true
@@ -201,6 +206,21 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         return cell
     }
 
+    // MARK: - Opening
+
+    @objc private func clicked() {
+        guard tableView.clickedRow >= 0, tableView.clickedRow == tableView.selectedRow else {
+            return
+        }
+        openSelected()
+    }
+
+    /// Opens the selected Thread in the reader.
+    func openSelected() {
+        guard let view = list.view, let threadID = list.selectedThreadID else { return }
+        onOpen?(view.mailboxId, threadID)
+    }
+
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !isRestoring else { return }
         let row = tableView.selectedRow
@@ -222,16 +242,21 @@ struct ScrollAnchor {
     var offset: CGFloat
 }
 
-/// The table, with `j` and `k` moving down and up as the arrow keys do.
+/// The table, with `j` and `k` moving down and up as the arrow keys do, and
+/// Return or Space opening the selected Thread.
 @MainActor
 final class ThreadTableView: NSTableView {
+    var onOpen: () -> Void = {}
+
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             .subtracting([.capsLock, .numericPad, .function])
-        // Lowercased, since Caps Lock makes the j key "J".
+        // Lowercased, since Caps Lock makes the j key "J". Enter on the
+        // keypad is "\u{3}".
         switch (event.charactersIgnoringModifiers?.lowercased(), modifiers.isEmpty) {
         case ("j", true): move(by: 1)
         case ("k", true): move(by: -1)
+        case ("\r", true), ("\u{3}", true), (" ", true): onOpen()
         default: super.keyDown(with: event)
         }
     }

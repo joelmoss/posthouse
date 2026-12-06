@@ -126,6 +126,47 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     private func threads(in view: MailView) -> [Row] {
         view == inbox ? inboxRows : viewRows[view] ?? []
     }
+
+    // MARK: Reading
+
+    /// Each Thread's Messages, oldest first, by Thread ID.
+    public var threadMessages: [Uuid: [Message]] = [:]
+    /// Each Message's body. One with none can't be downloaded: `Offline`.
+    public var bodies: [Uuid: Body] = [:]
+    /// The bodies asked for, in order, with whether remote content was
+    /// allowed.
+    public private(set) var bodyRequests: [(messageID: Uuid, allowRemote: Bool)] = []
+    /// The parts `part` serves, by Message ID and part number.
+    public var parts: [Uuid: [String: Part]] = [:]
+
+    public override func thread(mailboxId: Uuid, threadId: Uuid) throws -> [Message] {
+        mailboxId == mailbox.id ? threadMessages[threadId] ?? [] : []
+    }
+
+    public override func body(messageId: Uuid, allowRemote: Bool) async throws -> Body {
+        bodyRequests.append((messageId, allowRemote))
+        guard let body = bodies[messageId] else { throw EngineError.Offline }
+        return body
+    }
+
+    public override func part(messageId: Uuid, part: String) async throws -> Part {
+        guard let found = parts[messageId]?[part] else { throw EngineError.NotFound }
+        return found
+    }
+}
+
+/// A Message from Ada to joel@example.com, `FakeEngine`'s primary address.
+public func aMessage(
+    threadID: Uuid = UUID(),
+    receivedAt: Date = .now,
+    from: Person = Person(name: "Ada Lovelace", address: "ada@example.org"),
+    subject: String = "Hello"
+) -> Message {
+    Message(
+        id: UUID(), threadId: threadID, version: 1, size: 100, receivedAt: receivedAt,
+        date: receivedAt, from: [from], to: [Person(name: nil, address: "joel@example.com")],
+        cc: [], replyTo: [], subject: subject, messageId: nil, snippet: "Hi there",
+        attachments: [], labels: [], flags: [])
 }
 
 /// A Session signed in to a `FakeEngine`, with its tokens in an in-memory

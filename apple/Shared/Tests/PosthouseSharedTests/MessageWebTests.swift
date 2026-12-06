@@ -1,0 +1,124 @@
+import Foundation
+import PosthouseTestSupport
+import Testing
+
+@testable import PosthouseShared
+
+@Test func aPartURLNamesItsMessageAndPart() throws {
+    let id = UUID()
+    let url = try #require(URL(string: "posthouse-part://\(id.uuidString.lowercased())/1.2"))
+
+    #expect(PartURL(url) == PartURL(messageID: id, part: "1.2"))
+}
+
+@Test func onlyAPartURLWithAMessageAndAPartNumberReads() {
+    let id = UUID().uuidString
+    for text in [
+        "https://\(id)/1.2", "posthouse-part://not-an-id/1", "posthouse-part://\(id)/",
+        "posthouse-part://\(id)/1/2", "posthouse-part://\(id)/../1",
+    ] {
+        #expect(PartURL(URL(string: text)!) == nil, "\(text)")
+    }
+}
+
+@Test func webLinksOpenInTheBrowserAndOthersDoNothing() {
+    func action(_ text: String) -> LinkAction { LinkAction(URL(string: text)!) }
+
+    #expect(
+        action("https://example.org/a?b") == .openInBrowser(URL(string: "https://example.org/a?b")!)
+    )
+    #expect(action("HTTP://example.org") == .openInBrowser(URL(string: "HTTP://example.org")!))
+    // mailto: waits for the composer, in M2.
+    #expect(action("mailto:ada@example.org") == .ignore)
+    #expect(action("tel:+441234") == .ignore)
+    #expect(action("file:///etc/passwd") == .ignore)
+    #expect(action("posthouse-part://x/1") == .ignore)
+}
+
+@MainActor
+@Test func thePartSchemeServesOnlyItsOwnMessagesParts() async throws {
+    let (_, engine, _) = try aSignedInSession()
+    let message = UUID()
+    let other = UUID()
+    let png = Part(contentType: "image/png", charset: nil, bytes: Data([0x89, 0x50]))
+    engine.parts[message] = ["1.2": png]
+    engine.parts[other] = ["1.2": png]
+    let handler = PartSchemeHandler(messageID: message, engine: engine)
+
+    let own = FakeSchemeTask("posthouse-part://\(message.uuidString)/1.2")
+    let others = FakeSchemeTask("posthouse-part://\(other.uuidString)/1.2")
+    let missing = FakeSchemeTask("posthouse-part://\(message.uuidString)/3")
+    for task in [own, others, missing] { handler.serve(task) }
+    await waitUntil { [own, others, missing].allSatisfy(\.isDone) }
+
+    #expect(own.response?.mimeType == "image/png")
+    #expect(own.data == Data([0x89, 0x50]))
+    #expect(own.finished)
+    #expect(others.failed && others.data.isEmpty)
+    #expect(missing.failed)
+}
+
+@MainActor
+@Test func aStoppedPartIsNeverAnswered() async throws {
+    let (_, engine, _) = try aSignedInSession()
+    let message = UUID()
+    engine.parts[message] = ["1": Part(contentType: "image/gif", charset: nil, bytes: Data([1]))]
+    let handler = PartSchemeHandler(messageID: message, engine: engine)
+    let task = FakeSchemeTask("posthouse-part://\(message.uuidString)/1")
+
+    handler.serve(task)
+    handler.stop(task)
+    for _ in 0..<20 { await Task.yield() }
+
+    #expect(!task.isDone)
+}
+
+@MainActor
+@Test func aBodysPartImageLoadsThroughTheEngineAndItsHeightIsMeasured() async throws {
+    let (_, engine, _) = try aSignedInSession()
+    let message = UUID()
+    // A 2×3 PNG.
+    let png = try #require(
+        Data(
+            base64Encoded:
+                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAEElEQVR4nGP4z8AARBDqPwA88wX7VZ0X5wAAAABJRU5ErkJggg=="
+        ))
+    engine.parts[message] = ["2": Part(contentType: "image/png", charset: nil, bytes: png)]
+    let view = MessageWebView(messageID: message, engine: engine, openURL: { _ in })
+    view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
+    var heights: [CGFloat] = []
+    view.onHeightChange = { heights.append($0) }
+
+    view.show(
+        """
+        <!DOCTYPE html><html><head>\
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src posthouse-part: data:; style-src 'unsafe-inline'">\
+        </head><body><img src="posthouse-part://\(message.uuidString.lowercased())/2" width="2" height="300"></body></html>
+        """)
+    await waitUntil(seconds: 10) { !heights.isEmpty }
+
+    let width = try await view.callAsyncJavaScript(
+        "return document.images[0].naturalWidth", contentWorld: .defaultClient)
+    #expect((width as? NSNumber)?.intValue == 2)
+    // The image, between the default style's 16px margins.
+    #expect(heights.last.map { $0 >= 300 && $0 < 400 } == true)
+}
+
+@MainActor
+@Test func theBodyNeverNavigatesAway() async throws {
+    let (_, engine, _) = try aSignedInSession()
+    let view = MessageWebView(messageID: UUID(), engine: engine, openURL: { _ in })
+    view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
+    var measured = false
+    view.onHeightChange = { _ in measured = true }
+    view.show("<!DOCTYPE html><html><body><p>Hello</p></body></html>")
+    await waitUntil(seconds: 10) { measured }
+
+    view.load(URLRequest(url: URL(string: "https://example.org/")!))
+    try await Task.sleep(for: .milliseconds(300))
+
+    #expect(view.url?.absoluteString == "about:blank")
+    let text = try await view.callAsyncJavaScript(
+        "return document.body.innerText", contentWorld: .defaultClient)
+    #expect((text as? String)?.contains("Hello") == true)
+}

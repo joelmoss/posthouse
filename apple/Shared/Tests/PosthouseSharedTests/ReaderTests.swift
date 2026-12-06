@@ -1,0 +1,89 @@
+import Foundation
+import PosthouseTestSupport
+import Testing
+
+@testable import PosthouseShared
+
+@MainActor
+@Test func openingAThreadShowsItsMessagesWithTheNewestOpen() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let thread = UUID()
+    let older = aMessage(threadID: thread, receivedAt: .now - 3600)
+    let newest = aMessage(threadID: thread)
+    engine.threadMessages[thread] = [older, newest]
+    engine.bodies[newest.id] = Body(html: "<p>Hi</p>", hasRemoteContent: false)
+    let reader = Reader(session: session)
+
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+
+    #expect(reader.messages.map(\.id) == [older.id, newest.id])
+    #expect(!reader.isOpen(older.id))
+    #expect(reader.isOpen(newest.id))
+    await waitUntil { reader.body(of: newest.id) != .loading }
+    #expect(reader.body(of: newest.id) == .loaded(Body(html: "<p>Hi</p>", hasRemoteContent: false)))
+    // A closed Message's body isn't asked for.
+    #expect(engine.bodyRequests.map(\.messageID) == [newest.id])
+}
+
+@MainActor
+@Test func clickingAnEarlierMessageOpensItAndAsksForItsBody() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let thread = UUID()
+    let older = aMessage(threadID: thread, receivedAt: .now - 3600)
+    let newest = aMessage(threadID: thread)
+    engine.threadMessages[thread] = [older, newest]
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+
+    reader.toggle(older.id)
+
+    #expect(reader.isOpen(older.id))
+    #expect(reader.isOpen(newest.id))
+    await waitUntil { engine.bodyRequests.count == 2 }
+    #expect(engine.bodyRequests.last?.messageID == older.id)
+}
+
+@MainActor
+@Test func loadImagesAsksForTheBodyAgainWithRemoteContentAllowed() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let message = aMessage()
+    engine.threadMessages[message.threadId] = [message]
+    engine.bodies[message.id] = Body(html: "<img src=x>", hasRemoteContent: true)
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
+    await waitUntil { reader.body(of: message.id) != .loading }
+    #expect(reader.hidesRemoteContent(of: message.id))
+
+    reader.loadImages(of: message.id)
+
+    #expect(!reader.hidesRemoteContent(of: message.id))
+    await waitUntil { engine.bodyRequests.count == 2 }
+    #expect(engine.bodyRequests.map(\.allowRemote) == [false, true])
+
+    // Opening the Thread again hides them again.
+    reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
+    await waitUntil { engine.bodyRequests.count == 3 }
+    #expect(engine.bodyRequests.last?.allowRemote == false)
+}
+
+@MainActor
+@Test func aThreadThatLeavesItsViewStaysAndNewMailInItAppearsOpen() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let first = aMessage()
+    engine.inboxRows = []
+    engine.threadMessages[first.threadId] = [first]
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: first.threadId)
+    var reloads = 0
+    reader.onReload = { reloads += 1 }
+
+    let reply = aMessage(threadID: first.threadId)
+    engine.threadMessages[first.threadId] = [first, reply]
+    events.yield(.viewsChanged([engine.inbox]))
+    await waitUntil { reloads == 1 }
+
+    #expect(reader.shown?.threadID == first.threadId)
+    #expect(reader.messages.map(\.id) == [first.id, reply.id])
+    #expect(reader.isOpen(first.id))
+    #expect(reader.isOpen(reply.id))
+}
