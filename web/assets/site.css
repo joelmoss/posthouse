@@ -1,37 +1,58 @@
-/* posthouse.email: one calm column, system fonts, light and dark. */
+/* posthouse.email: one calm column, light and dark, in the Poppy colours
+   from brand/README.md. Light is cream paper, dark is warm charcoal, in the
+   system's own fonts. The brand red belongs to the logo
+   alone; links and buttons are written in blue-black ink, so nothing the
+   visitor can click looks like a warning. DESIGN.md names these tokens and
+   the rules for using them. */
 
 :root {
-  --bg: #f6f5f2;
-  --panel: #ffffff;
-  --text: #1d1c1a;
-  --muted: #6b6861;
-  --line: #e3e0d9;
-  --accent: #2b5fd9;
-  --accent-text: #ffffff;
-  --accent-hover: #234fb8;
-  --danger: #b4261d;
+  --bg: #fcf4e8;
+  --panel: #fffcf7;
+  --text: #2a1714;
+  --muted: #79584c;
+  --line: #ecdcc6;
+  /* Ink red, for the logo only. */
+  --brand: #c42a1f;
+  /* Blue-black ink: links, buttons and focus. 10:1 on the panel. */
+  --accent: #27406e;
+  --accent-text: #f8f4ec;
+  --accent-hover: #1c2f54;
+  --sand: color-mix(in srgb, var(--line) 75%, var(--panel));
+  --sand-hover: var(--line);
+  /* Errors are a cooler raspberry, so they never read as the brand red. */
+  --danger: #a8163f;
   /* Dark enough for the green stage badge: 4.9:1 on its tint over --panel. */
   --ok: #1c7040;
-  --warn: #9a5b00;
+  --warn: #8f5300;
+  --shadow: 74 30 15;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --focus: color-mix(in srgb, var(--accent) 35%, transparent);
+  /* Strong enough that the 4px ring reaches 3:1 against the page. */
+  --focus: color-mix(in srgb, var(--accent) 60%, transparent);
   --radius: 10px;
   color-scheme: light dark;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #161614;
-    --panel: #1f1f1c;
-    --text: #ecebe7;
-    --muted: #a19e96;
-    --line: #34332f;
-    --accent: #7ea2ff;
-    --accent-text: #0f1630;
-    --accent-hover: #9bb7ff;
-    --danger: #ff8a80;
+    /* Warm charcoal: a soft near-black with no colour cast, close to the
+       Mac's own dark mode. */
+    --bg: #151413;
+    --panel: #1e1d1b;
+    --text: #efe9df;
+    --muted: #a9a297;
+    --line: #34322e;
+    /* Poppy, the icon's own sky, the one warm colour after dark. */
+    --brand: #ff5e40;
+    /* The same ink, lit for the night: 9:1 on the panel. */
+    --accent: #9db7e8;
+    --accent-text: #0e1a30;
+    --accent-hover: #b8cbf0;
+    --danger: #ff8aa5;
     --ok: #6fd39b;
     --warn: #f2b45c;
+    --shadow: 0 0 0;
+    --focus: color-mix(in srgb, var(--accent) 50%, transparent);
   }
 }
 
@@ -46,9 +67,15 @@ body {
   min-height: 100vh;
   background: var(--bg);
   color: var(--text);
-  font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font: 16px/1.55 var(--sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+  accent-color: var(--accent);
+  caret-color: var(--accent);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .masthead {
@@ -58,15 +85,34 @@ body {
   gap: 1rem;
   max-width: 34rem;
   margin: 0 auto;
-  padding: 2.5rem 1.25rem 1.25rem;
+  /* Lines the lockup up with the panel's text: the panel's 2rem padding,
+     or its 0.75rem margin and 1.25rem padding on a phone. */
+  padding: 2.5rem 2rem 1.25rem;
 }
 
+/* The lockup from brand/wordmark, drawn in the brand colour through a
+   mask, so one file serves both themes. 32px tall: the brand's smallest
+   size for the mark beside the word. */
 .brand {
-  color: var(--text);
-  font-weight: 650;
-  font-size: 1.05rem;
-  letter-spacing: -0.01em;
-  text-decoration: none;
+  display: block;
+  color: var(--brand);
+  border-radius: 6px;
+}
+
+.brand::before {
+  content: "";
+  display: block;
+  width: calc(2rem * 4912.3 / 945);
+  height: 2rem;
+  background: currentColor;
+  mask: url("/assets/lockup.svg") center / contain no-repeat;
+}
+
+@media (forced-colors: active) {
+  .brand::before {
+    background: LinkText;
+    forced-color-adjust: none;
+  }
 }
 
 .masthead form {
@@ -80,7 +126,7 @@ body {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: calc(var(--radius) + 4px);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px rgb(0 0 0 / 0.04);
+  box-shadow: 0 1px 2px rgb(var(--shadow) / 0.05), 0 10px 28px rgb(var(--shadow) / 0.06);
 }
 
 @media (max-width: 36rem) {
@@ -214,16 +260,17 @@ button:disabled {
   cursor: progress;
 }
 
+/* Sand: a warm fill a step darker than the fields, so the button reads as
+   a button against the panel, with the ink marking it as clickable. */
 button.secondary,
 .button.secondary {
-  color: var(--text);
-  background: transparent;
-  border-color: var(--line);
+  color: var(--accent);
+  background: var(--sand);
 }
 
 button.secondary:hover,
 .button.secondary:hover {
-  background: var(--bg);
+  background: var(--sand-hover);
 }
 
 button.link {
@@ -411,6 +458,15 @@ dl.facts dd {
 
 .record.wrong {
   --state: var(--warn);
+}
+
+/* After dark the light status colours tint the border pink or brown rather
+   than a hint of state, so the border stays plain; the dot and word carry
+   the state. */
+@media (prefers-color-scheme: dark) {
+  .record {
+    border-color: var(--line);
+  }
 }
 
 .record-head {

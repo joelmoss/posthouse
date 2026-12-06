@@ -1,0 +1,604 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-06T22:14:30+00:00",
+  "title": "Design System: Posthouse",
+  "extensions": {
+    "colorMeta": {
+      "cream-paper": {
+        "role": "neutral",
+        "displayName": "Cream Paper",
+        "canonical": "oklch(97.0% 0.018 78.2)",
+        "tonalRamp": [
+          "#0d0b07",
+          "#28241f",
+          "#46413a",
+          "#666057",
+          "#888177",
+          "#aaa49a",
+          "#cec8c0",
+          "#f2eee7"
+        ]
+      },
+      "letter-white": {
+        "role": "neutral",
+        "displayName": "Letter White",
+        "canonical": "oklch(99.2% 0.007 80.7)",
+        "tonalRamp": [
+          "#0c0b0a",
+          "#262523",
+          "#43423f",
+          "#63615d",
+          "#85827d",
+          "#a7a5a1",
+          "#cbc9c5",
+          "#f0eeeb"
+        ]
+      },
+      "sepia-ink": {
+        "role": "neutral",
+        "displayName": "Sepia Ink",
+        "canonical": "oklch(23.0% 0.032 29.5)",
+        "tonalRamp": [
+          "#110908",
+          "#2e2220",
+          "#4e3e3b",
+          "#705c58",
+          "#947c77",
+          "#b69f9b",
+          "#d8c4c1",
+          "#fbeae7"
+        ]
+      },
+      "faded-sepia": {
+        "role": "neutral",
+        "displayName": "Faded Sepia",
+        "canonical": "oklch(49.2% 0.048 40.9)",
+        "tonalRamp": [
+          "#130805",
+          "#31201a",
+          "#533c33",
+          "#775a4f",
+          "#9c796d",
+          "#bd9d92",
+          "#dec2b8",
+          "#ffe9e0"
+        ]
+      },
+      "deckle-edge": {
+        "role": "neutral",
+        "displayName": "Deckle Edge",
+        "canonical": "oklch(90.2% 0.034 76.0)",
+        "tonalRamp": [
+          "#0f0a04",
+          "#2b241a",
+          "#4a4033",
+          "#6b5f4e",
+          "#8e806c",
+          "#b0a391",
+          "#d3c7b8",
+          "#f7ede0"
+        ]
+      },
+      "sand": {
+        "role": "neutral",
+        "displayName": "Sand",
+        "canonical": "oklch(92.4% 0.028 76.2)",
+        "tonalRamp": [
+          "#191004",
+          "#2e2517",
+          "#483e2f",
+          "#64594a",
+          "#847868",
+          "#a59989",
+          "#c8bcaa",
+          "#ecdfcd"
+        ]
+      },
+      "blue-black-ink": {
+        "role": "primary",
+        "displayName": "Blue-Black Ink",
+        "canonical": "oklch(37.6% 0.085 261.6)",
+        "tonalRamp": [
+          "#04102a",
+          "#142545",
+          "#2a3f65",
+          "#425b87",
+          "#5f7aac",
+          "#829cca",
+          "#a7bfe9",
+          "#d2e2fe"
+        ]
+      },
+      "blue-black-ink-deep": {
+        "role": "primary",
+        "displayName": "Blue-Black Ink Deep",
+        "canonical": "oklch(31.0% 0.071 262.5)",
+        "tonalRamp": [
+          "#061126",
+          "#182640",
+          "#2e3f5f",
+          "#475b80",
+          "#647aa4",
+          "#879cc3",
+          "#abbee2",
+          "#d2e2ff"
+        ]
+      },
+      "ink-red": {
+        "role": "secondary",
+        "displayName": "Ink Red",
+        "canonical": "oklch(53.6% 0.192 29.2)",
+        "tonalRamp": [
+          "#260000",
+          "#500000",
+          "#7c110a",
+          "#ac2b20",
+          "#dd4637",
+          "#fb7766",
+          "#ffa594",
+          "#ffd2c2"
+        ]
+      },
+      "button-cream": {
+        "role": "primary",
+        "displayName": "Button Cream",
+        "canonical": "oklch(96.8% 0.011 84.6)",
+        "tonalRamp": [
+          "#13110e",
+          "#282622",
+          "#423f3a",
+          "#5e5a54",
+          "#7d7a73",
+          "#9e9b94",
+          "#c0bdb7",
+          "#e4e1dc"
+        ]
+      },
+      "raspberry": {
+        "role": "error",
+        "displayName": "Raspberry",
+        "canonical": "oklch(47.5% 0.177 12.9)",
+        "tonalRamp": [
+          "#240003",
+          "#4c0016",
+          "#78162e",
+          "#a62f48",
+          "#d64a64",
+          "#f4788a",
+          "#ffa5b1",
+          "#ffd2db"
+        ]
+      },
+      "ledger-green": {
+        "role": "success",
+        "displayName": "Ledger Green",
+        "canonical": "oklch(48.4% 0.110 153.5)",
+        "tonalRamp": [
+          "#001102",
+          "#002e15",
+          "#164e2d",
+          "#2e7147",
+          "#479563",
+          "#75b789",
+          "#a1d9b1",
+          "#cefcdb"
+        ]
+      },
+      "amber-seal": {
+        "role": "warning",
+        "displayName": "Amber Seal",
+        "canonical": "oklch(50.1% 0.113 64.2)",
+        "tonalRamp": [
+          "#1a0500",
+          "#3b1c00",
+          "#603702",
+          "#885319",
+          "#b07231",
+          "#d09862",
+          "#efbe91",
+          "#ffe6c0"
+        ]
+      },
+      "night-page": {
+        "role": "neutral",
+        "displayName": "Night Page",
+        "canonical": "oklch(19.2% 0.003 67.7)",
+        "tonalRamp": [
+          "#121110",
+          "#272625",
+          "#413f3e",
+          "#5c5a59",
+          "#7b7a79",
+          "#9c9b9a",
+          "#bfbdbc",
+          "#e2e1df"
+        ]
+      },
+      "night-letter": {
+        "role": "neutral",
+        "displayName": "Night Letter",
+        "canonical": "oklch(23.1% 0.004 84.6)",
+        "tonalRamp": [
+          "#121110",
+          "#272624",
+          "#41403d",
+          "#5c5b58",
+          "#7b7a78",
+          "#9c9b98",
+          "#bfbdbb",
+          "#e2e1de"
+        ]
+      },
+      "moonlit-text": {
+        "role": "neutral",
+        "displayName": "Moonlit Text",
+        "canonical": "oklch(93.6% 0.015 80.7)",
+        "tonalRamp": [
+          "#15110a",
+          "#2a261e",
+          "#443f37",
+          "#5f5a52",
+          "#7f7a71",
+          "#a09b91",
+          "#c3bdb3",
+          "#e6e0d7"
+        ]
+      },
+      "night-mist": {
+        "role": "neutral",
+        "displayName": "Night Mist",
+        "canonical": "oklch(71.5% 0.018 79.3)",
+        "tonalRamp": [
+          "#161109",
+          "#2b261d",
+          "#453f35",
+          "#605a50",
+          "#80796f",
+          "#a19a8f",
+          "#c4bdb1",
+          "#e8e0d5"
+        ]
+      },
+      "night-edge": {
+        "role": "neutral",
+        "displayName": "Night Edge",
+        "canonical": "oklch(31.8% 0.008 84.6)",
+        "tonalRamp": [
+          "#13110e",
+          "#282622",
+          "#423f3b",
+          "#5d5a56",
+          "#7c7a75",
+          "#9d9b96",
+          "#c0bdb8",
+          "#e3e1dc"
+        ]
+      },
+      "night-sand": {
+        "role": "neutral",
+        "displayName": "Night Sand",
+        "canonical": "oklch(29.7% 0.007 95.3)",
+        "tonalRamp": [
+          "#12120e",
+          "#272623",
+          "#41403b",
+          "#5c5b56",
+          "#7b7a76",
+          "#9d9b96",
+          "#bfbeb9",
+          "#e3e1dc"
+        ]
+      },
+      "moonlit-ink": {
+        "role": "primary",
+        "displayName": "Moonlit Ink",
+        "canonical": "oklch(77.7% 0.076 262.9)",
+        "tonalRamp": [
+          "#061028",
+          "#172642",
+          "#2e3f62",
+          "#465a83",
+          "#637aa7",
+          "#869cc5",
+          "#aabee5",
+          "#d2e2ff"
+        ]
+      },
+      "moonlit-ink-light": {
+        "role": "primary",
+        "displayName": "Moonlit Ink Light",
+        "canonical": "oklch(84.0% 0.056 263.7)",
+        "tonalRamp": [
+          "#091122",
+          "#1c263b",
+          "#334059",
+          "#4c5b78",
+          "#6a7a9b",
+          "#8c9cba",
+          "#b0bedb",
+          "#d5e2fb"
+        ]
+      },
+      "night-ink": {
+        "role": "primary",
+        "displayName": "Night Ink",
+        "canonical": "oklch(22.0% 0.047 261.7)",
+        "tonalRamp": [
+          "#0a111f",
+          "#1d2738",
+          "#344055",
+          "#4d5b74",
+          "#6c7b96",
+          "#8e9cb5",
+          "#b1bed6",
+          "#d6e2f7"
+        ]
+      },
+      "raspberry-light": {
+        "role": "error",
+        "displayName": "Raspberry Light",
+        "canonical": "oklch(76.8% 0.144 6.3)",
+        "tonalRamp": [
+          "#200007",
+          "#450c1e",
+          "#6e2439",
+          "#9a3d56",
+          "#c75975",
+          "#e58399",
+          "#ffadbe",
+          "#ffd7e5"
+        ]
+      },
+      "ledger-green-light": {
+        "role": "success",
+        "displayName": "Ledger Green Light",
+        "canonical": "oklch(79.1% 0.125 157.3)",
+        "tonalRamp": [
+          "#001203",
+          "#002f15",
+          "#00502e",
+          "#157348",
+          "#309864",
+          "#67b98a",
+          "#97dbb2",
+          "#c6fedb"
+        ]
+      },
+      "amber-seal-light": {
+        "role": "warning",
+        "displayName": "Amber Seal Light",
+        "canonical": "oklch(81.1% 0.127 73.9)",
+        "tonalRamp": [
+          "#190500",
+          "#3a1d00",
+          "#5f3800",
+          "#865500",
+          "#af750b",
+          "#ce9a52",
+          "#edc185",
+          "#ffe8b7"
+        ]
+      },
+      "poppy": {
+        "role": "secondary",
+        "displayName": "Poppy",
+        "canonical": "oklch(68.9% 0.201 32.7)",
+        "tonalRamp": [
+          "#280200",
+          "#4c0901",
+          "#771401",
+          "#a52106",
+          "#d53a1d",
+          "#f46a4f",
+          "#ffa28e",
+          "#ffd7ce"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Page title",
+        "purpose": "The one h1 per page."
+      },
+      "title": {
+        "displayName": "Section title",
+        "purpose": "Section headings on long pages, such as record groups."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "All running text."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Form labels; buttons use it at weight 600."
+      },
+      "small": {
+        "displayName": "Small",
+        "purpose": "Hints, field errors, statuses."
+      },
+      "badge": {
+        "displayName": "Badge",
+        "purpose": "Stage badges and record flags."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "DNS record names and values."
+      }
+    },
+    "shadows": [
+      {
+        "name": "letter-on-a-desk",
+        "value": "0 1px 2px rgb(74 30 15 / 0.05), 0 10px 28px rgb(74 30 15 / 0.06)",
+        "purpose": "The panel, in light mode only; none in dark."
+      },
+      {
+        "name": "focus-ring",
+        "value": "0 0 0 4px color-mix(in srgb, var(--accent) 30%, transparent)",
+        "purpose": "Keyboard focus on buttons, links and inputs (40% in dark)."
+      }
+    ],
+    "motion": [
+      {
+        "name": "state-quick",
+        "value": "120ms ease",
+        "purpose": "Button fills, input borders and focus rings."
+      },
+      {
+        "name": "press",
+        "value": "80ms ease, translateY(1px)",
+        "purpose": "A button press."
+      },
+      {
+        "name": "record-settle",
+        "value": "200ms ease",
+        "purpose": "A record card's border taking its new state colour."
+      },
+      {
+        "name": "tooltip",
+        "value": "150ms ease",
+        "purpose": "The Copy button's tooltip."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "none",
+        "purpose": "All transitions off under prefers-reduced-motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "phone",
+        "value": "36rem",
+        "purpose": "Below it the panel narrows and fact rows stack."
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one action on a page: Blue-Black Ink, deepening on hover.",
+      "html": "<button class=\"ds-btn-primary\">Sign in with a passkey</button>",
+      "css": ".ds-btn-primary { display:inline-flex; align-items:center; justify-content:center; min-height:2.75rem; padding:0.6rem 1.15rem; font:600 1rem/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color:var(--accent-text, #f8f4ec); background:var(--accent, #27406e); border:1px solid transparent; border-radius:10px; cursor:pointer; transition:background-color 120ms ease, transform 80ms ease; } .ds-btn-primary:hover { background:var(--accent-hover, #1c2f54); } .ds-btn-primary:active { transform:translateY(1px); } .ds-btn-primary:focus-visible { outline:none; box-shadow:0 0 0 4px color-mix(in srgb, var(--accent, #27406e) 60%, transparent); }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "The quieter alternative: Sand with ink text, deepening to Deckle Edge on hover.",
+      "html": "<button class=\"ds-btn-secondary\">Sign in with a password</button>",
+      "css": ".ds-btn-secondary { display:inline-flex; align-items:center; justify-content:center; min-height:2.75rem; padding:0.6rem 1.15rem; font:600 1rem/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color:var(--accent, #27406e); background:var(--sand, #f1e4d2); border:1px solid transparent; border-radius:10px; cursor:pointer; transition:background-color 120ms ease, transform 80ms ease; } .ds-btn-secondary:hover { background:var(--line, #ecdcc6); } .ds-btn-secondary:active { transform:translateY(1px); } .ds-btn-secondary:focus-visible { outline:none; box-shadow:0 0 0 4px color-mix(in srgb, var(--accent, #27406e) 60%, transparent); }"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "A labelled field on Cream Paper; the accent border and ring on focus.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-label\">Address</span><input class=\"ds-input\" type=\"email\" placeholder=\"you@example.com\"></label>",
+      "css": ".ds-field { display:block; max-width:22rem; } .ds-label { display:block; margin-bottom:0.35rem; font:560 0.95rem/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color:var(--text, #2a1714); } .ds-input { width:100%; box-sizing:border-box; padding:0.7rem 0.8rem; font:400 1rem/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color:var(--text, #2a1714); background:var(--bg, #fcf4e8); border:1px solid var(--line, #ecdcc6); border-radius:10px; transition:border-color 120ms ease, box-shadow 120ms ease; } .ds-input::placeholder { color:var(--muted, #79584c); opacity:1; } .ds-input:focus { outline:none; border-color:var(--accent, #27406e); box-shadow:0 0 0 4px color-mix(in srgb, var(--accent, #27406e) 60%, transparent); }"
+    },
+    {
+      "name": "Header",
+      "kind": "nav",
+      "refersTo": "panel",
+      "description": "The lockup, painted in the accent through a mask, and Sign out.",
+      "html": "<header class=\"ds-masthead\"><a class=\"ds-brand\" href=\"#\" aria-label=\"Posthouse\"></a><button class=\"ds-link\">Sign out</button></header>",
+      "css": ".ds-masthead { display:flex; align-items:center; justify-content:space-between; max-width:34rem; padding:1.25rem 2rem; } .ds-brand { display:block; color:var(--brand, #c42a1f); } .ds-brand::before { content:''; display:block; width:calc(2rem * 4912.3 / 945); height:2rem; background:currentColor; mask:url('/assets/lockup.svg') center / contain no-repeat; } .ds-link { padding:0; font:500 1rem/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color:var(--muted, #79584c); background:none; border:0; cursor:pointer; } .ds-link:hover { color:var(--text, #2a1714); } .ds-link:focus-visible { outline:none; box-shadow:0 0 0 4px color-mix(in srgb, var(--accent, #27406e) 60%, transparent); border-radius:6px; }"
+    },
+    {
+      "name": "Panel with page title",
+      "kind": "card",
+      "refersTo": "panel",
+      "description": "The one letter on the desk: Letter White, the one shadow, a plain sans title.",
+      "html": "<section class=\"ds-panel\"><h1 class=\"ds-h1\">Your Workspace</h1><p class=\"ds-lede\">You're signed in as you@example.com.</p></section>",
+      "css": ".ds-panel { max-width:34rem; padding:2.25rem 2rem; background:var(--panel, #fffcf7); color:var(--text, #2a1714); border:1px solid var(--line, #ecdcc6); border-radius:14px; box-shadow:0 1px 2px rgb(74 30 15 / 0.05), 0 10px 28px rgb(74 30 15 / 0.06); } .ds-h1 { margin:0 0 0.5rem; font:650 1.6rem/1.25 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; letter-spacing:-0.02em; text-wrap:balance; } .ds-lede { margin:0; font:400 1rem/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color:var(--muted, #79584c); }"
+    },
+    {
+      "name": "Stage Badge",
+      "kind": "chip",
+      "refersTo": "badge",
+      "description": "A Domain's stage: quiet sepia, green once Verified.",
+      "html": "<span class=\"ds-badge\">Unverified</span> <span class=\"ds-badge ds-badge-ok\">Verified</span>",
+      "css": ".ds-badge { display:inline-block; padding:0.1rem 0.55rem; border-radius:999px; font:600 0.8rem/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color:var(--muted, #79584c); background:color-mix(in srgb, var(--muted, #79584c) 15%, transparent); } .ds-badge-ok { color:var(--ok, #1c7040); background:color-mix(in srgb, var(--ok, #1c7040) 15%, transparent); }"
+    },
+    {
+      "name": "Error Notice",
+      "kind": "custom",
+      "refersTo": "notice-error",
+      "description": "Errors in raspberry, never the brand red.",
+      "html": "<p class=\"ds-notice\" role=\"alert\">That address or password isn't right.</p>",
+      "css": ".ds-notice { margin:0; padding:0.75rem 0.9rem; border-radius:10px; font:400 0.95rem/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color:var(--danger, #a8163f); background:color-mix(in srgb, var(--danger, #a8163f) 8%, transparent); border:1px solid color-mix(in srgb, var(--danger, #a8163f) 35%, transparent); }"
+    },
+    {
+      "name": "Record Card",
+      "kind": "custom",
+      "refersTo": "record-card",
+      "description": "A DNS record with its state as a dot and a word, and a copyable value.",
+      "html": "<article class=\"ds-record\"><header class=\"ds-record-head\"><h3>Ownership record</h3><span class=\"ds-state\"><span class=\"ds-dot\"></span>Not found</span></header><div class=\"ds-copyable\"><code>_posthouse.example.com</code><button class=\"ds-copy\">Copy</button></div></article>",
+      "css": ".ds-record { --state:var(--danger, #a8163f); max-width:30rem; padding:1.1rem 1.25rem 1.25rem; background:var(--panel, #fffcf7); color:var(--text, #2a1714); border:1px solid color-mix(in srgb, var(--state) 30%, var(--line, #ecdcc6)); border-radius:10px; font:400 1rem/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; } .ds-record-head { display:flex; justify-content:space-between; align-items:baseline; gap:1rem; } .ds-record h3 { margin:0; font-size:1rem; } .ds-state { display:inline-flex; align-items:center; gap:0.4rem; font-size:0.875rem; font-weight:600; color:var(--state); } .ds-dot { width:0.6rem; height:0.6rem; border-radius:50%; background:var(--state); } .ds-copyable { display:flex; gap:0.5rem; margin-top:0.9rem; } .ds-copyable code { flex:1; padding:0.3rem 0.5rem; border-radius:6px; background:var(--bg, #fcf4e8); font:400 0.875rem ui-monospace, SFMono-Regular, Menlo, monospace; } .ds-copy { min-height:1.9rem; padding:0.25rem 0.65rem; font:600 0.8rem -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color:var(--text, #2a1714); background:var(--panel, #fffcf7); border:1px solid var(--line, #ecdcc6); border-radius:10px; cursor:pointer; } .ds-copy:hover { background:var(--bg, #fcf4e8); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Evening Post",
+    "overview": "The end-of-day pause the mark was drawn for. A post house was where riders rested on a mail route; the website should feel like reading the day's letters at a table as the sun goes down. Warm paper, a red sky, and nothing in a hurry. Every page is one letter on one desk: a single calm column, plain sans text, and one thing to do, written in ink.\n\nIt is an Operate surface: people sign up, prove their domain and manage their Workspace, so clarity and plain controls come first and the brand lives in precise details rather than decoration. Light mode is cream paper, dark mode is warm charcoal, a soft near-black with no colour cast; in both, the red belongs to the logo and what can be clicked is written in ink. The page always follows the system's light or dark setting.",
+    "keyCharacteristics": [
+      "One calm column on warm paper, light and dark.",
+      "The system sans for everything; the word mark is the only serif.",
+      "Blue-black ink marks the action; red is for the logo, raspberry for errors.",
+      "One soft, warm shadow, under the panel only.",
+      "Gently rounded, quietly bordered controls with small, quick transitions."
+    ],
+    "rules": [
+      {
+        "name": "The Red Is for the Logo Rule",
+        "body": "The brand red appears only in the mark and word mark. A red button or link would read as a warning, so nothing the visitor can click is red.",
+        "section": "colors"
+      },
+      {
+        "name": "The Ink Is for Action Rule",
+        "body": "Blue-Black Ink, or Moonlit Ink after dark, marks the one thing to do: a button, a link, a focus ring. It never decorates and never signals a state.",
+        "section": "colors"
+      },
+      {
+        "name": "The Raspberry Rule",
+        "body": "Errors use raspberry, a cooler red, so a problem can never be mistaken for the brand, and the ink keeps it apart from the next step.",
+        "section": "colors"
+      },
+      {
+        "name": "The Red Logo Rule",
+        "body": "The header lockup, mark and word together, is Ink Red by day and Poppy at night. It is never any other colour.",
+        "section": "colors"
+      },
+      {
+        "name": "The Plain Sans Rule",
+        "body": "Everything that is read or used (text, labels, buttons, badges) is the system sans, so it looks native on every platform.",
+        "section": "typography"
+      },
+      {
+        "name": "The One Calm Column Rule",
+        "body": "The website is a single narrow column: no sidebars, no dashboards, no multi-column grids. A page that needs more becomes two pages.",
+        "section": "layout"
+      },
+      {
+        "name": "The One Letter Rule",
+        "body": "Only the panel casts a shadow. Cards, badges, notices and buttons stay flat.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep every page to one column, 34rem wide (46rem only for long DNS values).",
+      "Do use Blue-Black Ink (Moonlit Ink in dark) for the action on the page, Raspberry for errors, and Ink Red only for the logo.",
+      "Do set everything, titles included, in the system sans.",
+      "Do follow the system's light or dark setting, and check both.",
+      "Do keep text at WCAG AA contrast in both themes; status colours are chosen to pass on their own tints.",
+      "Do use the header lockup at 32px tall or more; below that, use the word mark alone (`brand/README.md`)."
+    ],
+    "donts": [
+      "Don't use the brand red for buttons, links, errors, warnings or decoration.",
+      "Don't set page text in Instrument Serif; it belongs to the word mark.",
+      "Don't add shadows to anything but the panel.",
+      "Don't add sidebars, dashboards or multi-column layouts to the website.",
+      "Don't colour the header lockup anything but Ink Red, or Poppy on dark."
+    ]
+  }
+}

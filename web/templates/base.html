@@ -5,12 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>{% block title %}{% endblock %} · Posthouse</title>
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <meta name="theme-color" content="#fcf4e8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#151413" media="(prefers-color-scheme: dark)">
   <link rel="stylesheet" href="/assets/site.css">
   {% block head %}{% endblock %}
 </head>
 <body{% block page %}{% endblock %}>
   <header class="masthead">
-    <a class="brand" href="/">Posthouse</a>
+    <a class="brand" href="/"><span class="visually-hidden">Posthouse</span></a>
     {% block nav %}{% endblock %}
   </header>
   <main class="panel">

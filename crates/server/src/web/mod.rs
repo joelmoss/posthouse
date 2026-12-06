@@ -48,6 +48,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/assets/passkeys.js", get(passkey_script))
         .route("/assets/site.css", get(stylesheet))
         .route("/assets/records.js", get(records_script))
+        .route("/favicon.ico", get(favicon_ico))
+        .route("/assets/favicon.svg", get(favicon_svg))
+        .route("/apple-touch-icon.png", get(touch_icon))
+        .route("/assets/lockup.svg", get(lockup))
         .route(
             "/.well-known/apple-app-site-association",
             get(apple_app_site_association),
@@ -94,6 +98,47 @@ async fn passkey_script() -> impl IntoResponse {
             (CACHE_CONTROL, "no-cache"),
         ],
         include_str!("../../../../web/assets/passkeys.js"),
+    )
+}
+
+/// The icons and word mark are built by `brand/build.py`.
+/// Browsers ask for `/favicon.ico` and `/apple-touch-icon.png` on their own,
+/// so those two live at the root.
+const BRAND_CACHE: &str = "public, max-age=86400";
+
+async fn favicon_ico() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "image/x-icon"), (CACHE_CONTROL, BRAND_CACHE)],
+        include_bytes!("../../../../brand/web/favicon.ico").as_slice(),
+    )
+}
+
+async fn favicon_svg() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "image/svg+xml"),
+            (CACHE_CONTROL, BRAND_CACHE),
+        ],
+        include_bytes!("../../../../brand/web/favicon.svg").as_slice(),
+    )
+}
+
+async fn touch_icon() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "image/png"), (CACHE_CONTROL, BRAND_CACHE)],
+        include_bytes!("../../../../brand/web/apple-touch-icon.png").as_slice(),
+    )
+}
+
+/// The mark and word mark for the masthead, in `currentColor`: the
+/// stylesheet paints it through a mask, so one file serves both themes.
+async fn lockup() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "image/svg+xml"),
+            (CACHE_CONTROL, BRAND_CACHE),
+        ],
+        include_bytes!("../../../../brand/wordmark/lockup.svg").as_slice(),
     )
 }
 
