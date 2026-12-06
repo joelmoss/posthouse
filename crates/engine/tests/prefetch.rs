@@ -270,7 +270,70 @@ async fn after_sleeping_past_a_retry_after_prefetch_goes_on_when_the_mac_wakes()
     h.engine.woke();
     until("the body is cached", || h.has_file(&message)).await;
 
-    assert!(h.downloads(&message)[1].at - woke < Duration::from_secs(1));
+    // Not before the wake: an Instant subtraction stops at zero.
+    let retried = h.downloads(&message)[1].at;
+    assert!(retried >= woke && retried - woke < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn waking_before_a_retry_after_ends_holds_prefetch_to_its_time_not_later() {
+    let h = harness();
+    let message = h.deliver(&long("Later. "));
+    h.server.fail_next(
+        raw_of(&message),
+        Ok(problem(429, "rate-limited", Some(3600))),
+    );
+    h.start().await;
+    until("prefetch is told to wait", || {
+        h.downloads(&message).len() == 1
+    })
+    .await;
+    let refused = h.downloads(&message)[0].at;
+
+    h.clock.sleep_through(Duration::from_secs(10 * 60));
+    h.engine.woke();
+    tokio::time::sleep_until(refused + Duration::from_secs(50 * 60)).await;
+    until("the body is cached", || h.has_file(&message)).await;
+
+    // An hour after the refusal by the wall clock: ten minutes of it asleep.
+    assert_eq!(
+        h.downloads(&message)[1].at,
+        refused + Duration::from_secs(50 * 60)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_holds_wall_clock_time_doesnt_outlast_a_newer_hold() {
+    let h = harness();
+    let message = h.deliver(&long("Later. "));
+    h.server.fail_next(
+        raw_of(&message),
+        Ok(problem(429, "rate-limited", Some(3600))),
+    );
+    h.start().await;
+    until("prefetch is told to wait an hour", || {
+        h.downloads(&message).len() == 1
+    })
+    .await;
+    // NTP sets the clock back an hour, so the first hold's wall-clock time
+    // is still ahead once it ends on tokio's clock.
+    h.clock.set_back(Duration::from_secs(60 * 60));
+    h.server
+        .fail_next(raw_of(&message), Ok(problem(429, "rate-limited", Some(60))));
+    let refused = h.downloads(&message)[0].at;
+    tokio::time::sleep_until(refused + Duration::from_secs(60 * 60)).await;
+    until("prefetch is told to wait a minute", || {
+        h.downloads(&message).len() == 2
+    })
+    .await;
+
+    h.clock.sleep_through(Duration::from_secs(10 * 60));
+    let woke = tokio::time::Instant::now();
+    h.engine.woke();
+    until("the body is cached", || h.has_file(&message)).await;
+
+    let retried = h.downloads(&message)[2].at;
+    assert!(retried >= woke && retried - woke < Duration::from_secs(1));
 }
 
 #[tokio::test(start_paused = true)]

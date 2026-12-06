@@ -456,6 +456,25 @@ async fn waking_before_a_retry_after_reconnects_at_its_time_not_later() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_clock_set_back_on_waking_never_makes_the_wait_to_reconnect_longer() {
+    let h = started(FakeServer::new()).await;
+    h.server
+        .fail_next(to("/v1/live"), Ok(problem(503, "unavailable", Some(600))));
+    h.server.lose_live();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let refused = h.server.requests_to("/v1/live")[1].at;
+
+    h.clock.set_back(Duration::from_secs(2 * 60 * 60));
+    h.engine.woke();
+    h.server.live_opens(2).await;
+
+    assert_eq!(
+        h.server.live_opened()[1].0,
+        refused + Duration::from_secs(600)
+    );
+}
+
 // Keeping it alive
 
 #[tokio::test(start_paused = true)]
