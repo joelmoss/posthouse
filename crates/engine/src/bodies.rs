@@ -20,7 +20,7 @@ use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
-use crate::engine::{EngineError, Jitter};
+use crate::engine::{Clock, EngineError, Jitter, time_after};
 use crate::sanitise::{self, Options};
 use crate::store::{BodySource, Store};
 use crate::sync::client::{Failure, Session};
@@ -67,6 +67,9 @@ struct Hold {
     /// answer. Only time clears it, so a pass that syncs sooner doesn't
     /// (sync spec, section 10).
     until: Option<Instant>,
+    /// `until` by the wall clock, which goes on while the Mac sleeps and
+    /// tokio's clock doesn't. `woke()` checks it.
+    until_wall: Option<SystemTime>,
 }
 
 impl Hold {
@@ -101,6 +104,7 @@ pub(crate) struct Bodies {
     /// Prefetch downloads in a row that got no answer, for its backoff.
     unanswered: AtomicU32,
     jitter: Jitter,
+    clock: Clock,
     /// Prefetch is on: from the loop's first fully synced pass until it
     /// stops.
     prefetching: AtomicBool,
@@ -122,6 +126,7 @@ impl Bodies {
         handle: Handle,
         dispatch: Dispatch,
         jitter: Jitter,
+        clock: Clock,
     ) -> Bodies {
         Bodies {
             dir,
@@ -134,6 +139,7 @@ impl Bodies {
             hold: watch::Sender::new(Hold::default()),
             unanswered: AtomicU32::new(0),
             jitter,
+            clock,
             prefetching: AtomicBool::new(false),
             working: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(PREFETCH_AT_ONCE)),
@@ -185,10 +191,33 @@ impl Bodies {
         self.hold.send_modify(|hold| hold.until_synced = true);
     }
 
-    /// Prefetch waits until `until`, or longer if it already waits longer.
-    fn hold_until(&self, until: Instant) {
+    /// Prefetch waits `wait`, or longer if it already waits longer.
+    fn hold_for(&self, wait: Duration) {
+        let until = Instant::now() + wait;
+        let until_wall = time_after((self.clock)(), wait);
         self.hold.send_modify(|hold| {
             hold.until = Some(hold.until.map_or(until, |held| held.max(until)));
+            hold.until_wall = Some(
+                hold.until_wall
+                    .map_or(until_wall, |held| held.max(until_wall)),
+            );
+        });
+    }
+
+    /// The Mac woke from sleep: a hold whose time passed by the wall clock
+    /// ends now, and any other ends at that time, never later than it
+    /// would have. Changing the hold wakes a waiting worker.
+    pub(crate) fn woke(&self) {
+        let now = (self.clock)();
+        self.hold.send_if_modified(|hold| {
+            let (Some(until), Some(until_wall)) = (hold.until, hold.until_wall) else {
+                return false;
+            };
+            match until_wall.duration_since(now) {
+                Ok(left) => hold.until = Some(until.min(Instant::now() + left)),
+                Err(_) => (hold.until, hold.until_wall) = (None, None),
+            }
+            hold.until != Some(until)
         });
     }
 
@@ -713,7 +742,7 @@ impl Bodies {
                     ),
                 };
                 tracing::debug!(?failure, wait_secs = wait.as_secs(), "prefetch waits");
-                self.hold_until(Instant::now() + wait);
+                self.hold_for(wait);
                 self.requeue(store, source);
             }
             Err(Failure::Unauthorized | Failure::Revoked | Failure::UpgradeRequired) => {

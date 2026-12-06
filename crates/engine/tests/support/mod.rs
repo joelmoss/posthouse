@@ -27,6 +27,51 @@ pub const PASSWORD: &str = "correct horse battery staple";
 pub const SIGN_IN_ADDRESS: &str = "joel@example.com";
 pub const WORKSPACE: Uuid = Uuid::from_u128(0xa1);
 
+/// A wall clock for `Seams::clock` that follows tokio's paused clock, and
+/// that a test can move on, as a sleep does, or set back, as NTP may.
+#[derive(Clone)]
+pub struct WallClock {
+    wall: SystemTime,
+    tokio_start: Instant,
+    /// How far it has run ahead of tokio's clock, as in a sleep.
+    slept: Arc<Mutex<Duration>>,
+    /// How far it has been set back.
+    set_back: Arc<Mutex<Duration>>,
+}
+
+impl WallClock {
+    /// Call inside the test's runtime, where tokio's clock is.
+    pub fn new() -> WallClock {
+        WallClock {
+            wall: SystemTime::now(),
+            tokio_start: Instant::now(),
+            slept: Arc::default(),
+            set_back: Arc::default(),
+        }
+    }
+
+    pub fn now(&self) -> SystemTime {
+        self.wall + self.tokio_start.elapsed() + *self.slept.lock().unwrap()
+            - *self.set_back.lock().unwrap()
+    }
+
+    /// For `Seams::clock`.
+    pub fn seam(&self) -> posthouse_engine::engine::Clock {
+        let clock = self.clone();
+        Arc::new(move || clock.now())
+    }
+
+    /// The Mac sleeps for `long`: the wall clock moves on, tokio's doesn't.
+    pub fn sleep_through(&self, long: Duration) {
+        *self.slept.lock().unwrap() += long;
+    }
+
+    /// The wall clock is corrected backwards by `by`.
+    pub fn set_back(&self, by: Duration) {
+        *self.set_back.lock().unwrap() += by;
+    }
+}
+
 /// One request the server saw.
 #[derive(Clone, Debug)]
 pub struct Seen {

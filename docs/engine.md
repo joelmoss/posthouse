@@ -237,9 +237,8 @@ tests use.
   status is wall-clock time. So `woke()` checks the wall clock: a retry
   whose `retry_at` passed while asleep happens at once, and any other ends
   at its `retry_at`, never later than it would have. A wake that comes
-  just before a wait begins is kept for it. Only this loop's wait follows
-  `woke()`: the live connection's reconnect and the hold on body
-  downloads still count time awake.
+  just before a wait begins is kept for it. The live connection's wait to
+  reconnect and the hold on body downloads follow `woke()` the same way.
 - `refresh_mailboxes()` fetches `/v1/me` again, then syncs every Mailbox.
 - A Mailbox whose sync fails is synced again on the next pass, after the
   backoff.
