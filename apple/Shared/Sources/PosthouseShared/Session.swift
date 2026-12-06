@@ -259,9 +259,10 @@ public final class Session {
         #if canImport(AppKit)
         wakeObserver = wakes.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak engine] _ in
+            // Weak, so an observer left behind holds nothing alive.
             MainActor.assumeIsolated {
-                guard let self, self.engine === engine else { return }
+                guard let self, let engine, self.engine === engine else { return }
                 engine.woke()
             }
         }

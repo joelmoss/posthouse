@@ -232,6 +232,14 @@ tests use.
   start's own wake can't cut a `Retry-After` short.
 - `sync_now()` and `network_changed()` sync every Mailbox now, and reset
   the backoff.
+- `woke()` says the Mac woke from sleep. A wait counts time on tokio's
+  clock, which stops while the Mac sleeps, but the `retry_at` in the
+  status is wall-clock time. So `woke()` checks the wall clock: a retry
+  whose `retry_at` passed while asleep happens at once, and any other ends
+  at its `retry_at`, never later than it would have. A wake that comes
+  just before a wait begins is kept for it. Only this loop's wait follows
+  `woke()`: the live connection's reconnect and the hold on body
+  downloads still count time awake.
 - `refresh_mailboxes()` fetches `/v1/me` again, then syncs every Mailbox.
 - A Mailbox whose sync fails is synced again on the next pass, after the
   backoff.
@@ -345,8 +353,10 @@ hides its tokens.
 The tests in `crates/engine/tests/sync.rs` and `tests/snapshot.rs` run the engine against
 `FakeServer`, in `tests/support/`, an in-memory server built on the protocol
 types. They run on tokio's paused clock, with no jitter, so a wait of 30
-seconds is exactly 30 seconds. `Engine::open_with` takes these seams: the
-transport, the runtime, the jitter and the log level.
+seconds is exactly 30 seconds. `sync.rs` gives the engine a wall clock that
+follows tokio's, so a test can move it on as a sleep does, or set it back.
+`Engine::open_with` takes these seams: the transport, the runtime, the
+jitter, the wall clock and the log level.
 
 ## Bodies
 

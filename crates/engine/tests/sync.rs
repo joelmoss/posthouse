@@ -37,7 +37,11 @@ struct Recorder {
     events: Mutex<Option<Events>>,
     /// How many more saves fail, as they do while the Keychain is locked.
     saves_fail: AtomicUsize,
+    /// Runs as each status is heard, inside the engine's call.
+    on_status: Mutex<Option<OnStatus>>,
 }
+
+type OnStatus = Box<dyn Fn(&SyncStatus) + Send>;
 
 impl Recorder {
     fn hear(&self, heard: Heard) {
@@ -76,6 +80,9 @@ impl Observer for Recorder {
         self.hear(Heard::Views(views));
     }
     fn status(&self, status: SyncStatus) {
+        if let Some(on_status) = &*self.on_status.lock().unwrap() {
+            on_status(&status);
+        }
         self.hear(Heard::Status(status));
     }
     fn signed_out(&self, reason: SignedOutReason) {
@@ -114,17 +121,24 @@ impl Logger for Recorder {
 
 struct Harness {
     server: FakeServer,
-    engine: Engine,
+    engine: Arc<Engine>,
     recorder: Arc<Recorder>,
     dir: TempDir,
     /// How far the wall clock has run ahead of tokio's, as in a sleep.
     slept: Arc<Mutex<Duration>>,
+    /// How far the wall clock has been set back, as by NTP.
+    set_back: Arc<Mutex<Duration>>,
 }
 
 impl Harness {
     /// The Mac sleeps for `long`: the wall clock moves on, tokio's doesn't.
     fn sleep_through(&self, long: Duration) {
         *self.slept.lock().unwrap() += long;
+    }
+
+    /// The wall clock is corrected backwards by `by`.
+    fn set_clock_back(&self, by: Duration) {
+        *self.set_back.lock().unwrap() += by;
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -180,10 +194,11 @@ fn harness_logging(server: FakeServer, log_level: LogLevel) -> Harness {
     };
     // The wall clock follows tokio's paused clock, plus any sleep.
     let slept = Arc::new(Mutex::new(Duration::ZERO));
+    let set_back = Arc::new(Mutex::new(Duration::ZERO));
     let (wall, tokio_start) = (SystemTime::now(), tokio::time::Instant::now());
     let clock = {
-        let slept = Arc::clone(&slept);
-        move || wall + tokio_start.elapsed() + *slept.lock().unwrap()
+        let (slept, set_back) = (Arc::clone(&slept), Arc::clone(&set_back));
+        move || wall + tokio_start.elapsed() + *slept.lock().unwrap() - *set_back.lock().unwrap()
     };
     let seams = Seams {
         transport: Arc::new(server.clone()),
@@ -203,10 +218,11 @@ fn harness_logging(server: FakeServer, log_level: LogLevel) -> Harness {
     .unwrap();
     Harness {
         server,
-        engine,
+        engine: Arc::new(engine),
         recorder,
         dir,
         slept,
+        set_back,
     }
 }
 
@@ -599,6 +615,67 @@ async fn waking_before_its_retry_time_retries_at_that_time_not_later() {
         panic!("{changes:?}")
     };
     assert_eq!(retried.at - failed.at, Duration::from_secs(240));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_just_before_the_wait_begins_is_not_lost() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    // The Mac sleeps and wakes after the engine sets its retry time, but
+    // before it starts waiting: inside its call to say it is offline.
+    let engine = Arc::downgrade(&h.engine);
+    let slept = Arc::clone(&h.slept);
+    *h.recorder.on_status.lock().unwrap() = Some(Box::new(move |status| {
+        if matches!(status, SyncStatus::Offline { .. }) {
+            *slept.lock().unwrap() += Duration::from_secs(60 * 60);
+            if let Some(engine) = engine.upgrade() {
+                engine.woke();
+            }
+        }
+    }));
+    h.server
+        .fail_next(to("/changes"), Ok(problem(503, "unavailable", Some(300))));
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    let changes = h.server.requests_to("/changes");
+    let [.., failed, retried] = changes.as_slice() else {
+        panic!("{changes:?}")
+    };
+    assert!(retried.at - failed.at < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_set_back_on_waking_never_makes_the_wait_longer() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server
+        .fail_next(to("/changes"), Ok(problem(503, "unavailable", Some(300))));
+    h.engine.sync_now();
+    h.recorder
+        .wait_for(|heard| {
+            heard
+                .iter()
+                .any(|h| matches!(h, Heard::Status(SyncStatus::Offline { .. })))
+        })
+        .await;
+    h.set_clock_back(Duration::from_secs(2 * 60 * 60));
+    h.engine.woke();
+    h.recorder.idle(2).await;
+
+    let changes = h.server.requests_to("/changes");
+    let [.., failed, retried] = changes.as_slice() else {
+        panic!("{changes:?}")
+    };
+    assert_eq!(retried.at - failed.at, Duration::from_secs(300));
 }
 
 #[tokio::test(start_paused = true)]

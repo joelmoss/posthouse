@@ -1,4 +1,6 @@
+#if canImport(AppKit)
 import AppKit
+#endif
 import Foundation
 import Testing
 
@@ -129,6 +131,7 @@ import PosthouseTestSupport
     #expect(reports.entries.count == 1)
 }
 
+#if canImport(AppKit)
 @MainActor
 @Test func whenTheMacWakesTheEngineIsTold() throws {
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
@@ -141,3 +144,4 @@ import PosthouseTestSupport
 
     #expect(engines.opened?.engine.wokeCalls == 1)
 }
+#endif
