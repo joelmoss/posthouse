@@ -53,9 +53,9 @@ public final class ThreadList {
 
     /// Selects the Thread at `index`, or nothing.
     public func select(index: Int?) {
-        let row = index.flatMap { row(at: $0) }
-        selectedIndex = row == nil ? nil : index
-        selectedThreadID = row?.threadId
+        let selected = index.flatMap { self.row(at: $0) }
+        selectedIndex = selected == nil ? nil : index
+        selectedThreadID = selected?.threadId
     }
 
     /// Where the Thread is in the View, or nil once it has left it.
