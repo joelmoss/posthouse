@@ -67,3 +67,6 @@ jobs:
           -destination 'platform=macOS'
           CODE_SIGNING_ALLOWED=NO
         working-directory: apple
+        # xcodebuild hands TEST_RUNNER_ variables to the tests, as CI.
+        env:
+          TEST_RUNNER_CI: "true"
