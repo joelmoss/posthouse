@@ -9,10 +9,12 @@ import Testing
 //
 // Text draws a little differently from one macOS to the next, so the
 // snapshots are compared only on the macOS they were recorded on: this Mac,
-// or a Tart guest (bin/test-mac-vm). CI's older macOS skips them.
+// or a Tart guest (bin/test-mac-vm). CI's older macOS skips them; anywhere
+// else, a different macOS fails, so an upgrade can't quietly stop them.
 
 /// The macOS the snapshots were recorded on.
 private let snapshotMacOS = 27
+private let macOS = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
 
 /// Where the snapshots are: beside this file, or where
 /// `POSTHOUSE_SNAPSHOTS` says, as in a Tart guest, which has no copy of
@@ -30,11 +32,20 @@ private func snapshotDirectory(filePath: String = #filePath) -> String {
 
 @MainActor
 @Test(
-    .enabled(
-        if: ProcessInfo.processInfo.operatingSystemVersion.majorVersion == snapshotMacOS,
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
         "the snapshots were recorded on macOS \(snapshotMacOS)"),
     arguments: [NSAppearance.Name.aqua, .darkAqua])
 func aRowLooksRightInEachState(appearance: NSAppearance.Name) {
+    guard macOS == snapshotMacOS else {
+        Issue.record(
+            """
+            The snapshots were recorded on macOS \(snapshotMacOS), and this is macOS \(macOS). \
+            Run them with bin/test-mac-vm, or record them afresh on this macOS with \
+            bin/test-mac-vm --record (with VM_BASE on this macOS) and set snapshotMacOS.
+            """)
+        return
+    }
     _ = NSApplication.shared
     let rows: [(ThreadRowText, selected: Bool)] = [
         (text(unread: true, count: 3), false),
