@@ -503,6 +503,40 @@ async fn after_waking_a_socket_the_server_dropped_reconnects_within_seconds() {
     assert_eq!(h.server.live_opened()[1].0 - woke, Duration::from_secs(11));
 }
 
+#[tokio::test(start_paused = true)]
+async fn after_waking_only_the_answer_to_the_ping_proves_the_socket() {
+    let h = started(FakeServer::new()).await;
+    // The server's last ping before it dropped the socket, still unread.
+    h.server.say_live(LiveEvent::Heard);
+    h.server.drop_live_silently();
+
+    h.clock.sleep_through(Duration::from_secs(60 * 60));
+    let woke = Instant::now();
+    h.engine.woke();
+    h.server.live_opens(2).await;
+
+    assert_eq!(h.server.live_opened()[1].0 - woke, Duration::from_secs(11));
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_waking_a_close_waiting_to_be_read_is_still_acted_on() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = started(server).await;
+    h.server.expire_access_tokens();
+    // The server closed for the expired token while the Mac slept, so the
+    // ping can't be sent, but its Close waits to be read.
+    h.server.close_live(4001);
+
+    let woke = Instant::now();
+    h.engine.woke();
+    h.server.live_opens(2).await;
+
+    let opened = h.server.live_opened();
+    assert_eq!(opened[1].1, "pha_2");
+    assert_eq!(opened[1].0, woke, "no backoff");
+}
+
 // Keeping it alive
 
 #[tokio::test(start_paused = true)]

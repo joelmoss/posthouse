@@ -119,7 +119,9 @@ impl Streamed {
 pub enum LiveEvent {
     /// A text message: a Nudge.
     Text(String),
-    /// Anything else, such as a ping: the server is still there.
+    /// The answer to the engine's ping.
+    Pong,
+    /// Anything else, such as the server's ping: the server is still there.
     Heard,
     /// The server closed the socket, with this code if it gave one.
     Closed(Option<u16>),
@@ -163,7 +165,8 @@ impl LiveSocket {
 
     /// Sends a Close and waits a moment for the server's answer.
     pub async fn close(self) {
-        // Drops any read on its way first, which may hold the socket.
+        // Drops any read on its way first, which may hold the sending half
+        // while it answers the server's Close.
         drop(self.events);
         (self.close)().await;
     }
@@ -405,8 +408,9 @@ const LIVE_MESSAGE_LIMIT: usize = 64 * 1024;
 /// How long opening the live connection may take.
 const LIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long closing the live connection may take.
-const LIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long sending on the live connection may take, waiting for it
+/// included: a ping, a Close, or the answer to the server's Close.
+const LIVE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -428,10 +432,11 @@ fn events(socket: Socket) -> LiveSocket {
                     // tungstenite has queued the answering Close: send it.
                     let mut sending = answering.lock().await;
                     let flush = futures::SinkExt::flush(&mut *sending);
-                    let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, flush).await;
+                    let _ = tokio::time::timeout(LIVE_SEND_TIMEOUT, flush).await;
                     let code = frame.map(|f| u16::from(f.code));
                     return Some((LiveEvent::Closed(code), None));
                 }
+                Ok(Message::Pong(_)) => LiveEvent::Pong,
                 Ok(_) => LiveEvent::Heard,
                 Err(error) => {
                     tracing::debug!(%error, "lost the live connection");
@@ -444,11 +449,15 @@ fn events(socket: Socket) -> LiveSocket {
     let pinging = Arc::clone(&sending);
     let ping = move || -> BoxFuture<bool> {
         let sending = Arc::clone(&pinging);
-        Box::pin(async move {
+        // The wait for the sending half counts too: a read the engine
+        // stopped polling may hold it, answering the server's Close.
+        let ping = async move {
             let mut sending = sending.lock().await;
-            let ping = futures::SinkExt::send(&mut *sending, Message::Ping(Default::default()));
+            futures::SinkExt::send(&mut *sending, Message::Ping(Default::default())).await
+        };
+        Box::pin(async move {
             matches!(
-                tokio::time::timeout(LIVE_CLOSE_TIMEOUT, ping).await,
+                tokio::time::timeout(LIVE_SEND_TIMEOUT, ping).await,
                 Ok(Ok(()))
             )
         })
@@ -457,7 +466,7 @@ fn events(socket: Socket) -> LiveSocket {
         Box::pin(async move {
             let mut sending = sending.lock().await;
             let close = futures::SinkExt::close(&mut *sending);
-            let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, close).await;
+            let _ = tokio::time::timeout(LIVE_SEND_TIMEOUT, close).await;
         })
     })
 }
@@ -607,6 +616,7 @@ mod tests {
 
         assert!(matches!(read(&mut server).await, Some(Message::Close(_))));
     }
+
     #[tokio::test]
     async fn a_ping_while_a_read_waits_brings_back_the_servers_pong() {
         let (transport, server) = loopback().await;
@@ -622,6 +632,6 @@ mod tests {
         // tungstenite sends the pong it queued as it reads.
         futures::SinkExt::flush(&mut server).await.unwrap();
         let heard = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
-        assert_eq!(heard.ok().flatten(), Some(LiveEvent::Heard));
+        assert_eq!(heard.ok().flatten(), Some(LiveEvent::Pong));
     }
 }

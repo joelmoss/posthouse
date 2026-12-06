@@ -619,9 +619,12 @@ The User's Workspaces, Mailboxes or settings changed. The app fetches
   disconnected doesn't matter. A reconnect that fails backs off as in
   [section 10](#10-errors-and-busy-servers).
 - **Keeping it alive:** the server sends a WebSocket ping every 30 seconds. An
-  app that hears nothing for 75 seconds reconnects.
-- The app sends nothing on the socket but WebSocket control frames: pongs, and a
-  Close when it disconnects.
+  app that hears nothing for 75 seconds reconnects. After the device wakes
+  from sleep, the app pings the server, and reconnects if no pong comes
+  within 10 seconds: the server may have dropped the socket while the device
+  slept, and those 75 seconds count only time awake.
+- The app sends nothing on the socket but WebSocket control frames: pongs, a
+  ping after waking, and a Close when it disconnects.
 
 ### Silent push
 
