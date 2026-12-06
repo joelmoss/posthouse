@@ -55,8 +55,9 @@ posthouse/
   web/                 the website's templates and assets
   apple/
     project.yml        xcodegen project definition
-    Shared/            Swift package used by both apps
+    Shared/            Swift package used by both apps, with TestSupport/'s fakes for tests
     Mac/               AppKit app
+    MacTests/          the Mac app's view tests, with their snapshots
     iOS/               iPhone app
   edge/                Postfix and Rspamd config, DNS records as code
   infra/               deployment, monitoring, alerting; local/ is the local stack
