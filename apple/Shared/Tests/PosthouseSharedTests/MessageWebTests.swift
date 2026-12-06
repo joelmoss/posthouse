@@ -122,3 +122,30 @@ import Testing
         "return document.body.innerText", contentWorld: .defaultClient)
     #expect((text as? String)?.contains("Hello") == true)
 }
+
+@MainActor
+@Test func aClickedWebLinkGoesToTheBrowserAndMailtoDoesNothing() async throws {
+    let (_, engine, _) = try aSignedInSession()
+    var opened: [URL] = []
+    let view = MessageWebView(messageID: UUID(), engine: engine, openURL: { opened.append($0) })
+    view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
+    var measured = false
+    view.onHeightChange = { _ in measured = true }
+    view.show(
+        """
+        <!DOCTYPE html><html><body>\
+        <a id="web" href="https://example.org/report" target="_blank">report</a>\
+        <a id="mail" href="mailto:ada@example.org">Ada</a></body></html>
+        """)
+    await waitUntil(seconds: 10) { measured }
+
+    for id in ["mail", "web"] {
+        _ = try await view.callAsyncJavaScript(
+            "document.getElementById('\(id)').click()", contentWorld: .defaultClient)
+    }
+    await waitUntil(seconds: 5) { !opened.isEmpty }
+    try await Task.sleep(for: .milliseconds(200))
+
+    #expect(opened == [URL(string: "https://example.org/report")!])
+    #expect(view.url?.absoluteString == "about:blank")
+}

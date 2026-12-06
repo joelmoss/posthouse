@@ -78,7 +78,8 @@ public final class Reader {
     /// Shows a Thread, with its newest Message open. The Thread already
     /// shown stays as it is, with the Messages opened and images loaded.
     public func open(mailboxID: Uuid, threadID: Uuid) {
-        if let shown, shown == (mailboxID, threadID) { return }
+        // A read that came back empty, as a busy store's can, reads again.
+        if let shown, shown == (mailboxID, threadID), !messages.isEmpty { return }
         shown = (mailboxID, threadID)
         primaryAddress = readPrimaryAddress(of: mailboxID)
         open = []
