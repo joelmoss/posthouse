@@ -1,27 +1,31 @@
 import AppKit
 import PosthouseShared
-import SwiftUI
 
 /// The signed-in window: the sidebar, the Thread list and the reader, in an
 /// `NSSplitViewController` whose pane sizes and collapsed sidebar are
 /// remembered.
 @MainActor
 final class MainWindowController: NSWindowController, NSToolbarDelegate {
+    let sidebarController: SidebarViewController
+    let listController: ThreadListViewController
+
     init(session: Session) {
         let split = NSSplitViewController()
         split.splitView.isVertical = true
         split.splitView.dividerStyle = .thin
         split.splitView.autosaveName = "Main"
 
-        let sidebar = NSSplitViewItem(
-            sidebarWithViewController: SidebarViewController(session: session))
+        // One list, shown by the Thread list and picked from the sidebar.
+        let threadList = ThreadList(session: session)
+        sidebarController = SidebarViewController(session: session, list: threadList)
+        listController = ThreadListViewController(list: threadList)
+        let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarController)
         sidebar.minimumThickness = 180
         sidebar.maximumThickness = 320
         sidebar.canCollapse = true
 
         // The reader (#73) fills the last pane.
-        let list = NSSplitViewItem(
-            contentListWithViewController: ThreadListViewController(session: session))
+        let list = NSSplitViewItem(contentListWithViewController: listController)
         list.minimumThickness = 280
         let reader = NSSplitViewItem(
             viewController: EmptyPaneViewController(text: "No Thread Selected"))
@@ -47,6 +51,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
         window.center()
         window.setFrameAutosaveName("Main")
+
+        // Tab moves between the sidebar and the Thread list; the reader
+        // (#73) joins the loop when it has something to focus.
+        _ = sidebarController.view
+        _ = listController.view
+        window.autorecalculatesKeyViewLoop = false
+        sidebarController.outlineView.nextKeyView = listController.tableView
+        listController.tableView.nextKeyView = sidebarController.outlineView
     }
 
     @available(*, unavailable)
@@ -69,83 +81,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
         nil
-    }
-}
-
-/// The sidebar: each Mailbox with its Labels (#72) above, and the sync
-/// status at its foot.
-@MainActor
-final class SidebarViewController: NSViewController {
-    private let session: Session
-
-    init(session: Session) {
-        self.session = session
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("not from a nib")
-    }
-
-    override func loadView() {
-        let view = NSView()
-        let footer = NSHostingView(rootView: SyncStatusFooter(session: session))
-        footer.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(footer)
-        NSLayoutConstraint.activate([
-            footer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            footer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            footer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
-        self.view = view
-    }
-}
-
-/// One quiet line saying what syncing is doing. Never an alert.
-struct SyncStatusFooter: View {
-    let session: Session
-
-    var body: some View {
-        HStack(spacing: 6) {
-            icon
-                .frame(width: 14, height: 14)
-            Text(session.status.label())
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer(minLength: 0)
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .help(help)
-        .accessibilityElement(children: .combine)
-        .animation(.default, value: session.status)
-    }
-
-    @ViewBuilder private var icon: some View {
-        switch session.status {
-        case .idle:
-            Image(systemName: "checkmark.circle")
-        case .syncing:
-            ProgressView().controlSize(.mini)
-        case .offline:
-            Image(systemName: "wifi.slash")
-        case .upgradeRequired:
-            Image(systemName: "arrow.down.circle")
-        case .failing:
-            Image(systemName: "exclamationmark.triangle")
-        }
-    }
-
-    private var help: String {
-        switch session.status {
-        case .upgradeRequired:
-            "This version of Posthouse is too old for the server."
-        default:
-            ""
-        }
     }
 }
 

@@ -59,6 +59,8 @@ targets:
         excludes: ["__Snapshots__/**"]
       - Mac/ThreadRowView.swift
       - Mac/ThreadListViewController.swift
+      - Mac/SidebarViewController.swift
+      - Mac/MainWindowController.swift
     dependencies:
       - package: PosthouseShared
         products: [PosthouseShared, PosthouseTestSupport]
