@@ -93,17 +93,33 @@ tart exec "$vm" mkdir -p "$guest_home/products" "$guest_home/snapshots"
 tart exec "$vm" tar -xf "$share/products.tar" -C "$guest_home/products"
 tart exec "$vm" sh -c "cp '$share'/snapshots/*.png '$guest_home/snapshots/' 2>/dev/null || true"
 
-say "running the tests"
+# Recording runs only the snapshot test, which fails as it records each
+# picture, so its status says nothing; the pictures it wrote do.
+only=()
+if [ -n "$record" ]; then
+  only=("-only-testing:PosthouseMacTests/aRowLooksRightInEachState(appearance:)")
+  say "recording the snapshots"
+else
+  say "running the tests"
+fi
 status=0
 tart exec "$vm" env TEST_RUNNER_POSTHOUSE_SNAPSHOTS="$guest_home/snapshots" \
   xcodebuild test-without-building \
   -xctestrun "$guest_home/products/$xctestrun" -destination 'platform=macOS' \
-  -resultBundlePath "$share/Tests.xcresult" || status=$?
-tart exec "$vm" sh -c "cp '$guest_home'/snapshots/*.png '$share/snapshots/'"
+  -resultBundlePath "$share/Tests.xcresult" ${only[@]+"${only[@]}"} || status=$?
+tart exec "$vm" sh -c "cp '$guest_home'/snapshots/*.png '$share/snapshots/' 2>/dev/null" || true
 
 if [ -n "$record" ]; then
-  cp "$run_dir/snapshots/"*.png "$root/apple/MacTests/__Snapshots__/ThreadRowViewTests/"
-  say "recorded the snapshots into apple/MacTests/__Snapshots__"
+  snapshots="$root/apple/MacTests/__Snapshots__/ThreadRowViewTests"
+  for name in light dark; do
+    file="aRowLooksRightInEachState-appearance.$name.png"
+    if [ ! -f "$run_dir/snapshots/$file" ]; then
+      say "the guest recorded no $file, so nothing was copied; results are in $run_dir"
+      exit 1
+    fi
+  done
+  cp "$run_dir/snapshots/"aRowLooksRightInEachState-appearance.{light,dark}.png "$snapshots/"
+  say "recorded both snapshots into apple/MacTests/__Snapshots__; look at them before committing"
   exit 0
 fi
 say "results are in $run_dir"

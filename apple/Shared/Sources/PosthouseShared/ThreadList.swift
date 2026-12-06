@@ -94,8 +94,12 @@ public final class ThreadList {
         if view != shown {
             selectedThreadID = nil
         }
-        selectedIndex = selectedThreadID.flatMap(index(of:))
-        if selectedIndex == nil { selectedThreadID = nil }
+        let index = selectedThreadID.flatMap(index(of:))
+        if index == nil { selectedThreadID = nil }
+        // Sync can write between the count and that read, leaving the
+        // Thread past the count. The change it made brings another reload,
+        // which selects it again.
+        selectedIndex = index.flatMap { $0 < count ? $0 : nil }
         onReload?()
     }
 
@@ -115,6 +119,7 @@ public final class ThreadList {
         let change = session.viewsChange
         // Changes can arrive faster than this hears them: when one was
         // missed, it may have named this View.
+        let seenBefore = seenViewsChange
         let missedOne = change.serial > seenViewsChange + 1
         let namesThisView =
             change.serial > seenViewsChange && (view.map(change.views.contains) ?? true)
@@ -124,9 +129,10 @@ public final class ThreadList {
 
         if missedOne || namesThisView {
             reload()
-        } else if statusChanged {
+        } else if statusChanged || change.serial > seenBefore {
             // A first sync can end, or a Mailbox arrive, without changing
-            // any View, so each status looks again.
+            // any View, so each status looks again. A change to another View
+            // may be to a new Inbox, which replaced this one.
             let before = (view, primaryAddress, isGettingMail)
             resolve()
             if (view, primaryAddress, isGettingMail) != before { reload() }
@@ -150,19 +156,25 @@ public final class ThreadList {
         if let mailbox {
             isGettingMail = engineRead { try $0.firstSyncDone(mailboxId: mailbox.id) } != true
         } else {
-            // A pass that ends with no Mailbox means there is none to get.
-            isGettingMail = session.status != .idle
+            // A pass that ends with no Mailbox means there is none to get,
+            // and one the engine can't finish won't bring one.
+            switch session.status {
+            case .syncing, .offline: isGettingMail = true
+            case .idle, .upgradeRequired, .failing: isGettingMail = false
+            }
         }
     }
 
     /// Reads the page and keeps it, dropping far pages once there are many.
     private func load(_ page: Int) -> [Row] {
         guard let view else { return [] }
-        let rows =
-            engineRead {
+        // A page that failed to read isn't kept, so it is read again.
+        guard
+            let rows = engineRead({
                 try $0.rows(
                     view: view, offset: UInt32(page * pageSize), limit: UInt32(pageSize))
-            } ?? []
+            })
+        else { return [] }
         if pages.count >= maxPages {
             pages = pages.filter { abs($0.key - page) <= 2 }
         }

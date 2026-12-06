@@ -111,3 +111,71 @@ import PosthouseTestSupport
     await waitUntil { list.count == 2 }
     #expect(reloads == 1)
 }
+
+@MainActor
+@Test func aSelectionThatMovesPastTheCountWaitsForTheNextReload() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let rows = [aRow(), aRow()]
+    engine.inboxRows = rows
+    let list = ThreadList(session: session)
+    list.select(index: 1)
+
+    // Mail arrives between the count and finding the selected Thread.
+    engine.afterRowCount = {
+        engine.afterRowCount = {}
+        engine.inboxRows.insert(aRow(), at: 0)
+    }
+    list.reload()
+
+    #expect(list.count == 2)
+    #expect(list.selectedIndex == nil)
+    #expect(list.selectedThreadID == rows[1].threadId)
+
+    list.reload()
+    #expect(list.selectedIndex == 2)
+}
+
+@MainActor
+@Test func aPageThatFailsToReadIsReadAgain() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let row = aRow()
+    engine.inboxRows = [row]
+    let list = ThreadList(session: session)
+
+    engine.failNextRows = true
+    #expect(list.row(at: 0) == nil)
+    #expect(list.row(at: 0)?.threadId == row.threadId)
+}
+
+@MainActor
+@Test func aViewsChangeNamingANewInboxIsFollowed() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    engine.inboxRows = [aRow()]
+    let list = ThreadList(session: session)
+
+    engine.inboxLabel = MailLabel(id: UUID(), version: 2, name: "Inbox", role: .inbox)
+    events.yield(.viewsChanged([engine.inbox]))
+
+    await waitUntil { list.view == engine.inbox }
+    #expect(list.count == 1)
+}
+
+@MainActor
+@Test(arguments: [
+    (SyncStatus.syncing, true),
+    (.offline(retryAt: .now), true),
+    (.upgradeRequired, false),
+    (.failing(reason: "the store is broken"), false),
+])
+func withNoMailboxTheListGetsMailOnlyWhileItCan(status: SyncStatus, gettingMail: Bool)
+    async throws
+{
+    let (session, engine, events) = try aSignedInSession()
+    engine.hasMailbox = false
+    let list = ThreadList(session: session)
+
+    events.yield(.status(status))
+    await waitUntil { session.status == status }
+    await waitUntil { list.isGettingMail == gettingMail }
+    #expect(list.isGettingMail == gettingMail)
+}

@@ -76,6 +76,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var inbox: MailView { MailView(mailboxId: mailbox.id, labelId: inboxLabel.id) }
     public var firstSyncDone = true
     public var inboxRows: [Row] = []
+    /// The next page read throws, as a busy store's can.
+    public var failNextRows = false
+    /// Runs just after the row count is read, as sync can write then.
+    public var afterRowCount: () -> Void = {}
 
     public override func mailboxes() throws -> [Mailbox] {
         hasMailbox ? [mailbox] : []
@@ -90,7 +94,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func rowCount(view: MailView) throws -> UInt32 {
-        view == inbox ? UInt32(inboxRows.count) : 0
+        defer { afterRowCount() }
+        return view == inbox ? UInt32(inboxRows.count) : 0
     }
 
     public override func threadIndex(view: MailView, threadId: Uuid) throws -> UInt32? {
@@ -99,6 +104,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func rows(view: MailView, offset: UInt32, limit: UInt32) throws -> [Row] {
+        if failNextRows {
+            failNextRows = false
+            throw EngineError.Bug(reason: "the store is busy")
+        }
         guard view == inbox else { return [] }
         return Array(inboxRows.dropFirst(Int(offset)).prefix(Int(limit)))
     }

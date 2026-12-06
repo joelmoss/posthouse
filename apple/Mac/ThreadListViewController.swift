@@ -17,7 +17,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     private var anchor: ScrollAnchor?
     /// Selection changes made by a reload, not the person.
     private var isRestoring = false
-    private var dayObserver: (any NSObjectProtocol)?
+    private var dateObservers: [any NSObjectProtocol] = []
     private var hasAppeared = false
 
     init(session: Session) {
@@ -75,12 +75,14 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         NotificationCenter.default.addObserver(
             self, selector: #selector(scrolled(_:)), name: NSView.boundsDidChangeNotification,
             object: scrollView.contentView)
-        // "Today" moves on at midnight, so the dates are written again. The
-        // notification can come on any thread, so it is heard on the main one.
-        dayObserver = NotificationCenter.default.addObserver(
-            forName: .NSCalendarDayChanged, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dayChanged() }
+        // "Today" moves on at midnight, and the time zone can change, so the
+        // dates are written again. The notifications can come on any thread,
+        // so they are heard on the main one.
+        dateObservers = [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange].map {
+            NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated { self?.datesChanged() }
+            }
         }
 
         list.onReload = { [weak self] in self?.listReloaded() }
@@ -88,7 +90,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     }
 
     isolated deinit {
-        if let dayObserver { NotificationCenter.default.removeObserver(dayObserver) }
+        dateObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
     /// The list takes the keyboard when the window first shows, so `j`, `k`
@@ -116,9 +118,14 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         // The Threads in view move together by the rows added or removed
         // above them, so the list scrolls by as much and they hold still.
         if let anchor, let shift = list.shift(of: anchor.threadIDs, from: anchor.firstIndex) {
+            // Worked out from the row height rather than asked of the table,
+            // which has no rect for a row above the first, as when the top
+            // one in view has left; and never above the top.
             let clip = scrollView.contentView
-            let y = tableView.rect(ofRow: anchor.firstIndex + shift).minY + anchor.offset
-            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+            let pitch = tableView.rowHeight + tableView.intercellSpacing.height
+            let row = CGFloat(anchor.firstIndex + shift)
+            let y = tableView.rect(ofRow: 0).minY + row * pitch + anchor.offset
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: max(y, -clip.contentInsets.top)))
             scrollView.reflectScrolledClipView(clip)
         }
         noteAnchor()
@@ -132,7 +139,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         noteAnchor()
     }
 
-    private func dayChanged() {
+    private func datesChanged() {
         let visible = tableView.rows(in: tableView.visibleRect)
         guard visible.length > 0 else { return }
         tableView.reloadData(
@@ -205,7 +212,8 @@ final class ThreadTableView: NSTableView {
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             .subtracting([.capsLock, .numericPad, .function])
-        switch (event.charactersIgnoringModifiers, modifiers.isEmpty) {
+        // Lowercased, since Caps Lock makes the j key "J".
+        switch (event.charactersIgnoringModifiers?.lowercased(), modifiers.isEmpty) {
         case ("j", true): move(by: 1)
         case ("k", true): move(by: -1)
         default: super.keyDown(with: event)
