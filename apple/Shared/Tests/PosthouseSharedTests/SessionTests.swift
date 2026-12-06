@@ -2,6 +2,7 @@ import Foundation
 import Testing
 
 @testable import PosthouseShared
+import PosthouseTestSupport
 
 // The app's wiring to the engine: one test per point where `Session` uses
 // it. The engine is a fake, and the Keychain is the real `TokenKeychain`

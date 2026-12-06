@@ -2,6 +2,7 @@ import Foundation
 import Testing
 
 @testable import PosthouseShared
+import PosthouseTestSupport
 
 @MainActor
 @Test func theSelectionFollowsItsThreadAsNewMailMovesIt() throws {
@@ -109,17 +110,4 @@ import Testing
 
     await waitUntil { list.count == 2 }
     #expect(reloads == 1)
-}
-
-@MainActor
-private func aSignedInSession() throws -> (
-    Session, FakeEngine, AsyncStream<EngineEvent>.Continuation
-) {
-    let engines = FakeEngines()
-    let session = aSession(
-        keychain: TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems()),
-        engines: engines)
-    try session.signIn(with: aPair())
-    let opened = try #require(engines.opened)
-    return (session, opened.engine, opened.events)
 }

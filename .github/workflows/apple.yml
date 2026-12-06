@@ -57,3 +57,12 @@ jobs:
           -destination 'platform=macOS'
           CODE_SIGNING_ALLOWED=NO
         working-directory: apple
+      # The Mac app's view tests: a bundle with no host app, so nothing is
+      # signed or launched.
+      - run: >-
+          xcodebuild test
+          -project Posthouse.xcodeproj -scheme Posthouse
+          -only-testing:PosthouseMacTests
+          -destination 'platform=macOS'
+          CODE_SIGNING_ALLOWED=NO
+        working-directory: apple
