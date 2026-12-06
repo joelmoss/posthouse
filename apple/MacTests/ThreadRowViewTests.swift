@@ -6,9 +6,34 @@ import Testing
 // Snapshots of a Thread list row in each of its states, in light and dark
 // mode. A difference shows in the failure's image; after a change meant to
 // alter the look, delete the snapshot and run again to record the new one.
+//
+// Text draws a little differently from one macOS to the next, so the
+// snapshots are compared only on the macOS they were recorded on: this Mac,
+// or a Tart guest (bin/test-mac-vm). CI's older macOS skips them.
+
+/// The macOS the snapshots were recorded on.
+private let snapshotMacOS = 27
+
+/// Where the snapshots are: beside this file, or where
+/// `POSTHOUSE_SNAPSHOTS` says, as in a Tart guest, which has no copy of
+/// this Mac's folders.
+private func snapshotDirectory(filePath: String = #filePath) -> String {
+    if let directory = ProcessInfo.processInfo.environment["POSTHOUSE_SNAPSHOTS"] {
+        return directory
+    }
+    let file = URL(fileURLWithPath: filePath)
+    return file.deletingLastPathComponent()
+        .appending(path: "__Snapshots__")
+        .appending(path: file.deletingPathExtension().lastPathComponent)
+        .path
+}
 
 @MainActor
-@Test(arguments: [NSAppearance.Name.aqua, .darkAqua])
+@Test(
+    .enabled(
+        if: ProcessInfo.processInfo.operatingSystemVersion.majorVersion == snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
 func aRowLooksRightInEachState(appearance: NSAppearance.Name) {
     _ = NSApplication.shared
     let rows: [(ThreadRowText, selected: Bool)] = [
@@ -26,9 +51,12 @@ func aRowLooksRightInEachState(appearance: NSAppearance.Name) {
     let view = Stack(rows: rows)
     view.appearance = NSAppearance(named: appearance)
 
-    assertSnapshot(
+    let failure = verifySnapshot(
         of: view, as: .image(precision: 0.99, perceptualPrecision: 0.98),
-        named: appearance == .aqua ? "light" : "dark")
+        named: appearance == .aqua ? "light" : "dark",
+        snapshotDirectory: snapshotDirectory(),
+        testName: "aRowLooksRightInEachState-appearance")
+    if let failure { Issue.record(Comment(rawValue: failure)) }
 }
 
 // 14:02 in London on Saturday 5 December 2026.
