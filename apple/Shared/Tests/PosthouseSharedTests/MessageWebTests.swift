@@ -95,7 +95,7 @@ import Testing
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src posthouse-part: data:; style-src 'unsafe-inline'">\
         </head><body><img src="posthouse-part://\(message.uuidString.lowercased())/2" width="2" height="300"></body></html>
         """)
-    await waitUntil(seconds: 10) { !heights.isEmpty }
+    await waitUntil { !heights.isEmpty }
 
     let width = try await view.callAsyncJavaScript(
         "return document.images[0].naturalWidth", contentWorld: .defaultClient)
@@ -112,7 +112,7 @@ import Testing
     var measured = false
     view.onHeightChange = { _ in measured = true }
     view.show("<!DOCTYPE html><html><body><p>Hello</p></body></html>")
-    await waitUntil(seconds: 10) { measured }
+    await waitUntil { measured }
 
     view.load(URLRequest(url: URL(string: "https://example.org/")!))
     try await Task.sleep(for: .milliseconds(300))
@@ -137,13 +137,13 @@ import Testing
         <a id="web" href="https://example.org/report" target="_blank">report</a>\
         <a id="mail" href="mailto:ada@example.org">Ada</a></body></html>
         """)
-    await waitUntil(seconds: 10) { measured }
+    await waitUntil { measured }
 
     for id in ["mail", "web"] {
         _ = try await view.callAsyncJavaScript(
             "document.getElementById('\(id)').click()", contentWorld: .defaultClient)
     }
-    await waitUntil(seconds: 5) { !opened.isEmpty }
+    await waitUntil { !opened.isEmpty }
     try await Task.sleep(for: .milliseconds(200))
 
     #expect(opened == [URL(string: "https://example.org/report")!])

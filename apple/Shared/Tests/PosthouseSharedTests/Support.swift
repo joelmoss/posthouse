@@ -7,9 +7,11 @@ import Testing
 // MARK: - Fakes
 
 /// Lets the session's event loop run until `condition` holds, or fails
-/// the test after `seconds`.
+/// the test after `seconds`. The limit is long: tests run in parallel, and a
+/// web view starting on a busy CI runner can hold the main actor for over a
+/// second. A wait that succeeds returns as soon as its condition holds.
 @MainActor
-func waitUntil(seconds: Int = 1, _ condition: () -> Bool) async {
+func waitUntil(seconds: Int = 10, _ condition: () -> Bool) async {
     let deadline = ContinuousClock.now + .seconds(seconds)
     while !condition() {
         guard ContinuousClock.now < deadline else {

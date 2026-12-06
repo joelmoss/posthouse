@@ -92,10 +92,11 @@ private func key(_ characters: String, code: UInt16) throws -> NSEvent {
             isARepeat: false, keyCode: code))
 }
 
-/// Lets the main actor run until `condition` holds, or fails after a second.
+/// Lets the main actor run until `condition` holds, or fails after ten
+/// seconds: a web view starting on a busy CI runner can be slow.
 @MainActor
 private func until(_ condition: () -> Bool) async throws {
-    for _ in 0..<100 where !condition() {
+    for _ in 0..<1000 where !condition() {
         try await Task.sleep(for: .milliseconds(10))
     }
     #expect(condition())
