@@ -358,14 +358,46 @@ payment, the iPhone app, search, import, actions such as archive and labels.
    at the next retry.
 10. **Production.** The new server set up by Ansible, the first deploy, database
     archiving and alerts in place (see
-    [Servers and running it](#servers-and-running-it)). Postgres is created with
-    its `builtin` locale (`C.UTF-8`), as locally, so operating system upgrades
-    can't change how text sorts under the indexes. The database roles follow
+    [Servers and running it](#servers-and-running-it), which has the details
+    decided on 2026-12-06). Postgres is created with its `builtin` locale
+    (`C.UTF-8`), as locally, so operating system upgrades can't change how
+    text sorts under the indexes. The database roles follow
     step 5: the deploy migrates as an admin role, since the audit migration
     creates roles and hands the audit table to `posthouse_audit_prune`; the
     server signs in as a member of `posthouse_server`, with the rights it
     needs on every other table; and `posthouse_audit_prune` gets a login,
-    whose address the server reads from `POSTHOUSE_AUDIT_DATABASE_URL`.
+    whose address the server reads from `POSTHOUSE_AUDIT_DATABASE_URL`. Each
+    role signs in over Postgres's local socket as a matching Linux user
+    (peer authentication), so there are no database passwords, and Postgres
+    doesn't listen on the network.
+
+    The server is built once, on its permanent IPs, so step 10 starts with
+    the first three steps of the
+    [sending track](#parallel-track-sending-setup-and-warm-up): reserve the
+    IPs, check the IPv4 against the blocklists, and set DNS and reverse DNS
+    for `mx1.posthousemail.net`. Port 25 is taken as open, and an outbound
+    test confirms it once the server is up.
+
+    The work, one issue and PR each, in order. The first six are built and
+    tried on a throwaway server; their issues are public and never carry
+    real addresses, bucket names or secrets.
+
+    1. **Ansible base:** the admin user, SSH, the firewall, swap, log limits
+       and automatic security updates; Secret Manager's audit logs turned on.
+    2. **Database:** Postgres 18, peer authentication, the three roles, and
+       pgBackRest's backups.
+    3. **Backend and `bin/deploy`:** the systemd service, Caddy, and
+       rollback.
+    4. **Mail edge:** Postfix and Rspamd on top of `edge/`, with Caddy's
+       certificate for `mx1.posthousemail.net`.
+    5. **Monitoring:** the watch script and its check-ins, Sentry's monitors,
+       and the port 25 check.
+    6. **DNS as code:** DNSControl in `infra/dns/`.
+    7. **The first deploy and M1's checks:** build the server, sign up the
+       test domain, the mail and network checks below, and last, with real
+       mail on the server, the rebuild from Ansible and a restore. Its issue
+       lives in the private `posthouse-ops` repository, since it works
+       through real servers and credentials.
 
 **Done when**
 
@@ -413,8 +445,13 @@ weeks of clean history.
 
 ## Servers and running it
 
-M1 runs on one new Hetzner Cloud server, about 4 vCPUs and 8 GB of RAM, built
-from a blank Debian install by Ansible. Before beta it splits in two: the mail
+M1 runs on one Hetzner Cloud CX23 (x86, 2 vCPUs, 4 GB of RAM, 40 GB of disk)
+in Nuremberg, built from a blank Debian 13 install by Ansible. The plan was
+about 4 vCPUs and 8 GB, but that size wasn't available in Nuremberg or
+Falkenstein, and M1's load fits the smaller one; it is resized up, CPU and
+RAM only, when the watch script or Sentry shows pressure. Its IPv4 and IPv6
+are Primary IPs, kept when the server is deleted, so a rebuild or a move
+keeps the sending reputation. Before beta it splits in two: the mail
 edge stays on cloud servers for good, because their reserved IPs carry the
 sending reputation and can't move to dedicated hardware; the backend can move
 anywhere, because it has no public mail IPs.
@@ -423,28 +460,53 @@ anywhere, because it has no public mail IPs.
 | --- | --- | --- |
 | Mail edge: Postfix, Rspamd, sending IPs | On the one cloud server | Its own cloud server, plus a second one at Vultr for a second MX and more sending IPs |
 | Backend: API, website, workers, Postgres | On the same server | Its own server, cloud or dedicated depending on volume, linked to the edge over a private network |
-| Messages and attachments | Hetzner Object Storage | The same, also written to a second location |
+| Messages and attachments | Hetzner Object Storage, in Nuremberg | The same, also written to a second location |
 
 **How it's run**
 
 - **Ansible, one role per job.** Edge, backend, database and monitoring are
   separate roles from day one, so splitting them later means pointing a role
   at a new server, not rewriting it. The Rust services are single binaries run
-  by systemd.
-- **Deploys.** A command builds the binaries, copies them over and restarts
-  each service in turn. Database changes run as migrations before the new code
-  starts.
+  by systemd. The roles live in `infra/ansible/` in this repository, beside
+  the code they run; the inventory and the private variables live in
+  `posthouse-ops`.
+- **The server's base.** SSH by key only, with no root login, through one
+  admin user. Hetzner's firewall lets in 25, 80 and 443 from anywhere and SSH
+  only from the admin allowlist. A 2 GB swap file absorbs memory spikes, and
+  the system log is capped at 1 GB.
+- **Deploys.** `bin/deploy` builds `posthouse-server` for Linux on Joel's Mac
+  with `cargo zigbuild`, copies it beside the running binary, runs
+  `posthouse-server migrate` as the admin role, then restarts the service and
+  checks `/health`. The previous binary stays, so `bin/deploy --rollback`
+  switches back. Migrations only go forward, so a migration must never break
+  the binary before it. Ansible sets up the server; `bin/deploy` ships code.
+- **HTTPS and DNS.** Caddy gets and renews Let's Encrypt certificates for
+  `posthouse.email` and `mx1.posthousemail.net`, and Postfix reloads when
+  `mx1`'s is renewed. Cloudflare serves DNS only. The records for
+  `posthouse.email` and `posthousemail.net` are kept as code with DNSControl
+  in `infra/dns/`, which leaves alone the DKIM records the server publishes.
+  The server's Cloudflare token can edit only `posthousemail.net`'s DNS.
+- **Rspamd** runs without Redis in M1, as it does locally: its rules,
+  blocklists and DMARC checks work without it. Redis comes with M2, for
+  sending's rate limits.
 - **Secrets and private config.** Neither is ever in this repository
   ([ADR 0005](adr/0005-secrets-and-private-config.md)). Secrets (keys,
-  passwords, API tokens) live in Google Secret Manager; Ansible reads them on
-  Joel's Mac at deploy time and installs them on the server as root-only
-  files, so no cloud credential sits on a server. Private config (spam
+  passwords, API tokens) live in Google Secret Manager, in a project of
+  their own with its data access audit logs on, so every read is logged;
+  Ansible reads them on Joel's Mac at deploy time and installs them on the
+  server as root-only files, so no cloud credential sits on a server. Private config (spam
   thresholds, Rspamd rules, abuse limits, the inventory) lives in a private
   `posthouse-ops` repository.
-- **Backups.** Postgres streams its change log (WAL) to object storage in a
-  second location continuously, plus a full backup every night, so a lost
-  server costs at most a few minutes of changes. Messages are already in
-  object storage.
+- **Backups.** pgBackRest streams Postgres's change log (WAL) to object
+  storage in Helsinki continuously, plus an encrypted full backup every
+  night, keeping 14 days, so a lost server costs at most a few minutes of
+  changes. The backup bucket is in a separate Hetzner project, with its own
+  key and a 14-day object lock, so a break-in on the server can't delete the
+  backups. Messages are already in object storage. WAL-G is the fallback if
+  pgBackRest stalls again: it was archived in April 2026 and revived in May
+  with several sponsors. The master key and pgBackRest's passphrase are also
+  kept outside Google: without the first, stored mail can't be read, and
+  without the second, the backups can't.
 - **Restore drills.** Once a month, rebuild a throwaway server from Ansible and
   restore the latest backup into it. A backup that has never been restored
   doesn't count.
@@ -452,7 +514,8 @@ anywhere, because it has no public mail IPs.
   Mac app, checks that the website and API are up from outside, and expects
   regular check-ins from a script on the server that watches the mail queue
   length, disk space and the age of the last backup; a missed check-in raises
-  an alert. A separate outside check watches port 25, which Sentry can't.
+  an alert. A separate outside check, UptimeRobot's free port check, watches
+  port 25, which Sentry can't.
   - **Plan.** Sentry's free Developer plan, in the existing organization (US
     region), until beta: one user, 5,000 errors a month, 30 days of history,
     one uptime monitor and one cron monitor, and nothing is ever billed. Only
@@ -462,10 +525,11 @@ anywhere, because it has no public mail IPs.
     run in one server process, so it covers both.
   - **Check-ins.** The watch script checks in every 5 minutes, and Sentry
     alerts after one missed check-in. The script skips its check-in when the
-    mail queue is too long, the disk too full or the last backup too old,
-    and also when the server's heartbeats are stale: each job worker records
-    one every minute, and the hourly clean-up one each run, in a
-    `heartbeats` table. The job queue's must be under 7 minutes old, the
+    mail queue holds more than 50 messages, the disk is more than 80% full,
+    the last full backup is more than 26 hours old or the change log's copy
+    is more than 15 minutes behind, and also when the server's heartbeats
+    are stale: each job worker records one every minute, and the hourly
+    clean-up one each run, in a `heartbeats` table. The job queue's must be under 7 minutes old, the
     clean-up's under 2 hours. A worker beats only between jobs, and a job
     may run for 5 minutes, so 7 minutes allows for that job, the minute
     between beats, and a margin.
@@ -491,7 +555,9 @@ anywhere, because it has no public mail IPs.
     production secrets, and the project's settings and monitors are set up
     by hand, at step 10.
 - **Updates.** Security updates install automatically; anything bigger goes
-  through Ansible and a deploy.
+  through Ansible and a deploy. The server never reboots on its own: when an
+  update needs one, the watch script tells Sentry, as a warning rather than an
+  alert, and Joel reboots at a quiet moment.
 
 ## Milestone 2: send from the Mac
 
