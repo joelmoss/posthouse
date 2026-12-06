@@ -155,9 +155,12 @@ public enum ErrorReports {
                 return copy
             }
         for exception in event.exceptions ?? [] {
+            // Fails closed: unless an exception is known to be handled, what
+            // it said is removed, and a thrown one's always is.
+            let thrown = ["nsexception", "cpp_exception"].contains(exception.mechanism?.type)
+            let handled = exception.mechanism?.handled?.boolValue == true
             exception.value = exception.value.map { value in
-                exception.mechanism?.handled == false && !isCrashCode(value)
-                    ? "[message removed]" : redact(value)
+                (thrown || !handled) && !isCrashCode(value) ? "[message removed]" : redact(value)
             }
             exception.mechanism?.desc = exception.mechanism?.desc.map(redact)
             exception.mechanism?.data = nil
