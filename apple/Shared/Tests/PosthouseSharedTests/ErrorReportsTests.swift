@@ -78,8 +78,8 @@ import Testing
         let thrown = Exception(
             value: "*** -[NSArray objectAtIndex:]: index 3 Subject: hello", type: "NSRangeException"
         )
+        // With no `handled` flag, as an exception may come: still removed.
         thrown.mechanism = Mechanism(type: "nsexception")
-        thrown.mechanism?.handled = false
         let signal = Exception(value: "Exception 1, Code 1, Subcode 8", type: "EXC_BAD_ACCESS")
         signal.mechanism = Mechanism(type: "mach")
         signal.mechanism?.handled = false
