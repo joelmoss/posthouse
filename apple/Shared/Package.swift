@@ -10,6 +10,8 @@ let package = Package(
     platforms: [.macOS(.v26), .iOS(.v26)],
     products: [
         .library(name: "PosthouseShared", targets: ["PosthouseShared"]),
+        // Fakes for tests, here and in the Mac app's test target.
+        .library(name: "PosthouseTestSupport", targets: ["PosthouseTestSupport"]),
     ],
     targets: [
         .target(
@@ -29,9 +31,14 @@ let package = Package(
             ]
         ),
         .binaryTarget(name: "PosthouseEngineFFI", path: "PosthouseEngine.xcframework"),
+        .target(
+            name: "PosthouseTestSupport",
+            dependencies: ["PosthouseShared"],
+            path: "TestSupport"
+        ),
         .testTarget(
             name: "PosthouseSharedTests",
-            dependencies: ["PosthouseShared"]
+            dependencies: ["PosthouseShared", "PosthouseTestSupport"]
         ),
     ]
 )

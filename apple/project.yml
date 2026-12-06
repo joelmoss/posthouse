@@ -9,6 +9,9 @@ options:
 packages:
   PosthouseShared:
     path: Shared
+  SnapshotTesting:
+    url: https://github.com/pointfreeco/swift-snapshot-testing
+    from: 1.19.7
 targets:
   Posthouse:
     type: application
@@ -42,3 +45,27 @@ targets:
         # Only Debug builds claim posthouse.localhost for passkeys.
         Debug:
           CODE_SIGN_ENTITLEMENTS: Mac/Posthouse-Debug.entitlements
+    scheme:
+      testTargets: [PosthouseMacTests]
+  # Tests of the Mac app's views. The bundle has no host app: it compiles
+  # the views it tests and draws them offscreen, so a run never launches
+  # Posthouse, shows a window or reads the Keychain.
+  PosthouseMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - MacTests
+      - Mac/ThreadRowView.swift
+      - Mac/ThreadListViewController.swift
+    dependencies:
+      - package: PosthouseShared
+        products: [PosthouseShared, PosthouseTestSupport]
+      - package: SnapshotTesting
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        ARCHS: arm64
+        TEST_HOST: ""
+        BUNDLE_LOADER: ""

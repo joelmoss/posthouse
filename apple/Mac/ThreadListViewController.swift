@@ -7,9 +7,9 @@ import PosthouseShared
 /// selected and the Threads in view where they were.
 @MainActor
 final class ThreadListViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
-    private let list: ThreadList
-    private let tableView = ThreadTableView()
-    private let scrollView = NSScrollView()
+    let list: ThreadList
+    let tableView = ThreadTableView()
+    let scrollView = NSScrollView()
     private let gettingMail = GettingMailView()
     private let noMail = NSTextField(labelWithString: "No Mail")
     /// The Threads in view, so a reload can keep them there. Nil while
