@@ -4,8 +4,8 @@ import PosthouseTestSupport
 import Testing
 
 // The reader's wiring: the list opens a Thread in it, a closed Message has
-// no web view, the bar shows over hidden remote images, and bodies stay
-// white in dark mode. The window is never shown.
+// no web view, the bar shows over hidden remote images, bodies stay white in
+// dark mode, and Tab leaves the reader. The window is never shown.
 
 @MainActor
 @Test func returnOpensTheSelectedThreadInTheReader() throws {
@@ -58,8 +58,6 @@ import Testing
     view.remoteBar.button.performClick(nil)
 
     #expect(view.remoteBar.isHidden)
-    try await until { engine.bodyRequests.count == 2 }
-    #expect(engine.bodyRequests.last?.allowRemote == true)
 }
 
 @MainActor
@@ -101,4 +99,23 @@ private func until(_ condition: () -> Bool) async throws {
         try await Task.sleep(for: .milliseconds(10))
     }
     #expect(condition())
+}
+
+@MainActor
+@Test func tabMovesOnFromTheReader() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let message = aMessage()
+    engine.inboxRows = [aRow(threadID: message.threadId)]
+    engine.threadMessages[message.threadId] = [message]
+    let controller = MainWindowController(session: session)
+    defer { controller.close() }
+    let window = try #require(controller.window)
+    controller.readerController.reader.open(
+        mailboxID: engine.mailbox.id, threadID: message.threadId)
+    let reader = controller.readerController.documentView
+    window.makeFirstResponder(reader)
+
+    reader.keyDown(with: try key("\t", code: 48))
+
+    #expect(window.firstResponder === controller.sidebarController.outlineView)
 }

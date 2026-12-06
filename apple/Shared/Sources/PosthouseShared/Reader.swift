@@ -17,6 +17,7 @@ public final class Reader {
         case failed(BodyFailure)
     }
 
+    /// Why a body couldn't be shown.
     public enum BodyFailure: Equatable, Sendable {
         /// Not downloaded yet, and the server can't be reached.
         case offline
@@ -30,6 +31,8 @@ public final class Reader {
     public private(set) var shown: (mailboxID: Uuid, threadID: Uuid)?
     /// The shown Thread's Messages, oldest first.
     public private(set) var messages: [Message] = []
+    /// The shown Mailbox's primary address, which headers call "me".
+    public private(set) var primaryAddress: String?
     /// Called when the Thread shown, or its Messages, change.
     public var onReload: (() -> Void)?
     /// Called when one Message opens or closes, or its body changes.
@@ -45,6 +48,7 @@ public final class Reader {
     private var requests: [Uuid: Int] = [:]
     private var nextRequest = 0
 
+    /// A reader with no Thread shown, which follows the session's changes.
     public init(session: Session) {
         self.session = session
         observe()
@@ -55,6 +59,7 @@ public final class Reader {
         messages.last.map { $0.subject.isEmpty ? "No Subject" : $0.subject }
     }
 
+    /// Whether the Message shows its body, rather than one line.
     public func isOpen(_ messageID: Uuid) -> Bool {
         open.contains(messageID)
     }
@@ -70,9 +75,12 @@ public final class Reader {
         return body.hasRemoteContent && !remoteAllowed.contains(messageID)
     }
 
-    /// Shows a Thread, with its newest Message open.
+    /// Shows a Thread, with its newest Message open. The Thread already
+    /// shown stays as it is, with the Messages opened and images loaded.
     public func open(mailboxID: Uuid, threadID: Uuid) {
+        if let shown, shown == (mailboxID, threadID) { return }
         shown = (mailboxID, threadID)
+        primaryAddress = readPrimaryAddress(of: mailboxID)
         open = []
         bodies = [:]
         remoteAllowed = []
@@ -164,21 +172,32 @@ public final class Reader {
     private func observe() {
         withObservationTracking {
             _ = session.viewsChange
+            _ = session.status
         } onChange: { [weak self] in
-            Task { @MainActor in self?.viewsChanged() }
+            Task { @MainActor in self?.sessionChanged() }
+        }
+    }
+
+    private func sessionChanged() {
+        defer { observe() }
+        threadChanged()
+        // Back online: bodies that couldn't download try again.
+        if case .idle = session.status {
+            for id in open where bodies[id] == .failed(.offline) {
+                retry(id)
+            }
         }
     }
 
     /// Reads the Thread again. New Messages open, as the newest does, and
     /// Messages that went are dropped; the rest keep their state.
-    private func viewsChanged() {
-        defer { observe() }
-        guard let shown, let read = read(mailboxID: shown.mailboxID, threadID: shown.threadID)
+    private func threadChanged() {
+        guard let shown, let read = read(mailboxID: shown.mailboxID, threadID: shown.threadID),
+            read != messages
         else { return }
         let before = Set(messages.map(\.id))
         let after = Set(read.map(\.id))
         messages = read
-        guard before != after else { return }
         for gone in before.subtracting(after) {
             open.remove(gone)
             bodies[gone] = nil
@@ -188,7 +207,17 @@ public final class Reader {
         for message in read where !before.contains(message.id) {
             openMessage(message.id)
         }
+        // The newest is open whenever none is, as when the open one went.
+        if open.isEmpty, let newest = read.last {
+            openMessage(newest.id)
+        }
         onReload?()
+    }
+
+    private func readPrimaryAddress(of mailboxID: Uuid) -> String? {
+        guard let engine = session.engine else { return nil }
+        let mailboxes = try? engine.mailboxes()
+        return mailboxes?.first { $0.id == mailboxID }?.primaryAddress
     }
 
     /// The Thread's Messages, or nil when the read failed.

@@ -137,6 +137,15 @@ public final class Session {
         }
     }
 
+    /// A web view for an open Message's body, while signed in.
+    public func makeMessageWebView(
+        for messageID: Uuid, openURL: @escaping @MainActor (URL) -> Void
+    ) -> MessageWebView? {
+        guard let engine else { return nil }
+        return MessageWebView(
+            messageID: messageID, engine: engine, report: report, openURL: openURL)
+    }
+
     /// An `Auth` for this session's server, to sign in with.
     public func makeAuth() throws -> Auth {
         try Auth(serverUrl: settings.serverURL, app: settings.app)

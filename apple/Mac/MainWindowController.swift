@@ -65,7 +65,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         window.autorecalculatesKeyViewLoop = false
         sidebarController.outlineView.nextKeyView = listController.tableView
         listController.tableView.nextKeyView = readerController.documentView
-        readerController.documentView.nextKeyView = sidebarController.outlineView
+        readerController.nextKeyViewAfterReader = sidebarController.outlineView
     }
 
     @available(*, unavailable)

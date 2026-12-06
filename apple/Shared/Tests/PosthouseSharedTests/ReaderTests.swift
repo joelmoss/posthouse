@@ -60,7 +60,8 @@ import Testing
     await waitUntil { engine.bodyRequests.count == 2 }
     #expect(engine.bodyRequests.map(\.allowRemote) == [false, true])
 
-    // Opening the Thread again hides them again.
+    // Opening another Thread, then this one again, hides them again.
+    reader.open(mailboxID: engine.mailbox.id, threadID: UUID())
     reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
     await waitUntil { engine.bodyRequests.count == 3 }
     #expect(engine.bodyRequests.last?.allowRemote == false)
@@ -86,4 +87,59 @@ import Testing
     #expect(reader.messages.map(\.id) == [first.id, reply.id])
     #expect(reader.isOpen(first.id))
     #expect(reader.isOpen(reply.id))
+}
+
+@MainActor
+@Test func openingTheShownThreadAgainKeepsItAsItIs() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let thread = UUID()
+    let older = aMessage(threadID: thread, receivedAt: .now - 3600)
+    let newest = aMessage(threadID: thread)
+    engine.threadMessages[thread] = [older, newest]
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    reader.toggle(older.id)
+    await waitUntil { engine.bodyRequests.count == 2 }
+
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+
+    #expect(reader.isOpen(older.id))
+    #expect(engine.bodyRequests.count == 2)
+}
+
+@MainActor
+@Test func theNewestOpensWhenTheOpenMessageGoes() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let thread = UUID()
+    let older = aMessage(threadID: thread, receivedAt: .now - 3600)
+    let newest = aMessage(threadID: thread)
+    engine.threadMessages[thread] = [older, newest]
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    var reloads = 0
+    reader.onReload = { reloads += 1 }
+
+    engine.threadMessages[thread] = [older]
+    events.yield(.viewsChanged([engine.inbox]))
+    await waitUntil { reloads == 1 }
+
+    #expect(reader.isOpen(older.id))
+}
+
+@MainActor
+@Test func aBodyThatCouldntDownloadTriesAgainOnceSynced() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let message = aMessage()
+    engine.threadMessages[message.threadId] = [message]
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
+    await waitUntil { reader.body(of: message.id) == .failed(.offline) }
+
+    engine.bodies[message.id] = Body(html: "<p>Hi</p>", hasRemoteContent: false)
+    events.yield(.status(.idle))
+
+    await waitUntil { reader.body(of: message.id) != .failed(.offline) }
+    await waitUntil { reader.body(of: message.id) != .loading }
+    #expect(
+        reader.body(of: message.id) == .loaded(Body(html: "<p>Hi</p>", hasRemoteContent: false)))
 }
