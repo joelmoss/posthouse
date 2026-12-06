@@ -19,6 +19,9 @@ targets:
     sources:
       - path: Mac
         excludes: [Info.plist]
+      # The app icon, drawn by brand/build.py.
+      - path: ../brand/AppIcon.icon
+        buildPhase: resources
     dependencies:
       - package: PosthouseShared
     settings:
@@ -33,6 +36,7 @@ targets:
         INFOPLIST_KEY_NSPrincipalClass: NSApplication
         INFOPLIST_KEY_CFBundleDisplayName: Posthouse
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "6.0"
         # The engine is built for Apple silicon only (bin/build-bridge), so
         # Release and Archive builds mustn't ask for x86_64 too.

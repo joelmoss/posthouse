@@ -6,6 +6,8 @@ on:
   push:
     paths:
       - "apple/**"
+      # The app icon, which the Mac app builds from brand/.
+      - "brand/AppIcon.icon/**"
       - "crates/engine/**"
       - "crates/protocol/**"
       - "crates/mime/**"
@@ -19,6 +21,8 @@ on:
   pull_request:
     paths:
       - "apple/**"
+      # The app icon, which the Mac app builds from brand/.
+      - "brand/AppIcon.icon/**"
       - "crates/engine/**"
       - "crates/protocol/**"
       - "crates/mime/**"
