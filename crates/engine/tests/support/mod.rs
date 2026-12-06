@@ -166,6 +166,11 @@ struct LiveState {
     delay: Duration,
     /// How many sockets the engine closed with a Close.
     closes: usize,
+    /// How many pings the engine sent.
+    pings: usize,
+    /// Sockets the server dropped without a word: still open to the
+    /// engine, which hears nothing more on them.
+    silent: Vec<mpsc::UnboundedSender<LiveEvent>>,
 }
 
 #[derive(Clone)]
@@ -516,6 +521,21 @@ impl FakeServer {
         self.state().live.socket = None;
     }
 
+    /// Drops the live connection without a word, as a server does while
+    /// the Mac sleeps: the engine hears nothing more on it, not even an
+    /// answer to a ping, and nothing tells it the socket is gone.
+    pub fn drop_live_silently(&self) {
+        let mut state = self.state();
+        if let Some(socket) = state.live.socket.take() {
+            state.live.silent.push(socket);
+        }
+    }
+
+    /// How many pings the engine has sent on the live connection.
+    pub fn live_pings(&self) -> usize {
+        self.state().live.pings
+    }
+
     /// How many sockets the engine has closed with a Close.
     pub fn live_closes(&self) -> usize {
         self.state().live.closes
@@ -754,7 +774,25 @@ impl FakeServer {
         let (changed, stream) = changed;
         changed.notify_waiters();
         let server = self.clone();
-        Ok(LiveAnswer::Open(LiveSocket::new(stream, move || {
+        let pinged = self.clone();
+        // Weak, so a socket the server has let go of can still end.
+        let this_socket = self.state().live.socket.as_ref().unwrap().downgrade();
+        let ping = move || -> BoxFuture<bool> {
+            let (server, this_socket) = (pinged.clone(), this_socket.clone());
+            Box::pin(async move {
+                let mut state = server.state();
+                state.live.pings += 1;
+                // Answered only while this is the server's open socket.
+                if let (Some(socket), Some(current)) =
+                    (this_socket.upgrade(), state.live.socket.as_ref())
+                    && socket.same_channel(current)
+                {
+                    let _ = socket.send(LiveEvent::Heard);
+                }
+                true
+            })
+        };
+        Ok(LiveAnswer::Open(LiveSocket::new(stream, ping, move || {
             Box::pin(async move { server.state().live.closes += 1 })
         })))
     }

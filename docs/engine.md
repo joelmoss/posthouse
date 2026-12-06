@@ -238,7 +238,8 @@ tests use.
   whose `retry_at` passed while asleep happens at once, and any other ends
   at its `retry_at`, never later than it would have. A wake that comes
   just before a wait begins is kept for it. The live connection's wait to
-  reconnect and the hold on body downloads follow `woke()` the same way.
+  reconnect and the hold on body downloads follow `woke()` the same way,
+  and an open live socket must answer a ping (see [Live](#live)).
 - `refresh_mailboxes()` fetches `/v1/me` again, then syncs every Mailbox.
 - A Mailbox whose sync fails is synced again on the next pass, after the
   backoff.
@@ -491,6 +492,10 @@ Nudges wake the loop. The code is in `crates/engine/src/sync/live.rs`.
   `/v1/me`, in a tight loop.
 - **75 seconds without hearing anything**, a ping included, reconnects. The
   server pings every 30 seconds, and reading the socket answers each ping.
+- **After `woke()`, an open socket pings the server** and must hear
+  something within 10 seconds, or it reconnects. Those 75 seconds count
+  time awake, so a socket the server dropped while the Mac slept would
+  otherwise go unnoticed for that long. A socket that answers stays open.
 - **`sync_now()` and `network_changed()`** cut short a wait to reconnect that
   is under way. They don't shorten a later wait, such as a `Retry-After`.
 - **A stop never cuts a refresh short**, so a new pair always reaches the
@@ -508,7 +513,8 @@ live connection answers `Unavailable`, so its engine syncs only when asked.
 `tests/live.rs` drives the live connection through `FakeServer`, whose live
 endpoint is off until a test calls `accept_live()`, so the other tests see
 no live connection. A test can push Nudges, pings and close codes, break the
-connection, and see when each socket opened and with which token. The tests
+connection or drop it without a word, count the engine's pings, and see
+when each socket opened and with which token. The tests
 run on the paused clock, so 75 seconds of silence takes no time.
 
 `crates/e2e` runs the engine against the real server, in-process on a
