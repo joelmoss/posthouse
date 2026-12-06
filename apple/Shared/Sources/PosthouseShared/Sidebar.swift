@@ -34,14 +34,6 @@ public final class Sidebar {
         observe()
     }
 
-    /// The section and Label a View shows, if the sidebar lists it.
-    public func label(of view: MailView) -> (Section, MailLabel)? {
-        guard let section = sections.first(where: { $0.mailbox.id == view.mailboxId }),
-            let label = section.labels.first(where: { $0.id == view.labelId })
-        else { return nil }
-        return (section, label)
-    }
-
     private func observe() {
         withObservationTracking {
             _ = session.viewsChange

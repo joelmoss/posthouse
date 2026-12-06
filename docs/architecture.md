@@ -659,7 +659,7 @@ arrive in M2.
   without one), then lists its System labels in a fixed order (Inbox, Sent,
   Drafts, Junk, Trash) and its Labels A–Z, with no counts.
 - **Empty Views** say "Getting your mail…" until first sync is done, then
-  "No mail in Junk" and so on.
+  "No Mail in Junk" and so on.
 - **Live changes** keep the selection on the same Thread and hold the
   scroll position. A Thread that leaves the View stays in the reader until
   another is picked.

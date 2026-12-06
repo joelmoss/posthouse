@@ -38,13 +38,11 @@ public final class ThreadList {
     /// Never more pages than this are kept.
     private let maxPages = 10
     private var seenViewsChange: Int
-    private var seenStatus: SyncStatus
 
     public init(session: Session, pageSize: Int = 100) {
         self.session = session
         self.pageSize = pageSize
         seenViewsChange = session.viewsChange.serial
-        seenStatus = session.status
         reload()
         observe()
     }
@@ -93,9 +91,9 @@ public final class ThreadList {
         return most
     }
 
-    /// What the list says when the View is empty, such as "No mail in Junk".
+    /// What the list says when the View is empty, such as "No Mail in Junk".
     public var emptyText: String {
-        labelName.map { "No mail in \($0)" } ?? "No Mail"
+        labelName.map { "No Mail in \($0)" } ?? "No Mail"
     }
 
     /// Shows a View picked in the sidebar.
@@ -106,7 +104,11 @@ public final class ThreadList {
 
     /// Reads the View again, and finds the selected Thread in it.
     public func reload() {
-        let shown = view
+        reload(after: view)
+    }
+
+    /// Reloads, telling `onViewChange` if the View is no longer `shown`.
+    private func reload(after shown: MailView?) {
         resolve()
         pages = [:]
         count = view.flatMap { view in engineRead { Int(try $0.rowCount(view: view)) } } ?? 0
@@ -140,23 +142,25 @@ public final class ThreadList {
         let change = session.viewsChange
         // Changes can arrive faster than this hears them: when one was
         // missed, it may have named this View.
-        let seenBefore = seenViewsChange
         let missedOne = change.serial > seenViewsChange + 1
         let namesThisView =
             change.serial > seenViewsChange && (view.map(change.views.contains) ?? true)
         seenViewsChange = change.serial
-        let statusChanged = session.status != seenStatus
-        seenStatus = session.status
 
         if missedOne || namesThisView {
             reload()
-        } else if statusChanged || change.serial > seenBefore {
-            // A first sync can end, or a Mailbox arrive, without changing
-            // any View, so each status looks again. A change to another View
-            // may be to a new Inbox, which replaced this one.
+        } else {
+            // A first sync can end, a Mailbox arrive, or a Label be renamed
+            // or removed, without changing any View, and statuses can arrive
+            // faster than this hears them, so each change looks again. A
+            // change to another View may be to a new Inbox, which replaced
+            // this one.
+            let shown = view
             let before = (view, labelName, primaryAddress, isGettingMail)
             resolve()
-            if (view, labelName, primaryAddress, isGettingMail) != before { reload() }
+            if (view, labelName, primaryAddress, isGettingMail) != before {
+                reload(after: shown)
+            }
         }
     }
 
@@ -166,10 +170,20 @@ public final class ThreadList {
     /// one's Label has gone, and whether its Mailbox's first sync is done.
     /// It looks each time, so a Mailbox or Label that is replaced is
     /// followed.
+    /// A read that fails changes nothing, so a store that is busy for a
+    /// moment doesn't lose the picked View.
     private func resolve() {
-        let mailboxes = engineRead { try $0.mailboxes() } ?? []
+        var failed = false
+        func read<T>(_ body: (Engine) throws -> [T]) -> [T] {
+            guard let read = engineRead(body) else {
+                failed = true
+                return []
+            }
+            return read
+        }
+        let mailboxes = read { try $0.mailboxes() }
         func labels(of mailbox: Mailbox) -> [MailLabel] {
-            engineRead { try $0.labels(mailboxId: mailbox.id) } ?? []
+            read { try $0.labels(mailboxId: mailbox.id) }
         }
         let pickedLabel: (Mailbox, MailLabel)? = picked.flatMap { picked in
             mailboxes.first { $0.id == picked.mailboxId }.flatMap { mailbox in
@@ -181,6 +195,7 @@ public final class ThreadList {
             ?? mailboxes.first.flatMap { mailbox in
                 labels(of: mailbox).first { $0.role == .inbox }.map { (mailbox, $0) }
             }
+        guard !failed, session.engine != nil else { return }
         if pickedLabel == nil { picked = nil }
         let mailbox = shown?.0 ?? mailboxes.first
         view = shown.map { MailView(mailboxId: $0.0.id, labelId: $0.1.id) }
