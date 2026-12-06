@@ -58,7 +58,8 @@ jobs:
           CODE_SIGNING_ALLOWED=NO
         working-directory: apple
       # The Mac app's view tests: a bundle with no host app, so nothing is
-      # signed or launched.
+      # signed or launched. The row snapshots skip themselves here: they
+      # were recorded on a newer macOS, and run with bin/test-mac-vm.
       - run: >-
           xcodebuild test
           -project Posthouse.xcodeproj -scheme Posthouse

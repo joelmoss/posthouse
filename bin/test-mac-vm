@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Runs the Mac app's view tests (PosthouseMacTests) in a throwaway Tart
+# guest, so a run never draws on this Mac's screen and always sees the macOS
+# the row snapshots were recorded on. The tests are built here, the built
+# products and the snapshots are copied in, and the guest is deleted after.
+#
+#   bin/test-mac-vm            run the tests in a guest
+#   bin/test-mac-vm --record   record the snapshots afresh in a guest, and
+#                              copy them back into apple/MacTests
+#
+# Environment:
+#   VM_BASE          the Tart image to clone, never changed (default
+#                    ghcr.io/cirruslabs/macos-golden-gate-xcode:27.2). Its
+#                    Xcode must be this Mac's.
+#   VM_BOOT_TIMEOUT  seconds to wait for the guest to answer (default 180)
+#
+# Needs bin/build-bridge --debug to have run, and xcodegen and tart on PATH.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+base="${VM_BASE:-ghcr.io/cirruslabs/macos-golden-gate-xcode:27.2}"
+boot_timeout="${VM_BOOT_TIMEOUT:-180}"
+record=
+[ "${1:-}" = "--record" ] && record=1
+say() { echo "test-mac-vm: $*" >&2; }
+
+command -v tart >/dev/null || { say "tart is not on PATH"; exit 1; }
+tart list --quiet | grep -qxF "$base" || { say "no Tart image $base; tart pull it first"; exit 1; }
+
+run_dir="$root/apple/DerivedData/TestVM/$(date +%Y%m%d-%H%M%S)-$$"
+# tart --dir takes name:path, so the path can't hold a ':'.
+case "$run_dir" in *:*) say "the checkout's path holds a ':': $run_dir"; exit 1 ;; esac
+derived="$root/apple/DerivedData/TestVM-build"
+mkdir -p "$run_dir"
+
+say "building the tests"
+(cd "$root/apple" && xcodegen -q)
+xcodebuild build-for-testing -quiet \
+  -project "$root/apple/Posthouse.xcodeproj" -scheme Posthouse \
+  -only-testing:PosthouseMacTests -destination 'platform=macOS' \
+  -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO
+products="$derived/Build/Products"
+xctestrun="$(cd "$products" && ls -t ./*.xctestrun | head -1)"
+xctestrun="${xctestrun#./}"
+
+# Tarred, not shared file by file: the share breaks the symlinks inside
+# framework bundles, so it is unpacked on the guest's own disk.
+tar -cf "$run_dir/products.tar" -C "$products" .
+mkdir -p "$run_dir/snapshots"
+if [ -z "$record" ]; then
+  cp "$root/apple/MacTests/__Snapshots__/ThreadRowViewTests/"*.png "$run_dir/snapshots/"
+fi
+
+vm="posthouse-test-$$"
+log="$run_dir/tart.log"
+run_pid=
+cleanup() {
+  status=$?
+  trap '' INT TERM HUP
+  if [ -n "$run_pid" ]; then
+    tart stop --timeout 10 "$vm" >>"$log" 2>&1 || true
+    wait "$run_pid" 2>/dev/null || true
+  fi
+  tart delete "$vm" >>"$log" 2>&1 || true
+  rm -f "$run_dir/products.tar"
+  exit "$status"
+}
+trap cleanup EXIT
+
+say "starting a guest from $base"
+tart clone "$base" "$vm" >>"$log" 2>&1
+tart run "$vm" --no-graphics "--dir=run:$run_dir" >>"$log" 2>&1 &
+run_pid=$!
+started=$(date +%s)
+until tart exec "$vm" true >/dev/null 2>&1; do
+  kill -0 "$run_pid" 2>/dev/null || { say "the guest stopped; see $log"; run_pid=; exit 1; }
+  if [ $(($(date +%s) - started)) -ge "$boot_timeout" ]; then
+    say "the guest didn't answer in ${boot_timeout}s; see $log"; exit 1
+  fi
+  sleep 2
+done
+say "guest up after $(($(date +%s) - started))s"
+
+guest_xcode="$(tart exec "$vm" xcodebuild -version | tr '\n' ' ')"
+host_xcode="$(xcodebuild -version | tr '\n' ' ')"
+if [ "$guest_xcode" != "$host_xcode" ]; then
+  say "the guest's Xcode ($guest_xcode) is not this Mac's ($host_xcode)"; exit 1
+fi
+
+share="/Volumes/My Shared Files/run"
+guest_home="$(tart exec "$vm" printenv HOME)"
+tart exec "$vm" mkdir -p "$guest_home/products" "$guest_home/snapshots"
+tart exec "$vm" tar -xf "$share/products.tar" -C "$guest_home/products"
+tart exec "$vm" sh -c "cp '$share'/snapshots/*.png '$guest_home/snapshots/' 2>/dev/null || true"
+
+say "running the tests"
+status=0
+tart exec "$vm" env TEST_RUNNER_POSTHOUSE_SNAPSHOTS="$guest_home/snapshots" \
+  xcodebuild test-without-building \
+  -xctestrun "$guest_home/products/$xctestrun" -destination 'platform=macOS' \
+  -resultBundlePath "$share/Tests.xcresult" || status=$?
+tart exec "$vm" sh -c "cp '$guest_home'/snapshots/*.png '$share/snapshots/'"
+
+if [ -n "$record" ]; then
+  cp "$run_dir/snapshots/"*.png "$root/apple/MacTests/__Snapshots__/ThreadRowViewTests/"
+  say "recorded the snapshots into apple/MacTests/__Snapshots__"
+  exit 0
+fi
+say "results are in $run_dir"
+exit "$status"
