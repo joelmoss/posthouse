@@ -51,6 +51,37 @@ sudo swcutil developer-mode -e true
 
 `bin/dev` with no arguments lists every command.
 
+### Testing the apps
+
+```sh
+cd apple/Shared && swift test   # the shared Swift code, with a fake engine
+bin/test-mac-vm                 # the Mac app's view tests, in a Tart guest
+```
+
+The Mac app's view tests (`apple/MacTests`) build into a test bundle with no
+host app. They draw the views offscreen, so they never launch Posthouse, show
+a window or read the Keychain. You can also run them on your own Mac, in
+Xcode or with `xcodebuild test -scheme Posthouse
+-only-testing:PosthouseMacTests`.
+
+They include snapshots of the Thread list's rows, compared pixel by pixel with
+pictures in `apple/MacTests/__Snapshots__`. Text draws a little differently
+from one macOS to the next, so:
+
+- The pictures are recorded on macOS 27, the `snapshotMacOS` in
+  `ThreadRowViewTests.swift`.
+- CI runs an older macOS and skips them. Every other test still runs there.
+- On any other macOS, outside CI, the snapshot test fails and says what to
+  do, so an upgrade can't quietly stop it.
+- `bin/test-mac-vm` runs the view tests in a throwaway [Tart](https://tart.run)
+  guest on macOS 27, cloned from
+  `ghcr.io/cirruslabs/macos-golden-gate-xcode:27.2` (or `VM_BASE`), whose Xcode
+  must match yours. Nothing draws on your screen, and the guest is deleted
+  after. Results go to `apple/DerivedData/TestVM/`.
+- After a change meant to alter how a row looks, run `bin/test-mac-vm
+  --record` to record the pictures afresh, look at them, and commit them. When
+  moving to a new macOS, record them on it and update `snapshotMacOS`.
+
 ## Licence
 
 [FSL-1.1-ALv2](LICENSE.md): use, change and self-host the code for anything
