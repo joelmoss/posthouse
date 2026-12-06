@@ -299,11 +299,14 @@ impl Engine {
         self.sync_now();
     }
 
-    /// The Mac woke from sleep. A wait for a retry doesn't count the time
-    /// asleep, so this ends one whose `retry_at` has passed, and sets the
-    /// rest to end at their `retry_at`.
+    /// The Mac woke from sleep. The sync loop's wait for a retry doesn't
+    /// count the time asleep, so this ends it when its `retry_at` has
+    /// passed, or sets it to end at its `retry_at`. Other waits, such as
+    /// the live connection's, still count only time awake.
     pub fn woke(&self) {
-        self.core.woken.notify_waiters();
+        // Kept until the loop next waits, so a wake just before it starts
+        // waiting isn't lost. One kept from an earlier wait only rechecks.
+        self.core.woken.notify_one();
     }
 
     /// Fetches `/v1/me` again, then syncs every Mailbox. A new Mailbox gets
@@ -753,7 +756,12 @@ impl Core {
                     () = self.woken.notified(), if wait.is_some() => {
                         let Some((_, retry_at)) = wait else { continue };
                         match retry_at.duration_since((self.clock)()) {
-                            Ok(left) => deadline = Some(tokio::time::Instant::now() + left),
+                            // Only ever sooner: a clock set back on waking
+                            // mustn't stretch the wait.
+                            Ok(left) => {
+                                let by_clock = tokio::time::Instant::now() + left;
+                                deadline = deadline.map(|d| d.min(by_clock));
+                            }
                             Err(_) => break,
                         }
                     }

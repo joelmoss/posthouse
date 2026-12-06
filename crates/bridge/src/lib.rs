@@ -121,8 +121,9 @@ impl Engine {
         self.inner.network_changed();
     }
 
-    /// The Mac woke from sleep: a wait for a retry keeps to its `retry_at`,
-    /// retrying at once when that passed while asleep.
+    /// The Mac woke from sleep: the sync loop's wait for a retry keeps to
+    /// the `retry_at` in the status, retrying at once when that passed
+    /// while asleep. The live connection's waits still count time awake.
     pub fn woke(&self) {
         self.inner.woke();
     }
