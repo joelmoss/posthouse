@@ -293,9 +293,13 @@ struct SyncStatusFooter: View {
         HStack(spacing: 6) {
             icon
                 .frame(width: 14, height: 14)
-            Text(session.status.label())
-                .lineLimit(1)
-                .truncationMode(.tail)
+            // The label changes with the clock as well as the status, so it
+            // redraws when a retry comes within a minute and turns to "soon".
+            TimelineView(.explicit(labelChanges)) { _ in
+                Text(session.status.label())
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
             Spacer(minLength: 0)
         }
         .font(.caption)
@@ -305,6 +309,13 @@ struct SyncStatusFooter: View {
         .help(help)
         .accessibilityElement(children: .combine)
         .animation(.default, value: session.status)
+    }
+
+    /// When the label would read differently with no new status: a retry's
+    /// time gives way to "soon" a minute before it.
+    private var labelChanges: [Date] {
+        guard case .offline(let retryAt) = session.status else { return [] }
+        return [retryAt.addingTimeInterval(-SyncStatus.retrySoonWindow)]
     }
 
     @ViewBuilder private var icon: some View {
