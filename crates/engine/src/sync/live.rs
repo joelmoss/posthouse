@@ -21,6 +21,11 @@ use crate::store::Store;
 /// takes the connection for lost. The server pings every 30 seconds.
 pub(crate) const SILENCE: Duration = Duration::from_secs(75);
 
+/// How long a socket has to answer the ping it gets after the Mac wakes.
+/// The silence check counts time awake, so a socket the server dropped
+/// while the Mac slept would otherwise be given all of [`SILENCE`] again.
+pub(crate) const WOKEN_SILENCE: Duration = Duration::from_secs(10);
+
 /// The close code that means the access token expired, or the Device was
 /// revoked.
 const CLOSE_UNAUTHORIZED: u16 = 4001;
@@ -61,7 +66,8 @@ pub(crate) struct Live<'a> {
     pub(crate) retry: &'a Notify,
     /// The wall clock, which a wait to reconnect keeps to after a sleep.
     pub(crate) clock: Clock,
-    /// Notified when the Mac wakes from sleep.
+    /// Notified when the Mac wakes from sleep: a wait to reconnect keeps
+    /// to the wall clock, and an open socket is pinged.
     pub(crate) woken: &'a Notify,
     /// Notified once the first try to open has ended, however it ended.
     pub(crate) first_try: &'a Notify,
@@ -228,6 +234,7 @@ impl Live<'_> {
     async fn listen(&self, mut socket: LiveSocket) -> (Ended, bool) {
         let opened = Instant::now();
         let mut heard = false;
+        let mut silence = SILENCE;
         let ended = loop {
             let event = tokio::select! {
                 biased;
@@ -235,8 +242,18 @@ impl Live<'_> {
                     socket.close().await;
                     break Ended::Stopped;
                 }
-                event = tokio::time::timeout(SILENCE, socket.next()) => event,
+                // The Mac woke: the socket proves itself by answering a
+                // ping soon, or is given up.
+                () = self.woken.notified() => {
+                    if !socket.ping().await {
+                        break Ended::Lost;
+                    }
+                    silence = WOKEN_SILENCE;
+                    continue;
+                }
+                event = tokio::time::timeout(silence, socket.next()) => event,
             };
+            silence = SILENCE;
             match event {
                 Err(_) => break Ended::Silent,
                 Ok(None) => break Ended::Lost,

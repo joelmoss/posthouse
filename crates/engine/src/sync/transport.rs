@@ -125,24 +125,34 @@ pub enum LiveEvent {
     Closed(Option<u16>),
 }
 
-/// An open live connection: what the server says, in order, and a way to
-/// close it. The events end when the connection is lost; dropping it
-/// closes the connection without a word.
+/// An open live connection: what the server says, in order, a way to ping
+/// it, and a way to close it. The events end when the connection is lost;
+/// dropping it closes the connection without a word.
 pub struct LiveSocket {
     events: futures::stream::BoxStream<'static, LiveEvent>,
+    ping: Box<dyn Fn() -> BoxFuture<bool> + Send + Sync>,
     close: Box<dyn FnOnce() -> BoxFuture<()> + Send>,
 }
 
 impl LiveSocket {
-    /// A socket that says `events`, and calls `close` to close it.
+    /// A socket that says `events`, calls `ping` to ping the server, and
+    /// `close` to close it.
     pub fn new(
         events: impl futures::Stream<Item = LiveEvent> + Send + 'static,
+        ping: impl Fn() -> BoxFuture<bool> + Send + Sync + 'static,
         close: impl FnOnce() -> BoxFuture<()> + Send + 'static,
     ) -> LiveSocket {
         LiveSocket {
             events: Box::pin(events),
+            ping: Box::new(ping),
             close: Box::new(close),
         }
+    }
+
+    /// Sends a ping, whose answer comes as an event. False if it couldn't
+    /// be sent.
+    pub fn ping(&self) -> BoxFuture<bool> {
+        (self.ping)()
     }
 
     /// The next thing the server says, or nothing once the connection is
@@ -403,35 +413,51 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// What the server says on the socket. Reading it also sends the pongs that
 /// answer the server's pings, and the answer to the server's Close.
 fn events(socket: Socket) -> LiveSocket {
-    // Reading holds the lock only while it waits for a message, and
-    // `LiveSocket::close` drops the reading before it closes.
-    let socket = Arc::new(tokio::sync::Mutex::new(socket));
-    let reading = Arc::clone(&socket);
-    let events = futures::stream::unfold(Some(reading), |reading| async move {
-        let reading = reading?;
-        let mut socket = Arc::clone(&reading).lock_owned().await;
-        let event = match socket.next().await? {
-            Ok(Message::Text(text)) => LiveEvent::Text(text.as_str().to_owned()),
-            Ok(Message::Close(frame)) => {
-                // tungstenite has queued the answering Close: send it.
-                let flush = futures::SinkExt::flush(&mut *socket);
-                let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, flush).await;
-                let code = frame.map(|f| u16::from(f.code));
-                return Some((LiveEvent::Closed(code), None));
-            }
-            Ok(_) => LiveEvent::Heard,
-            Err(error) => {
-                tracing::debug!(%error, "lost the live connection");
-                return None;
-            }
-        };
-        drop(socket);
-        Some((event, Some(reading)))
+    // Split, so a ping or a close needn't wait for a read under way: the
+    // reading half is the stream's own, and the sending half is shared.
+    let (sending, reading) = futures::StreamExt::split(socket);
+    let sending = Arc::new(tokio::sync::Mutex::new(sending));
+    let answering = Arc::clone(&sending);
+    let events = futures::stream::unfold(Some(reading), move |reading| {
+        let answering = Arc::clone(&answering);
+        async move {
+            let mut reading = reading?;
+            let event = match reading.next().await? {
+                Ok(Message::Text(text)) => LiveEvent::Text(text.as_str().to_owned()),
+                Ok(Message::Close(frame)) => {
+                    // tungstenite has queued the answering Close: send it.
+                    let mut sending = answering.lock().await;
+                    let flush = futures::SinkExt::flush(&mut *sending);
+                    let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, flush).await;
+                    let code = frame.map(|f| u16::from(f.code));
+                    return Some((LiveEvent::Closed(code), None));
+                }
+                Ok(_) => LiveEvent::Heard,
+                Err(error) => {
+                    tracing::debug!(%error, "lost the live connection");
+                    return None;
+                }
+            };
+            Some((event, Some(reading)))
+        }
     });
-    LiveSocket::new(events, move || {
+    let pinging = Arc::clone(&sending);
+    let ping = move || -> BoxFuture<bool> {
+        let sending = Arc::clone(&pinging);
         Box::pin(async move {
-            let mut socket = socket.lock().await;
-            let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, socket.close(None)).await;
+            let mut sending = sending.lock().await;
+            let ping = futures::SinkExt::send(&mut *sending, Message::Ping(Default::default()));
+            matches!(
+                tokio::time::timeout(LIVE_CLOSE_TIMEOUT, ping).await,
+                Ok(Ok(()))
+            )
+        })
+    };
+    LiveSocket::new(events, ping, move || {
+        Box::pin(async move {
+            let mut sending = sending.lock().await;
+            let close = futures::SinkExt::close(&mut *sending);
+            let _ = tokio::time::timeout(LIVE_CLOSE_TIMEOUT, close).await;
         })
     })
 }
@@ -580,5 +606,22 @@ mod tests {
         socket.close().await;
 
         assert!(matches!(read(&mut server).await, Some(Message::Close(_))));
+    }
+    #[tokio::test]
+    async fn a_ping_while_a_read_waits_brings_back_the_servers_pong() {
+        let (transport, server) = loopback().await;
+        let mut socket = open(&transport).await;
+        let mut server = server.await.unwrap();
+        // A read given up on, as a wake from sleep does.
+        let waiting = tokio::time::timeout(Duration::from_millis(50), socket.next()).await;
+        assert!(waiting.is_err());
+
+        assert!(socket.ping().await);
+
+        assert!(matches!(read(&mut server).await, Some(Message::Ping(_))));
+        // tungstenite sends the pong it queued as it reads.
+        futures::SinkExt::flush(&mut server).await.unwrap();
+        let heard = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
+        assert_eq!(heard.ok().flatten(), Some(LiveEvent::Heard));
     }
 }

@@ -124,7 +124,8 @@ impl Engine {
     /// The Mac woke from sleep: the sync loop's wait for a retry keeps to
     /// the `retry_at` in the status, retrying at once when that passed
     /// while asleep. The live connection's wait to reconnect and the hold
-    /// on body downloads keep to the wall clock the same way.
+    /// on body downloads keep to the wall clock the same way, and an open
+    /// live socket must answer a ping within 10 seconds or reconnects.
     pub fn woke(&self) {
         self.inner.woke();
     }

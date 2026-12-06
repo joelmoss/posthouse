@@ -323,7 +323,8 @@ impl Engine {
     /// count the time asleep, so this ends it when its `retry_at` has
     /// passed, or sets it to end at its `retry_at`. The live connection's
     /// wait to reconnect, and the hold on body downloads, keep to the wall
-    /// clock the same way.
+    /// clock the same way. An open live socket must answer a ping within
+    /// 10 seconds, or the live connection reconnects.
     pub fn woke(&self) {
         // Each kept until its waiter next waits, so a wake just before a
         // wait starts isn't lost. One kept from an earlier wait only

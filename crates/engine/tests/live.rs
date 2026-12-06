@@ -475,6 +475,34 @@ async fn a_clock_set_back_on_waking_never_makes_the_wait_to_reconnect_longer() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn after_waking_a_socket_that_answers_its_ping_stays_open() {
+    let h = started(FakeServer::new()).await;
+
+    h.clock.sleep_through(Duration::from_secs(60 * 60));
+    h.engine.woke();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+
+    assert_eq!(h.server.live_pings(), 1);
+    assert_eq!(h.server.live_opened().len(), 1);
+    assert!(h.server.live_is_open());
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_waking_a_socket_the_server_dropped_reconnects_within_seconds() {
+    let h = started(FakeServer::new()).await;
+    h.server.drop_live_silently();
+
+    h.clock.sleep_through(Duration::from_secs(60 * 60));
+    let woke = Instant::now();
+    h.engine.woke();
+    h.server.live_opens(2).await;
+
+    // Ten seconds for an answer to the ping, then the usual second's wait,
+    // not the 75 seconds of silence.
+    assert_eq!(h.server.live_opened()[1].0 - woke, Duration::from_secs(11));
+}
+
 // Keeping it alive
 
 #[tokio::test(start_paused = true)]
