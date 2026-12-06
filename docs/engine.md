@@ -495,10 +495,11 @@ Nudges wake the loop. The code is in `crates/engine/src/sync/live.rs`.
 - **After `woke()`, an open socket pings the server** and must get the
   pong within 10 seconds, or it reconnects. Those 75 seconds count time
   awake, so a socket the server dropped while the Mac slept would otherwise
-  go unnoticed for that long. Only the pong counts, not a ping or Nudge the
-  server sent before the sleep. A ping that can't be sent changes nothing,
-  so a Close waiting to be read is still acted on. A socket that answers
-  stays open.
+  go unnoticed for that long. Only the pong to that ping counts, not a ping
+  or Nudge the server sent before the sleep, nor the pong to an earlier
+  wake's ping: each wake's ping carries its own number. A ping that can't
+  be sent changes nothing, so a Close waiting to be read is still acted
+  on. A socket that answers stays open.
 - **`sync_now()` and `network_changed()`** cut short a wait to reconnect that
   is under way. They don't shorten a later wait, such as a `Retry-After`.
 - **A stop never cuts a refresh short**, so a new pair always reaches the
