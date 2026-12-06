@@ -1,0 +1,19 @@
+---
+# sshd keeps the first value it reads for each setting, and Debian includes
+# sshd_config.d/*.conf before its own settings, in name order. 00- comes
+# before cloud-init's 50-cloud-init.conf, which may allow passwords.
+- name: Allow only the admin user, by key
+  ansible.builtin.template:
+    src: sshd.conf.j2
+    dest: /etc/ssh/sshd_config.d/00-posthouse.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Reload sshd
+
+- name: Make sure sshd is running
+  ansible.builtin.systemd_service:
+    name: ssh
+    state: started
+    enabled: true

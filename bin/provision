@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Sets up the production servers with Ansible, from this Mac
+# (infra/ansible/README.md). Code ships with bin/deploy, not this.
+#
+#   bin/provision                 run infra/ansible/site.yml on every server
+#   bin/provision --check --diff  show what would change, changing nothing
+#   bin/provision --limit HOST    any other ansible-playbook options work too
+#
+# The inventory and private variables come from the private posthouse-ops
+# repository, looked for beside this one; set POSTHOUSE_OPS to use another
+# checkout. Secrets are read from Google Secret Manager with your own
+# gcloud sign-in.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+ops="${POSTHOUSE_OPS:-$root/../posthouse-ops}"
+
+if [[ ! -d "$ops/inventory" ]]; then
+  echo "No inventory at $ops/inventory. Clone posthouse-ops beside this repository, or set POSTHOUSE_OPS." >&2
+  exit 1
+fi
+
+cd "$root/infra/ansible"
+with_ansible() {
+  uv run --quiet --no-project --python 3.13 --with-requirements requirements.txt -- "$@"
+}
+with_ansible ansible-galaxy collection install -r requirements.yml -p collections >/dev/null
+with_ansible ansible-playbook -i "$ops/inventory" site.yml "$@"

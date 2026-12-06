@@ -1,0 +1,89 @@
+"""The posthouse_secret lookup, against a stand-in for gcloud.
+
+Run with infra/ansible/test/run, which puts Ansible and pytest on the path.
+"""
+
+import os
+import stat
+from pathlib import Path
+
+import pytest
+from ansible.errors import AnsibleError
+from ansible.plugins.loader import lookup_loader
+
+PLUGINS = Path(__file__).resolve().parent.parent / "plugins" / "lookup"
+
+# Prints the secret's value, with no newline after it, and records the
+# arguments it was given. Exits as gcloud does when the secret is missing.
+FAKE_GCLOUD = """#!/bin/sh
+printf '%s\\n' "$@" > "$GCLOUD_ARGS"
+case "$*" in
+  *--secret=missing*) echo "ERROR: NOT_FOUND: Secret [missing] not found" >&2; exit 1 ;;
+esac
+printf 'value of the secret\\n  with a second line'
+"""
+
+
+@pytest.fixture
+def gcloud(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "gcloud"
+    script.write_text(FAKE_GCLOUD)
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    args = tmp_path / "args"
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GCLOUD_ARGS", str(args))
+    return args
+
+
+def lookup(*terms, variables=None, **kwargs):
+    lookup_loader.add_directory(str(PLUGINS))
+    plugin = lookup_loader.get("posthouse_secret")
+    return plugin.run(list(terms), variables=variables or {}, **kwargs)
+
+
+def test_returns_the_latest_version_exactly(gcloud):
+    values = lookup("hcloud-token", variables={"posthouse_secrets_project": "secrets-project"})
+
+    assert values == ["value of the secret\n  with a second line"]
+    assert gcloud.read_text().splitlines() == [
+        "secrets",
+        "versions",
+        "access",
+        "latest",
+        "--secret=hcloud-token",
+        "--project=secrets-project",
+    ]
+
+
+def test_reads_a_pinned_version(gcloud):
+    lookup("hcloud-token", variables={"posthouse_secrets_project": "secrets-project"}, version="3")
+
+    assert "3" in gcloud.read_text().splitlines()
+
+
+def test_reads_each_secret_named(gcloud):
+    values = lookup("one", "two", variables={"posthouse_secrets_project": "secrets-project"})
+
+    assert len(values) == 2
+
+
+def test_needs_the_project(gcloud):
+    with pytest.raises(AnsibleError, match="posthouse_secrets_project"):
+        lookup("hcloud-token")
+
+
+def test_passes_on_gcloud_s_error_without_the_value(gcloud):
+    with pytest.raises(AnsibleError) as error:
+        lookup("missing", variables={"posthouse_secrets_project": "secrets-project"})
+
+    assert "NOT_FOUND" in str(error.value)
+    assert "gcloud auth login" in str(error.value)
+
+
+def test_says_when_gcloud_is_not_installed(monkeypatch):
+    monkeypatch.setenv("PATH", "/nonexistent")
+
+    with pytest.raises(AnsibleError, match="gcloud"):
+        lookup("hcloud-token", variables={"posthouse_secrets_project": "secrets-project"})

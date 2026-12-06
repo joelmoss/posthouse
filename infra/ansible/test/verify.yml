@@ -1,0 +1,69 @@
+---
+# test/run's checks of its container, after the second run.
+- name: Check the test container
+  hosts: posthouse
+  gather_facts: false
+  tasks:
+    - name: Read sshd's settings, as it will use them
+      ansible.builtin.command: sshd -T
+      register: verify_sshd
+      changed_when: false
+
+    - name: SSH takes only the admin user, by key
+      ansible.builtin.assert:
+        that:
+          - "'permitrootlogin no' in verify_sshd.stdout_lines"
+          - "'passwordauthentication no' in verify_sshd.stdout_lines"
+          - "'kbdinteractiveauthentication no' in verify_sshd.stdout_lines"
+          - "'authenticationmethods publickey' in verify_sshd.stdout_lines"
+          - "'allowusers admin' in verify_sshd.stdout_lines"
+
+    - name: Use sudo as the admin user, with no password
+      ansible.builtin.command: runuser -u admin -- sudo -n true
+      changed_when: false
+
+    - name: Read journald's settings
+      ansible.builtin.command: systemd-analyze cat-config systemd/journald.conf
+      register: verify_journald
+      changed_when: false
+
+    - name: The system log is capped at 1 GB
+      ansible.builtin.assert:
+        that: "'SystemMaxUse=1G' in verify_journald.stdout_lines"
+
+    - name: Read unattended-upgrades' settings, as apt merges them
+      ansible.builtin.command: apt-config dump Unattended-Upgrade
+      register: verify_upgrades
+      changed_when: false
+
+    - name: Only security updates install, with no reboot
+      ansible.builtin.assert:
+        that:
+          - verify_patterns | length == 2
+          - verify_patterns | reject('search', 'label=Debian-Security') | list == []
+          - "'Unattended-Upgrade::Automatic-Reboot \"false\";' in verify_upgrades.stdout_lines"
+      vars:
+        verify_patterns: >-
+          {{ verify_upgrades.stdout_lines
+             | select('match', 'Unattended-Upgrade::Origins-Pattern:: ')
+             | list }}
+
+    - name: Read the installed secret's details
+      ansible.builtin.stat:
+        path: /etc/posthouse/secrets/test-secret
+      register: verify_secret
+
+    - name: The secret is readable by root only
+      ansible.builtin.assert:
+        that:
+          - verify_secret.stat.pw_name == 'root'
+          - verify_secret.stat.mode == '0600'
+
+    - name: Read the secret
+      ansible.builtin.slurp:
+        src: /etc/posthouse/secrets/test-secret
+      register: verify_secret_content
+
+    - name: The secret holds the value the lookup read
+      ansible.builtin.assert:
+        that: verify_secret_content.content | b64decode == 'a test secret'

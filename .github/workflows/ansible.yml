@@ -1,0 +1,31 @@
+name: Ansible
+
+# Only when the server's setup changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/ansible/**"
+      - "bin/provision"
+      - ".github/workflows/ansible.yml"
+  pull_request:
+    paths:
+      - "infra/ansible/**"
+      - "bin/provision"
+      - ".github/workflows/ansible.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ansible-lint, the lookup's tests, and the base role run twice on a Debian
+  # 13 container (infra/ansible/test/run).
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: infra/ansible/test/run lint
+      - run: infra/ansible/test/run unit
+      - run: infra/ansible/test/run container

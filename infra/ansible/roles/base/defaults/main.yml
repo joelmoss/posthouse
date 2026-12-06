@@ -1,0 +1,7 @@
+---
+# The server's name, as its hostname. The inventory's host name by default.
+base_hostname: "{{ inventory_hostname }}"
+base_swap_file: /swapfile
+base_swap_size: 2G
+# The most the system log (journald) may keep on disk.
+base_journal_max_use: 1G

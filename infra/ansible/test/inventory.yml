@@ -1,0 +1,12 @@
+---
+posthouse:
+  hosts:
+    posthouse-ansible-test:
+      ansible_connection: community.docker.docker
+      # Signed in as root, as on a blank server, which has no sudo yet.
+      ansible_become: false
+  vars:
+    posthouse_secrets_project: test-project
+    posthouse_admin_user: admin
+    posthouse_admin_ssh_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyForTestsOnlyFakeKeyForTestsOnly1 test@example

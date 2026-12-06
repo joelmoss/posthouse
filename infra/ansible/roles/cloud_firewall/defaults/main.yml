@@ -1,0 +1,7 @@
+---
+cloud_firewall_name: posthouse
+# The Secret Manager secret holding a Hetzner Cloud API token for the project
+# the server is in.
+cloud_firewall_token_secret: hcloud-token
+# The server's name in Hetzner Cloud. The inventory's host name by default.
+cloud_firewall_server: "{{ inventory_hostname }}"

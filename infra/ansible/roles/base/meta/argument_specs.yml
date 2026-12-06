@@ -1,0 +1,35 @@
+---
+argument_specs:
+  main:
+    short_description: The server's base, which every other role builds on
+    description:
+      - One admin user, signing in by SSH key only, with passwordless sudo.
+        Root can't sign in, and nobody signs in with a password.
+      - A swap file, a cap on the system log, security updates installed
+        automatically without reboots, the hostname and time sync.
+    options:
+      posthouse_admin_user:
+        description: The admin user's name. Set in posthouse-ops.
+        type: str
+        required: true
+      posthouse_admin_ssh_keys:
+        description: The admin user's SSH public keys, one per item. Set in posthouse-ops.
+        type: list
+        elements: str
+        required: true
+      base_hostname:
+        description: The server's hostname, a fully qualified name.
+        type: str
+        default: "{{ inventory_hostname }}"
+      base_swap_file:
+        description: Where the swap file lives.
+        type: str
+        default: /swapfile
+      base_swap_size:
+        description: The swap file's size, as fallocate takes it.
+        type: str
+        default: 2G
+      base_journal_max_use:
+        description: The most disk space journald keeps, as journald.conf's SystemMaxUse takes it.
+        type: str
+        default: 1G

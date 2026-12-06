@@ -1,0 +1,10 @@
+---
+# What test/run applies to its container: the base role, and one secret
+# installed through secret_file, read from a stand-in for gcloud.
+- name: Set up the test container
+  hosts: posthouse
+  become: true
+  roles:
+    - base
+    - role: secret_file
+      secret_file_name: test-secret

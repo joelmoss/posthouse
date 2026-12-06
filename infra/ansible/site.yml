@@ -1,0 +1,57 @@
+---
+# The production server, from blank. bin/provision runs it with posthouse-ops'
+# inventory (README.md).
+
+- name: Put Hetzner's Cloud Firewall in front of the servers
+  hosts: posthouse
+  gather_facts: false
+  become: false
+  roles:
+    - cloud_firewall
+
+# A blank server takes only root. The base role then shuts root out, so later
+# runs sign in as the admin user. Try the admin user first, and fall back to
+# root only if it can't sign in.
+- name: Choose who to sign in as
+  hosts: posthouse
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Try signing in as the admin user
+      ansible.builtin.command:
+        argv:
+          - ssh
+          - -o
+          - BatchMode=yes
+          - -o
+          - ConnectTimeout=10
+          - -o
+          - StrictHostKeyChecking=accept-new
+          - -p
+          - "{{ ansible_port | default(22) }}"
+          - "{{ posthouse_admin_user }}@{{ ansible_host | default(inventory_hostname) }}"
+          - "true"
+      delegate_to: localhost
+      register: site_admin_sign_in
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    # Root needs no sudo, which a blank server may not have yet.
+    - name: Sign in as root on a blank server
+      ansible.builtin.set_fact:
+        ansible_user: "{{ posthouse_admin_user if site_admin_sign_in.rc == 0 else 'root' }}"
+        ansible_become: "{{ site_admin_sign_in.rc == 0 }}"
+
+    # Hetzner's Debian images have Python, but install it if one doesn't. Only
+    # a blank server could lack it, and there this runs as root.
+    - name: Make sure Python is there for Ansible
+      ansible.builtin.raw: command -v python3 || (apt-get update && apt-get install --yes python3)
+      register: site_python
+      changed_when: "'python3' not in site_python.stdout_lines | first | default('')"
+
+- name: Set up the server's base
+  hosts: posthouse
+  become: true
+  roles:
+    - base

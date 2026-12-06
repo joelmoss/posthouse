@@ -1,0 +1,27 @@
+---
+- name: Set the hostname
+  ansible.builtin.hostname:
+    name: "{{ base_hostname }}"
+    use: systemd
+
+- name: Name the server in /etc/hosts
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^127\.0\.1\.1\s'
+    line: "127.0.1.1 {{ base_hostname }} {{ base_hostname.split('.') | first }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+# Otherwise cloud-init puts back Hetzner's server name, and its own
+# /etc/hosts, at every boot.
+- name: Stop cloud-init changing the hostname
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible, from infra/ansible/roles/base
+      preserve_hostname: true
+      manage_etc_hosts: false
+    dest: /etc/cloud/cloud.cfg.d/99-posthouse.cfg
+    owner: root
+    group: root
+    mode: "0644"

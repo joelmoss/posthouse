@@ -1,0 +1,29 @@
+---
+argument_specs:
+  main:
+    short_description: Hetzner's Cloud Firewall in front of the server
+    description:
+      - Lets in mail (25), HTTP (80) and HTTPS (443) from anywhere, SSH (22)
+        only from the admin allowlist, and ICMP from anywhere, so ping and
+        path MTU discovery work. Everything else coming in is dropped; going
+        out is open.
+      - Runs on the Mac running Ansible, through Hetzner's API, with a token
+        from Secret Manager.
+    options:
+      posthouse_admin_allowlist:
+        description: The addresses SSH is open to, as CIDRs. Set in posthouse-ops.
+        type: list
+        elements: str
+        required: true
+      cloud_firewall_name:
+        description: The firewall's name in Hetzner Cloud.
+        type: str
+        default: posthouse
+      cloud_firewall_token_secret:
+        description: The Secret Manager secret holding the Hetzner Cloud API token.
+        type: str
+        default: hcloud-token
+      cloud_firewall_server:
+        description: The server's name in Hetzner Cloud.
+        type: str
+        default: "{{ inventory_hostname }}"
