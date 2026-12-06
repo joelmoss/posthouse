@@ -83,15 +83,40 @@ import Testing
         let signal = Exception(value: "Exception 1, Code 1, Subcode 8", type: "EXC_BAD_ACCESS")
         signal.mechanism = Mechanism(type: "mach")
         signal.mechanism?.handled = false
-        event.exceptions = [thrown, signal]
+        // Runtime text in place of the codes, which no pattern knows.
+        let trap = Exception(
+            value: "Reader.swift:9: Unexpectedly found joel", type: "EXC_BREAKPOINT")
+        trap.mechanism = Mechanism(type: "mach")
+        trap.mechanism?.handled = false
+        event.exceptions = [thrown, signal, trap]
 
         let scrubbed = ErrorReports.scrub(event)
 
-        #expect(scrubbed.exceptions?.map(\.type) == ["NSRangeException", "EXC_BAD_ACCESS"])
+        #expect(
+            scrubbed.exceptions?.map(\.type) == [
+                "NSRangeException", "EXC_BAD_ACCESS", "EXC_BREAKPOINT",
+            ])
         #expect(
             scrubbed.exceptions?.map(\.value) == [
-                "[message removed]", "Exception 1, Code 1, Subcode 8",
+                "[message removed]", "Exception 1, Code 1, Subcode 8", "[message removed]",
             ])
+    }
+
+    /// The SDK's scope still holds an event's breadcrumbs, and other threads
+    /// read them: scrubbing leaves them as they were.
+    @Test func scrubbingLeavesTheScopesBreadcrumbsAlone() {
+        let breadcrumb = Breadcrumb(level: .warning, category: ErrorReports.breadcrumbCategory)
+        breadcrumb.message = "from joel@example.com"
+        breadcrumb.data = ["kept": "here"]
+        let event = Event(level: .error)
+        event.breadcrumbs = [breadcrumb]
+
+        let scrubbed = ErrorReports.scrub(event)
+
+        #expect(scrubbed.breadcrumbs?.map(\.message) == ["from [address]"])
+        #expect(scrubbed.breadcrumbs?.first !== breadcrumb)
+        #expect(breadcrumb.message == "from joel@example.com")
+        #expect(breadcrumb.data?["kept"] as? String == "here")
     }
 }
 

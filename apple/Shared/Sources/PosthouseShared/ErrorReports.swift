@@ -39,10 +39,14 @@ public enum ErrorReports {
         options.releaseName = release(settings.app)
         options.environment = settings.environment
 
-        // Crashes, uncaught exceptions AppKit would otherwise swallow, and
-        // the events `report` sends.
+        // Crashes, and the events `report` sends.
         options.enableCrashHandler = true
-        options.enableUncaughtNSExceptionReporting = true
+        #if os(macOS)
+            // An uncaught exception, which AppKit would log and carry on
+            // past in a state no one can trust, now quits the app and is
+            // reported: the SDK sets NSApplicationCrashOnExceptions.
+            options.enableUncaughtNSExceptionReporting = true
+        #endif
         // A crash report may never hold memory near its registers, which
         // can be mail.
         options.enableMemoryIntrospection = false
@@ -140,16 +144,21 @@ public enum ErrorReports {
         event.context = event.context?.filter { contexts.contains($0.key) }
         event.context?["device"]?["name"] = nil
         event.message = event.message.map { SentryMessage(formatted: redact($0.formatted)) }
+        // Copies: the scope still holds its breadcrumbs, and other threads
+        // read them.
         event.breadcrumbs = event.breadcrumbs?
             .filter { $0.category == breadcrumbCategory }
             .map { breadcrumb in
-                breadcrumb.message = breadcrumb.message.map(redact)
-                breadcrumb.data = nil
-                return breadcrumb
+                let copy = Breadcrumb(level: breadcrumb.level, category: breadcrumb.category)
+                copy.timestamp = breadcrumb.timestamp
+                copy.message = breadcrumb.message.map(redact)
+                return copy
             }
         for exception in event.exceptions ?? [] {
-            let thrown = ["nsexception", "cpp_exception"].contains(exception.mechanism?.type)
-            exception.value = thrown ? "[message removed]" : exception.value.map(redact)
+            exception.value = exception.value.map { value in
+                exception.mechanism?.handled == false && !isCrashCode(value)
+                    ? "[message removed]" : redact(value)
+            }
             exception.mechanism?.desc = exception.mechanism?.desc.map(redact)
             exception.mechanism?.data = nil
             scrub(exception.stacktrace)
@@ -164,6 +173,11 @@ public enum ErrorReports {
         }
         scrub(event.stacktrace)
         return event
+    }
+
+    /// A crash's codes, as the SDK writes them when the crash left no text.
+    private static func isCrashCode(_ value: String) -> Bool {
+        value.wholeMatch(of: /Exception \d+, Code \d+, Subcode \d+/) != nil
     }
 
     private static func scrub(_ stacktrace: SentryStacktrace?) {
@@ -188,35 +202,45 @@ public enum ErrorReports {
                 in: text, range: NSRange(text.startIndex..., in: text),
                 withTemplate: replacement)
         }
-        return text
+        return redactIPs(text)
+    }
+
+    /// Replaces each IPv4 address but loopback, as the server does: an
+    /// address is found first, then kept if it starts `127.`.
+    private static func redactIPs(_ text: String) -> String {
+        text.replacing(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) { found in
+            found.output.hasPrefix("127.") ? String(found.output) : "[ip]"
+        }
     }
 
     /// Each pattern and what replaces it, in order: a URL before the address
-    /// it may hold, and a home folder before the rest of its path.
+    /// it may hold, and a home folder before the rest of its path. IP
+    /// addresses come after, in `redactIPs`.
     nonisolated(unsafe) private static let rules: [(NSRegularExpression, String)] = [
         // What a panic said, which can quote anything it was handling.
         (#"(?s)panicked.*"#, "panicked [message removed]"),
+        // What an engine panic said, as the bindings throw it.
+        (#"(?s)rustPanic\(.*"#, "rustPanic([message removed])"),
         // What a Swift crash said, as a crash report carries it.
         (#"(?s)\b(Fatal error|Precondition failed|Assertion failed): .*"#, "$1: [message removed]"),
         (#"\b[A-Za-z][A-Za-z0-9+.-]*://\S+"#, "[url]"),
         // Our access, refresh and Website session tokens.
         (#"\bph[ars]_[A-Za-z0-9_-]+"#, "[token]"),
         (#"[^\s@<>"'(),;:\[\]]+@[^\s@<>"'(),;:\[\]]+\.[^\s@<>"'(),;:\[\]]+"#, "[address]"),
-        // An IPv4 address that isn't loopback.
-        (#"\b(?!127\.)(?:\d{1,3}\.){3}\d{1,3}\b"#, "[ip]"),
         (#"/Users/[^/\s]+"#, "/Users/[user]"),
     ].map { pattern, replacement in
         // The patterns are literals, tested above.
         (try! NSRegularExpression(pattern: pattern), replacement)
     }
 
-    /// What a log line says happened, without the `name=value` fields the
-    /// engine adds after it, which carry IDs: errors are grouped by it.
+    /// What a log line says happened, without what follows it: the
+    /// `name=value` fields the engine adds, or the error the app adds after
+    /// `: `, which carry IDs. Errors are grouped by it.
     static func headline(of message: String) -> String {
         guard
-            let field = message.range(
-                of: #" [A-Za-z_][A-Za-z0-9_.]*="#, options: .regularExpression)
+            let rest = message.range(
+                of: #" [A-Za-z_][A-Za-z0-9_.]*=|: "#, options: .regularExpression)
         else { return message }
-        return String(message[..<field.lowerBound])
+        return String(message[..<rest.lowerBound])
     }
 }

@@ -57,7 +57,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         #if DEBUG
             // `-PosthouseReportTest error` or `crash` does what the Debug
             // menu's item does, for a check from the command line.
-            switch UserDefaults.standard.string(forKey: "PosthouseReportTest") {
+            // Only an argument: a saved setting would crash every launch.
+            let arguments = ProcessInfo.processInfo.arguments
+            let test = arguments.firstIndex(of: "-PosthouseReportTest")
+                .flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+            switch test {
             case "error": reportTestError(nil)
             case "crash": crashForTest(nil)
             default: break

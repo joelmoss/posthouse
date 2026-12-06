@@ -677,7 +677,9 @@ arrive in M2.
   nothing else: no sessions, hangs, tracing, screenshots, the SDK's own
   breadcrumbs or user context. Every event is scrubbed as the server's are:
   addresses, URLs, our tokens, IP addresses and home folder names are
-  replaced, and what a crash or exception said is removed.
+  replaced, and what a crash or exception said is removed. An uncaught
+  exception, which AppKit would log and carry on past, quits the app and is
+  reported.
 - **Tests** cover the app's own logic (row formatting, sidebar order, keeping
   the selection) and one test per point where it uses the engine, and the
   views' wiring in a test bundle with no host app. Apple CI builds the app

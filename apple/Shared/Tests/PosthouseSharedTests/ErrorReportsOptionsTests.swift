@@ -26,7 +26,9 @@ import Testing
 
     #expect(options.enabled)
     #expect(options.enableCrashHandler)
-    #expect(options.enableUncaughtNSExceptionReporting)
+    #if os(macOS)
+        #expect(options.enableUncaughtNSExceptionReporting)
+    #endif
     // Nothing about the User, the screen, the network or the Mac's memory.
     #expect(!options.sendDefaultPii)
     #expect(!options.enableMemoryIntrospection)
