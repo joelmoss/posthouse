@@ -120,3 +120,26 @@ private func until(_ condition: () -> Bool) async throws {
 
     #expect(window.firstResponder === controller.sidebarController.outlineView)
 }
+
+@MainActor
+@Test func tabReachesAnEarlierMessageAndReturnOpensIt() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let thread = UUID()
+    let older = aMessage(threadID: thread, receivedAt: .now - 3600)
+    let newest = aMessage(threadID: thread)
+    engine.inboxRows = [aRow(threadID: thread)]
+    engine.threadMessages[thread] = [older, newest]
+    let controller = MainWindowController(session: session)
+    defer { controller.close() }
+    let window = try #require(controller.window)
+    let reader = controller.readerController
+    reader.reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    window.makeFirstResponder(reader.documentView)
+
+    reader.documentView.keyDown(with: try key("\t", code: 48))
+    let header = try #require(reader.messageViews.first?.header)
+    #expect(window.firstResponder === header)
+    header.keyDown(with: try key("\r", code: 36))
+
+    #expect(reader.reader.isOpen(older.id))
+}
