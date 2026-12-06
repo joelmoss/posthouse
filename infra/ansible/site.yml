@@ -1,13 +1,23 @@
 ---
 # The production server, from blank. bin/provision runs it with posthouse-ops'
 # inventory (README.md).
+#
+# SSH comes in over Tailscale, and Hetzner's firewall keeps port 22 shut to
+# the internet. bin/provision --public opens 22 to the admin allowlist for one
+# run, for a new server or one that has fallen off the tailnet. That run shuts
+# 22 again at the end, but only once it has signed in over the tailnet itself.
 
-- name: Put Hetzner's Cloud Firewall in front of the servers
+- name: Open SSH to the admin allowlist, for this run only
   hosts: posthouse
   gather_facts: false
   become: false
-  roles:
-    - cloud_firewall
+  tasks:
+    - name: Open port 22 to the allowlist
+      ansible.builtin.include_role:
+        name: cloud_firewall
+      vars:
+        cloud_firewall_open_ssh: true
+      when: posthouse_public_ssh | bool
 
 # A blank server takes only root. The base role then shuts root out, so later
 # runs sign in as the admin user. Try the admin user first, and fall back to
@@ -37,7 +47,11 @@
     # message that points away from the cause, so it stops the run here.
     - name: Stop when the server can't be reached at all
       ansible.builtin.fail:
-        msg: "Couldn't reach {{ inventory_hostname }} as {{ posthouse_admin_user }}: {{ site_admin_sign_in.msg | default('') }}"
+        msg: >-
+          Couldn't reach {{ inventory_hostname }} as {{ posthouse_admin_user }}
+          at {{ ansible_host }}: {{ site_admin_sign_in.msg | default('') }}
+          {{ '' if posthouse_public_ssh | bool else
+             'If the server is new, or has fallen off the tailnet, run bin/provision --public.' }}
       when:
         - site_admin_sign_in.unreachable | default(false)
         - "'Permission denied' not in site_admin_sign_in.msg | default('')"
@@ -59,8 +73,29 @@
       register: site_python
       changed_when: "'python3' not in site_python.stdout_lines | first | default('')"
 
-- name: Set up the server's base
+- name: Set up the server
   hosts: posthouse
   become: true
   roles:
     - base
+    - tailscale
+
+- name: Shut SSH to the internet
+  hosts: posthouse
+  gather_facts: false
+  become: false
+  tasks:
+    # If this fails, port 22 stays open to the allowlist, and the run stops
+    # here: nothing is shut until the tailnet is proved to work.
+    - name: Prove the admin user can sign in over the tailnet
+      ansible.builtin.raw: sudo -n true
+      vars:
+        ansible_host: "{{ posthouse_tailnet_name }}"
+        ansible_user: "{{ posthouse_admin_user }}"
+        ansible_become: false
+      check_mode: false
+      changed_when: false
+
+    - name: Set the firewall, with port 22 shut
+      ansible.builtin.include_role:
+        name: cloud_firewall

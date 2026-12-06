@@ -1,0 +1,37 @@
+---
+- name: Check whether the server is on the tailnet
+  ansible.builtin.command: tailscale status --json
+  register: tailscale_status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Join with the auth key from Secret Manager
+  when: (tailscale_status.stdout | default('{}', true) | from_json).BackendState | default('') != 'Running'
+  block:
+    # /run is in memory, so the key never reaches the disk.
+    - name: Put the auth key where tailscale up can read it
+      ansible.builtin.copy:
+        content: "{{ lookup('posthouse_secret', tailscale_auth_key_secret) }}"
+        dest: /run/tailscale-auth-key
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    # file: keeps the key out of the command line, where ps would show it.
+    - name: Join the tailnet
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - up
+          - --auth-key=file:/run/tailscale-auth-key
+          - --hostname={{ tailscale_hostname }}
+          - --accept-dns=false
+      changed_when: true
+
+  always:
+    - name: Remove the auth key
+      ansible.builtin.file:
+        path: /run/tailscale-auth-key
+        state: absent

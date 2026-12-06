@@ -1,3 +1,31 @@
 ---
 # Every IPv4 and IPv6 address.
 cloud_firewall_anywhere: ["0.0.0.0/0", "::/0"]
+
+cloud_firewall_public_rules:
+  - description: Mail
+    direction: in
+    protocol: tcp
+    port: "25"
+    source_ips: "{{ cloud_firewall_anywhere }}"
+  - description: HTTP
+    direction: in
+    protocol: tcp
+    port: "80"
+    source_ips: "{{ cloud_firewall_anywhere }}"
+  - description: HTTPS
+    direction: in
+    protocol: tcp
+    port: "443"
+    source_ips: "{{ cloud_firewall_anywhere }}"
+  - description: Ping and path MTU discovery
+    direction: in
+    protocol: icmp
+    source_ips: "{{ cloud_firewall_anywhere }}"
+
+cloud_firewall_ssh_rules:
+  - description: SSH, from the admin allowlist, for a first run or a way back in
+    direction: in
+    protocol: tcp
+    port: "22"
+    source_ips: "{{ posthouse_admin_allowlist }}"

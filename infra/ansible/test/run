@@ -10,8 +10,9 @@
 #                       checked (test/verify.yml)
 #
 # A container can't take swap or a new hostname, and won't run timesyncd, so
-# those tasks are skipped here; the Cloud Firewall needs Hetzner. Those are
-# checked on a throwaway server (README.md).
+# those tasks are skipped here, as is joining the tailnet, which needs a real
+# auth key; the Cloud Firewall needs Hetzner. Those are checked on a throwaway
+# server (README.md).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -55,7 +56,7 @@ container() {
 
   converge() {
     PATH="$fake_bin:$PATH" with_ansible ansible-playbook -i test/inventory.yml \
-      test/converge.yml --skip-tags swap,hostname,timesync "$@"
+      test/converge.yml --skip-tags swap,hostname,timesync,tailscale_join "$@"
   }
 
   echo "First run:"
