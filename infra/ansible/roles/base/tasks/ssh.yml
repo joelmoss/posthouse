@@ -12,6 +12,11 @@
     validate: /usr/sbin/sshd -t -f %s
   notify: Reload sshd
 
+# Now, not at the end of the play: if a later task fails, the next run finds
+# this file unchanged and wouldn't reload sshd, leaving the old settings live.
+- name: Load the new SSH settings
+  ansible.builtin.meta: flush_handlers
+
 - name: Make sure sshd is running
   ansible.builtin.systemd_service:
     name: ssh

@@ -8,31 +8,75 @@
     append: true
     # No password at all: it signs in by key, and sudo doesn't ask for one.
     password_lock: true
+  register: base_admin
 
-- name: Give the admin user its SSH keys, and only those
-  ansible.posix.authorized_key:
-    user: "{{ posthouse_admin_user }}"
-    key: "{{ posthouse_admin_ssh_keys | join('\n') }}"
-    exclusive: true
+# Kept, to put back if the new keys don't work.
+- name: Read the admin user's current keys
+  ansible.builtin.slurp:
+    src: "{{ base_admin.home }}/.ssh/authorized_keys"
+  register: base_admin_old_keys
+  failed_when: false
+  when: base_admin.home is defined
 
-- name: Let the admin user use sudo without a password
-  ansible.builtin.copy:
-    content: "{{ posthouse_admin_user }} ALL=(ALL:ALL) NOPASSWD: ALL\n"
-    dest: /etc/sudoers.d/posthouse-admin
-    owner: root
-    group: root
-    mode: "0440"
-    validate: visudo -cf %s
+- name: Change the admin user's keys and sudo only if it can still sign in
+  block:
+    - name: Give the admin user its SSH keys, and only those
+      ansible.posix.authorized_key:
+        user: "{{ posthouse_admin_user }}"
+        key: "{{ posthouse_admin_ssh_keys | join('\n') }}"
+        exclusive: true
+      register: base_admin_keys
 
-# Before SSH is locked down, while this run is still signed in as root: a key
-# that doesn't work, or sudo that asks for a password, stops the run here
-# instead of leaving a server nobody can sign in to.
-- name: Prove the admin user can sign in and use sudo
-  ansible.builtin.raw: sudo -n true
-  vars:
-    ansible_user: "{{ posthouse_admin_user }}"
-    ansible_become: false
-  changed_when: false
-  when:
-    - posthouse_sign_in_as | default('') == 'root'
-    - not ansible_check_mode
+    - name: Let the admin user use sudo without a password
+      ansible.builtin.copy:
+        content: "{{ posthouse_admin_user }} ALL=(ALL:ALL) NOPASSWD: ALL\n"
+        dest: /etc/sudoers.d/posthouse-admin
+        owner: root
+        group: root
+        mode: "0440"
+        validate: visudo -cf %s
+      register: base_admin_sudo
+
+    # A new SSH connection, not this run's open one, so it tests the keys
+    # now on the server. On a new server this runs before root is shut out,
+    # and on a built one before the run reports success with keys that
+    # don't work.
+    - name: Prove the admin user can sign in afresh and use sudo
+      ansible.builtin.raw: sudo -n true
+      vars:
+        ansible_user: "{{ posthouse_admin_user }}"
+        ansible_become: false
+        ansible_ssh_args: -o ControlMaster=no -o StrictHostKeyChecking=accept-new
+      register: base_admin_proof
+      # A refused sign-in is "unreachable", which rescue doesn't catch, so
+      # the next task turns it into a failure.
+      ignore_unreachable: true
+      failed_when: false
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - posthouse_sign_in_as | default('') == 'root' or base_admin_keys is changed or base_admin_sudo is changed
+
+    - name: Fail when the admin user couldn't sign in or use sudo
+      ansible.builtin.fail:
+        msg: "{{ base_admin_proof.msg | default(base_admin_proof.stderr | default('sudo -n true failed')) }}"
+      when:
+        - base_admin_proof is not skipped
+        - base_admin_proof.unreachable | default(false) or base_admin_proof.rc | default(0) != 0
+
+  # This run's own connection is still open, so it can put the old keys back.
+  rescue:
+    - name: Put the admin user's old keys back
+      ansible.builtin.copy:
+        content: "{{ base_admin_old_keys.content | b64decode }}"
+        dest: "{{ base_admin.home }}/.ssh/authorized_keys"
+        owner: "{{ posthouse_admin_user }}"
+        group: "{{ posthouse_admin_user }}"
+        mode: "0600"
+      when: base_admin_old_keys.content is defined
+
+    - name: Stop, since the admin user couldn't sign in
+      ansible.builtin.fail:
+        msg: >-
+          The admin user couldn't sign in with the new keys, or use sudo, so
+          the old keys were put back. Check posthouse_admin_ssh_keys.

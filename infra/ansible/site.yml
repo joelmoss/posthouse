@@ -93,8 +93,20 @@
         ansible_host: "{{ posthouse_tailnet_name }}"
         ansible_user: "{{ posthouse_admin_user }}"
         ansible_become: false
+        # A new connection, so it proves a fresh sign-in works.
+        ansible_ssh_args: -o ControlMaster=no -o StrictHostKeyChecking=accept-new
       check_mode: false
       changed_when: false
+
+    # The firewall is shared: if any server dropped out of this run, it may
+    # still need port 22, so the others mustn't shut it. Every server fails
+    # here, so none goes on to the next task.
+    - name: Stop unless every server got this far
+      ansible.builtin.fail:
+        msg: >-
+          Port 22 is left open, since these servers failed earlier in the run:
+          {{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }}
+      when: ansible_play_hosts | length < ansible_play_hosts_all | length
 
     - name: Set the firewall, with port 22 shut
       ansible.builtin.include_role:
