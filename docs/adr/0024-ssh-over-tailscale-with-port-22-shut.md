@@ -48,7 +48,8 @@ the tailnet itself, so it can never shut Joel out.
 - **Joining.** The `tailscale` role joins a server with a tagged,
   pre-approved, one-off auth key from Secret Manager
   ([ADR 0005](0005-secrets-and-private-config.md)), read only when the
-  server isn't on the tailnet yet and kept in memory. A tagged device's key
+  server isn't on the tailnet yet and passed to `tailscale up` on its
+  input, so it never reaches the server's disk. A tagged device's key
   doesn't expire, so a server doesn't drop off the tailnet after 180 days.
   An auth key lasts at most 90 days, so a fresh one is made before building
   a server.

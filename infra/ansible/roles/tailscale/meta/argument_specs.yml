@@ -7,8 +7,8 @@ argument_specs:
         server to the tailnet. SSH reaches the server only over the tailnet,
         and Hetzner's firewall keeps port 22 shut to the internet.
       - Joins only when the server isn't on the tailnet already, and only
-        then reads the auth key from Secret Manager. The key is written to
-        /run (memory, not disk) for the join and removed straight after.
+        then reads the auth key from Secret Manager. The key goes to
+        tailscale up on its input, so it never reaches the server's disk.
       - Tailscale doesn't change the server's DNS (--accept-dns=false), since the
         mail edge's blocklist lookups depend on the server's own resolver.
       - Tailscale updates itself (tailscale set --auto-update), since its

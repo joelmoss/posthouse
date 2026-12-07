@@ -33,11 +33,19 @@
     mode: "0644"
   register: tailscale_repo
 
+# Also when the list is missing, after a run that added the repository but
+# failed before apt fetched it.
+- name: Look for Tailscale's package list
+  ansible.builtin.find:
+    paths: /var/lib/apt/lists
+    patterns: pkgs.tailscale.com_*
+  register: tailscale_lists
+
 - name: Install Tailscale
   ansible.builtin.apt:
     name: tailscale
     state: present
-    update_cache: "{{ tailscale_repo is changed }}"
+    update_cache: "{{ tailscale_repo is changed or tailscale_lists.matched == 0 }}"
 
 - name: Run Tailscale
   ansible.builtin.systemd_service:

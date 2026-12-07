@@ -33,7 +33,9 @@ SSH records each server's host key under its inventory name
 first `--public` run and checked on every run after, over the tailnet too,
 so another machine answering to the server's name is refused. A rebuilt
 server has a new key: remove the old one first with
-`ssh-keygen -R mx1.example.net` (its inventory name).
+`ssh-keygen -R mx1.example.net` (its inventory name). Remove the old server
+from the tailnet in Tailscale's admin console too: while it's there, a new
+one with the same name joins as `mx1-1`, which Ansible won't find.
 
 ## What it sets up
 
@@ -60,7 +62,8 @@ server has a new key: remove the old one first with
      is told to leave the hostname alone.
 4. **`tailscale`**: Tailscale from its own apt repository. A server not on
    the tailnet yet joins it with the auth key from Secret Manager, which is
-   read only then, and only kept in memory. Its tailnet name is the first
+   read only then, and passed to `tailscale up` on its input, never through
+   a file on the server. Its tailnet name is the first
    part of its host name (`mx1`), and Ansible reaches it by its full MagicDNS
    name, `mx1.<posthouse_tailnet_domain>`, never a bare name the local
    network's DNS could answer. Tailscale is told not to change the server's
