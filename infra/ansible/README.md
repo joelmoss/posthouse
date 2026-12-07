@@ -17,6 +17,8 @@ This folder is public, so it holds no real names, addresses or secrets:
 SSH comes in over Tailscale, a private network between Joel's Mac and the
 servers. Hetzner's firewall keeps port 22 shut to the internet, so the
 server's own address doesn't matter, and neither does where the Mac is.
+[ADR 0024](../../docs/adr/0024-ssh-over-tailscale-with-port-22-shut.md)
+records why.
 
 A new server isn't on the tailnet yet, and a server can fall off it.
 `bin/provision --public` is for those times. It opens port 22 to

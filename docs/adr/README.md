@@ -29,3 +29,4 @@ record instead.
 | [0021](0021-required-addresses.md) | `postmaster@` and `abuse@` are Required addresses |
 | [0022](0022-rusqlite-in-the-engine.md) | `rusqlite` in the engine, with one writer and a pool of readers |
 | [0023](0023-tokens-in-the-keychain-after-first-unlock.md) | Tokens in the Keychain after first unlock, on this Device only |
+| [0024](0024-ssh-over-tailscale-with-port-22-shut.md) | SSH over Tailscale, with port 22 shut except for a first run or a way back in |
