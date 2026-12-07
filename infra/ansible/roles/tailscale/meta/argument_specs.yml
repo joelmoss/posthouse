@@ -11,6 +11,9 @@ argument_specs:
         /run (memory, not disk) for the join and removed straight after.
       - Tailscale doesn't change the server's DNS (--accept-dns=false), since the
         mail edge's blocklist lookups depend on the server's own resolver.
+      - Tailscale updates itself (tailscale set --auto-update), since its
+        package isn't a Debian security update and unattended-upgrades
+        leaves it alone.
     options:
       tailscale_hostname:
         description: The server's name on the tailnet.
