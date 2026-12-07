@@ -62,7 +62,8 @@ server has a new key: remove the old one first with
    part of its host name (`mx1`), and Ansible reaches it by its full MagicDNS
    name, `mx1.<posthouse_tailnet_domain>`, never a bare name the local
    network's DNS could answer. Tailscale is told not to change the server's
-   DNS, which the mail edge's blocklist lookups rely on.
+   DNS, which the mail edge's blocklist lookups rely on, and to update
+   itself, since unattended-upgrades installs only Debian's security fixes.
 5. **Shutting SSH**: the admin user signs in over the tailnet, then
    `cloud_firewall` sets the firewall with 22 shut. It lets in 25, 80 and 443
    from anywhere, and ICMP so ping and path MTU discovery work. All other
@@ -129,7 +130,7 @@ This runs `ansible-lint` and the lookup's tests. It then applies the base
 and Tailscale roles twice to a Debian 13 container running systemd. The
 second run must change nothing, nor must a `--check` run after it, and
 `test/verify.yml` then checks SSH, sudo, the log cap, the update settings,
-Tailscale's DNS setting and an installed secret. CI runs the same script.
+Tailscale's DNS and auto-update settings, and an installed secret. CI runs the same script.
 
 A container can't test swap, the hostname, time sync, the Cloud Firewall,
 joining the tailnet or the switch from root to the admin user. To check

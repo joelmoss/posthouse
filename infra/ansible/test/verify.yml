@@ -85,3 +85,8 @@
     - name: Tailscale runs, and leaves the server's DNS alone
       ansible.builtin.assert:
         that: not (verify_tailscale_prefs.stdout | from_json).CorpDNS
+
+    - name: Tailscale updates itself
+      ansible.builtin.assert:
+        that: (verify_tailscale_prefs.stdout | from_json).AutoUpdate.Apply | default(false, true)
+        fail_msg: "AutoUpdate is {{ (verify_tailscale_prefs.stdout | from_json).AutoUpdate | default('missing') | to_json }}"

@@ -49,7 +49,7 @@
   ansible.builtin.import_tasks: join.yml
   tags: [tailscale_join]
 
-# tailscale up doesn't keep its flags as settings, so set this one for good,
+# tailscale up doesn't keep its flags as settings, so set these for good,
 # on a server that joined before too.
 - name: Read Tailscale's settings
   ansible.builtin.command: tailscale debug prefs
@@ -60,4 +60,11 @@
 - name: Leave the server's DNS alone
   ansible.builtin.command: tailscale set --accept-dns=false
   when: (tailscale_prefs.stdout | from_json).CorpDNS | default(true)
+  changed_when: true
+
+# Tailscale's package isn't a Debian security update, so unattended-upgrades
+# leaves it alone; Tailscale updates itself instead.
+- name: Let Tailscale update itself
+  ansible.builtin.command: tailscale set --auto-update
+  when: not ((tailscale_prefs.stdout | from_json).AutoUpdate.Apply | default(false, true))
   changed_when: true
