@@ -366,10 +366,13 @@ payment, the iPhone app, search, import, actions such as archive and labels.
     creates roles and hands the audit table to `posthouse_audit_prune`; the
     server signs in as a member of `posthouse_server`, with the rights it
     needs on every other table; and `posthouse_audit_prune` gets a login,
-    whose address the server reads from `POSTHOUSE_AUDIT_DATABASE_URL`. Each
-    role signs in over Postgres's local socket as a matching Linux user
-    (peer authentication), so there are no database passwords, and Postgres
-    doesn't listen on the network.
+    whose address the server reads from `POSTHOUSE_AUDIT_DATABASE_URL`. Every
+    role signs in over Postgres's local socket by peer authentication, so
+    there are no database passwords, and Postgres doesn't listen on the
+    network. The server opens both its connections from one process, so
+    they come from the same Linux user: a `pg_ident.conf` map, used by the
+    `pg_hba.conf` rule for the socket, lets that user sign in as both its
+    `posthouse_server` member and `posthouse_audit_prune`, and nothing else.
 
     The server is built once, on its permanent IPs, so step 10 starts with
     the first three steps of the
