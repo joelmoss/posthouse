@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+# Read after postgresql.conf, so these win.
+
+# The local socket only: nothing reaches Postgres over the network.
+listen_addresses = ''
+
+{% if database_backup | bool %}
+# The change log goes to the backup bucket as each file fills, and at least
+# once a minute, so a lost server costs at most a few minutes of changes.
+archive_mode = on
+archive_command = 'pgbackrest --stanza={{ database_stanza }} archive-push %p'
+archive_timeout = 60
+{% else %}
+# A restore drill's server: it reads the backups, and adds nothing to them.
+archive_mode = off
+{% endif %}

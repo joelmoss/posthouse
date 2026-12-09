@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+# Which roles each Linux user may sign in as, and nothing else.
+#
+# The server opens both its connections from one process, so one Linux user
+# signs in as both its login and the audit trail's prune role. The admin user
+# migrates, as the deploy does.
+#
+# MAP        LINUX USER  ROLE
+posthouse    {{ database_service_user }}  {{ database_server_login }}
+posthouse    {{ database_service_user }}  posthouse_audit_prune
+posthouse    {{ database_admin_user }}  {{ database_admin_role }}

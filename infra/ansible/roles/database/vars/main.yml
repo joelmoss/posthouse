@@ -1,0 +1,5 @@
+---
+database_cluster_name: "{{ database_postgres_version }}-main"
+database_data: /var/lib/postgresql/{{ database_postgres_version }}/main
+database_config: /etc/postgresql/{{ database_postgres_version }}/main
+database_stanza: posthouse

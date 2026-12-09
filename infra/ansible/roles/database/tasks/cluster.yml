@@ -1,0 +1,50 @@
+---
+- name: Check whether the cluster exists
+  ansible.builtin.stat:
+    path: "{{ database_data }}/PG_VERSION"
+  register: database_cluster
+
+# Only ever on a server with no cluster: never over one, nor over one that a
+# restore brought back. The same locale as the local stack
+# (infra/local/compose.yml), so text sorts the same, and operating system
+# upgrades can't change how it sorts under the indexes.
+- name: Create the cluster, with the builtin C.UTF-8 locale
+  when: not database_cluster.stat.exists
+  ansible.builtin.command:
+    argv:
+      - pg_createcluster
+      - --locale=C.UTF-8
+      - "{{ database_postgres_version }}"
+      - main
+      - --
+      - --locale-provider=builtin
+      - --builtin-locale=C.UTF-8
+      - --encoding=UTF8
+  changed_when: true
+
+- name: Set Postgres's settings
+  ansible.builtin.template:
+    src: postgresql.conf.j2
+    dest: "{{ database_config }}/conf.d/posthouse.conf"
+    owner: postgres
+    group: postgres
+    mode: "0644"
+  notify: Restart Postgres
+
+- name: Allow sign-ins only over the local socket, by peer
+  ansible.builtin.template:
+    src: pg_hba.conf.j2
+    dest: "{{ database_config }}/pg_hba.conf"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: Reload Postgres
+
+- name: Map Linux users to the roles they may sign in as
+  ansible.builtin.template:
+    src: pg_ident.conf.j2
+    dest: "{{ database_config }}/pg_ident.conf"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: Reload Postgres

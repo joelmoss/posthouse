@@ -1,0 +1,60 @@
+---
+# The roles migrations/0004_audit.sql and 20261209230000_server_rights.sql
+# expect, made here first so they can sign in. None has a password: they sign
+# in by peer (pg_ident.conf.j2). Run as postgres, the cluster's superuser.
+- name: Create the roles
+  # As variables, not become:, which the inventory's own ansible_become would
+  # outrank (group_vars/posthouse/connection.yml).
+  vars:
+    ansible_become: true
+    ansible_become_user: postgres
+  block:
+    # A group, with no sign-in of its own: the server's login is a member.
+    - name: Create posthouse_server
+      community.postgresql.postgresql_user:
+        name: posthouse_server
+        role_attr_flags: NOLOGIN
+
+    - name: Create posthouse_audit_prune, which drops the audit trail's old months
+      community.postgresql.postgresql_user:
+        name: posthouse_audit_prune
+        role_attr_flags: LOGIN
+
+    - name: Create the server's login
+      community.postgresql.postgresql_user:
+        name: "{{ database_server_login }}"
+        role_attr_flags: LOGIN
+
+    - name: Make the server's login a member of posthouse_server
+      community.postgresql.postgresql_membership:
+        groups: [posthouse_server]
+        target_roles: ["{{ database_server_login }}"]
+
+    # CREATEROLE: migrations/0004 creates its roles if they're missing, and
+    # Postgres checks the right to before it finds they exist.
+    - name: Create the admin role, which migrates
+      community.postgresql.postgresql_user:
+        name: "{{ database_admin_role }}"
+        role_attr_flags: LOGIN,CREATEROLE
+
+    # 0004 hands the audit trail to posthouse_audit_prune, and creates its
+    # months as that role.
+    - name: Let the admin role act as posthouse_audit_prune
+      community.postgresql.postgresql_membership:
+        groups: [posthouse_audit_prune]
+        target_roles: ["{{ database_admin_role }}"]
+
+    - name: Create the database, owned by the admin role
+      community.postgresql.postgresql_db:
+        name: "{{ database_name }}"
+        owner: "{{ database_admin_role }}"
+
+    # The new owner of a table must be able to create in its schema, and
+    # since Postgres 15 only the database's owner can create in public.
+    - name: Let posthouse_audit_prune own the audit trail in public
+      community.postgresql.postgresql_privs:
+        login_db: "{{ database_name }}"
+        type: schema
+        objs: public
+        privs: CREATE
+        roles: posthouse_audit_prune

@@ -5,8 +5,15 @@ posthouse:
       ansible_connection: community.docker.docker
       # Signed in as root, as on a blank server, which has no sudo yet.
       ansible_become: false
+      # So tasks can run as postgres, as SSH's pipelining lets them on a
+      # server (ansible.cfg).
+      ansible_pipelining: true
   vars:
     posthouse_secrets_project: test-project
+    posthouse_service_user: posthouse
+    # A folder in the container, for a bucket.
+    database_backup_repo_type: posix
+    database_backup_repo_path: /var/lib/pgbackrest
     posthouse_admin_user: admin
     posthouse_admin_ssh_keys:
       - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyForTestsOnlyFakeKeyForTestsOnly1 test@example

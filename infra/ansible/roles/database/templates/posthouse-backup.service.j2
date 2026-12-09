@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Posthouse's nightly full backup of Postgres, with pgBackRest
+After=postgresql@{{ database_cluster_name }}.service
+Requires=postgresql@{{ database_cluster_name }}.service
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+# Also expires backups more than {{ database_backup_days }} days old.
+ExecStart=/usr/bin/pgbackrest --stanza={{ database_stanza }} --type=full backup

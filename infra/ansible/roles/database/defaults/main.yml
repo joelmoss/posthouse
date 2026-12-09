@@ -1,0 +1,36 @@
+---
+database_postgres_version: 18
+database_name: posthouse
+
+# The server signs in as database_server_login, a member of posthouse_server
+# (migrations/0004 and 20261209230000), and as posthouse_audit_prune for the
+# audit trail's months. Both come from the service user's one process.
+database_service_user: "{{ posthouse_service_user }}"
+database_server_login: posthouse
+
+# The deploy runs posthouse-server migrate as this role, signed in as the
+# admin user (docs/build-plan.md, step 10).
+database_admin_role: posthouse_admin
+database_admin_user: "{{ posthouse_admin_user }}"
+
+# false on a restore drill's server: it reads the backups but mustn't add to
+# them, so it archives nothing and takes no backups.
+database_backup: true
+
+# s3 for Hetzner's Object Storage; test/run uses posix, a folder on the
+# container.
+database_backup_repo_type: s3
+database_backup_repo_path: /posthouse
+database_backup_s3_endpoint: "{{ posthouse_backup_s3_endpoint | default('') }}"
+database_backup_s3_region: "{{ posthouse_backup_s3_region | default('') }}"
+database_backup_s3_bucket: "{{ posthouse_backup_s3_bucket | default('') }}"
+
+# Full backups kept for this many days, with the change log between them.
+database_backup_days: 14
+# When the nightly full backup starts, in the server's time (UTC).
+database_backup_time: "02:30"
+
+# Secrets in Secret Manager (README.md).
+database_backup_passphrase_secret: pgbackrest-passphrase
+database_backup_key_id_secret: backup-bucket-key-id
+database_backup_key_secret_secret: backup-bucket-key-secret

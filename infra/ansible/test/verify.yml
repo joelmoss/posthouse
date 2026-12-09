@@ -90,3 +90,126 @@
       ansible.builtin.assert:
         that: (verify_tailscale_prefs.stdout | from_json).AutoUpdate.Apply | default(false, true)
         fail_msg: "AutoUpdate is {{ (verify_tailscale_prefs.stdout | from_json).AutoUpdate | default('missing') | to_json }}"
+
+    # Postgres, as the database role set it up.
+    - name: Read the database's locale, the sign-in setting and any passwords
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -Atc
+          - >-
+            SELECT datlocprovider::text || ' ' || datlocale FROM pg_database WHERE datname = 'posthouse'
+            UNION ALL SELECT 'listen ' || current_setting('listen_addresses')
+            UNION ALL SELECT 'passwords ' || count(*)::text FROM pg_authid WHERE rolpassword IS NOT NULL
+            UNION ALL SELECT 'archived ' || archived_count::text || ' failed ' || failed_count::text FROM pg_stat_archiver
+      register: verify_postgres
+      changed_when: false
+
+    - name: Postgres uses the builtin C.UTF-8 locale, the socket only, and no passwords
+      ansible.builtin.assert:
+        that:
+          - verify_postgres.stdout_lines[0] == 'b C.UTF-8'
+          - verify_postgres.stdout_lines[1] == 'listen '
+          - verify_postgres.stdout_lines[2] == 'passwords 0'
+          - verify_postgres.stdout_lines[3] is match('archived [1-9][0-9]* failed 0$')
+        fail_msg: "{{ verify_postgres.stdout_lines }}"
+
+    # Each Linux user may sign in as its own roles, and as no other.
+    - name: Try each Linux user's sign-ins
+      ansible.builtin.command:
+        argv: [runuser, -u, "{{ item.user }}", --, psql, "dbname=posthouse user={{ item.role }}", -Atc, SELECT current_user]
+      register: verify_sign_ins
+      changed_when: false
+      failed_when: (verify_sign_ins.rc == 0) != item.allowed
+      loop:
+        - {user: posthouse, role: posthouse, allowed: true}
+        - {user: posthouse, role: posthouse_audit_prune, allowed: true}
+        - {user: posthouse, role: posthouse_admin, allowed: false}
+        - {user: posthouse, role: postgres, allowed: false}
+        - {user: admin, role: posthouse_admin, allowed: true}
+        - {user: admin, role: posthouse, allowed: false}
+        - {user: admin, role: posthouse_audit_prune, allowed: false}
+      loop_control:
+        label: "{{ item.user }} as {{ item.role }}"
+
+    - name: Check pgBackRest's stanza, which pushes a change log file and waits for it
+      ansible.builtin.command: runuser -u postgres -- pgbackrest --stanza=posthouse check
+      changed_when: false
+
+    - name: Read the backups
+      ansible.builtin.command: runuser -u postgres -- pgbackrest --stanza=posthouse --output=json info
+      register: verify_backups
+      changed_when: false
+
+    - name: There is a full backup
+      ansible.builtin.assert:
+        that: (verify_backups.stdout | from_json | first).backup | selectattr('type', 'eq', 'full') | list | length >= 1
+
+    - name: Check pgBackRest's settings file, which holds its secrets
+      ansible.builtin.stat:
+        path: /etc/pgbackrest/pgbackrest.conf
+      register: verify_pgbackrest_conf
+
+    - name: Only root and postgres can read it
+      ansible.builtin.assert:
+        that:
+          - verify_pgbackrest_conf.stat.pw_name == 'root'
+          - verify_pgbackrest_conf.stat.gr_name == 'postgres'
+          - verify_pgbackrest_conf.stat.mode == '0640'
+
+    - name: Read the nightly backup's timer
+      ansible.builtin.systemd_service:
+        name: posthouse-backup.timer
+      register: verify_timer
+
+    - name: The nightly backup's timer is on
+      ansible.builtin.assert:
+        that:
+          - verify_timer.status.UnitFileState == 'enabled'
+          - verify_timer.status.ActiveState == 'active'
+
+    # What the deploy will do (#99), by hand: migrate as the admin user, then
+    # use the database as the server would.
+    - name: Copy in the migrations
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../../migrations/"
+        dest: /tmp/migrations/
+        mode: "0644"
+      changed_when: false
+
+    - name: Run the migrations as the admin role, each in a transaction
+      ansible.builtin.shell: |
+        set -e
+        for file in /tmp/migrations/*.sql; do
+          runuser -u admin -- psql "dbname=posthouse user=posthouse_admin" -1 -q -v ON_ERROR_STOP=1 -f "$file" >/dev/null
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Use the database as the server's login
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - posthouse
+          - --
+          - psql
+          - dbname=posthouse user=posthouse
+          - -v
+          - ON_ERROR_STOP=1
+          - -Atc
+          - >-
+            SELECT count(*) FROM users;
+            INSERT INTO audit_entries (actor, action) VALUES ('clean-up', 'sign_out');
+      changed_when: false
+
+    - name: Try to delete the audit trail as the server's login
+      ansible.builtin.command: runuser -u posthouse -- psql "dbname=posthouse user=posthouse" -Atc "DELETE FROM audit_entries"
+      register: verify_audit_delete
+      changed_when: false
+      failed_when: verify_audit_delete.rc == 0

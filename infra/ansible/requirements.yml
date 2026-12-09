@@ -6,6 +6,8 @@ collections:
     version: 2.2.2
   - name: community.general
     version: 14.1.0
+  - name: community.postgresql
+    version: 5.1.4
   - name: hetzner.hcloud
     version: 7.3.0
   # Only test/run uses it, to reach the test container.

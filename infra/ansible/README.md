@@ -69,7 +69,33 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
    network's DNS could answer. Tailscale is told not to change the server's
    DNS, which the mail edge's blocklist lookups rely on, and to update
    itself, since unattended-upgrades installs only Debian's security fixes.
-5. **Shutting SSH**: the admin user signs in over the tailnet, then
+5. **`database`**: Postgres 18 and its backups.
+   - Postgres comes from the PostgreSQL project's apt repository. Its
+     cluster is created once, with the builtin C.UTF-8 locale, as on the
+     local stack. The role never creates a cluster over an existing one,
+     nor over one a restore brought back.
+   - Postgres listens only on its local socket, and no role has a password:
+     every role signs in by peer, so Postgres checks the Linux user.
+     `pg_ident.conf` lets the server's user (`posthouse_service_user`) sign
+     in as `posthouse`, a member of `posthouse_server`, and as
+     `posthouse_audit_prune`, since one process opens both connections. The
+     admin user may sign in as `posthouse_admin`, which owns the database
+     and runs the migrations. No user may sign in as any other role.
+   - pgBackRest sends the change log to the backup bucket as each file
+     fills, and at least once a minute, and takes a full backup every night
+     at 02:30 UTC (`posthouse-backup.timer`). Backups are encrypted, and
+     kept 14 days. The first run creates the stanza and takes the first
+     full backup.
+   - Its passphrase and the bucket's key are in
+     `/etc/pgbackrest/pgbackrest.conf`, which only root and `postgres` can
+     read: the one exception to root-only secrets
+     ([ADR 0005](../../docs/adr/0005-secrets-and-private-config.md)). Run
+     pgBackRest as postgres:
+     `sudo -u postgres pgbackrest --stanza=posthouse info`.
+   - A server with `database_backup: false` in its inventory reads the
+     backups but adds nothing to them: a restore drill's server.
+     posthouse-ops' runbook has the restore steps.
+6. **Shutting SSH**: the admin user signs in over the tailnet, then
    `cloud_firewall` sets the firewall with 22 shut. It lets in 25, 80 and 443
    from anywhere, and ICMP so ping and path MTU discovery work. All other
    incoming traffic is dropped, and outgoing traffic is open. The firewall
@@ -123,6 +149,9 @@ These secrets must be in Secret Manager:
 | Secret | What it is |
 | --- | --- |
 | `hcloud-token` | A Hetzner Cloud API token for the server's project, with read and write access. |
+| `pgbackrest-passphrase` | The passphrase that encrypts the backups. Also keep a copy outside Google: without it, the backups can't be read. |
+| `backup-bucket-key-id` | The ID of an S3 key from the backup bucket's own Hetzner project. |
+| `backup-bucket-key-secret` | That key's secret. |
 | `tailscale-auth-key` | A Tailscale auth key, tagged and pre-approved, for joining a new server. A tagged device's key doesn't expire. The auth key itself lasts at most 90 days, so make a fresh one before building a server. |
 
 ## Checking it
@@ -131,14 +160,24 @@ These secrets must be in Secret Manager:
 infra/ansible/test/run
 ```
 
-This runs `ansible-lint` and the lookup's tests. It then applies the base
-and Tailscale roles twice to a Debian 13 container running systemd. The
-second run must change nothing, nor must a `--check` run after it, and
-`test/verify.yml` then checks SSH, sudo, the log cap, the update settings,
-Tailscale's DNS and auto-update settings, and an installed secret. CI runs the same script.
+This runs `ansible-lint` and the lookup's tests. It then applies the base,
+Tailscale and database roles twice to a Debian 13 container running
+systemd, with the backups in a folder instead of a bucket. The second run
+must change nothing, nor must a `--check` run after it. `test/verify.yml`
+then checks SSH, sudo, the log cap, the update settings, Tailscale's
+settings, an installed secret, and Postgres:
+- its locale, its socket-only setting, and that no role has a password;
+- that each Linux user can sign in as its own roles and no others;
+- the migrations, run as the admin role, and the server's role using the
+  tables but unable to delete audit entries;
+- `pgbackrest check`, a full backup, the archived change log and the
+  nightly timer.
+
+CI runs the same script.
 
 A container can't test swap, the hostname, time sync, the Cloud Firewall,
-joining the tailnet or the switch from root to the admin user. To check
+joining the tailnet, the switch from root to the admin user, or the backup
+bucket and its object lock. To check
 those, build a throwaway server from blank (posthouse-ops' runbook has the
 steps) and confirm:
 
@@ -151,3 +190,10 @@ steps) and confirm:
   `Debian-Security` origins.
 - The secrets project's audit log (Logs Explorer, `protoPayload.methodName`
   ending `AccessSecretVersion`) shows the run's read of `hcloud-token`.
+- `sudo -u postgres pgbackrest --stanza=posthouse check` passes, the first
+  full backup is in the bucket, and the change log reaches it within
+  minutes.
+- Deleting a backup's object version with the bucket's key fails while it
+  is locked.
+- Restoring into a second throwaway server, as the runbook describes, brings
+  the database back to within a few minutes of the first.

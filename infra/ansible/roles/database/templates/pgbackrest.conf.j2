@@ -1,0 +1,27 @@
+# {{ ansible_managed }}
+# Holds the backups' passphrase and the bucket's key: readable by root and
+# postgres only. Run pgBackRest as postgres, for example:
+#
+#   sudo -u postgres pgbackrest --stanza={{ database_stanza }} info
+[global]
+repo1-type={{ database_backup_repo_type }}
+repo1-path={{ database_backup_repo_path }}
+{% if database_backup_repo_type == 's3' %}
+repo1-s3-endpoint={{ database_backup_s3_endpoint }}
+repo1-s3-region={{ database_backup_s3_region }}
+repo1-s3-bucket={{ database_backup_s3_bucket }}
+repo1-s3-key={{ lookup('posthouse_secret', database_backup_key_id_secret) }}
+repo1-s3-key-secret={{ lookup('posthouse_secret', database_backup_key_secret_secret) }}
+{% endif %}
+repo1-cipher-type=aes-256-cbc
+repo1-cipher-pass={{ lookup('posthouse_secret', database_backup_passphrase_secret) }}
+repo1-retention-full-type=time
+repo1-retention-full={{ database_backup_days }}
+compress-type=zst
+start-fast=y
+log-level-console=info
+log-level-file=detail
+
+[{{ database_stanza }}]
+pg1-path={{ database_data }}
+pg1-socket-path=/var/run/postgresql

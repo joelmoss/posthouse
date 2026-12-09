@@ -25,3 +25,11 @@ runbooks) lives in a private `posthouse-ops` repository.
 - No cloud credential ever sits on a server, and every secret read is logged.
 - Deploys run from Joel's Mac. A deploy from CI would need its own
   carefully-scoped Google identity, decided if that's ever wanted.
+- **One exception, added 2026-12-09: pgBackRest's secrets.** The backups'
+  passphrase and the backup bucket's key are in pgBackRest's settings file,
+  which root and `postgres` can read. Postgres runs pgBackRest itself, to
+  send each change log file, and Debian starts Postgres in a way that
+  drops the credentials systemd would pass it. Whoever has the `postgres`
+  user can already read the whole database, so the passphrase gives them
+  nothing more, and the bucket's object lock stops the key deleting
+  backups.

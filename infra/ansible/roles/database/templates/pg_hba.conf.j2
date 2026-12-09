@@ -1,0 +1,8 @@
+# {{ ansible_managed }}
+# Sign-ins over the local socket only, by peer: Postgres checks the Linux
+# user, so no role has a password. postgres is the cluster's superuser, for
+# pgBackRest and for Joel through sudo.
+#
+# TYPE  DATABASE  USER  METHOD
+local   all       postgres  peer
+local   {{ database_name }}  all  peer map=posthouse

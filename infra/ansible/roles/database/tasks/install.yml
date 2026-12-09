@@ -1,0 +1,61 @@
+---
+# For the key's download and the repository, both over HTTPS. psycopg2 is for
+# Ansible's own Postgres modules.
+- name: Install what Postgres's repository and Ansible need
+  ansible.builtin.apt:
+    name: [ca-certificates, postgresql-common, python3-psycopg2]
+    state: present
+
+# Debian's package would otherwise create a cluster on install, with the
+# system's locale. cluster.yml creates it with the builtin one instead.
+- name: Don't let the package create a cluster
+  ansible.builtin.lineinfile:
+    path: /etc/postgresql-common/createcluster.conf
+    regexp: ^#?\s*create_main_cluster\s*=
+    line: create_main_cluster = false
+
+- name: Check for the PostgreSQL project's package signing key
+  ansible.builtin.stat:
+    path: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+  register: database_key
+
+# Fetched once. (get_url reports a change in every --check run, even when it
+# would download nothing.)
+- name: Trust the PostgreSQL project's package signing key
+  when: not database_key.stat.exists
+  ansible.builtin.get_url:
+    url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+    dest: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+# Debian's own Postgres is 17; Postgres 18 and a pgBackRest that supports it
+# come from here.
+- name: Add the PostgreSQL project's apt repository
+  ansible.builtin.copy:
+    content: >
+      deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc]
+      https://apt.postgresql.org/pub/repos/apt
+      {{ ansible_facts['distribution_release'] }}-pgdg main
+    dest: /etc/apt/sources.list.d/pgdg.list
+    owner: root
+    group: root
+    mode: "0644"
+  register: database_repo
+
+# Also when the list is missing, after a run that added the repository but
+# failed before apt fetched it.
+- name: Look for the PostgreSQL project's package list
+  ansible.builtin.find:
+    paths: /var/lib/apt/lists
+    patterns: apt.postgresql.org_*
+  register: database_lists
+
+- name: Install Postgres and pgBackRest
+  ansible.builtin.apt:
+    name:
+      - postgresql-{{ database_postgres_version }}
+      - pgbackrest
+    state: present
+    update_cache: "{{ database_repo is changed or database_lists.matched == 0 }}"
