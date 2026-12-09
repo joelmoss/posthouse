@@ -68,10 +68,14 @@
 
     # Hetzner's Debian images have Python, but install it if one doesn't. Only
     # a blank server could lack it, and there this runs as root.
+    # Changed only when the install prints its marker: raw's output over
+    # SSH sometimes comes back empty, so its absence can't mean anything.
     - name: Make sure Python is there for Ansible
-      ansible.builtin.raw: command -v python3 || (apt-get update && apt-get install --yes python3)
+      ansible.builtin.raw: >-
+        command -v python3 >/dev/null ||
+        { apt-get update && apt-get install --yes python3 && echo posthouse-installed-python3; }
       register: site_python
-      changed_when: "'python3' not in site_python.stdout_lines | first | default('')"
+      changed_when: "'posthouse-installed-python3' in site_python.stdout"
 
 - name: Set up the server
   hosts: posthouse

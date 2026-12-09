@@ -64,6 +64,8 @@ the tailnet itself, so it can never shut Joel out.
   since unattended-upgrades installs only Debian's security fixes.
 - **When Tailscale is down.** `bin/provision --public` is the way back in.
   Hetzner's web console isn't, since the admin user has no password.
-- **Direct or relayed.** Without UDP 41641 open, connections may go through
-  Tailscale's relays: slower, but still encrypted. The throwaway server's
-  checks show which, and opening the port is decided then.
+- **No port for Tailscale.** Tailscale's UDP port 41641 stays shut. The
+  firewall lets replies to the server's own outgoing traffic back in, so
+  Tailscale still connects directly: on the throwaway server, `tailscale
+  ping` went direct over IPv6, not through a relay. A relayed connection
+  would still work and still be encrypted, only slower.
