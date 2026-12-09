@@ -1,0 +1,83 @@
+---
+argument_specs:
+  main:
+    short_description: Postgres and its backups, with pgBackRest
+    description:
+      - Installs Postgres from the PostgreSQL project's apt repository and
+        creates its cluster once, with the builtin C.UTF-8 locale. Postgres
+        listens only on its local socket.
+      - Creates the roles the migrations expect. Every role signs in by peer,
+        with no password, and pg_ident.conf decides which Linux user may sign
+        in as which role.
+      - pgBackRest sends the change log to the backup bucket continuously and
+        takes a full backup every night, encrypted with a passphrase. Its
+        secrets are root-only files, which Postgres and the backup service
+        get through systemd's LoadCredential=.
+    options:
+      database_postgres_version:
+        description: Postgres's major version.
+        type: int
+        default: 18
+      database_name:
+        description: The database the server uses.
+        type: str
+        default: posthouse
+      database_service_user:
+        description: The Linux user the server runs as.
+        type: str
+      database_server_login:
+        description: The role the server signs in as, a member of posthouse_server.
+        type: str
+        default: posthouse
+      database_admin_role:
+        description: The role that migrates, which the admin user may sign in as.
+        type: str
+        default: posthouse_admin
+      database_admin_user:
+        description: The Linux user that may sign in as the admin role.
+        type: str
+      database_backup:
+        description:
+          - Whether to archive the change log and take backups. false on a
+            restore drill's server, which reads the backups but mustn't add
+            to them.
+        type: bool
+        default: true
+      database_backup_repo_type:
+        description: s3 for the backup bucket, or posix for a folder (test/run).
+        type: str
+        choices: [s3, posix]
+        default: s3
+      database_backup_repo_path:
+        description: Where the backups go in the bucket, or the folder.
+        type: str
+        default: /posthouse
+      database_backup_s3_endpoint:
+        description: The bucket's S3 endpoint, from posthouse_backup_s3_endpoint.
+        type: str
+      database_backup_s3_region:
+        description: The bucket's region, from posthouse_backup_s3_region.
+        type: str
+      database_backup_s3_bucket:
+        description: The bucket's name, from posthouse_backup_s3_bucket.
+        type: str
+      database_backup_days:
+        description: How many days of full backups are kept.
+        type: int
+        default: 14
+      database_backup_time:
+        description: When the nightly full backup starts, as HH:MM in UTC.
+        type: str
+        default: "02:30"
+      database_backup_passphrase_secret:
+        description: The Secret Manager secret holding pgBackRest's passphrase.
+        type: str
+        default: pgbackrest-passphrase
+      database_backup_key_id_secret:
+        description: The Secret Manager secret holding the bucket key's ID.
+        type: str
+        default: backup-bucket-key-id
+      database_backup_key_secret_secret:
+        description: The Secret Manager secret holding the bucket key's secret.
+        type: str
+        default: backup-bucket-key-secret

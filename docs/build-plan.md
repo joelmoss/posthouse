@@ -107,7 +107,8 @@ payment, the iPhone app, search, import, actions such as archive and labels.
      role can only add and read entries. Entries are kept in month partitions,
      which the hourly clean-up drops once they are 12 months old, through a
      separate `posthouse_audit_prune` role. That role owns the audit table
-     and is used for nothing else, and its password is in Secret Manager.
+     and is used for nothing else. Like every database role, it signs in by
+     peer authentication, with no password.
    - **Reading it** in M1 is by SQL on the server, with the usual queries in
      [`docs/audit-trail.md`](audit-trail.md). An admin page comes with M2's
      review page.

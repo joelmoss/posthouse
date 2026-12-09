@@ -1,0 +1,4 @@
+---
+# The Linux user the server runs as. The database role lets it sign in to
+# Postgres; the backend role (#99) runs posthouse-server as it.
+posthouse_service_user: posthouse

@@ -1,0 +1,36 @@
+---
+# Postgres lets it sign in by name (pg_ident.conf.j2); the backend role (#99)
+# runs the server as it.
+- name: Create the server's Linux user
+  ansible.builtin.user:
+    name: "{{ database_service_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+
+- name: Install Postgres and pgBackRest
+  ansible.builtin.import_tasks: install.yml
+
+- name: Create and set up the cluster
+  ansible.builtin.import_tasks: cluster.yml
+
+- name: Set up pgBackRest, before Postgres starts with it
+  ansible.builtin.import_tasks: pgbackrest.yml
+
+# Now, not at the end of the play: the roles and backups need Postgres
+# running with its new settings.
+- name: Restart or reload Postgres with the new settings
+  ansible.builtin.meta: flush_handlers
+
+- name: Run Postgres
+  ansible.builtin.systemd_service:
+    name: postgresql@{{ database_cluster_name }}
+    state: started
+    enabled: true
+
+- name: Create the roles and the database
+  ansible.builtin.import_tasks: roles.yml
+
+- name: Start the backups
+  ansible.builtin.import_tasks: backups.yml
+  when: database_backup | bool

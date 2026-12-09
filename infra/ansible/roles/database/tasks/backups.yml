@@ -1,0 +1,46 @@
+---
+# As postgres, which can read pgBackRest's settings and owns what it writes.
+- name: Create the stanza and the first backup, if missing
+  vars:
+    ansible_become: true
+    ansible_become_user: postgres
+  block:
+    # Read-only, so also in --check runs.
+    - name: Read the backups' state
+      ansible.builtin.command: pgbackrest --stanza={{ database_stanza }} --output=json info
+      register: database_info
+      check_mode: false
+      changed_when: false
+
+    # pgBackRest's status codes: 1 and 3 mean there is no stanza yet, or only
+    # part of one; 2 means there is no backup yet.
+    - name: Note the backups' state
+      ansible.builtin.set_fact:
+        database_backup_status: "{{ (database_info.stdout | from_json | first).status.code }}"
+
+    - name: Create the backups' stanza
+      ansible.builtin.command: pgbackrest --stanza={{ database_stanza }} stanza-create
+      when: database_backup_status | int in [1, 3]
+      changed_when: true
+
+    # So there is something to restore from before the first night.
+    - name: Take the first full backup
+      ansible.builtin.command: pgbackrest --stanza={{ database_stanza }} --type=full backup
+      when: database_backup_status | int in [1, 2, 3]
+      changed_when: true
+
+- name: Install the nightly backup's service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: /etc/systemd/system/{{ item }}
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [posthouse-backup.service, posthouse-backup.timer]
+
+- name: Run the nightly backup
+  ansible.builtin.systemd_service:
+    name: posthouse-backup.timer
+    state: started
+    enabled: true
+    daemon_reload: true

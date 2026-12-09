@@ -20,3 +20,9 @@ posthouse_admin_ssh_keys:
 posthouse_admin_allowlist:
   - 198.51.100.7/32
   - 2001:db8:1234::/48
+
+# The backup bucket, in Hetzner's Object Storage, in a project of its own
+# with object lock on. Its key and pgBackRest's passphrase are secrets.
+posthouse_backup_s3_endpoint: hel1.your-objectstorage.com
+posthouse_backup_s3_region: hel1
+posthouse_backup_s3_bucket: example-backups

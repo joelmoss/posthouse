@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Posthouse's nightly full backup of Postgres
+
+[Timer]
+OnCalendar=*-*-* {{ database_backup_time }}:00 UTC
+# A night missed while the server was off runs when it's back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,21 @@
+---
+- name: Make the folder for pgBackRest's settings
+  ansible.builtin.file:
+    path: /etc/pgbackrest
+    state: directory
+    owner: root
+    group: postgres
+    mode: "0750"
+
+# Its passphrase and the bucket's key are in this file, which postgres can
+# read and nothing else but root: an exception to ADR 0005's root-only
+# secrets, recorded there. Postgres's archive_command runs pgBackRest, and
+# whoever has the postgres user can read the whole database anyway.
+- name: Set pgBackRest's settings and secrets
+  ansible.builtin.template:
+    src: pgbackrest.conf.j2
+    dest: /etc/pgbackrest/pgbackrest.conf
+    owner: root
+    group: postgres
+    mode: "0640"
+  no_log: true

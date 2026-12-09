@@ -284,6 +284,49 @@ async fn the_server_s_role_can_only_add_and_read_entries(db: PgPool) {
     }
 }
 
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_server_s_role_can_read_and_change_every_other_table(db: PgPool) {
+    let closed: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+           AND c.relname NOT IN ('audit_entries', '_sqlx_migrations')
+           AND NOT (has_table_privilege('posthouse_server', c.oid, 'SELECT')
+                AND has_table_privilege('posthouse_server', c.oid, 'INSERT')
+                AND has_table_privilege('posthouse_server', c.oid, 'UPDATE')
+                AND has_table_privilege('posthouse_server', c.oid, 'DELETE'))
+         ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(closed.is_empty(), "the server's role can't use {closed:?}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_table_added_later_is_open_to_the_server_s_role(db: PgPool) {
+    sqlx::query("CREATE TABLE added_later (id int)")
+        .execute(&db)
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO added_later VALUES (1)",
+        "SELECT * FROM added_later",
+        "UPDATE added_later SET id = 2",
+        "DELETE FROM added_later",
+    ] {
+        as_role(&db, "posthouse_server", sql)
+            .await
+            .unwrap_or_else(|error| panic!("the server's role couldn't {sql}: {error}"));
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_server_s_role_can_t_change_the_migrations_record(db: PgPool) {
+    as_role(&db, "posthouse_server", "DELETE FROM _sqlx_migrations")
+        .await
+        .expect_err("the server's role could change the migrations record");
+}
+
 async fn months(db: &PgPool) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid

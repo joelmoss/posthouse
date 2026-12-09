@@ -83,6 +83,7 @@
   roles:
     - base
     - tailscale
+    - database
 
 - name: Shut SSH to the internet
   hosts: posthouse

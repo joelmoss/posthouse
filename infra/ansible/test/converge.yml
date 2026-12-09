@@ -8,5 +8,6 @@
   roles:
     - base
     - tailscale
+    - database
     - role: secret_file
       secret_file_name: test-secret
