@@ -446,11 +446,10 @@ weeks of clean history.
 
 ## Servers and running it
 
-M1 runs on one Hetzner Cloud CX23 (x86, 2 vCPUs, 4 GB of RAM, 40 GB of disk)
-in Nuremberg, built from a blank Debian 13 install by Ansible. The plan was
-about 4 vCPUs and 8 GB, but that size wasn't available in Nuremberg or
-Falkenstein, and M1's load fits the smaller one; it is resized up, CPU and
-RAM only, when the watch script or Sentry shows pressure. Its IPv4 and IPv6
+M1 runs on one Hetzner Cloud server: x86, at least 2 vCPUs and 4 GB of RAM,
+in a different location from the backups, built from a blank Debian 13
+install by Ansible. M1's load fits that size; it is resized up, CPU and RAM
+only, when the watch script or Sentry shows pressure. Its IPv4 and IPv6
 are Primary IPs, kept when the server is deleted, so a rebuild or a move
 keeps the sending reputation. Before beta it splits in two: the mail
 edge stays on cloud servers for good, because their reserved IPs carry the
