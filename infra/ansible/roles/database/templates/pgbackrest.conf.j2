@@ -17,6 +17,12 @@ repo1-cipher-type=aes-256-cbc
 repo1-cipher-pass={{ lookup('posthouse_secret', database_backup_passphrase_secret) }}
 repo1-retention-full-type=time
 repo1-retention-full={{ database_backup_days }}
+# Small files go into a few objects, not an upload each: an empty cluster
+# has over 1,200 files, hundreds of them empty. Empty files are kept in the
+# backup's manifest only.
+repo1-bundle=y
+# Files are compressed, encrypted and uploaded 4 at a time; restores too.
+process-max=4
 compress-type=zst
 start-fast=y
 log-level-console=info

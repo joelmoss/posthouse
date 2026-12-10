@@ -166,6 +166,19 @@
       ansible.builtin.assert:
         that: (verify_backups.stdout | from_json | first).backup | selectattr('type', 'eq', 'full') | list | length >= 1
 
+    # Bundled, a backup's small files go in a few objects under bundle/,
+    # where each would otherwise be an upload of its own.
+    - name: Look for the latest full backup's bundles
+      ansible.builtin.stat:
+        path: >-
+          /var/lib/pgbackrest/backup/posthouse/{{ ((verify_backups.stdout | from_json | first).backup
+          | selectattr('type', 'eq', 'full') | last).label }}/bundle
+      register: verify_bundle
+
+    - name: The latest full backup is bundled
+      ansible.builtin.assert:
+        that: verify_bundle.stat.isdir | default(false)
+
     - name: Check pgBackRest's settings file, which holds its secrets
       ansible.builtin.stat:
         path: /etc/pgbackrest/pgbackrest.conf
