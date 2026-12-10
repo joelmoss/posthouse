@@ -29,3 +29,15 @@ $$;
 -- a migration revokes what that role mustn't have.
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO posthouse_server;
+
+-- A serial column's sequence needs its own grant. (An identity column's
+-- doesn't: Postgres doesn't check it.)
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO posthouse_server;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO posthouse_server;
+
+-- In production, posthouse_audit_prune can create in public only so that
+-- 0004 could hand it the audit trail. The server's Linux user can sign in
+-- as that role, so it mustn't keep that right: anything it put in public,
+-- a later migration might run as the role that migrates.
+REVOKE CREATE ON SCHEMA public FROM posthouse_audit_prune;

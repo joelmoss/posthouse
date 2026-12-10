@@ -12,11 +12,19 @@
       check_mode: false
       changed_when: false
 
-    # pgBackRest's status codes: 1 and 3 mean there is no stanza yet, or only
-    # part of one; 2 means there is no backup yet.
+    # pgBackRest's status codes: 0 is fine; 1 and 3 mean there is no stanza
+    # (pgBackRest's name for one database's backups) yet, or only part of
+    # one; 2 means there is no backup yet. Anything else is a problem with
+    # the bucket.
     - name: Note the backups' state
       ansible.builtin.set_fact:
         database_backup_status: "{{ (database_info.stdout | from_json | first).status.code }}"
+
+    - name: Stop if pgBackRest can't read the backups
+      ansible.builtin.assert:
+        that: database_backup_status | int in [0, 1, 2, 3]
+        fail_msg: "{{ (database_info.stdout | from_json | first).status.message }}"
+        quiet: true
 
     - name: Create the backups' stanza
       ansible.builtin.command: pgbackrest --stanza={{ database_stanza }} stanza-create
@@ -28,6 +36,28 @@
       ansible.builtin.command: pgbackrest --stanza={{ database_stanza }} --type=full backup
       when: database_backup_status | int in [1, 2, 3]
       changed_when: true
+
+    # Last, since it proves the whole path: this cluster's change log
+    # reaches the bucket. It fails on a server built to replace a lost one,
+    # whose new, empty cluster isn't the one the backups belong to.
+    - name: Check that the change log reaches the backups
+      ansible.builtin.command: pgbackrest --stanza={{ database_stanza }} check
+      register: database_check
+      changed_when: false
+      when: not ansible_check_mode
+      failed_when: false
+
+    - name: Stop if it doesn't
+      ansible.builtin.fail:
+        msg: >-
+          pgbackrest check failed: {{ database_check.stdout_lines[-3:] | default([]) | join(' ') }}
+          {{ database_check.stderr }}
+          If this server replaces a lost one, its empty cluster isn't the one
+          the backups belong to: set database_backup to false and restore
+          first (posthouse-ops' runbook, "Restoring the database").
+      when:
+        - database_check is not skipped
+        - database_check.rc != 0
 
 - name: Install the nightly backup's service and timer
   ansible.builtin.template:

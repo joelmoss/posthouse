@@ -13,9 +13,10 @@ database_server_login: posthouse
 database_admin_role: posthouse_admin
 database_admin_user: "{{ posthouse_admin_user }}"
 
-# false on a restore drill's server: it reads the backups but mustn't add to
-# them, so it archives nothing and takes no backups.
-database_backup: true
+# database_backup has no default: each server's inventory says whether it
+# adds to the backups. true for the real server; false for a restore drill's,
+# which reads the backups but mustn't add to them, since it holds the same
+# database and its additions would join the real server's.
 
 # s3 for Hetzner's Object Storage; test/run uses posix, a folder on the
 # container.

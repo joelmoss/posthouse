@@ -19,12 +19,17 @@
     path: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
   register: database_key
 
-# Fetched once. (get_url reports a change in every --check run, even when it
-# would download nothing.)
+# Fetched once, and only kept if it is the key checked by hand: fingerprint
+# B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8, as the PostgreSQL project
+# publishes it. If the project reissues the key, the download fails here:
+# check the new file's fingerprint, then update the checksum. (get_url
+# reports a change in every --check run, even when it would download
+# nothing.)
 - name: Trust the PostgreSQL project's package signing key
   when: not database_key.stat.exists
   ansible.builtin.get_url:
     url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+    checksum: sha256:0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76
     dest: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
     owner: root
     group: root
@@ -51,6 +56,21 @@
     paths: /var/lib/apt/lists
     patterns: apt.postgresql.org_*
   register: database_lists
+
+# Minor releases carry security fixes, and come only from that repository,
+# so unattended-upgrades installs them too, beside Debian's security fixes
+# (the base role). Postgres restarts for a few seconds when one installs;
+# its major version is in the package's name, so it never changes this way.
+- name: Let unattended-upgrades install the PostgreSQL project's updates
+  ansible.builtin.copy:
+    content: |
+      Unattended-Upgrade::Origins-Pattern {
+        "origin=apt.postgresql.org,codename=${distro_codename}-pgdg";
+      };
+    dest: /etc/apt/apt.conf.d/53posthouse-postgresql-upgrades
+    owner: root
+    group: root
+    mode: "0644"
 
 - name: Install Postgres and pgBackRest
   ansible.builtin.apt:

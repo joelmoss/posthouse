@@ -304,20 +304,49 @@ async fn the_server_s_role_can_read_and_change_every_other_table(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_table_added_later_is_open_to_the_server_s_role(db: PgPool) {
-    sqlx::query("CREATE TABLE added_later (id int)")
+    // With a serial column, whose sequence must be open to the role too.
+    // (Postgres doesn't check the sequence behind an identity column.)
+    sqlx::query("CREATE TABLE added_later (id serial, n int)")
         .execute(&db)
         .await
         .unwrap();
     for sql in [
-        "INSERT INTO added_later VALUES (1)",
+        "INSERT INTO added_later (n) VALUES (1)",
         "SELECT * FROM added_later",
-        "UPDATE added_later SET id = 2",
+        "UPDATE added_later SET n = 2",
         "DELETE FROM added_later",
     ] {
         as_role(&db, "posthouse_server", sql)
             .await
             .unwrap_or_else(|error| panic!("the server's role couldn't {sql}: {error}"));
     }
+}
+
+// The server's Linux user can sign in as posthouse_audit_prune, so that role
+// mustn't be able to put anything in public for a later migration to run.
+// As in production: the database role grants it CREATE on public before the
+// first migration, which 0004 needs to hand the audit trail over.
+#[sqlx::test(migrations = false)]
+async fn the_prune_role_can_t_add_to_public(db: PgPool) {
+    sqlx::query(
+        "DO $$ BEGIN CREATE ROLE posthouse_audit_prune NOLOGIN;
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("GRANT CREATE ON SCHEMA public TO posthouse_audit_prune")
+        .execute(&db)
+        .await
+        .unwrap();
+    MIGRATOR.run(&db).await.unwrap();
+    as_role(
+        &db,
+        "posthouse_audit_prune",
+        "CREATE TABLE public.planted (id int)",
+    )
+    .await
+    .expect_err("posthouse_audit_prune could add to public");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

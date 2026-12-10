@@ -1,0 +1,14 @@
+---
+# A restore drill's server, or one turned into one: it must add nothing to
+# the backups, so its nightly backup stops too.
+- name: Check for the nightly backup's timer
+  ansible.builtin.stat:
+    path: /etc/systemd/system/posthouse-backup.timer
+  register: database_timer
+
+- name: Stop the nightly backup
+  when: database_timer.stat.exists
+  ansible.builtin.systemd_service:
+    name: posthouse-backup.timer
+    state: stopped
+    enabled: false

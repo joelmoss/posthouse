@@ -11,6 +11,7 @@ posthouse:
   vars:
     posthouse_secrets_project: test-project
     posthouse_service_user: posthouse
+    database_backup: true
     # A folder in the container, for a bucket.
     database_backup_repo_type: posix
     database_backup_repo_path: /var/lib/pgbackrest
