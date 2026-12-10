@@ -4,9 +4,9 @@
   ansible.builtin.assert:
     that:
       - database_backup is defined
-      - database_backup_repo_type != 's3' or database_backup_s3_endpoint
-      - database_backup_repo_type != 's3' or database_backup_s3_region
-      - database_backup_repo_type != 's3' or database_backup_s3_bucket
+      - database_backup_repo_type != 's3' or database_backup_s3_endpoint | length > 0
+      - database_backup_repo_type != 's3' or database_backup_s3_region | length > 0
+      - database_backup_repo_type != 's3' or database_backup_s3_bucket | length > 0
     fail_msg: >-
       Set database_backup for this server in the inventory (true for the
       real server, false for a restore drill's), and the backup bucket's
