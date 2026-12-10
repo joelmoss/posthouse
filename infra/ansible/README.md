@@ -81,20 +81,34 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      `posthouse_audit_prune`, since one process opens both connections. The
      admin user may sign in as `posthouse_admin`, which owns the database
      and runs the migrations. No user may sign in as any other role.
+   - The server reaches Postgres through its socket, by these addresses,
+     which the backend role (#99) sets:
+     `DATABASE_URL=postgres:///posthouse?host=/var/run/postgresql&user=posthouse`
+     and
+     `POSTHOUSE_AUDIT_DATABASE_URL=postgres:///posthouse?host=/var/run/postgresql&user=posthouse_audit_prune`.
    - pgBackRest sends the change log to the backup bucket as each file
      fills, and at least once a minute, and takes a full backup every night
      at 02:30 UTC (`posthouse-backup.timer`). Backups are encrypted, and
-     kept 14 days. The first run creates the stanza and takes the first
-     full backup.
+     kept 14 days. The first run creates the stanza, pgBackRest's name for
+     one database's backups, and takes the first full backup. Every run
+     ends with `pgbackrest check`, which proves this cluster's change log
+     reaches the bucket.
    - Its passphrase and the bucket's key are in
      `/etc/pgbackrest/pgbackrest.conf`, which only root and `postgres` can
      read: the one exception to root-only secrets
      ([ADR 0005](../../docs/adr/0005-secrets-and-private-config.md)). Run
      pgBackRest as postgres:
      `sudo -u postgres pgbackrest --stanza=posthouse info`.
-   - A server with `database_backup: false` in its inventory reads the
-     backups but adds nothing to them: a restore drill's server.
-     posthouse-ops' runbook has the restore steps.
+   - Each server's inventory must set `database_backup`: `true` for the
+     real server, `false` for a restore drill's, which reads the backups but
+     adds nothing to them, and has no nightly backup. It has no default, so
+     a drill can't add to the real backups by being left out. A server
+     built to replace a lost one fails the run's `pgbackrest check` until
+     its database is restored. posthouse-ops' runbook has the restore steps.
+   - unattended-upgrades also installs the PostgreSQL project's updates,
+     since its minor releases carry security fixes. Postgres restarts for a
+     few seconds when one installs. The major version, 18, is in the
+     package's name, so it never changes this way.
 6. **Shutting SSH**: the admin user signs in over the tailnet, then
    `cloud_firewall` sets the firewall with 22 shut. It lets in 25, 80 and 443
    from anywhere, and ICMP so ping and path MTU discovery work. All other

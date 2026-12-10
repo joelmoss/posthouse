@@ -36,11 +36,14 @@
       register: verify_upgrades
       changed_when: false
 
-    - name: Only security updates install, with no reboot
+    # Debian's security fixes, and the PostgreSQL project's updates (the
+    # database role).
+    - name: Only security updates and Postgres's install, with no reboot
       ansible.builtin.assert:
         that:
-          - verify_patterns | length == 2
-          - verify_patterns | reject('search', 'label=Debian-Security') | list == []
+          - verify_patterns | length == 3
+          - verify_patterns | select('search', 'label=Debian-Security') | list | length == 2
+          - verify_patterns | select('search', 'origin=apt.postgresql.org,codename=\\$\\{distro_codename\\}-pgdg') | list | length == 1
           - "'Unattended-Upgrade::Automatic-Reboot \"false\";' in verify_upgrades.stdout_lines"
       vars:
         verify_patterns: >-
@@ -105,17 +108,21 @@
             SELECT datlocprovider::text || ' ' || datlocale FROM pg_database WHERE datname = 'posthouse'
             UNION ALL SELECT 'listen ' || current_setting('listen_addresses')
             UNION ALL SELECT 'passwords ' || count(*)::text FROM pg_authid WHERE rolpassword IS NOT NULL
-            UNION ALL SELECT 'archived ' || archived_count::text || ' failed ' || failed_count::text FROM pg_stat_archiver
+            UNION ALL SELECT 'archiving ' || CASE WHEN archived_count > 0
+                AND last_archived_time > coalesce(last_failed_time, '-infinity') THEN 'works' ELSE 'fails' END
+              FROM pg_stat_archiver
       register: verify_postgres
       changed_when: false
 
-    - name: Postgres uses the builtin C.UTF-8 locale, the socket only, and no passwords
+    # A file that failed before the stanza existed doesn't count: only that
+    # the latest one went.
+    - name: Postgres has the builtin locale, listens on its socket only, has no passwords, and archives
       ansible.builtin.assert:
         that:
           - verify_postgres.stdout_lines[0] == 'b C.UTF-8'
           - verify_postgres.stdout_lines[1] == 'listen '
           - verify_postgres.stdout_lines[2] == 'passwords 0'
-          - verify_postgres.stdout_lines[3] is match('archived [1-9][0-9]* failed 0$')
+          - verify_postgres.stdout_lines[3] == 'archiving works'
         fail_msg: "{{ verify_postgres.stdout_lines }}"
 
     # Each Linux user may sign in as its own roles, and as no other.
@@ -135,6 +142,16 @@
         - {user: admin, role: posthouse_audit_prune, allowed: false}
       loop_control:
         label: "{{ item.user }} as {{ item.role }}"
+
+    - name: Read the details of apt's sources, Postgres's among them
+      ansible.builtin.command: apt-cache policy
+      register: verify_postgres_policy
+      changed_when: false
+
+    - name: They come from the origin unattended-upgrades allows
+      ansible.builtin.assert:
+        that: verify_postgres_policy.stdout is search('o=apt.postgresql.org,.*n=trixie-pgdg')
+        fail_msg: "{{ verify_postgres_policy.stdout }}"
 
     - name: Check pgBackRest's stanza, which pushes a change log file and waits for it
       ansible.builtin.command: runuser -u postgres -- pgbackrest --stanza=posthouse check

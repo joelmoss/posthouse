@@ -1,8 +1,10 @@
 # {{ ansible_managed }}
 [Unit]
 Description=Posthouse's nightly full backup of Postgres, with pgBackRest
+# Requisite, not Requires: if Postgres is stopped on purpose, as during a
+# restore, the backup fails instead of starting it.
 After=postgresql@{{ database_cluster_name }}.service
-Requires=postgresql@{{ database_cluster_name }}.service
+Requisite=postgresql@{{ database_cluster_name }}.service
 
 [Service]
 Type=oneshot

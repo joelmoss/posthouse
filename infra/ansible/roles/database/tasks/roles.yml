@@ -49,9 +49,20 @@
         name: "{{ database_name }}"
         owner: "{{ database_admin_role }}"
 
+    - name: Check whether the migrations have made the audit trail
+      community.postgresql.postgresql_query:
+        login_db: "{{ database_name }}"
+        query: SELECT to_regclass('public.audit_entries') IS NULL AS missing
+      register: database_audit_trail
+      check_mode: false
+      changed_when: false
+
     # The new owner of a table must be able to create in its schema, and
-    # since Postgres 15 only the database's owner can create in public.
-    - name: Let posthouse_audit_prune own the audit trail in public
+    # since Postgres 15 only the database's owner can create in public. Only
+    # until the first migrations: 20261209230000_server_rights.sql then
+    # revokes it, since the server's Linux user can sign in as this role.
+    - name: Let posthouse_audit_prune take over the audit trail, before the first migrations
+      when: database_audit_trail.query_result[0].missing
       community.postgresql.postgresql_privs:
         login_db: "{{ database_name }}"
         type: schema

@@ -9,10 +9,14 @@ argument_specs:
       - Creates the roles the migrations expect. Every role signs in by peer,
         with no password, and pg_ident.conf decides which Linux user may sign
         in as which role.
-      - pgBackRest sends the change log to the backup bucket continuously and
-        takes a full backup every night, encrypted with a passphrase. Its
-        secrets are root-only files, which Postgres and the backup service
-        get through systemd's LoadCredential=.
+      - pgBackRest sends the change log to the backup bucket at least once a
+        minute and takes a full backup every night, encrypted with a
+        passphrase. Its passphrase and the bucket's key are in its settings
+        file, /etc/pgbackrest/pgbackrest.conf, which root and postgres can
+        read. That is the one exception to root-only secrets (ADR 0005),
+        since Postgres runs pgBackRest itself.
+      - Ends by running pgbackrest check, which fails on a server built to
+        replace a lost one until its database is restored.
     options:
       database_postgres_version:
         description: Postgres's major version.
@@ -42,7 +46,7 @@ argument_specs:
             restore drill's server, which reads the backups but mustn't add
             to them.
         type: bool
-        default: true
+        required: true
       database_backup_repo_type:
         description: s3 for the backup bucket, or posix for a folder (test/run).
         type: str

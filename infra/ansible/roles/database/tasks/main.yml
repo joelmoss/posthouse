@@ -1,4 +1,19 @@
 ---
+# Before anything is installed, so a missing setting stops the run here.
+- name: Check the backups' settings
+  ansible.builtin.assert:
+    that:
+      - database_backup is defined
+      - database_backup_repo_type != 's3' or database_backup_s3_endpoint
+      - database_backup_repo_type != 's3' or database_backup_s3_region
+      - database_backup_repo_type != 's3' or database_backup_s3_bucket
+    fail_msg: >-
+      Set database_backup for this server in the inventory (true for the
+      real server, false for a restore drill's), and the backup bucket's
+      posthouse_backup_s3_endpoint, posthouse_backup_s3_region and
+      posthouse_backup_s3_bucket.
+    quiet: true
+
 # Postgres lets it sign in by name (pg_ident.conf.j2); the backend role (#99)
 # runs the server as it.
 - name: Create the server's Linux user
@@ -34,3 +49,7 @@
 - name: Start the backups
   ansible.builtin.import_tasks: backups.yml
   when: database_backup | bool
+
+- name: Stop the backups
+  ansible.builtin.import_tasks: no-backups.yml
+  when: not database_backup | bool
