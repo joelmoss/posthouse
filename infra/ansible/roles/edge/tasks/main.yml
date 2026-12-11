@@ -1,0 +1,78 @@
+---
+# Before anything is installed, so a missing or wrong setting stops the run
+# here.
+- name: Check the edge's settings
+  ansible.builtin.assert:
+    that:
+      - edge_mail_name | length > 0
+      - edge_site_name | length > 0
+    fail_msg: >-
+      Set posthouse_site_name in the inventory (the backend role needs it too).
+    quiet: true
+
+# Only the real server greets as mx1.posthousemail.net and asks for its
+# certificate. Names are compared as DNS compares them: in any case, and with
+# or without a dot at the end.
+- name: Keep the real mail name to the real server
+  ansible.builtin.assert:
+    that: >-
+      inventory_hostname == edge_real_server
+      or (edge_mail_name | lower | regex_replace('\.$', '')) != edge_real_mail_name
+    fail_msg: >-
+      Only {{ edge_real_server }} may use {{ edge_real_mail_name }} as mail's
+      name. Leave posthouse_mail_name out on {{ inventory_hostname }}, so it
+      uses its own host name.
+    quiet: true
+
+# A server never takes mail on Rspamd's public defaults, which anyone can read
+# and write mail to get past.
+- name: Check the private Rspamd overlay
+  ansible.builtin.assert:
+    that:
+      - edge_rspamd_overlay | length > 0
+      - edge_rspamd_overlay is directory
+      - (edge_rspamd_overlay ~ '/actions.conf') is file
+    fail_msg: >-
+      There is no Rspamd overlay with an actions.conf at
+      "{{ edge_rspamd_overlay }}". bin/provision passes posthouse-ops' rspamd/
+      folder as posthouse_rspamd_overlay: check it is there, with the action
+      thresholds in actions.conf.
+    quiet: true
+
+- name: List the overlay's files
+  ansible.builtin.set_fact:
+    edge_rspamd_overlay_files: >-
+      {{ query('ansible.builtin.fileglob', edge_rspamd_overlay ~ '/*') | map('basename') | sort }}
+
+- name: Keep the overlay off the role's own files
+  ansible.builtin.assert:
+    that: edge_rspamd_overlay_files | intersect(edge_rspamd_override_files) | length == 0
+    fail_msg: >-
+      The Rspamd overlay may not hold {{ edge_rspamd_override_files | join(', ') }}:
+      the edge role sets {{ 'it' if edge_rspamd_override_files | length == 1 else 'them' }}.
+    quiet: true
+
+# Caddy gets mail's certificate, so the backend role must have set it up.
+- name: Check for Caddy's settings
+  ansible.builtin.stat:
+    path: /etc/caddy/posthouse.caddyfile
+  register: edge_caddy_settings
+
+- name: Stop if they're missing
+  ansible.builtin.assert:
+    that: edge_caddy_settings.stat.exists
+    fail_msg: The backend role sets up Caddy, and must run first (site.yml).
+    quiet: true
+
+# First, so Rspamd and Postfix start with their resolver in place.
+- name: Set up Unbound
+  ansible.builtin.import_tasks: unbound.yml
+
+- name: Set up Rspamd
+  ansible.builtin.import_tasks: rspamd.yml
+
+- name: Get mail's certificate from Caddy
+  ansible.builtin.import_tasks: certificate.yml
+
+- name: Set up Postfix
+  ansible.builtin.import_tasks: postfix.yml

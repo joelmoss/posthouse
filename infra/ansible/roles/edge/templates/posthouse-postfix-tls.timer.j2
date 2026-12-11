@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Copy Caddy's certificate for mail's name to Postfix every hour
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

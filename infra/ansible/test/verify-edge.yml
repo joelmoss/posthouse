@@ -1,0 +1,281 @@
+---
+# test/run's checks of the mail edge in its container, after the second run.
+# The server isn't running (test/run deploys it later), so Postfix can't ask
+# it about recipients: mail through Postfix is checked on a throwaway server
+# (README.md).
+- name: Check the mail edge
+  hosts: posthouse
+  gather_facts: false
+  vars:
+    verify_mail_name: mx-test.localhost
+    verify_caddy_certificate: >-
+      /var/lib/caddy/.local/share/caddy/certificates/local/{{ verify_mail_name }}/{{ verify_mail_name }}.crt
+    # Greets Postfix, starts TLS, and prints the SHA-256 of the certificate
+    # it was given. The checks compare that with Caddy's certificate, which
+    # proves more than a check against a CA would.
+    verify_starttls: |
+      import hashlib, smtplib, ssl
+      smtp = smtplib.SMTP("127.0.0.1", 25, timeout=10)
+      code, ehlo = smtp.ehlo("verify.localhost")
+      assert b"STARTTLS" in ehlo.upper(), ehlo
+      context = ssl.create_default_context()
+      context.check_hostname = False
+      context.verify_mode = ssl.CERT_NONE
+      smtp.starttls(context=context)
+      print(hashlib.sha256(smtp.sock.getpeercert(binary_form=True)).hexdigest())
+      smtp.quit()
+    # The SHA-256 of the first certificate in Caddy's file, as above.
+    verify_caddy_hash: openssl x509 -in {{ verify_caddy_certificate }} -outform DER | sha256sum | cut -d' ' -f1
+  tasks:
+    # Unbound, the server's resolver.
+    - name: Read what listens on port 53
+      ansible.builtin.command: ss -Hlnut 'sport = :53'
+      register: verify_port_53
+      changed_when: false
+
+    - name: Only Unbound on localhost does
+      ansible.builtin.assert:
+        that:
+          - verify_port_53.stdout_lines | length > 0
+          - verify_port_53.stdout_lines | reject('search', ' 127\.0\.0\.1:53 ') | list | length == 0
+        fail_msg: "{{ verify_port_53.stdout_lines }}"
+
+    - name: Read Unbound's logging settings
+      ansible.builtin.command: unbound-checkconf -o {{ item }}
+      register: verify_unbound_logs
+      changed_when: false
+      loop: [log-queries, log-replies, log-tag-queryreply, log-local-actions, log-servfail]
+
+    - name: Its query logs are off
+      ansible.builtin.assert:
+        that: verify_unbound_logs.results | map(attribute='stdout') | unique == ['no']
+
+    - name: Read the server's resolver
+      ansible.builtin.slurp:
+        src: /etc/resolv.conf
+      register: verify_resolv_conf
+
+    - name: It is Unbound alone
+      ansible.builtin.assert:
+        that: >-
+          (verify_resolv_conf.content | b64decode).splitlines()
+          | select('match', 'nameserver') | list == ['nameserver 127.0.0.1']
+
+    - name: Look a name up through it
+      ansible.builtin.command: getent hosts deb.debian.org
+      changed_when: false
+
+    # Rspamd.
+    - name: Check the packages' files against the packages
+      ansible.builtin.command: dpkg --verify rspamd unbound postfix
+      register: verify_edge_files
+      changed_when: false
+
+    - name: Their files are as they shipped them, so unattended-upgrades updates them
+      ansible.builtin.assert:
+        that: verify_edge_files.stdout == ''
+        fail_msg: "{{ verify_edge_files.stdout }}"
+
+    - name: Read Rspamd's Spamhaus rules
+      ansible.builtin.command: rspamadm configdump rbl
+      register: verify_rbl
+      changed_when: false
+
+    - name: They ask DQS with the key, and never the public lists
+      ansible.builtin.assert:
+        that:
+          - verify_zones | select('search', 'spamhaus\.org') | list | length == 0
+          - verify_zones | select('search', '"testdqskey0123456789abcdef\.(zen|dbl)\.dq\.spamhaus\.net"') | list | length == 3
+        fail_msg: "{{ verify_zones }}"
+      vars:
+        verify_zones: "{{ verify_rbl.stdout_lines | select('search', 'spamhaus') | select('search', 'rbl =') | list }}"
+
+    - name: Read the key's file's details
+      ansible.builtin.stat:
+        path: /etc/rspamd/local.d/rbl.conf
+      register: verify_rbl_file
+
+    - name: Only root and Rspamd's user can read it
+      ansible.builtin.assert:
+        that:
+          - verify_rbl_file.stat.pw_name == 'root'
+          - verify_rbl_file.stat.gr_name == '_rspamd'
+          - verify_rbl_file.stat.mode == '0640'
+
+    - name: Read Rspamd's actions
+      ansible.builtin.command: rspamadm configdump actions
+      register: verify_actions
+      changed_when: false
+
+    - name: They are the overlay's
+      ansible.builtin.assert:
+        that:
+          - verify_actions.stdout is search('reject = 15')
+          - verify_actions.stdout is search('add_header = 6')
+        fail_msg: "{{ verify_actions.stdout }}"
+
+    - name: Read the workers' settings
+      ansible.builtin.command: rspamadm configdump worker
+      register: verify_workers
+      changed_when: false
+
+    - name: No worker reads files a client names
+      ansible.builtin.assert:
+        that: verify_workers.stdout is not search('allow_file_and_shm_inputs = true')
+        fail_msg: "{{ verify_workers.stdout }}"
+
+    - name: Root can use the controller, through its socket
+      ansible.builtin.command: rspamc -h /run/rspamd/controller.sock stat
+      changed_when: false
+
+    - name: Read the controller socket's details
+      ansible.builtin.stat:
+        path: /run/rspamd/controller.sock
+      register: verify_controller_socket
+
+    - name: Only Rspamd's user, and root, can use it
+      ansible.builtin.assert:
+        that:
+          - verify_controller_socket.stat.pw_name == '_rspamd'
+          - verify_controller_socket.stat.mode == '0600'
+
+    - name: The controller doesn't answer on localhost
+      ansible.builtin.uri:
+        url: http://localhost:11334/
+        timeout: 2
+      register: verify_controller_port
+      failed_when: verify_controller_port.status != -1
+
+    - name: Scan GTUBE
+      ansible.builtin.shell: |
+        set -o pipefail
+        printf 'Subject: GTUBE\n\nXJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X\n' \
+          | rspamc -h /run/rspamd/controller.sock
+      args:
+        executable: /bin/bash
+      register: verify_gtube
+      changed_when: false
+
+    - name: It is refused, which Postfix's milter refuses during SMTP
+      ansible.builtin.assert:
+        that: "verify_gtube.stdout is search('Action: reject')"
+        fail_msg: "{{ verify_gtube.stdout }}"
+
+    # Caddy, for mail's name. curl, since uri can't send a name to loopback
+    # (--resolve).
+    - name: Ask Caddy for mail's name
+      ansible.builtin.command:  # noqa: command-instead-of-module
+        argv:
+          - curl
+          - --silent
+          - --insecure
+          - --resolve
+          - "{{ verify_mail_name }}:443:127.0.0.1"
+          - --output
+          - /dev/null
+          - --write-out
+          - "%{http_code} %{redirect_url}"
+          - https://{{ verify_mail_name }}/
+      register: verify_mail_site
+      changed_when: false
+
+    - name: It redirects to the website
+      ansible.builtin.assert:
+        that: verify_mail_site.stdout == '301 https://posthouse-test.localhost/'
+        fail_msg: "{{ verify_mail_site.stdout }}"
+
+    # Postfix.
+    - name: Read Postfix's settings
+      ansible.builtin.command: postconf -n
+      register: verify_postconf
+      changed_when: false
+
+    - name: They are production's, on the shared base, with nothing set twice
+      ansible.builtin.assert:
+        that:
+          - verify_postconf.stderr == ''
+          - "'myhostname = mx-test.localhost' in verify_postconf.stdout_lines"
+          - "'smtpd_tls_security_level = may' in verify_postconf.stdout_lines"
+          - "'posthouse_socketmap = inet:127.0.0.1:7025' in verify_postconf.stdout_lines"
+          - "'posthouse_lmtp = inet:127.0.0.1:2424' in verify_postconf.stdout_lines"
+          - "'smtpd_milters = inet:127.0.0.1:11332' in verify_postconf.stdout_lines"
+        fail_msg: "{{ verify_postconf.stderr }} {{ verify_postconf.stdout_lines }}"
+
+    - name: Read Postfix's services
+      ansible.builtin.command: postconf -M
+      register: verify_services
+      changed_when: false
+
+    - name: It takes mail on port 25 only, with no submission ports
+      ansible.builtin.assert:
+        that:
+          - verify_services.stdout_lines | select('match', '^(submission|submissions|smtps) ') | list | length == 0
+          - verify_services.stdout_lines | select('match', '^\S+\s+inet\s') | list | length == 1
+
+    - name: Read the certificate's folder's details
+      ansible.builtin.stat:
+        path: /etc/postfix/tls
+      register: verify_tls_folder
+
+    - name: Only root can read it
+      ansible.builtin.assert:
+        that:
+          - verify_tls_folder.stat.pw_name == 'root'
+          - verify_tls_folder.stat.mode == '0700'
+
+    - name: Read the certificate's watchers
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+      register: verify_watchers
+      loop: [posthouse-postfix-tls.path, posthouse-postfix-tls.timer]
+
+    - name: They are on
+      ansible.builtin.assert:
+        that:
+          - verify_watchers.results | map(attribute='status.ActiveState') | unique == ['active']
+          - verify_watchers.results | map(attribute='status.UnitFileState') | unique == ['enabled']
+
+    - name: Start TLS with Postfix
+      ansible.builtin.command:
+        argv: [python3, -c, "{{ verify_starttls }}"]
+      register: verify_served
+      changed_when: false
+
+    - name: Read the hash of Caddy's certificate for mail's name
+      ansible.builtin.shell: "set -o pipefail; {{ verify_caddy_hash }}"
+      args:
+        executable: /bin/bash
+      register: verify_caddy
+      changed_when: false
+
+    - name: Postfix offers STARTTLS with Caddy's certificate
+      ansible.builtin.assert:
+        that: verify_served.stdout == verify_caddy.stdout
+
+    # A renewal, forced: Caddy loses the certificate, and gets a new one when
+    # it restarts. Postfix must offer the new one with no reload by hand.
+    - name: Make Caddy get a new certificate for mail's name
+      ansible.builtin.shell: |
+        rm -rf {{ verify_caddy_certificate | dirname }}
+        systemctl restart caddy
+      changed_when: true
+
+    - name: Wait for Caddy's new certificate
+      ansible.builtin.wait_for:
+        path: "{{ verify_caddy_certificate }}"
+        timeout: 60
+
+    - name: Start TLS with Postfix until it offers the new one
+      ansible.builtin.shell: |
+        set -o pipefail
+        served="$(python3 -c "$verify_starttls")"
+        test "$served" = "$({{ verify_caddy_hash }})" && test "$served" != '{{ verify_served.stdout }}'
+      args:
+        executable: /bin/bash
+      environment:
+        verify_starttls: "{{ verify_starttls }}"
+      register: verify_renewed
+      changed_when: false
+      retries: 15
+      delay: 2
+      until: verify_renewed.rc == 0

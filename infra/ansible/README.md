@@ -142,7 +142,51 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      skips a package whose own files were changed. Caddy's admin API is on a
      socket only its own user can use, not on `localhost:2019`, where the
      server could reach it.
-7. **Shutting SSH**: the admin user signs in over the tailnet, then
+7. **`edge`**: the mail edge, Postfix and Rspamd, on top of the shared base
+   in `edge/` at the top of this repository (`edge/README.md`). Inbound mail
+   only: there are no submission ports, and nothing is sent, not even a
+   bounce, until the sending track.
+   - Unbound, from Debian, is the server's resolver, for Rspamd and the
+     server alike: Spamhaus refuses queries through public resolvers
+     (`docs/domain-checks.md`). It listens on `127.0.0.1` only, and its query
+     logs are off. `/etc/resolv.conf` names it alone, and a change to it
+     restarts the server if it's running.
+   - Rspamd 4.x comes from Rspamd's own apt repository, whose signing key is
+     pinned by its checksum, and unattended-upgrades installs its updates.
+     `edge/rspamd/local.d/` goes in `/etc/rspamd/local.d/`. Its Spamhaus
+     rules ask Spamhaus's DQS, with the `dqs-key` secret in the zones' names,
+     in place of the free public lists, which are for non-commercial use. The
+     key is in `/etc/rspamd/local.d/rbl.conf`, which only root and Rspamd's
+     user can read. GTUBE is refused during SMTP, Rspamd's own action for it.
+     There is no Redis in M1.
+   - Rspamd's controller listens only on `/run/rspamd/controller.sock`, which
+     only root and Rspamd's user can use, with no web interface, so the
+     server can't reach it. As root: `rspamc -h /run/rspamd/controller.sock
+     stat`. No worker that listens on a port reads a file a client names.
+   - The private overlay is posthouse-ops' `rspamd/` folder, which
+     `bin/provision` passes as `posthouse_rspamd_overlay`. Its files go in
+     `/etc/rspamd/override.d/`, and a file taken out of it is removed there.
+     In M1 it holds only `actions.conf`, the action thresholds. The role
+     refuses to run without it, so a server never takes mail on Rspamd's
+     public defaults.
+   - Postfix comes from Debian. Its `main.cf` is `edge/postfix/main.cf` with
+     production's settings applied as `postconf -e` would
+     (`roles/edge/vars/main.yml`): mail's name, TLS, and the socketmap and
+     LMTP addresses. `master.cf` is `edge/postfix/master.cf` as it is. Its
+     logs stay as Postfix writes them, in the journal: senders, recipients
+     and the sending server's address, never subjects or bodies.
+   - Mail's name is `posthouse_mail_name`, which defaults to the server's
+     own host name: `mx1.posthousemail.net` on the real server, and a
+     throwaway's own name on a throwaway. Only `mx1.posthousemail.net` may
+     use it. When it differs from the website's name, Caddy serves it too,
+     only to get its certificate, and redirects it to the website.
+   - STARTTLS is offered, not required, with Caddy's certificate for mail's
+     name and Postfix's default TLS versions. `posthouse-postfix-tls.path`
+     watches Caddy's certificate, and when Caddy renews it, copies it with
+     its key into `/etc/postfix/tls/mail.pem`, which only root can read, and
+     reloads Postfix. `posthouse-postfix-tls.timer` does the same every
+     hour, in case the path unit missed it.
+8. **Shutting SSH**: the admin user signs in over the tailnet, then
    `cloud_firewall` sets the firewall with 22 shut. It lets in 25, 80 and 443
    from anywhere, and ICMP so ping and path MTU discovery work. All other
    incoming traffic is dropped, and outgoing traffic is open. The firewall
@@ -179,7 +223,7 @@ printf %s "$value" | gcloud secrets create NAME --data-file=- --project=PROJECT
 
 You need `uv`, the Google Cloud CLI, Tailscale on the Mac, signed in to the
 same tailnet with MagicDNS on, and `posthouse-ops` cloned beside this
-repository (or set `POSTHOUSE_OPS` to its path).
+repository (or set `POSTHOUSE_OPS` to its path), with its `rspamd/` overlay.
 
 ```sh
 gcloud auth login        # when the sign-in has run out
@@ -205,7 +249,7 @@ them: `bin/setup`, `bin/backup-bucket` and `bin/server-secrets`.
 | `pgbackrest-passphrase` | The passphrase that encrypts the backups. Also keep a copy outside Google: without it, the backups can't be read. |
 | `backup-bucket-key-id` | The ID of an S3 key from the backup bucket's own Hetzner project. |
 | `backup-bucket-key-secret` | That key's secret. |
-| `dqs-key` | Spamhaus's DQS key, for checking sign-ups against its domain blocklist. |
+| `dqs-key` | Spamhaus's DQS key, for checking sign-ups against its domain blocklist, and Rspamd's blocklist lookups. Letters and digits only. |
 | `master-key` | The master key, `1:` and 32 random bytes in base64, that DKIM and Workspace keys are encrypted under. Made once by `bin/server-secrets`; also keep a copy outside Google. |
 | `cloudflare-token` | A Cloudflare token that can only edit DNS records in `posthousemail.net`, where DKIM keys are published. |
 | `mail-bucket-key-id`, `mail-bucket-key-secret` | The real server's S3 key, from the main Hetzner project, for the mail bucket. |
@@ -252,10 +296,11 @@ of the one after it, so switching builds never touches the database.
 infra/ansible/test/run
 ```
 
-This runs `ansible-lint` and the lookup's tests. It then applies the base,
-Tailscale, database and backend roles twice to a Debian 13 container
-running systemd, with the backups in a folder instead of a bucket, and a
-website name under `.localhost`, which Caddy certifies itself. The second run
+This runs `ansible-lint` and the plugins' tests. It then applies
+`site.yml`'s roles twice to a Debian 13 container running systemd, with the
+backups in a folder instead of a bucket, a website name and a mail name
+under `.localhost`, which Caddy certifies itself, and a stand-in Rspamd
+overlay (`test/rspamd-overlay/`). The second run
 must change nothing, nor must a `--check` run after it. `test/verify.yml`
 then checks SSH, sudo, the log cap, the update settings, Tailscale's
 settings, an installed secret, and Postgres:
@@ -270,6 +315,21 @@ settings, an installed secret, and Postgres:
 - Caddy running from its own settings file, its package's files unchanged,
   and no admin API on `localhost:2019`.
 
+`test/verify-edge.yml` then checks the mail edge:
+- Unbound alone on port 53, on `127.0.0.1`, with its query logs off, and
+  the server's only resolver;
+- Rspamd's, Unbound's and Postfix's package files unchanged;
+- Rspamd's Spamhaus rules asking DQS with the key, and never the public
+  lists, the key's file, the overlay's thresholds, the controller on its
+  socket only, and GTUBE refused;
+- Caddy redirecting mail's name to the website;
+- Postfix's settings, with nothing set twice, port 25 its only service,
+  and STARTTLS with Caddy's certificate; then a new certificate, forced by
+  removing Caddy's and restarting it, offered with no reload by hand.
+
+It also checks that the edge role refuses to run without the Rspamd
+overlay.
+
 Last, `bin/deploy` ships stand-in builds (`test/stand-in-server`) to the
 container, whose `/health`, through Caddy, names the build and the role
 it signs in to Postgres as. It checks that a first build which fails
@@ -281,8 +341,8 @@ CI runs the same script.
 
 A container can't test swap, the hostname, time sync, the Cloud Firewall,
 joining the tailnet, the switch from root to the admin user, the backup
-bucket and its object lock, Let's Encrypt's certificate, or a real build of
-the server. To check
+bucket and its object lock, Let's Encrypt's certificate, a real build of
+the server, mail from outside, or Spamhaus's answers. To check
 those, build a throwaway server from blank (posthouse-ops' runbook has the
 steps) and confirm:
 
@@ -292,7 +352,7 @@ steps) and confirm:
 - Over the tailnet, `ssh root@mx1` and a password sign-in are both refused.
 - `swapon --show` lists the 2 GB swap file, `journalctl --disk-usage` stays
   under 1 GB, and `unattended-upgrade --dry-run --debug` lists only
-  `Debian-Security`'s origins, the PostgreSQL project's and Caddy's.
+  `Debian-Security`'s origins, the PostgreSQL project's, Caddy's and Rspamd's.
 - The secrets project's audit log (Logs Explorer, `protoPayload.methodName`
   ending `AccessSecretVersion`) shows the run's read of `hcloud-token`.
 - `sudo -u postgres pgbackrest --stanza=posthouse check` passes, the first
@@ -308,3 +368,10 @@ steps) and confirm:
   own (posthouse-ops' runbook, step 8).
 - The server's environment file names the test mail bucket and its key,
   never the real ones.
+- Mail from outside to a test Address on a Verified Domain is delivered,
+  and to an unknown Address, or GTUBE, is refused during SMTP; Postfix
+  offers STARTTLS with the certificate for mail's name, and picks up a
+  renewed one by itself; Rspamd's Spamhaus lookups and the server's go
+  through Unbound and answer; Rspamd's controller doesn't answer on
+  `localhost:11334`; and `/etc/resolv.conf` still names only `127.0.0.1`
+  after a reboot (posthouse-ops' runbook, step 9).

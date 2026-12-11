@@ -1,0 +1,42 @@
+---
+argument_specs:
+  main:
+    short_description: The mail edge, Postfix and Rspamd, on top of edge/'s shared base
+    description:
+      - Installs Unbound, on localhost only and with its query logs off, as the
+        server's resolver, since Spamhaus refuses queries through public ones.
+      - Installs Rspamd from its own apt repository, with edge/rspamd/'s
+        settings, Spamhaus's DQS zones in place of its public lists, its
+        controller on a socket only root and Rspamd's user can use, and the
+        private overlay from posthouse-ops, which must be there.
+      - Copies Caddy's certificate for mail's name to Postfix whenever Caddy
+        renews it, and reloads Postfix.
+      - Installs Postfix from Debian, with edge/postfix/ and production's
+        settings, for inbound mail only.
+      - Only the real server may use the real mail name.
+    options:
+      edge_mail_name:
+        description: Mail's name, from posthouse_mail_name, or the server's host name.
+        type: str
+      edge_site_name:
+        description: The website's name, from posthouse_site_name.
+        type: str
+      edge_rspamd_overlay:
+        description: The folder on the Mac holding the private Rspamd overlay, from posthouse_rspamd_overlay.
+        type: str
+      edge_socketmap:
+        description: Where the server answers Postfix's recipient lookups, as address:port.
+        type: str
+        default: 127.0.0.1:7025
+      edge_lmtp:
+        description: Where the server takes Postfix's deliveries over LMTP, as address:port.
+        type: str
+        default: 127.0.0.1:2424
+      edge_caddy_issuer:
+        description: The folder under Caddy's certificates of the authority that issues mail's certificate.
+        type: str
+        default: acme-v02.api.letsencrypt.org-directory
+      edge_dqs_key_secret:
+        description: The Secret Manager secret holding Spamhaus's DQS key.
+        type: str
+        default: dqs-key

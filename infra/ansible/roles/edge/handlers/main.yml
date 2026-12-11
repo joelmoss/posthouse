@@ -1,0 +1,32 @@
+---
+# Handlers run in this order, whatever order they were notified in.
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Restart Unbound
+  ansible.builtin.systemd_service:
+    name: unbound
+    state: restarted
+
+- name: Restart Rspamd
+  ansible.builtin.systemd_service:
+    name: rspamd
+    state: restarted
+
+- name: Reload Caddy
+  ansible.builtin.systemd_service:
+    name: caddy
+    state: reloaded
+
+# Postfix reads its settings again without dropping a connection.
+- name: Reload Postfix
+  ansible.builtin.systemd_service:
+    name: postfix
+    state: reloaded
+
+# Only a server that is already running: Ansible never starts it (the backend
+# role). systemd_service has no try-restart.
+- name: Restart the server if it's running
+  ansible.builtin.command: systemctl try-restart posthouse-server.service  # noqa: command-instead-of-module
+  changed_when: true

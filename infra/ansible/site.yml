@@ -85,6 +85,7 @@
     - tailscale
     - database
     - backend
+    - edge
 
 - name: Shut SSH to the internet
   hosts: posthouse

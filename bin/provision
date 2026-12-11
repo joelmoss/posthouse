@@ -12,9 +12,9 @@
 #
 # SSH otherwise goes over Tailscale, so this Mac must be on the tailnet.
 #
-# The inventory and private variables come from the private posthouse-ops
-# repository, looked for beside this one; set POSTHOUSE_OPS to use another
-# checkout. Secrets are read from Google Secret Manager with your own
+# The inventory, private variables and Rspamd's private overlay (rspamd/)
+# come from the private posthouse-ops repository, looked for beside this one;
+# set POSTHOUSE_OPS to use another checkout. Secrets are read from Google Secret Manager with your own
 # gcloud sign-in.
 set -euo pipefail
 
@@ -35,7 +35,9 @@ with_ansible() {
 with_ansible ansible-galaxy collection install -r requirements.yml -p collections >/dev/null
 # --public may come anywhere among the options; the rest go to
 # ansible-playbook as they are.
-args=()
+# Rspamd's private overlay is passed as the inventory is. The edge role
+# refuses to run without it.
+args=(--extra-vars "$(jq -n --arg path "$ops/rspamd" '{posthouse_rspamd_overlay: $path}')")
 for arg in "$@"; do
   if [[ "$arg" == --public ]]; then
     args+=(--extra-vars '{"posthouse_public_ssh": true}')

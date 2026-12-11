@@ -1,0 +1,182 @@
+---
+- name: Check for Rspamd's package signing key
+  ansible.builtin.stat:
+    path: /usr/share/keyrings/rspamd.asc
+  register: edge_rspamd_key
+
+# Fetched once, and only kept if it is the key checked by hand: fingerprint
+# 3FA347D5E599BE4595CA2576FFA232EDBF21E25E, Rspamd's own. If Rspamd reissues
+# the key, the download fails here: check the new file's fingerprint, then
+# update the checksum.
+- name: Trust Rspamd's package signing key
+  when: not edge_rspamd_key.stat.exists
+  ansible.builtin.get_url:
+    url: https://rspamd.com/apt-stable/gpg.key
+    checksum: sha256:218ef36314c2e4c8a0b05702cf7489c12e18e69916e805d806e6464d87277bec
+    dest: /usr/share/keyrings/rspamd.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+# Debian's own Rspamd is a major version behind, and Rspamd's project asks
+# that its own packages be used.
+- name: Add Rspamd's apt repository
+  ansible.builtin.copy:
+    content: >
+      deb [signed-by=/usr/share/keyrings/rspamd.asc]
+      https://rspamd.com/apt-stable/ {{ ansible_facts.distribution_release }} main
+    dest: /etc/apt/sources.list.d/rspamd.list
+    owner: root
+    group: root
+    mode: "0644"
+  register: edge_rspamd_repo
+
+# Also when the list is missing, after a run that added the repository but
+# failed before apt fetched it.
+- name: Look for Rspamd's package list
+  ansible.builtin.find:
+    paths: /var/lib/apt/lists
+    patterns: rspamd.com_apt-stable_*
+  register: edge_rspamd_lists
+
+# Rspamd reads every message from the internet, so its fixes install as
+# Debian's security fixes do (the base role). It restarts for a moment when
+# one installs, and Postfix asks senders to try again meanwhile.
+- name: Let unattended-upgrades install Rspamd's updates
+  ansible.builtin.copy:
+    content: |
+      Unattended-Upgrade::Origins-Pattern {
+        "origin=Rspamd,codename=${distro_codename}";
+      };
+    dest: /etc/apt/apt.conf.d/55posthouse-rspamd-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install Rspamd
+  ansible.builtin.apt:
+    name: rspamd
+    state: present
+    update_cache: "{{ edge_rspamd_repo is changed or edge_rspamd_lists.matched == 0 }}"
+
+# The shared base, unchanged (edge/README.md).
+- name: Install the shared Rspamd settings
+  ansible.builtin.copy:
+    src: "{{ edge_shared_base }}/rspamd/local.d/"
+    dest: /etc/rspamd/local.d/
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart Rspamd
+
+# Rspamd's own settings for production, beside the shared ones.
+- name: Install production's Rspamd settings
+  ansible.builtin.copy:
+    content: "{{ item.content }}"
+    dest: /etc/rspamd/{{ item.dest }}
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - dest: local.d/options.inc
+      content: |
+        # Managed by Ansible, from infra/ansible/roles/edge
+        # Unbound, on this server: Spamhaus refuses queries through public
+        # resolvers. Named here, so a change to resolv.conf can't move them.
+        dns {
+          nameserver = ["127.0.0.1:53"];
+        }
+    - dest: local.d/worker-normal.inc
+      content: |
+        # Managed by Ansible, from infra/ansible/roles/edge
+        # Any local user can reach this worker on localhost, the server's
+        # included, so it never reads a file or shared memory a client names.
+        allow_file_and_shm_inputs = false;
+    # Replaces the package's listener on localhost:11334, where the server
+    # could reach it. Root and Rspamd's user can use the socket: as root,
+    # rspamc -h /run/rspamd/controller.sock. No web interface.
+    - dest: override.d/worker-controller.inc
+      content: |
+        # Managed by Ansible, from infra/ansible/roles/edge
+        count = 1;
+        bind_socket = "{{ edge_rspamd_controller }} mode=0600";
+        static_dir = "";
+        # A socket allows it anyway; this keeps it off if a port is added.
+        allow_file_and_shm_inputs = false;
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: Restart Rspamd
+
+# Read on the Mac, from Secret Manager, and kept out of Ansible's output. It
+# goes in the zones' names, so only letters and digits.
+- name: Read Spamhaus's DQS key
+  ansible.builtin.set_fact:
+    edge_dqs_key: "{{ lookup('posthouse_secret', edge_dqs_key_secret) }}"
+  no_log: true
+
+- name: Check the DQS key's shape
+  ansible.builtin.assert:
+    that: edge_dqs_key is match('^[A-Za-z0-9]+$')
+    fail_msg: >-
+      The secret {{ edge_dqs_key_secret }} isn't a DQS key: it must be letters
+      and digits only, with no newline after it (README.md).
+    quiet: true
+  no_log: true
+
+# Spamhaus's free public lists are for non-commercial use, so each of
+# Rspamd's Spamhaus rules asks DQS instead, with the key in the zone's name.
+# Only root and Rspamd's user can read it.
+- name: Point Rspamd's Spamhaus rules at DQS
+  ansible.builtin.template:
+    src: rbl.conf.j2
+    dest: /etc/rspamd/local.d/rbl.conf
+    owner: root
+    group: _rspamd
+    mode: "0640"
+  no_log: true
+  notify: Restart Rspamd
+
+# The private overlay, from posthouse-ops: the action thresholds, and any
+# rules kept out of this public repository. Rspamd's user reads it.
+- name: Install the private Rspamd overlay
+  ansible.builtin.copy:
+    src: "{{ edge_rspamd_overlay }}/{{ item }}"
+    dest: /etc/rspamd/override.d/{{ item }}
+    owner: root
+    group: _rspamd
+    mode: "0640"
+  loop: "{{ edge_rspamd_overlay_files }}"
+  notify: Restart Rspamd
+
+# A file taken out of the overlay comes out of override.d too. The package's
+# examples stay, so dpkg finds its files as it shipped them.
+- name: Look for files in override.d
+  ansible.builtin.find:
+    paths: /etc/rspamd/override.d
+    excludes: "*.example"
+  register: edge_rspamd_overrides
+
+- name: Remove files no longer in the overlay
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: >-
+    {{ edge_rspamd_overrides.files | map(attribute='path')
+       | reject('in', (edge_rspamd_overlay_files + edge_rspamd_override_files)
+                      | map('regex_replace', '^', '/etc/rspamd/override.d/') | list)
+       | list }}
+  notify: Restart Rspamd
+
+- name: Check Rspamd's settings
+  ansible.builtin.command: rspamadm configtest
+  changed_when: false
+
+- name: Run Rspamd
+  ansible.builtin.systemd_service:
+    name: rspamd
+    state: started
+    enabled: true
+
+# Before Postfix starts, so its first message is scanned with these settings.
+- name: Restart Rspamd now, if its settings changed
+  ansible.builtin.meta: flush_handlers

@@ -29,6 +29,13 @@ posthouse:
     posthouse_mail_key_id_secret: test-mail-bucket-key-id
     posthouse_mail_key_secret_secret: test-mail-bucket-key-secret
     posthouse_cloudflare_zone_id: test-zone
+    # A name of its own, unlike a throwaway server's, so Caddy serves it as
+    # the real server's mx1 is served: a redirect to the website. Under
+    # .localhost, its certificate comes from Caddy's own authority.
+    posthouse_mail_name: mx-test.localhost
+    edge_caddy_issuer: local
+    # A stand-in for posthouse-ops' rspamd/.
+    posthouse_rspamd_overlay: "{{ inventory_dir }}/rspamd-overlay"
     posthouse_admin_user: admin
     posthouse_admin_ssh_keys:
       - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyForTestsOnlyFakeKeyForTestsOnly1 test@example

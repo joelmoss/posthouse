@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Watch Caddy's certificate for mail's name, for Postfix
+
+[Path]
+PathChanged={{ edge_caddy_certificate_folder }}
+Unit=posthouse-postfix-tls.service
+
+[Install]
+WantedBy=paths.target

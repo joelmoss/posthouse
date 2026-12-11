@@ -15,3 +15,6 @@ backend_environment_file: /etc/posthouse/server.env
 
 # Caddy's settings, in a file of ours rather than the package's (caddy.yml).
 backend_caddy_settings: /etc/caddy/posthouse.caddyfile
+
+# Other roles' Caddy sites, which Caddy's settings import.
+backend_caddy_sites: /etc/caddy/posthouse.d

@@ -1,0 +1,84 @@
+---
+# Caddy gets and renews mail's certificate. When mail's name is the website's,
+# as on a throwaway server, Caddy already has a site for it. Otherwise it
+# serves mail's name only to get the certificate, and redirects it to the
+# website: it never proxies to the server.
+- name: Give Caddy a site for mail's name
+  ansible.builtin.template:
+    src: mail.caddyfile.j2
+    dest: "{{ edge_caddy_mail_site }}"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: caddy validate --adapter caddyfile --config %s
+  when: edge_mail_name != edge_site_name
+  notify: Reload Caddy
+
+- name: Leave mail's name to the website's site
+  ansible.builtin.file:
+    path: "{{ edge_caddy_mail_site }}"
+    state: absent
+  when: edge_mail_name == edge_site_name
+  notify: Reload Caddy
+
+- name: Reload Caddy now, if its sites changed
+  ansible.builtin.meta: flush_handlers
+
+# Postfix gets a copy, in a folder only root can read: Caddy's own is
+# Caddy's. Postfix reads it as root, before it drops its privileges.
+- name: Make the folder for Postfix's certificate
+  ansible.builtin.file:
+    path: "{{ edge_postfix_certificate | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Install the script that copies the certificate to Postfix
+  ansible.builtin.template:
+    src: posthouse-postfix-tls.j2
+    dest: /usr/local/sbin/posthouse-postfix-tls
+    owner: root
+    group: root
+    mode: "0755"
+
+# The path unit runs the copy when Caddy writes mail's certificate, and the
+# timer every hour, in case the path unit missed it.
+- name: Install the units that run it
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: /etc/systemd/system/{{ item }}
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - posthouse-postfix-tls.service
+    - posthouse-postfix-tls.path
+    - posthouse-postfix-tls.timer
+  notify: Reload systemd
+
+- name: Load them
+  ansible.builtin.meta: flush_handlers
+
+- name: Watch Caddy's certificate, and copy it every hour
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop:
+    - posthouse-postfix-tls.path
+    - posthouse-postfix-tls.timer
+
+# On a new server, Caddy has only just asked Let's Encrypt for it.
+- name: Wait for Caddy to have mail's certificate
+  ansible.builtin.wait_for:
+    path: "{{ edge_caddy_certificate_folder }}/{{ edge_mail_name }}.key"
+    timeout: 300
+  when: not ansible_check_mode
+
+# Now as well, so the run ends with Postfix holding the certificate. It says
+# so when it installs a new one.
+- name: Copy the certificate to Postfix
+  ansible.builtin.command: /usr/local/sbin/posthouse-postfix-tls
+  register: edge_certificate_copy
+  changed_when: "'Installed' in edge_certificate_copy.stdout"

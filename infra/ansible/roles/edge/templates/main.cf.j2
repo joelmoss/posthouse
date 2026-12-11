@@ -1,0 +1,4 @@
+# {{ ansible_managed }}
+# edge/postfix/main.cf, with production's settings applied as postconf -e
+# would (roles/edge/vars/main.yml). Change them there, not here.
+{{ lookup('ansible.builtin.file', edge_shared_base ~ '/postfix/main.cf') | postfix_settings(edge_postfix_settings) }}

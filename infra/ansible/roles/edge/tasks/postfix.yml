@@ -1,0 +1,48 @@
+---
+# "No configuration", so installing Postfix never starts it on Debian's
+# defaults: it starts below, on ours.
+- name: Tell Postfix's package to leave its settings to us
+  ansible.builtin.debconf:
+    name: postfix
+    question: postfix/main_mailer_type
+    value: No configuration
+    vtype: select
+
+- name: Install Postfix
+  ansible.builtin.apt:
+    name: postfix
+    state: present
+
+# The shared base, with production's settings applied as postconf -e would:
+# the name it greets with, TLS, and where the server listens.
+- name: Set Postfix's main settings
+  ansible.builtin.template:
+    src: main.cf.j2
+    dest: /etc/postfix/main.cf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload Postfix
+
+# Inbound only: no submission ports.
+- name: Set Postfix's services
+  ansible.builtin.copy:
+    src: "{{ edge_shared_base }}/postfix/master.cf"
+    dest: /etc/postfix/master.cf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload Postfix
+
+- name: Check Postfix's settings
+  ansible.builtin.command: postfix check
+  changed_when: false
+
+# Its logs stay as Postfix writes them, in the journal under its 1 GB cap:
+# senders, recipients and the sending server's address, never subjects or
+# bodies.
+- name: Run Postfix
+  ansible.builtin.systemd_service:
+    name: postfix
+    state: started
+    enabled: true
