@@ -149,8 +149,10 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
    - Unbound, from Debian, is the server's resolver, for Rspamd and the
      server alike: Spamhaus refuses queries through public resolvers
      (`docs/domain-checks.md`). It listens on `127.0.0.1` only, and its query
-     logs are off. `/etc/resolv.conf` names it alone, and a change to it
-     restarts the server if it's running.
+     logs are off. It asks the internet's nameservers itself, never the
+     resolvers DHCP names, which Debian's Unbound otherwise forwards to on an
+     image with resolvconf, as Hetzner's is. `/etc/resolv.conf` names it
+     alone, and a change to it restarts the server if it's running.
    - Rspamd 4.x comes from Rspamd's own apt repository, whose signing key is
      pinned by its checksum, and unattended-upgrades installs its updates.
      `edge/rspamd/local.d/` goes in `/etc/rspamd/local.d/`. Its Spamhaus
@@ -323,8 +325,8 @@ settings, an installed secret, and Postgres:
   and no admin API on `localhost:2019`.
 
 `test/verify-edge.yml` then checks the mail edge:
-- Unbound alone on port 53, on `127.0.0.1`, with its query logs off, and
-  the server's only resolver;
+- Unbound alone on port 53, on `127.0.0.1`, with its query logs off, no
+  forwarders, and the server's only resolver;
 - Rspamd's, Unbound's and Postfix's package files unchanged;
 - Rspamd's Spamhaus rules asking DQS with the key, and never the public
   lists, the key's file, the overlay's thresholds, the controller on its
