@@ -222,6 +222,19 @@
           - verify_services.stdout_lines | select('match', '^(submission|submissions|smtps) ') | list | length == 0
           - verify_services.stdout_lines | select('match', '^\S+\s+inet\s') | list | length == 1
 
+    - name: Read Postfix's settings folder's details
+      ansible.builtin.stat:
+        path: /etc/postfix
+      register: verify_postfix_folder
+
+    - name: Anyone can read Postfix's settings, as Debian's package has them
+      ansible.builtin.assert:
+        that: verify_postfix_folder.stat.mode == '0755'
+
+    - name: The admin user can read them
+      ansible.builtin.command: runuser -u admin -- /usr/sbin/postconf -h myhostname
+      changed_when: false
+
     - name: Read the certificate's folder's details
       ansible.builtin.stat:
         path: /etc/postfix/tls
