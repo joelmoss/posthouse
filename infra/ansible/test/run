@@ -57,7 +57,7 @@ esac
 printf "a test secret"
 GCLOUD
   chmod +x "$fake_bin/gcloud"
-  trap 'docker rm --force "$container" >/dev/null 2>&1 || true; rm -rf "$fake_bin"' EXIT
+  trap 'docker rm --force "$container" >/dev/null 2>&1 || true; rm -rf "$fake_bin" "${builds:-}"' EXIT
 
   docker run --detach --name "$container" --privileged --cgroupns=host \
     --volume /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
@@ -92,7 +92,8 @@ GCLOUD
 # whose /health names the build and the role the server signs in as. Caddy
 # answers https://posthouse-test.localhost with its own certificate authority.
 deploys() {
-  local builds name
+  local name
+  # Not local: the EXIT trap removes it if a check fails.
   builds="$(mktemp -d)"
   for name in v1 v2 broken; do
     sed "s/^BUILD=.*/BUILD=$name/" test/stand-in-server >"$builds/$name"
@@ -130,10 +131,14 @@ deploys() {
     echo "  It failed, saying: $text"
   }
 
-  echo "A first deploy whose build fails stops the server:"
-  expect_failure "The server has been stopped, since its only build failed." ship broken
+  echo "A first deploy whose build fails stops the server and removes the build:"
+  expect_failure "The server has been stopped and its only build removed, since that build failed." ship broken
   if docker exec "$container" systemctl is-active --quiet posthouse-server; then
     echo "The server is still running." >&2
+    exit 1
+  fi
+  if docker exec "$container" test -e /usr/local/lib/posthouse/posthouse-server; then
+    echo "The failed build is still there." >&2
     exit 1
   fi
   echo "A deploy migrates as the admin role, and serves as the server's login:"
@@ -152,7 +157,6 @@ deploys() {
   echo "The failed build was dropped, so there is nothing to roll back to:"
   expect_failure "There is no previous build to switch back to. Nothing was changed." deploy --rollback
   expect_health "v1 posthouse"
-  rm -rf "$builds"
 }
 
 case "${1:-all}" in
