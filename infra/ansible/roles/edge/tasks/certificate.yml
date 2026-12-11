@@ -24,6 +24,17 @@
 - name: Reload Caddy now, if its sites changed
   ansible.builtin.meta: flush_handlers
 
+# Before Postfix is installed, so made here, readable by all as Debian's
+# package makes it: otherwise it would take the root-only mode of the
+# folder below.
+- name: Make Postfix's settings folder
+  ansible.builtin.file:
+    path: /etc/postfix
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
 # Postfix gets a copy, in a folder only root can read: Caddy's own is
 # Caddy's. Postfix reads it as root, before it drops its privileges.
 - name: Make the folder for Postfix's certificate
