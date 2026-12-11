@@ -87,8 +87,8 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      and
      `POSTHOUSE_AUDIT_DATABASE_URL=postgres:///posthouse?host=/var/run/postgresql&user=posthouse_audit_prune`.
    - pgBackRest sends the change log to the backup bucket as each file
-     fills, and at least once a minute, and takes a full backup every night
-     at 02:30 UTC (`posthouse-backup.timer`). Backups are encrypted, and
+     fills, and within a minute of any change, and takes a full backup
+     every night at 02:30 UTC (`posthouse-backup.timer`). Backups are encrypted, and
      kept 14 days. The first run creates the stanza, pgBackRest's name for
      one database's backups, and takes the first full backup. Every run
      ends with `pgbackrest check`, which proves this cluster's change log

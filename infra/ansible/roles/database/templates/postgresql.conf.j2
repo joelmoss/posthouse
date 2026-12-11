@@ -5,8 +5,10 @@
 listen_addresses = ''
 
 {% if database_backup | bool %}
-# The change log goes to the backup bucket as each file fills, and at least
-# once a minute, so a lost server costs at most a few minutes of changes.
+# The change log goes to the backup bucket as each file fills, and within a
+# minute of any change, so a lost server costs at most a few minutes of
+# changes. A quiet server sends nothing: Postgres starts a new file only
+# after something was written.
 archive_mode = on
 archive_command = 'pgbackrest --stanza={{ database_stanza }} archive-push %p'
 archive_timeout = 60
