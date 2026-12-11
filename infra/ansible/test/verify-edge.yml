@@ -171,6 +171,32 @@
         that: "verify_gtube.stdout is search('Action: reject')"
         fail_msg: "{{ verify_gtube.stdout }}"
 
+    # Each scan's line, with the message's sender and recipients, goes to the
+    # journal, under its cap, and to no file of Rspamd's own.
+    - name: Read Rspamd's journal for the scan
+      ansible.builtin.shell: |
+        set -o pipefail
+        journalctl -u rspamd --no-pager -o cat | grep -c 'GTUBE('
+      args:
+        executable: /bin/bash
+      register: verify_rspamd_journal
+      changed_when: false
+      retries: 5
+      delay: 2
+      until: verify_rspamd_journal.rc == 0
+
+    - name: List the files in Rspamd's log folder
+      ansible.builtin.find:
+        paths: /var/log/rspamd
+        file_type: any
+        hidden: true
+      register: verify_rspamd_logs
+
+    - name: Rspamd keeps no log file of its own
+      ansible.builtin.assert:
+        that: verify_rspamd_logs.matched == 0
+        fail_msg: "{{ verify_rspamd_logs.files | map(attribute='path') | list }}"
+
     # Caddy, for mail's name. curl, since uri can't send a name to loopback
     # (--resolve).
     - name: Ask Caddy for mail's name
