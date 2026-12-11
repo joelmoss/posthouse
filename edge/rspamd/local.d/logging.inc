@@ -1,5 +1,14 @@
-# Rspamd logs to the console, never a file: systemd puts it in the journal,
-# under the journal's cap, and Docker in the container's log. Its own default
-# is a file, /var/log/rspamd/rspamd.log, which Rspamd's image already
-# overrides with RSPAMD_LOG_TYPE and Debian's package doesn't.
+# Rspamd logs to the console, never a file, so systemd puts its lines in the
+# journal and Docker in the container's log. Rspamd's own default is a file,
+# /var/log/rspamd/rspamd.log. Rspamd's container image already logs to the
+# console, through RSPAMD_LOG_TYPE; Debian's package doesn't.
 type = "console";
+
+# One line a scan, with what Postfix's own lines hold: the queue ID, the
+# sending server's address, the envelope sender and recipients, and the
+# verdict with the symbols' names and scores. Rspamd's default line also
+# holds the Message-ID, the header recipients, a digest of the message and
+# each symbol's details, such as domains linked from the body and
+# attachments' names: logs never hold anything from a message's content
+# (docs/architecture.md).
+log_format = "$if_qid{qid: <$>, }$if_ip{ip: $, }$if_smtp_from{from: <$>, }$if_smtp_rcpts{rcpts: <$>, }(default: $is_spam ($action): [$scores] [$symbols_scores]), len: $len, time: $time_real, dns req: $dns_req";

@@ -50,6 +50,17 @@
       the edge role sets {{ 'it' if edge_rspamd_override_files | length == 1 else 'them' }}.
     quiet: true
 
+# Its override.d would outrank edge/'s local.d, sending Rspamd's log back to
+# a file: one the journal's cap doesn't cover, and that the next run would
+# remove while Rspamd writes to it.
+- name: Keep the overlay off Rspamd's logging
+  ansible.builtin.assert:
+    that: "'logging.inc' not in edge_rspamd_overlay_files"
+    fail_msg: >-
+      The Rspamd overlay may not hold logging.inc: Rspamd logs to the journal
+      only (edge/rspamd/local.d/logging.inc).
+    quiet: true
+
 # Caddy gets mail's certificate, so the backend role must have set it up.
 - name: Check for Caddy's settings
   ansible.builtin.stat:

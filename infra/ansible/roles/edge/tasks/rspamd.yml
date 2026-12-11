@@ -183,15 +183,16 @@
   ansible.builtin.meta: flush_handlers
 
 # Rspamd logged to a file until its settings above were in place, as it does
-# from the moment Debian's package installs it.
-- name: Look for Rspamd's old log files
+# from the moment Debian's package installs it. Only the package's log and
+# its rotated copies: logrotate's names.
+- name: Look for the log files Rspamd wrote before its settings
   ansible.builtin.find:
     paths: /var/log/rspamd
-    file_type: any
-    hidden: true
+    patterns: rspamd.log*
+    file_type: file
   register: edge_rspamd_old_logs
 
-- name: Remove Rspamd's old log files
+- name: Remove the log files Rspamd wrote before its settings
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: absent
