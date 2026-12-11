@@ -252,6 +252,35 @@
       ansible.builtin.assert:
         that: verify_served.stdout == verify_caddy.stdout
 
+    # A renewal rewrites Caddy's files in their folder, the key first. A
+    # stand-in pair, written the same way, must reach Postfix with no reload
+    # by hand.
+    - name: Make a stand-in certificate for mail's name
+      ansible.builtin.command: >-
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1
+        -subj /CN={{ verify_mail_name }} -keyout /tmp/verify-stand-in.key -out /tmp/verify-stand-in.crt
+      changed_when: true
+
+    - name: Write it over Caddy's, in place
+      ansible.builtin.shell: |
+        cat /tmp/verify-stand-in.key > {{ verify_caddy_certificate | dirname }}/{{ verify_mail_name }}.key
+        cat /tmp/verify-stand-in.crt > {{ verify_caddy_certificate }}
+      changed_when: true
+
+    - name: Start TLS with Postfix until it offers the stand-in
+      ansible.builtin.shell: |
+        set -o pipefail
+        test "$(python3 -c "$verify_starttls")" = "$({{ verify_caddy_hash }})"
+      args:
+        executable: /bin/bash
+      environment:
+        verify_starttls: "{{ verify_starttls }}"
+      register: verify_rewritten
+      changed_when: false
+      retries: 15
+      delay: 2
+      until: verify_rewritten.rc == 0
+
     # A renewal, forced: Caddy loses the certificate, and gets a new one when
     # it restarts. Postfix must offer the new one with no reload by hand.
     - name: Make Caddy get a new certificate for mail's name

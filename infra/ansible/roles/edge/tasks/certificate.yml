@@ -69,16 +69,23 @@
     - posthouse-postfix-tls.path
     - posthouse-postfix-tls.timer
 
-# On a new server, Caddy has only just asked Let's Encrypt for it.
+# On a new server, Caddy has only just asked Let's Encrypt for it. It
+# writes the key before the certificate.
 - name: Wait for Caddy to have mail's certificate
   ansible.builtin.wait_for:
-    path: "{{ edge_caddy_certificate_folder }}/{{ edge_mail_name }}.key"
+    path: "{{ edge_caddy_certificate_folder }}/{{ edge_mail_name }}.{{ item }}"
     timeout: 300
+  loop: [key, crt]
   when: not ansible_check_mode
 
-# Now as well, so the run ends with Postfix holding the certificate. It says
-# so when it installs a new one.
+# Now as well, so Postfix starts with the certificate: the run stops here if
+# Postfix still has none after a minute. It says so when it installs a new
+# one.
 - name: Copy the certificate to Postfix
-  ansible.builtin.command: /usr/local/sbin/posthouse-postfix-tls
+  ansible.builtin.shell: >-
+    /usr/local/sbin/posthouse-postfix-tls && test -s {{ edge_postfix_certificate }}
   register: edge_certificate_copy
   changed_when: "'Installed' in edge_certificate_copy.stdout"
+  retries: 12
+  delay: 5
+  until: edge_certificate_copy.rc == 0

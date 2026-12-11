@@ -234,7 +234,10 @@ bin/provision
 
 `--check` previews changes to a server that is already built. On a blank
 server it stops early, since most steps depend on earlier ones having really
-run, so build a new server without it.
+run, so build a new server without it. For the same reason, it can't
+preview a run that adds a role the server doesn't have yet, such as the
+edge role on a server built before it: it stops at the first service whose
+package it only pretended to install.
 
 `bin/provision` installs the pinned Ansible (`requirements.txt`) and its
 collections (`requirements.yml`), then runs `site.yml`. Any

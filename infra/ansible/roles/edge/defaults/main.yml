@@ -4,12 +4,16 @@
 # posthouse_mail_name: mx1.posthousemail.net on the real server, and a
 # throwaway's own name on a throwaway. Only the real server may use
 # mx1.posthousemail.net.
-edge_mail_name: "{{ posthouse_mail_name | default(inventory_hostname) }}"
+# In lower case and without a dot at the end, as DNS compares names and Caddy
+# stores certificates.
+edge_mail_name: >-
+  {{ posthouse_mail_name | default(inventory_hostname) | lower | regex_replace('\\.$', '') }}
 
 # The website's name (the backend role's posthouse_site_name). When mail's
 # name differs, Caddy serves mail's name too, only to get its certificate,
 # and redirects it to the website.
-edge_site_name: "{{ posthouse_site_name | default('') }}"
+edge_site_name: >-
+  {{ posthouse_site_name | default('') | lower | regex_replace('\\.$', '') }}
 
 # The private overlay: a folder on the Mac, posthouse-ops' rspamd/, which
 # bin/provision passes. Its files go in Rspamd's override.d. It must hold

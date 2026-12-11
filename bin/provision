@@ -14,8 +14,8 @@
 #
 # The inventory, private variables and Rspamd's private overlay (rspamd/)
 # come from the private posthouse-ops repository, looked for beside this one;
-# set POSTHOUSE_OPS to use another checkout. Secrets are read from Google Secret Manager with your own
-# gcloud sign-in.
+# set POSTHOUSE_OPS to use another checkout. Secrets are read from Google
+# Secret Manager with your own gcloud sign-in.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,11 +33,13 @@ with_ansible() {
   uv run --quiet --no-project --python 3.13 --with-requirements requirements.txt -- "$@"
 }
 with_ansible ansible-galaxy collection install -r requirements.yml -p collections >/dev/null
+# Rspamd's private overlay is passed as the inventory is. The edge role
+# refuses to run without it. Built on a line of its own, so a failure stops
+# the script here.
+overlay="$(jq -n --arg path "$ops/rspamd" '{posthouse_rspamd_overlay: $path}')"
+args=(--extra-vars "$overlay")
 # --public may come anywhere among the options; the rest go to
 # ansible-playbook as they are.
-# Rspamd's private overlay is passed as the inventory is. The edge role
-# refuses to run without it.
-args=(--extra-vars "$(jq -n --arg path "$ops/rspamd" '{posthouse_rspamd_overlay: $path}')")
 for arg in "$@"; do
   if [[ "$arg" == --public ]]; then
     args+=(--extra-vars '{"posthouse_public_ssh": true}')

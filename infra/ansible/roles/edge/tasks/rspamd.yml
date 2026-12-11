@@ -116,7 +116,7 @@
 
 - name: Check the DQS key's shape
   ansible.builtin.assert:
-    that: edge_dqs_key is match('^[A-Za-z0-9]+$')
+    that: edge_dqs_key is match('^[A-Za-z0-9]+\\Z')
     fail_msg: >-
       The secret {{ edge_dqs_key_secret }} isn't a DQS key: it must be letters
       and digits only, with no newline after it (README.md).
@@ -167,6 +167,7 @@
        | list }}
   notify: Restart Rspamd
 
+# Its handler checks them too, before restarting it.
 - name: Check Rspamd's settings
   ansible.builtin.command: rspamadm configtest
   changed_when: false

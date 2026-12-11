@@ -9,10 +9,12 @@
     name: unbound
     state: restarted
 
+# Only once its settings check out: a run that fails partway still runs
+# handlers (ansible.cfg), and a Rspamd that won't start defers every message.
+# A failed check leaves the running Rspamd alone, on its old settings.
 - name: Restart Rspamd
-  ansible.builtin.systemd_service:
-    name: rspamd
-    state: restarted
+  ansible.builtin.shell: rspamadm configtest && systemctl restart rspamd
+  changed_when: true
 
 - name: Reload Caddy
   ansible.builtin.systemd_service:
