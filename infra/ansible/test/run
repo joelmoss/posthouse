@@ -13,7 +13,8 @@
 #                       must remove the log files Rspamd wrote
 #                       before its settings, and bin/deploy ships
 #                       stand-in builds to it, rolls back, and switches back
-#                       from a build that fails
+#                       from a build that fails; then the watch script runs
+#                       against a stand-in for Sentry
 #
 # A container can't take swap or a new hostname, and won't run timesyncd, so
 # those tasks are skipped here, as is joining the tailnet, which needs a real
@@ -49,8 +50,9 @@ container() {
   collections
   docker build --quiet --tag "$image" test/container >/dev/null
   docker rm --force "$container" >/dev/null 2>&1 || true
-  # A stand-in for gcloud, so the lookup has something to read. Sentry's DSN
-  # is missing, as it is until monitoring is set up.
+  # A stand-in for gcloud, so the lookup has something to read. The server's
+  # Sentry DSN is missing, as it may be; the watch script's points at
+  # test/stand-in-sentry.
   # Not local: the EXIT trap removes it after this function has returned.
   fake_bin="$(mktemp -d)"
   cat >"$fake_bin/gcloud" <<'GCLOUD'
@@ -58,6 +60,7 @@ container() {
 case "$*" in
   *--secret=dqs-key*) printf "testdqskey0123456789abcdef"; exit 0 ;;
   *--secret=sentry-dsn*) echo "ERROR: NOT_FOUND: Secret [sentry-dsn] not found" >&2; exit 1 ;;
+  *--secret=test-sentry-dsn*) printf "http://testkey@127.0.0.1:9733/1"; exit 0 ;;
 esac
 printf "a test secret"
 GCLOUD
@@ -114,6 +117,8 @@ GCLOUD
     exit 1
   fi
   deploys
+  echo "The watch script, against a stand-in for Sentry:"
+  with_ansible ansible-playbook -i test/inventory.yml test/verify-monitoring.yml
 }
 
 # expect_failure TEXT COMMAND...: the command must fail, saying TEXT.

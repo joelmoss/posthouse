@@ -1,0 +1,64 @@
+---
+# One limit broken, for test/verify-monitoring.yml: the watch script tells
+# Sentry once, skips its check-in while the limit is broken, and checks in
+# again once it is mended. `watch_case` holds the limit's name, the shell
+# commands that break and mend it, and, for the reboot warning, its level and
+# that it doesn't stop the check-in.
+- name: Freshen the heartbeats, before breaking {{ watch_case.limit }}
+  ansible.builtin.command: /usr/local/bin/freshen-heartbeats
+  changed_when: false
+
+- name: Break the limit {{ watch_case.limit }}
+  ansible.builtin.shell: "{{ watch_case.break }}"  # noqa: command-instead-of-shell
+  changed_when: true
+
+- name: Run the watch script with it broken, for {{ watch_case.limit }}
+  ansible.builtin.command: /usr/local/bin/run-watch
+  register: verify_watch_first
+  changed_when: false
+
+- name: Sentry hears of it once, at its level, and the check-in matches, for {{ watch_case.limit }}
+  ansible.builtin.assert:
+    that:
+      - verify_watch_events | length == 1
+      - verify_watch_events[0].fingerprint == ['watch-' ~ watch_case.limit]
+      - verify_watch_events[0].level == watch_case.level | default('error')
+      - verify_watch_events[0].environment == 'posthouse-ansible-test'
+      - verify_watch_checkins | length == (1 if watch_case.checks_in | default(false) else 0)
+    fail_msg: "{{ verify_watch_first.stdout_lines }}"
+  vars:
+    verify_watch_requests: "{{ verify_watch_first.stdout_lines | map('from_json') | list }}"
+    verify_watch_events: >-
+      {{ verify_watch_requests | selectattr('path', 'search', '/envelope/')
+         | map(attribute='body') | list }}
+    verify_watch_checkins: "{{ verify_watch_requests | selectattr('path', 'search', '/cron/') | list }}"
+
+- name: Run the watch script again, for {{ watch_case.limit }}
+  ansible.builtin.command: /usr/local/bin/run-watch
+  register: verify_watch_again
+  changed_when: false
+
+- name: Sentry isn't told twice in a day, for {{ watch_case.limit }}
+  ansible.builtin.assert:
+    that:
+      - verify_watch_again.stdout_lines | select('search', '/envelope/') | list | length == 0
+      - >-
+        verify_watch_again.stdout_lines | select('search', '/cron/') | list | length
+        == (1 if watch_case.checks_in | default(false) else 0)
+    fail_msg: "{{ verify_watch_again.stdout_lines }}"
+
+- name: Mend the limit {{ watch_case.limit }}
+  ansible.builtin.shell: "{{ watch_case.mend }}"  # noqa: command-instead-of-shell
+  changed_when: true
+
+- name: Run the watch script once mended, for {{ watch_case.limit }}
+  ansible.builtin.command: /usr/local/bin/run-watch
+  register: verify_watch_mended
+  changed_when: false
+
+- name: It checks in again, and says nothing else, for {{ watch_case.limit }}
+  ansible.builtin.assert:
+    that:
+      - verify_watch_mended.stdout_lines | select('search', '/cron/') | list | length == 1
+      - verify_watch_mended.stdout_lines | select('search', '/envelope/') | list | length == 0
+    fail_msg: "{{ verify_watch_mended.stdout_lines }}"

@@ -1,0 +1,174 @@
+---
+# Checks the watch script against a stand-in for Sentry (test/stand-in-sentry),
+# after test/run's deploys, once the stand-in server is running. Breaks each
+# limit in turn: some for real (a heartbeat, a unit, a pending reboot), and
+# those the container can't easily break (the queue, the disk, the backups)
+# by lowering the limit in a copy of the script.
+- name: Check the watch script
+  hosts: posthouse
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Install the stand-in for Sentry
+      ansible.builtin.copy:
+        src: stand-in-sentry
+        dest: /usr/local/bin/stand-in-sentry
+        mode: "0755"
+
+    # test/run's container is new each time, so it isn't running yet.
+    - name: Run it
+      ansible.builtin.command: systemd-run --unit=stand-in-sentry /usr/local/bin/stand-in-sentry
+      changed_when: true
+
+    - name: Wait for it to listen
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 9733
+        timeout: 30
+
+    # So only the checks below run the script.
+    - name: Stop the watch script's timer
+      ansible.builtin.systemd_service:
+        name: posthouse-watch.timer
+        state: stopped
+
+    # The stand-in server writes no heartbeats, so they're written here.
+    - name: Install the checks' helpers
+      ansible.builtin.copy:
+        dest: "/usr/local/bin/{{ item.name }}"
+        mode: "0755"
+        content: "{{ item.content }}"
+      loop:
+        - name: run-watch
+          content: |
+            #!/bin/sh
+            : >/var/tmp/stand-in-sentry.log
+            systemctl start posthouse-watch.service || {
+              journalctl -u posthouse-watch --no-pager -o cat -n 20 >&2
+              exit 1
+            }
+            cat /var/tmp/stand-in-sentry.log
+        - name: freshen-heartbeats
+          content: |
+            #!/bin/sh
+            runuser -u postgres -- psql -XAtq -d posthouse -c "
+              CREATE TABLE IF NOT EXISTS heartbeats (name text PRIMARY KEY, beat_at timestamptz NOT NULL);
+              INSERT INTO heartbeats VALUES ('job-queue', now()), ('clean-up', now())
+                ON CONFLICT (name) DO UPDATE SET beat_at = now()"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Keep a copy of the script, for the limits lowered below
+      ansible.builtin.copy:
+        src: /usr/local/sbin/posthouse-watch
+        dest: /var/tmp/posthouse-watch.orig
+        remote_src: true
+        mode: "0755"
+
+    - name: Freshen the heartbeats, and copy the change log
+      ansible.builtin.shell: |
+        /usr/local/bin/freshen-heartbeats
+        runuser -u postgres -- psql -XAtqc 'SELECT pg_switch_wal()' >/dev/null
+      changed_when: true
+
+    - name: Wait for the change log's copy
+      ansible.builtin.command: >-
+        runuser -u postgres -- psql -XAtqc
+        "SELECT extract(epoch FROM now() - last_archived_time)::int < 60 FROM pg_stat_archiver"
+      register: verify_watch_archived
+      changed_when: false
+      retries: 30
+      delay: 2
+      until: verify_watch_archived.stdout == 't'
+
+    # The deploy tests leave failed builds' units behind.
+    - name: Clear failed units and the script's memory
+      ansible.builtin.shell: systemctl reset-failed && rm -f /var/lib/posthouse-watch/*
+      changed_when: true
+
+    - name: Run the watch script with every limit holding
+      ansible.builtin.command: /usr/local/bin/run-watch
+      register: verify_watch_healthy
+      changed_when: false
+
+    - name: Read the watch script's log, in case it said why
+      ansible.builtin.command: journalctl -u posthouse-watch --no-pager -o cat -n 30
+      register: verify_watch_log
+      changed_when: false
+
+    - name: It checks in alone
+      ansible.builtin.assert:
+        that:
+          - verify_watch_healthy.stdout_lines | length == 1
+          - verify_watch_healthy.stdout_lines[0] is search('/cron/')
+        fail_msg: "{{ verify_watch_healthy.stdout_lines + verify_watch_log.stdout_lines }}"
+
+    - name: With the monitor's settings and its environment
+      ansible.builtin.assert:
+        that:
+          - verify_watch_requests[0].path == '/api/1/cron/posthouse-watch/testkey/?environment=posthouse-ansible-test'
+          - verify_watch_checkin.status == 'ok'
+          - verify_watch_checkin.monitor_config.schedule.type == 'crontab'
+          - verify_watch_checkin.monitor_config.schedule.value == '*/5 * * * *'
+          - verify_watch_checkin.monitor_config.checkin_margin == 1
+          - verify_watch_checkin.monitor_config.failure_issue_threshold == 1
+        fail_msg: "{{ verify_watch_healthy.stdout_lines }}"
+      vars:
+        verify_watch_requests: "{{ verify_watch_healthy.stdout_lines | map('from_json') | list }}"
+        verify_watch_checkin: "{{ verify_watch_requests[0].body }}"
+
+    - name: Break each limit in turn
+      ansible.builtin.include_tasks: watch-case.yml
+      loop:
+        - limit: queue
+          break: sed -i 's/queued > 50 /queued > -1 /' /usr/local/sbin/posthouse-watch
+          mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+        - limit: disk
+          break: sed -i 's/used > 80 /used > -1 /' /usr/local/sbin/posthouse-watch
+          mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+        - limit: backup
+          break: sed -i 's/> 26 \* 3600/> -1 * 3600/' /usr/local/sbin/posthouse-watch
+          mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+        - limit: change-log
+          break: sed -i 's/archived > 15 \* 60/archived > -1 * 60/' /usr/local/sbin/posthouse-watch
+          mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+        - limit: job-queue
+          break: >-
+            runuser -u postgres -- psql -XAtq -d posthouse -c
+            "UPDATE heartbeats SET beat_at = now() - interval '8 minutes' WHERE name = 'job-queue'"
+          mend: /usr/local/bin/freshen-heartbeats
+        - limit: clean-up
+          break: >-
+            runuser -u postgres -- psql -XAtq -d posthouse -c
+            "DELETE FROM heartbeats WHERE name = 'clean-up'"
+          mend: /usr/local/bin/freshen-heartbeats
+        # A unit file, not systemd-run: a transient unit is unloaded once it
+        # exits, so it never shows as failed.
+        - limit: failed-units
+          break: >-
+            printf '[Service]\nType=oneshot\nExecStart=/bin/false\n'
+            >/etc/systemd/system/watch-test-failure.service &&
+            systemctl daemon-reload &&
+            { systemctl start watch-test-failure || true; }
+          mend: systemctl reset-failed watch-test-failure
+        - limit: stopped-units
+          break: systemctl stop rspamd
+          mend: systemctl start rspamd
+        - limit: reboot
+          level: warning
+          checks_in: true
+          break: echo linux-image-test >/run/reboot-required.pkgs && touch /run/reboot-required
+          mend: rm /run/reboot-required /run/reboot-required.pkgs
+      loop_control:
+        loop_var: watch_case
+        label: "{{ watch_case.limit }}"
+
+    - name: Stop the stand-in for Sentry
+      ansible.builtin.systemd_service:
+        name: stand-in-sentry
+        state: stopped
+
+    - name: Start the watch script's timer again
+      ansible.builtin.systemd_service:
+        name: posthouse-watch.timer
+        state: started

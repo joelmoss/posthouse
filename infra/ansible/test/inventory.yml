@@ -28,6 +28,9 @@ posthouse:
     posthouse_mail_s3_bucket: test-mail
     posthouse_mail_key_id_secret: test-mail-bucket-key-id
     posthouse_mail_key_secret_secret: test-mail-bucket-key-secret
+    # The watch script's DSN points at test/stand-in-sentry. The server's
+    # stays missing, to check the backend role runs without one.
+    monitoring_sentry_dsn_secret: test-sentry-dsn
     posthouse_cloudflare_zone_id: test-zone
     # A name of its own, unlike a throwaway server's, so Caddy serves it as
     # the real server's mx1 is served: a redirect to the website. Under

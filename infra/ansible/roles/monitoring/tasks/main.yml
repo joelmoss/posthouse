@@ -1,0 +1,56 @@
+---
+# The DSN is read twice, here and by secret_file, so this run can refuse with
+# a clear message before installing anything.
+- name: Read Sentry's DSN
+  ansible.builtin.set_fact:
+    monitoring_sentry_dsn: "{{ lookup('posthouse_secret', monitoring_sentry_dsn_secret, default='') }}"
+  no_log: true
+
+# No server runs unwatched. The DSN is the posthouse-server project's own,
+# such as https://KEY@oNNN.ingest.us.sentry.io/NNN.
+- name: Check Sentry's DSN
+  ansible.builtin.assert:
+    that: monitoring_sentry_dsn is match('^https?://[A-Za-z0-9]+@[A-Za-z0-9.:-]+/[0-9]+$')
+    fail_msg: >-
+      The secret {{ monitoring_sentry_dsn_secret }} is missing, or isn't a
+      Sentry DSN: the monitoring role won't set up a server it can't watch.
+      Add the posthouse-server project's DSN to Secret Manager (posthouse-ops'
+      runbook).
+    quiet: true
+
+- name: Install Sentry's DSN
+  ansible.builtin.include_role:
+    name: secret_file
+  vars:
+    secret_file_name: "{{ monitoring_sentry_dsn_secret }}"
+
+- name: Install what the watch script uses
+  ansible.builtin.apt:
+    name: [curl, jq]
+
+- name: Install the watch script
+  ansible.builtin.template:
+    src: posthouse-watch.j2
+    dest: /usr/local/sbin/posthouse-watch
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the watch script's service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: /etc/systemd/system/{{ item }}
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [posthouse-watch.service, posthouse-watch.timer]
+  notify: Reload systemd
+
+- name: Reload systemd now, if the units changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Run the watch script every 5 minutes
+  ansible.builtin.systemd_service:
+    name: posthouse-watch.timer
+    state: started
+    enabled: true

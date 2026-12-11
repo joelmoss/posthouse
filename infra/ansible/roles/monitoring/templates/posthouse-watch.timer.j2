@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Run Posthouse's watch script every 5 minutes
+
+[Timer]
+# On the clock, as the cron monitor's schedule expects (*/5 * * * *).
+OnCalendar=*:0/5
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

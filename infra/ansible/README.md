@@ -202,7 +202,31 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      its key into `/etc/postfix/tls/mail.pem`, which only root can read, and
      reloads Postfix. `posthouse-postfix-tls.timer` does the same every
      hour, in case the path unit missed it.
-8. **Shutting SSH**: the admin user signs in over the tailnet, then
+8. **`monitoring`**: the watch script (`docs/build-plan.md`, "Monitoring").
+   - `posthouse-watch.timer` runs `/usr/local/sbin/posthouse-watch` every 5
+     minutes, on the clock. While every limit holds, it checks in to Sentry's
+     cron monitor `posthouse-watch`, sending the monitor's settings with each
+     check-in (every 5 minutes, a 1-minute margin, an alert after one miss)
+     and the server's name as its environment, so a throwaway is tracked
+     apart from the real server.
+   - Its limits, each a role variable: no more than 50 messages in Postfix's
+     queue; the disk no more than 80% full; the last full backup under 26
+     hours old and the change log's copy under 15 minutes behind, where
+     backups are on; the job queue's heartbeat under 7 minutes old and the
+     clean-up's under 2 hours; no failed unit, and Postfix, Rspamd, Unbound,
+     Caddy, the server, Postgres, the certificate copy and the backup timer
+     all running.
+   - When a limit is broken, it skips the check-in and sends Sentry an error
+     naming the limit, its value and its threshold, one Sentry issue per
+     limit: when it starts, then once a day while it lasts. A pending reboot
+     is a warning, once a day. Nothing it sends holds an address, an IP or
+     anything from a message.
+   - Sentry's DSN is the `sentry-dsn` secret, the server's own, which the
+     script reads as root from its root-only file. The role refuses to run
+     without it, so no server runs unwatched. Sentry's uptime monitor, its
+     alert rules and UptimeRobot's port 25 check are set up by hand
+     (posthouse-ops' runbook).
+9. **Shutting SSH**: the admin user signs in over the tailnet, then
    `cloud_firewall` sets the firewall with 22 shut. It lets in 25, 80 and 443
    from anywhere, and ICMP so ping and path MTU discovery work. All other
    incoming traffic is dropped, and outgoing traffic is open. The firewall
@@ -273,7 +297,7 @@ them: `bin/setup`, `bin/backup-bucket` and `bin/server-secrets`.
 | `cloudflare-token` | A Cloudflare token that can only edit DNS records in `posthousemail.net`, where DKIM keys are published. |
 | `mail-bucket-key-id`, `mail-bucket-key-secret` | The real server's S3 key, from the main Hetzner project, for the mail bucket. |
 | `test-mail-bucket-key-id`, `test-mail-bucket-key-secret` | Throwaway servers' S3 key, from a Hetzner project for tests, for the test mail bucket. |
-| `sentry-dsn` | Optional: Sentry's DSN, used once it exists. |
+| `sentry-dsn` | Sentry's DSN, for the `posthouse-server` project. The server uses it if it exists; the monitoring role refuses to run without it. |
 | `tailscale-auth-key` | A Tailscale auth key, tagged and pre-approved, for joining a new server. A tagged device's key doesn't expire. The auth key itself lasts at most 90 days, so make a fresh one before building a server. |
 
 ## Deploying
@@ -359,12 +383,23 @@ stops the server and is removed; that a deploy migrates as `posthouse_admin` and
 as `posthouse`; that `--rollback` switches to the previous build; and that
 a build which fails `/health` is switched back on its own and dropped.
 
+Then `test/verify-monitoring.yml` runs the watch script against a stand-in
+for Sentry (`test/stand-in-sentry`), which records what it is sent. With
+every limit holding, it checks in alone, with the monitor's settings and the
+environment. With each limit broken in turn, it skips the check-in and sends
+one error naming the limit, doesn't send it again on the next run, and
+checks in again once the limit is mended; a pending reboot sends one warning
+and still checks in. It breaks a heartbeat, a unit and the reboot for real,
+and the queue, the disk and the backup limits by lowering them in a copy of
+the script.
+
 CI runs the same script.
 
 A container can't test swap, the hostname, time sync, the Cloud Firewall,
 joining the tailnet, the switch from root to the admin user, the backup
 bucket and its object lock, Let's Encrypt's certificate, a real build of
-the server, mail from outside, or Spamhaus's answers. To check
+the server, mail from outside, Spamhaus's answers, or Sentry's and
+UptimeRobot's alerts. To check
 those, build a throwaway server from blank (posthouse-ops' runbook has the
 steps) and confirm:
 

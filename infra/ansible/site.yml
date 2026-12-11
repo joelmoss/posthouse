@@ -86,6 +86,7 @@
     - database
     - backend
     - edge
+    - monitoring
 
 - name: Shut SSH to the internet
   hosts: posthouse

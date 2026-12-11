@@ -1,0 +1,160 @@
+#!/bin/bash
+# {{ ansible_managed }}
+#
+# The watch script (docs/build-plan.md, "Monitoring"). While every limit
+# holds, it checks in to Sentry's cron monitor, and Sentry alerts when a
+# check-in is missed. When one is broken, it skips the check-in and sends
+# Sentry an error naming the limit: when it starts, then once a day. A
+# pending reboot is a warning, once a day. Nothing it sends holds an
+# address, an IP or anything from a message: only limits, numbers and
+# units' names.
+set -uo pipefail
+
+environment='{{ monitoring_environment }}'
+monitor='{{ monitoring_cron_monitor }}'
+state=/var/lib/posthouse-watch
+now=$(date +%s)
+
+dsn=$(tr -d '[:space:]' </etc/posthouse/secrets/{{ monitoring_sentry_dsn_secret }})
+dsn_shape='^(https?)://([A-Za-z0-9]+)@([A-Za-z0-9.:-]+)/([0-9]+)$'
+if [[ ! $dsn =~ $dsn_shape ]]; then
+  echo "Sentry's DSN isn't one." >&2
+  exit 1
+fi
+key=${BASH_REMATCH[2]}
+api="${BASH_REMATCH[1]}://${BASH_REMATCH[3]}/api/${BASH_REMATCH[4]}"
+
+# Each broken limit's name, and what to tell Sentry about it.
+broken=()
+declare -A why
+fail() {
+  broken+=("$1")
+  why[$1]=$2
+}
+
+# setpriv, not runuser: runuser opens a PAM session, which logs two lines a
+# call, every 5 minutes.
+as_postgres() {
+  setpriv --reuid=postgres --regid=postgres --init-groups -- "$@"
+}
+
+# One line a message, whatever its state.
+queued=$(postqueue -j 2>/dev/null | wc -l)
+if (( queued > {{ monitoring_queue_limit }} )); then
+  fail queue "mail queue: $queued messages (limit {{ monitoring_queue_limit }})"
+fi
+
+used=$(df --output=pcent / | tail -n 1 | tr -dc '0-9')
+if (( used > {{ monitoring_disk_limit }} )); then
+  fail disk "disk: ${used}% full (limit {{ monitoring_disk_limit }}%)"
+fi
+
+{% if monitoring_backups | bool %}
+last_full=$(as_postgres pgbackrest --stanza={{ database_stanza }} --output=json info 2>/dev/null |
+  jq -r '[.[0].backup[]? | select(.type == "full") | .timestamp.stop] | max // empty')
+if [[ -z $last_full ]]; then
+  fail backup "last full backup: none found"
+elif (( now - last_full > {{ monitoring_backup_hours_limit }} * 3600 )); then
+  fail backup "last full backup: $(( (now - last_full) / 3600 )) hours old (limit {{ monitoring_backup_hours_limit }})"
+fi
+
+# The server's heartbeats write to Postgres every minute, and archive_timeout
+# copies the change log at least that often, so a quiet server doesn't trip it.
+archived=$(as_postgres psql -XAtqc \
+  "SELECT coalesce(extract(epoch FROM now() - last_archived_time)::bigint, -1) FROM pg_stat_archiver" 2>/dev/null)
+if [[ -z $archived ]]; then
+  fail change-log "change log: can't read Postgres"
+elif (( archived < 0 )); then
+  fail change-log "change log: never copied"
+elif (( archived > {{ monitoring_change_log_minutes_limit }} * 60 )); then
+  fail change-log "change log: copy $(( archived / 60 )) minutes behind (limit {{ monitoring_change_log_minutes_limit }})"
+fi
+{% endif %}
+
+# Each job worker beats every minute between jobs, and the clean-up each run.
+declare -A beat_limit=([job-queue]={{ monitoring_job_queue_minutes_limit }} [clean-up]={{ monitoring_clean_up_minutes_limit }})
+if beats=$(as_postgres psql -XAtq -F ' ' -d {{ database_name }} -c \
+  "SELECT name, extract(epoch FROM now() - beat_at)::bigint FROM heartbeats" 2>/dev/null); then
+  declare -A beat_age=()
+  while read -r name age; do
+    [[ -n $name ]] && beat_age[$name]=$age
+  done <<<"$beats"
+  for name in job-queue clean-up; do
+    limit=${beat_limit[$name]}
+    age=${beat_age[$name]-}
+    if [[ -z $age ]]; then
+      fail "$name" "$name heartbeat: none yet"
+    elif (( age > limit * 60 )); then
+      fail "$name" "$name heartbeat: $(( age / 60 )) minutes old (limit $limit)"
+    fi
+  done
+else
+  fail job-queue "heartbeats: can't read Postgres"
+fi
+
+failed=$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}' | xargs)
+if [[ -n $failed ]]; then
+  fail failed-units "failed units: $failed"
+fi
+stopped=()
+for unit in {{ (monitoring_units + (['posthouse-backup.timer'] if monitoring_backups | bool else [])) | join(' ') }}; do
+  systemctl is-active --quiet "$unit" || stopped+=("$unit")
+done
+if [[ -n ${stopped[*]-} ]]; then
+  fail stopped-units "units not running: ${stopped[*]}"
+fi
+
+# Sends Sentry one event, at LEVEL, with one fingerprint per limit, so each
+# limit is one issue.
+send() {
+  local limit=$1 level=$2 text=$3 id event
+  id=$(tr -d - </proc/sys/kernel/random/uuid)
+  event=$(jq -nc --arg id "$id" --arg level "$level" --arg environment "$environment" \
+    --arg text "$text" --arg limit "$limit" --argjson now "$now" \
+    '{event_id: $id, timestamp: $now, level: $level, platform: "other",
+      logger: "posthouse-watch", environment: $environment,
+      message: {formatted: $text}, fingerprint: ["watch-" + $limit],
+      tags: {limit: $limit}}')
+  printf '{"event_id":"%s"}\n{"type":"event"}\n%s\n' "$id" "$event" |
+    curl --fail --silent --show-error --max-time 10 --data-binary @- \
+      --header 'Content-Type: application/x-sentry-envelope' \
+      --header "X-Sentry-Auth: Sentry sentry_version=7, sentry_key=$key, sentry_client=posthouse-watch/1" \
+      "$api/envelope/" >/dev/null
+}
+
+# Tells Sentry when LIMIT is first broken, then once a day while it stays so.
+tell() {
+  local limit=$1 level=$2 text=$3 told=$state/$1
+  if [[ -f $told ]] && (( now - $(<"$told") < 86400 )); then
+    return 0
+  fi
+  send "$limit" "$level" "$text" && echo "$now" >"$told"
+}
+
+status=0
+for limit in queue disk backup change-log job-queue clean-up failed-units stopped-units; do
+  if [[ -n ${why[$limit]-} ]]; then
+    tell "$limit" error "${why[$limit]}" || status=1
+  else
+    rm -f "$state/$limit"
+  fi
+done
+
+if [[ -e /run/reboot-required ]]; then
+  packages=$(sort -u /run/reboot-required.pkgs 2>/dev/null | xargs)
+  tell reboot warning "reboot needed, for: ${packages:-unknown packages}" || status=1
+else
+  rm -f "$state/reboot"
+fi
+
+if [[ -z ${broken[*]-} ]]; then
+  checkin=$(jq -nc '{status: "ok", monitor_config: {
+    schedule: {type: "crontab", value: "*/5 * * * *"}, timezone: "UTC",
+    checkin_margin: 1, max_runtime: 1, failure_issue_threshold: 1}}')
+  curl --fail --silent --show-error --max-time 10 --data "$checkin" \
+    --header 'Content-Type: application/json' \
+    "$api/cron/$monitor/$key/?environment=$(jq -rn --arg e "$environment" '$e | @uri')" >/dev/null ||
+    status=1
+fi
+
+exit "$status"
