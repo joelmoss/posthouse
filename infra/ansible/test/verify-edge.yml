@@ -50,6 +50,16 @@
       ansible.builtin.assert:
         that: verify_unbound_logs.results | map(attribute='stdout') | unique == ['no']
 
+    - name: Read the servers Unbound forwards queries to
+      ansible.builtin.command: unbound-control list_forwards
+      register: verify_forwards
+      changed_when: false
+
+    - name: There are none, so Unbound asks the internet's nameservers itself
+      ansible.builtin.assert:
+        that: verify_forwards.stdout == ''
+        fail_msg: "{{ verify_forwards.stdout }}"
+
     - name: Read the server's resolver
       ansible.builtin.slurp:
         src: /etc/resolv.conf

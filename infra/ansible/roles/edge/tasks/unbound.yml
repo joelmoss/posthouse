@@ -1,10 +1,30 @@
 ---
+# Before Unbound is installed. On an image with resolvconf, as Hetzner's has,
+# Debian's Unbound otherwise sends every query to the resolvers DHCP names,
+# Hetzner's, rather than asking the internet's nameservers itself, and
+# Spamhaus refuses queries through those. This is Debian's own switch for it
+# (/etc/resolvconf/update.d/unbound).
+- name: Keep Unbound off the network's resolvers
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible, from infra/ansible/roles/edge
+      # Unbound resolves every name itself: Spamhaus refuses queries that come
+      # through public resolvers, such as the ones DHCP names.
+      USE_RESOLVCONF_FORWARDS=false
+    dest: /etc/default/unbound
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart Unbound
+
 # Spamhaus refuses queries that come through public resolvers, so Rspamd's
 # lookups and the server's go through a resolver on this server
 # (docs/domain-checks.md). dig is for checking it, here and by hand.
+# dns-root-data holds the root's key, without which Unbound won't start: it
+# is only recommended, and Hetzner's image installs no recommended packages.
 - name: Install Unbound, and dig
   ansible.builtin.apt:
-    name: [unbound, bind9-dnsutils]
+    name: [unbound, dns-root-data, bind9-dnsutils]
     state: present
     update_cache: true
     cache_valid_time: 3600
