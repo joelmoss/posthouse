@@ -7,13 +7,18 @@
     group: root
     mode: "0755"
 
-- name: Keep the system log on disk, up to its cap
+# journald deletes whole files, once their newest line is past
+# MaxRetentionSec. A file of a day, in place of its default month, keeps a line
+# no more than a day past it.
+- name: Keep the system log on disk, up to its cap and time limit
   ansible.builtin.copy:
     content: |
       # Managed by Ansible, from infra/ansible/roles/base
       [Journal]
       Storage=persistent
       SystemMaxUse={{ base_journal_max_use }}
+      MaxRetentionSec={{ base_journal_max_retention }}
+      MaxFileSec=1day
     dest: /etc/systemd/journald.conf.d/00-posthouse.conf
     owner: root
     group: root

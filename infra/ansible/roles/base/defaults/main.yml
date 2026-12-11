@@ -5,3 +5,6 @@ base_swap_file: /swapfile
 base_swap_size: 2G
 # The most the system log (journald) may keep on disk.
 base_journal_max_use: 1G
+# How long the system log keeps a line, give or take a day: its lines hold
+# people's addresses and IPs, which Posthouse doesn't keep with no end.
+base_journal_max_retention: 30day

@@ -54,7 +54,10 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
    - One admin user (`posthouse_admin_user`) with its SSH keys and
      passwordless sudo. Root can't sign in, nobody can sign in with a
      password, and SSH accepts only the admin user.
-   - A 2 GB swap file, and the system log capped at 1 GB.
+   - A 2 GB swap file, and the system log capped at 1 GB and 30 days. Its
+     lines hold people's addresses and IPs (Postfix's, Rspamd's, sshd's),
+     so a line is gone 30 days on, or 31 at most, since journald deletes a
+     day's file at a time.
    - `unattended-upgrades`, which installs security updates every day and
      never reboots. When an update needs a reboot, Joel does it at a quiet
      moment.
@@ -318,8 +321,8 @@ backups in a folder instead of a bucket, a website name and a mail name
 under `.localhost`, which Caddy certifies itself, and a stand-in Rspamd
 overlay (`test/rspamd-overlay/`). The second run
 must change nothing, nor must a `--check` run after it. `test/verify.yml`
-then checks SSH, sudo, the log cap, the update settings, Tailscale's
-settings, an installed secret, and Postgres:
+then checks SSH, sudo, the log cap and time limit, the update settings,
+Tailscale's settings, an installed secret, and Postgres:
 - its locale, its socket-only setting, and that no role has a password;
 - that each Linux user can sign in as its own roles and no others;
 - the migrations, run as the admin role, and the server's role using the

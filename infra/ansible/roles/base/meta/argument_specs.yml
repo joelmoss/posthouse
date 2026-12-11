@@ -33,3 +33,10 @@ argument_specs:
         description: The most disk space journald keeps, as journald.conf's SystemMaxUse takes it.
         type: str
         default: 1G
+      base_journal_max_retention:
+        description: >-
+          How long journald keeps a line, as journald.conf's MaxRetentionSec
+          takes it. Each journal file holds a day, so a line can outlive it by
+          up to a day.
+        type: str
+        default: 30day
