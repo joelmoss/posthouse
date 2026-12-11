@@ -1,0 +1,31 @@
+---
+# The watch script's limits (docs/build-plan.md, "Monitoring"). Past one, it
+# skips its check-in, and Sentry alerts.
+monitoring_queue_limit: 50
+monitoring_disk_limit: 80
+monitoring_backup_hours_limit: 26
+monitoring_change_log_minutes_limit: 15
+monitoring_job_queue_minutes_limit: 7
+monitoring_clean_up_minutes_limit: 120
+
+# The units that must be running. A stopped Rspamd or Unbound makes Postfix
+# turn mail away with a temporary error, which the queue doesn't show. The
+# backup timer is added where backups are on.
+monitoring_units:
+  - postfix.service
+  - rspamd.service
+  - unbound.service
+  - caddy.service
+  - posthouse-server.service
+  - postgresql@{{ database_postgres_version }}-main.service
+  - posthouse-postfix-tls.path
+
+# The backup and change-log limits apply only where backups are on.
+monitoring_backups: "{{ database_backup | default(false) }}"
+
+# Sentry's DSN, in the posthouse-server project, which the server uses too.
+monitoring_sentry_dsn_secret: sentry-dsn
+# The cron monitor's name, and this server's environment in it: a throwaway's
+# check-ins are tracked apart from the real server's.
+monitoring_cron_monitor: posthouse-watch
+monitoring_environment: "{{ inventory_hostname }}"

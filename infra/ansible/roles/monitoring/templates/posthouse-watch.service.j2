@@ -1,0 +1,21 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Posthouse's watch script: check the server's limits, and check in to Sentry
+After=network-online.target
+Wants=network-online.target
+# The timer starts it every 5 minutes; nothing should stop a start by hand.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/posthouse-watch
+# As root: it reads Postfix's queue, Postgres and pgBackRest as postgres, and
+# Sentry's DSN from its root-only file (the secret_file role).
+# When it last told Sentry of each broken limit, so it says so once a day.
+StateDirectory=posthouse-watch
+StateDirectoryMode=0700
+TimeoutStartSec=2min
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077

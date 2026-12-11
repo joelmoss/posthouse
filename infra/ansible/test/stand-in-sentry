@@ -1,0 +1,28 @@
+#!/usr/bin/python3
+# A stand-in for Sentry, for test/verify-monitoring.yml: it answers every
+# request with 200, and records each one as a JSON line in
+# /var/tmp/stand-in-sentry.log: its path, and its body as JSON. An envelope's
+# body is its event, the last of its lines.
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+LOG = "/var/tmp/stand-in-sentry.log"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        if "/envelope/" in self.path:
+            body = body.strip().splitlines()[-1]
+        with open(LOG, "a") as log:
+            log.write(json.dumps({"path": self.path, "body": json.loads(body)}) + "\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer(("127.0.0.1", 9733), Handler).serve_forever()

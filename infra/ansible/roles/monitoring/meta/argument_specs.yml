@@ -1,0 +1,56 @@
+---
+argument_specs:
+  main:
+    short_description: The watch script, which checks in to Sentry while the server's limits hold
+    description:
+      - Installs the watch script and a timer that runs it every 5 minutes.
+        While every limit holds, it checks in to Sentry's cron monitor, with
+        the monitor's settings. When one is broken, it skips the check-in and
+        sends Sentry an error naming the limit, when it starts and then once
+        a day. A pending reboot is a warning, once a day.
+      - Refuses to run without Sentry's DSN, so no server runs unwatched.
+    options:
+      monitoring_queue_limit:
+        description: The most messages Postfix's queue may hold.
+        type: int
+        default: 50
+      monitoring_disk_limit:
+        description: The most the disk may be full, in percent.
+        type: int
+        default: 80
+      monitoring_backup_hours_limit:
+        description: The oldest the last full backup may be, in hours.
+        type: int
+        default: 26
+      monitoring_change_log_minutes_limit:
+        description: The furthest behind the change log's copy may be, in minutes.
+        type: int
+        default: 15
+      monitoring_job_queue_minutes_limit:
+        description: >-
+          The oldest the job queue's heartbeat may be, in minutes. A worker
+          beats between jobs, and a job may run for 5 minutes.
+        type: int
+        default: 7
+      monitoring_clean_up_minutes_limit:
+        description: The oldest the hourly clean-up's heartbeat may be, in minutes.
+        type: int
+        default: 120
+      monitoring_units:
+        description: The systemd units that must be running. No unit may have failed either.
+        type: list
+        elements: str
+      monitoring_backups:
+        description: Whether backups are on, so the backup and change-log limits apply.
+        type: bool
+      monitoring_sentry_dsn_secret:
+        description: The Secret Manager secret holding Sentry's DSN, which must exist.
+        type: str
+        default: sentry-dsn
+      monitoring_cron_monitor:
+        description: The name of Sentry's cron monitor.
+        type: str
+        default: posthouse-watch
+      monitoring_environment:
+        description: This server's environment in Sentry, its host name by default.
+        type: str
