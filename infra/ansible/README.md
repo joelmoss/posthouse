@@ -162,9 +162,12 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      user can read. GTUBE is refused during SMTP, Rspamd's own action for it.
      There is no Redis in M1. Rspamd logs to the journal only
      (`edge/rspamd/local.d/logging.inc`), never `/var/log/rspamd/`: a line
-     for each message with its sender, recipients, score and symbols, as
-     `journalctl -u rspamd` shows. The role removes the file Rspamd writes
-     before its settings are in place.
+     for each message with Postfix's queue ID, the sending server's address,
+     the envelope sender and recipients, and the verdict with its symbols'
+     names and scores, as `journalctl -u rspamd` shows. Nothing from the
+     message's content: not its Message-ID, header recipients, or symbols'
+     details. The role removes the log files Rspamd writes before its
+     settings are in place, and refuses an overlay holding `logging.inc`.
    - `rspamadm configtest` must pass before Rspamd restarts, so an overlay
      that won't parse leaves the running Rspamd on its old settings. It
      checks only the syntax: a misspelt setting, or a word where a number
@@ -334,8 +337,8 @@ settings, an installed secret, and Postgres:
 - Rspamd's, Unbound's and Postfix's package files unchanged;
 - Rspamd's Spamhaus rules asking DQS with the key, and never the public
   lists, the key's file, the overlay's thresholds, the controller on its
-  socket only, GTUBE refused, and its scan logged to the journal, with no
-  log file of Rspamd's own;
+  socket only, GTUBE refused, and its scan logged to the journal, with
+  nothing from its content, and no log file of Rspamd's own;
 - Caddy redirecting mail's name to the website;
 - Postfix's settings, with nothing set twice, port 25 its only service,
   and STARTTLS with Caddy's certificate; then a certificate written over
@@ -343,7 +346,7 @@ settings, an installed secret, and Postgres:
   removing Caddy's and restarting it, each offered with no reload by hand.
 
 It also checks that the edge role refuses to run without the Rspamd
-overlay, and that it removes log files Rspamd wrote before its settings were
+overlay, or with one holding `logging.inc`, and that it removes log files Rspamd wrote before its settings were
 in place, as on Hetzner's image.
 
 Last, `bin/deploy` ships stand-in builds (`test/stand-in-server`) to the

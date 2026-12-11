@@ -171,19 +171,28 @@
         that: "verify_gtube.stdout is search('Action: reject')"
         fail_msg: "{{ verify_gtube.stdout }}"
 
-    # Each scan's line, with the message's sender and recipients, goes to the
-    # journal, under its cap, and to no file of Rspamd's own.
+    # Each scan's line goes to the journal, under its cap, and to no file of
+    # Rspamd's own. GTUBE( is the symbol, with its score, in the scan's line.
     - name: Read Rspamd's journal for the scan
       ansible.builtin.shell: |
         set -o pipefail
-        journalctl -u rspamd --no-pager -o cat | grep -c 'GTUBE('
+        journalctl -u rspamd --no-pager -o cat | grep 'GTUBE(' | tail -1
       args:
         executable: /bin/bash
       register: verify_rspamd_journal
       changed_when: false
       retries: 5
       delay: 2
-      until: verify_rspamd_journal.rc == 0
+      until: verify_rspamd_journal.stdout != ''
+
+    # Symbols' details, which can come from the body, are in braces, and the
+    # Message-ID, header recipients and digest have their own labels.
+    - name: Its line holds nothing from the message's content
+      ansible.builtin.assert:
+        that:
+          - "'{' not in verify_rspamd_journal.stdout"
+          - verify_rspamd_journal.stdout is not search('\\b(id|mime_rcpts|digest):')
+        fail_msg: "{{ verify_rspamd_journal.stdout }}"
 
     - name: List the files in Rspamd's log folder
       ansible.builtin.find:
