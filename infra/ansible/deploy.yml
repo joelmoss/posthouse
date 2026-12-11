@@ -5,12 +5,14 @@
 #
 #   deploy_action=ship         copy deploy_build in beside the running build,
 #                              migrate with it as the admin role, switch to
-#                              it and restart the server
+#                              it and restart the server; if the restart
+#                              fails, put the previous build back
 #   deploy_action=rollback     switch to the previous build and back again
 #                              each time, and restart the server
 #   deploy_action=switch_back  after a build failed /health: put the previous
 #                              build back, and drop the failed one; with no
-#                              previous build, stop the server
+#                              previous build, stop the server and remove
+#                              the failed one
 #
 # Migrations only go forward, and each build works with the migrations of the
 # one after it, so switching builds never touches the database.
@@ -89,6 +91,40 @@
             mv -f {{ deploy_new | quote }} {{ deploy_current | quote }}
           changed_when: true
 
+        # If systemd can't restart the server with the new build, the switch
+        # is undone here, since bin/deploy stops at a failed run and never
+        # checks /health.
+        - name: Restart the server, or undo the switch if that fails
+          block:
+            - name: Restart the server with the new build
+              ansible.builtin.systemd_service:
+                name: posthouse-server
+                state: restarted
+          rescue:
+            - name: Put the previous build back, or stop the server if there is none
+              ansible.builtin.shell: |
+                set -e
+                if [ -e {{ deploy_previous | quote }} ]; then
+                  mv -f {{ deploy_previous | quote }} {{ deploy_current | quote }}
+                  systemctl restart posthouse-server.service
+                  echo previous
+                else
+                  systemctl stop posthouse-server.service
+                  rm -f {{ deploy_current | quote }}
+                  echo stopped
+                fi
+              register: deploy_undo
+              changed_when: true
+
+            - name: Stop, since the new build didn't restart
+              ansible.builtin.fail:
+                msg: >-
+                  systemd couldn't restart the server with the new build
+                  ({{ ansible_failed_result.msg | default('see above') }}).
+                  {{ 'The previous build was put back, and the new one dropped.'
+                     if deploy_undo.stdout == 'previous' else
+                     'There was no previous build, so the server has been stopped and the new one removed.' }}
+
     - name: Switch back to the previous build
       when: deploy_action in ['rollback', 'switch_back']
       block:
@@ -97,19 +133,29 @@
             path: "{{ deploy_previous }}"
           register: deploy_previous_build
 
+        # The failed build is removed too, so a reboot doesn't start it again
+        # (the service needs a build to start) and the next deploy doesn't
+        # keep it as the previous build.
         - name: Stop the server, which has no build to switch back to
-          ansible.builtin.systemd_service:
-            name: posthouse-server
-            state: stopped
           when:
             - deploy_action == 'switch_back'
             - not deploy_previous_build.stat.exists
+          block:
+            - name: Stop the server
+              ansible.builtin.systemd_service:
+                name: posthouse-server
+                state: stopped
+
+            - name: Remove the failed build
+              ansible.builtin.file:
+                path: "{{ deploy_current }}"
+                state: absent
 
         - name: Stop if there is no previous build
           ansible.builtin.fail:
             msg: >-
               There is no previous build to switch back to.
-              {{ 'The server has been stopped, since its only build failed.'
+              {{ 'The server has been stopped and its only build removed, since that build failed.'
                  if deploy_action == 'switch_back' else 'Nothing was changed.' }}
           when: not deploy_previous_build.stat.exists
 
@@ -133,6 +179,7 @@
           changed_when: true
 
     - name: Restart the server with its build
+      when: deploy_action != 'ship'
       ansible.builtin.systemd_service:
         name: posthouse-server
         state: restarted

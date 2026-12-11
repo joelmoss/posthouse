@@ -45,6 +45,10 @@ if [[ -z "$inventory" ]]; then
 fi
 # Absolute, since Ansible runs from infra/ansible.
 inventory="$(cd "$(dirname "$inventory")" && pwd)/$(basename "$inventory")"
+build="${POSTHOUSE_DEPLOY_BUILD:-}"
+if [[ -n "$build" ]]; then
+  build="$(cd "$(dirname "$build")" && pwd)/$(basename "$build")"
+fi
 wait_seconds="${POSTHOUSE_DEPLOY_WAIT:-30}"
 
 cd "$root/infra/ansible"
@@ -64,6 +68,9 @@ if len(hosts) != 1:
 site = inventory.get("_meta", {}).get("hostvars", {}).get(hosts[0], {}).get("posthouse_site_name")
 if not site:
     sys.exit(f"Set posthouse_site_name for {hosts[0]} in the inventory.")
+# ansible-inventory does not fill in templates.
+if "{{" in site or "{%" in site:
+    sys.exit(f"Set posthouse_site_name for {hosts[0]} to the name itself, not a template: bin/deploy reads it as written.")
 print(site)
 ')"
 
@@ -92,8 +99,7 @@ healthy() {
 }
 
 build_it() {
-  if [[ -n "${POSTHOUSE_DEPLOY_BUILD:-}" ]]; then
-    build="$POSTHOUSE_DEPLOY_BUILD"
+  if [[ -n "$build" ]]; then
     return
   fi
   if ! command -v cargo-zigbuild >/dev/null || ! command -v zig >/dev/null; then
@@ -131,7 +137,7 @@ fi
 
 echo "https://$site/health didn't answer within ${wait_seconds} seconds, so switching back to the previous build." >&2
 if ! play switch_back; then
-  echo "Couldn't switch back: see Ansible's message above." >&2
+  echo "No previous build was put back: see Ansible's message above." >&2
   exit 1
 fi
 if healthy; then

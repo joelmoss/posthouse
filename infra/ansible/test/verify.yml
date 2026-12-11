@@ -308,9 +308,22 @@
         name: caddy
       register: verify_caddy
 
-    - name: Caddy runs
+    - name: Caddy runs, with our settings file
       ansible.builtin.assert:
-        that: verify_caddy.status.ActiveState == 'active'
+        that:
+          - verify_caddy.status.ActiveState == 'active'
+          - verify_caddy.status.ExecStart is search('--config /etc/caddy/posthouse.caddyfile ')
+
+    # unattended-upgrades skips a package whose own files were changed.
+    - name: Check Caddy's package files against the package
+      ansible.builtin.command: dpkg --verify caddy
+      register: verify_caddy_files
+      changed_when: false
+
+    - name: Caddy's package files are as it shipped them
+      ansible.builtin.assert:
+        that: verify_caddy_files.stdout == ''
+        fail_msg: "{{ verify_caddy_files.stdout }}"
 
     # Its admin API is on a socket only Caddy's user can use, so nothing
     # answers on its usual port, where the server could reach it.

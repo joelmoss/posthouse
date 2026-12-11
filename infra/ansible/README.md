@@ -137,8 +137,11 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      a Let's Encrypt certificate for the website's name, with no account
      email, and proxies the website and API to the server on
      `127.0.0.1:8080`, setting `X-Forwarded-For`, which the server trusts
-     only from loopback. Caddy's admin API is on a socket only its own user
-     can use, not on `localhost:2019`, where the server could reach it.
+     only from loopback. Its settings are in `/etc/caddy/posthouse.caddyfile`,
+     not the package's own `/etc/caddy/Caddyfile`, since unattended-upgrades
+     skips a package whose own files were changed. Caddy's admin API is on a
+     socket only its own user can use, not on `localhost:2019`, where the
+     server could reach it.
 7. **Shutting SSH**: the admin user signs in over the tailnet, then
    `cloud_firewall` sets the firewall with 22 shut. It lets in 25, 80 and 443
    from anywhere, and ICMP so ping and path MTU discovery work. All other
@@ -229,14 +232,16 @@ and:
    `posthouse_admin`, the role that owns the database. If that fails,
    nothing is switched;
 3. makes the running build `posthouse-server.previous`, switches to the
-   new one, and restarts the service;
+   new one, and restarts the service. If systemd can't restart it, the
+   previous build is put back;
 4. checks `https://<website name>/health` from the Mac for 30 seconds.
    `/health` answers only once the server has signed in to Postgres as
    `posthouse`.
 
 If `/health` doesn't answer, it switches back to the previous build on its
 own, drops the failed one, and stops, saying so. A first deploy has no
-previous build, so the server is stopped instead. `bin/deploy --rollback`
+previous build, so the server is stopped and the failed build removed
+instead. `bin/deploy --rollback`
 makes the switch by hand, and a second one switches forward again.
 Migrations only go forward, and each build must work with the migrations
 of the one after it, so switching builds never touches the database.
@@ -262,12 +267,13 @@ settings, an installed secret, and Postgres:
   nightly timer;
 - the server's root-only environment file, without `SENTRY_DSN` while its
   secret is missing, and its service, enabled but not started;
-- Caddy running, with no admin API on `localhost:2019`.
+- Caddy running from its own settings file, its package's files unchanged,
+  and no admin API on `localhost:2019`.
 
 Last, `bin/deploy` ships stand-in builds (`test/stand-in-server`) to the
 container, whose `/health`, through Caddy, names the build and the role
 it signs in to Postgres as. It checks that a first build which fails
-stops the server; that a deploy migrates as `posthouse_admin` and serves
+stops the server and is removed; that a deploy migrates as `posthouse_admin` and serves
 as `posthouse`; that `--rollback` switches to the previous build; and that
 a build which fails `/health` is switched back on its own and dropped.
 

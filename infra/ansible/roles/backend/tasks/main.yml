@@ -21,20 +21,25 @@
     quiet: true
 
 # Only the real server uses the real name and can reach real mail, so a
-# throwaway server never asks for posthouse.email's certificate or holds the
-# real mail bucket's key.
+# throwaway server never asks for a certificate for posthouse.email, or any
+# name under it, or holds the real mail bucket's key. Names are compared as
+# DNS compares them: in any case, and with or without a dot at the end.
 - name: Keep the real name and the real mail key to the real server
+  vars:
+    backend_site_name_dns: "{{ backend_site_name | lower | regex_replace('\\.$', '') }}"
   ansible.builtin.assert:
     that:
       - inventory_hostname == backend_real_server
-        or backend_site_name != backend_real_site_name
+        or (backend_site_name_dns != backend_real_site_name
+            and not backend_site_name_dns.endswith('.' ~ backend_real_site_name))
       - inventory_hostname == backend_real_server
         or backend_mail_key_id_secret not in backend_real_mail_key_secrets
       - inventory_hostname == backend_real_server
         or backend_mail_key_secret_secret not in backend_real_mail_key_secrets
     fail_msg: >-
-      Only {{ backend_real_server }} may use {{ backend_real_site_name }} and
-      the secrets {{ backend_real_mail_key_secrets | join(' and ') }}.
+      Only {{ backend_real_server }} may use {{ backend_real_site_name }}, or
+      a name under it, and the secrets
+      {{ backend_real_mail_key_secrets | join(' and ') }}.
       {{ inventory_hostname }} must use its own host name, and the test mail
       bucket's key (test-mail-bucket-key-id and test-mail-bucket-key-secret).
     quiet: true
