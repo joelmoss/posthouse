@@ -1,0 +1,44 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Posthouse's server: the website, the API, the job workers, and Postfix's lookups and deliveries
+After=network-online.target postgresql.service
+Wants=network-online.target
+# Ansible installs the service, and bin/deploy ships the build: until a new
+# server's first deploy, there is nothing to start.
+ConditionPathExists={{ backend_binary }}
+
+[Service]
+User={{ backend_service_user }}
+Group={{ backend_service_user }}
+EnvironmentFile={{ backend_environment_file }}
+ExecStart={{ backend_binary }} serve
+Restart=on-failure
+RestartSec=5
+# A job under way when the server is told to stop is finished first, and a
+# job may run for up to 5 minutes (crates/server/src/jobs.rs).
+TimeoutStopSec=6min
+
+# The server needs the network and Postgres's socket, and writes no files.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -21,6 +21,7 @@ case "$*" in
   *--secret=missing*) echo "ERROR: NOT_FOUND: Secret [missing] not found" >&2; exit 1 ;;
   *--secret=crlf*) printf 'one\\r\\ntwo\\rthree'; exit 0 ;;
   *--secret=binary*) printf '\\377\\376'; exit 0 ;;
+  *--secret=signed-out*) echo "ERROR: There was a problem refreshing your current auth tokens" >&2; exit 1 ;;
 esac
 printf 'value of the secret\\n  with a second line'
 """
@@ -94,6 +95,19 @@ def test_passes_on_gcloud_s_error_without_the_value(gcloud):
 
     assert "NOT_FOUND" in str(error.value)
     assert "gcloud auth login" in str(error.value)
+
+
+def test_gives_the_default_for_a_secret_that_does_not_exist(gcloud):
+    values = lookup(
+        "missing", variables={"posthouse_secrets_project": "secrets-project"}, default=""
+    )
+
+    assert values == [""]
+
+
+def test_gives_no_default_when_the_secret_could_not_be_read(gcloud):
+    with pytest.raises(AnsibleError, match="refreshing"):
+        lookup("signed-out", variables={"posthouse_secrets_project": "secrets-project"}, default="")
 
 
 def test_says_when_gcloud_is_not_installed(monkeypatch):

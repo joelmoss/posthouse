@@ -14,7 +14,7 @@
       posthouse_backup_s3_bucket.
     quiet: true
 
-# Postgres lets it sign in by name (pg_ident.conf.j2); the backend role (#99)
+# Postgres lets it sign in by name (pg_ident.conf.j2); the backend role
 # runs the server as it.
 - name: Create the server's Linux user
   ansible.builtin.user:

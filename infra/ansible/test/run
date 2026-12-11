@@ -4,10 +4,12 @@
 #   test/run            all of the below
 #   test/run lint       ansible-lint over the playbook and roles
 #   test/run unit       the posthouse_secret lookup's tests
-#   test/run container  the base role, twice, on a Debian 13 container running
+#   test/run container  the roles, twice, on a Debian 13 container running
 #                       systemd: the second run must change nothing, nor must
 #                       a --check run after it, and the container is then
-#                       checked (test/verify.yml)
+#                       checked (test/verify.yml), and bin/deploy ships
+#                       stand-in builds to it, rolls back, and switches back
+#                       from a build that fails
 #
 # A container can't take swap or a new hostname, and won't run timesyncd, so
 # those tasks are skipped here, as is joining the tailnet, which needs a real
@@ -43,10 +45,17 @@ container() {
   collections
   docker build --quiet --tag "$image" test/container >/dev/null
   docker rm --force "$container" >/dev/null 2>&1 || true
-  # A stand-in for gcloud, so secret_file's lookup has something to read.
+  # A stand-in for gcloud, so the lookup has something to read. Sentry's DSN
+  # is missing, as it is until monitoring is set up.
   # Not local: the EXIT trap removes it after this function has returned.
   fake_bin="$(mktemp -d)"
-  printf '#!/bin/sh\nprintf "a test secret"\n' >"$fake_bin/gcloud"
+  cat >"$fake_bin/gcloud" <<'GCLOUD'
+#!/bin/sh
+case "$*" in
+  *--secret=sentry-dsn*) echo "ERROR: NOT_FOUND: Secret [sentry-dsn] not found" >&2; exit 1 ;;
+esac
+printf "a test secret"
+GCLOUD
   chmod +x "$fake_bin/gcloud"
   trap 'docker rm --force "$container" >/dev/null 2>&1 || true; rm -rf "$fake_bin"' EXIT
 
@@ -76,6 +85,74 @@ container() {
     exit 1
   fi
   with_ansible ansible-playbook -i test/inventory.yml test/verify.yml
+  deploys
+}
+
+# bin/deploy against the container, with stand-in builds (test/stand-in-server)
+# whose /health names the build and the role the server signs in as. Caddy
+# answers https://posthouse-test.localhost with its own certificate authority.
+deploys() {
+  local builds name
+  builds="$(mktemp -d)"
+  for name in v1 v2 broken; do
+    sed "s/^BUILD=.*/BUILD=$name/" test/stand-in-server >"$builds/$name"
+    chmod +x "$builds/$name"
+  done
+  local check="docker exec $container curl --fail --silent --show-error --max-time 5 --insecure --resolve posthouse-test.localhost:443:127.0.0.1 https://posthouse-test.localhost/health"
+
+  deploy() {
+    POSTHOUSE_INVENTORY=test/inventory.yml POSTHOUSE_DEPLOY_CHECK="$check" POSTHOUSE_DEPLOY_WAIT=10 \
+      ../../bin/deploy "$@"
+  }
+  ship() { POSTHOUSE_DEPLOY_BUILD="$builds/$1" deploy; }
+  expect_health() {
+    local got
+    got="$($check 2>&1 || true)"
+    if [[ "$got" != "$1" ]]; then
+      echo "/health answered \"$got\", not \"$1\"." >&2
+      exit 1
+    fi
+  }
+  # expect_failure TEXT COMMAND...: the command must fail, saying TEXT.
+  expect_failure() {
+    local text="$1" output
+    shift
+    if output="$("$@" 2>&1)"; then
+      echo "$output" >&2
+      echo "That should have failed." >&2
+      exit 1
+    fi
+    if [[ "$output" != *"$text"* ]]; then
+      echo "$output" >&2
+      echo "That failed without saying \"$text\"." >&2
+      exit 1
+    fi
+    echo "  It failed, saying: $text"
+  }
+
+  echo "A first deploy whose build fails stops the server:"
+  expect_failure "The server has been stopped, since its only build failed." ship broken
+  if docker exec "$container" systemctl is-active --quiet posthouse-server; then
+    echo "The server is still running." >&2
+    exit 1
+  fi
+  echo "A deploy migrates as the admin role, and serves as the server's login:"
+  ship v1
+  expect_health "v1 posthouse"
+  [[ "$(docker exec "$container" cat /var/tmp/posthouse-migrated-as)" == posthouse_admin ]] ||
+    { echo "migrate didn't run as posthouse_admin." >&2; exit 1; }
+  ship v2
+  expect_health "v2 posthouse"
+  echo "A rollback switches to the previous build:"
+  deploy --rollback
+  expect_health "v1 posthouse"
+  echo "A deploy whose build fails /health switches back on its own:"
+  expect_failure "Switched back to the previous build, and https://posthouse-test.localhost/health answers." ship broken
+  expect_health "v1 posthouse"
+  echo "The failed build was dropped, so there is nothing to roll back to:"
+  expect_failure "There is no previous build to switch back to. Nothing was changed." deploy --rollback
+  expect_health "v1 posthouse"
+  rm -rf "$builds"
 }
 
 case "${1:-all}" in

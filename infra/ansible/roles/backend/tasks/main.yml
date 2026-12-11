@@ -1,0 +1,60 @@
+---
+# Before anything is installed, so a missing or wrong setting stops the run
+# here.
+- name: Check the backend's settings
+  ansible.builtin.assert:
+    that:
+      - backend_site_name | length > 0
+      - backend_mail_s3_endpoint | length > 0
+      - backend_mail_s3_region | length > 0
+      - backend_mail_s3_bucket | length > 0
+      - backend_mail_key_id_secret | length > 0
+      - backend_mail_key_secret_secret | length > 0
+      - backend_cloudflare_zone_id | length > 0
+      - "'://' not in backend_mail_s3_endpoint"
+    fail_msg: >-
+      Set posthouse_site_name (the website's name: the server's own host name
+      on a throwaway server), posthouse_mail_s3_endpoint, posthouse_mail_s3_region
+      and posthouse_mail_s3_bucket (the endpoint without https://),
+      posthouse_mail_key_id_secret, posthouse_mail_key_secret_secret and
+      posthouse_cloudflare_zone_id in the inventory.
+    quiet: true
+
+# Only the real server uses the real name and can reach real mail, so a
+# throwaway server never asks for posthouse.email's certificate or holds the
+# real mail bucket's key.
+- name: Keep the real name and the real mail key to the real server
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == backend_real_server
+        or backend_site_name != backend_real_site_name
+      - inventory_hostname == backend_real_server
+        or backend_mail_key_id_secret not in backend_real_mail_key_secrets
+      - inventory_hostname == backend_real_server
+        or backend_mail_key_secret_secret not in backend_real_mail_key_secrets
+    fail_msg: >-
+      Only {{ backend_real_server }} may use {{ backend_real_site_name }} and
+      the secrets {{ backend_real_mail_key_secrets | join(' and ') }}.
+      {{ inventory_hostname }} must use its own host name, and the test mail
+      bucket's key (test-mail-bucket-key-id and test-mail-bucket-key-secret).
+    quiet: true
+
+- name: Check for the server's Linux user
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ backend_service_user }}"
+    fail_key: false
+
+- name: Stop if it's missing
+  ansible.builtin.assert:
+    that: ansible_facts.getent_passwd[backend_service_user] is not none
+    fail_msg: >-
+      There is no Linux user {{ backend_service_user }}. The database role
+      creates it, and must run first (site.yml).
+    quiet: true
+
+- name: Set up the server's service
+  ansible.builtin.import_tasks: service.yml
+
+- name: Set up Caddy
+  ansible.builtin.import_tasks: caddy.yml

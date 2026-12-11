@@ -82,7 +82,7 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      admin user may sign in as `posthouse_admin`, which owns the database
      and runs the migrations. No user may sign in as any other role.
    - The server reaches Postgres through its socket, by these addresses,
-     which the backend role (#99) sets:
+     which the backend role sets:
      `DATABASE_URL=postgres:///posthouse?host=/var/run/postgresql&user=posthouse`
      and
      `POSTHOUSE_AUDIT_DATABASE_URL=postgres:///posthouse?host=/var/run/postgresql&user=posthouse_audit_prune`.
@@ -109,16 +109,48 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      since its minor releases carry security fixes. Postgres restarts for a
      few seconds when one installs. The major version, 18, is in the
      package's name, so it never changes this way.
-6. **Shutting SSH**: the admin user signs in over the tailnet, then
+6. **`backend`**: `posthouse-server` under systemd, behind Caddy.
+   - The `posthouse-server` service runs `serve` as `posthouse_service_user`,
+     the Linux user the database role creates and lets sign in to
+     Postgres. Ansible installs and enables it, but never ships or starts
+     the server: a new server's service first starts with its first
+     `bin/deploy`, which puts each build at `posthouse_server_binary`.
+   - Its settings and secrets are in `/etc/posthouse/server.env`, which
+     only root can read, and which systemd reads before the server starts:
+     the two database addresses above, Spamhaus's DQS key, the master key,
+     the Cloudflare token and zone, the mail bucket's five `POSTHOUSE_S3_*`
+     settings, `POSTHOUSE_RP_ID` (the website's name) and
+     `POSTHOUSE_ORIGIN`, and `SENTRY_DSN` only once its secret exists. A
+     change to the file restarts the server if it's running.
+   - The website's name is `posthouse_site_name`, with no default:
+     `posthouse.email` on the real server only, and a throwaway server's
+     own host name, such as `test4.posthousemail.net`, whose A and AAAA
+     records are added by hand in Cloudflare before its run. The mail
+     bucket's key is named by `posthouse_mail_key_id_secret` and
+     `posthouse_mail_key_secret_secret`, also with no default. The role
+     refuses `posthouse.email` and the real bucket's key
+     (`mail-bucket-key-id` and `mail-bucket-key-secret`) on any server but
+     `mx1.posthousemail.net`, so a throwaway holds no key that reaches real
+     mail.
+   - Caddy comes from its own apt repository, whose signing key is pinned
+     by its checksum, and unattended-upgrades installs its updates. It gets
+     a Let's Encrypt certificate for the website's name, with no account
+     email, and proxies the website and API to the server on
+     `127.0.0.1:8080`, setting `X-Forwarded-For`, which the server trusts
+     only from loopback. Caddy's admin API is on a socket only its own user
+     can use, not on `localhost:2019`, where the server could reach it.
+7. **Shutting SSH**: the admin user signs in over the tailnet, then
    `cloud_firewall` sets the firewall with 22 shut. It lets in 25, 80 and 443
    from anywhere, and ICMP so ping and path MTU discovery work. All other
    incoming traffic is dropped, and outgoing traffic is open. The firewall
    is set through Hetzner's API from the Mac.
 
 **`secret_file`** installs one secret from Secret Manager on the server as a
-file only root can read, in `/etc/posthouse/secrets/`, under its own name.
-A systemd service loads the file with `LoadCredential=`. The roles that come
-next use it like this:
+file only root can read, in `/etc/posthouse/secrets/`, under its own name,
+for a systemd service that loads it with `LoadCredential=`.
+`posthouse-server` reads its settings from its environment instead, so the
+backend role writes them to one root-only file. A role uses `secret_file`
+like this:
 
 ```yaml
 - name: Install the master key
@@ -131,7 +163,10 @@ next use it like this:
 The **`posthouse_secret`** lookup (`plugins/lookup/`) does the reading. It
 runs `gcloud secrets versions access` with Joel's own `gcloud` sign-in, so no
 cloud credential ever reaches a server. Secret Manager's audit log records
-each read. Store each secret without a trailing newline:
+each read. An optional secret takes a default, given only when Secret
+Manager says the secret doesn't exist:
+`lookup('posthouse_secret', 'sentry-dsn', default='')`. Store each secret
+without a trailing newline:
 
 ```sh
 printf %s "$value" | gcloud secrets create NAME --data-file=- --project=PROJECT
@@ -158,7 +193,8 @@ run, so build a new server without it.
 collections (`requirements.yml`), then runs `site.yml`. Any
 `ansible-playbook` options are passed through.
 
-These secrets must be in Secret Manager:
+These secrets must be in Secret Manager. posthouse-ops' wizards store
+them: `bin/setup`, `bin/backup-bucket` and `bin/server-secrets`.
 
 | Secret | What it is |
 | --- | --- |
@@ -166,7 +202,44 @@ These secrets must be in Secret Manager:
 | `pgbackrest-passphrase` | The passphrase that encrypts the backups. Also keep a copy outside Google: without it, the backups can't be read. |
 | `backup-bucket-key-id` | The ID of an S3 key from the backup bucket's own Hetzner project. |
 | `backup-bucket-key-secret` | That key's secret. |
+| `dqs-key` | Spamhaus's DQS key, for checking sign-ups against its domain blocklist. |
+| `master-key` | The master key, `1:` and 32 random bytes in base64, that DKIM and Workspace keys are encrypted under. Made once by `bin/server-secrets`; also keep a copy outside Google. |
+| `cloudflare-token` | A Cloudflare token that can only edit DNS records in `posthousemail.net`, where DKIM keys are published. |
+| `mail-bucket-key-id`, `mail-bucket-key-secret` | The real server's S3 key, from the main Hetzner project, for the mail bucket. |
+| `test-mail-bucket-key-id`, `test-mail-bucket-key-secret` | Throwaway servers' S3 key, from a Hetzner project for tests, for the test mail bucket. |
+| `sentry-dsn` | Optional: Sentry's DSN, used once it exists. |
 | `tailscale-auth-key` | A Tailscale auth key, tagged and pre-approved, for joining a new server. A tagged device's key doesn't expire. The auth key itself lasts at most 90 days, so make a fresh one before building a server. |
+
+## Deploying
+
+```sh
+bin/deploy             # build, ship, migrate, restart, check /health
+bin/deploy --rollback  # switch to the previous build, and back again
+```
+
+`bin/deploy` builds `posthouse-server` for x86 Linux on the Mac with
+`cargo zigbuild` (`cargo install --locked cargo-zigbuild` and
+`brew install zig`, once), adding the Rust target if it's missing. Then,
+through `deploy.yml`, it reaches the one server in posthouse-ops'
+inventory over the tailnet, as the admin user, as `bin/provision` does,
+and:
+
+1. copies the build beside the running one, as `posthouse-server.new`;
+2. runs its `migrate` as the admin user, so Postgres signs it in as
+   `posthouse_admin`, the role that owns the database. If that fails,
+   nothing is switched;
+3. makes the running build `posthouse-server.previous`, switches to the
+   new one, and restarts the service;
+4. checks `https://<website name>/health` from the Mac for 30 seconds.
+   `/health` answers only once the server has signed in to Postgres as
+   `posthouse`.
+
+If `/health` doesn't answer, it switches back to the previous build on its
+own, drops the failed one, and stops, saying so. A first deploy has no
+previous build, so the server is stopped instead. `bin/deploy --rollback`
+makes the switch by hand, and a second one switches forward again.
+Migrations only go forward, and each build must work with the migrations
+of the one after it, so switching builds never touches the database.
 
 ## Checking it
 
@@ -175,8 +248,9 @@ infra/ansible/test/run
 ```
 
 This runs `ansible-lint` and the lookup's tests. It then applies the base,
-Tailscale and database roles twice to a Debian 13 container running
-systemd, with the backups in a folder instead of a bucket. The second run
+Tailscale, database and backend roles twice to a Debian 13 container
+running systemd, with the backups in a folder instead of a bucket, and a
+website name under `.localhost`, which Caddy certifies itself. The second run
 must change nothing, nor must a `--check` run after it. `test/verify.yml`
 then checks SSH, sudo, the log cap, the update settings, Tailscale's
 settings, an installed secret, and Postgres:
@@ -185,13 +259,24 @@ settings, an installed secret, and Postgres:
 - the migrations, run as the admin role, and the server's role using the
   tables but unable to delete audit entries;
 - `pgbackrest check`, a full backup, the archived change log and the
-  nightly timer.
+  nightly timer;
+- the server's root-only environment file, without `SENTRY_DSN` while its
+  secret is missing, and its service, enabled but not started;
+- Caddy running, with no admin API on `localhost:2019`.
+
+Last, `bin/deploy` ships stand-in builds (`test/stand-in-server`) to the
+container, whose `/health`, through Caddy, names the build and the role
+it signs in to Postgres as. It checks that a first build which fails
+stops the server; that a deploy migrates as `posthouse_admin` and serves
+as `posthouse`; that `--rollback` switches to the previous build; and that
+a build which fails `/health` is switched back on its own and dropped.
 
 CI runs the same script.
 
 A container can't test swap, the hostname, time sync, the Cloud Firewall,
-joining the tailnet, the switch from root to the admin user, or the backup
-bucket and its object lock. To check
+joining the tailnet, the switch from root to the admin user, the backup
+bucket and its object lock, Let's Encrypt's certificate, or a real build of
+the server. To check
 those, build a throwaway server from blank (posthouse-ops' runbook has the
 steps) and confirm:
 
@@ -201,7 +286,7 @@ steps) and confirm:
 - Over the tailnet, `ssh root@mx1` and a password sign-in are both refused.
 - `swapon --show` lists the 2 GB swap file, `journalctl --disk-usage` stays
   under 1 GB, and `unattended-upgrade --dry-run --debug` lists only
-  `Debian-Security` origins.
+  `Debian-Security`'s origins, the PostgreSQL project's and Caddy's.
 - The secrets project's audit log (Logs Explorer, `protoPayload.methodName`
   ending `AccessSecretVersion`) shows the run's read of `hcloud-token`.
 - `sudo -u postgres pgbackrest --stanza=posthouse check` passes, the first
@@ -211,3 +296,9 @@ steps) and confirm:
   is locked.
 - Restoring into a second throwaway server, as the runbook describes, brings
   the database back to within a few minutes of the first.
+- `bin/deploy` ships a real build, and `https://<its name>/health` answers
+  with a Let's Encrypt certificate; `bin/deploy --rollback` brings back the
+  previous build; and a build that fails `/health` is switched back on its
+  own (posthouse-ops' runbook, step 8).
+- The server's environment file names the test mail bucket and its key,
+  never the real ones.

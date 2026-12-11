@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+{
+	# Only on a socket Caddy's own user can use (/run/caddy is Caddy's alone).
+	admin unix//run/caddy/admin.sock
+	# Let's Encrypt only, and no account email.
+	cert_issuer acme
+}
+
+# The website and the API, both served by posthouse-server. Caddy gets and
+# renews the certificate, and redirects http:// to https://. It sets
+# X-Forwarded-For to the caller's address, which the server trusts only from
+# loopback (crates/server/src/auth/limits.rs).
+{{ backend_site_name }} {
+	reverse_proxy {{ backend_listen }}
+}

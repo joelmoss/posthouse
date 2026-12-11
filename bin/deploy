@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Ships posthouse-server to the production server, from this Mac
+# (infra/ansible/README.md, "Deploying"). bin/provision sets the server up;
+# this ships code.
+#
+#   bin/deploy             build posthouse-server for x86 Linux, copy it beside
+#                          the running build, migrate with it as the admin
+#                          role, restart the server, and check
+#                          https://<website>/health for 30 seconds. If that
+#                          fails, switch back to the previous build and stop.
+#   bin/deploy --rollback  switch to the previous build by hand (a second
+#                          rollback switches back again), and check /health
+#
+# Like bin/provision, it reaches the one server in posthouse-ops' inventory
+# over the tailnet, as the admin user, and looks for posthouse-ops beside this
+# repository unless POSTHOUSE_OPS says where it is.
+#
+# For infra/ansible/test/run, and the runbook's failing deploy:
+#   POSTHOUSE_INVENTORY     an inventory to use instead of posthouse-ops'
+#   POSTHOUSE_DEPLOY_BUILD  a build to ship, instead of building one
+#   POSTHOUSE_DEPLOY_CHECK  a command that checks /health, instead of curl
+#   POSTHOUSE_DEPLOY_WAIT   how many seconds to keep checking, instead of 30
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+target=x86_64-unknown-linux-gnu
+
+usage() { sed -n '2,/^set /p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+action=ship
+case "$#:${1:-}" in
+  0:) ;;
+  1:--rollback) action=rollback ;;
+  *) usage ;;
+esac
+
+inventory="${POSTHOUSE_INVENTORY:-}"
+if [[ -z "$inventory" ]]; then
+  ops="${POSTHOUSE_OPS:-$root/../posthouse-ops}"
+  if [[ ! -d "$ops/inventory" ]]; then
+    echo "No inventory at $ops/inventory. Clone posthouse-ops beside this repository, or set POSTHOUSE_OPS." >&2
+    exit 1
+  fi
+  inventory="$ops/inventory"
+fi
+# Absolute, since Ansible runs from infra/ansible.
+inventory="$(cd "$(dirname "$inventory")" && pwd)/$(basename "$inventory")"
+wait_seconds="${POSTHOUSE_DEPLOY_WAIT:-30}"
+
+cd "$root/infra/ansible"
+with_ansible() {
+  uv run --quiet --no-project --python 3.13 --with-requirements requirements.txt -- "$@"
+}
+with_ansible ansible-galaxy collection install -r requirements.yml -p collections >/dev/null
+
+# The one server's website name, from the inventory, for the /health check.
+site="$(with_ansible ansible-inventory -i "$inventory" --list | python3 -c '
+import json, sys
+inventory = json.load(sys.stdin)
+hosts = inventory.get("posthouse", {}).get("hosts", [])
+if len(hosts) != 1:
+    names = ", ".join(hosts) or "none"
+    sys.exit(f"bin/deploy ships to one server, and the inventory lists {len(hosts)}: {names}.")
+site = inventory.get("_meta", {}).get("hostvars", {}).get(hosts[0], {}).get("posthouse_site_name")
+if not site:
+    sys.exit(f"Set posthouse_site_name for {hosts[0]} in the inventory.")
+print(site)
+')"
+
+# Runs infra/ansible/deploy.yml with one action.
+play() {
+  local vars
+  vars="$(python3 -c 'import json, sys; print(json.dumps({"deploy_action": sys.argv[1], "deploy_build": sys.argv[2]}))' "$1" "${build:-}")"
+  with_ansible ansible-playbook -i "$inventory" deploy.yml --extra-vars "$vars"
+}
+
+check() {
+  if [[ -n "${POSTHOUSE_DEPLOY_CHECK:-}" ]]; then
+    bash -c "$POSTHOUSE_DEPLOY_CHECK" >/dev/null 2>&1
+  else
+    curl --fail --silent --max-time 5 --output /dev/null "https://$site/health"
+  fi
+}
+
+# Whether /health answers within the wait, checking every 2 seconds.
+healthy() {
+  local deadline=$((SECONDS + wait_seconds))
+  until check; do
+    if ((SECONDS >= deadline)); then return 1; fi
+    sleep 2
+  done
+}
+
+build_it() {
+  if [[ -n "${POSTHOUSE_DEPLOY_BUILD:-}" ]]; then
+    build="$POSTHOUSE_DEPLOY_BUILD"
+    return
+  fi
+  if ! command -v cargo-zigbuild >/dev/null || ! command -v zig >/dev/null; then
+    echo "Building for Linux needs cargo-zigbuild and zig: cargo install --locked cargo-zigbuild && brew install zig" >&2
+    exit 1
+  fi
+  # From the repository, so rustup uses its pinned toolchain.
+  (
+    cd "$root"
+    if ! rustup target list --installed | grep -qx "$target"; then
+      rustup target add "$target"
+    fi
+    cargo zigbuild --release --locked --package posthouse-server --target "$target"
+  )
+  build="$root/target/$target/release/posthouse-server"
+}
+
+if [[ "$action" == rollback ]]; then
+  play rollback
+  if healthy; then
+    echo "Switched to the previous build, and https://$site/health answers."
+  else
+    echo "Switched to the previous build, but https://$site/health didn't answer within ${wait_seconds} seconds." >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+build_it
+play ship
+if healthy; then
+  echo "Deployed, and https://$site/health answers."
+  exit 0
+fi
+
+echo "https://$site/health didn't answer within ${wait_seconds} seconds, so switching back to the previous build." >&2
+if ! play switch_back; then
+  echo "Couldn't switch back: see Ansible's message above." >&2
+  exit 1
+fi
+if healthy; then
+  echo "Switched back to the previous build, and https://$site/health answers. The failed build was dropped; the database keeps any migrations it ran." >&2
+else
+  echo "Switched back to the previous build, but https://$site/health still doesn't answer." >&2
+fi
+exit 1

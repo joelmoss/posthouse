@@ -1,0 +1,14 @@
+---
+# The real server, the only one that may use the real website name and the
+# real mail bucket's key (docs/build-plan.md, step 10).
+backend_real_server: mx1.posthousemail.net
+backend_real_site_name: posthouse.email
+backend_real_mail_key_secrets: [mail-bucket-key-id, mail-bucket-key-secret]
+
+# bin/deploy puts each build here, and keeps the one before it beside it.
+# Root's, so the server's own user can't change what the admin role runs.
+backend_binary: "{{ posthouse_server_binary }}"
+backend_binary_folder: "{{ backend_binary | dirname }}"
+
+# The server's settings and secrets, read by systemd before it starts.
+backend_environment_file: /etc/posthouse/server.env
