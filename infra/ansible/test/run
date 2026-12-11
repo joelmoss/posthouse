@@ -3,11 +3,13 @@
 #
 #   test/run            all of the below
 #   test/run lint       ansible-lint over the playbook and roles
-#   test/run unit       the posthouse_secret lookup's tests
+#   test/run unit       the plugins' tests
 #   test/run container  the roles, twice, on a Debian 13 container running
 #                       systemd: the second run must change nothing, nor must
 #                       a --check run after it, and the container is then
-#                       checked (test/verify.yml), and bin/deploy ships
+#                       checked (test/verify.yml and test/verify-edge.yml),
+#                       the edge role must refuse to run without the Rspamd
+#                       overlay, and bin/deploy ships
 #                       stand-in builds to it, rolls back, and switches back
 #                       from a build that fails
 #

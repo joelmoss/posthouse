@@ -159,6 +159,10 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      key is in `/etc/rspamd/local.d/rbl.conf`, which only root and Rspamd's
      user can read. GTUBE is refused during SMTP, Rspamd's own action for it.
      There is no Redis in M1.
+   - `rspamadm configtest` must pass before Rspamd restarts, so an overlay
+     that won't parse leaves the running Rspamd on its old settings. It
+     checks only the syntax: a misspelt setting, or a word where a number
+     belongs, passes it.
    - Rspamd's controller listens only on `/run/rspamd/controller.sock`, which
      only root and Rspamd's user can use, with no web interface, so the
      server can't reach it. As root: `rspamc -h /run/rspamd/controller.sock
@@ -177,8 +181,8 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      and the sending server's address, never subjects or bodies.
    - Mail's name is `posthouse_mail_name`, which defaults to the server's
      own host name: `mx1.posthousemail.net` on the real server, and a
-     throwaway's own name on a throwaway. Only `mx1.posthousemail.net` may
-     use it. When it differs from the website's name, Caddy serves it too,
+     throwaway's own name on a throwaway. No other server may use
+     `mx1.posthousemail.net` as mail's name. When it differs from the website's name, Caddy serves it too,
      only to get its certificate, and redirects it to the website.
    - STARTTLS is offered, not required, with Caddy's certificate for mail's
      name and Postfix's default TLS versions. `posthouse-postfix-tls.path`
@@ -327,8 +331,9 @@ settings, an installed secret, and Postgres:
   socket only, and GTUBE refused;
 - Caddy redirecting mail's name to the website;
 - Postfix's settings, with nothing set twice, port 25 its only service,
-  and STARTTLS with Caddy's certificate; then a new certificate, forced by
-  removing Caddy's and restarting it, offered with no reload by hand.
+  and STARTTLS with Caddy's certificate; then a certificate written over
+  Caddy's in place, as a renewal writes it, and a new one, forced by
+  removing Caddy's and restarting it, each offered with no reload by hand.
 
 It also checks that the edge role refuses to run without the Rspamd
 overlay.
