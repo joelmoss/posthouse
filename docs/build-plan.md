@@ -464,7 +464,7 @@ anywhere, because it has no public mail IPs.
 | --- | --- | --- |
 | Mail edge: Postfix, Rspamd, sending IPs | On the one cloud server | Its own cloud server, plus a second one at Vultr for a second MX and more sending IPs |
 | Backend: API, website, workers, Postgres | On the same server | Its own server, cloud or dedicated depending on volume, linked to the edge over a private network |
-| Messages and attachments | Hetzner Object Storage, in Nuremberg | The same, also written to a second location |
+| Messages and attachments | Hetzner Object Storage | The same, also written to a second location |
 
 **How it's run**
 
@@ -507,11 +507,12 @@ anywhere, because it has no public mail IPs.
   thresholds, Rspamd rules, abuse limits, the inventory) lives in a private
   `posthouse-ops` repository.
 - **Backups.** pgBackRest streams Postgres's change log (WAL) to object
-  storage in Helsinki continuously, plus an encrypted full backup every
+  storage continuously, plus an encrypted full backup every
   night, keeping 14 days, so a lost server costs at most a few minutes of
   changes. The backup bucket is in a separate Hetzner project, with its own
   key and a 14-day object lock, so a break-in on the server can't delete the
-  backups. Messages are already in object storage. WAL-G is the fallback if
+  backups. Messages are already in object storage. Each bucket's location
+  is a setting in `posthouse-ops`. WAL-G is the fallback if
   pgBackRest stalls again: it was archived in April 2026 and revived in May
   with several sponsors. The master key and pgBackRest's passphrase are also
   kept outside Google: without the first, stored mail can't be read, and
