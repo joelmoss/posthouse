@@ -52,6 +52,7 @@ container() {
   cat >"$fake_bin/gcloud" <<'GCLOUD'
 #!/bin/sh
 case "$*" in
+  *--secret=dqs-key*) printf "testdqskey0123456789abcdef"; exit 0 ;;
   *--secret=sentry-dsn*) echo "ERROR: NOT_FOUND: Secret [sentry-dsn] not found" >&2; exit 1 ;;
 esac
 printf "a test secret"
@@ -85,8 +86,31 @@ GCLOUD
     exit 1
   fi
   with_ansible ansible-playbook -i test/inventory.yml test/verify.yml
+  with_ansible ansible-playbook -i test/inventory.yml test/verify-edge.yml
+  echo "The edge role refuses to run without the private Rspamd overlay:"
+  expect_failure "There is no Rspamd overlay with an actions.conf" \
+    converge --start-at-task "edge : Check the private Rspamd overlay" \
+    --extra-vars posthouse_rspamd_overlay=/nonexistent
   deploys
 }
+
+# expect_failure TEXT COMMAND...: the command must fail, saying TEXT.
+expect_failure() {
+  local text="$1" output
+  shift
+  if output="$("$@" 2>&1)"; then
+    echo "$output" >&2
+    echo "That should have failed." >&2
+    exit 1
+  fi
+  if [[ "$output" != *"$text"* ]]; then
+    echo "$output" >&2
+    echo "That failed without saying \"$text\"." >&2
+    exit 1
+  fi
+  echo "  It failed, saying: $text"
+}
+
 
 # bin/deploy against the container, with stand-in builds (test/stand-in-server)
 # whose /health names the build and the role the server signs in as. Caddy
@@ -114,23 +138,6 @@ deploys() {
       exit 1
     fi
   }
-  # expect_failure TEXT COMMAND...: the command must fail, saying TEXT.
-  expect_failure() {
-    local text="$1" output
-    shift
-    if output="$("$@" 2>&1)"; then
-      echo "$output" >&2
-      echo "That should have failed." >&2
-      exit 1
-    fi
-    if [[ "$output" != *"$text"* ]]; then
-      echo "$output" >&2
-      echo "That failed without saying \"$text\"." >&2
-      exit 1
-    fi
-    echo "  It failed, saying: $text"
-  }
-
   echo "A first deploy whose build fails stops the server and removes the build:"
   expect_failure "The server has been stopped and its only build removed, since that build failed." ship broken
   if docker exec "$container" systemctl is-active --quiet posthouse-server; then

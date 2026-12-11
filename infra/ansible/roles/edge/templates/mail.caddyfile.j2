@@ -1,0 +1,6 @@
+# {{ ansible_managed }}
+# Mail's name, served only so Caddy gets and renews its certificate, which
+# Postfix uses (posthouse-postfix-tls). It never reaches the server.
+{{ edge_mail_name }} {
+	redir https://{{ edge_site_name }}/ permanent
+}

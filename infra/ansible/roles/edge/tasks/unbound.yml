@@ -1,0 +1,79 @@
+---
+# Spamhaus refuses queries that come through public resolvers, so Rspamd's
+# lookups and the server's go through a resolver on this server
+# (docs/domain-checks.md). dig is for checking it, here and by hand.
+- name: Install Unbound, and dig
+  ansible.builtin.apt:
+    name: [unbound, bind9-dnsutils]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# In a folder the package reads, leaving its own unbound.conf alone, so
+# unattended-upgrades still updates it.
+- name: Set Unbound's settings
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible, from infra/ansible/roles/edge
+      # The resolver for Rspamd and the server, on localhost only. Its query
+      # logs stay off: a blocklist query carries Spamhaus's key, and every
+      # query names a domain someone mailed or signed up with.
+      server:
+          interface: 127.0.0.1
+          access-control: 127.0.0.0/8 allow
+          log-queries: no
+          log-replies: no
+          log-tag-queryreply: no
+          log-local-actions: no
+          log-servfail: no
+          hide-identity: yes
+          hide-version: yes
+    dest: /etc/unbound/unbound.conf.d/posthouse.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: unbound-checkconf %s
+  notify: Restart Unbound
+
+- name: Run Unbound
+  ansible.builtin.systemd_service:
+    name: unbound
+    state: started
+    enabled: true
+
+- name: Restart Unbound now, if its settings changed
+  ansible.builtin.meta: flush_handlers
+
+# Before the server is pointed at it, so a resolver that doesn't answer stops
+# the run here, not every later download.
+- name: Check Unbound answers
+  ansible.builtin.command: dig +short +time=2 +tries=3 @127.0.0.1 . SOA
+  register: edge_unbound_answer
+  changed_when: false
+  failed_when: edge_unbound_answer.rc != 0 or edge_unbound_answer.stdout | length == 0
+  retries: 5
+  delay: 2
+  until: edge_unbound_answer is not failed
+  check_mode: false
+
+# Replacing a link, if the image has one. A container's resolv.conf is
+# mounted from outside, where a file can't be swapped in whole, hence
+# unsafe_writes, which Ansible uses only when the safe swap fails. Whether
+# anything on the image writes it back, such as a DHCP client, is checked by
+# rebooting a throwaway server (README.md).
+- name: Make Unbound the server's resolver
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible, from infra/ansible/roles/edge
+      # Unbound, on this server: Spamhaus refuses queries through public
+      # resolvers (docs/domain-checks.md).
+      nameserver 127.0.0.1
+      options edns0 trust-ad
+    dest: /etc/resolv.conf
+    owner: root
+    group: root
+    mode: "0644"
+    unsafe_writes: true
+  # It reads its resolver when it starts. Rspamd names Unbound itself
+  # (rspamd.yml), and Postfix's lookups read the file each time it changes.
+  notify: Restart the server if it's running

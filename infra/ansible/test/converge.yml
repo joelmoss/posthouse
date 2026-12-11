@@ -1,6 +1,6 @@
 ---
-# What test/run applies to its container: the base and Tailscale roles, and
-# one secret installed through secret_file, read from a stand-in for gcloud.
+# What test/run applies to its container: site.yml's roles, and one secret
+# installed through secret_file, read from a stand-in for gcloud.
 # Joining the tailnet needs a real auth key, so test/run skips it.
 - name: Set up the test container
   hosts: posthouse
@@ -10,5 +10,6 @@
     - tailscale
     - database
     - backend
+    - edge
     - role: secret_file
       secret_file_name: test-secret

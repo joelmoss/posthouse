@@ -1,0 +1,33 @@
+---
+# Mail's name: the name Postfix greets with, and the one its certificate is
+# for. The server's own host name unless the inventory sets
+# posthouse_mail_name: mx1.posthousemail.net on the real server, and a
+# throwaway's own name on a throwaway. Only the real server may use
+# mx1.posthousemail.net.
+edge_mail_name: "{{ posthouse_mail_name | default(inventory_hostname) }}"
+
+# The website's name (the backend role's posthouse_site_name). When mail's
+# name differs, Caddy serves mail's name too, only to get its certificate,
+# and redirects it to the website.
+edge_site_name: "{{ posthouse_site_name | default('') }}"
+
+# The private overlay: a folder on the Mac, posthouse-ops' rspamd/, which
+# bin/provision passes. Its files go in Rspamd's override.d. It must hold
+# actions.conf, the action thresholds, so a server never takes mail on
+# Rspamd's public defaults.
+edge_rspamd_overlay: "{{ posthouse_rspamd_overlay | default('') }}"
+
+# Where the server answers Postfix's recipient lookups and takes its
+# deliveries (the server's POSTHOUSE_SOCKETMAP_LISTEN and
+# POSTHOUSE_LMTP_LISTEN), on loopback while the edge and the backend share a
+# server.
+edge_socketmap: 127.0.0.1:7025
+edge_lmtp: 127.0.0.1:2424
+
+# The folder, under Caddy's certificates, of the certificate authority that
+# issues mail's certificate: Let's Encrypt's. test/run's names, under
+# .localhost, come from Caddy's own authority, "local".
+edge_caddy_issuer: acme-v02.api.letsencrypt.org-directory
+
+# The Secret Manager secret holding Spamhaus's DQS key.
+edge_dqs_key_secret: dqs-key

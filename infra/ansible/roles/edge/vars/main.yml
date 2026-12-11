@@ -1,0 +1,43 @@
+---
+# The real server, the only one that may use the real mail name
+# (docs/build-plan.md, step 10).
+edge_real_server: mx1.posthousemail.net
+edge_real_mail_name: mx1.posthousemail.net
+
+# The shared base every environment uses (edge/README.md), at the top of the
+# repository.
+edge_shared_base: "{{ (role_path ~ '/../../../../edge') | realpath }}"
+
+# Production's settings, layered on edge/postfix/main.cf as postconf -e
+# would (plugins/filter/postfix_settings.py).
+edge_postfix_settings:
+  myhostname: "{{ edge_mail_name }}"
+  posthouse_socketmap: inet:{{ edge_socketmap }}
+  posthouse_lmtp: inet:{{ edge_lmtp }}
+  # STARTTLS is offered, not required, with Postfix's default TLS versions:
+  # refusing an older version makes a sender fall back to plain text.
+  # Requiring TLS comes with MTA-STS, on the sending track.
+  smtpd_tls_security_level: may
+  smtpd_tls_chain_files: "{{ edge_postfix_certificate }}"
+  # Inbound only: nothing is sent, not even a bounce, until the sending
+  # track. Unknown Addresses are refused during SMTP, so a bounce is rare.
+  default_transport: error:5.7.1 this server sends no mail
+  relay_transport: error:5.7.1 this server sends no mail
+
+# Mail's key and certificate chain, in one file, so Postfix never reads a key
+# from one certificate and the chain from another.
+edge_postfix_certificate: /etc/postfix/tls/mail.pem
+
+# Where Caddy keeps mail's certificate.
+edge_caddy_certificate_folder: >-
+  /var/lib/caddy/.local/share/caddy/certificates/{{ edge_caddy_issuer }}/{{ edge_mail_name }}
+
+# Caddy's site for mail's name, when it isn't the website's (caddy.yml).
+edge_caddy_mail_site: /etc/caddy/posthouse.d/mail.caddyfile
+
+# Rspamd's own files in override.d, which the overlay mustn't share a name
+# with.
+edge_rspamd_override_files: [worker-controller.inc]
+
+# Rspamd's controller, on a socket only root and Rspamd's user can use.
+edge_rspamd_controller: /run/rspamd/controller.sock

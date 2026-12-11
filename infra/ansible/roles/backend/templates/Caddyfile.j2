@@ -13,3 +13,6 @@
 {{ backend_site_name }} {
 	reverse_proxy {{ backend_listen }}
 }
+
+# Other roles' sites, such as the edge role's for mail's name.
+import {{ backend_caddy_sites }}/*.caddyfile

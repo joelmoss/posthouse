@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+# Rspamd's Spamhaus rules, asking Spamhaus's DQS with the key in each zone's
+# name, rather than the free public lists, which are for non-commercial use.
+# Merged into Rspamd's own rules: only the zones change.
+rbls {
+  spamhaus {
+    rbl = "{{ edge_dqs_key }}.zen.dq.spamhaus.net";
+  }
+  DBL {
+    rbl = "{{ edge_dqs_key }}.dbl.dq.spamhaus.net";
+  }
+  SPAMHAUS_ZEN_URIBL {
+    rbl = "{{ edge_dqs_key }}.zen.dq.spamhaus.net";
+  }
+}

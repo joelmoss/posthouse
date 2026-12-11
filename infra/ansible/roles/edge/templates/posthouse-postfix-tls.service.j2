@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Copy Caddy's certificate for mail's name to Postfix
+# Caddy writes several files at once, so the path unit may start this many
+# times in a row: never stop it for starting too often.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/posthouse-postfix-tls

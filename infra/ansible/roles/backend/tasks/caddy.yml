@@ -88,6 +88,14 @@
     mode: "0644"
   notify: Restart Caddy
 
+- name: Make the folder for other roles' Caddy sites
+  ansible.builtin.file:
+    path: "{{ backend_caddy_sites }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Set Caddy's settings
   ansible.builtin.template:
     src: Caddyfile.j2

@@ -37,14 +37,15 @@
       changed_when: false
 
     # Debian's security fixes, the PostgreSQL project's updates (the database
-    # role) and Caddy's (the backend role).
-    - name: Only security updates and Postgres's and Caddy's installs, with no reboot
+    # role), Caddy's (the backend role) and Rspamd's (the edge role).
+    - name: Only security updates and Postgres's, Caddy's and Rspamd's installs, with no reboot
       ansible.builtin.assert:
         that:
-          - verify_patterns | length == 4
+          - verify_patterns | length == 5
           - verify_patterns | select('search', 'label=Debian-Security') | list | length == 2
           - verify_patterns | select('search', 'origin=apt.postgresql.org,codename=\\$\\{distro_codename\\}-pgdg') | list | length == 1
           - verify_patterns | select('search', 'origin=cloudsmith/caddy/stable,codename=any-version') | list | length == 1
+          - verify_patterns | select('search', 'origin=Rspamd,codename=\\$\\{distro_codename\\}') | list | length == 1
           - "'Unattended-Upgrade::Automatic-Reboot \"false\";' in verify_upgrades.stdout_lines"
       vars:
         verify_patterns: >-
@@ -154,6 +155,7 @@
         that:
           - verify_postgres_policy.stdout is search('o=apt.postgresql.org,.*n=trixie-pgdg')
           - verify_postgres_policy.stdout is search('o=cloudsmith/caddy/stable,.*n=any-version')
+          - verify_postgres_policy.stdout is search('o=Rspamd,.*n=trixie')
         fail_msg: "{{ verify_postgres_policy.stdout }}"
 
     - name: Check pgBackRest's stanza, which pushes a change log file and waits for it
