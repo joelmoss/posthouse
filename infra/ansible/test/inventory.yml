@@ -3,6 +3,10 @@ posthouse:
   hosts:
     posthouse-ansible-test:
       ansible_connection: community.docker.docker
+      # For deploy.yml, which reads group_vars/posthouse/connection.yml: the
+      # container's name, not a tailnet name, and root.
+      ansible_host: posthouse-ansible-test
+      ansible_user: root
       # Signed in as root, as on a blank server, which has no sudo yet.
       ansible_become: false
       # So tasks can run as postgres, as SSH's pipelining lets them on a
@@ -11,10 +15,20 @@ posthouse:
   vars:
     posthouse_secrets_project: test-project
     posthouse_service_user: posthouse
+    posthouse_server_binary: /usr/local/lib/posthouse/posthouse-server
     database_backup: true
     # A folder in the container, for a bucket.
     database_backup_repo_type: posix
     database_backup_repo_path: /var/lib/pgbackrest
+    # Under .localhost, so Caddy uses its own certificate authority and no
+    # run asks Let's Encrypt for a certificate.
+    posthouse_site_name: posthouse-test.localhost
+    posthouse_mail_s3_endpoint: s3.example.net
+    posthouse_mail_s3_region: test
+    posthouse_mail_s3_bucket: test-mail
+    posthouse_mail_key_id_secret: test-mail-bucket-key-id
+    posthouse_mail_key_secret_secret: test-mail-bucket-key-secret
+    posthouse_cloudflare_zone_id: test-zone
     posthouse_admin_user: admin
     posthouse_admin_ssh_keys:
       - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyForTestsOnlyFakeKeyForTestsOnly1 test@example

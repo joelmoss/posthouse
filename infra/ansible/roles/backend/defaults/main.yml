@@ -1,0 +1,42 @@
+---
+# The Linux user the server runs as, which the database role creates and lets
+# sign in to Postgres.
+backend_service_user: "{{ posthouse_service_user }}"
+
+# The website's name, from the inventory: posthouse.email on the real server
+# only, and a throwaway server's own host name. Caddy gets its certificate,
+# and passkeys are made for it. No default, so a server can't take the
+# real name by leaving it out.
+backend_site_name: "{{ posthouse_site_name | default('') }}"
+
+# The roles the server signs in to Postgres as, over its socket, by peer.
+backend_database_name: posthouse
+backend_database_login: posthouse
+
+# Where the server listens for Caddy, on loopback only.
+backend_listen: 127.0.0.1:8080
+
+# The bucket stored mail goes in, from the inventory: endpoint and region
+# without https://, as Hetzner shows them. No defaults: a throwaway server
+# names the test bucket.
+backend_mail_s3_endpoint: "{{ posthouse_mail_s3_endpoint | default('') }}"
+backend_mail_s3_region: "{{ posthouse_mail_s3_region | default('') }}"
+backend_mail_s3_bucket: "{{ posthouse_mail_s3_bucket | default('') }}"
+
+# The Secret Manager secrets holding the mail bucket's S3 key, from the
+# inventory, with no default: mail-bucket-key-id and mail-bucket-key-secret
+# on the real server, test-mail-bucket-key-id and test-mail-bucket-key-secret
+# on a throwaway one.
+backend_mail_key_id_secret: "{{ posthouse_mail_key_id_secret | default('') }}"
+backend_mail_key_secret_secret: "{{ posthouse_mail_key_secret_secret | default('') }}"
+
+# Cloudflare's zone for posthousemail.net, where DKIM keys are published.
+# Not a secret; its token is.
+backend_cloudflare_zone_id: "{{ posthouse_cloudflare_zone_id | default('') }}"
+
+# Secrets in Secret Manager (README.md). bin/server-secrets in posthouse-ops
+# stores the first three; Sentry's DSN is optional.
+backend_dqs_key_secret: dqs-key
+backend_master_key_secret: master-key
+backend_cloudflare_token_secret: cloudflare-token
+backend_sentry_dsn_secret: sentry-dsn

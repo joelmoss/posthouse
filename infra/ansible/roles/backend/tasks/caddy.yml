@@ -1,0 +1,99 @@
+---
+- name: Check for Caddy's package signing key
+  ansible.builtin.stat:
+    path: /usr/share/keyrings/caddy-stable.asc
+  register: backend_caddy_key
+
+# Fetched once, and only kept if it is the key checked by hand: fingerprint
+# 65760C51EDEA2017CEA2CA15155B6D79CA56EA34, Caddy's own. If Caddy reissues
+# the key, the download fails here: check the new file's fingerprint, then
+# update the checksum.
+- name: Trust Caddy's package signing key
+  when: not backend_caddy_key.stat.exists
+  ansible.builtin.get_url:
+    url: https://dl.cloudsmith.io/public/caddy/stable/gpg.key
+    checksum: sha256:783dfee04b19e851a928cd87b34710213ebbe7628f98d9f34595ab83be578c00
+    dest: /usr/share/keyrings/caddy-stable.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+# Debian's own Caddy lags well behind, and has no security updates of its
+# own.
+- name: Add Caddy's apt repository
+  ansible.builtin.copy:
+    content: >
+      deb [signed-by=/usr/share/keyrings/caddy-stable.asc]
+      https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main
+    dest: /etc/apt/sources.list.d/caddy-stable.list
+    owner: root
+    group: root
+    mode: "0644"
+  register: backend_caddy_repo
+
+# Also when the list is missing, after a run that added the repository but
+# failed before apt fetched it.
+- name: Look for Caddy's package list
+  ansible.builtin.find:
+    paths: /var/lib/apt/lists
+    patterns: dl.cloudsmith.io_public_caddy_stable_*
+  register: backend_caddy_lists
+
+# Caddy faces the internet, so its fixes install as Debian's security fixes
+# do (the base role). It restarts for a moment when one installs.
+- name: Let unattended-upgrades install Caddy's updates
+  ansible.builtin.copy:
+    content: |
+      Unattended-Upgrade::Origins-Pattern {
+        "origin=cloudsmith/caddy/stable,codename=any-version";
+      };
+    dest: /etc/apt/apt.conf.d/54posthouse-caddy-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install Caddy
+  ansible.builtin.apt:
+    name: caddy
+    state: present
+    update_cache: "{{ backend_caddy_repo is changed or backend_caddy_lists.matched == 0 }}"
+
+# Its admin API listens on a socket only Caddy's own user can use, not on
+# localhost:2019, where the server, on the same machine, could change it.
+# systemd makes the socket's folder each time Caddy starts.
+- name: Make the folder for Caddy's service settings
+  ansible.builtin.file:
+    path: /etc/systemd/system/caddy.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Give Caddy a folder for its admin socket
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible, from infra/ansible/roles/backend
+      [Service]
+      RuntimeDirectory=caddy
+      RuntimeDirectoryMode=0700
+    dest: /etc/systemd/system/caddy.service.d/posthouse.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart Caddy
+
+- name: Set Caddy's settings
+  ansible.builtin.template:
+    src: Caddyfile.j2
+    dest: /etc/caddy/Caddyfile
+    owner: root
+    group: root
+    mode: "0644"
+    validate: caddy validate --adapter caddyfile --config %s
+  notify: Restart Caddy
+
+- name: Run Caddy
+  ansible.builtin.systemd_service:
+    name: caddy
+    state: started
+    enabled: true

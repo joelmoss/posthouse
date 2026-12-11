@@ -7,11 +7,13 @@ on:
     paths:
       - "infra/ansible/**"
       - "bin/provision"
+      - "bin/deploy"
       - ".github/workflows/ansible.yml"
   pull_request:
     paths:
       - "infra/ansible/**"
       - "bin/provision"
+      - "bin/deploy"
       - ".github/workflows/ansible.yml"
 
 concurrency:
@@ -19,8 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ansible-lint, the lookup's tests, and the base role run twice on a Debian
-  # 13 container (infra/ansible/test/run).
+  # ansible-lint, the lookup's tests, the roles run twice on a Debian 13
+  # container, and bin/deploy against it (infra/ansible/test/run).
   check:
     runs-on: ubuntu-latest
     steps:

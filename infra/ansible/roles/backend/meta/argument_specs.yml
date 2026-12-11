@@ -1,0 +1,69 @@
+---
+argument_specs:
+  main:
+    short_description: posthouse-server under systemd, behind Caddy
+    description:
+      - Installs posthouse-server's systemd service, run as the Linux user the
+        database role creates, and enables it. It never ships or starts the
+        server itself; bin/deploy does, and a new server's service first
+        starts with its first deploy.
+      - Writes the server's settings and secrets to a file only root can
+        read, which systemd reads before the server starts.
+      - Installs Caddy from its own apt repository, which gets a Let's Encrypt
+        certificate for the website's name and proxies the website and API
+        to the server on loopback.
+      - Only the real server may use the real website name and the real mail
+        bucket's key.
+    options:
+      backend_service_user:
+        description: The Linux user the server runs as, which must already exist.
+        type: str
+      backend_site_name:
+        description: The website's name, from posthouse_site_name.
+        type: str
+      backend_database_name:
+        description: The database the server uses.
+        type: str
+        default: posthouse
+      backend_database_login:
+        description: The role the server signs in as, a member of posthouse_server.
+        type: str
+        default: posthouse
+      backend_listen:
+        description: Where the server listens for Caddy, as address:port on loopback.
+        type: str
+        default: 127.0.0.1:8080
+      backend_mail_s3_endpoint:
+        description: The mail bucket's S3 endpoint, without https://, from posthouse_mail_s3_endpoint.
+        type: str
+      backend_mail_s3_region:
+        description: The mail bucket's region, from posthouse_mail_s3_region.
+        type: str
+      backend_mail_s3_bucket:
+        description: The mail bucket's name, from posthouse_mail_s3_bucket.
+        type: str
+      backend_mail_key_id_secret:
+        description: The Secret Manager secret holding the mail bucket key's ID, from posthouse_mail_key_id_secret.
+        type: str
+      backend_mail_key_secret_secret:
+        description: The Secret Manager secret holding that key's secret, from posthouse_mail_key_secret_secret.
+        type: str
+      backend_cloudflare_zone_id:
+        description: The ID of Cloudflare's zone for posthousemail.net, from posthouse_cloudflare_zone_id.
+        type: str
+      backend_dqs_key_secret:
+        description: The Secret Manager secret holding Spamhaus's DQS key.
+        type: str
+        default: dqs-key
+      backend_master_key_secret:
+        description: The Secret Manager secret holding the master key.
+        type: str
+        default: master-key
+      backend_cloudflare_token_secret:
+        description: The Secret Manager secret holding the Cloudflare token.
+        type: str
+        default: cloudflare-token
+      backend_sentry_dsn_secret:
+        description: The Secret Manager secret holding Sentry's DSN, used only if it exists.
+        type: str
+        default: sentry-dsn

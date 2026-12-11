@@ -1,4 +1,8 @@
 ---
 # The Linux user the server runs as. The database role lets it sign in to
-# Postgres; the backend role (#99) runs posthouse-server as it.
+# Postgres; the backend role runs posthouse-server as it.
 posthouse_service_user: posthouse
+
+# Where bin/deploy puts each build of posthouse-server, with the one before it
+# beside it as posthouse-server.previous. The backend role's service runs it.
+posthouse_server_binary: /usr/local/lib/posthouse/posthouse-server

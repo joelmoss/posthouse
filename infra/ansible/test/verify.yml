@@ -36,14 +36,15 @@
       register: verify_upgrades
       changed_when: false
 
-    # Debian's security fixes, and the PostgreSQL project's updates (the
-    # database role).
-    - name: Only security updates and Postgres's install, with no reboot
+    # Debian's security fixes, the PostgreSQL project's updates (the database
+    # role) and Caddy's (the backend role).
+    - name: Only security updates and Postgres's and Caddy's installs, with no reboot
       ansible.builtin.assert:
         that:
-          - verify_patterns | length == 3
+          - verify_patterns | length == 4
           - verify_patterns | select('search', 'label=Debian-Security') | list | length == 2
           - verify_patterns | select('search', 'origin=apt.postgresql.org,codename=\\$\\{distro_codename\\}-pgdg') | list | length == 1
+          - verify_patterns | select('search', 'origin=cloudsmith/caddy/stable,codename=any-version') | list | length == 1
           - "'Unattended-Upgrade::Automatic-Reboot \"false\";' in verify_upgrades.stdout_lines"
       vars:
         verify_patterns: >-
@@ -148,9 +149,11 @@
       register: verify_postgres_policy
       changed_when: false
 
-    - name: They come from the origin unattended-upgrades allows
+    - name: They come from the origins unattended-upgrades allows
       ansible.builtin.assert:
-        that: verify_postgres_policy.stdout is search('o=apt.postgresql.org,.*n=trixie-pgdg')
+        that:
+          - verify_postgres_policy.stdout is search('o=apt.postgresql.org,.*n=trixie-pgdg')
+          - verify_postgres_policy.stdout is search('o=cloudsmith/caddy/stable,.*n=any-version')
         fail_msg: "{{ verify_postgres_policy.stdout }}"
 
     - name: Check pgBackRest's stanza, which pushes a change log file and waits for it
@@ -202,7 +205,8 @@
           - verify_timer.status.UnitFileState == 'enabled'
           - verify_timer.status.ActiveState == 'active'
 
-    # What the deploy will do (#99), by hand: migrate as the admin user, then
+    # What bin/deploy's migrate does, with the real migrations, which
+    # test/run's stand-in build doesn't run: migrate as the admin user, then
     # use the database as the server would.
     - name: Copy in the migrations
       ansible.builtin.copy:
@@ -243,3 +247,76 @@
       register: verify_audit_delete
       changed_when: false
       failed_when: verify_audit_delete.rc == 0
+
+    # The backend, as the backend role set it up. test/run then deploys to it
+    # with bin/deploy.
+    - name: Read the server's environment file's details
+      ansible.builtin.stat:
+        path: /etc/posthouse/server.env
+      register: verify_environment_file
+
+    - name: Only root can read it
+      ansible.builtin.assert:
+        that:
+          - verify_environment_file.stat.pw_name == 'root'
+          - verify_environment_file.stat.mode == '0600'
+
+    - name: Read the server's environment file
+      ansible.builtin.slurp:
+        src: /etc/posthouse/server.env
+      register: verify_environment
+
+    # Sentry's DSN is missing from test/run's stand-in for Secret Manager.
+    - name: It has the server's settings, with no Sentry DSN while its secret is missing
+      ansible.builtin.assert:
+        that:
+          - "\"DATABASE_URL='postgres:///posthouse?host=/var/run/postgresql&user=posthouse'\" in verify_environment_lines"
+          - "\"POSTHOUSE_AUDIT_DATABASE_URL='postgres:///posthouse?host=/var/run/postgresql&user=posthouse_audit_prune'\" in verify_environment_lines"
+          - "\"POSTHOUSE_MASTER_KEY='a test secret'\" in verify_environment_lines"
+          - "\"POSTHOUSE_S3_ENDPOINT='https://s3.example.net'\" in verify_environment_lines"
+          - "\"POSTHOUSE_RP_ID='posthouse-test.localhost'\" in verify_environment_lines"
+          - "\"POSTHOUSE_ORIGIN='https://posthouse-test.localhost'\" in verify_environment_lines"
+          - verify_environment_lines | select('match', 'SENTRY_DSN=') | list | length == 0
+      vars:
+        verify_environment_lines: "{{ (verify_environment.content | b64decode).splitlines() }}"
+
+    - name: Read the server's service
+      ansible.builtin.systemd_service:
+        name: posthouse-server
+      register: verify_server
+
+    - name: It starts at boot, but Ansible never started it
+      ansible.builtin.assert:
+        that:
+          - verify_server.status.UnitFileState == 'enabled'
+          - verify_server.status.ActiveState == 'inactive'
+          - verify_server.status.User == 'posthouse'
+
+    - name: Read the builds' folder's details
+      ansible.builtin.stat:
+        path: /usr/local/lib/posthouse
+      register: verify_builds
+
+    - name: Only root can change the builds
+      ansible.builtin.assert:
+        that:
+          - verify_builds.stat.pw_name == 'root'
+          - verify_builds.stat.mode == '0755'
+
+    - name: Read Caddy's service
+      ansible.builtin.systemd_service:
+        name: caddy
+      register: verify_caddy
+
+    - name: Caddy runs
+      ansible.builtin.assert:
+        that: verify_caddy.status.ActiveState == 'active'
+
+    # Its admin API is on a socket only Caddy's user can use, so nothing
+    # answers on its usual port, where the server could reach it.
+    - name: Caddy's admin API doesn't answer on localhost
+      ansible.builtin.uri:
+        url: http://localhost:2019/config/
+        timeout: 2
+      register: verify_caddy_admin
+      failed_when: verify_caddy_admin.status != -1

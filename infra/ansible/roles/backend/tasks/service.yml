@@ -1,0 +1,88 @@
+---
+# bin/deploy copies each build here. Root's alone to change: bin/deploy runs
+# the new build's migrate as the admin role, so the server's own user
+# mustn't be able to swap it.
+- name: Make the folder for the server's builds
+  ansible.builtin.file:
+    path: "{{ backend_binary_folder }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Make /etc/posthouse
+  ansible.builtin.file:
+    path: /etc/posthouse
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Read on the Mac, from Secret Manager, and kept out of Ansible's output.
+- name: Read the server's secrets
+  ansible.builtin.set_fact:
+    backend_environment:
+      DATABASE_URL: >-
+        postgres:///{{ backend_database_name }}?host=/var/run/postgresql&user={{ backend_database_login }}
+      POSTHOUSE_AUDIT_DATABASE_URL: >-
+        postgres:///{{ backend_database_name }}?host=/var/run/postgresql&user=posthouse_audit_prune
+      POSTHOUSE_LISTEN: "{{ backend_listen }}"
+      POSTHOUSE_DQS_KEY: "{{ lookup('posthouse_secret', backend_dqs_key_secret) }}"
+      POSTHOUSE_MASTER_KEY: "{{ lookup('posthouse_secret', backend_master_key_secret) }}"
+      POSTHOUSE_CLOUDFLARE_TOKEN: "{{ lookup('posthouse_secret', backend_cloudflare_token_secret) }}"
+      POSTHOUSE_CLOUDFLARE_ZONE_ID: "{{ backend_cloudflare_zone_id }}"
+      POSTHOUSE_S3_ENDPOINT: https://{{ backend_mail_s3_endpoint }}
+      POSTHOUSE_S3_REGION: "{{ backend_mail_s3_region }}"
+      POSTHOUSE_S3_BUCKET: "{{ backend_mail_s3_bucket }}"
+      POSTHOUSE_S3_ACCESS_KEY: "{{ lookup('posthouse_secret', backend_mail_key_id_secret) }}"
+      POSTHOUSE_S3_SECRET_KEY: "{{ lookup('posthouse_secret', backend_mail_key_secret_secret) }}"
+      POSTHOUSE_RP_ID: "{{ backend_site_name }}"
+      POSTHOUSE_ORIGIN: https://{{ backend_site_name }}
+    # Only once its secret exists: Sentry's project comes with monitoring
+    # (docs/build-plan.md, step 10.5).
+    backend_sentry_dsn: "{{ lookup('posthouse_secret', backend_sentry_dsn_secret, default='') }}"
+  no_log: true
+
+# Each value is written in single quotes, where systemd reads everything
+# as it is, so none may hold a quote or a line break.
+- name: Check the server's settings can be written to its environment file
+  ansible.builtin.assert:
+    that: >-
+      (backend_environment.values() | list + [backend_sentry_dsn])
+      | select('search', "['\r\n]") | list | length == 0
+    fail_msg: >-
+      A secret or setting for the server holds a quote or a line break. Store
+      secrets without a trailing newline (README.md).
+    quiet: true
+  no_log: true
+
+# Root's alone: systemd reads it before the server starts, so the server's own
+# user never needs to.
+- name: Write the server's environment file
+  ansible.builtin.template:
+    src: server.env.j2
+    dest: "{{ backend_environment_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  notify: Restart the server if it's running
+
+- name: Install the server's service
+  ansible.builtin.template:
+    src: posthouse-server.service.j2
+    dest: /etc/systemd/system/posthouse-server.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart the server if it's running
+
+# Enabled, so it starts when the server boots, but never started here: a new
+# server's service first starts with its first bin/deploy.
+- name: Start the server when the machine boots
+  ansible.builtin.systemd_service:
+    name: posthouse-server.service
+    enabled: true
+    daemon_reload: true

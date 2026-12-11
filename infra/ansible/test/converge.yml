@@ -9,5 +9,6 @@
     - base
     - tailscale
     - database
+    - backend
     - role: secret_file
       secret_file_name: test-secret

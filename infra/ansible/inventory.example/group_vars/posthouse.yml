@@ -26,3 +26,17 @@ posthouse_admin_allowlist:
 posthouse_backup_s3_endpoint: hel1.your-objectstorage.com
 posthouse_backup_s3_region: hel1
 posthouse_backup_s3_bucket: example-backups
+
+# Cloudflare's zone for posthousemail.net, where the server publishes DKIM
+# keys. Its token is a secret.
+posthouse_cloudflare_zone_id: 0123456789abcdef0123456789abcdef
+
+# The mail bucket, in the main Hetzner project, with no object lock and no
+# versioning; and the test mail bucket, in a project for tests, for throwaway
+# servers. Endpoints without https://. Their keys are secrets.
+posthouse_mail_s3_endpoint: nbg1.your-objectstorage.com
+posthouse_mail_s3_region: nbg1
+posthouse_mail_s3_bucket: example-mail
+posthouse_test_mail_s3_endpoint: nbg1.your-objectstorage.com
+posthouse_test_mail_s3_region: nbg1
+posthouse_test_mail_s3_bucket: example-mail-test

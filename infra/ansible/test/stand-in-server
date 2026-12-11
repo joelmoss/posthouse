@@ -1,0 +1,40 @@
+#!/bin/sh
+# test/run's stand-in for posthouse-server, which it ships to the test
+# container with bin/deploy. test/run makes a copy for each build, with BUILD
+# set to its name; the build named broken won't serve.
+BUILD=v1
+case "$1" in
+  migrate)
+    # Records which role bin/deploy's DATABASE_URL signs in as.
+    psql "$DATABASE_URL" -Atc 'SELECT current_user' >/var/tmp/posthouse-migrated-as
+    ;;
+  serve)
+    if [ "$BUILD" = broken ]; then
+      echo "This build is broken." >&2
+      exit 1
+    fi
+    # /health answers with the build's name and the role the server signs in
+    # as, through the environment file the backend role wrote.
+    exec python3 -c '
+import http.server, os, subprocess, sys
+
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        role = subprocess.run(
+            ["psql", os.environ["DATABASE_URL"], "-Atc", "SELECT current_user"],
+            capture_output=True, text=True,
+        )
+        if self.path != "/health" or role.returncode != 0:
+            self.send_error(503)
+            return
+        body = f"{sys.argv[1]} {role.stdout.strip()}\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+host, port = os.environ["POSTHOUSE_LISTEN"].rsplit(":", 1)
+http.server.HTTPServer((host, int(port)), Health).serve_forever()
+' "$BUILD"
+    ;;
+esac

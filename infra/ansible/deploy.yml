@@ -1,0 +1,138 @@
+---
+# What bin/deploy does on the server. Run it through bin/deploy, which builds
+# posthouse-server first and checks /health from the Mac afterwards
+# (README.md, "Deploying").
+#
+#   deploy_action=ship         copy deploy_build in beside the running build,
+#                              migrate with it as the admin role, switch to
+#                              it and restart the server
+#   deploy_action=rollback     switch to the previous build and back again
+#                              each time, and restart the server
+#   deploy_action=switch_back  after a build failed /health: put the previous
+#                              build back, and drop the failed one; with no
+#                              previous build, stop the server
+#
+# Migrations only go forward, and each build works with the migrations of the
+# one after it, so switching builds never touches the database.
+
+- name: Deploy posthouse-server
+  hosts: posthouse
+  gather_facts: false
+  vars:
+    deploy_current: "{{ posthouse_server_binary }}"
+    deploy_previous: "{{ posthouse_server_binary }}.previous"
+    deploy_new: "{{ posthouse_server_binary }}.new"
+  tasks:
+    - name: Stop unless there is one server
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | length == 1
+        fail_msg: >-
+          bin/deploy ships to one server, and the inventory lists
+          {{ ansible_play_hosts_all | length }}: {{ ansible_play_hosts_all | join(', ') }}.
+        quiet: true
+      run_once: true
+
+    - name: Check what to do
+      ansible.builtin.assert:
+        that:
+          - deploy_action | default('') in ['ship', 'rollback', 'switch_back']
+          - deploy_action != 'ship' or deploy_build | default('') | length > 0
+        fail_msg: Set deploy_action to ship (with deploy_build), rollback or switch_back.
+        quiet: true
+
+    - name: Check for the server's service
+      ansible.builtin.stat:
+        path: /etc/systemd/system/posthouse-server.service
+      register: deploy_service
+
+    - name: Stop if the server hasn't been set up
+      ansible.builtin.assert:
+        that: deploy_service.stat.exists
+        fail_msg: The server has no posthouse-server service yet. Run bin/provision first.
+        quiet: true
+
+    - name: Ship a new build
+      when: deploy_action == 'ship'
+      block:
+        # Beside the running build, under a name of its own: a running file
+        # can't be written over.
+        - name: Copy the build beside the running one
+          ansible.builtin.copy:
+            src: "{{ deploy_build }}"
+            dest: "{{ deploy_new }}"
+            owner: root
+            group: root
+            mode: "0755"
+
+        # As the admin user, whom Postgres lets sign in as posthouse_admin,
+        # the role that owns the database (the database role). If this
+        # fails, nothing has been switched, and the running build carries on.
+        - name: Migrate the database with the new build, as the admin role
+          ansible.builtin.command:
+            argv: ["{{ deploy_new }}", migrate]
+          environment:
+            DATABASE_URL: postgres:///posthouse?host=/var/run/postgresql&user=posthouse_admin
+          vars:
+            ansible_become: true
+            ansible_become_user: "{{ posthouse_admin_user }}"
+          register: deploy_migrate
+          changed_when: true
+
+        # The running build becomes the previous one, by a second name for
+        # the same file, then the new build takes its name in one step.
+        - name: Switch to the new build, keeping the running one as the previous
+          ansible.builtin.shell: |
+            set -e
+            if [ -e {{ deploy_current | quote }} ]; then
+              ln -f {{ deploy_current | quote }} {{ deploy_previous | quote }}
+            fi
+            mv -f {{ deploy_new | quote }} {{ deploy_current | quote }}
+          changed_when: true
+
+    - name: Switch back to the previous build
+      when: deploy_action in ['rollback', 'switch_back']
+      block:
+        - name: Check for a previous build
+          ansible.builtin.stat:
+            path: "{{ deploy_previous }}"
+          register: deploy_previous_build
+
+        - name: Stop the server, which has no build to switch back to
+          ansible.builtin.systemd_service:
+            name: posthouse-server
+            state: stopped
+          when:
+            - deploy_action == 'switch_back'
+            - not deploy_previous_build.stat.exists
+
+        - name: Stop if there is no previous build
+          ansible.builtin.fail:
+            msg: >-
+              There is no previous build to switch back to.
+              {{ 'The server has been stopped, since its only build failed.'
+                 if deploy_action == 'switch_back' else 'Nothing was changed.' }}
+          when: not deploy_previous_build.stat.exists
+
+        # By hand, the two builds trade places, so a second rollback undoes
+        # the first.
+        - name: Trade the running build and the previous one
+          when: deploy_action == 'rollback'
+          ansible.builtin.shell: |
+            set -e
+            ln -f {{ deploy_current | quote }} {{ deploy_current | quote }}.rollback
+            mv -f {{ deploy_previous | quote }} {{ deploy_current | quote }}
+            mv -f {{ deploy_current | quote }}.rollback {{ deploy_previous | quote }}
+          changed_when: true
+
+        # After a failed /health, the failed build is dropped, so a later
+        # rollback can't bring it back.
+        - name: Put the previous build back, dropping the failed one
+          when: deploy_action == 'switch_back'
+          ansible.builtin.command:
+            argv: [mv, -f, "{{ deploy_previous }}", "{{ deploy_current }}"]
+          changed_when: true
+
+    - name: Restart the server with its build
+      ansible.builtin.systemd_service:
+        name: posthouse-server
+        state: restarted

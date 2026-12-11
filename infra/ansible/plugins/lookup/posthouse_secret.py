@@ -35,12 +35,23 @@ options:
     description: Which version to read.
     type: str
     default: latest
+  default:
+    description:
+      - What to give instead when Secret Manager says the secret doesn't
+        exist, or has no versions, for a secret that is optional. Any other
+        failure, such as a sign-in that has run out, still stops the run.
+    type: str
 """
 
 EXAMPLES = r"""
 - name: Use the Hetzner API token
   hetzner.hcloud.firewall:
     api_token: "{{ lookup('posthouse_secret', 'hcloud-token') }}"
+  no_log: true
+
+- name: Read Sentry's DSN, or nothing if it hasn't been stored
+  ansible.builtin.set_fact:
+    sentry_dsn: "{{ lookup('posthouse_secret', 'sentry-dsn', default='') }}"
   no_log: true
 """
 
@@ -57,6 +68,7 @@ class LookupModule(LookupBase):
         self.set_options(var_options=variables, direct=kwargs)
         project = self.get_option("project")
         version = self.get_option("version")
+        default = self.get_option("default")
         if not project:
             raise AnsibleLookupError(
                 "posthouse_secret needs posthouse_secrets_project, the Google "
@@ -69,10 +81,10 @@ class LookupModule(LookupBase):
                 "posthouse_secret needs gcloud, the Google Cloud CLI, on this machine."
             )
 
-        return [self._read(gcloud, project, name, version) for name in terms]
+        return [self._read(gcloud, project, name, version, default) for name in terms]
 
     @staticmethod
-    def _read(gcloud, project, name, version):
+    def _read(gcloud, project, name, version, default):
         # --quiet and no input: gcloud fails at once, with its reason on
         # stderr, instead of waiting for an answer to a prompt nobody sees.
         result = subprocess.run(
@@ -91,9 +103,14 @@ class LookupModule(LookupBase):
             check=False,
         )
         if result.returncode != 0:
+            error = result.stderr.decode(errors="replace").strip()
+            # gcloud's message for a missing secret, or one with no
+            # versions, and only that: anything else stops the run.
+            if default is not None and "NOT_FOUND" in error:
+                return default
             raise AnsibleLookupError(
                 f"Couldn't read the secret {name} from Google Secret Manager in "
-                f"{project}: {result.stderr.decode(errors='replace').strip()} (if "
+                f"{project}: {error} (if "
                 "the sign-in has run out, run gcloud auth login)"
             )
         # Decoded by hand, not with text=True, which would turn \r\n into \n.

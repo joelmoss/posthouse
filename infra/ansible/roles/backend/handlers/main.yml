@@ -1,0 +1,17 @@
+---
+# Handlers run in this order, whatever order they were notified in.
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+# Only a server that is already running: Ansible never starts it. bin/deploy
+# does, with the first build. systemd_service has no try-restart.
+- name: Restart the server if it's running
+  ansible.builtin.command: systemctl try-restart posthouse-server.service  # noqa: command-instead-of-module
+  changed_when: true
+
+- name: Restart Caddy
+  ansible.builtin.systemd_service:
+    name: caddy
+    state: restarted
+    daemon_reload: true
