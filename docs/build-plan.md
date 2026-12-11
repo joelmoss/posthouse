@@ -533,19 +533,42 @@ anywhere, because it has no public mail IPs.
     session replay.
   - **Uptime.** One check of `GET /health` every minute. The website and API
     run in one server process, so it covers both.
-  - **Check-ins.** The watch script checks in every 5 minutes, and Sentry
-    alerts after one missed check-in. The script skips its check-in when the
-    mail queue holds more than 50 messages, the disk is more than 80% full,
-    the last full backup is more than 26 hours old or the change log's copy
-    is more than 15 minutes behind, and also when the server's heartbeats
-    are stale: each job worker records one every minute, and the hourly
-    clean-up one each run, in a `heartbeats` table. The job queue's must be under 7 minutes old, the
-    clean-up's under 2 hours. A worker beats only between jobs, and a job
-    may run for 5 minutes, so 7 minutes allows for that job, the minute
-    between beats, and a margin.
+  - **Check-ins.** The watch script, a shell script the monitoring role
+    installs, so it keeps working when a deploy breaks the server's build,
+    runs every 5 minutes and checks in to Sentry's cron monitor. Each
+    check-in carries the monitor's settings (every 5 minutes, a 1-minute
+    margin, an alert after one missed check-in), so they live in the role,
+    and the server's name as its environment, so a throwaway's check-ins are
+    tracked apart from the real server's. The script skips its check-in when
+    one of its limits is broken, each a variable in the role:
+    - the mail queue holds more than 50 messages;
+    - the disk is more than 80% full;
+    - the last full backup is more than 26 hours old, or the change log's
+      copy is more than 15 minutes behind (only where backups are on);
+    - the server's heartbeats are stale: each job worker records one every
+      minute, and the hourly clean-up one each run, in a `heartbeats` table.
+      The job queue's must be under 7 minutes old, the clean-up's under 2
+      hours. A worker beats only between jobs, and a job may run for 5
+      minutes, so 7 minutes allows for that job, the minute between beats,
+      and a margin;
+    - a systemd unit has failed, or one that must run isn't running:
+      Postfix, Rspamd, Unbound, Caddy, the server, Postgres, the certificate
+      copy and the backup timer. A stopped Rspamd or Unbound makes Postfix
+      turn mail away with a temporary error, which neither the queue nor
+      the port 25 check would notice. A deploy that lands on a run skips
+      one check-in, which is rare enough to accept.
+
+    It then also sends Sentry an error naming the limit, its value and its
+    threshold, such as "disk 86% full (limit 80%)", with one fingerprint per
+    limit, so each limit is one issue: when it starts failing, then once a
+    day while it still does. It sends nothing when a limit clears; Joel
+    resolves the issue. The monitoring role refuses to run without Sentry's
+    DSN, so no server runs unwatched.
   - **Alerts.** Email, to a personal mailbox outside Posthouse, for a new
     issue, an issue that comes back after being resolved, and a failed
-    monitor. Not for every event.
+    monitor, at level error and above. Not for every event, and not for
+    warnings. The uptime monitor, the alert rules and UptimeRobot's check are
+    set up by hand, as posthouse-ops' runbook records.
   - **What reaches Sentry.** IDs (Workspace, User, Mailbox, Device and job
     UUIDs, Postfix queue IDs), job kinds, attempt counts, outcome codes,
     Domain names and the text of errors. Never anything from a message
@@ -567,7 +590,8 @@ anywhere, because it has no public mail IPs.
 - **Updates.** Security updates install automatically; anything bigger goes
   through Ansible and a deploy. The server never reboots on its own: when an
   update needs one, the watch script tells Sentry, as a warning rather than an
-  alert, and Joel reboots at a quiet moment.
+  alert, when it first sees it and then once a day, and Joel reboots at a
+  quiet moment.
 
 ## Milestone 2: send from the Mac
 
