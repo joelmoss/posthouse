@@ -17,16 +17,24 @@ fi
 umask 077
 new="$(mktemp "$target.XXXXXX")"
 trap 'rm -f "$new"' EXIT
-# The key first, then the certificate and its chain, as Postfix's
-# smtpd_tls_chain_files reads them.
-cat "$folder/$name.key" "$folder/$name.crt" >"$new"
 
-# Caddy writes the certificate and key one after the other, so the copy may
-# catch one without the other. Then the path unit runs again with the next.
-if [ "$(openssl x509 -in "$new" -noout -pubkey)" != "$(openssl pkey -in "$new" -pubout)" ]; then
-  echo "Caddy's certificate and key for $name don't match yet."
-  exit 0
-fi
+# Caddy writes the key and then the certificate, so the copy may catch one
+# without the other. A write while this runs doesn't start it again, so it
+# gives the pair up to 20 seconds to match. If they never do, it fails, the
+# hourly timer tries again, and Postfix keeps the certificate it has.
+for try in 1 2 3 4 5 6 7 8 9 10; do
+  # The key first, then the certificate and its chain, as Postfix's
+  # smtpd_tls_chain_files reads them.
+  cat "$folder/$name.key" "$folder/$name.crt" >"$new"
+  if [ "$(openssl x509 -in "$new" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$new" -pubout 2>/dev/null)" ]; then
+    break
+  fi
+  if [ "$try" = 10 ]; then
+    echo "Caddy's certificate and key for $name don't match." >&2
+    exit 1
+  fi
+  sleep 2
+done
 
 if cmp -s "$new" "$target"; then
   exit 0
