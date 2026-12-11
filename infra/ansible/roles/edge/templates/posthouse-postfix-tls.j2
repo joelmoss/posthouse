@@ -26,7 +26,9 @@ for try in 1 2 3 4 5 6 7 8 9 10; do
   # The key first, then the certificate and its chain, as Postfix's
   # smtpd_tls_chain_files reads them.
   cat "$folder/$name.key" "$folder/$name.crt" >"$new"
-  if [ "$(openssl x509 -in "$new" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$new" -pubout 2>/dev/null)" ]; then
+  certificate_key="$(openssl x509 -in "$new" -noout -pubkey 2>/dev/null || true)"
+  key="$(openssl pkey -in "$new" -pubout 2>/dev/null || true)"
+  if [ -n "$key" ] && [ "$certificate_key" = "$key" ]; then
     break
   fi
   if [ "$try" = 10 ]; then
