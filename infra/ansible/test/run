@@ -9,7 +9,8 @@
 #                       a --check run after it, and the container is then
 #                       checked (test/verify.yml and test/verify-edge.yml),
 #                       the edge role must refuse to run without the Rspamd
-#                       overlay, and bin/deploy ships
+#                       overlay and remove Rspamd's old log files, and
+#                       bin/deploy ships
 #                       stand-in builds to it, rolls back, and switches back
 #                       from a build that fails
 #
@@ -93,6 +94,15 @@ GCLOUD
   expect_failure "There is no Rspamd overlay with an actions.conf" \
     converge --start-at-task "edge : Check the private Rspamd overlay" \
     --extra-vars posthouse_rspamd_overlay=/nonexistent
+  # As on Hetzner's image, where Rspamd logs to a file from the moment its
+  # package installs it; this container's never did.
+  echo "The edge role removes the log files Rspamd wrote before its settings:"
+  docker exec "$container" sh -c 'echo old >/var/log/rspamd/rspamd.log && echo old >/var/log/rspamd/rspamd.log.1'
+  converge --start-at-task "edge : Look for Rspamd's old log files" >/dev/null
+  if docker exec "$container" find /var/log/rspamd -mindepth 1 | grep -q .; then
+    echo "Rspamd's old log files are still there." >&2
+    exit 1
+  fi
   deploys
 }
 

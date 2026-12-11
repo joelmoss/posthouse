@@ -181,3 +181,20 @@
 # Before Postfix starts, so its first message is scanned with these settings.
 - name: Restart Rspamd now, if its settings changed
   ansible.builtin.meta: flush_handlers
+
+# Rspamd logged to a file until its settings above were in place, as it does
+# from the moment Debian's package installs it.
+- name: Look for Rspamd's old log files
+  ansible.builtin.find:
+    paths: /var/log/rspamd
+    file_type: any
+    hidden: true
+  register: edge_rspamd_old_logs
+
+- name: Remove Rspamd's old log files
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ edge_rspamd_old_logs.files }}"
+  loop_control:
+    label: "{{ item.path }}"
