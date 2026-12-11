@@ -31,6 +31,15 @@
       ansible.builtin.assert:
         that: "'SystemMaxUse=1G' in verify_journald.stdout_lines"
 
+    # Its lines hold people's addresses and IPs: Postfix's, Rspamd's and
+    # sshd's. A file is kept until its newest line is 30 days old, so files of
+    # a day each keep a line for 31 days at most.
+    - name: The system log keeps a line for 30 days, give or take a day
+      ansible.builtin.assert:
+        that:
+          - "'MaxRetentionSec=30day' in verify_journald.stdout_lines"
+          - "'MaxFileSec=1day' in verify_journald.stdout_lines"
+
     - name: Read unattended-upgrades' settings, as apt merges them
       ansible.builtin.command: apt-config dump Unattended-Upgrade
       register: verify_upgrades
