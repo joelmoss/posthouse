@@ -20,7 +20,8 @@ concurrency:
 
 jobs:
   # dnscontrol check, with the test addresses. It has no token, so it can't
-  # see the live zones: drift shows in bin/dns's preview.
+  # see the live zones: a record changed by hand shows only in bin/dns's
+  # preview.
   check:
     runs-on: ubuntu-latest
     env:

@@ -32,7 +32,11 @@ if ! command -v dnscontrol >/dev/null; then
   exit 1
 fi
 wanted="$(tr -d '[:space:]' <"$root/infra/dns/dnscontrol-version")"
-have="$(dnscontrol version | head -n 1 | tr -d '[:space:]v')"
+have="$(dnscontrol version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+if [[ -z "$have" ]]; then
+  echo "Can't tell DNSControl's version from \`dnscontrol version\`." >&2
+  exit 1
+fi
 if [[ "$(printf '%s\n%s\n' "$wanted" "$have" | sort -V | head -n 1)" != "$wanted" ]]; then
   echo "DNSControl $have is older than $wanted: brew upgrade dnscontrol" >&2
   exit 1

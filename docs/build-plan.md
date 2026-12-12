@@ -497,7 +497,8 @@ anywhere, because it has no public mail IPs.
     and `posthousemail.net` in `infra/dns/dnsconfig.js`, and owns both
     zones: an apply removes any record that isn't in the file, except under
     `*.dkim.posthousemail.net`, where the server publishes customers' DKIM
-    keys. A record added by hand shows up in the preview.
+    keys, and throwaway servers' names, `test*.posthousemail.net`, added by
+    hand for a run. Any other record added by hand shows up in the preview.
   - **What's in it for M1.** `posthouse.email`'s A and AAAA, for the
     website; `mx1` and `mx2` (the same server, until a second MX host)
     and `_spf.posthousemail.net`, which customers' SPF includes; CAA on
