@@ -491,10 +491,36 @@ anywhere, because it has no public mail IPs.
   the binary before it. Ansible sets up the server; `bin/deploy` ships code.
 - **HTTPS and DNS.** Caddy gets and renews Let's Encrypt certificates for
   `posthouse.email` and `mx1.posthousemail.net`, and Postfix reloads when
-  `mx1`'s is renewed. Cloudflare serves DNS only. The records for
-  `posthouse.email` and `posthousemail.net` are kept as code with DNSControl
-  in `infra/dns/`, which leaves alone the DKIM records the server publishes.
-  The server's Cloudflare token can edit only `posthousemail.net`'s DNS.
+  `mx1`'s is renewed. Cloudflare is the registrar of both domains and
+  serves their DNS, unproxied, with DNSSEC on (turned on by hand, once).
+  - **DNS as code.** DNSControl keeps every record for `posthouse.email`
+    and `posthousemail.net` in `infra/dns/dnsconfig.js`, and owns both
+    zones: an apply removes any record that isn't in the file, except under
+    `*.dkim.posthousemail.net`, where the server publishes customers' DKIM
+    keys. A record added by hand shows up in the preview.
+  - **What's in it for M1.** `posthouse.email`'s A and AAAA, for the
+    website; `mx1` and `mx2` (the same server, until a second MX host)
+    and `_spf.posthousemail.net`, which customers' SPF includes; CAA on
+    both zones allowing only Let's Encrypt; and, since `posthousemail.net`
+    sends no mail of its own, SPF `-all` and DMARC `p=reject` at its apex.
+    Addresses live for 5 minutes, so a move to a new server is quick, and
+    the rest for an hour. No `www` yet. `posthouse.email`'s own mail
+    records, MTA-STS and TLS-RPT come with the sending track, and the M1
+    test subdomain's records are added to the file in step 7, as a
+    customer adds them to their own DNS.
+  - **The addresses aren't in this repository.** The file reads the
+    server's IPv4 and IPv6 from `dns/addresses.json` in `posthouse-ops`.
+    Until the real server is built it holds documentation addresses
+    (192.0.2.1, 2001:db8::1), which nothing answers on, so no name points at
+    an address Hetzner may hand to someone else.
+  - **Running it.** `bin/dns` previews, and `bin/dns --apply` previews,
+    asks, then applies, from Joel's Mac with Homebrew's DNSControl (at
+    least the version the repository names). It reads its own token,
+    `cloudflare-dns-token`, from Secret Manager: DNS for both zones. The
+    server's `cloudflare-token` can edit only `posthousemail.net`'s DNS.
+    CI runs `dnscontrol check`, at the pinned version, with test addresses
+    on PRs that touch `infra/dns/`; it can't see the live zones, so drift
+    shows in Joel's preview.
 - **Rspamd** runs without Redis in M1, as it does locally: its rules,
   blocklists and DMARC checks work without it. Redis comes with M2, for
   sending's rate limits.
