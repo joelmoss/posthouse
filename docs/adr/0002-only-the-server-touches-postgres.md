@@ -16,6 +16,12 @@ serves the website at posthouse.email: the marketing pages and the Workspace
 pages (sign-up, domains, the DNS checker, later billing) are one site, with
 templates and assets in `web/`.
 
+One exception, added 2026-12-12 for monitoring (#101): the watch script on
+the server reads, and never writes, the `heartbeats` table and Postgres's own
+views, as the `postgres` user on the same machine. It must keep working when
+the server's build is broken, which is when it matters most, so it can't ask
+the server.
+
 ## Consequences
 
 - The change log, side effects and the passkey format live in one codebase.

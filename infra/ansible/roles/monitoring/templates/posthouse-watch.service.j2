@@ -15,7 +15,27 @@ ExecStart=/usr/local/sbin/posthouse-watch
 StateDirectory=posthouse-watch
 StateDirectoryMode=0700
 TimeoutStartSec=2min
-ProtectSystem=full
+
+# Root, but only for what it reads: Postfix's queue socket, the DSN's file,
+# and setpriv to become postgres. It writes only its state folder.
+# postqueue lists the server's addresses over netlink.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
 UMask=0077

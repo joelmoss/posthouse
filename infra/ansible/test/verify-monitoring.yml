@@ -108,6 +108,7 @@
         that:
           - verify_watch_requests[0].path == '/api/1/cron/posthouse-watch/testkey/?environment=posthouse-ansible-test'
           - verify_watch_checkin.status == 'ok'
+          - verify_watch_checkin.environment == 'posthouse-ansible-test'
           - verify_watch_checkin.monitor_config.schedule.type == 'crontab'
           - verify_watch_checkin.monitor_config.schedule.value == '*/5 * * * *'
           - verify_watch_checkin.monitor_config.checkin_margin == 1
@@ -130,7 +131,14 @@
           break: sed -i 's/> 26 \* 3600/> -1 * 3600/' /usr/local/sbin/posthouse-watch
           mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
         - limit: change-log
-          break: sed -i 's/archived > 15 \* 60/archived > -1 * 60/' /usr/local/sbin/posthouse-watch
+          break: sed -i 's/behind > 15 \* 60/behind > -1 * 60/' /usr/local/sbin/posthouse-watch
+          mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+        # A limit it can't read is broken, not passed.
+        - limit: queue
+          break: sed -i 's/queue=$(postqueue -j/queue=$(false/' /usr/local/sbin/posthouse-watch
+          mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+        - limit: postgres
+          break: sed -i 's/FROM heartbeats/FROM no_such_table/' /usr/local/sbin/posthouse-watch
           mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
         - limit: job-queue
           break: >-
@@ -162,6 +170,29 @@
       loop_control:
         loop_var: watch_case
         label: "{{ watch_case.limit }}"
+
+    - name: Run it with check-ins off, as on a throwaway server  # noqa: command-instead-of-module
+      ansible.builtin.shell: |
+        sed -i 's/^check_ins=true$/check_ins=false/' /usr/local/sbin/posthouse-watch
+        /usr/local/bin/run-watch
+        cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+      register: verify_watch_no_check_ins
+      changed_when: false
+
+    - name: Run it before the server's first deploy
+      ansible.builtin.shell: |
+        mv /usr/local/lib/posthouse/posthouse-server /var/tmp/posthouse-server
+        /usr/local/bin/run-watch
+        mv /var/tmp/posthouse-server /usr/local/lib/posthouse/posthouse-server
+      register: verify_watch_no_build
+      changed_when: false
+
+    - name: Neither sends Sentry anything
+      ansible.builtin.assert:
+        that:
+          - verify_watch_no_check_ins.stdout_lines | length == 0
+          - verify_watch_no_build.stdout_lines | length == 0
+        fail_msg: "{{ verify_watch_no_check_ins.stdout_lines + verify_watch_no_build.stdout_lines }}"
 
     - name: Stop the stand-in for Sentry
       ansible.builtin.systemd_service:

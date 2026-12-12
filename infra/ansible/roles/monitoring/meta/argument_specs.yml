@@ -43,6 +43,17 @@ argument_specs:
       monitoring_backups:
         description: Whether backups are on, so the backup and change-log limits apply.
         type: bool
+      monitoring_server_binary:
+        description: >-
+          The server's build, from bin/deploy. Until it's there, the watch
+          script does nothing.
+        type: str
+      monitoring_check_ins:
+        description: >-
+          Whether the script checks in to the cron monitor. False on a
+          throwaway server, which then sends only events.
+        type: bool
+        default: true
       monitoring_sentry_dsn_secret:
         description: The Secret Manager secret holding Sentry's DSN, which must exist.
         type: str
