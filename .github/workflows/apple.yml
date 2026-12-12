@@ -1,9 +1,12 @@
 name: Apple
 
 # macOS runners are slow, so this only runs when the apps or the code they
-# build on change.
+# build on change. Pushes build only on main: a branch with a pull request
+# is built by the pull_request trigger, so it isn't built twice.
 on:
   push:
+    branches:
+      - main
     paths:
       - "apple/**"
       # The app icon, which the Mac app builds from brand/.
