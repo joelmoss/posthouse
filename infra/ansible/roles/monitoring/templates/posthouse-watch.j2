@@ -12,8 +12,16 @@ set -uo pipefail
 
 environment='{{ monitoring_environment }}'
 monitor='{{ monitoring_cron_monitor }}'
+check_ins={{ monitoring_check_ins | bool | lower }}
 state=/var/lib/posthouse-watch
 now=$(date +%s)
+
+# Until a new server's first deploy there is no server to watch, and no
+# heartbeats table: a new server would otherwise alert as soon as it's built.
+if [[ ! -e '{{ monitoring_server_binary }}' ]]; then
+  echo "No build deployed yet: nothing to watch."
+  exit 0
+fi
 
 dsn=$(tr -d '[:space:]' </etc/posthouse/secrets/{{ monitoring_sentry_dsn_secret }})
 dsn_shape='^(https?)://([A-Za-z0-9]+)@([A-Za-z0-9.:-]+)/([0-9]+)$'
@@ -38,14 +46,18 @@ as_postgres() {
   setpriv --reuid=postgres --regid=postgres --init-groups -- "$@"
 }
 
-# One line a message, whatever its state.
-queued=$(postqueue -j 2>/dev/null | wc -l)
-if (( queued > {{ monitoring_queue_limit }} )); then
+# A limit that can't be read is broken: an unreadable queue isn't an empty one.
+# postqueue -j prints one line a message, whatever its state.
+if ! queue=$(postqueue -j 2>/dev/null); then
+  fail queue "mail queue: can't read it"
+elif queued=$(grep -c . <<<"$queue"); (( queued > {{ monitoring_queue_limit }} )); then
   fail queue "mail queue: $queued messages (limit {{ monitoring_queue_limit }})"
 fi
 
-used=$(df --output=pcent / | tail -n 1 | tr -dc '0-9')
-if (( used > {{ monitoring_disk_limit }} )); then
+used=$(df --output=pcent / 2>/dev/null | tail -n 1 | tr -dc '0-9')
+if [[ -z $used ]]; then
+  fail disk "disk: can't read it"
+elif (( used > {{ monitoring_disk_limit }} )); then
   fail disk "disk: ${used}% full (limit {{ monitoring_disk_limit }}%)"
 fi
 
@@ -58,20 +70,21 @@ elif (( now - last_full > {{ monitoring_backup_hours_limit }} * 3600 )); then
   fail backup "last full backup: $(( (now - last_full) / 3600 )) hours old (limit {{ monitoring_backup_hours_limit }})"
 fi
 
-# The server's heartbeats write to Postgres every minute, and archive_timeout
-# copies the change log at least that often, so a quiet server doesn't trip it.
-archived=$(as_postgres psql -XAtqc \
-  "SELECT coalesce(extract(epoch FROM now() - last_archived_time)::bigint, -1) FROM pg_stat_archiver" 2>/dev/null)
-if [[ -z $archived ]]; then
-  fail change-log "change log: can't read Postgres"
-elif (( archived < 0 )); then
-  fail change-log "change log: never copied"
-elif (( archived > {{ monitoring_change_log_minutes_limit }} * 60 )); then
-  fail change-log "change log: copy $(( archived / 60 )) minutes behind (limit {{ monitoring_change_log_minutes_limit }})"
+# How far behind the change log's copy is: the age of the oldest finished
+# segment still waiting to be copied, 0 when none waits. Not the time of the
+# last copy, which an old segment's late copy would make look fresh.
+behind=$(as_postgres psql -XAtqc \
+  "SELECT coalesce(extract(epoch FROM now() - min(modification))::bigint, 0)
+   FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready'" 2>/dev/null)
+if [[ -z $behind ]]; then
+  fail postgres "Postgres: can't read the change log's copy"
+elif (( behind > {{ monitoring_change_log_minutes_limit }} * 60 )); then
+  fail change-log "change log: copy $(( behind / 60 )) minutes behind (limit {{ monitoring_change_log_minutes_limit }})"
 fi
 {% endif %}
 
 # Each job worker beats every minute between jobs, and the clean-up each run.
+# The script only reads this table and Postgres's own views (ADR 0002).
 declare -A beat_limit=([job-queue]={{ monitoring_job_queue_minutes_limit }} [clean-up]={{ monitoring_clean_up_minutes_limit }})
 if beats=$(as_postgres psql -XAtq -F ' ' -d {{ database_name }} -c \
   "SELECT name, extract(epoch FROM now() - beat_at)::bigint FROM heartbeats" 2>/dev/null); then
@@ -89,7 +102,7 @@ if beats=$(as_postgres psql -XAtq -F ' ' -d {{ database_name }} -c \
     fi
   done
 else
-  fail job-queue "heartbeats: can't read Postgres"
+  fail postgres "Postgres: can't read the heartbeats"
 fi
 
 failed=$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}' | xargs)
@@ -104,6 +117,15 @@ if [[ -n ${stopped[*]-} ]]; then
   fail stopped-units "units not running: ${stopped[*]}"
 fi
 
+# Posts DATA, of TYPE, to Sentry's PATH.
+post() {
+  local path=$1 type=$2 data=$3
+  curl --fail --silent --show-error --max-time 10 --data-binary "$data" \
+    --header "Content-Type: $type" \
+    --header "X-Sentry-Auth: Sentry sentry_version=7, sentry_key=$key, sentry_client=posthouse-watch/1" \
+    "$api/$path" >/dev/null
+}
+
 # Sends Sentry one event, at LEVEL, with one fingerprint per limit, so each
 # limit is one issue.
 send() {
@@ -115,24 +137,21 @@ send() {
       logger: "posthouse-watch", environment: $environment,
       message: {formatted: $text}, fingerprint: ["watch-" + $limit],
       tags: {limit: $limit}}')
-  printf '{"event_id":"%s"}\n{"type":"event"}\n%s\n' "$id" "$event" |
-    curl --fail --silent --show-error --max-time 10 --data-binary @- \
-      --header 'Content-Type: application/x-sentry-envelope' \
-      --header "X-Sentry-Auth: Sentry sentry_version=7, sentry_key=$key, sentry_client=posthouse-watch/1" \
-      "$api/envelope/" >/dev/null
+  post envelope/ application/x-sentry-envelope \
+    "$(printf '{"event_id":"%s"}\n{"type":"event"}\n%s\n' "$id" "$event")"
 }
 
 # Tells Sentry when LIMIT is first broken, then once a day while it stays so.
 tell() {
-  local limit=$1 level=$2 text=$3 told=$state/$1
-  if [[ -f $told ]] && (( now - $(<"$told") < 86400 )); then
+  local limit=$1 level=$2 text=$3 told_at=$state/$1
+  if [[ -f $told_at ]] && (( now - $(<"$told_at") < 86400 )); then
     return 0
   fi
-  send "$limit" "$level" "$text" && echo "$now" >"$told"
+  send "$limit" "$level" "$text" && echo "$now" >"$told_at"
 }
 
 status=0
-for limit in queue disk backup change-log job-queue clean-up failed-units stopped-units; do
+for limit in queue disk backup change-log postgres job-queue clean-up failed-units stopped-units; do
   if [[ -n ${why[$limit]-} ]]; then
     tell "$limit" error "${why[$limit]}" || status=1
   else
@@ -147,14 +166,16 @@ else
   rm -f "$state/reboot"
 fi
 
-if [[ -z ${broken[*]-} ]]; then
-  checkin=$(jq -nc '{status: "ok", monitor_config: {
+# A throwaway server sends only events (monitoring_check_ins), so once it's
+# deleted, the monitor doesn't miss its check-ins.
+if [[ $check_ins == true && -z ${broken[*]-} ]]; then
+  # The environment goes in the body as well as the query.
+  checkin=$(jq -nc --arg environment "$environment" '{status: "ok",
+    environment: $environment, monitor_config: {
     schedule: {type: "crontab", value: "*/5 * * * *"}, timezone: "UTC",
     checkin_margin: 1, max_runtime: 1, failure_issue_threshold: 1}}')
-  curl --fail --silent --show-error --max-time 10 --data "$checkin" \
-    --header 'Content-Type: application/json' \
-    "$api/cron/$monitor/$key/?environment=$(jq -rn --arg e "$environment" '$e | @uri')" >/dev/null ||
-    status=1
+  post "cron/$monitor/$key/?environment=$(jq -rn --arg e "$environment" '$e | @uri')" \
+    application/json "$checkin" || status=1
 fi
 
 exit "$status"

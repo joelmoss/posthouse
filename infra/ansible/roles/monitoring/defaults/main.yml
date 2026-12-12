@@ -23,6 +23,14 @@ monitoring_units:
 # The backup and change-log limits apply only where backups are on.
 monitoring_backups: "{{ database_backup | default(false) }}"
 
+# Until the server's first deploy puts its build here, the script does
+# nothing.
+monitoring_server_binary: "{{ posthouse_server_binary }}"
+
+# Whether it checks in. A throwaway server sets this false, and sends only
+# events: once it's deleted, the monitor doesn't miss its check-ins.
+monitoring_check_ins: true
+
 # Sentry's DSN, in the posthouse-server project, which the server uses too.
 monitoring_sentry_dsn_secret: sentry-dsn
 # The cron monitor's name, and this server's environment in it: a throwaway's

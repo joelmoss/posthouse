@@ -116,6 +116,10 @@ GCLOUD
     echo "Rspamd's old log files are still there." >&2
     exit 1
   fi
+  echo "The monitoring role refuses to run without Sentry's DSN:"
+  expect_failure "the monitoring role won't set up a server it can't watch" \
+    converge --start-at-task "monitoring : Read Sentry's DSN" \
+    --extra-vars monitoring_sentry_dsn_secret=sentry-dsn
   deploys
   echo "The watch script, against a stand-in for Sentry:"
   with_ansible ansible-playbook -i test/inventory.yml test/verify-monitoring.yml

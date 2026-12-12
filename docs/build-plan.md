@@ -553,10 +553,18 @@ anywhere, because it has no public mail IPs.
       and a margin;
     - a systemd unit has failed, or one that must run isn't running:
       Postfix, Rspamd, Unbound, Caddy, the server, Postgres, the certificate
-      copy and the backup timer. A stopped Rspamd or Unbound makes Postfix
+      copy and, where backups are on, the backup timer. A stopped Rspamd or Unbound makes Postfix
       turn mail away with a temporary error, which neither the queue nor
       the port 25 check would notice. A deploy that lands on a run skips
       one check-in, which is rare enough to accept.
+
+    A limit it can't read counts as broken; an unreadable Postgres is a limit
+    of its own. The change log's copy is as far behind as its oldest segment
+    still waiting. The script reads the `heartbeats` table and Postgres's own
+    views directly, and writes nothing: ADR 0002 allows that one exception.
+    Before the server's first deploy it does nothing. A throwaway server
+    turns check-ins off (`monitoring_check_ins`) and sends only events, so a
+    deleted one leaves the monitor nothing to miss.
 
     It then also sends Sentry an error naming the limit, its value and its
     threshold, such as "disk 86% full (limit 80%)", with one fingerprint per

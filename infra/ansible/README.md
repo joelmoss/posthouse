@@ -214,13 +214,17 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      hours old and the change log's copy under 15 minutes behind, where
      backups are on; the job queue's heartbeat under 7 minutes old and the
      clean-up's under 2 hours; no failed unit, and Postfix, Rspamd, Unbound,
-     Caddy, the server, Postgres, the certificate copy and the backup timer
-     all running.
+     Caddy, the server, Postgres, the certificate copy and, where backups
+     are on, the backup timer all running. A limit it can't read, Postgres
+     included, counts as broken.
    - When a limit is broken, it skips the check-in and sends Sentry an error
      naming the limit, its value and its threshold, one Sentry issue per
      limit: when it starts, then once a day while it lasts. A pending reboot
      is a warning, once a day. Nothing it sends holds an address, an IP or
      anything from a message.
+   - It does nothing until the server's first deploy. A throwaway server
+     sets `monitoring_check_ins: false` in its inventory entry, and then
+     sends only events, so a deleted one leaves the monitor nothing to miss.
    - Sentry's DSN is the `sentry-dsn` secret, the server's own, which the
      script reads as root from its root-only file. The role refuses to run
      without it, so no server runs unwatched. Sentry's uptime monitor, its
