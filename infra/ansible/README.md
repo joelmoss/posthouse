@@ -219,7 +219,8 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      included, counts as broken.
    - When a limit is broken, it skips the check-in and sends Sentry an error
      naming the limit, its value and its threshold, one Sentry issue per
-     limit: when it starts, then once a day while it lasts. A pending reboot
+     limit, and per unit for the unit limits: when it starts, then once a
+     day while it lasts. A pending reboot
      is a warning, once a day. Nothing it sends holds an address, an IP or
      anything from a message.
    - It does nothing until the server's first deploy. A throwaway server

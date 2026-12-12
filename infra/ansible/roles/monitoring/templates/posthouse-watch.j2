@@ -105,29 +105,25 @@ else
   fail postgres "Postgres: can't read the heartbeats"
 fi
 
-failed=$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}' | xargs)
-if [[ -n $failed ]]; then
-  fail failed-units "failed units: $failed"
-fi
-stopped=()
-for unit in {{ (monitoring_units + (['posthouse-backup.timer'] if monitoring_backups | bool else [])) | join(' ') }}; do
-  systemctl is-active --quiet "$unit" || stopped+=("$unit")
+# Each unit is a limit of its own, LIMIT:UNIT, so a second unit stopping while
+# the first's Sentry issue is still open is a new issue, and a new email.
+for unit in $(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}'); do
+  fail "failed-units:$unit" "unit failed: $unit"
 done
-if [[ -n ${stopped[*]-} ]]; then
-  fail stopped-units "units not running: ${stopped[*]}"
-fi
+for unit in {{ (monitoring_units + (['posthouse-backup.timer'] if monitoring_backups | bool else [])) | join(' ') }}; do
+  systemctl is-active --quiet "$unit" || fail "stopped-units:$unit" "unit not running: $unit"
+done
 
-# Posts DATA, of TYPE, to Sentry's PATH.
+# Posts DATA, of TYPE, to Sentry's PATH, with any further curl arguments.
 post() {
   local path=$1 type=$2 data=$3
+  shift 3
   curl --fail --silent --show-error --max-time 10 --data-binary "$data" \
-    --header "Content-Type: $type" \
-    --header "X-Sentry-Auth: Sentry sentry_version=7, sentry_key=$key, sentry_client=posthouse-watch/1" \
-    "$api/$path" >/dev/null
+    --header "Content-Type: $type" "$@" "$api/$path" >/dev/null
 }
 
 # Sends Sentry one event, at LEVEL, with one fingerprint per limit, so each
-# limit is one issue.
+# limit is one issue. A unit's limit is tagged with its kind and its unit.
 send() {
   local limit=$1 level=$2 text=$3 id event
   id=$(tr -d - </proc/sys/kernel/random/uuid)
@@ -136,9 +132,11 @@ send() {
     '{event_id: $id, timestamp: $now, level: $level, platform: "other",
       logger: "posthouse-watch", environment: $environment,
       message: {formatted: $text}, fingerprint: ["watch-" + $limit],
-      tags: {limit: $limit}}')
+      tags: ({limit: ($limit | split(":")[0])}
+        + if ($limit | contains(":")) then {unit: ($limit | split(":")[1])} else {} end)}')
   post envelope/ application/x-sentry-envelope \
-    "$(printf '{"event_id":"%s"}\n{"type":"event"}\n%s\n' "$id" "$event")"
+    "$(printf '{"event_id":"%s"}\n{"type":"event"}\n%s\n' "$id" "$event")" \
+    --header "X-Sentry-Auth: Sentry sentry_version=7, sentry_key=$key, sentry_client=posthouse-watch/1"
 }
 
 # Tells Sentry when LIMIT is first broken, then once a day while it stays so.
@@ -151,12 +149,13 @@ tell() {
 }
 
 status=0
-for limit in queue disk backup change-log postgres job-queue clean-up failed-units stopped-units; do
-  if [[ -n ${why[$limit]-} ]]; then
-    tell "$limit" error "${why[$limit]}" || status=1
-  else
-    rm -f "$state/$limit"
-  fi
+for limit in ${broken[@]+"${broken[@]}"}; do
+  tell "$limit" error "${why[$limit]}" || status=1
+done
+# A limit that holds again is forgotten, so its next break is told at once.
+for told_at in "$state"/*; do
+  limit=${told_at##*/}
+  [[ -e $told_at && $limit != reboot && -z ${why[$limit]-} ]] && rm -f "$told_at"
 done
 
 if [[ -e /run/reboot-required ]]; then
@@ -169,7 +168,9 @@ fi
 # A throwaway server sends only events (monitoring_check_ins), so once it's
 # deleted, the monitor doesn't miss its check-ins.
 if [[ $check_ins == true && -z ${broken[*]-} ]]; then
-  # The environment goes in the body as well as the query.
+  # The environment goes in the body as well as the query. The key is in the
+  # address, and only there: Sentry refuses a check-in that also carries
+  # X-Sentry-Auth.
   checkin=$(jq -nc --arg environment "$environment" '{status: "ok",
     environment: $environment, monitor_config: {
     schedule: {type: "crontab", value: "*/5 * * * *"}, timezone: "UTC",

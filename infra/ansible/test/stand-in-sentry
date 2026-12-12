@@ -12,6 +12,14 @@ LOG = "/var/tmp/stand-in-sentry.log"
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        # As Sentry does: an event needs the key in X-Sentry-Auth, and a
+        # check-in, whose address holds the key, is refused with it there too
+        # ("multiple authorization payloads detected").
+        has_auth = "X-Sentry-Auth" in self.headers
+        if has_auth != ("/envelope/" in self.path):
+            self.send_response(401)
+            self.end_headers()
+            return
         if "/envelope/" in self.path:
             body = body.strip().splitlines()[-1]
         with open(LOG, "a") as log:

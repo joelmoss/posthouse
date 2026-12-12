@@ -152,14 +152,14 @@
           mend: /usr/local/bin/freshen-heartbeats
         # A unit file, not systemd-run: a transient unit is unloaded once it
         # exits, so it never shows as failed.
-        - limit: failed-units
+        - limit: failed-units:watch-test-failure.service
           break: >-
             printf '[Service]\nType=oneshot\nExecStart=/bin/false\n'
             >/etc/systemd/system/watch-test-failure.service &&
             systemctl daemon-reload &&
             { systemctl start watch-test-failure || true; }
           mend: systemctl reset-failed watch-test-failure
-        - limit: stopped-units
+        - limit: stopped-units:rspamd.service
           break: systemctl stop rspamd
           mend: systemctl start rspamd
         - limit: reboot
@@ -170,6 +170,44 @@
       loop_control:
         loop_var: watch_case
         label: "{{ watch_case.limit }}"
+
+    # The case Sentry showed on a throwaway: one unit's issue still open when
+    # another stops. The second unit must be told of on its own.
+    - name: Stop Rspamd, run the script, then stop Caddy and run it again  # noqa: command-instead-of-module
+      ansible.builtin.shell: |
+        /usr/local/bin/freshen-heartbeats
+        systemctl stop rspamd
+        /usr/local/bin/run-watch >/dev/null
+        systemctl stop caddy
+        /usr/local/bin/run-watch
+        systemctl start rspamd caddy
+      register: verify_watch_second_unit
+      changed_when: true
+
+    - name: The second unit is its own Sentry issue
+      ansible.builtin.assert:
+        that:
+          - verify_watch_second_unit_events | length == 1
+          - verify_watch_second_unit_events[0].fingerprint == ['watch-stopped-units:caddy.service']
+          - verify_watch_second_unit_events[0].tags.limit == 'stopped-units'
+          - verify_watch_second_unit_events[0].tags.unit == 'caddy.service'
+        fail_msg: "{{ verify_watch_second_unit.stdout_lines }}"
+      vars:
+        verify_watch_second_unit_events: >-
+          {{ verify_watch_second_unit.stdout_lines | map('from_json')
+             | selectattr('path', 'search', '/envelope/') | map(attribute='body') | list }}
+
+    - name: Run it once all is mended, so the next checks start clean
+      ansible.builtin.command: /usr/local/bin/run-watch
+      register: verify_watch_clean
+      changed_when: false
+
+    - name: It checks in, and says nothing else
+      ansible.builtin.assert:
+        that:
+          - verify_watch_clean.stdout_lines | length == 1
+          - verify_watch_clean.stdout_lines[0] is search('/cron/')
+        fail_msg: "{{ verify_watch_clean.stdout_lines }}"
 
     - name: Run it with check-ins off, as on a throwaway server  # noqa: command-instead-of-module
       ansible.builtin.shell: |
