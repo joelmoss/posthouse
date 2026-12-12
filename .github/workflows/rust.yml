@@ -45,7 +45,11 @@ jobs:
       - run: cargo run --package posthouse-server --locked -- migrate
       - uses: taiki-e/install-action@v2
         with:
-          tool: sqlx-cli@0.9.1
+          tool: sqlx-cli@0.9.1,cargo-nextest@0.9.152
       # The committed .sqlx/ query data must match the queries and migrations.
       - run: cargo sqlx prepare --workspace --check
-      - run: cargo test --workspace --locked
+      # nextest runs every test binary's tests side by side, where cargo test
+      # runs the binaries one after another. Each #[sqlx::test] gets its own
+      # database, so they don't collide. nextest skips doctests, and the
+      # workspace has none: add `cargo test --doc` here if that changes.
+      - run: cargo nextest run --workspace --locked
