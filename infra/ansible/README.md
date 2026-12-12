@@ -127,10 +127,10 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      change to the file restarts the server if it's running.
    - The website's name is `posthouse_site_name`, with no default:
      `posthouse.email` on the real server only, and a throwaway server's
-     own host name, such as `test4.posthousemail.net`, whose A and AAAA
-     records are added by hand in Cloudflare before its run. `bin/dns`
-     leaves names starting `test` in that zone alone, so a throwaway's
-     name must start with it. The mail
+     own host name, such as `t7.test.posthousemail.net`, whose A and AAAA
+     records are added by hand in Cloudflare before its run and removed
+     after it. `bin/dns` leaves names under `test.posthousemail.net`
+     alone, so a throwaway's name must be one of them. The mail
      bucket's key is named by `posthouse_mail_key_id_secret` and
      `posthouse_mail_key_secret_secret`, also with no default. The role
      refuses `posthouse.email` and the real bucket's key
