@@ -3,8 +3,8 @@
 //
 // The file owns both zones: an apply removes any record that isn't here,
 // except under *.dkim.posthousemail.net, where the server publishes
-// customers' DKIM keys, and throwaway servers' names, test*.posthousemail.net,
-// which are added by hand. Every record is unproxied: Cloudflare serves it as
+// customers' DKIM keys, and *.test.posthousemail.net, throwaway servers'
+// names, which are added by hand. Every record is unproxied: Cloudflare serves it as
 // it is, not through its proxy, which is its default.
 //
 // The server's addresses aren't in this repository. bin/dns passes the path
@@ -54,7 +54,8 @@ D("posthousemail.net", REG_NONE, DnsProvider(DSP_CLOUDFLARE),
   TXT("_dmarc", "v=DMARC1; p=reject"),
   // The server's DKIM keys for customers: SELECTOR.DOMAIN-ID.dkim.
   IGNORE("**.dkim"),
-  // Throwaway servers' names, such as test4, added by hand for a run
-  // (infra/ansible/README.md).
-  IGNORE("test*")
+  // Throwaway servers' names, such as t7.test, added by hand for a run and
+  // removed after it (infra/ansible/README.md). Any left behind still show
+  // in every preview, as records kept because of IGNORE.
+  IGNORE("*.test")
 );

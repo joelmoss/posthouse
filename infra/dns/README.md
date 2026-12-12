@@ -8,7 +8,9 @@ Every DNS record for `posthouse.email` and `posthousemail.net` is in
 - **The file owns both zones.** An apply removes any record that isn't in
   it, except under `*.dkim.posthousemail.net`, where the server publishes
   customers' DKIM keys, and throwaway servers' names,
-  `test*.posthousemail.net`, which are added by hand for a run. Any other
+  `*.test.posthousemail.net`, which are added by hand for a run and
+  removed after it. A preview still lists those it keeps, so one left
+  behind is seen. Any other
   record added by hand in Cloudflare shows up in the preview, to be deleted.
 - **Every record is unproxied**: Cloudflare serves it as it is, not through
   its proxy, which is its default.
