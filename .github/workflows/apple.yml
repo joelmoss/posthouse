@@ -46,31 +46,45 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
+      # The engine's XCFramework and its Swift bindings, from bin/build-bridge.
+      # The key covers everything the bridge is built from, so a change to
+      # only the Mac app reuses them and skips the Rust build.
+      - id: bridge
+        uses: actions/cache@v6
+        with:
+          path: |
+            apple/Shared/PosthouseEngine.xcframework
+            apple/Shared/Sources/PosthouseEngine
+          key: bridge-${{ runner.os }}-${{ hashFiles('crates/engine/**', 'crates/protocol/**', 'crates/mime/**', 'crates/bridge/**', 'bin/build-bridge', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
       # rustup installs the toolchain pinned in rust-toolchain.toml.
-      - run: rustup toolchain install
-      - run: rustup target add aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - if: steps.bridge.outputs.cache-hit != 'true'
+        run: rustup toolchain install
+      - if: steps.bridge.outputs.cache-hit != 'true'
+        run: rustup target add aarch64-apple-darwin
+      - if: steps.bridge.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
       # The app links the package, which links the engine's XCFramework, so
       # it is built first.
-      - run: bin/build-bridge
-      - run: swift test
-        working-directory: apple/Shared
-      - run: brew install xcodegen
-      - run: xcodegen
+      - if: steps.bridge.outputs.cache-hit != 'true'
+        run: bin/build-bridge
+      # xcodegen's release, pinned by its checksum. Quicker than Homebrew.
+      - run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" \
+            | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen"
         working-directory: apple
+      # One xcodebuild run builds the app, then runs the scheme's tests: the
+      # Shared package's and the Mac app's views'. The package is compiled
+      # once for all three. The Mac tests are a bundle with no host app, so
+      # nothing is signed or launched. Their row snapshots skip themselves
+      # here: they were recorded on a newer macOS, and run with
+      # bin/test-mac-vm.
       - run: >-
-          xcodebuild build
+          xcodebuild build test
           -project Posthouse.xcodeproj -scheme Posthouse
-          -destination 'platform=macOS'
-          CODE_SIGNING_ALLOWED=NO
-        working-directory: apple
-      # The Mac app's view tests: a bundle with no host app, so nothing is
-      # signed or launched. The row snapshots skip themselves here: they
-      # were recorded on a newer macOS, and run with bin/test-mac-vm.
-      - run: >-
-          xcodebuild test
-          -project Posthouse.xcodeproj -scheme Posthouse
-          -only-testing:PosthouseMacTests
           -destination 'platform=macOS'
           CODE_SIGNING_ALLOWED=NO
         working-directory: apple
