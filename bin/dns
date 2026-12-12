@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Applies infra/dns/dnsconfig.js, every record for posthouse.email and
+# posthousemail.net, to Cloudflare with DNSControl, from this Mac
+# (infra/dns/README.md).
+#
+#   bin/dns          show what would change, changing nothing
+#   bin/dns --apply  show what would change, ask, then change it
+#
+# Needs Homebrew's DNSControl (brew install dnscontrol), at least the version
+# in infra/dns/dnscontrol-version. The server's addresses come from
+# dns/addresses.json in the private posthouse-ops repository, looked for
+# beside this one; set POSTHOUSE_OPS to use another checkout. The token,
+# cloudflare-dns-token, is read from Google Secret Manager with your own
+# gcloud sign-in.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+ops="${POSTHOUSE_OPS:-$root/../posthouse-ops}"
+
+apply=false
+case "${1:-}" in
+  "") ;;
+  --apply) apply=true ;;
+  *)
+    echo "Usage: bin/dns [--apply]" >&2
+    exit 64
+    ;;
+esac
+
+if ! command -v dnscontrol >/dev/null; then
+  echo "DNSControl isn't installed: brew install dnscontrol" >&2
+  exit 1
+fi
+wanted="$(tr -d '[:space:]' <"$root/infra/dns/dnscontrol-version")"
+have="$(dnscontrol version | head -n 1 | tr -d '[:space:]v')"
+if [[ "$(printf '%s\n%s\n' "$wanted" "$have" | sort -V | head -n 1)" != "$wanted" ]]; then
+  echo "DNSControl $have is older than $wanted: brew upgrade dnscontrol" >&2
+  exit 1
+fi
+
+addresses="$ops/dns/addresses.json"
+settings="$ops/inventory/group_vars/posthouse.yml"
+if [[ ! -f "$addresses" || ! -f "$settings" ]]; then
+  echo "No $addresses or $settings. Clone posthouse-ops beside this repository, or set POSTHOUSE_OPS." >&2
+  exit 1
+fi
+addresses="$(cd "$(dirname "$addresses")" && pwd)/addresses.json"
+project="$(sed -n 's/^posthouse_secrets_project: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$settings")"
+if [[ -z "$project" ]]; then
+  echo "No posthouse_secrets_project in $settings." >&2
+  exit 1
+fi
+
+# On a line of its own, so a failed read stops the script here.
+token="$(gcloud secrets versions access latest --secret=cloudflare-dns-token --project="$project")"
+
+# DNSControl reads the token from the environment, so the credentials file
+# holds no secret.
+creds="$(mktemp)"
+trap 'rm -f "$creds"' EXIT
+cat >"$creds" <<'EOF'
+{
+  "none": { "TYPE": "NONE" },
+  "cloudflare": { "TYPE": "CLOUDFLAREAPI", "apitoken": "$CLOUDFLARE_DNS_TOKEN" }
+}
+EOF
+
+# DNSControl reads files only from the config's folder and the working
+# directory, so it runs from the addresses file's. --no-populate: both zones
+# already exist, so never create one.
+dnscontrol_run() {
+  (cd "$(dirname "$addresses")" && CLOUDFLARE_DNS_TOKEN="$token" dnscontrol "$1" \
+    --config "$root/infra/dns/dnsconfig.js" \
+    --creds "$creds" \
+    --variable "addresses=$addresses" \
+    --no-populate)
+}
+
+dnscontrol_run preview
+if [[ "$apply" == true ]]; then
+  read -r -p "Apply these changes? [y/N] " answer
+  if [[ "$answer" == [yY] ]]; then
+    dnscontrol_run push
+  else
+    echo "Nothing changed."
+  fi
+fi

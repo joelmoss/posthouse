@@ -1,0 +1,42 @@
+name: DNS
+
+# Only when the DNS records change.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/dns/**"
+      - "bin/dns"
+      - ".github/workflows/dns.yml"
+  pull_request:
+    paths:
+      - "infra/dns/**"
+      - "bin/dns"
+      - ".github/workflows/dns.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # dnscontrol check, with the test addresses. It has no token, so it can't
+  # see the live zones: drift shows in bin/dns's preview.
+  check:
+    runs-on: ubuntu-latest
+    env:
+      # The SHA-256 of dnscontrol_VERSION_linux_amd64.tar.gz, from the
+      # release's checksums.txt, for the version in
+      # infra/dns/dnscontrol-version. Change both together.
+      DNSCONTROL_SHA256: 157d7fa5e640cd70e6f75385e6af55cecdddacbc73b7b4afb38f8334b7a138fa
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install DNSControl
+        run: |
+          version="$(tr -d '[:space:]' < infra/dns/dnscontrol-version)"
+          archive="dnscontrol_${version}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/StackExchange/dnscontrol/releases/download/v${version}/${archive}"
+          echo "${DNSCONTROL_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/dnscontrol"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/dnscontrol" dnscontrol
+          echo "$RUNNER_TEMP/dnscontrol" >> "$GITHUB_PATH"
+      - run: dnscontrol check --config infra/dns/dnsconfig.js --variable addresses=infra/dns/test-addresses.json
