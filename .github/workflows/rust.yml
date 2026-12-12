@@ -52,4 +52,4 @@ jobs:
       # runs the binaries one after another. Each #[sqlx::test] gets its own
       # database, so they don't collide. nextest skips doctests, and the
       # workspace has none: add `cargo test --doc` here if that changes.
-      - run: cargo nextest run --workspace --locked
+      - run: cargo nextest run --workspace --locked --test-threads 12
