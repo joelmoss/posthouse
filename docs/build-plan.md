@@ -569,7 +569,9 @@ anywhere, because it has no public mail IPs.
     It then also sends Sentry an error naming the limit, its value and its
     threshold, such as "disk 86% full (limit 80%)", with one fingerprint per
     limit, so each limit is one issue: when it starts failing, then once a
-    day while it still does. It sends nothing when a limit clears; Joel
+    day while it still does. Each unit is a limit of its own, so a second
+    unit stopping while the first's issue is still open is a new issue, and
+    a new email. It sends nothing when a limit clears; Joel
     resolves the issue. The monitoring role refuses to run without Sentry's
     DSN, so no server runs unwatched.
   - **Alerts.** Email, to a personal mailbox outside Posthouse, for a new
