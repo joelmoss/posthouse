@@ -14,6 +14,13 @@ Every DNS record for `posthouse.email` and `posthousemail.net` is in
   record added by hand in Cloudflare shows up in the preview, to be deleted.
 - **Every record is unproxied**: Cloudflare serves it as it is, not through
   its proxy, which is its default.
+- **CAA allows only Let's Encrypt, which Caddy uses.** But while a zone has
+  Cloudflare's Universal SSL on, Cloudflare adds CAA entries for its own
+  certificate authorities to every answer, and DNSControl can't see or
+  remove them. Universal SSL is off for `posthousemail.net`, which is for
+  mail and never proxied, so its answer holds only Let's Encrypt. It stays
+  on for `posthouse.email`, so its website could be proxied later, and its
+  answer lists Cloudflare's authorities too.
 - **The server's IP addresses aren't in this repository.** `dnsconfig.js`
   reads them from a JSON file, `{"ipv4": "...", "ipv6": "..."}`, whose path
   `bin/dns` passes in: `dns/addresses.json` in `posthouse-ops`.

@@ -502,7 +502,10 @@ anywhere, because it has no public mail IPs.
   - **What's in it for M1.** `posthouse.email`'s A and AAAA, for the
     website; `mx1` and `mx2` (the same server, until a second MX host)
     and `_spf.posthousemail.net`, which customers' SPF includes; CAA on
-    both zones allowing only Let's Encrypt; and, since `posthousemail.net`
+    both zones allowing only Let's Encrypt (Cloudflare's Universal SSL,
+    on for `posthouse.email` so its website could be proxied later, adds
+    Cloudflare's own authorities to that zone's answer; it's off for
+    `posthousemail.net`); and, since `posthousemail.net`
     sends no mail of its own, SPF `-all` and DMARC `p=reject` at its apex.
     Addresses live for 5 minutes, so a move to a new server is quick, and
     the rest for an hour. No `www` yet. `posthouse.email`'s own mail
