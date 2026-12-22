@@ -1,9 +1,36 @@
 # Reading the job queue
 
 The job queue holds the work the server does in the background, such as
-checking a Domain's records (build plan, step 6). Until the admin pages
-arrive in M2, it is read with SQL on the server. The table is made in
-`migrations/0005_jobs.sql`, and the code is in `crates/server/src/jobs.rs`.
+checking a Domain's records (build plan, step 6). It is read on the admin
+pages. The table is made in `migrations/0005_jobs.sql`, and the code is in
+`crates/server/src/jobs.rs`.
+
+## The admin page
+
+Open `https://<the server's tailnet name>:8443/jobs`, as for
+[the audit trail](audit-trail.md#the-admin-page). It lists the jobs that are:
+
+- **Dead:** failed too often, and never run again by themselves.
+- **Failing:** failed at least once, and due to be tried again.
+- **Waiting:** not failed yet. One more than a minute late is marked
+  "Overdue", which means the workers are busy, stuck or not running.
+
+Each job has a page with its payload and last error. A job being run right now
+is still listed as waiting or failing.
+
+To give a dead job another go, first fix what made it fail, then give a reason
+on its page and press "Run again". It is due at once, with all its tries
+again. The audit trail records who did it and why. If a pending job with the
+same key exists, the page links to it instead, since that job will do the same
+work: a dead `domain-check`, for example, has already queued a fresh one. Two
+people pressing the button at once run the job once.
+
+A key, payload and last error are shown only for the kinds of job listed in
+`crates/server/src/admin/jobs.rs`, which never read mail. For any other kind
+the page says they aren't shown, since an error can quote what the job was
+reading, such as a mail server's answer that names a recipient. Add a new kind
+to that list only once its key, payload and every error it can give, a panic
+included, are known to hold no subject, content or recipient of a message.
 
 ## How it works
 
@@ -57,20 +84,11 @@ error, and the job dies without it.
 A job being run right now still has its row, locked by the worker running
 it, until that worker's transaction commits.
 
-## Fixing by hand
-
-The jobs table isn't audited, so changing it needs no actor. To give a
-dead job another go, after fixing what made it fail:
-
-```sql
-UPDATE jobs SET dead_at = NULL, attempts = 0, run_at = now()
-WHERE id = '<job id>';
-```
-
-If a pending job with the same key exists already, the update is refused:
-that job will do the same work.
+The jobs table isn't audited, so changing it by hand needs no actor.
 
 ## Queries
+
+For questions the admin page doesn't answer.
 
 ### What is waiting, by kind
 
@@ -80,19 +98,6 @@ FROM jobs
 WHERE dead_at IS NULL
 GROUP BY kind
 ORDER BY kind;
-```
-
-### Jobs that are overdue
-
-A job overdue by more than a few seconds means the workers are busy,
-stuck, or not running.
-
-```sql
-SELECT id, kind, run_at, now() - run_at AS overdue
-FROM jobs
-WHERE dead_at IS NULL AND run_at < now() - interval '1 minute'
-ORDER BY run_at
-LIMIT 50;
 ```
 
 ### Jobs running right now
@@ -107,24 +112,6 @@ FROM jobs
 WHERE dead_at IS NULL
   AND id NOT IN (SELECT id FROM jobs WHERE dead_at IS NULL FOR UPDATE SKIP LOCKED);
 ROLLBACK;
-```
-
-### Jobs that are failing
-
-```sql
-SELECT id, kind, key, attempts, last_error, run_at
-FROM jobs
-WHERE dead_at IS NULL AND attempts > 0
-ORDER BY attempts DESC, run_at;
-```
-
-### Dead jobs
-
-```sql
-SELECT id, kind, key, payload, attempts, last_error, dead_at
-FROM jobs
-WHERE dead_at IS NOT NULL
-ORDER BY dead_at DESC;
 ```
 
 ### What one job changed

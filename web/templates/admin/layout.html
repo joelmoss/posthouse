@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/assets/admin.css">{% endblock %}
+{% block page %} class="wide-page admin-page"{% endblock %}
+{% block nav %}
+{# Each page's own template marks its link as the current one. #}
+<nav class="pages" aria-label="Admin pages">
+  <a href="/audit"{% block on_audit %}{% endblock %}>Audit trail</a>
+  <a href="/jobs"{% block on_jobs %}{% endblock %}>Job queue</a>
+</nav>
+{% endblock %}

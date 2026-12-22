@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\" FROM users WHERE sign_in_address = lower($1)\n           UNION\n           SELECT user_id FROM audit_entries\n           WHERE table_name = 'users' AND user_id IS NOT NULL\n             AND lower($1) IN (before ->> 'sign_in_address', after ->> 'sign_in_address')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c2e3f0d1fb19183f37fcee0720fd43f36458ce101e3863da42269af21adeda39"
+}

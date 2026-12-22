@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\" FROM workspaces WHERE lower(name) = lower($1)\n           UNION\n           SELECT workspace_id FROM audit_entries\n           WHERE table_name = 'workspaces' AND workspace_id IS NOT NULL\n             AND lower($1) IN (lower(before ->> 'name'), lower(after ->> 'name'))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "611fe8787cf978562c3f812f0ef3027cfeebc174a6417a8e0bccecfeaa6fc581"
+}

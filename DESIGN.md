@@ -254,7 +254,7 @@ buttons, badges) is the system sans, so it looks native on every platform.
 ## Layout
 
 One column, centred. The header and panel share a 34rem width (46rem on the
-domain records page, for long DNS values). The page gets 2.5rem above the
+domain records page, for long DNS values, and on the admin pages, for IDs). The page gets 2.5rem above the
 header and 4rem below the panel.
 
 The header holds the lockup on the left and, when signed in, Sign out on the
@@ -344,8 +344,24 @@ Soft and unhurried.
 ### Navigation
 - **Header:** the lockup from `brand/wordmark/lockup.svg`, 32px tall, painted
   in Ink Red (Poppy in dark) and linking home, plus Sign out when
-  signed in. There is no other navigation; a breadcrumb in Faded Sepia leads
+  signed in. The website has no other navigation; a breadcrumb in Faded Sepia leads
   back to "Your Workspace".
+
+- **Admin pages** (`web/templates/admin`, `web/assets/admin.css`), which only
+  Posthouse's staff see: the header holds a row of links, one per page, in
+  Faded Sepia. The current one is Sepia Ink with a 2px underline. The same row
+  inside the panel chooses which jobs to list. It wraps below the lockup on a
+  phone.
+
+### Lists on the admin pages
+- **Item:** an audit entry or a job, laid out as a record card with a plain
+  Deckle Edge border: a title, then label and value rows.
+- **State badges:** "Dead" in Raspberry and "Failing" or "Overdue" in Amber
+  Seal, each on a 12% tint of itself.
+- **Changed values:** the old value in Faded Sepia, then an arrow and the new
+  one in Sepia Ink.
+- **Success notice:** Sepia Ink on an 8% Ledger Green tint, with a 35% Ledger
+  Green border.
 
 ### Record state (signature)
 Each DNS record card shows its state as a small dot and a word: a filled dot
@@ -357,7 +373,7 @@ boxes with a Copy button that briefly says it copied, in Ledger Green.
 
 ### Do:
 - **Do** keep every page to one column, 34rem wide (46rem only for long DNS
-  values).
+  values and the admin pages).
 - **Do** use Blue-Black Ink (Moonlit Ink in dark) for the action on the
   page, Raspberry for errors, and Ink Red only for the logo.
 - **Do** set everything, titles included, in the system sans.

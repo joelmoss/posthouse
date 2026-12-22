@@ -1,0 +1,200 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.id AS \"id!\",\n                  to_char(e.at AT TIME ZONE 'UTC', 'FMDD Mon YYYY, HH24:MI:SS') AS \"at!\",\n                  to_char(e.at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS \"iso!\",\n                  e.actor AS \"actor!\", e.action AS \"action!\", e.table_name, e.row_id,\n                  e.before, e.after, host(e.ip) AS ip, e.user_agent,\n                  e.workspace_id, w.name AS \"workspace?\",\n                  e.user_id, u.sign_in_address AS \"person?\",\n                  a.sign_in_address AS \"acted?\"\n           FROM audit_entries e\n           LEFT JOIN workspaces w ON w.id = e.workspace_id\n           LEFT JOIN users u ON u.id = e.user_id\n           LEFT JOIN users a ON a.id = substring(e.actor FROM '^user:([0-9a-f-]{36}) ')::uuid\n           WHERE ($1::uuid[] IS NULL OR e.workspace_id = ANY($1))\n             AND ($2::uuid[] IS NULL OR e.user_id = ANY($2) OR e.actor LIKE ANY($3::text[]))\n             AND ($4::text IS NULL OR e.table_name = $4)\n             AND ($5::text IS NULL OR e.at >= $5::text::timestamptz)\n             AND ($6::text IS NULL OR e.at < $6::text::timestamptz)\n             AND ($7::uuid IS NULL OR e.id < $7)\n           ORDER BY e.id DESC\n           LIMIT $8",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "at!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "iso!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "actor!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "actor"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "action!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "action"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "table_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "table_name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "row_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "row_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "before",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "before"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "after",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "after"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "ip",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "user_agent",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "user_agent"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "workspace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "workspace?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workspaces",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_entries",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "person?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "sign_in_address"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "acted?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "sign_in_address"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "UuidArray",
+        "TextArray",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      null,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "0f1316a0e724aee37b4393f3e21e7d03872d240db9721693d25469526985001f"
+}

@@ -30,11 +30,12 @@
 //! `POSTHOUSE_MASTER_KEY`, and `POSTHOUSE_CLOUDFLARE_TOKEN` and
 //! `POSTHOUSE_CLOUDFLARE_ZONE_ID` to publish them, which the local stack
 //! replaces with `POSTHOUSE_DKIM_PUBLISH=log`. Stored mail needs the object
-//! storage's `POSTHOUSE_S3_*` settings (see `Settings::from_env`). Logs go to standard error,
-//! filtered by `RUST_LOG` (default `info`), and their warnings and errors,
-//! and any panic, to Sentry when `SENTRY_DSN` is set (`report`). The server
-//! never migrates on its own when it starts: the deploy runs `migrate` first
-//! (docs/adr/0011).
+//! storage's `POSTHOUSE_S3_*` settings (see `Settings::from_env`). The admin
+//! pages are off unless the `POSTHOUSE_ADMIN_*` settings are there (`admin`).
+//! Logs go to standard error, filtered by `RUST_LOG` (default `info`), and
+//! their warnings and errors, and any panic, to Sentry when `SENTRY_DSN` is
+//! set (`report`). The server never migrates on its own when it starts: the
+//! deploy runs `migrate` first (docs/adr/0011).
 
 use posthouse_server::deliver::Edge;
 use posthouse_server::ingest::Ingest;
@@ -45,7 +46,8 @@ use posthouse_server::state::{AppState, Settings};
 use posthouse_server::storage::Storage;
 use posthouse_server::storage::blobs::S3;
 use posthouse_server::{
-    audit, cleanup, db, deliver, history, http, jobs, live, operator, report, sending, socketmap,
+    admin, audit, cleanup, db, deliver, history, http, jobs, live, operator, report, sending,
+    socketmap,
 };
 use std::error::Error;
 use std::io::Write;
@@ -220,6 +222,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let nudges = live::listen(state.db.clone(), state.live.clone(), stopping.clone())
         .await
         .map_err(|error| format!("couldn't listen for nudges: {error}"))?;
+    let admin = admin::start(&state, stopping.clone())
+        .map_err(|error| format!("couldn't serve the admin pages: {error}"))?;
     let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -234,6 +238,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let _ = lookups.await;
     let _ = deliveries.await;
     let _ = nudges.await;
+    if let Some(admin) = admin {
+        let _ = admin.await;
+    }
     Ok(())
 }
 

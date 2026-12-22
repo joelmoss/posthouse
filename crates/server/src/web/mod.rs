@@ -25,7 +25,7 @@ use axum::routing::{get, post};
 use crate::state::AppState;
 
 /// Forms and the passkey script send little.
-const BODY_LIMIT: usize = 16 * 1024;
+pub(crate) const BODY_LIMIT: usize = 16 * 1024;
 
 /// The website's routes.
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -46,18 +46,25 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/sign-in/passkey/finish", post(passkeys::sign_in))
         .route("/assets/passkeys.js", get(passkey_script))
-        .route("/assets/site.css", get(stylesheet))
         .route("/assets/records.js", get(records_script))
-        .route("/favicon.ico", get(favicon_ico))
-        .route("/assets/favicon.svg", get(favicon_svg))
-        .route("/apple-touch-icon.png", get(touch_icon))
-        .route("/assets/lockup.svg", get(lockup))
         .route(
             "/.well-known/apple-app-site-association",
             get(apple_app_site_association),
         )
+        .merge(look())
         .layer(middleware::from_fn_with_state(state, same_origin))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+}
+
+/// The stylesheet, icons and word mark every page uses, the admin pages'
+/// too.
+pub(crate) fn look() -> Router<AppState> {
+    Router::new()
+        .route("/assets/site.css", get(stylesheet))
+        .route("/favicon.ico", get(favicon_ico))
+        .route("/assets/favicon.svg", get(favicon_svg))
+        .route("/apple-touch-icon.png", get(touch_icon))
+        .route("/assets/lockup.svg", get(lockup))
 }
 
 /// Refuses a post from anywhere but the website's own pages.
@@ -70,7 +77,8 @@ async fn same_origin(State(state): State<AppState>, request: Request, next: Next
     next.run(request).await
 }
 
-fn from_own_page(headers: &HeaderMap, origin: &str) -> bool {
+/// Whether a post came from a page at `origin`, as the browser says.
+pub(crate) fn from_own_page(headers: &HeaderMap, origin: &str) -> bool {
     if let Some(sender) = headers.get(ORIGIN) {
         return sender.as_bytes() == origin.as_bytes();
     }
@@ -174,7 +182,7 @@ struct AddPasskeyPage {
 }
 
 /// Renders a page, or a plain error if the template can't be rendered.
-fn render(page: &impl Template) -> Response {
+pub(crate) fn render(page: &impl Template) -> Response {
     match page.render() {
         Ok(html) => Html(html).into_response(),
         Err(error) => PageError::internal(error).into_response(),

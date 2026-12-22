@@ -2,9 +2,35 @@
 
 The audit trail records who created, changed or removed a Workspace's people
 and setup, every sign-in and sign-out (build plan, step 5), and what an operator
-did to a Delivery or a job. Until the
-admin pages arrive in M2, it is read with SQL on the server. The table is
-made in `migrations/0004_audit.sql`.
+did to a Delivery or a job. It is read on the admin pages. The table is made in
+`migrations/0004_audit.sql`.
+
+## The admin page
+
+Open `https://<the server's tailnet name>:8443/audit` from a device signed in
+to Tailscale as someone allowed in
+([ADR 0028](adr/0028-admin-pages-behind-tailscale-serve.md)). With `bin/dev
+serve` running, `bin/dev admin` serves the same pages at
+http://localhost:8091.
+
+Entries are newest first, 50 to a page, and all times are in UTC. Every filter
+is optional, and an entry must pass all of them:
+
+| Filter | What it finds |
+| --- | --- |
+| Workspace | Entries about the Workspace with this name or ID. |
+| Person | Entries about the User with this sign-in address or ID, and those they made. |
+| Table | Entries about rows of one table. A failed sign-in is about none. |
+| From, Until | Entries from the first time, up to but not including the second. |
+
+A Workspace or User since deleted is still found, by the name or address the
+trail holds.
+
+The trail never covers mail, and the page makes sure of it. It shows the
+values of the columns listed in `crates/server/src/admin/audit.rs`, which were
+checked to hold no subject, content or recipient of a message. Any other
+column, and the row ID of any other table, shows as "not shown". Add a new
+audited table to that list once it has been checked.
 
 ## What an entry holds
 
@@ -44,11 +70,15 @@ The actor is one of:
 | `clean-up` | The hourly clean-up |
 | `migration` | A migration that changes rows |
 | `operator: <reason>` | A fix made by hand, or an [operator command](sending-mail.md#operator-commands) |
+| `operator: <login>: <reason>` | A change made on the admin pages, by the person with this Tailscale login |
 
 A sign-out is recorded whenever a Device or Website session ends: when it is
 signed out, revoked because a used refresh token came back, removed by the
 clean-up once it expired, or deleted with its User when a sign-up replaces
 them or the clean-up removes an unverified one.
+
+Running a dead job again, on the admin pages, is recorded as an `update` of
+the `jobs` table with the job's kind. No other change to that table is.
 
 A failed sign-in is recorded only against a real User: a wrong password for
 their sign-in address, or a passkey of theirs that didn't verify. An attempt
@@ -74,25 +104,7 @@ COMMIT;
 
 ## Queries
 
-### One Workspace's trail, newest first
-
-```sql
-SELECT at, actor, table_name, action, before, after, ip
-FROM audit_entries
-WHERE workspace_id = '<workspace id>'
-ORDER BY at DESC
-LIMIT 100;
-```
-
-### One User's sign-ins, failed ones included
-
-```sql
-SELECT at, action, ip, user_agent
-FROM audit_entries
-WHERE user_id = '<user id>'
-  AND action IN ('sign_in', 'sign_in_failed', 'sign_out')
-ORDER BY at DESC;
-```
+For questions the admin page has no filter for.
 
 ### The history of one row
 

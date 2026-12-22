@@ -1,0 +1,45 @@
+{% extends "admin/layout.html" %}
+{% block title %}Job queue{% endblock %}
+{% block on_jobs %} aria-current="page"{% endblock %}
+{% block content %}
+<h1>Job queue</h1>
+<p class="lede">Work the server does in the background. A job that fails is tried again, and is dead after its last try. Times are in UTC.</p>
+{% if queued %}<p class="notice good" role="status">The job is due now. A worker will take it within a few seconds.</p>{% endif %}
+<nav class="shows" aria-label="Which jobs to show">
+  {% for tab in tabs %}<a href="/jobs?show={{ tab.show.as_str() }}"{% if tab.show == show %} aria-current="page"{% endif %}>{{ tab.name }} <span class="count">{{ tab.count }}</span></a>
+  {% endfor %}
+</nav>
+{% if jobs.is_empty() %}
+<p class="nothing">{% if page > 1 %}There are no more jobs.{% else if show == Show::Dead %}No jobs are dead.{% else if show == Show::Failing %}No jobs are failing.{% else %}No jobs are waiting.{% endif %}</p>
+{% endif %}
+{% for job in jobs %}
+<article class="item" aria-labelledby="job-{{ loop.index }}">
+  <header class="item-head">
+    <h2 id="job-{{ loop.index }}"><a href="/jobs/{{ job.id }}">{{ job.kind }}</a></h2>
+    {% if job.overdue %}<span class="badge late">Overdue</span>{% endif %}
+  </header>
+  <dl class="entries">
+    {% if let Some(dead_at) = job.dead_at %}
+    <div class="field-row"><dt>Died</dt><dd>{{ dead_at }}</dd></div>
+    {% else %}
+    <div class="field-row"><dt>Due</dt><dd>{{ job.run_at }}</dd></div>
+    {% endif %}
+    {% if job.attempts > 0 %}
+    <div class="field-row"><dt>Failed tries</dt><dd>{{ job.tries() }}</dd></div>
+    {% endif %}
+    {% if job.no_mail() %}
+    {% if let Some(key) = job.key %}<div class="field-row"><dt>Key</dt><dd><code>{{ key }}</code></dd></div>{% endif %}
+    {% if let Some(error) = job.last_error %}<div class="field-row"><dt>Last error</dt><dd class="clipped">{{ error }}</dd></div>{% endif %}
+    {% else if job.last_error.is_some() %}
+    <div class="field-row"><dt>Last error</dt><dd>Not shown, since this kind of job may read mail.</dd></div>
+    {% endif %}
+  </dl>
+</article>
+{% endfor %}
+{% if page > 1 || more %}
+<nav class="paging" aria-label="More jobs">
+  {% if page > 1 %}<a class="button secondary" href="/jobs?show={{ show.as_str() }}&amp;page={{ page - 1 }}">Back</a>{% endif %}
+  {% if more %}<a class="button secondary" href="/jobs?show={{ show.as_str() }}&amp;page={{ page + 1 }}">More</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}
