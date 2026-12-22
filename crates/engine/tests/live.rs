@@ -800,6 +800,32 @@ async fn a_reconnect_after_a_server_restore_syncs_a_mailbox_ahead_of_the_server(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_reconnect_after_a_server_restore_resyncs_a_mailbox_at_the_same_version() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let h = started(server).await;
+    h.deliver(mailbox, "Lost in the restore");
+    h.server.nudge_mailbox(mailbox);
+    settle().await;
+    assert_eq!(h.inbox(mailbox), ["Lost in the restore"]);
+
+    // New mail then takes the version the lost Message had.
+    h.server.lose_live();
+    h.server.restore();
+    h.server.edit(mailbox, |m| {
+        m.summary.version -= 1;
+        m.messages.clear();
+    });
+    h.deliver(mailbox, "Arrived since");
+    let synced_version = h.engine.store().unwrap().synced_version(mailbox).unwrap();
+    assert_eq!(synced_version, Some(h.server.version(mailbox)));
+    h.server.live_opens(2).await;
+    settle().await;
+
+    assert_eq!(h.inbox(mailbox), ["Arrived since"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_start_whose_first_pass_is_refused_waits_its_retry_after() {
     let server = FakeServer::new();
     server.fail_next(to("/v1/me"), Ok(problem(503, "unavailable", Some(120))));
