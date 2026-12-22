@@ -14,7 +14,7 @@ then a private beta. The what and why of the system live in the
 | Specs | The sync protocol is specced before any M1 code. Database designs take shape in code, each decision recorded as a short [ADR](adr/). |
 | Servers | A new Hetzner Cloud server for M1, set up from scratch by Ansible. The mail edge stays on cloud servers for good; the backend may move to dedicated hardware later. |
 | Storage | Postgres on our own server; messages and attachments in Hetzner Object Storage. |
-| Durability | Until beta, at most a few minutes of mail may be lost. Before beta: a live standby database, and [off-site backups](#off-site-backups) of all data. |
+| Durability | Until beta, at most a few minutes of mail may be lost. Before beta: a live standby database, every message written to two places, and [off-site backups](#off-site-backups) of all data. |
 | Resilience | Every part must survive failures, or be recoverable from them, without losing mail in silence or sending it twice. Each step says what happens when its part crashes, loses its network, or is restored from a backup, and tests it. A loss we accept for now is written down, with the milestone that ends it. |
 | Environments | Local (the whole stack on the Mac) and production. Staging is added before beta. |
 | Alerts | Sentry (errors, uptime, scheduled check-ins) plus an outside port-25 check, alerting by email to a mailbox outside Posthouse, so alerts arrive when Posthouse is down. |
@@ -479,7 +479,7 @@ anywhere, because it has no public mail IPs.
 | --- | --- | --- |
 | Mail edge: Postfix, Rspamd, sending IPs | On the one cloud server | Its own cloud server, plus a second one at Vultr for a second MX and more sending IPs |
 | Backend: API, website, workers, Postgres | On the same server | Its own server, cloud or dedicated depending on volume, linked to the edge over a private network |
-| Messages and attachments | Hetzner Object Storage | The same, also copied [off-site](#off-site-backups) |
+| Messages and attachments | Hetzner Object Storage | The same, also written to a second place, and backed up [off-site](#off-site-backups) |
 
 **How it's run**
 
@@ -666,7 +666,14 @@ data also has a copy with another provider:
 - **Deleted mail goes from it too,** after a fixed time counted from the
   deletion. The privacy policy says how long.
 - **Watched and tested:** the watch script raises an alert when the copy falls
-  behind. A drill rebuilds the service from it, using nothing at Hetzner.
+  behind. A drill rebuilds the service from it, using nothing at Hetzner, and
+  checks that every Message it brings back has its raw message and its
+  Workspace's key.
+
+A backup runs behind, so it doesn't replace writing every message to two
+places. That happens before the sender is told we have the message, so losing
+one place loses no raw message. The second place can be with the off-site
+provider, but a deletion must not reach the backup at once.
 
 ## Milestone 2: send from the Mac
 
@@ -779,6 +786,12 @@ Outlook blocks us, we want to know early.
      opens them. They stay in Trash. Deleting for good is only offered in
      Trash and asks first. It leaves a deletion marker, and a clean-up job
      removes raw messages that no Message in the Workspace names.
+   - **Versioning on the mail bucket,** before that clean-up job is deployed.
+     A deleted object is then hidden, and removed for good 15 days after its
+     deletion. It undoes a deletion made by a bug or by mistake, and lets a
+     restored database find messages deleted since its backup. It doesn't
+     guard against a stolen key, which could erase the hidden versions too. A
+     test deletes an object and brings it back.
    - **The engine.** The outbox is kept in the store, and every read shows the
      server's state with the outbox on top. The Thread list must stay as fast
      as now at 100,000 Messages. Signing out with Actions still waiting warns
@@ -905,7 +918,8 @@ flowchart LR
 
 **Beta entry conditions**
 
-- [ ] A live standby database.
+- [ ] A live standby database, and every message written to two places before
+  the sender is told we have it.
 - [ ] [Off-site backups](#off-site-backups) of all data, with a provider other
   than Hetzner, and a drill that rebuilt the service from them alone.
 - [ ] A staging environment, and the edge and backend on separate servers,
