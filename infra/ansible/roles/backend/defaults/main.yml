@@ -16,6 +16,14 @@ backend_database_login: posthouse
 # Where the server listens for Caddy, on loopback only.
 backend_listen: 127.0.0.1:8080
 
+# The admin pages (docs/adr/0028): the Unix socket the server serves them on,
+# their address on the tailnet, and the Tailscale logins allowed in, from the
+# inventory. No default for the logins: without any, the server would have
+# nobody to let in.
+backend_admin_socket: "{{ posthouse_admin_socket }}"
+backend_admin_origin: https://{{ posthouse_tailnet_name }}:{{ posthouse_admin_port }}
+backend_admin_logins: "{{ posthouse_admin_page_logins | default([]) }}"
+
 # The bucket stored mail goes in, from the inventory: endpoint and region
 # without https://, as Hetzner shows them. No defaults: a throwaway server
 # names the test bucket.

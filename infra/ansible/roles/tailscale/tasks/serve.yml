@@ -1,0 +1,61 @@
+---
+# The admin pages (docs/adr/0028). tailscaled answers on the tailnet with a
+# certificate of its own, and passes each request to the server's Unix socket
+# with the name of the Tailscale user it is from. The server needn't be
+# running, or even shipped: until it is, tailscaled answers 502.
+- name: Read the server's place on the tailnet
+  ansible.builtin.command: tailscale status --json
+  register: tailscale_place
+  check_mode: false
+  changed_when: false
+
+# Without HTTPS certificates, tailscale serve waits for someone to turn them
+# on in a browser. Before 1.104.4, serve's Unix sockets had a security hole
+# (Tailscale's bulletin TS-2026-016).
+- name: Check Tailscale can serve the admin pages
+  ansible.builtin.assert:
+    that:
+      - posthouse_tailnet_name in (tailscale_place_status.CertDomains | default([], true))
+      - tailscale_place_status.Version.split('-') | first is version('1.104.4', '>=')
+    fail_msg: >-
+      The admin pages need Tailscale 1.104.4 or later, and an HTTPS
+      certificate for {{ posthouse_tailnet_name }}. This server has
+      {{ tailscale_place_status.Version }}, and certificates for
+      {{ tailscale_place_status.CertDomains | default([], true) | join(', ') | default('nothing', true) }}.
+      Turn on HTTPS certificates on the DNS page of Tailscale's admin console,
+      or run tailscale update on the server, then run this again.
+    quiet: true
+  vars:
+    tailscale_place_status: "{{ tailscale_place.stdout | from_json }}"
+
+- name: Read what Tailscale serves
+  ansible.builtin.command: tailscale serve status --json
+  register: tailscale_served
+  check_mode: false
+  changed_when: false
+
+# --bg keeps it over restarts and reboots. It also turns off Funnel, which
+# would put the port on the internet, if someone had turned that on. The time
+# limit is in case it asks a question after all.
+- name: Serve the admin pages on the tailnet
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "60"
+      - tailscale
+      - serve
+      - --bg
+      - --https={{ posthouse_admin_port }}
+      - unix:{{ posthouse_admin_socket }}
+  when: >-
+    (tailscale_serving.Web | default({}, true))[tailscale_admin_address] | default({})
+    != tailscale_admin_wanted
+    or (tailscale_serving.AllowFunnel | default({}, true))[tailscale_admin_address] | default(false)
+  vars:
+    tailscale_serving: "{{ tailscale_served.stdout | from_json }}"
+    tailscale_admin_wanted:
+      Handlers:
+        /:
+          Proxy: unix:{{ posthouse_admin_socket }}
+    tailscale_admin_address: "{{ posthouse_tailnet_name }}:{{ posthouse_admin_port }}"
+  changed_when: true
