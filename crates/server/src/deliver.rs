@@ -571,7 +571,8 @@ async fn late(db: &PgPool, delivery_id: Uuid, error: &jobs::Error) -> sqlx::Resu
     .execute(db)
     .await?;
     if first.rows_affected() > 0 {
-        tracing::warn!(%delivery_id, %error, "a Delivery hasn't gone after an hour");
+        // An error, since Sentry emails Joel about nothing less.
+        tracing::error!(%delivery_id, %error, "a Delivery hasn't gone after an hour");
     }
     Ok(())
 }

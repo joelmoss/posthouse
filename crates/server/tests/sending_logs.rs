@@ -46,12 +46,13 @@ impl Logs {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 
-    /// The warnings and errors about Deliveries since the last call.
+    /// The errors about Deliveries since the last call. Sentry emails Joel
+    /// about these, and not about warnings.
     fn alerts(&self) -> Vec<String> {
         let text = self.text();
         self.0.lock().unwrap().clear();
         text.lines()
-            .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+            .filter(|line| line.contains(" ERROR "))
             .filter(|line| line.contains("posthouse_server::deliver"))
             .map(str::to_owned)
             .collect()

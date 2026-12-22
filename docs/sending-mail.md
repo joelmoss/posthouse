@@ -138,8 +138,8 @@ logs an error.
 
 A Delivery that can't go for a reason that may pass is tried for 5 days, as long
 as Postfix's own queue does. The waits begin at a minute, and each is as long as
-it has waited so far, up to 30 minutes. A warning tells Joel once it has been an
-hour. After 5 days it fails.
+it has waited so far, up to 30 minutes. An alert tells Joel once it has been an
+hour. After 5 days it fails, with another.
 
 A Delivery is **held** in two cases. The job finishes and looks again every 5
 minutes, which uses up no tries:
