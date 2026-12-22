@@ -188,11 +188,16 @@ POST /v1/auth/refresh
 ```
 
 ```json
-{ "refresh_token": "phr_7Hj2Kd9Ls1Qw5Er8Ty3Uo6Ip4" }
+{
+  "refresh_token": "phr_7Hj2Kd9Ls1Qw5Er8Ty3Uo6Ip4",
+  "history": "5f0c8d1e-3b7a-4c52-9e64-d1a2b3c4d5e6"
+}
 ```
 
-The response is a new [token pair](#token-pair). The engine refreshes a few
-minutes before the access token expires, and again after any `401`.
+`history` (M2) is the [History](#histories) in the Device's last `/v1/me`, or
+`null` if it has none. The response is a new [token pair](#token-pair). The
+engine refreshes a few minutes before the access token expires, and again after
+any `401`.
 
 - **One refresh at a time:** the engine never sends two refreshes at once; a
   second caller waits for the first one's result. The server also takes a lock
@@ -209,6 +214,24 @@ POST /v1/auth/sign-out
 
 No body. Revokes the Device that sent it. The app then deletes its local
 store, outbox included, and its tokens.
+
+### After a restore
+
+**M2.** A server restored from a backup doesn't know a token issued after that
+backup. Nothing was revoked, and the Device may hold Actions and drafts that
+exist nowhere else.
+
+- If the server doesn't know a refresh token and `history` isn't its current
+  History, it answers `401` with `sign-in-again`. If `history` is current or
+  `null`, or an app from before M2 left it out, it answers `device-revoked`.
+- On `sign-in-again` the app deletes its tokens, keeps its store, and asks the
+  person to sign in.
+- The engine opens the kept store again only for the same User, whose ID the
+  store holds. If someone else signs in, the app says what would be lost and
+  asks before deleting it.
+- A Device that was revoked before the backup, and hasn't connected since, gets
+  the same answer, because the server can't tell the two apart. It can fetch
+  nothing until someone signs in, but it keeps the mail it already had.
 
 ## 3. What a User can open
 
@@ -489,6 +512,11 @@ Bodies and attachments already on the Device are kept: they are stored by
 content hash and never change, so none is downloaded twice. The outbox is kept
 too, and replays over the new state as usual.
 
+If the [History](#histories) changed, an Action still in the outbox may already
+have a result from the old one. That result's version means nothing now, and
+the restore may have lost the Action's effect. So the Device forgets the result
+and sends the Action again with the same ID.
+
 ## 6. Messages and Labels
 
 Only Messages and Labels travel in a Mailbox's changes. A Thread is not an
@@ -596,6 +624,12 @@ byte arrives, the server checks the bytes match the hash. If they don't, it
 discards the upload and answers `422` with the
 [`hash-mismatch` problem](#10-errors-and-busy-servers). Unfinished uploads are
 discarded after 24 hours.
+
+A finished upload that no Action has named yet is kept for at least 24 hours
+after its last byte arrived or a `HEAD` last answered `200` for it. If it has
+gone by the time an Action names it, that Action is rejected with
+`raw-not-uploaded`. The engine then uploads it again and queues the same Action
+under a new ID, because the server remembers the rejection under the old one.
 
 ## 8. Nudges
 
@@ -778,8 +812,8 @@ POST /v1/mailboxes/{mailbox_id}/actions
 | `change_labels` | `message_ids`, `add`, `remove` (Label IDs) | Adds and removes Labels on each Message |
 | `change_flags` | `message_ids`, `add`, `remove` (Flags) | Sets and clears Flags on each Message |
 | `delete_forever` | `message_ids` | Removes Messages for good, leaving deletion markers |
-| `save_draft` | `message_id`, `base_version`, `raw` | Creates or updates a draft (see [Drafts](#drafts)) |
-| `send` | `message_id`, `raw` | Sends a message (see [Sending](#sending)) |
+| `save_draft` | `message_id`, `base_raw`, `raw` | Creates or updates a draft (see [Drafts](#drafts)) |
+| `send` | `message_id`, `raw`, `answers`, `first_tried_in` | Sends a draft (see [Sending](#sending)) |
 | `create_label` | `label_id`, `name` | Creates a Label with the ID the Device chose |
 | `rename_label` | `label_id`, `name` | Renames a Label |
 | `delete_label` | `label_id` | Deletes a Label and removes it from every Message |
@@ -819,15 +853,21 @@ new raw message first, then names it:
   "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d33",
   "type": "save_draft",
   "message_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d13",
-  "base_version": 1044,
+  "base_raw": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "raw": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
 }
 ```
 
-- `base_version` is the draft's `version` as the Device last saw it, or `null`
-  for a new draft (the Device chose `message_id`).
-- If the draft's version on the server still equals `base_version`, the save
-  replaces it.
+- `base_raw` is the `raw` of the draft this edit started from, or `null` for a
+  new draft (the Device chose `message_id`). For a save made while an earlier
+  one is on its way, it is the earlier one's `raw`.
+- It isn't the draft's `version`, because that also changes when a Flag, a Label
+  or the Thread does, and means nothing in another [History](#histories).
+- If the draft's `raw` on the server still equals `base_raw`, the save replaces
+  it. If it already equals the save's own `raw`, the save is `applied` and
+  changes nothing.
+- A save the engine has already tried to send is never replaced by a later one,
+  since the server may have applied it.
 - If another Device saved it since, the server keeps both: this save becomes a
   new draft with an ID the server creates, and the result names it:
 
@@ -836,15 +876,20 @@ new raw message first, then names it:
     "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d33",
     "status": "applied",
     "version": 1046,
-    "saved_as": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d14"
+    "saved_as": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d14",
+    "saved_because": "changed"
   }
   ```
 
-  `saved_as` appears only in this case. On replay, the Device moves any later
-  outbox Actions for that draft to the new ID.
 - The same happens if the draft is gone (deleted, or sent from another
   Device): the save becomes a new draft rather than being lost. This is the
   one exception to "delete beats edit".
+- `saved_as` and `saved_because` appear only in these cases. `saved_because` is
+  `changed`, `deleted` or `sent`.
+- On replay, the Device moves any later outbox Actions for that draft to the
+  new ID. The exception is a `send` when `saved_because` is `sent`: the message
+  has already gone out once, so the Device drops the send, keeps the new draft,
+  and tells the person.
 
 ### Sending
 
@@ -853,14 +898,31 @@ new raw message first, then names it:
   "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d34",
   "type": "send",
   "message_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d13",
-  "raw": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+  "raw": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752",
+  "answers": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d10",
+  "first_tried_in": "5f0c8d1e-3b7a-4c52-9e64-d1a2b3c4d5e6"
 }
 ```
 
-- `raw` is the complete message the engine built, already uploaded.
-- If `message_id` is a draft, the draft becomes the sent Message: it loses
-  Drafts and gains Sent. Otherwise a new Message with that ID is created with
-  Sent.
+- `message_id` is a saved draft, and `raw` is its `raw`: the complete message
+  the engine built. The draft becomes the sent Message: it loses Drafts and
+  gains Sent.
+- **After its save's result:** the engine posts a `send` only once it has the
+  result of that draft's last `save_draft`, so never in the same batch. A
+  rejected or conflicting save doesn't stop the Actions after it, and only its
+  result says which draft the send is for.
+- **The server checks the draft** in the transaction that sends it. If
+  `message_id` has already been sent, the send is rejected with `already-sent`.
+  If the draft is gone, or its `raw` isn't the one named, it is rejected with
+  `draft-changed`. The engine then saves the `raw` it holds as a new draft, so
+  no text is lost, and tells the person.
+- `answers` is the Message this one replies to, which gains Answered, or `null`.
+- `first_tried_in` is the [History](#histories) the Device was in when it first
+  tried this send, and stays the same on every retry, even under a new ID. If
+  the server is in another History, a restore may have lost the record of
+  accepting it. The Delivery is then made uncertain instead of going out. If
+  the restore lost the draft too, the server creates the Message from `raw`
+  instead of rejecting the send.
 - The app shows "Waiting to send" until the Action is `applied`. `applied`
   means the server has accepted the message for delivery, not that it has
   been delivered; a later bounce reaches the Mailbox as new mail.
@@ -887,6 +949,7 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 | 400 | `bad-request` | The request doesn't match this spec. A bug: report it, don't retry. |
 | 401 | `unauthorized` | Access token missing or expired. Refresh, then retry once. |
 | 401 | `sign-in-failed` | Wrong sign-in address, password or passkey. Show the sign-in screen. |
+| 401 | `sign-in-again` | The server was restored and no longer knows the refresh token (M2). Delete the tokens, keep the store; show the sign-in screen. |
 | 401 | `device-revoked` | The Device was revoked or signed out. Delete the local store and tokens; show the sign-in screen. |
 | 404 | `not-found` | No such Mailbox for this User, or no such raw message in it. A Mailbox the User can't open also answers `404`. Fetch `/v1/me`. |
 | 410 | `changes-expired` | `since` is older than the oldest kept deletion marker, or belongs to another History. [Resync](#resync). |
@@ -898,8 +961,8 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 | 503 | `unavailable` | The server is busy or down for maintenance. Wait for `Retry-After`. |
 
 **Action rejections** carry a problem with one of these types:
-`label-name-taken`, `system-label`,
-`raw-not-uploaded`, `sending-not-allowed` (the Workspace can't send, for example
+`label-name-taken`, `system-label`, `raw-not-uploaded`, `draft-changed`,
+`already-sent`, `sending-not-allowed` (the Workspace can't send, for example
 during the receive-only trial) and `too-large`.
 
 **Backing off.** On `429` or `503` the engine waits for `Retry-After`. With no

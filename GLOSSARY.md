@@ -144,8 +144,8 @@ never a Delivery, though an Address delivers into a Mailbox.
 _Avoid_: Send (that is the Action), dispatch
 
 **Suppressed address**:
-An email address a Workspace can't send to, because a bounce said it doesn't
-exist.
+An email address a Workspace can't send to, because our own mail server
+reported that it doesn't exist.
 _Avoid_: Blocked address, blacklist
 
 ## Moving in
@@ -211,5 +211,6 @@ _Avoid_: Notification (that means an alert the person sees), ping
 
 **View**:
 One Label of one Mailbox, as an app lists it: the Threads in which any Message
-carries that Label, newest first.
+carries that Label, newest first. A Message in Trash counts only towards the
+Trash View.
 _Avoid_: Folder, list, filter
