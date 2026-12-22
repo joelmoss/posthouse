@@ -83,6 +83,9 @@ sub said {
     if ($text =~ /^(host|connect to|lost connection with|conversation with) /) {
         return explanation($text);
     }
+    # The Delivery's ID, which the server puts at the start of each message.
+    return "info: header X-Posthouse-Delivery: $1"
+        if $text =~ /^info: header X-Posthouse-Delivery: ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d{1,9}) from /;
     return 'message-id=[removed]' if $text =~ /^(?:resent-)?message-id=/;
     if ($text =~ /^((?:warning|error|fatal|panic): )(.*)$/) {
         my ($how_bad, $what) = ($1, $2);
