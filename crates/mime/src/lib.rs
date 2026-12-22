@@ -32,7 +32,7 @@ pub struct ParsedMessage {
     pub to: Vec<Person>,
     pub cc: Vec<Person>,
     /// Only a message on its way out has any: whoever sends it takes the
-    /// header out first ([`strip_bcc`]).
+    /// header out first ([`strip_headers`]).
     pub bcc: Vec<Person>,
     pub reply_to: Vec<Person>,
     /// Its `Subject` header, decoded; `""` if missing.
@@ -133,12 +133,12 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
     }
 }
 
-/// Takes every `Bcc` header out of a raw message, and `Resent-Bcc` with it,
-/// so no recipient learns who else was sent it. Nothing else changes.
-pub fn strip_bcc(raw: &mut Vec<u8>) {
+/// Takes every header with one of these names out of a raw message, in any
+/// case. Nothing else changes.
+pub fn strip_headers(raw: &mut Vec<u8>, names: &[&str]) {
     let mut line_start = 0;
-    // Where the `Bcc` header being read started.
-    let mut bcc = None;
+    // Where the header being read started, if it is to go.
+    let mut going = None;
     loop {
         let line_end = raw[line_start..]
             .iter()
@@ -156,9 +156,11 @@ pub fn strip_bcc(raw: &mut Vec<u8>) {
             .next()
             .unwrap_or_default()
             .trim_ascii_end();
-        let is_bcc = name.eq_ignore_ascii_case(b"bcc") || name.eq_ignore_ascii_case(b"resent-bcc");
+        let goes = names
+            .iter()
+            .any(|gone| name.eq_ignore_ascii_case(gone.as_bytes()));
         let mut next = line_end;
-        if let Some(start) = bcc.take() {
+        if let Some(start) = going.take() {
             raw.drain(start..line_start);
             next -= line_start - start;
             line_start = start;
@@ -166,8 +168,8 @@ pub fn strip_bcc(raw: &mut Vec<u8>) {
         if headers_end {
             return;
         }
-        if is_bcc {
-            bcc = Some(line_start);
+        if goes {
+            going = Some(line_start);
         }
         line_start = next;
     }

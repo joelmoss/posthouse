@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries\n         SET state = CASE state WHEN 'waiting' THEN 'failed' ELSE 'uncertain' END,\n             state_changed_at = now()\n         WHERE id = $1 AND state IN ('waiting', 'handing_over')\n         RETURNING state, handovers",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "handovers",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "handovers"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "a5265028dc917b81af05dd79489c45b740cbd884990f32a14a79fd7b799c7f0c"
+}

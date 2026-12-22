@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries\n         SET state = $3, state_changed_at = now(), trying_since = now(), held_since = NULL,\n             late_alerted_at = NULL\n         WHERE id = $1 AND handovers = $2 AND state = 'uncertain'\n         RETURNING workspace_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "workspace_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a6852cc83a3b4f67c119e6e993287866ec9fd8c208343f89eb8c17675aff11de"
+}

@@ -1,0 +1,121 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.workspace_id, d.raw_hash, d.sender, d.recipients, d.state, d.handovers,\n                  d.held_since IS NOT NULL AS \"held!\",\n                  extract(epoch FROM coalesce(d.held_since, now()) - d.trying_since)::float8\n                      AS \"waited!\",\n                  w.sending_allowed,\n                  EXISTS (\n                      SELECT 1 FROM domains\n                      WHERE workspace_id = d.workspace_id\n                        AND name = lower(split_part(d.sender, '@', 2))\n                        AND stage IN ('sending_ready', 'receiving')\n                  ) AS \"sending_ready!\"\n           FROM deliveries d JOIN workspaces w ON w.id = d.workspace_id\n           WHERE d.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "raw_hash",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "raw_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "sender",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "sender"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "recipients",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "recipients"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "handovers",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "handovers"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "held!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "waited!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "sending_allowed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "workspaces",
+            "name": "sending_allowed"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "sending_ready!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "33c33316321437aed2e5026ad69fcf1bfce8413e900dd91f313b1c032e1a2a24"
+}

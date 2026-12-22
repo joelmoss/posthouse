@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO jobs (kind, payload, key)\n         SELECT $1, jsonb_build_object('delivery_id', d.id), $1 || ':' || d.id\n         FROM deliveries d\n         WHERE d.state IN ('waiting', 'handing_over')\n           AND NOT EXISTS (\n               SELECT 1 FROM jobs j WHERE j.key = $1 || ':' || d.id AND j.dead_at IS NULL)\n         ON CONFLICT (key) WHERE dead_at IS NULL DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "519f7558815e3e3c63ddce48efab16b919b893013ad985e1664c6ae5945bcada"
+}

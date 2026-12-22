@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries SET late_alerted_at = now()\n         WHERE id = $1 AND late_alerted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d9dab9f59c75c05feb231ee39eafec800de85c1e3576fcaa37c349fc10129fac"
+}

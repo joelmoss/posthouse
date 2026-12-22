@@ -4,7 +4,8 @@
 //! whose Domain was never verified (docs/build-plan.md, step 4). It also
 //! adds the audit trail's coming months and drops those past 12 months
 //! (step 5), deletes jobs that died over 30 days ago, and queues DKIM keys
-//! for any Domain past Unverified left without them (step 6).
+//! for any Domain past Unverified left without them (step 6), and a job for
+//! any Delivery left without one (docs/sending-mail.md).
 
 use sqlx::PgPool;
 use std::time::Duration;
@@ -20,6 +21,8 @@ const DELETION_MARKER_DAYS: i32 = 30;
 /// Deletes what has expired. A Device without an unexpired refresh token can
 /// never refresh again, so it goes too, and its tokens with it.
 pub async fn run(db: &PgPool) -> sqlx::Result<()> {
+    // First, so nothing else that fails here can keep mail waiting.
+    crate::deliver::queue_missing(db).await?;
     let devices = sqlx::query_scalar!(
         r#"SELECT device_id AS "id!" FROM access_tokens WHERE expires_at <= now()
            UNION SELECT device_id FROM refresh_tokens WHERE expires_at <= now()

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries d\n         SET state = 'handing_over', state_changed_at = now(), handovers = $2\n         WHERE id = $1 AND state = 'waiting' AND handovers = $2 - 1\n           AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id AND w.sending_allowed)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1563b1086888fce40965e9d2bd678622374753f3127b4d70abbec5ce2e7081d1"
+}

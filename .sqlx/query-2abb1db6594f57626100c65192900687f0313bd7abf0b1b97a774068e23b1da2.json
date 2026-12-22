@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries SET state = 'waiting', state_changed_at = now()\n         WHERE id = $1 AND state = 'handing_over' AND handovers = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2abb1db6594f57626100c65192900687f0313bd7abf0b1b97a774068e23b1da2"
+}

@@ -53,7 +53,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "mail: the Message-IDs a Message names",
     ),
     ("deletion_markers", "mail: they are the record of deletions"),
-    ("deliveries", "mail: it holds a Message's recipients"),
+    (
+        "deliveries",
+        "mail: it holds recipients; settling one by hand records an entry itself",
+    ),
     (
         "jobs",
         "short-lived: work waiting to run; what a job changes is audited as it",

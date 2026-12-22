@@ -1,0 +1,193 @@
+//! Someone who sends mail, and the outbound Postfix's stand-in.
+
+use super::checks::StandIns;
+use super::mail::{label, mailbox, primary_address, workspace};
+use super::postfix::Postfix;
+use super::setup;
+use posthouse_server::audit::Actor;
+use posthouse_server::deliver::{self, Refused, Settle};
+use posthouse_server::jobs::{self, Kinds, Ran};
+use posthouse_server::sending;
+use sqlx::PgPool;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+pub const FROM: &str = "joel@example.com";
+
+/// To, Cc and Bcc, one of them twice, and a line that starts with a dot.
+pub const MESSAGE: &str = "From: Joel <joel@example.com>\r\n\
+    To: Ann <ann@example.org>\r\n\
+    Cc: bob@example.org, ANN@example.org\r\n\
+    Bcc: cat@example.net\r\n\
+    Subject: Lunch\r\n\
+    Message-ID: <lunch@example.com>\r\n\
+    \r\n\
+    Hello\r\n\
+    .. and goodbye\r\n";
+
+/// A Workspace with a Mailbox that joel@example.com delivers into, at a
+/// Sending-ready Domain, and the outbound Postfix's stand-in.
+pub struct Sender {
+    pub db: PgPool,
+    pub stand_ins: StandIns,
+    pub postfix: Postfix,
+    pub workspace: Uuid,
+    pub mailbox: Uuid,
+}
+
+impl Sender {
+    /// One that hasn't been allowed to send.
+    pub async fn new(db: &PgPool) -> Self {
+        let workspace = workspace(db, "Moss household").await;
+        let mailbox = mailbox(db, workspace).await;
+        primary_address(db, workspace, mailbox, FROM).await;
+        label(db, mailbox, "Sent", Some("sent")).await;
+        let sender = Self {
+            db: db.clone(),
+            stand_ins: StandIns::default(),
+            postfix: Postfix::start().await,
+            workspace,
+            mailbox,
+        };
+        sender.stage("sending_ready").await;
+        sender
+    }
+
+    pub async fn allowed(db: &PgPool) -> Self {
+        let sender = Self::new(db).await;
+        sender.allow().await;
+        sender
+    }
+
+    pub async fn allow(&self) -> Option<usize> {
+        sending::allow(&self.db, self.workspace, "placement tests")
+            .await
+            .unwrap()
+    }
+
+    pub async fn pause(&self) -> bool {
+        sending::pause(&self.db, self.workspace, "looks like spam")
+            .await
+            .unwrap()
+    }
+
+    pub async fn stage(&self, stage: &str) {
+        sqlx::query("UPDATE domains SET stage = $1, dbl_clean_at = now()")
+            .bind(stage)
+            .execute(&mut setup(&self.db).await)
+            .await
+            .unwrap();
+    }
+
+    pub async fn send(&self, message: &str) -> Result<Uuid, Refused> {
+        let actor = Actor::Operator("send a message file".into());
+        let storage = self.stand_ins.storage();
+        deliver::send(&self.db, &storage, &actor, FROM, message.into()).await
+    }
+
+    /// Runs the next due job.
+    pub async fn work(&self) -> Option<Ran> {
+        jobs::run_next(&self.db, &self.kinds()).await.unwrap()
+    }
+
+    pub fn kinds(&self) -> Kinds {
+        deliver::kinds(
+            Kinds::default(),
+            &self.db,
+            &self.stand_ins.storage(),
+            &self.postfix.outbound,
+        )
+    }
+
+    pub async fn state(&self, delivery: Uuid) -> String {
+        sqlx::query_scalar("SELECT state FROM deliveries WHERE id = $1")
+            .bind(delivery)
+            .fetch_one(&self.db)
+            .await
+            .unwrap()
+    }
+
+    /// Each job's failed tries and last error, and whether it is due.
+    pub async fn jobs(&self) -> Vec<(i32, Option<String>, bool)> {
+        sqlx::query_as("SELECT attempts, last_error, run_at <= now() FROM jobs")
+            .fetch_all(&self.db)
+            .await
+            .unwrap()
+    }
+
+    /// Runs a job in the background, so a test can stop it part-way.
+    pub fn start(&self) -> JoinHandle<Option<Ran>> {
+        let (db, kinds) = (self.db.clone(), self.kinds());
+        tokio::spawn(async move { jobs::run_next(&db, &kinds).await.unwrap() })
+    }
+
+    /// Runs the job once it can be claimed: a run just stopped lets go of it
+    /// a moment later.
+    pub async fn work_again(&self) -> Ran {
+        for _ in 0..200 {
+            self.make_due().await;
+            if let Some(ran) = self.work().await {
+                return ran;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no job to run");
+    }
+
+    /// Makes every pending job due now.
+    pub async fn make_due(&self) {
+        // Not one a run holds, which this would wait for.
+        sqlx::query(
+            "UPDATE jobs SET run_at = now() WHERE id IN (
+                 SELECT id FROM jobs WHERE dead_at IS NULL FOR UPDATE SKIP LOCKED)",
+        )
+        .execute(&self.db)
+        .await
+        .unwrap();
+    }
+
+    /// Makes the next run of the job its last.
+    pub async fn last_attempt(&self) {
+        sqlx::query("UPDATE jobs SET run_at = now(), attempts = $1 WHERE dead_at IS NULL")
+            .bind(jobs::MAX_ATTEMPTS - 1)
+            .execute(&self.db)
+            .await
+            .unwrap();
+    }
+
+    /// Waits for the Delivery to be in this state.
+    pub async fn until(&self, delivery: Uuid, state: &str) {
+        for _ in 0..500 {
+            if self.state(delivery).await == state {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("it is {}, not {state}", self.state(delivery).await);
+    }
+
+    /// Moves the Delivery's clock on, as if it had waited this long already.
+    pub async fn waited(&self, delivery: Uuid, how_long: &str) {
+        sqlx::query(
+            "UPDATE deliveries SET trying_since = trying_since - $2::text::interval WHERE id = $1",
+        )
+        .bind(delivery)
+        .bind(how_long)
+        .execute(&self.db)
+        .await
+        .unwrap();
+    }
+
+    /// Settles the Delivery as Joel would, and says whether it did.
+    pub async fn settle(&self, delivery: Uuid, handover: i32, how: Settle) -> bool {
+        deliver::settle(&self.db, delivery, handover, how, "looked in the log")
+            .await
+            .unwrap()
+    }
+
+    /// Runs SQL that sets up a fault, or takes one away.
+    pub async fn sql(&self, sql: &'static str) {
+        sqlx::raw_sql(sql).execute(&self.db).await.unwrap();
+    }
+}

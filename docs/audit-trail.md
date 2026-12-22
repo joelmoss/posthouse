@@ -23,6 +23,11 @@ made in `migrations/0004_audit.sql`.
 them with a comma, in the key's order: `workspace_members` as
 `<workspace id>,<user id>`, and `mailbox_access` as `<mailbox id>,<user id>`.
 
+A Delivery is mail, so `deliveries` has no trigger. When Joel settles an
+uncertain one, the command itself records an entry: `table_name` is
+`deliveries`, `row_id` the Delivery's ID, and `before` and `after` hold only its
+state.
+
 The actor is one of:
 
 | Actor | Who |
