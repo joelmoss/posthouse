@@ -15,6 +15,7 @@ then a private beta. The what and why of the system live in the
 | Servers | A new Hetzner Cloud server for M1, set up from scratch by Ansible. The mail edge stays on cloud servers for good; the backend may move to dedicated hardware later. |
 | Storage | Postgres on our own server; messages and attachments in Hetzner Object Storage. |
 | Durability | Until beta, at most a few minutes of mail may be lost. Before beta: a live standby database and every message written to two places. |
+| Resilience | Every part must survive failures, or be recoverable from them, without losing mail in silence or sending it twice. Each step says what happens when its part crashes, loses its network, or is restored from a backup, and tests it. A loss we accept for now is written down, with the milestone that ends it. |
 | Environments | Local (the whole stack on the Mac) and production. Staging is added before beta. |
 | Alerts | Sentry (errors, uptime, scheduled check-ins) plus an outside port-25 check, alerting by email to a mailbox outside Posthouse, so alerts arrive when Posthouse is down. |
 | Code | This public repository, checked by GitHub Actions ([ADR 0003](adr/0003-public-repository-and-licence.md)). |
@@ -377,7 +378,7 @@ payment, the iPhone app, search, import, actions such as archive and labels.
 
     The server is built once, on its permanent IPs, so step 10 starts with
     the first three steps of the
-    [sending track](#parallel-track-sending-setup-and-warm-up): reserve the
+    [sending track](#parallel-track-sending-setup): reserve the
     IPs, check the IPv4 against the blocklists, and set DNS and reverse DNS
     for `mx1.posthousemail.net`. Port 25 is taken as open, and an outbound
     test confirms it once the server is up.
@@ -422,11 +423,15 @@ payment, the iPhone app, search, import, actions such as archive and labels.
 - [x] The server is deleted and rebuilt from Ansible, the database restored
   from its archive, and nothing is lost beyond the last few minutes.
 
-## Parallel track: sending setup and warm-up
+## Parallel track: sending setup
 
-Sending is set up alongside M1, not after it, because an IP's reputation takes
-weeks to build. By the time M2 adds sending to the app, the IP should have
-weeks of clean history.
+The IP and its DNS were set up alongside M1. The rest is tested in M2 and
+finished before the beta.
+
+There is no warm-up before the beta. An IP gains a reputation from a steady
+volume of wanted mail, and Joel sends too little to build one. So some mail may
+land in Junk at first. We test for that instead, and volume grows during the
+beta as customers are let in gradually, under the sending limits.
 
 1. **Confirm with the host.** Port 25 open, and hosting other people's
    mailboxes allowed, in writing.
@@ -435,23 +440,28 @@ weeks of clean history.
    before using it; if it's listed, swap it for another.
 3. **DNS.** Point `mx1.posthousemail.net` at the new IPs, and set reverse DNS
    on both to `mx1.posthousemail.net`.
-4. **Sign and publish.** Rspamd signs mail from `posthouse.email` with a
-   2048-bit DKIM key. Publish SPF (including `_spf.posthousemail.net`), DMARC
-   at `p=none` with reports, and MTA-STS and TLS-RPT for both domains.
-5. **Register with the mailbox providers.** Google Postmaster Tools, Microsoft
-   SNDS and JMRP, and Yahoo's complaint feedback loop, so problems show up
-   early.
-6. **Warm up with real mail.** Only mail people expect: Joel's own mail from a
-   `posthouse.email` address once M1 can receive replies. Keep volume low and steady, and raise it slowly over weeks. No
-   bulk or test blasts.
+4. **Test placement.** Send a few messages from the test domain to Gmail and
+   Outlook when M2's delivery step is built, again before M2 is done, and
+   again before Joel's real domain moves in M3. If they land in Junk or are
+   refused, ask the provider's sender support, then try a new IP. M3 doesn't
+   move the real domain until they reach the inbox. If neither works, Joel
+   decides what to do; we send with no relay.
+5. **Set up `posthouse.email`'s own mail, before the beta.** An operator
+   command makes its Workspace, since sign-up refuses our own domains. It is
+   needed for system mail, `abuse@` and `postmaster@`. Publish its MX, DKIM,
+   SPF (including `_spf.posthousemail.net`) and DMARC at `p=none` with
+   reports, and MTA-STS and TLS-RPT for both domains.
+6. **Register with the mailbox providers, before the beta.** Google Postmaster
+   Tools, Microsoft SNDS and JMRP, and Yahoo's complaint feedback loop. Their
+   dashboards may show nothing at low volume, so having data isn't a
+   condition for the beta.
 
 **Done when**
 
 - [ ] Messages to Gmail and Outlook arrive in the inbox, with SPF, DKIM and
   DMARC all passing.
 - [ ] Reverse DNS and forward DNS match for the sending IPs.
-- [ ] The IPs are on no major blocklist, and Postmaster Tools shows data with
-  no complaints.
+- [ ] The IPs are on no major blocklist.
 
 ## Servers and running it
 
@@ -532,8 +542,8 @@ anywhere, because it has no public mail IPs.
     on PRs that touch `infra/dns/`; it can't see the live zones, so drift
     shows in Joel's preview.
 - **Rspamd** runs without Redis in M1, as it does locally: its rules,
-  blocklists and DMARC checks work without it. Redis comes with M2, for
-  sending's rate limits.
+  blocklists and DMARC checks work without it. M2 doesn't need it either: the
+  server counts sending limits in Postgres.
 - **Secrets and private config.** Neither is ever in this repository
   ([ADR 0005](adr/0005-secrets-and-private-config.md)). Secrets (keys,
   passwords, API tokens) live in Google Secret Manager, in a project of
@@ -642,36 +652,211 @@ anywhere, because it has no public mail IPs.
 ## Milestone 2: send from the Mac
 
 M2 is done when Joel writes, replies to and sends mail from the Mac app,
-organises it, and works offline, all on the test domain. It lands on IPs that
-have been warming up since early M1. This section is an outline; it gets the
-same detail as M1 when M1 is nearly done.
+organises it, and works offline, all on the test domain.
 
-- **Compose and send.** Writing in an NSTextView, with the quoted original
-  shown read-only in a web view underneath, as the spike recommended. Sending
-  goes through the API to the delivery worker and out through Postfix, with
-  retries that never send a message twice.
-- **Drafts**, saved locally and synced.
-- **Actions and the offline queue.** Archive, delete, mark read and labels,
-  done on the device at once and synced later, using the conflict rules from
-  the M1 spec. Mail filed as Junk is never threaded with other mail (step
-  7), so moving a Message out of Junk needs a decision: whether it is then
-  threaded as if it had just arrived.
-- **Bounces and suppression.** Parse bounce notices, and stop sending to
-  addresses that fail.
-- **Payment.** Stripe checkout on posthouse.email, with sending unlocked on
-  payment and sending limits for new Workspaces.
-- **Domain reviews.** An admin page where Domains flagged in M1's domain
-  checks (a blocklist listing, a newly registered domain) are reviewed, and
-  the flags start holding sending. The same admin pages show the audit trail
-  and the job queue: what is waiting, what is failing, and the dead jobs.
+**In scope:** delivery to the outside world, Actions and the outbox, drafts,
+the composer, bounces, Reviews and sending limits. **Not in M2:** payment, the
+free trial, several Users in a Workspace, import, search, snooze, send-later,
+undo send, signatures, emptying Trash on its own, and handling complaint
+reports automatically.
+
+**Sending is off by default.** Anyone can sign up on posthouse.email, so a
+Workspace can send only once Joel has allowed it with an operator command,
+which takes a reason. Paying does the same from the beta on.
+
+**Work, in order**
+
+Delivery comes first because it depends on other providers: if Gmail or
+Outlook blocks us, we want to know early.
+
+1. **Delivery.** A message in object storage goes out to the world. Built in
+   four pull requests:
+   - **Which history a version belongs to.** A restore from a backup starts a
+     new history: the same version numbers can then mean different changes.
+     The server, its database and each Device need to know which history they
+     are in. A restore must change it by itself, not through a step someone
+     could forget. It fixes #122: a Device in another history does a Resync,
+     however far the versions have moved on.
+   - **The outbound Postfix.** An instance of its own, reached only from the
+     server. It must not reuse the inbound recipient rules: those take mail
+     for every Verified Domain, but a Domain that isn't Receiving yet still
+     gets its mail at its old provider. So mail to a Receiving Domain comes
+     back in through our own port 25, and all other mail follows the
+     recipient's MX. It sends from the IPv4 address only for now, so
+     reputation builds in one place, and uses TLS whenever it is offered.
+   - **Signing.** The server signs each message with the Domain's `ph1` key
+     before handing it over, with a DKIM crate such as `mail-auth`. The keys
+     are already encrypted in Postgres, so no copy of them goes to Rspamd.
+     Rspamd scans outgoing mail but only logs the score in M2.
+   - **The delivery worker.** A `deliver` job per Delivery, with an operator
+     command that sends a message file as an Address, for the placement tests
+     until the composer exists.
+     - The sender on the envelope is the From Address, so SPF passes for the
+       customer's own Domain. The envelope recipients come from To, Cc and
+       Bcc, and the `Bcc` header is removed from what is sent.
+     - **Never twice.** A job's writes roll back when it crashes, and the job
+       runs again ([ADR 0017](adr/0017-a-job-runs-inside-the-transaction-that-claims-it.md)),
+       so its own transaction can't record that a handover began. The
+       delivery's state is kept in a row of its own instead:
+       - Before it gives Postfix the message, the job marks the delivery
+         "handing over" in a separate transaction, on a second connection, and
+         goes on only once that has committed. The mark is set only if the
+         delivery is still waiting, so two runs can't both set it. The job's
+         own transaction never locks that row, or the two would block each
+         other.
+       - When Postfix answers, the result is committed in the same separate
+         way: "handed over", or back to waiting after a clear refusal or a
+         connection that failed before the whole message was given. Only a
+         delivery that is waiting is tried again.
+       - A run that finds "handing over" already set never sends. Postfix may
+         or may not have the message, so the run marks the delivery uncertain,
+         raises an alert and finishes. A lost answer is treated the same way.
+         A crash just before the message was given ends up here too, which is
+         safe.
+       - Joel checks Postfix's log for the delivery ID, then resends it or
+         closes it. Only that puts an uncertain delivery back to waiting.
+       - Tests stop the job at each point: before the mark, after it, after
+         Postfix's answer, and before the job's own commit. None may hand the
+         message over twice.
+     - **When the job dies,** what happens depends on the delivery's state,
+       since a job can die because its own last commit failed, after Postfix
+       took the message. Waiting becomes failed, and handing over becomes
+       uncertain, each with an alert. Handed over and uncertain stay as they
+       are. Tests fail the last attempt in each state, the last commit
+       included.
+     - Once Postfix has it, Postfix retries for as long as its queue allows.
+       That queue isn't backed up, so a lost server loses the mail still in
+       it. We accept that until M3, which can't start before it is fixed.
+     - **After a restore, sending is off.** A backup can list as waiting a
+       Delivery that had already gone. So the server sends only in the history
+       Joel last turned sending on for, and a restore starts a new one.
+       Deliveries that were waiting in the backup become uncertain. Joel
+       settles them, then turns sending on with an operator command. New
+       Deliveries wait until then, and receiving carries on. A restore drill's
+       server is never turned on, so it can't send real mail.
+2. **Actions and the outbox.** Archive, delete, mark Read, star, Junk and
+   Labels, done on the Device at once and sent later, by the rules in
+   [section 9 of the spec](specs/sync-protocol.md#9-actions).
+   - **First, two repairs.** The engine deletes a store whose version it
+     doesn't know, which is safe only while the store holds nothing the server
+     lacks. From here it refuses to open one instead, and says to update the
+     app. And the spec says its JSON examples are tested in `crates/protocol`,
+     but no such test exists, so it is written before the Action types are.
+   - **The server.** The endpoint, each Action in its own transaction, and
+     results remembered for 90 days, rejections included.
+   - **Archive.** A sixth System label. Archiving a Thread takes Inbox off the
+     Messages that carry it and adds Archive
+     ([ADR 0025](adr/0025-archive-is-a-system-label.md)). A migration adds the
+     Label to every Mailbox. The app that knows it is installed before the
+     server is deployed, since an older engine can't read the new role.
+   - **Junk.** Marking a Message as Junk moves it alone into a Thread of its
+     own, as if it had arrived as Junk. Taking it out of Junk threads it as if
+     it had just arrived, by ingest's rules. Both happen on the server, so the
+     Device shows the new Thread once the change has synced.
+   - **Deleting.** Deleting a Thread moves every Message in it to Trash, sent
+     ones included. Deleting one Message is a separate command in the reader.
+     When a reply arrives in a Thread whose other Messages are in Trash, the
+     Thread shows the reply and one line, such as "3 messages in Trash", which
+     opens them. They stay in Trash. Deleting for good is only offered in
+     Trash and asks first. It leaves a deletion marker, and a clean-up job
+     removes raw messages that no Message in the Workspace names.
+   - **The engine.** The outbox is kept in the store, and every read shows the
+     server's state with the outbox on top. The Thread list must stay as fast
+     as now at 100,000 Messages. Signing out with Actions still waiting warns
+     first, since they would be lost.
+   - **The Mac app.** The keys from the architecture (`e`, `#`), menus and
+     toolbar items, and a way to make, rename, delete and apply Labels. A
+     Message becomes Read once its body has been on screen for one second, so
+     moving through the list with `j` and `k` doesn't mark everything passed,
+     and collapsed Messages stay unread. Undo queues the opposite Action,
+     except for deleting for good. A rejected Action is explained in the
+     window, never dropped in silence.
+3. **Uploads and drafts.**
+   - The upload endpoints from the spec, with resuming, and a limit of 25 MB
+     for a whole message, since many providers refuse more.
+   - `mime` builds messages: plain text with HTML, attachments and inline
+     images, encoded so that no mail server on the way has to change them,
+     which would break the DKIM signature.
+   - A draft is saved on the Mac as it is typed, and sent to the server after a
+     pause and when its window closes. A save that hasn't been sent is replaced
+     by the next one, so the outbox holds one per draft. A reply's draft shows
+     in the Thread it replies to.
+   - Two Devices editing one draft keep both copies, as the spec says.
+4. **Compose and send.**
+   - Drafts open in their own window. Writing is in an NSTextView, with the
+     quoted original in a read-only web view underneath. New message, reply,
+     reply all and forward, with attachments, and names suggested from the
+     people in the store. `mailto:` links open a new message.
+   - Formatting is bold, italic, links and lists. A reply keeps the pictures in
+     the quoted original. A pasted picture is sent as an attachment. Fonts,
+     colours, tables and signatures wait.
+   - A send always follows a saved draft, so a send that is refused leaves the
+     draft where it was. The app shows "Waiting to send" until the server
+     accepts it.
+   - The server refuses a send unless the From Address delivers into that
+     Mailbox, its Domain is Sending-ready or later with no open Review, and
+     the Workspace may send. The spec gains a problem type for each refusal
+     the person can act on.
+   - A Device says which history a send was first tried in. If a restore came
+     after that, the server may have lost the record of accepting it, so the
+     Delivery is made uncertain instead of going out.
+   - Sending a reply also sets Answered on the Message it replies to.
+5. **Bounces and suppression.**
+   - A failed Delivery puts a report in the sender's Mailbox, as a bounce does.
+     An uncertain one tells only Joel at first. If he closes it as not sent,
+     the sender gets the same report.
+   - When Postfix gives up, its report always reaches the sending Mailbox,
+     even if the Domain isn't Receiving. A report sent later by another server
+     follows the Domain's MX, so before the switch-over it goes to the old
+     provider and we don't see it.
+   - Each Delivery carries a random ID that its report quotes. A report counts
+     only if that ID and the recipient match a Delivery we made, so a forged
+     bounce can't suppress an address.
+   - An address is suppressed only when the report says it doesn't exist, not
+     for a full mailbox or a message refused as spam. The list is per
+     Workspace, so one customer's mistake never blocks another's mail. A send
+     to a suppressed address is refused, naming it. Only Joel can clear one in
+     M2.
+6. **Reviews and admin pages.**
+   - Reviews are resolved here, with a reason. An open one refuses new sends
+     from its Domain and holds Deliveries still waiting. If the Review is
+     cleared, they go out. If it goes against the Domain, they fail, and the
+     sender gets the report. Mail Postfix already has can't be recalled.
+   - The pages also show the audit trail, the job queue with its dead jobs,
+     uncertain Deliveries and Suppressed addresses, which can be cleared.
+   - They are served on a listener of their own, reached only over Tailscale,
+     which also says who is asking. Changes are made as the `operator` actor.
+     They never show mail.
+7. **Sending limits.** A Workspace gets a daily limit, counted in recipients: a
+   lower one for 14 days from when it was first allowed to send, then the
+   normal one, with no approval needed. Pausing its sending doesn't restart
+   the 14 days. The numbers are in `posthouse-ops`, and Joel can set one
+   Workspace's by hand. A send over the limit is refused, the draft stays, and
+   the app says when it can be sent.
+8. **On production.** Deploy, then the checks below, on the test domain.
+
+Each step adds its part of the docs, as in M1: `docs/sending-mail.md` is new,
+and `docs/engine.md` and the sync spec grow. Steps 6 and 7 don't depend on
+each other.
 
 **Done when**
 
 - [ ] Joel sends and replies from the Mac app; the mail reaches Gmail and
   Outlook inboxes with SPF, DKIM and DMARC passing.
+- [ ] A message with attachments and a quoted original reads correctly in
+  Gmail, Outlook and Apple Mail.
 - [ ] Actions taken offline apply correctly once the Mac reconnects, including
   a conflict with a change made elsewhere.
-- [ ] A test Workspace can't send until it has paid.
+- [ ] A message sent while offline goes out once, and only once, when the Mac
+  reconnects, including when the connection drops during the send.
+- [ ] A draft edited on two Macs keeps both copies.
+- [ ] Mail to an address that doesn't exist comes back as a bounce, and a
+  second send to it is refused.
+- [ ] After a restore that loses changes, a Mac that had synced them does a
+  Resync, and nothing is sent until sending is turned on again.
+- [ ] A Workspace can't send until it has been allowed to, and can't send past
+  its daily limit.
+- [ ] A Domain with an open Review can't send until the Review is resolved.
 
 ## Later milestones and the beta
 
@@ -681,18 +866,19 @@ level of detail when the one before it is nearly done.
 
 ```mermaid
 flowchart LR
-  m1["M1<br/>Sign up, receive,<br/>read on Mac"] --> m2["M2<br/>Send from Mac,<br/>payment"]
+  m1["M1<br/>Sign up, receive,<br/>read on Mac"] --> m2["M2<br/>Send from Mac"]
   m2 --> m3["M3<br/>Real domain<br/>switch-over"]
   m3 --> m4["M4<br/>iPhone app"]
   m4 --> m5["M5<br/>Search, snooze,<br/>send-later"]
   m5 --> beta{{"Private beta<br/>entry conditions"}}
-  warm["Sending setup and IP warm-up"] -.->|in parallel from M1| m2
+  sending["Sending setup"] -.->|in parallel from M1| m2
 ```
 
 - **M3: real domain switch-over.** The staged switch-over from the
   architecture for Joel's own domain: import old mail (IMAP with app
   passwords, or an mbox file), keep fetching new mail, then move MX last.
-  Posthouse becomes his daily mail.
+  Posthouse becomes his daily mail. Before it starts, mail waiting in
+  Postfix's queue must survive losing the server, or its sender be told.
 - **M4: iPhone app.** Built on the shared engine, with silent-push sync,
   background tasks and a storage budget.
 - **M5: search and time features.** Search on the device and the server,
@@ -706,6 +892,16 @@ flowchart LR
 - [ ] Abuse controls: sending limits, outbound spam scoring, automatic holds,
   and `abuse@` and `postmaster@` read by a person.
 - [ ] Import and switch-over work for someone who isn't Joel.
+- [ ] Payment: Stripe checkout on posthouse.email, charged per User, with
+  sending allowed on payment. A failed payment doesn't stop sending while
+  Stripe is still retrying the card. When the subscription ends, sending
+  stops and mail still arrives.
+- [ ] The free trial's length, and what happens to a Workspace and its
+  incoming mail when the trial ends, decided and built.
+- [ ] `posthouse.email`'s own mail and the provider registrations, from the
+  [sending track](#parallel-track-sending-setup).
+- [ ] The sender can clear a Suppressed address for their Workspace, with
+  "Send anyway".
 - [ ] A way back in for a User who can't sign in: a recovery address, and
   perhaps a phone number or other ways.
 - [ ] A restore drill passed within the last month.
@@ -740,10 +936,19 @@ Each item is listed under the first milestone that needs it.
 | Engine | SQLite through `rusqlite`, HTTP and the live connection in Rust, Threads as the list's rows, bodies cached by content hash with 30 days prefetched, the app owning the Keychain, macOS on Apple silicon only until M4 (step 8) |
 | Audit trail | Every change to people and setup, never mail, written by triggers with an actor on every write ([ADR 0015](adr/0015-audit-by-trigger.md)), kept 12 months ([ADR 0016](adr/0016-audit-entries-kept-12-months.md)) (step 5) |
 
-**M2**
+**M2, decided**
 
-- [ ] Prices and plans; Stripe needs them.
-- [ ] Trial length, and the sending limits for new Workspaces.
+| Question | Decision |
+| --- | --- |
+| Our own mail at `posthouse.email` | On Posthouse, made by an operator command, before the beta |
+| Reputation | No relay and no warm-up; test placement at Gmail and Outlook, and M3 waits until it is good |
+| Payment | Moved to the beta conditions; charged per User. Until then an operator command allows sending |
+| After a restore | Sending is off until Joel turns it on, and Deliveries that were waiting become uncertain |
+| Archiving | A sixth System label, Archive, which replaces Inbox ([ADR 0025](adr/0025-archive-is-a-system-label.md)) |
+| Mail taken out of Junk | Threaded as if it had just arrived |
+| Free trial | How long it lasts and how it ends are beta entry conditions |
+| Sending limits | Recipients a day, lower for 14 days from when sending is first allowed, then raised automatically; the numbers are in `posthouse-ops` |
+| Undo send | In M5, with send-later |
 
 **Later milestones**
 
@@ -758,7 +963,6 @@ Each item is listed under the first milestone that needs it.
 - [ ] Mac distribution: the Mac App Store, or Developer ID outside it.
 - [ ] Whether Apple accepts an iPhone app whose Workspaces can only be bought
   on the website.
-- [ ] How archiving works, decided with the Mac app's design.
 - [ ] How shared Mailboxes behave once a Workspace has several Users.
 
 **Parked:** pricing, trial length, storage limits, Mac distribution and

@@ -125,8 +125,8 @@ a Thread shows the labels of all its Messages.
 _Avoid_: Folder, tag, category
 
 **System label**:
-A label every Mailbox has and no one can delete: Inbox, Sent, Drafts, Junk and
-Trash.
+A label every Mailbox has and no one can delete: Inbox, Archive, Sent, Drafts,
+Junk and Trash.
 
 **Flag**:
 A yes-or-no fact about a Message: Read, Starred or Answered. Unlike a Label, it
@@ -136,6 +136,17 @@ _Avoid_: Label (for these), status
 **Junk**:
 The system label for mail judged to be spam.
 _Avoid_: Spam folder
+
+**Delivery**:
+The sending of one Message to its recipients outside the Mailbox. It is
+waiting, handing over, handed over, uncertain or failed. Mail coming in is
+never a Delivery, though an Address delivers into a Mailbox.
+_Avoid_: Send (that is the Action), dispatch
+
+**Suppressed address**:
+An email address a Workspace can't send to, because a bounce said it doesn't
+exist.
+_Avoid_: Blocked address, blacklist
 
 ## Moving in
 

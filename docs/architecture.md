@@ -225,8 +225,9 @@ website and Mac app allow one Workspace, one Domain and one Mailbox.
 the system labels Inbox, Sent, Drafts, Junk and Trash; users add their own.
 Labels sit on individual Messages, and a Thread shows the labels of all its
 Messages, so marking one reply as Junk doesn't move the whole conversation
-([ADR 0008](adr/0008-labels-on-messages.md)). How archiving works is decided
-when the Mac app is designed.
+([ADR 0008](adr/0008-labels-on-messages.md)). M2 adds a sixth, Archive, and
+archiving replaces Inbox with it
+([ADR 0025](adr/0025-archive-is-a-system-label.md)).
 
 **Threads.** Within one Mailbox, Messages are grouped by their `References`
 and `In-Reply-To` headers. A reply whose subject, with "Re:" and "Fwd:"
@@ -269,8 +270,8 @@ writes Postgres ([ADR 0002](adr/0002-only-the-server-touches-postgres.md)).
 ## Mail server and deliverability
 
 Mail enters and leaves through an edge we run on proven open-source software:
-Postfix for SMTP, Rspamd for spam filtering and signing. Everything behind it
-is ours.
+Postfix for SMTP, Rspamd for spam filtering. Everything behind it, signing
+included, is ours.
 
 Inbox placement is the hardest ongoing job, so outbound sending goes live
 months before launch.
@@ -291,8 +292,9 @@ months before launch.
 
 **Outbound**
 
-1. The delivery worker hands each message to an internal Postfix.
-2. Rspamd DKIM-signs it and scores it for spam.
+1. The delivery worker DKIM-signs each message and hands it to an internal
+   Postfix.
+2. Rspamd scores it for spam.
 3. It leaves from an IP pool chosen by the Workspace's standing.
 4. Bounce notices are parsed; failing addresses go on a suppression list, and
    complaint feedback loops feed the same list.
@@ -345,7 +347,7 @@ it relies on several MX hosts and on senders retrying.
 
 **Warm-up and monitoring**
 
-- **Warm-up:** send our own mail first, then raise volume per IP gradually over
+- **Warm-up:** let customers in gradually, so volume per IP rises slowly over
   weeks.
 - **Watch:**
   - Google Postmaster Tools;

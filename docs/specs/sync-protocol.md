@@ -503,7 +503,7 @@ downloading a body. A draft is a Message carrying the Drafts label.
 | `id` | The Label's ID |
 | `version` | The version at which it last changed |
 | `name` | Its name, unique within the Mailbox (ignoring case) |
-| `role` | `inbox`, `sent`, `drafts`, `junk` or `trash` for a system label; `null` for others |
+| `role` | `inbox`, `sent`, `drafts`, `junk` or `trash` for a system label, and `archive` from M2; `null` for others |
 
 - Messages refer to Labels by ID, so renaming a Label changes one object.
 - Apps find system labels by `role`, whatever their name or language. A
@@ -760,9 +760,15 @@ POST /v1/mailboxes/{mailbox_id}/actions
 | `rename_label` | `label_id`, `name` | Renames a Label |
 | `delete_label` | `label_id` | Deletes a Label and removes it from every Message |
 
-Archiving is not an Action yet. How it works is decided with the Mac app's
-design, and it will be added either as its own Action or as a Label change.
-Snooze and send-later arrive in M5.
+Archiving is a `change_labels` that removes Inbox and adds Archive, a System
+label that M2 adds with the `role` `archive`
+([ADR 0025](../adr/0025-archive-is-a-system-label.md)). Snooze and send-later
+arrive in M5.
+
+**Junk changes Threads.** A Message that gains Junk moves to a Thread of its
+own, and one that loses it is threaded as if it had just arrived. The server
+does this when it applies the `change_labels`. A Device replaying the Action
+changes only the Labels, and gets the new `thread_id` with the changes.
 
 ### Conflict rules
 
@@ -888,7 +894,6 @@ time comes:
 - **Search on the server** (M5). Devices search their own copy until then.
 - **Snooze and send-later** (M5). They will be Actions that become scheduled
   jobs on the server.
-- **Archiving**, decided with the Mac app's design.
 - **Shared Mailboxes:** how they behave once a Workspace has several Users.
   The protocol already syncs a Mailbox to everyone who can open it.
 - **Import**, which runs on the server; imported mail reaches Devices as
