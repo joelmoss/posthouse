@@ -10,8 +10,8 @@ import Observation
 /// It keeps the token pair in the Keychain, opens and starts the engine with
 /// it, and returns to sign-in when the engine signs out. Mail an earlier
 /// sign-in left is opened only for a User known to be the same one, and a
-/// sign-in deletes it only once the person says so. The app shows `state` and `status`, and
-/// reports what `report` gets.
+/// sign-in deletes it only once the person says so. The app shows `state` and
+/// `status`, and reports what `report` gets.
 @MainActor
 @Observable
 public final class Session {

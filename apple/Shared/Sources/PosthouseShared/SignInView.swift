@@ -270,9 +270,12 @@ extension KeptMail {
             "Changes and drafts that haven’t reached the server yet are lost for good."
         switch self {
         case .someoneElses(let addresses):
-            let whose =
-                addresses.isEmpty
-                ? "Someone else’s mail" : "Mail for \(addresses.formatted(.list(type: .and)))"
+            let whose: String
+            if addresses.isEmpty {
+                whose = "Someone else’s mail"
+            } else {
+                whose = "Mail for \(addresses.formatted(.list(type: .and)))"
+            }
             return "\(whose) is kept on this \(Posthouse.device), from another person’s "
                 + "sign-in. To sign in, Posthouse has to delete it. \(lost)\n\n"
                 + "To keep them, cancel, and have that person sign in."
