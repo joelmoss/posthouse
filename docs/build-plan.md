@@ -688,7 +688,9 @@ reports automatically.
 
 **Sending is off by default.** Anyone can sign up on posthouse.email, so a
 Workspace can send only once Joel has allowed it with an operator command,
-which takes a reason. Paying does the same from the beta on.
+which takes a reason. Paying does the same from the beta on. Another command
+pauses a Workspace's sending: new sends are refused, and Deliveries still
+waiting are held until he allows it again.
 
 **Work, in order**
 
@@ -723,6 +725,11 @@ Outlook blocks us, we want to know early.
      back in through our own port 25, and all other mail follows the
      recipient's MX. It sends from the IPv4 address only for now, so
      reputation builds in one place, and uses TLS whenever it is offered.
+     Its `myhostname` differs from the inbound one's, and `smtp_helo_name`
+     gives the name in reverse DNS. Postfix refuses a server on port 25 that
+     greets with its own `myhostname`, as mail looping back, so with one name
+     mail to our own Receiving Domains would fail. The local stack sets both
+     instances' names in the same way as production, so its tests catch this.
    - **Signing.** The server signs each message with the Domain's `ph1` key
      before handing it over, with a DKIM crate such as `mail-auth`. The keys
      are already encrypted in Postgres, so no copy of them goes to Rspamd.
@@ -733,6 +740,9 @@ Outlook blocks us, we want to know early.
      - The sender on the envelope is the From Address, so SPF passes for the
        customer's own Domain. The envelope recipients come from To, Cc and
        Bcc, and the `Bcc` header is removed from what is sent.
+     - **All the recipients or none.** The message is handed over only if
+       Postfix accepts every recipient. If it refuses any, the job gives it no
+       message, so trying again can't send anyone a second copy.
      - **Never twice.** A job's writes roll back when it crashes, and the job
        runs again ([ADR 0017](adr/0017-a-job-runs-inside-the-transaction-that-claims-it.md)),
        so its own transaction can't record that a handover began. The
@@ -747,6 +757,13 @@ Outlook blocks us, we want to know early.
          way: "handed over", or back to waiting after a clear refusal or a
          connection that failed before the whole message was given. Only a
          delivery that is waiting is tried again.
+       - A temporary refusal, or a connection that failed before the whole
+         message was given, doesn't count as a failed try, since 8 of those
+         last only about 2 hours. The job queues its own next run instead, for
+         up to 5 days, as long as Postfix keeps mail by default. Joel gets an
+         alert after the first hour. After 5 days the delivery fails, and the
+         sender gets the report. A permanent refusal does count as a failed
+         try.
        - A run that finds "handing over" already set never sends. Postfix may
          or may not have the message, so the run marks the delivery uncertain,
          raises an alert and finishes. A lost answer is treated the same way.
@@ -763,6 +780,11 @@ Outlook blocks us, we want to know early.
        uncertain, each with an alert. Handed over and uncertain stay as they
        are. Tests fail the last attempt in each state, the last commit
        included.
+     - **Held Deliveries** stay waiting, and holding one uses up no tries. Mail
+       is held while sending is off, while its Workspace is paused and while
+       its Domain has an open Review, and that time doesn't count towards the 5
+       days. It is also held when its Domain drops below Sending-ready, but
+       then the 5 days do count, so old mail doesn't go out weeks later.
      - Once Postfix has it, Postfix retries for as long as its queue allows.
        That queue isn't backed up, so a lost server loses the mail still in
        it. We accept that until M3, which can't start before it is fixed.
@@ -776,11 +798,16 @@ Outlook blocks us, we want to know early.
 2. **Actions and the outbox.** Archive, delete, mark Read, star, Junk and
    Labels, done on the Device at once and sent later, by the rules in
    [section 9 of the spec](specs/sync-protocol.md#9-actions).
-   - **First, two repairs.** The engine deletes a store whose version it
+   - **First, three repairs.** The engine deletes a store whose version it
      doesn't know, which is safe only while the store holds nothing the server
      lacks. From here it refuses to open one instead, and says to update the
-     app. And the spec says its JSON examples are tested in `crates/protocol`,
-     but no such test exists, so it is written before the Action types are.
+     app. The engine also deletes its store when the server doesn't know its
+     refresh token, which is what happens if the token was issued after the
+     backup a restore used. From here a Device in another History is asked to
+     sign in again and keeps its store
+     ([section 2 of the spec](specs/sync-protocol.md#after-a-restore)). And
+     the spec says its JSON examples are tested in `crates/protocol`, but no
+     such test exists, so it is written before the Action types are.
    - **The server.** The endpoint, each Action in its own transaction, and
      results remembered for 90 days, rejections included.
    - **Archive.** A sixth System label. Archiving a Thread takes Inbox off the
@@ -794,11 +821,17 @@ Outlook blocks us, we want to know early.
      Device shows the new Thread once the change has synced.
    - **Deleting.** Deleting a Thread moves every Message in it to Trash, sent
      ones included. Deleting one Message is a separate command in the reader.
+     Deleting adds Trash and leaves the Message's other Labels, so taking it
+     out of Trash puts it back where it was. A Message in Trash puts its Thread
+     in no View but Trash, or a deleted Thread would stay in its Labels' Views.
      When a reply arrives in a Thread whose other Messages are in Trash, the
      Thread shows the reply and one line, such as "3 messages in Trash", which
      opens them. They stay in Trash. Deleting for good is only offered in
      Trash and asks first. It leaves a deletion marker, and a clean-up job
-     removes raw messages that no Message in the Workspace names.
+     removes raw messages that nothing in the Workspace needs. One is needed
+     while a Message names it, while a Delivery that is waiting, handing over
+     or uncertain names it, and for 24 hours after a Device uploaded it or
+     asked whether it was there.
    - **Versioning on the mail bucket,** before that clean-up job is deployed.
      A deleted object is then hidden, and removed for good 15 days after its
      deletion. It undoes a deletion made by a bug or by mistake, and lets a
@@ -826,7 +859,11 @@ Outlook blocks us, we want to know early.
      pause and when its window closes. A save that hasn't been sent is replaced
      by the next one, so the outbox holds one per draft. A reply's draft shows
      in the Thread it replies to.
-   - Two Devices editing one draft keep both copies, as the spec says.
+   - `mime` also reads `Bcc`, so a draft opened on another Mac keeps those
+     recipients.
+   - Two Devices editing one draft keep both copies, as the spec says. A save
+     names the raw draft it started from, not the Message's version, which also
+     moves when a Flag, a Label or the Thread changes.
 4. **Compose and send.**
    - Drafts open in their own window. Writing is in an NSTextView, with the
      quoted original in a read-only web view underneath. New message, reply,
@@ -838,6 +875,12 @@ Outlook blocks us, we want to know early.
    - A send always follows a saved draft, so a send that is refused leaves the
      draft where it was. The app shows "Waiting to send" until the server
      accepts it.
+   - The engine posts a send only once it has the result of the draft's last
+     save, and the server sends a draft only if it is still the one the send
+     names. Otherwise, after a conflict, the send could use up the other
+     Device's draft and lose its text.
+   - If another Device has already sent the draft, the second send stops, its
+     text is kept as a draft, and the app says so.
    - The server refuses a send unless the From Address delivers into that
      Mailbox, its Domain is Sending-ready or later with no open Review, and
      the Workspace may send. The spec gains a problem type for each refusal
@@ -845,18 +888,25 @@ Outlook blocks us, we want to know early.
    - A Device says which history a send was first tried in. If a restore came
      after that, the server may have lost the record of accepting it, so the
      Delivery is made uncertain instead of going out.
-   - Sending a reply also sets Answered on the Message it replies to.
+   - Sending a reply also sets Answered on the Message it replies to, which the
+     `send` Action names.
 5. **Bounces and suppression.**
    - A failed Delivery puts a report in the sender's Mailbox, as a bounce does.
      An uncertain one tells only Joel at first. If he closes it as not sent,
      the sender gets the same report.
    - When Postfix gives up, its report always reaches the sending Mailbox,
-     even if the Domain isn't Receiving. A report sent later by another server
-     follows the Domain's MX, so before the switch-over it goes to the old
-     provider and we don't see it.
-   - Each Delivery carries a random ID that its report quotes. A report counts
-     only if that ID and the recipient match a Delivery we made, so a forged
-     bounce can't suppress an address.
+     even if the Domain isn't Receiving. It reaches the server by a path of
+     its own, which no mail from outside can take. A report sent later by
+     another server follows the Domain's MX, so before the switch-over it goes
+     to the old provider and we don't see it.
+   - Our own reports go in the Thread of the message they are about, found by
+     the Delivery's ID. Ingest's rules would start a new Thread, since the
+     subject differs. If that message has been deleted, the report starts one.
+   - Only a report from our own outbound Postfix can suppress an address. One
+     sent later by another server arrives as ordinary mail and suppresses
+     nothing: every recipient sees the Delivery's ID, so any of them could
+     forge a bounce for another. The cost is that an address whose server
+     accepts the mail and bounces it later isn't suppressed.
    - An address is suppressed only when the report says it doesn't exist, not
      for a full mailbox or a message refused as spam. The list is per
      Workspace, so one customer's mistake never blocks another's mail. A send
@@ -897,7 +947,8 @@ and `docs/engine.md` and the sync spec grow.
 - [ ] Mail to an address that doesn't exist comes back as a bounce, and a
   second send to it is refused.
 - [ ] After a restore that loses changes, a Mac that had synced them does a
-  Resync, and nothing is sent until sending is turned on again.
+  Resync, and nothing is sent until sending is turned on again. A Mac whose
+  tokens were lost too signs in again and keeps its unsent Actions and drafts.
 - [ ] A Workspace can't send until it has been allowed to, and can't send past
   its daily limit.
 - [ ] A Domain with an open Review can't send until the Review is resolved.
@@ -934,6 +985,9 @@ flowchart LR
   the sender is told we have it.
 - [ ] [Off-site backups](#off-site-backups) of all data, with a provider other
   than Hetzner, and a drill that rebuilt the service from them alone.
+- [ ] What promoting the standby does to sending, decided and built. It begins
+  a new History, which as M2 builds it stops all sending until Joel turns it
+  on.
 - [ ] A staging environment, and the edge and backend on separate servers,
   with a second MX at Vultr.
 - [ ] Abuse controls: sending limits, outbound spam scoring, automatic holds,
@@ -990,7 +1044,10 @@ Each item is listed under the first milestone that needs it.
 | Our own mail at `posthouse.email` | On Posthouse, made by an operator command, before the beta |
 | Reputation | No relay and no warm-up; test placement at Gmail and Outlook, and M3 waits until it is good |
 | Payment | Moved to the beta conditions; charged per User. Until then an operator command allows sending |
-| After a restore | Sending is off until Joel turns it on, and Deliveries that were waiting become uncertain |
+| After a restore | Sending is off until Joel turns it on, and Deliveries that were waiting become uncertain. A Device whose tokens were lost signs in again and keeps its store |
+| When our outbound Postfix can't take mail | Tried for 5 days, with an alert after the first hour |
+| Suppressing addresses | Only on a report from our own outbound Postfix |
+| Draft conflicts | Found by the hash of the raw draft a save started from, not by version |
 | Archiving | A sixth System label, Archive, which replaces Inbox ([ADR 0025](adr/0025-archive-is-a-system-label.md)) |
 | Mail taken out of Junk | Threaded as if it had just arrived |
 | Free trial | How long it lasts and how it ends are beta entry conditions |
