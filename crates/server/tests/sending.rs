@@ -118,8 +118,10 @@ async fn allowing_and_pausing_are_audited_and_the_first_time_is_kept(db: PgPool)
     assert_eq!(joel.allow().await, None);
 
     let entries: Vec<(String, Value)> = sqlx::query_as(
-        "SELECT actor, after - 'sending_first_allowed_at' FROM audit_entries
+        "SELECT actor, after - 'sending_first_allowed_at' - 'sending_paused_at'
+         FROM audit_entries
          WHERE table_name = 'workspaces' AND action = 'update' AND workspace_id = $1
+           AND after ? 'sending_allowed'
          ORDER BY at, id",
     )
     .bind(joel.workspace)

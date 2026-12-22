@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspaces SET sending_allowed = false, sending_paused_at = now()\n         WHERE id = $1 AND sending_allowed",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3773f62192945b56a309c138e4fe3537fb62a74763574c44b527e9c65d962f83"
+}

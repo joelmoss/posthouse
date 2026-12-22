@@ -21,6 +21,7 @@ Anyone can sign up, so a Workspace can't send until Joel allows it. Two columns
 of `workspaces` hold this:
 
 - `sending_allowed` says whether it may send now. It starts false.
+- `sending_paused_at` is when its current pause began, if it is paused.
 - `sending_first_allowed_at` is when it was first allowed. Pausing keeps it, and
   so does allowing it again, since the sending limits will count from it.
 
@@ -77,7 +78,7 @@ A Delivery is a row of `deliveries`:
 | `sender`, `recipients` | The envelope: the From Address, and everyone in To, Cc and Bcc, each once. |
 | `state`, `state_changed_at` | `waiting`, `handing_over`, `handed_over`, `uncertain` or `failed`, and since when. |
 | `handovers` | How many times it has been marked as handing over. |
-| `trying_since`, `held_since` | Its 5 days of trying ([How long it is tried for](#how-long-it-is-tried-for)). |
+| `trying_since` | Its 5 days of trying ([How long it is tried for](#how-long-it-is-tried-for)). |
 | `late_alerted_at` | When Joel was told it hadn't gone after an hour. |
 
 A Delivery goes with its Mailbox. It isn't audited, since it is mail.
@@ -145,9 +146,9 @@ A Delivery is **held** in two cases. The job finishes and looks again every 5
 minutes, which uses up no tries:
 
 - **While its Workspace may not send.** That time doesn't count towards the 5
-  days. `held_since` says when the job first found it held, and when it is let
-  go, `trying_since` moves later by as long. The job may find a pause up to 30
-  minutes after it began, and that much does count.
+  days, whether or not a worker ran meanwhile. Allowing the Workspace again
+  moves `trying_since` later by as long as the pause held it, counted from
+  `sending_paused_at`.
 - **While its Domain isn't Sending-ready or later.** That time does count, so
   old mail doesn't go out weeks later.
 

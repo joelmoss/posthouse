@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspaces SET sending_paused_at = NULL\n         WHERE id = $1 AND sending_paused_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e6e93042fc614a5fd292f301ecdf2cd76cb62c6446eec4f3de7ff1448682caed"
+}
