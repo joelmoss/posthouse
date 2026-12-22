@@ -57,3 +57,11 @@ enable_long_queue_ids = yes
 
 # Postfix's own troubles are in its log, never mailed out.
 notify_classes =
+
+# Each message starts with its Delivery's ID, which goes in the log beside
+# Postfix's own queue ID, so a Delivery can be looked up here
+# (docs/sending-mail.md). Only the message's own header counts, never one in a
+# message attached to it.
+header_checks = regexp:{ {/^X-Posthouse-Delivery:/ INFO} }
+mime_header_checks =
+nested_header_checks =

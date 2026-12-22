@@ -70,6 +70,12 @@ class Kept(unittest.TestCase):
             "qmgr[269]: 4jtsmw4D7PzBYjv: from=<joel@example.com>, size=217, nrcpt=2 (queue active)",
             "qmgr[269]: 4jtsmw4D7PzBYjv: from=<[address]>, size=217, nrcpt=2 (queue active)",
         )
+        delivery = "info: header X-Posthouse-Delivery: 5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:2"
+        self.check(
+            "cleanup[9]: 4jtsmw4D7PzBYjv: " + delivery
+            + " from localhost[127.0.0.1]; from=<joel@example.com> to=<ann@example.org> proto=ESMTP helo=<x>",
+            "cleanup[9]: 4jtsmw4D7PzBYjv: " + delivery,
+        )
         self.check(
             "smtpd[303]: NOQUEUE: reject: RCPT from localhost[127.0.0.1]: 550 5.1.1 <ann@example.org>: "
             "Recipient address rejected; from=<joel@example.com> to=<ann@example.org> proto=ESMTP helo=<x>",
@@ -107,6 +113,7 @@ class Removed(unittest.TestCase):
             "message-id=<SECRET@example.com>",
             "warning: header Subject: SECRET from x[192.0.2.1]; from=<a@example.com>",
             "info: header SECRET",
+            "info: header X-Posthouse-Delivery: SECRET from x[192.0.2.1]; from=<SECRET@x.test>",
             "reject: RCPT from x[192.0.2.1]: 554 5.7.1 <SECRET@example.org>: refused; from=<SECRET@x.test>",
             "warning: SECRET@example.org isn't an address",
             "fatal: SECRET",
