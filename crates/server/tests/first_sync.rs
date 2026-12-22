@@ -30,6 +30,7 @@ async fn labels_come_with_the_version_to_start_from(db: PgPool) {
                 { "id": clients, "version": 2, "name": "Work/Clients", "role": null },
             ],
             "version": 3,
+            "history": history(&db).await,
         })
     );
 }

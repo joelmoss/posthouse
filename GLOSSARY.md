@@ -181,6 +181,11 @@ _Avoid_: Task, cron job, background worker (the worker is what runs a Job)
 A Mailbox's change counter. It only goes up; every Message and Label records
 the version at which it last changed.
 
+**History**:
+The run of versions between one restore from a backup and the next. The same
+Version in two Histories can mean different changes.
+_Avoid_: Epoch, generation, timeline (that is Postgres's)
+
 **Deletion marker**:
 A record that something was removed from a Mailbox, and at which version, so
 devices that have been away learn of it. Kept for a limited time.

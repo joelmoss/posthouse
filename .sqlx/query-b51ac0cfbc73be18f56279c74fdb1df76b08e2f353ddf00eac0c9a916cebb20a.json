@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT h.id FROM histories h JOIN database_timeline() t\n         ON h.system_identifier = t.system_identifier AND h.timeline = t.timeline",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "histories",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b51ac0cfbc73be18f56279c74fdb1df76b08e2f353ddf00eac0c9a916cebb20a"
+}

@@ -39,6 +39,19 @@ impl Store {
         })
     }
 
+    /// The history the synced version belongs to, or `None` before the
+    /// Mailbox's first sync has finished, if that was before the server named
+    /// its histories, or if it isn't stored.
+    pub fn synced_history(&self, mailbox_id: Uuid) -> Result<Option<Uuid>> {
+        self.readers.read(|conn| {
+            let history = conn
+                .prepare_cached("SELECT synced_history FROM mailboxes WHERE id = ?1")?
+                .query_row([mailbox_id], |row| row.get(0))
+                .optional()?;
+            Ok(history.flatten())
+        })
+    }
+
     /// The Mailbox's Labels, by name.
     pub fn labels(&self, mailbox_id: Uuid) -> Result<Vec<Label>> {
         self.readers.read(|conn| {

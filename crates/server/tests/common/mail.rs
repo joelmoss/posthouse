@@ -175,6 +175,23 @@ pub async fn add_label(db: &PgPool, mailbox: Uuid, message: Uuid, label: Uuid) {
     write.commit().await.unwrap();
 }
 
+/// The history the database is in.
+pub async fn history(db: &PgPool) -> Uuid {
+    let mut conn = db.acquire().await.unwrap();
+    posthouse_server::history::current(&mut conn, db)
+        .await
+        .unwrap()
+}
+
+/// Leaves the database as a restore from a backup does: the history it was in
+/// belongs to an earlier timeline than the one Postgres is now on.
+pub async fn restore(db: &PgPool) {
+    sqlx::query("UPDATE histories SET timeline = timeline - 1")
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 /// Marks the Message read, which gives it a new version.
 pub async fn mark_read(db: &PgPool, mailbox: Uuid, message: Uuid) {
     let mut write = begin(db, mailbox).await;

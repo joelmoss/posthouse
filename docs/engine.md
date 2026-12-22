@@ -54,7 +54,7 @@ store.write(move |w| {
 
 | Table | What |
 | --- | --- |
-| `mailboxes` | Each Mailbox from `/v1/me`, and the version the store has synced it to (`NULL` until its first sync ends) |
+| `mailboxes` | Each Mailbox from `/v1/me`, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
 | `labels` | Each Label, as the protocol sends it |
 | `messages` | Each Message, with every field in section 6 of the sync spec |
 | `message_labels` | The Labels each Message carries |
@@ -225,9 +225,10 @@ tests use.
   Then it waits until something wakes it. It doesn't poll; the live
   connection wakes it.
 - A Mailbox is behind when `/v1/me` gives it a version other than the
-  store's synced version, or when it has never had a first sync. A version
-  below the store's means a server restore: the changes call answers `410`
-  and the Mailbox resyncs.
+  store's synced version, or when it has never had a first sync. It is also
+  behind when `/v1/me` names a History other than the one it was synced in,
+  which means a server restore: the changes call answers `410` and the Mailbox
+  resyncs.
 - A wake cuts a wait short only if it came after the pass that failed. The
   start's own wake can't cut a `Retry-After` short.
 - `sync_now()` and `network_changed()` sync every Mailbox now, and reset
@@ -255,9 +256,9 @@ tests use.
   the list is removed from the store, and its Views are named in
   `views_changed`. A new one has no synced version, so it gets a first sync.
 - **First sync.** The Labels and the version `V`, then the Messages page by
-  page, then changes since `V`. `V` is saved with the last page of Messages,
-  in the same write. A first sync stopped part-way starts again from the
-  start.
+  page, then changes since `V`. `V` and its History are saved with the last
+  page of Messages, in the same write. A first sync stopped part-way starts
+  again from the start.
 - **A first sync replaces what the store holds.** The server's copy of each
   Label and Message wins, whatever its version, since rows from a first
   sync that stopped, or from before a server restore, can't be trusted. The
@@ -266,7 +267,8 @@ tests use.
 - **Changes** since the synced version, page by page. The new version is
   saved with the last page, so a sync stopped part-way starts again from the
   old version.
-- **Resync.** `410 changes-expired` runs a first sync again. If the changes
+- **Resync.** `410 changes-expired` runs a first sync again, and so does a
+  synced version with no History, left by an older engine. If the changes
   that end it have expired too, it runs once more. If those expire as well,
   the status is `Failing` and the loop waits as for a `5xx`.
 - Each Mailbox syncs on its own. One failing doesn't stop the others.

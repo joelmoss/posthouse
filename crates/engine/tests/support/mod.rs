@@ -133,6 +133,8 @@ struct Gate {
 
 struct State {
     user: Uuid,
+    /// The history the Mailboxes' versions belong to.
+    history: Uuid,
     mailboxes: BTreeMap<Uuid, FakeMailbox>,
     access: Vec<String>,
     refresh: Option<String>,
@@ -186,6 +188,7 @@ impl FakeServer {
         FakeServer {
             state: Arc::new(Mutex::new(State {
                 user: Uuid::now_v7(),
+                history: Uuid::now_v7(),
                 mailboxes: BTreeMap::new(),
                 access: Vec::new(),
                 refresh: None,
@@ -216,6 +219,16 @@ impl FakeServer {
 
     pub fn page_size(&self, size: usize) {
         self.state().page_size = size;
+    }
+
+    /// Begins a new history, as a restore from a backup does. The test
+    /// changes what the Mailboxes hold.
+    pub fn restore(&self) {
+        self.state().history = Uuid::now_v7();
+    }
+
+    pub fn history(&self) -> Uuid {
+        self.state().history
     }
 
     /// A new Mailbox with an Inbox and a Sent label.
@@ -875,6 +888,7 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
         }
         (Method::Get, ["v1", "me"]) => json(&Me {
             user: UserSummary { id: state.user },
+            history: state.history,
             workspaces: vec![WorkspaceSummary {
                 id: WORKSPACE,
                 name: "Home".into(),
@@ -898,6 +912,7 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                 "labels" => json(&Labels {
                     labels: mailbox.labels.clone(),
                     version: mailbox.summary.version,
+                    history: state.history,
                 }),
                 "messages" => {
                     let mut messages = mailbox.messages.clone();
@@ -908,6 +923,9 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                         messages: messages[offset..end].to_vec(),
                         next_cursor: (end < messages.len()).then(|| end.to_string()),
                     })
+                }
+                "changes" if query("history") != Some(state.history.to_string()) => {
+                    problem(410, "changes-expired", None)
                 }
                 "changes" => changes(mailbox, query("since"), query("cursor"), page_size),
                 _ => problem(404, "not-found", None),

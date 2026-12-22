@@ -11,6 +11,7 @@ pub mod cleanup;
 pub mod db;
 pub mod dkim;
 pub mod heartbeat;
+pub mod history;
 pub mod http;
 pub mod ingest;
 pub mod jobs;

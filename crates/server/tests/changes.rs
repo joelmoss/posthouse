@@ -164,6 +164,7 @@ async fn a_bad_since_or_cursor_is_a_bad_request(db: PgPool) {
         "since=%2B1".to_owned(),
         "since=one".to_owned(),
         "since=0&cursor=not-ours".to_owned(),
+        "since=0&history=not-one".to_owned(),
         // A cursor issued for another `since`.
         format!("since=1&cursor={cursor}"),
     ] {
@@ -226,6 +227,43 @@ async fn a_device_paging_through_a_restored_mailbox_must_resync(db: PgPool) {
 
     assert_eq!(response.status, StatusCode::GONE);
     assert_eq!(response.problem(), "changes-expired");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_version_from_before_a_restore_must_resync_however_far_the_mailbox_has_moved_on(
+    db: PgPool,
+) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    many_messages(&db, mailbox, 501).await;
+    let before = history(&db).await;
+    let since_0 = format!("since=0&history={before}");
+    let page = changes(&app, &token, mailbox, &since_0).await.body;
+    let cursor = page["next_cursor"].as_str().unwrap();
+
+    restore(&db).await;
+    message(&db, mailbox, "New", "2026-12-04T10:00:00Z", &[]).await;
+
+    // The versions are all in range: only the history gives them away.
+    for query in [
+        format!("since=1&history={before}"),
+        format!("since=2&history={before}"),
+        format!("{since_0}&cursor={cursor}"),
+    ] {
+        let response = changes(&app, &token, mailbox, &query).await;
+
+        assert_eq!(response.status, StatusCode::GONE, "{query}");
+        assert_eq!(response.problem(), "changes-expired", "{query}");
+    }
+
+    let after = get_signed_in(&app, "/v1/me", &token).await.body["history"].clone();
+    let labels = get_signed_in(&app, &format!("/v1/mailboxes/{mailbox}/labels"), &token).await;
+    assert_ne!(after, json!(before));
+    assert_eq!(labels.body["history"], after);
+    let query = format!("since=1&history={}", after.as_str().unwrap());
+    let response = changes(&app, &token, mailbox, &query).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(response.body["messages"][0]["subject"], "New");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
