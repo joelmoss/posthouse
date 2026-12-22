@@ -404,17 +404,22 @@ payment, the iPhone app, search, import, actions such as archive and labels.
        lives in the private `posthouse-ops` repository, since it works
        through real servers and credentials.
 
+    **Done** on 2026-12-22, when the checks below passed on the production
+    server. For the rebuild, incoming mail and the backend were stopped and
+    the change log archived before the server was deleted, so nothing was
+    lost, and the loss from an unexpected failure wasn't tested.
+
 **Done when**
 
-- [ ] Joel signs up for a test subdomain on posthouse.email from scratch, with
+- [x] Joel signs up for a test subdomain on posthouse.email from scratch, with
   a passkey, and every DNS record shows green.
-- [ ] Mail sent from Gmail, Outlook and a mailing list to the test addresses
+- [x] Mail sent from Gmail, Outlook and a mailing list to the test addresses
   appears in the Mac app within seconds, and reads correctly.
-- [ ] Mail to an address that doesn't exist is refused during SMTP, and a spam
+- [x] Mail to an address that doesn't exist is refused during SMTP, and a spam
   test message (GTUBE) is refused or lands in Junk.
-- [ ] With the network off, the Mac app still shows the mail it has, and
+- [x] With the network off, the Mac app still shows the mail it has, and
   catches up when the network returns.
-- [ ] The server is deleted and rebuilt from Ansible, the database restored
+- [x] The server is deleted and rebuilt from Ansible, the database restored
   from its archive, and nothing is lost beyond the last few minutes.
 
 ## Parallel track: sending setup and warm-up
@@ -509,9 +514,10 @@ anywhere, because it has no public mail IPs.
     sends no mail of its own, SPF `-all` and DMARC `p=reject` at its apex.
     Addresses live for 5 minutes, so a move to a new server is quick, and
     the rest for an hour. No `www` yet. `posthouse.email`'s own mail
-    records, MTA-STS and TLS-RPT come with the sending track, and the M1
-    test subdomain's records are added to the file in step 7, as a
-    customer adds them to their own DNS.
+    records, MTA-STS and TLS-RPT come with the sending track. The M1 test
+    subdomain is on a domain of Joel's own, since sign-up refuses
+    Posthouse's domains, so its records go in that domain's DNS, as a
+    customer's do.
   - **The addresses aren't in this repository.** The file reads the
     server's IPv4 and IPv6 from `dns/addresses.json` in `posthouse-ops`.
     Until the real server is built it holds documentation addresses
