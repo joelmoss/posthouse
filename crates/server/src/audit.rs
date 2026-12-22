@@ -11,8 +11,10 @@
 //! their month partitions, as the one role allowed to.
 
 use axum::extract::FromRequestParts;
+use axum::http::HeaderMap;
 use axum::http::header::USER_AGENT;
 use axum::http::request::Parts;
+use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::fmt;
 use std::net::IpAddr;
@@ -167,12 +169,18 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Problem> {
         let ClientIp(ip) = ClientIp::from_request_parts(parts, state).await?;
-        let user_agent = parts
-            .headers
+        Ok(Self::new(ip, &parts.headers))
+    }
+}
+
+impl Caller {
+    /// A caller at `ip`, with the user agent these headers name.
+    pub fn new(ip: IpAddr, headers: &HeaderMap) -> Self {
+        let user_agent = headers
             .get(USER_AGENT)
             .and_then(|value| value.to_str().ok())
             .map(|value| value.chars().take(USER_AGENT_LENGTH).collect());
-        Ok(Self { ip, user_agent })
+        Self { ip, user_agent }
     }
 }
 
@@ -231,6 +239,33 @@ pub async fn record(
         via.table(),
         via.id().to_string(),
         action,
+        acting.ip(),
+        acting.user_agent()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records a change to a row of a table with no audit trigger, as `acting`
+/// says: the columns that changed, before and after.
+pub async fn record_change(
+    conn: &mut PgConnection,
+    acting: &Acting<'_>,
+    table: &str,
+    row_id: &str,
+    before: Value,
+    after: Value,
+) -> sqlx::Result<()> {
+    sqlx::query!(
+        "INSERT INTO audit_entries
+             (actor, table_name, row_id, action, before, after, ip, user_agent)
+         VALUES ($1, $2, $3, 'update', $4, $5, $6::text::inet, $7)",
+        acting.actor.to_string(),
+        table,
+        row_id,
+        before,
+        after,
         acting.ip(),
         acting.user_agent()
     )

@@ -40,29 +40,34 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn(require_app_version))
         .layer(DefaultBodyLimit::max(API_BODY_LIMIT));
 
-    Router::new()
-        .route("/health", get(health))
-        .nest("/v1", api)
-        .merge(web::routes(state.clone()))
-        .with_state(state)
-        .layer(
-            // One line per request: method, route, status and duration.
-            // Never headers, bodies or query strings, which carry tokens,
-            // passwords and mail, and never the path a route matched, such
-            // as `/v1/mailboxes/{mailbox_id}/raw/{hash}`, whose hash would
-            // tell anyone reading the logs which messages a Mailbox holds.
-            // Only a path no route matched is logged as it came.
-            TraceLayer::new_for_http()
-                .make_span_with(|request: &Request| {
-                    let path = match request.extensions().get::<MatchedPath>() {
-                        Some(route) => route.as_str(),
-                        None => request.uri().path(),
-                    };
-                    tracing::info_span!("request", method = %request.method(), path)
-                })
-                .on_request(())
-                .on_response(DefaultOnResponse::new().level(Level::INFO)),
-        )
+    logged(
+        Router::new()
+            .route("/health", get(health))
+            .nest("/v1", api)
+            .merge(web::routes(state.clone()))
+            .with_state(state),
+    )
+}
+
+/// Logs one line per request: method, route, status and duration. Never
+/// headers, bodies or query strings, which carry tokens, passwords and mail,
+/// and never the path a route matched, such as
+/// `/v1/mailboxes/{mailbox_id}/raw/{hash}`, whose hash would tell anyone
+/// reading the logs which messages a Mailbox holds. Only a path no route
+/// matched is logged as it came.
+pub(crate) fn logged(router: Router) -> Router {
+    router.layer(
+        TraceLayer::new_for_http()
+            .make_span_with(|request: &Request| {
+                let path = match request.extensions().get::<MatchedPath>() {
+                    Some(route) => route.as_str(),
+                    None => request.uri().path(),
+                };
+                tracing::info_span!("request", method = %request.method(), path)
+            })
+            .on_request(())
+            .on_response(DefaultOnResponse::new().level(Level::INFO)),
+    )
 }
 
 /// For monitoring: healthy while Postgres answers within two seconds.

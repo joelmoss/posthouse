@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.relname::text AS \"name!\"\n           FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid\n           WHERE t.tgfoid = 'audit_row'::regproc AND c.relnamespace = 'public'::regnamespace\n           UNION SELECT unnest(ARRAY['jobs', 'web_sessions'])\n           ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "813465124fecd7f64b94e5131324726e854105b54cbe9faa7069851b5765dbb5"
+}

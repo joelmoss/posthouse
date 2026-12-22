@@ -29,6 +29,7 @@ a Mac with Apple silicon, Xcode and
 bin/dev up      # Postgres, Postfix, Rspamd, and stand-ins for S3 and other mail servers
 bin/dev smoke   # check each part works
 bin/dev serve   # the server, at https://posthouse.localhost through your Caddy
+bin/dev admin   # its admin pages, at http://localhost:8091
 cargo test --workspace
 
 bin/build-bridge # the engine as an XCFramework, for the apps

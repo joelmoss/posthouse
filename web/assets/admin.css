@@ -1,0 +1,244 @@
+/* The admin pages, served only to Posthouse's staff over Tailscale. They use
+   site.css's tokens and components, and add a row of links between pages,
+   the filter and the lists. */
+
+.admin-page .masthead {
+  flex-wrap: wrap;
+  gap: 1rem 2rem;
+}
+
+.pages,
+.shows {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+}
+
+.pages a,
+.shows a {
+  padding: 0.35rem 0;
+  border-radius: 6px;
+  border-block: 2px solid transparent;
+  color: var(--muted);
+  font-weight: 560;
+  text-decoration: none;
+}
+
+.pages a:hover,
+.shows a:hover {
+  color: var(--text);
+}
+
+.pages a[aria-current],
+.shows a[aria-current] {
+  border-radius: 0;
+  border-block-end-color: currentColor;
+  color: var(--text);
+}
+
+.pages a:focus-visible,
+.shows a:focus-visible {
+  border-radius: 6px;
+}
+
+.shows {
+  margin: 0 0 1.5rem;
+  border-block-end: 1px solid var(--line);
+}
+
+.shows a {
+  margin-block-end: -1px;
+}
+
+.count {
+  margin-inline-start: 0.15rem;
+  color: var(--muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+select {
+  width: 100%;
+  min-height: 2.95rem;
+  padding: 0.7rem 0.8rem;
+  font: inherit;
+  color: var(--text);
+  /* The arrow: the browser's own sits hard against the rounded border. */
+  background:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%) right 1.2rem center / 0.4rem 0.4rem no-repeat,
+    linear-gradient(-45deg, transparent 50%, var(--muted) 50%) right 0.8rem center / 0.4rem 0.4rem no-repeat,
+    var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  appearance: none;
+}
+
+/* High contrast leaves out backgrounds, so the arrow is the browser's. */
+@media (forced-colors: active) {
+  select {
+    appearance: auto;
+  }
+}
+
+select:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px var(--focus);
+}
+
+.invalid select {
+  border-color: var(--danger);
+}
+
+/* Safari draws an empty time in its own shape, shorter than the others. */
+input[type="datetime-local"] {
+  min-width: 0;
+  min-height: 2.95rem;
+  appearance: none;
+}
+
+.times {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  column-gap: 1.25rem;
+}
+
+.results {
+  margin: 2.25rem 0 0;
+  padding-block-start: 1.75rem;
+  border-block-start: 1px solid var(--line);
+}
+
+.results > h2,
+.again h2 {
+  margin: 0 0 1rem;
+  font-size: 1.1rem;
+  letter-spacing: -0.01em;
+}
+
+.nothing {
+  margin: 0;
+  color: var(--muted);
+}
+
+.item {
+  margin: 0 0 1rem;
+  padding: 1.1rem 1.25rem 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+}
+
+.item-head h2,
+.item-head h3 {
+  margin: 0;
+  min-width: 0;
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.item-head time {
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-page .field-row dt {
+  padding-top: 0.1rem;
+  overflow-wrap: anywhere;
+}
+
+.admin-page .field-row dd {
+  overflow-wrap: anywhere;
+}
+
+.under {
+  display: block;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.clipped {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.changes {
+  margin: 0.75rem 0 0;
+}
+
+.changes summary {
+  width: fit-content;
+  border-radius: 6px;
+  color: var(--accent);
+  font-size: 0.9rem;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.changes summary:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 4px var(--focus);
+}
+
+.changes .entries {
+  margin: 0.5rem 0 0;
+}
+
+.was,
+.now {
+  display: block;
+}
+
+.was {
+  color: var(--muted);
+}
+
+pre {
+  margin: 0;
+  padding: 0.5rem 0.65rem;
+  border-radius: 6px;
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.badge.dead {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+
+.badge.late {
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  color: var(--warn);
+}
+
+.notice.good {
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  background: color-mix(in srgb, var(--ok) 8%, transparent);
+  color: var(--text);
+}
+
+.again {
+  margin: 2.25rem 0 0;
+  padding-block-start: 1.75rem;
+  border-block-start: 1px solid var(--line);
+}
+
+.paging {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 1.5rem 0 0;
+}

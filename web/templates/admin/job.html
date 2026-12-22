@@ -1,0 +1,45 @@
+{% extends "admin/layout.html" %}
+{% block title %}{{ job.kind }}{% endblock %}
+{% block on_jobs %} aria-current="true"{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/jobs?show={{ job.state()|lower }}">Job queue</a></p>
+<h1 class="domain-name">{{ job.kind }} <span class="badge{% if job.dead_at.is_some() %} dead{% else if job.attempts > 0 || job.overdue %} late{% endif %}">{{ job.state() }}{% if job.overdue %}, overdue{% endif %}</span></h1>
+{% if let Some(refused) = refused %}<p class="notice" role="alert">{{ refused }}</p>{% endif %}
+<dl class="entries">
+  {% if let Some(dead_at) = job.dead_at %}
+  <div class="field-row"><dt>Died</dt><dd>{{ dead_at }}</dd></div>
+  {% else %}
+  <div class="field-row"><dt>Due</dt><dd>{{ job.run_at }}</dd></div>
+  {% endif %}
+  <div class="field-row"><dt>Queued</dt><dd>{{ job.created_at }}</dd></div>
+  <div class="field-row"><dt>Failed tries</dt><dd>{{ job.tries() }}</dd></div>
+  <div class="field-row"><dt>ID</dt><dd><code>{{ job.id }}</code></dd></div>
+  {% if job.no_mail() %}
+  {% if let Some(key) = job.key %}<div class="field-row"><dt>Key</dt><dd><code>{{ key }}</code></dd></div>{% endif %}
+  <div class="field-row"><dt>Payload</dt><dd><pre>{{ payload }}</pre></dd></div>
+  {% if let Some(error) = job.last_error %}<div class="field-row"><dt>Last error</dt><dd><pre>{{ error }}</pre></dd></div>{% endif %}
+  {% else %}
+  <div class="field-row"><dt>Details</dt><dd>Its key, payload and last error aren't shown, since this kind of job may read mail.</dd></div>
+  {% endif %}
+</dl>
+{% if job.dead_at.is_some() %}
+<section class="again" aria-labelledby="again-title">
+  <h2 id="again-title">Run it again</h2>
+  {% if let Some(twin) = twin %}
+  <p>There's no need. <a href="/jobs/{{ twin.id }}">Another job with the same key</a> is waiting, due {{ twin.run_at }}, and will do the same work.</p>
+  {% else %}
+  <p>Fix what made it fail first. It is then due at once, with all its tries again.</p>
+  <form method="post" action="/jobs/{{ job.id }}/run-again">
+    <div class="field{% if error.is_some() %} invalid{% endif %}">
+      <label for="reason">Reason</label>
+      <input id="reason" name="reason" value="{{ reason }}" maxlength="{{ reason_length }}" autocomplete="off" required
+             aria-describedby="reason-hint{% if error.is_some() %} reason-error{% endif %}"{% if error.is_some() %} aria-invalid="true" autofocus{% endif %}>
+      <p class="hint" id="reason-hint">Kept in the audit trail with your name. Leave out anything from a message.</p>
+      {% if let Some(error) = error %}<p class="error" id="reason-error" role="alert">{{ error }}</p>{% endif %}
+    </div>
+    <button type="submit">Run again</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

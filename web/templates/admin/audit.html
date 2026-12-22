@@ -1,0 +1,108 @@
+{% extends "admin/layout.html" %}
+{% block title %}Audit trail{% endblock %}
+{% block on_audit %} aria-current="page"{% endblock %}
+{% block content %}
+<h1>Audit trail</h1>
+<p class="lede">Who changed a Workspace's people and setup, and every sign-in and sign-out, for the last 12 months. Times are in UTC.</p>
+<search>
+  <form class="filter" method="get" action="/audit">
+    <div class="field{% if errors.workspace.is_some() %} invalid{% endif %}">
+      <label for="workspace">Workspace</label>
+      <input id="workspace" name="workspace" value="{{ filter.workspace }}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
+             aria-describedby="workspace-hint{% if errors.workspace.is_some() %} workspace-error{% endif %}"{% if errors.workspace.is_some() %} aria-invalid="true"{% endif %}>
+      <p class="hint" id="workspace-hint">Its name or ID.</p>
+      {% if let Some(error) = errors.workspace %}<p class="error" id="workspace-error" role="alert">{{ error }}</p>{% endif %}
+    </div>
+    <div class="field{% if errors.person.is_some() %} invalid{% endif %}">
+      <label for="person">Person</label>
+      <input id="person" name="person" value="{{ filter.person }}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
+             aria-describedby="person-hint{% if errors.person.is_some() %} person-error{% endif %}"{% if errors.person.is_some() %} aria-invalid="true"{% endif %}>
+      <p class="hint" id="person-hint">The address they signed up with, or their ID.</p>
+      {% if let Some(error) = errors.person %}<p class="error" id="person-error" role="alert">{{ error }}</p>{% endif %}
+    </div>
+    <div class="field{% if errors.table.is_some() %} invalid{% endif %}">
+      <label for="table">Table</label>
+      <select id="table" name="table"{% if errors.table.is_some() %} aria-invalid="true" aria-describedby="table-error"{% endif %}>
+        <option value="">Any table</option>
+        {% for table in tables %}<option{% if *table == filter.table %} selected{% endif %}>{{ table }}</option>{% endfor %}
+      </select>
+      {% if let Some(error) = errors.table %}<p class="error" id="table-error" role="alert">{{ error }}</p>{% endif %}
+    </div>
+    <div class="times">
+      <div class="field{% if errors.from.is_some() %} invalid{% endif %}">
+        <label for="from">From (UTC)</label>
+        <input id="from" name="from" type="datetime-local" value="{{ filter.from }}"{% if errors.from.is_some() %} aria-invalid="true" aria-describedby="from-error"{% endif %}>
+        {% if let Some(error) = errors.from %}<p class="error" id="from-error" role="alert">{{ error }}</p>{% endif %}
+      </div>
+      <div class="field{% if errors.until.is_some() %} invalid{% endif %}">
+        <label for="until">Until (UTC)</label>
+        <input id="until" name="until" type="datetime-local" value="{{ filter.until }}"{% if errors.until.is_some() %} aria-invalid="true" aria-describedby="until-error"{% endif %}>
+        {% if let Some(error) = errors.until %}<p class="error" id="until-error" role="alert">{{ error }}</p>{% endif %}
+      </div>
+    </div>
+    <div class="actions">
+      <button type="submit">Show entries</button>
+      {% if !filter.is_empty() %}<a class="button secondary" href="/audit">Clear</a>{% endif %}
+    </div>
+  </form>
+</search>
+{% if !errors.any() %}
+<section class="results" aria-labelledby="entries-title">
+  <h2 id="entries-title">Entries</h2>
+  {% if entries.is_empty() %}
+  <p class="nothing">{% if newest.is_some() %}There are no older entries.{% else if filter.is_empty() %}Nothing has been recorded yet.{% else %}No entries match. Try a wider time, or clear a field.{% endif %}</p>
+  {% endif %}
+  {% for entry in entries %}
+  <article class="item" aria-labelledby="entry-{{ loop.index }}">
+    <header class="item-head">
+      <h3 id="entry-{{ loop.index }}">{{ entry.did }}{% if let Some(table) = entry.table %} <code>{{ table }}</code>{% endif %}</h3>
+      <time datetime="{{ entry.iso }}">{{ entry.at }}</time>
+    </header>
+    <dl class="entries">
+      <div class="field-row">
+        <dt>Who did it</dt>
+        <dd>{{ entry.who }}{% if let Some(actor) = entry.actor %}<code class="under">{{ actor }}</code>{% endif %}</dd>
+      </div>
+      {% if let Some(workspace) = entry.workspace %}
+      <div class="field-row"><dt>Workspace</dt><dd><a href="/audit?workspace={{ workspace.id }}">{{ workspace.name }}</a></dd></div>
+      {% endif %}
+      {% if let Some(person) = entry.person %}
+      <div class="field-row"><dt>Person</dt><dd><a href="/audit?person={{ person.id }}">{{ person.name }}</a></dd></div>
+      {% endif %}
+      {% if let Some(row) = entry.row %}
+      <div class="field-row"><dt>Row</dt><dd><code>{{ row }}</code></dd></div>
+      {% endif %}
+      {% if let Some(ip) = entry.ip %}
+      <div class="field-row"><dt>From</dt><dd>{{ ip }}{% if let Some(agent) = entry.user_agent %}<span class="under">{{ agent }}</span>{% endif %}</dd></div>
+      {% endif %}
+    </dl>
+    {% if !entry.changes.is_empty() %}
+    <details class="changes"{% if entry.update %} open{% endif %}>
+      <summary>{% if entry.update %}What changed{% else %}What it held{% endif %}</summary>
+      <dl class="entries">
+        {% for change in entry.changes %}
+        <div class="field-row">
+          <dt><code>{{ change.column }}</code></dt>
+          <dd>
+            {% if entry.update && change.before != change.after %}
+            {% if let Some(before) = change.before %}<span class="was"><span class="visually-hidden">Was </span><code>{{ before }}</code></span>{% endif %}
+            {% if let Some(after) = change.after %}<span class="now"><span aria-hidden="true">→</span><span class="visually-hidden">Now </span> <code>{{ after }}</code></span>{% endif %}
+            {% else if let Some(value) = change.after %}<code>{{ value }}</code>
+            {% else if let Some(value) = change.before %}<code>{{ value }}</code>{% endif %}
+          </dd>
+        </div>
+        {% endfor %}
+      </dl>
+    </details>
+    {% endif %}
+  </article>
+  {% endfor %}
+  {% if newest.is_some() || older.is_some() %}
+  <nav class="paging" aria-label="More entries">
+    {% if let Some(newest) = newest %}<a class="button secondary" href="{{ newest }}">Newest</a>{% endif %}
+    {% if let Some(older) = older %}<a class="button secondary" href="{{ older }}">Older</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

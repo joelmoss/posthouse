@@ -34,6 +34,7 @@ record instead.
 | [0026](0026-a-restore-begins-a-new-history.md) | A restore begins a new history, and every version belongs to one |
 | [0027](0027-keep-the-store-until-someone-says-otherwise.md) | Keep the store until someone says otherwise, superseding a consequence each of 0022 and 0023 |
 | [0028](0028-operators-actions-audited-by-code.md) | An operator's action on a Delivery or a job is audited by code, not by trigger |
+| [0028](0028-admin-pages-behind-tailscale-serve.md) | The admin pages are on a Unix socket behind `tailscale serve`, which says who is asking |
 | [0030](0030-keep-a-store-that-wont-open-or-has-no-history.md) | Keep a store that won't open at launch, or that has no History, superseding part of 0027 |
 | [0031](0031-deleted-mail-is-kept-15-days.md) | Deleted mail is kept 15 days, so it can be brought back, superseding a consequence of 0018 |
 | [0032](0032-what-outlasts-a-deletion-and-what-a-restore-undoes.md) | What outlasts a deletion, and what a restore undoes, superseding two consequences of 0031, with an exception to 0002 for bringing a message back |

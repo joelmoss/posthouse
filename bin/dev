@@ -9,6 +9,8 @@
 #   bin/dev migrate  bring the local database up to date
 #   bin/dev serve    migrate, then run the server at https://posthouse.localhost,
 #                    answering local Postfix's recipient lookups and taking its mail
+#   bin/dev admin    open the way to bin/dev serve's admin pages, at
+#                    http://localhost:8091 (Ctrl-C to stop)
 #   bin/dev prepare  migrate, then refresh .sqlx/ after changing a query
 #   bin/dev status   show what is running
 #   bin/dev logs     follow the logs (add a service name to narrow them)
@@ -37,6 +39,9 @@ caddy_admin=http://localhost:2019
 site_host=posthouse.localhost
 socketmap_port=7025
 lmtp_port=2424
+admin_port=8091
+admin_socket=${TMPDIR:-/tmp}/posthouse-admin.sock
+admin_login=operator@example.com
 
 pass() { printf '  \033[32m✓\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31m✗\033[0m %s\n' "$1"; exit 1; }
@@ -697,7 +702,15 @@ serve() {
   cargo run --quiet --package posthouse-server -- migrate
   echo "Serving https://$site_host, Postfix's lookups on $(postfix_listen $socketmap_port) and its mail on $(postfix_listen $lmtp_port) (Ctrl-C to stop)"
   server_settings
-  env "${server_env[@]}" cargo run --quiet --package posthouse-server -- serve
+  env "${server_env[@]}" POSTHOUSE_ADMIN_SOCKET="$admin_socket" \
+    POSTHOUSE_ADMIN_ORIGIN="http://localhost:$admin_port" POSTHOUSE_ADMIN_LOGINS="$admin_login" \
+    cargo run --quiet --package posthouse-server -- serve
+}
+
+# Stands in for Tailscale, which serves the admin pages in production.
+admin() {
+  echo "The admin pages are at http://localhost:$admin_port (Ctrl-C to stop)"
+  exec "$root/infra/local/admin-proxy" "$admin_port" "$admin_socket" "$admin_login"
 }
 
 mail() {
@@ -731,6 +744,7 @@ case "${1:-}" in
   smoke) smoke ;;
   migrate) cargo run --quiet --package posthouse-server -- migrate ;;
   serve) serve ;;
+  admin) admin ;;
   prepare)
     # sqlx-cli migrates here: the server won't compile until .sqlx/ is fresh.
     DATABASE_URL=$database_url sqlx migrate run --ignore-missing --source "$root/migrations"
@@ -746,5 +760,5 @@ case "${1:-}" in
   arrived) arrived "${2:-1}" ;;
   down) "${compose[@]}" down ;;
   reset) "${compose[@]}" down --volumes ;;
-  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
