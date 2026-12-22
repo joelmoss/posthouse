@@ -692,17 +692,30 @@ which takes a reason. Paying does the same from the beta on.
 
 **Work, in order**
 
+The steps say what each part must do. The work itself is split into tickets,
+one pull request each, that each deliver something that can be tried. GitHub
+holds what blocks what, so tickets from different steps can be under way at
+once.
+
+| Step | Tickets |
+| --- | --- |
+| 1. Delivery | #124 to #130 |
+| 2. Actions and the outbox | #131 to #139 |
+| 3. Uploads and drafts | #140 to #142 |
+| 4. Compose and send | #143 to #147 |
+| 5. Bounces and suppression | #148 and #149 |
+| 6. Reviews and admin pages | #150 to #152 |
+| 7. Sending limits | #153 |
+| 8. On production | #154 |
+
 Delivery comes first because it depends on other providers: if Gmail or
 Outlook blocks us, we want to know early.
 
-1. **Delivery.** A message in object storage goes out to the world. Built in
-   four pull requests:
-   - **Which history a version belongs to.** A restore from a backup starts a
-     new history: the same version numbers can then mean different changes.
-     The server, its database and each Device need to know which history they
-     are in. A restore must change it by itself, not through a step someone
-     could forget. It fixes #122: a Device in another history does a Resync,
-     however far the versions have moved on.
+1. **Delivery.** A message in object storage goes out to the world.
+   - **Which History a version belongs to.** Done in #123. A restore from a
+     backup begins a new History, which the server finds out by itself
+     ([ADR 0026](adr/0026-a-restore-begins-a-new-history.md)). A Device in
+     another History does a Resync, however far the versions have moved on.
    - **The outbound Postfix.** An instance of its own, reached only from the
      server. It must not reuse the inbound recipient rules: those take mail
      for every Verified Domain, but a Domain that isn't Receiving yet still
@@ -868,8 +881,7 @@ Outlook blocks us, we want to know early.
 8. **On production.** Deploy, then the checks below, on the test domain.
 
 Each step adds its part of the docs, as in M1: `docs/sending-mail.md` is new,
-and `docs/engine.md` and the sync spec grow. Steps 6 and 7 don't depend on
-each other.
+and `docs/engine.md` and the sync spec grow.
 
 **Done when**
 
