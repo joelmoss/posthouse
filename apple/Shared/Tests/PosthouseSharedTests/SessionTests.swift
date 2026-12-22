@@ -239,10 +239,12 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     #expect(session.keptMail == nil)
     #expect(session.state == .signedOut(nil))
 
-    auth.kept = .success(
-        sameUser
-            ? .usable(userId: FakeAuth.userID)
-            : .someoneElses(userId: FakeAuth.userID, addresses: ["ada@example.org"]))
+    if sameUser {
+        auth.kept = .success(.usable(userId: FakeAuth.userID))
+    } else {
+        auth.kept = .success(
+            .someoneElses(userId: FakeAuth.userID, addresses: ["ada@example.org"]))
+    }
     try await session.signIn(with: aPair())
 
     #expect((session.state == .signedIn) == sameUser)
