@@ -155,11 +155,21 @@ fn try_open(
     server: &FakeServer,
     data_dir: PathBuf,
 ) -> (Result<Engine, EngineError>, Arc<Recorder>) {
+    try_open_as(server, data_dir, None)
+}
+
+/// Opens as a sign-in does, for this User, or as a launch does.
+fn try_open_as(
+    server: &FakeServer,
+    data_dir: PathBuf,
+    user_id: Option<Uuid>,
+) -> (Result<Engine, EngineError>, Arc<Recorder>) {
     let recorder = Arc::new(Recorder::default());
     let config = EngineConfig {
         data_dir,
         server_url: "https://posthouse.test".into(),
         app: app(),
+        user_id,
     };
     let seams = Seams {
         transport: Arc::new(server.clone()),
@@ -768,12 +778,14 @@ async fn the_same_user_signing_in_again_opens_the_kept_store_and_resyncs() {
     let tokens = h.server.sign_in();
 
     let kept = auth.kept_store(&h.data_dir(), &tokens).await;
-    let (engine, recorder) = open(&h.server, h.data_dir());
+    let (engine, recorder) = try_open_as(&h.server, h.data_dir(), Some(h.server.user()));
+    let engine = engine.unwrap();
     let opened_with = engine.store().unwrap().row_count(view).unwrap();
     engine.start();
     recorder.idle(1).await;
 
-    assert_eq!(kept, Ok(KeptStore::Usable));
+    let user_id = h.server.user();
+    assert_eq!(kept, Ok(KeptStore::Usable { user_id }));
     assert_eq!(opened_with, 1, "the store opens with what it held");
     // A Resync is a first sync again, from the Labels.
     assert_eq!(h.server.requests_to("/labels").len(), labels_before + 1);
@@ -802,34 +814,43 @@ async fn someone_elses_kept_store_is_named_and_left_alone() {
     auth.sign_out(&tokens).await.unwrap();
 
     let addresses = vec![address.unwrap()];
-    assert_eq!(kept, Ok(KeptStore::SomeoneElses { addresses }));
+    let user_id = h.server.user();
+    assert_eq!(kept, Ok(KeptStore::SomeoneElses { user_id, addresses }));
     assert_eq!(kept_subjects(&h.data_dir(), view), ["Lunch?"]);
 }
 
-/// A store from before stores said whose they are: a Mailbox the User can
-/// open too says it is theirs.
+/// A store from before stores said whose they are is the User's only if they
+/// can open every Mailbox in it. Sharing one doesn't show them the others.
 #[tokio::test(start_paused = true)]
-async fn an_older_store_is_matched_by_its_mailboxes() {
+async fn an_older_store_is_matched_by_all_its_mailboxes() {
     let (h, view) = told_to_sign_in_again().await;
-    let conn = rusqlite::Connection::open(h.data_dir().join("store.sqlite")).unwrap();
+    let path = h.data_dir().join("store.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute("DELETE FROM last_me", []).unwrap();
-    drop(conn);
+    conn.execute(
+        "INSERT INTO mailboxes (id, workspace_id, version) VALUES (?1, ?1, 1)",
+        [Uuid::now_v7()],
+    )
+    .unwrap();
     let auth = auth(&h.server);
     let tokens = h.server.sign_in();
+    let user_id = h.server.user();
 
-    let same = auth.kept_store(&h.data_dir(), &tokens).await;
-    h.server.remove_mailbox(view.mailbox_id);
-    let other = auth.kept_store(&h.data_dir(), &tokens).await;
+    let some = auth.kept_store(&h.data_dir(), &tokens).await;
+    let refused = try_open_as(&h.server, h.data_dir(), Some(user_id)).0;
+    conn.execute("DELETE FROM mailboxes WHERE id <> ?1", [view.mailbox_id])
+        .unwrap();
+    let all = auth.kept_store(&h.data_dir(), &tokens).await;
+    let opened = try_open_as(&h.server, h.data_dir(), Some(user_id)).0;
 
-    assert_eq!(same, Ok(KeptStore::Usable));
-    assert!(
-        matches!(other, Ok(KeptStore::SomeoneElses { .. })),
-        "{other:?}"
-    );
+    assert_eq!(some, Ok(KeptStore::Unreadable { user_id }));
+    assert_eq!(refused.err(), Some(EngineError::StoreNotConfirmed));
+    assert_eq!(all, Ok(KeptStore::Usable { user_id }));
+    assert!(opened.is_ok(), "the check records whose the store is");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_sign_in_with_no_store_kept_asks_the_server_nothing() {
+async fn a_sign_in_with_no_store_kept_goes_ahead() {
     let server = FakeServer::new();
     let dir = tempfile::tempdir().unwrap();
 
@@ -837,9 +858,11 @@ async fn a_sign_in_with_no_store_kept_asks_the_server_nothing() {
         .kept_store(dir.path(), &server.sign_in())
         .await;
 
-    assert_eq!(kept, Ok(KeptStore::Usable));
-    assert!(server.requests().is_empty());
+    let user_id = server.user();
+    assert_eq!(kept, Ok(KeptStore::Usable { user_id }));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let (opened, _) = try_open_as(&server, dir.path().into(), Some(user_id));
+    assert!(opened.is_ok());
 }
 
 /// If the app opens the store with another User's tokens all the same, their
@@ -984,4 +1007,112 @@ async fn an_engine_told_to_sign_in_again_leaves_the_directory_and_tokens_to_the_
     assert!(recorder.signed_out().is_empty());
     assert_eq!(engine.store().unwrap().row_count(view).unwrap(), 1);
     assert!(h.data_dir().join("store.sqlite").exists());
+}
+
+/// A read that fails for a moment says nothing of whose the store is.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_store_that_fails_to_read_for_a_moment_is_never_opened_for_someone_else() {
+    let (h, view) = told_to_sign_in_again().await;
+    let path = h.data_dir().join("store.sqlite");
+    let before = std::fs::read(&path).unwrap();
+    h.server.set_user(Uuid::now_v7());
+    h.server.remove_mailbox(view.mailbox_id);
+    h.server.add_mailbox();
+    let tokens = h.server.sign_in();
+    let auth = auth(&h.server);
+
+    set_mode(&path, 0o000);
+    let failed = auth.kept_store(&h.data_dir(), &tokens).await;
+    set_mode(&path, 0o644);
+    let retried = auth.kept_store(&h.data_dir(), &tokens).await;
+
+    assert!(
+        !matches!(failed, Ok(KeptStore::Usable { .. })),
+        "{failed:?}"
+    );
+    assert!(
+        matches!(retried, Ok(KeptStore::SomeoneElses { .. })),
+        "{retried:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn the_same_user_gets_in_once_the_store_reads_again() {
+    let (h, view) = told_to_sign_in_again().await;
+    let path = h.data_dir().join("store.sqlite");
+    let tokens = h.server.sign_in();
+    let auth = auth(&h.server);
+    let user_id = h.server.user();
+
+    set_mode(&path, 0o000);
+    let failed = auth.kept_store(&h.data_dir(), &tokens).await;
+    set_mode(&path, 0o644);
+    let retried = auth.kept_store(&h.data_dir(), &tokens).await;
+    let (engine, _) = try_open_as(&h.server, h.data_dir(), Some(user_id));
+
+    assert_eq!(failed, Ok(KeptStore::Unreadable { user_id }));
+    assert_eq!(retried, Ok(KeptStore::Usable { user_id }));
+    let store = engine.unwrap().store().unwrap();
+    assert_eq!(store.row_count(view).unwrap(), 1);
+}
+
+/// Another connection holds the store for a moment, as an old engine still
+/// closing may: the check waits rather than giving up.
+#[tokio::test]
+async fn a_store_locked_for_a_moment_is_waited_for() {
+    let (h, _) = told_to_sign_in_again().await;
+    let conn = rusqlite::Connection::open(h.data_dir().join("store.sqlite")).unwrap();
+    conn.pragma_update_and_check(None, "locking_mode", "EXCLUSIVE", |_| Ok(()))
+        .unwrap();
+    conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(conn);
+    });
+
+    let kept = auth(&h.server)
+        .kept_store(&h.data_dir(), &h.server.sign_in())
+        .await;
+
+    unlock.join().unwrap();
+    let user_id = h.server.user();
+    assert_eq!(kept, Ok(KeptStore::Usable { user_id }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_damaged_store_is_unreadable_and_left_alone() {
+    let (h, _) = told_to_sign_in_again().await;
+    let path = h.data_dir().join("store.sqlite");
+    let damaged = b"not a database, however long this text goes on".repeat(100);
+    std::fs::write(&path, &damaged).unwrap();
+    let user_id = h.server.user();
+
+    let kept = auth(&h.server)
+        .kept_store(&h.data_dir(), &h.server.sign_in())
+        .await;
+    let (opened, _) = try_open_as(&h.server, h.data_dir(), Some(user_id));
+
+    assert_eq!(kept, Ok(KeptStore::Unreadable { user_id }));
+    assert_eq!(opened.err(), Some(EngineError::StoreNotConfirmed));
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+}
+
+/// The check said the store could be used, and then another User's was there.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_changed_hands_since_the_check_doesnt_open() {
+    let (h, view) = told_to_sign_in_again().await;
+
+    let (opened, _) = try_open_as(&h.server, h.data_dir(), Some(Uuid::now_v7()));
+
+    assert_eq!(opened.err(), Some(EngineError::StoreNotConfirmed));
+    assert_eq!(kept_subjects(&h.data_dir(), view), ["Lunch?"]);
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }

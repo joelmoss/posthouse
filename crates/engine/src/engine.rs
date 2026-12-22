@@ -2,7 +2,7 @@
 //! loop, and the callbacks it reports through (docs/engine.md, "Sync").
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -38,6 +38,10 @@ pub struct EngineConfig {
     /// Such as `https://posthouse.email`.
     pub server_url: String,
     pub app: AppVersion,
+    /// The User who has just signed in, as `Auth::kept_store` named them: a
+    /// store that isn't known to be theirs fails with `StoreNotConfirmed`.
+    /// `None` at launch, when the tokens were kept with the store.
+    pub user_id: Option<Uuid>,
 }
 
 /// Keeps the token pair, in the Keychain. Every new pair reaches `save`
@@ -116,6 +120,10 @@ pub enum EngineError {
     /// Nothing in the data directory has changed.
     #[error("a newer version of the app made the store")]
     StoreTooNew,
+    /// There is a store, but it isn't known to be the User's who signed in:
+    /// it can't be read, or is another's. Nothing was deleted.
+    #[error("the store isn't known to be this User's")]
+    StoreNotConfirmed,
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -255,7 +263,11 @@ impl Engine {
     ) -> Result<Engine, EngineError> {
         std::fs::create_dir_all(&config.data_dir).map_err(EngineError::bug)?;
         // The store first: if it is a newer engine's, so is the directory.
-        let store = Store::open(config.data_dir.join(STORE_FILE))?;
+        let path = config.data_dir.join(STORE_FILE);
+        let store = match config.user_id {
+            Some(user_id) => open_confirmed(&path, user_id)?,
+            None => Store::open(&path)?,
+        };
         std::fs::create_dir_all(config.data_dir.join(BODIES_DIR)).map_err(EngineError::bug)?;
         let api = Api::new(seams.transport, &config.app);
         let dropped = Arc::new(AtomicBool::new(false));
@@ -448,6 +460,27 @@ impl Engine {
                 core.bodies.part(&store, message_id, part).await
             })
             .await
+    }
+}
+
+/// Opens the store if it is this User's or empty. `Auth::kept_store` said so
+/// earlier, but the file may have changed or stopped reading since.
+fn open_confirmed(path: &Path, user_id: Uuid) -> Result<Store, EngineError> {
+    // A path that can't be looked at may hold one.
+    let existed = path.try_exists().unwrap_or(true);
+    let opened = Store::open(path).and_then(|store| {
+        let own = match store.last_me()? {
+            Some(last) => last.user_id == user_id,
+            None => store.mailboxes()?.is_empty(),
+        };
+        Ok((store, own))
+    });
+    match opened {
+        Ok((store, true)) => Ok(store),
+        Ok((_, false)) => Err(EngineError::StoreNotConfirmed),
+        Err(error @ store::Error::TooNew { .. }) => Err(error.into()),
+        Err(_) if existed => Err(EngineError::StoreNotConfirmed),
+        Err(error) => Err(error.into()),
     }
 }
 

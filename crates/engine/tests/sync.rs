@@ -178,6 +178,7 @@ fn harness_logging(server: FakeServer, log_level: LogLevel) -> Harness {
         data_dir: dir.path().join("engine"),
         server_url: "https://posthouse.test".into(),
         app: app(),
+        user_id: None,
     };
     let clock = WallClock::new();
     let seams = Seams {

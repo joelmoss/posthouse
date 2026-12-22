@@ -14,7 +14,8 @@ import PosthouseShared
         config: EngineConfig(
             dataDir: dataDir.path,
             serverUrl: "https://posthouse.invalid",
-            app: AppVersion(platform: .mac, version: "0.1.0", build: "1")
+            app: AppVersion(platform: .mac, version: "0.1.0", build: "1"),
+            userId: nil
         ),
         tokens: TokenPair(
             deviceId: UUID(),

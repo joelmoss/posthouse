@@ -106,13 +106,13 @@ public struct SignInView: View {
         .alert(
             "Delete the mail kept on this \(Posthouse.device)?",
             // The session clears it as either button is pressed.
-            isPresented: Binding(get: { session.otherMail != nil }, set: { _ in }),
-            presenting: session.otherMail
+            isPresented: Binding(get: { session.keptMail != nil }, set: { _ in }),
+            presenting: session.keptMail
         ) { _ in
-            Button("Delete and Sign In", role: .destructive) { deleteOtherMail() }
+            Button("Delete and Sign In", role: .destructive) { deleteKeptMail() }
             Button("Cancel", role: .cancel) { session.cancelSignIn() }
-        } message: { other in
-            Text(other.text)
+        } message: { kept in
+            Text(kept.text)
         }
     }
 
@@ -214,11 +214,13 @@ public struct SignInView: View {
         }
     }
 
-    private func deleteOtherMail() {
+    private func deleteKeptMail() {
         do {
-            try session.deleteOtherMailAndSignIn()
+            try session.deleteKeptMailAndSignIn()
         } catch is TokenKeychainError {
             message = "Posthouse couldn’t keep your sign-in in the Keychain."
+        } catch is EngineError {
+            message = "The mail was deleted, but Posthouse couldn’t finish signing in. Try again."
         } catch {
             message = "Posthouse couldn’t delete the mail kept on this \(Posthouse.device)."
         }
@@ -261,16 +263,24 @@ public struct SignInView: View {
     }
 }
 
-extension OtherMail {
+extension KeptMail {
     /// What signing in would lose, for the question the sign-in screen asks.
     var text: String {
-        let whose =
-            addresses.isEmpty
-            ? "Someone else’s mail" : "Mail for \(addresses.formatted(.list(type: .and)))"
-        return "\(whose) is kept on this \(Posthouse.device), from another person’s sign-in. "
-            + "To sign in, Posthouse has to delete it. Changes and drafts that haven’t reached "
-            + "the server yet are lost for good.\n\n"
-            + "To keep them, cancel, and have that person sign in."
+        let lost =
+            "Changes and drafts that haven’t reached the server yet are lost for good."
+        switch self {
+        case .someoneElses(let addresses):
+            let whose =
+                addresses.isEmpty
+                ? "Someone else’s mail" : "Mail for \(addresses.formatted(.list(type: .and)))"
+            return "\(whose) is kept on this \(Posthouse.device), from another person’s "
+                + "sign-in. To sign in, Posthouse has to delete it. \(lost)\n\n"
+                + "To keep them, cancel, and have that person sign in."
+        case .unreadable:
+            return "Posthouse can’t read the mail kept on this \(Posthouse.device), or can’t tell "
+                + "whose it is. This may pass: cancel to keep the mail, then sign in again.\n\n"
+                + "To sign in now, Posthouse has to delete it. \(lost)"
+        }
     }
 }
 
