@@ -11,8 +11,10 @@ Before Postfix takes a message, it asks the server about each recipient. It
 asks through its socketmap table, over TCP: on the server's
 `POSTHOUSE_SOCKETMAP_LISTEN`, which is `127.0.0.1:7025` unless set. Only
 Postfix may reach it, since it tells whoever asks which Addresses exist.
-Locally, Postfix runs in Docker and the server on the Mac, so Postfix
-reaches it at `host.docker.internal`. The code is
+Locally, Postfix runs in Docker, on a network with no way out, and the server
+on the Mac, so Postfix reaches it through the gate
+([Nothing leaves the local stack](sending-mail.md#nothing-leaves-the-local-stack)).
+The code is
 `crates/server/src/socketmap.rs`, and Postfix's side is in
 `edge/postfix/main.cf`.
 
@@ -194,7 +196,9 @@ can use it too. Its tests run it on the sample messages in
 **Fields.** `date` is the `Date` header in UTC, or null if it is missing or
 unreadable. `from`, `to`, `cc` and `reply_to` are lists of `{name, address}`:
 groups are flattened into their members, and an entry with no address is left
-out. `subject` is decoded, and `""` if missing. `message_id` keeps its angle
+out. So is `bcc`, which only a message on its way out has
+([sending mail](sending-mail.md)). Should `From`, `To`, `Cc` or `Bcc` be there
+more than once, everyone in every copy is read. `subject` is decoded, and `""` if missing. `message_id` keeps its angle
 brackets, as in the sync spec, such as `<CAF3x9@mail.example.org>`.
 
 **Malformed messages never fail.** Broken MIME, junk headers and a charset
@@ -412,7 +416,7 @@ and the ingest worker stores it in the local SeaweedFS and Postgres.
   as Junk. `--file` sends a message file as it is. Name several Addresses to
   send to them all at once.
 - `bin/dev mail` lists the latest Messages stored, with their Labels and who
-  they were delivered to.
+  they were delivered to. One the Mailbox sent has only its Label.
 - `bin/dev logs postfix` shows Postfix's side, and the server logs each
   delivery.
 

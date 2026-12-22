@@ -1,0 +1,13 @@
+# The outbound Postfix's local settings, applied on top of
+# edge/postfix-outbound/main.cf as local.cf is on the inbound one's.
+
+# Its own name differs from the inbound one's, mx.posthouse.test, and it
+# greets other servers with that shared name, as in production.
+myhostname = out.posthouse.test
+smtp_helo_name = mx.posthouse.test
+maillog_file = /dev/stdout
+
+# The server reaches it through the gate, at this fixed address
+# (infra/local/compose.yml), and nothing else may.
+inet_interfaces = all
+mynetworks = 10.213.25.10/32

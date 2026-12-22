@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The local stack: Postgres, Postfix, Rspamd, an S3 stand-in, and DNS
-# with a fake Spamhaus blocklist and test domains' records.
+# The local stack: Postgres, Postfix for mail in and mail out, Rspamd, an S3
+# stand-in, a stand-in for another provider's mail server, and DNS with a fake
+# Spamhaus blocklist and test domains' records. No mail on it can leave the
+# machine.
 #
 #   bin/dev up       start everything and wait until it is healthy
 #   bin/dev smoke    prove each part works, end to end, with a server of its own
@@ -10,7 +12,11 @@
 #   bin/dev prepare  migrate, then refresh .sqlx/ after changing a query
 #   bin/dev status   show what is running
 #   bin/dev logs     follow the logs (add a service name to narrow them)
-#   bin/dev mail     list the latest Messages ingest stored, with their Labels
+#   bin/dev mail     list the latest Messages stored, with their Labels
+#   bin/dev operator run an operator command, such as
+#                    bin/dev operator allow-sending example.test "trying it out"
+#   bin/dev arrived  show the latest message the stand-in for another provider
+#                    was sent, or the latest <n> (bin/dev arrived 3)
 #   bin/dev down     stop everything (data is kept)
 #   bin/dev reset    stop everything and delete all local data
 set -euo pipefail
@@ -40,6 +46,7 @@ up() {
 Local stack is up:
   Postgres  postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
   SMTP      127.0.0.1:2525  (takes mail for the Addresses bin/dev serve knows; bin/send-mail sends some)
+  Sending   127.0.0.1:2526  (for the server alone; bin/dev arrived shows what was sent)
   Rspamd    http://127.0.0.1:11334
   S3        $s3_endpoint  (key posthouse, secret posthouse-local-only)
   DNS       127.0.0.1:5354  (a fake blocklist at dbl.posthouse.test, and test domains' records)
@@ -143,16 +150,17 @@ answers() { # host, port
   (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
 }
 
-# The Domains smoke sends to: one Verified, with the Address hello@ and its
-# Required addresses, and one Unverified, with hello@, each Mailbox with its
-# system Labels. Made once and kept; Labels are added to a Mailbox made
-# before they were.
+# The Domains smoke sends to, one Verified, with the Address hello@ and its
+# Required addresses, and one Unverified, with hello@, and the one it sends
+# from, Sending-ready, with hello@. Each Mailbox has its system Labels. Made
+# once and kept; Labels are added to a Mailbox made before they were.
 smoke_domains() {
   "${compose[@]}" exec -T postgres psql -q -v ON_ERROR_STOP=1 -U posthouse -d posthouse_dev >/dev/null <<'SQL'
 BEGIN;
 SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
 WITH wanted (name, stage) AS (
-  VALUES ('smoke.posthouse.test', 'verified'), ('smoke-unverified.posthouse.test', 'unverified')
+  VALUES ('smoke.posthouse.test', 'verified'), ('smoke-unverified.posthouse.test', 'unverified'),
+         ('smoke-sending.posthouse.test', 'sending_ready')
 ), w AS (
   INSERT INTO workspaces (name)
   SELECT name FROM wanted WHERE NOT EXISTS (SELECT 1 FROM domains d WHERE d.name = wanted.name)
@@ -170,7 +178,8 @@ WITH bare AS (
   UPDATE mailboxes m SET version = m.version + 1
   FROM addresses a JOIN domains d ON d.id = a.domain_id
   WHERE a.mailbox_id = m.id
-    AND d.name IN ('smoke.posthouse.test', 'smoke-unverified.posthouse.test')
+    AND d.name IN ('smoke.posthouse.test', 'smoke-unverified.posthouse.test',
+                   'smoke-sending.posthouse.test')
     AND NOT EXISTS (SELECT 1 FROM labels l WHERE l.mailbox_id = m.id)
   RETURNING m.id, m.version
 )
@@ -185,6 +194,7 @@ SQL
 }
 
 server_pid=""
+server_bin=""
 
 # Builds and starts a server of smoke's own, with its Domains, and waits
 # until it listens for Postfix.
@@ -198,14 +208,13 @@ start_server() {
     fi
   done
   cargo build --quiet --package posthouse-server
-  local server
-  server="$(cargo metadata --format-version 1 --no-deps \
+  server_bin="$(cargo metadata --format-version 1 --no-deps \
     | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/debug/posthouse-server"
   curl -sf "${s3_auth[@]}" -X PUT "$s3_endpoint/posthouse" >/dev/null || true
   server_settings
-  env "${server_env[@]}" "$server" migrate >/dev/null
+  env "${server_env[@]}" "$server_bin" migrate >/dev/null
   smoke_domains
-  env "${server_env[@]}" POSTHOUSE_LISTEN=127.0.0.1:8090 "$server" serve >"$tmp/server.log" 2>&1 &
+  env "${server_env[@]}" POSTHOUSE_LISTEN=127.0.0.1:8090 "$server_bin" serve >"$tmp/server.log" 2>&1 &
   server_pid=$!
   local tries=0
   until answers "$host" "$socketmap_port" && answers "$host" "$lmtp_port"; do
@@ -223,10 +232,102 @@ stop_server() {
   server_pid=""
 }
 
+# Runs an operator command with smoke's own server, saying only what went
+# wrong.
+operator() { # command and its arguments
+  env "${server_env[@]}" RUST_LOG=error "$server_bin" "$@" 2>&1
+}
+
+# Fails unless no Postfix here can reach another machine, whatever it is told
+# to send: each is only on networks Docker gives no way out, and has no route
+# to anywhere else.
+expect_sealed() {
+  local service networks network routes
+  for service in postfix outbound stand-in; do
+    networks=$(docker inspect "$("${compose[@]}" ps -q "$service")" \
+      -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}') || fail "$service isn't running"
+    [ -n "$networks" ] || fail "$service is on no network"
+    for network in $networks; do
+      [ "$(docker network inspect "$network" -f '{{.Internal}}')" = true ] \
+        || fail "$service is on $network, which has a way out"
+    done
+    routes=$("${compose[@]}" exec -T "$service" cat /proc/net/route) || fail "Couldn't read $service's routes"
+    # A default route's destination is all zeros.
+    ! awk '$2 == "00000000" { found = 1 } END { exit !found }' <<<"$routes" \
+      || fail "$service has a route to other machines"
+  done
+  pass "No Postfix here can reach another machine"
+}
+
+# The messages holding this text that arrived at the stand-in for another
+# provider, once there are this many, into $tmp/arrived-1 and so on. Waits up
+# to 10 seconds.
+await_arrived() { # text, count
+  local names="" tries=0 count=0 name
+  until [ "$count" -ge "$2" ] || [ $tries -ge 20 ]; do
+    names=$("${compose[@]}" exec -T stand-in grep -rl -- "$1" /var/mail/arrived/new 2>/dev/null || true)
+    count=$(printf '%s' "$names" | grep -c . || true)
+    [ "$count" -ge "$2" ] || { tries=$((tries + 1)); sleep 0.5; }
+  done
+  [ "$count" = "$2" ] || return 1
+  count=0
+  for name in $names; do
+    count=$((count + 1))
+    "${compose[@]}" exec -T stand-in cat "$name" > "$tmp/arrived-$count" </dev/null
+  done
+}
+
+# Sends a message file, from the server through the outbound Postfix to the
+# stand-in for another provider (docs/sending-mail.md). Needs smoke's server.
+smoke_sending() {
+  local domain=smoke-sending.posthouse.test subject said reply
+  local from=hello@$domain
+  subject="sent $(uuidgen)"
+
+  reply=$("${compose[@]}" exec -T postfix bash -c \
+    'exec 3<>/dev/tcp/outbound/2526 && timeout 5 head -n 1 <&3' || true)
+  case "$reply" in
+    554*) pass "The outbound Postfix turns away everyone but the server" ;;
+    *) fail "The outbound Postfix answered another container with \"$reply\"" ;;
+  esac
+  [ "$("${compose[@]}" exec -T outbound postconf -h inet_protocols)" = ipv4 ] \
+    && pass "It sends over IPv4 only" || fail "The outbound Postfix may use IPv6"
+
+  printf '%s\n' "From: Smoke Test <$from>" "To: Ann <ann@example.org>" "Cc: bob@provider.test" \
+    "Bcc: cat@example.net" "Subject: $subject" "Message-ID: <$(uuidgen)@$domain>" \
+    "Date: $(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "" "Sent by bin/dev smoke." > "$tmp/sent.eml"
+  operator pause-sending "$domain" "bin/dev smoke" >/dev/null || fail "Couldn't pause sending"
+  said=$(operator send-file "$from" "$tmp/sent.eml") \
+    && fail "A Workspace that isn't allowed to could send"
+  case "$said" in
+    *"isn't allowed to send"*) pass "A Workspace can't send until it is allowed" ;;
+    *) fail "Sending was refused for another reason: $said" ;;
+  esac
+  said=$(operator allow-sending "$domain" "bin/dev smoke") || fail "Couldn't allow sending: $said"
+  said=$(operator send-file "$from" "$tmp/sent.eml") || fail "Couldn't send a message file: $said"
+
+  await_arrived "$subject" 3 || fail "The message file didn't arrive for its three recipients"
+  [ "$(sed -n 's/^X-Original-To: //p' "$tmp"/arrived-* | sort | tr '\n' ' ')" \
+    = "ann@example.org bob@provider.test cat@example.net " ] \
+    && pass "A message file reaches everyone in its To, Cc and Bcc" || fail "It went to the wrong recipients"
+  grep -qi '^bcc:' "$tmp"/arrived-* && fail "Its Bcc header was sent" || pass "Its Bcc header isn't sent"
+  [ "$(grep -h '^Return-Path:' "$tmp"/arrived-* | sort -u)" = "Return-Path: <$from>" ] \
+    && pass "The sender on its envelope is the From Address" || fail "The sender on its envelope is wrong"
+  [ "$(grep -l '^Received: from mx.posthouse.test ' "$tmp"/arrived-* | wc -l | tr -d ' ')" = 3 ] \
+    && pass "It was greeted with the name both Postfix instances share" || fail "The outbound Postfix gave another name"
+  [ "$(grep -l 'using TLSv1' "$tmp"/arrived-* | wc -l | tr -d ' ')" = 3 ] \
+    && pass "It went over TLS, which the other server offers" || fail "It went without TLS"
+  grep -qE "$subject|$from|ann@|bob@|cat@" "$tmp/server.log" \
+    && fail "The server logged an address or a subject" || pass "The server logged no address or subject"
+}
+
 smoke() {
   tmp=$(mktemp -d)
   trap 'stop_server; rm -rf "$tmp"' EXIT
   echo "Smoke test:"
+
+  # Before any mail is sent.
+  expect_sealed
 
   [ "$("${compose[@]}" exec -T postgres psql -U posthouse -d posthouse_dev -tAc 'select 1')" = 1 ] \
     && pass "Postgres answers queries" || fail "Postgres did not answer"
@@ -283,6 +384,8 @@ smoke() {
   message "GTUBE" 'XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X' > "$tmp/gtube.eml"
   send hello@smoke.posthouse.test "$tmp/gtube.eml" \
     && fail "The GTUBE spam test message was accepted" || pass "Rspamd refuses the GTUBE spam test message"
+
+  smoke_sending
 
   stop_server
   expect_rcpt hello@smoke.posthouse.test "$tmp/ok.eml" 4 \
@@ -348,6 +451,21 @@ mail() {
      GROUP BY m.mailbox_id, m.id ORDER BY m.received_at DESC LIMIT 20"
 }
 
+# Run an operator command on the local stack's database and storage.
+run_operator() { # command and its arguments
+  server_settings
+  env "${server_env[@]}" RUST_LOG="${RUST_LOG:-error}" cargo run --quiet --package posthouse-server -- "$@"
+}
+
+# Show the latest messages the stand-in for another provider was sent, one
+# for each recipient, newest first.
+arrived() { # how many
+  case "$1" in *[!0-9]*|"") echo "Give a number of messages, such as bin/dev arrived 3" >&2; exit 1 ;; esac
+  "${compose[@]}" exec -T stand-in sh -c '
+    cd /var/mail/arrived/new 2>/dev/null && [ -n "$(ls)" ] || { echo "Nothing has arrived."; exit; }
+    ls -t | head -n "$1" | while IFS= read -r name; do cat "$name"; echo "----"; done' sh "$1"
+}
+
 case "${1:-}" in
   up) up ;;
   smoke) smoke ;;
@@ -360,7 +478,9 @@ case "${1:-}" in
   status) "${compose[@]}" ps ;;
   logs) shift; "${compose[@]}" logs --follow "$@" ;;
   mail) mail ;;
+  operator) shift; run_operator "$@" ;;
+  arrived) arrived "${2:-1}" ;;
   down) "${compose[@]}" down ;;
   reset) "${compose[@]}" down --volumes ;;
-  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

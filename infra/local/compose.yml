@@ -24,6 +24,8 @@ services:
     volumes:
       - ../../edge/rspamd/local.d:/etc/rspamd/local.d:ro
       - ./rspamd/override.d:/etc/rspamd/override.d:ro
+    # It looks names up on the internet to score mail, but sends none.
+    networks: [default, mail]
     ports: ["127.0.0.1:11334:11334"]
     healthcheck:
       test: ["CMD", "rspamadm", "control", "stat"]
@@ -38,12 +40,51 @@ services:
     volumes:
       - ../../edge/postfix:/edge/postfix:ro
       - ./postfix/local.cf:/local/local.cf:ro
-    ports: ["127.0.0.1:2525:25"]
-    # The server runs on the host. Docker Desktop names it already; Linux,
-    # as in CI, needs telling.
-    extra_hosts: ["host.docker.internal:host-gateway"]
-    healthcheck:
+    networks: [mail]
+    healthcheck: &postfix-health
       test: ["CMD-SHELL", "kill -0 \"$$(cat /var/spool/postfix/pid/master.pid)\""]
+      interval: 30s
+      start_period: 60s
+      start_interval: 1s
+
+  outbound:
+    # The Postfix that sends mail, an instance of its own. Its DNS says every
+    # domain's MX is the stand-in below.
+    build: ./postfix
+    volumes:
+      - ../../edge/postfix-outbound:/edge/postfix:ro
+      - ./postfix/outbound.cf:/local/local.cf:ro
+    environment: { MAIL_DNS: 10.213.25.53 }
+    networks: [mail]
+    healthcheck: *postfix-health
+
+  stand-in:
+    # Stand-in for another provider's mail server, which takes mail for
+    # anyone. bin/dev arrived shows what it was sent.
+    build: ./postfix
+    entrypoint: ["sh", "/stand-in/entrypoint.sh"]
+    volumes:
+      - ./stand-in/entrypoint.sh:/stand-in/entrypoint.sh:ro
+      - ./stand-in/main.cf:/edge/postfix/main.cf:ro
+      - ../../edge/postfix/master.cf:/edge/postfix/master.cf:ro
+    networks:
+      mail: { ipv4_address: 10.213.25.25 }
+    healthcheck: *postfix-health
+
+  gate:
+    # The only way in and out of the mail network, for four connections
+    # between it and the server on the host (gate/haproxy.cfg).
+    image: haproxy:3.2-alpine
+    volumes: [./gate/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro]
+    ports: ["127.0.0.1:2525:2525", "127.0.0.1:2526:2526"]
+    # Docker Desktop names the host already; Linux, as in CI, needs telling.
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    networks:
+      # Shared with no other container, so only the host can use its ports.
+      host: {}
+      mail: { ipv4_address: 10.213.25.10 }
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "2526"]
       interval: 30s
       start_period: 60s
       start_interval: 1s
@@ -69,7 +110,22 @@ services:
     image: coredns/coredns:1.13.1
     command: -conf /etc/coredns/Corefile
     volumes: [./coredns:/etc/coredns:ro]
+    networks:
+      default: {}
+      mail: { ipv4_address: 10.213.25.53 }
     ports: ["127.0.0.1:5354:5354/udp", "127.0.0.1:5354:5354/tcp"]
+
+networks:
+  # Where every Postfix runs. It is internal, so nothing in it has a route to
+  # any other machine: no mail on this stack can leave, whoever it is to and
+  # whatever a setting says. bin/dev smoke checks it.
+  mail:
+    internal: true
+    ipam:
+      config:
+        # Containers with no fixed address get one from the upper half.
+        - { subnet: 10.213.25.0/24, ip_range: 10.213.25.128/25 }
+  host:
 
 volumes:
   postgres:

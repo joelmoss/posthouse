@@ -26,7 +26,7 @@ a Mac with Apple silicon, Xcode and
 [XcodeGen](https://github.com/yonaskolb/XcodeGen).
 
 ```sh
-bin/dev up      # Postgres, Postfix, Rspamd and an S3 stand-in
+bin/dev up      # Postgres, Postfix, Rspamd, and stand-ins for S3 and other mail servers
 bin/dev smoke   # check each part works
 bin/dev serve   # the server, at https://posthouse.localhost through your Caddy
 cargo test --workspace
