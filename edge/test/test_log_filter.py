@@ -149,6 +149,15 @@ class Running(unittest.TestCase):
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
 
+    def rest(self, running):
+        """What it writes from here until it ends. `communicate` would miss
+        what `readline` had read ahead."""
+        out, err = running.stdout.read(), running.stderr.read()
+        running.stdout.close()
+        running.stderr.close()
+        running.wait(timeout=10)
+        return out, err
+
     def test_told_to_stop_it_stops_postfix_and_passes_on_its_last_lines(self):
         script = """
         if [ "$1" = stop ]; then echo SECRET; touch "$FOLDER/stop"; exit; fi
@@ -161,7 +170,7 @@ class Running(unittest.TestCase):
             running = self.start(folder, script)
             first = running.stdout.readline()
             running.send_signal(signal.SIGTERM)
-            out, err = running.communicate(timeout=10)
+            out, err = self.rest(running)
         self.assertEqual(
             (first + out).splitlines(),
             [
@@ -188,7 +197,7 @@ class Running(unittest.TestCase):
             running = self.start(folder, "trap '' PIPE\n" + script)
             running.stdout.readline()
             running.kill()
-            out, err = running.communicate(timeout=10)
+            out, err = self.rest(running)
             ended = os.path.join(folder, "ended")
             for _ in range(100):
                 if os.path.exists(ended):
