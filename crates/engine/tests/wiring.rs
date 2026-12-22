@@ -56,6 +56,7 @@ fn an_engine_with_no_server_goes_offline_and_stops() {
         data_dir: dir.path().join("engine"),
         server_url: NOWHERE.into(),
         app: app(),
+        user_id: None,
     };
     let tokens = TokenPair {
         device_id: Uuid::from_u128(1),

@@ -13,7 +13,7 @@ use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use crate::engine::{EngineError, STORE_FILE, runtime, time_after};
-use crate::store::{self, Store};
+use crate::store::{self, LastMe, Store};
 use crate::sync::AppVersion;
 use crate::sync::client::{Api, Failure};
 use crate::sync::transport::{ReqwestTransport, Transport};
@@ -21,15 +21,22 @@ use crate::sync::transport::{ReqwestTransport, Transport};
 /// The wait a `429` with no `Retry-After` asks for.
 const TRY_LATER: Duration = Duration::from_secs(60);
 
-/// The store an earlier sign-in left, to whoever has just signed in.
+/// The store an earlier sign-in left, to the User who has just signed in,
+/// `user_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeptStore {
-    /// `Engine::open` may go ahead: the store is this User's, or there is
-    /// none. Or it can't be read, which `Engine::open` will say.
-    Usable,
+    /// The store is this User's, or there is none. `Engine::open` may go
+    /// ahead, with `EngineConfig::user_id` set to them.
+    Usable { user_id: Uuid },
     /// It is another User's, and deleting it loses whatever the server
     /// hasn't got. These are its Mailboxes' primary addresses.
-    SomeoneElses { addresses: Vec<String> },
+    SomeoneElses {
+        user_id: Uuid,
+        addresses: Vec<String>,
+    },
+    /// There is a store, but it can't be read, or doesn't say whose it is. It
+    /// may be anyone's, and may read next time.
+    Unreadable { user_id: Uuid },
 }
 
 pub struct Auth {
@@ -120,9 +127,10 @@ impl Auth {
     /// Whose store `data_dir` holds, for the User `tokens` has just signed
     /// in. The app asks before it opens an engine, and before it keeps the
     /// tokens: a store may hold work that exists nowhere else, and only its
-    /// own User may see it. With no store there it sends nothing.
+    /// own User may see it.
     ///
-    /// A store from a newer engine fails with `StoreTooNew`.
+    /// A store another connection has locked is waited for, for a few
+    /// seconds. A store from a newer engine fails with `StoreTooNew`.
     pub async fn kept_store(
         &self,
         data_dir: &Path,
@@ -131,41 +139,53 @@ impl Auth {
         let path = data_dir.join(STORE_FILE);
         let read = move || -> store::Result<_> {
             if !path.try_exists()? {
-                return Ok((None, Vec::new()));
+                return Ok(None);
             }
             let store = Store::open(&path)?;
-            Ok((store.last_me()?, store.mailboxes()?))
+            let (last, mailboxes) = (store.last_me()?, store.mailboxes()?);
+            Ok(Some((store, last, mailboxes)))
         };
         let read = self.handle.spawn_blocking(read).await;
-        let (last, mailboxes) = match read.map_err(|_| EngineError::bug("reading the store"))? {
-            Ok(kept) => kept,
-            Err(error @ store::Error::TooNew { .. }) => return Err(error.into()),
-            Err(_) => return Ok(KeptStore::Usable),
-        };
-        if last.is_none() && mailboxes.is_empty() {
-            return Ok(KeptStore::Usable);
+        let kept = read.map_err(|_| EngineError::bug("reading the store panicked"))?;
+        if let Err(error @ store::Error::TooNew { .. }) = kept {
+            return Err(error.into());
         }
 
         let api = Arc::clone(&self.api);
         let access_token = tokens.access_token.clone();
         let me = self.run(async move { api.me(&access_token).await }).await?;
-        let own = match last {
-            Some(last) => last.user_id == me.user.id,
-            // From before stores said whose they are: a Mailbox this User
-            // can open too says it is theirs.
-            None => mailboxes
-                .iter()
-                .any(|kept| me.mailboxes.iter().any(|m| m.id == kept.id)),
+        let user_id = me.user.id;
+        let (store, last, mailboxes) = match kept {
+            Ok(Some(kept)) => kept,
+            Ok(None) => return Ok(KeptStore::Usable { user_id }),
+            Err(_) => return Ok(KeptStore::Unreadable { user_id }),
         };
-        if own {
-            return Ok(KeptStore::Usable);
+        match last {
+            Some(last) if last.user_id == user_id => Ok(KeptStore::Usable { user_id }),
+            Some(_) => Ok(KeptStore::SomeoneElses {
+                user_id,
+                addresses: mailboxes
+                    .into_iter()
+                    .filter_map(|mailbox| mailbox.primary_address)
+                    .collect(),
+            }),
+            None if mailboxes.is_empty() => Ok(KeptStore::Usable { user_id }),
+            // From before stores said whose they are. It is this User's only
+            // if they can open every Mailbox in it, and now it says so.
+            None => {
+                let listed = |id| me.mailboxes.iter().any(|m| m.id == id);
+                if !mailboxes.iter().all(|kept| listed(kept.id)) {
+                    return Ok(KeptStore::Unreadable { user_id });
+                }
+                let history = me.history;
+                let claim =
+                    move || store.write(move |w| w.set_last_me(LastMe { user_id, history }));
+                match self.handle.spawn_blocking(claim).await {
+                    Ok(Ok(())) => Ok(KeptStore::Usable { user_id }),
+                    _ => Ok(KeptStore::Unreadable { user_id }),
+                }
+            }
         }
-        Ok(KeptStore::SomeoneElses {
-            addresses: mailboxes
-                .into_iter()
-                .filter_map(|mailbox| mailbox.primary_address)
-                .collect(),
-        })
     }
 
     /// Signs out a Device that signed in but never opened an engine, so it

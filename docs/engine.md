@@ -152,14 +152,19 @@ The sync client keeps the store up to date with the server, as the
   now without one.
 - `Auth` keeps the challenge until the server accepts or refuses it, so a
   `passkey_finish` that got no answer can be tried again.
-- `kept_store(data_dir, tokens)` says whether the new sign-in may open the store
-  an earlier one left there. The app calls it before it keeps the tokens or
-  opens an engine. With a store there, it fetches `/v1/me` and compares the
-  User with the store's. It returns `Usable`, or `SomeoneElses { addresses }`
-  with the primary addresses of the store's Mailboxes. With no store, it sends
-  nothing. A store from before `last_me` is the User's if `/v1/me` lists one of
-  its Mailboxes. One that can't be read is `Usable`, since `Engine::open` then
-  says what is wrong.
+- `kept_store(data_dir, tokens)` says whose store an earlier sign-in left
+  there. The app calls it before it keeps the tokens or opens an engine. It
+  fetches `/v1/me` and names the User, as `user_id`, in each answer:
+  - `Usable`: the store is this User's, or there is none.
+  - `SomeoneElses`: it is another User's, with its Mailboxes' primary
+    addresses.
+  - `Unreadable`: there is a store, but it can't be read, or doesn't say whose
+    it is. A store that is locked is waited for first, for up to 5 seconds a
+    step. It may read next time, so the app must not take it for anyone's.
+
+  A store from before `last_me` is the User's only if `/v1/me` lists every
+  Mailbox in it, and then the check records them as its User. Otherwise it is
+  `Unreadable`.
 - `sign_out(tokens)` signs out a Device that never opened an engine, such as
   when the person decides to keep someone else's store.
 
@@ -176,6 +181,11 @@ engine.start();
   `bodies/` folder (see [Bodies](#bodies)).
 - A store from a newer engine fails with `StoreTooNew`. Nothing in the data
   directory changes.
+- After a sign-in, `EngineConfig::user_id` is the User `kept_store` named.
+  `Engine::open` then checks the store again as it opens it, since it may have
+  changed. One that can't be read, or has mail and isn't that User's, fails
+  with `StoreNotConfirmed`, and nothing is deleted. At launch `user_id` is
+  `None`, because the tokens were kept with the store.
 - The engine runs on its own tokio runtime, shared by every engine and
   `Auth`.
 - Its calls that wait, such as `sign_out()` and `stop()`, are `async`. They
@@ -330,8 +340,8 @@ The `Observer` hears:
 - `signed_out(reason)`, as below.
 
 Calls fail with one `EngineError`: `Offline`, `SignedOut`,
-`UpgradeRequired`, `NotFound`, `TryLater { retry_at }`, `StoreTooNew` or
-`Bug`. Problems in the background loop only change the status.
+`UpgradeRequired`, `NotFound`, `TryLater { retry_at }`, `StoreTooNew`,
+`StoreNotConfirmed` or `Bug`. Problems in the background loop only change the status.
 
 ### Signing out
 
@@ -717,10 +727,11 @@ Device ID, never a token.
 1. **Sign in.** Make an `Auth` with the server's URL and the app's version.
    Call `passkeyBegin()`, show the passkey sheet, then `passkeyFinish`, or
    call `signInPassword` with the Sign-in address. Ask `keptStore` whose
-   store is there, and if it is someone else's, ask the person before
-   deleting it. Then keep the token pair with `TokenKeychain.save`.
+   store is there. Unless it is `usable`, ask the person before deleting it.
 2. **Open.** Call `Engine.open` with a data directory, the server's URL, the
-   app's version and the token pair. It sends nothing yet.
+   app's version, the User `keptStore` named and the token pair. It sends
+   nothing yet. Then keep the pair with `TokenKeychain.save`. At launch, read
+   the pair from there and name no User.
 3. **Start.** Call `start()`. The engine syncs, and keeps the live
    connection open.
 4. **Observe.** Read the event stream. Reload the Views in `viewsChanged`,
@@ -739,16 +750,18 @@ Device ID, never a token.
 let auth = try Auth(serverUrl: url, app: app)
 let tokens = try await auth.signInPassword(
     signInAddress: address, password: password, device: device)
-let keychain = TokenKeychain(accessGroup: group)
-try keychain.save(tokens)
+guard case .usable(let userID) = try await auth.keptStore(dataDir: dir, tokens: tokens)
+else { return askAboutTheKeptMail() }
+let keychain = TokenKeychain(accessGroup: group, serverURL: url)
 
 let (engine, events) = try Engine.open(
-    config: EngineConfig(dataDir: dir, serverUrl: url, app: app),
+    config: EngineConfig(dataDir: dir, serverUrl: url, app: app, userId: userID),
     tokens: tokens,
     saveTokens: { pair in
         do { try keychain.save(pair) } catch { report(.error, "\(error)"); throw error }
     },
     log: { level, message in report(level, message) })
+try keychain.save(tokens)
 engine.start()
 for await event in events {
     if case .viewsChanged(let views) = event { reload(views) }
@@ -761,17 +774,20 @@ reading:
 
 - **Launch.** `restore()` reads the pair and opens and starts the engine,
   or leaves the app signed out.
-- **Sign-in.** `signIn(with:)` asks `keptStore`, keeps the new pair, then opens
-  the engine. If another User's store is there, it sets `otherMail` and waits,
-  with the pair in memory only. `SignInView` then asks, naming the addresses.
-  `deleteOtherMailAndSignIn()` deletes that store and goes on.
-  `cancelSignIn()` keeps it, and signs the new Device out on the server. If
-  the server can't be reached to say whose the store is, the sign-in fails.
+- **Sign-in.** `signIn(with:)` asks `keptStore`, opens the engine for the User
+  it names, keeps the new pair, then starts the engine. If the kept store is
+  another User's, or can't be read, or stops reading before the engine opens,
+  it sets `keptMail` and waits, with the pair in memory only. `SignInView` then
+  asks. `deleteKeptMailAndSignIn()` deletes that store and goes on.
+  `cancelSignIn()` keeps it, and signs the new Device out on the server.
+  Signing in again checks the store again. If the server can't be reached to
+  say who signed in, or the engine won't open for another reason, the sign-in
+  fails. A sign-in never deletes a store without asking.
 - **Open.** A store from a newer version is kept, with the token pair, and
   `state` is `needsUpdate`. `NeedsUpdateView` then says to update, and offers
-  only to quit: there is no engine to sign out of. Any other store that won't
-  open is deleted and opened afresh once, since it only copies what the
-  server holds.
+  only to quit: there is no engine to sign out of. At launch, any other
+  store that won't open is deleted and opened afresh once, since it only
+  copies what the server holds.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
 - **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`

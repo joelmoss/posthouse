@@ -37,6 +37,10 @@ pub enum EngineError {
     /// Nothing in the data directory has changed.
     #[error("a newer version of the app made the store")]
     StoreTooNew,
+    /// There is a store, but it isn't known to be the User's who signed in:
+    /// it can't be read, or is another's. Nothing was deleted.
+    #[error("the store isn't known to be this User's")]
+    StoreNotConfirmed,
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -50,6 +54,7 @@ impl From<eng::EngineError> for EngineError {
             eng::EngineError::NotFound => EngineError::NotFound,
             eng::EngineError::TryLater { retry_at } => EngineError::TryLater { retry_at },
             eng::EngineError::StoreTooNew => EngineError::StoreTooNew,
+            eng::EngineError::StoreNotConfirmed => EngineError::StoreNotConfirmed,
             eng::EngineError::Bug { reason } => EngineError::Bug { reason },
         }
     }
@@ -134,6 +139,10 @@ pub struct EngineConfig {
     /// Such as `https://posthouse.email`.
     pub server_url: String,
     pub app: AppVersion,
+    /// The User who has just signed in, as `Auth.kept_store` named them: a
+    /// store that isn't known to be theirs fails with `StoreNotConfirmed`.
+    /// `None` at launch, when the tokens were kept with the store.
+    pub user_id: Option<Uuid>,
 }
 
 impl From<EngineConfig> for eng::EngineConfig {
@@ -142,6 +151,7 @@ impl From<EngineConfig> for eng::EngineConfig {
             data_dir: config.data_dir.into(),
             server_url: config.server_url,
             app: config.app.into(),
+            user_id: config.user_id,
         }
     }
 }
@@ -571,24 +581,33 @@ impl From<eng::SignedOutReason> for SignedOutReason {
     }
 }
 
-/// The store an earlier sign-in left, to whoever has just signed in.
+/// The store an earlier sign-in left, to the User who has just signed in,
+/// `user_id`.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum KeptStore {
-    /// An engine may open: the store is this User's, or there is none. Or it
-    /// can't be read, which `Engine.open` will say.
-    Usable,
+    /// The store is this User's, or there is none. An engine may open, with
+    /// `EngineConfig.user_id` set to them.
+    Usable { user_id: Uuid },
     /// It is another User's, and deleting it loses whatever the server
     /// hasn't got. These are its Mailboxes' primary addresses.
-    SomeoneElses { addresses: Vec<String> },
+    SomeoneElses {
+        user_id: Uuid,
+        addresses: Vec<String>,
+    },
+    /// There is a store, but it can't be read, or doesn't say whose it is. It
+    /// may be anyone's, and may read next time.
+    Unreadable { user_id: Uuid },
 }
 
 impl From<engine_auth::KeptStore> for KeptStore {
     fn from(kept: engine_auth::KeptStore) -> KeptStore {
+        use engine_auth::KeptStore as Kept;
         match kept {
-            engine_auth::KeptStore::Usable => KeptStore::Usable,
-            engine_auth::KeptStore::SomeoneElses { addresses } => {
-                KeptStore::SomeoneElses { addresses }
+            Kept::Usable { user_id } => KeptStore::Usable { user_id },
+            Kept::SomeoneElses { user_id, addresses } => {
+                KeptStore::SomeoneElses { user_id, addresses }
             }
+            Kept::Unreadable { user_id } => KeptStore::Unreadable { user_id },
         }
     }
 }

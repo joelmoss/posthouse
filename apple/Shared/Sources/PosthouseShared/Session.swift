@@ -9,8 +9,8 @@ import Observation
 ///
 /// It keeps the token pair in the Keychain, opens and starts the engine with
 /// it, and returns to sign-in when the engine signs out. Mail an earlier
-/// sign-in left is opened only for the same User, and deleted for another
-/// only once the person says so. The app shows `state` and `status`, and
+/// sign-in left is opened only for a User known to be the same one, and a
+/// sign-in deletes it only once the person says so. The app shows `state` and `status`, and
 /// reports what `report` gets.
 @MainActor
 @Observable
@@ -73,18 +73,25 @@ public final class Session {
     public private(set) var engine: Engine?
     /// A sign-out is on its way, so another can't start.
     public private(set) var isSigningOut = false
-    /// Someone has signed in where another User's mail is kept. Set until
-    /// `deleteOtherMailAndSignIn()` or `cancelSignIn()` answers.
-    public private(set) var otherMail: OtherMail?
+    /// Someone has signed in where mail is kept that isn't known to be
+    /// theirs. Set until `deleteKeptMailAndSignIn()` or `cancelSignIn()`
+    /// answers.
+    public private(set) var keptMail: KeptMail?
 
     @ObservationIgnored public let settings: Settings
     @ObservationIgnored private let keychain: TokenKeychain
     @ObservationIgnored let report: @Sendable (LogLevel, String) -> Void
     @ObservationIgnored private let openEngine: OpenEngine
     @ObservationIgnored private let newAuth: MakeAuth
-    /// The sign-in `otherMail` holds up. Not in the Keychain, so the next
-    /// launch can't open another User's mail with it.
-    @ObservationIgnored private var heldTokens: TokenPair?
+    /// The sign-in `keptMail` holds up. Not in the Keychain, so the next
+    /// launch can't open the kept mail with it.
+    @ObservationIgnored private var heldSignIn: SignIn?
+
+    /// A sign-in that has no engine yet, and the User the server says it is.
+    private struct SignIn {
+        var tokens: TokenPair
+        var userID: Uuid
+    }
     /// Watches the network while the engine runs.
     @ObservationIgnored private var network: NWPathMonitor?
     /// Whether the monitor has said how the network is yet.
@@ -139,16 +146,17 @@ public final class Session {
             state = .signedOut(nil)
             return
         }
-        open(with: tokens)
+        openAtLaunch(with: tokens)
     }
 
-    /// After `Auth` signs in: keeps the pair, then opens the engine with it.
-    /// Mail kept here by another User holds the sign-in up, in `otherMail`,
-    /// until the person says what to do.
+    /// After `Auth` signs in: opens the engine, keeps the pair, then starts
+    /// the engine. Mail kept here that isn't known to be this User's holds the
+    /// sign-in up, in `keptMail`, until the person says what to do. Nothing is
+    /// deleted before that, whatever fails.
     ///
-    /// Throws, and stays signed out, when the server can't say whose the kept
-    /// mail is, or when the Keychain won't keep the pair: without it the next
-    /// launch couldn't sign in.
+    /// Throws, and stays signed out, when the server can't say who signed in,
+    /// or when the Keychain won't keep the pair: without it the next launch
+    /// couldn't sign in.
     public func signIn(with tokens: TokenPair) async throws {
         let kept: KeptStore
         do {
@@ -163,59 +171,91 @@ public final class Session {
             throw error
         }
         switch kept {
-        case .usable:
-            try keepAndOpen(tokens)
-        case .someoneElses(let addresses):
-            heldTokens = tokens
-            otherMail = OtherMail(addresses: addresses)
+        case .usable(let userID):
+            let signIn = SignIn(tokens: tokens, userID: userID)
+            do {
+                try openAndKeep(signIn)
+            } catch EngineError.StoreNotConfirmed {
+                // It changed, or stopped reading, since it was checked.
+                hold(signIn, for: .unreadable)
+            } catch {
+                abandon(tokens)
+                throw error
+            }
+        case .someoneElses(let userID, let addresses):
+            hold(SignIn(tokens: tokens, userID: userID), for: .someoneElses(addresses: addresses))
+        case .unreadable(let userID):
+            hold(SignIn(tokens: tokens, userID: userID), for: .unreadable)
         }
     }
 
-    /// Deletes the other User's mail, as the person agreed to, then finishes
-    /// the sign-in it held up. Throws, keeping that mail, when it won't
-    /// delete.
-    public func deleteOtherMailAndSignIn() throws {
-        guard let tokens = releaseHeldTokens() else { return }
+    /// Deletes the kept mail, as the person agreed to, then finishes the
+    /// sign-in it held up. Throws, keeping that mail, when it won't delete.
+    public func deleteKeptMailAndSignIn() throws {
+        guard let signIn = releaseHeldSignIn() else { return }
         do {
-            try FileManager.default.removeItem(at: settings.dataDirectory)
+            do {
+                try FileManager.default.removeItem(at: settings.dataDirectory)
+            } catch {
+                report(.error, "couldn't delete the kept store: \((error as NSError).code)")
+                throw error
+            }
+            try openAndKeep(signIn)
         } catch {
-            report(.error, "couldn't delete another User's store: \((error as NSError).code)")
-            abandon(tokens)
+            abandon(signIn.tokens)
             throw error
         }
-        try keepAndOpen(tokens)
     }
 
-    /// Keeps the other User's mail, and gives up the sign-in it held up.
+    /// Keeps the kept mail, and gives up the sign-in it held up. Signing in
+    /// again looks at the mail again.
     public func cancelSignIn() {
-        guard let tokens = releaseHeldTokens() else { return }
-        abandon(tokens)
+        guard let signIn = releaseHeldSignIn() else { return }
+        abandon(signIn.tokens)
     }
 
-    private func releaseHeldTokens() -> TokenPair? {
+    private func hold(_ signIn: SignIn, for mail: KeptMail) {
+        heldSignIn = signIn
+        keptMail = mail
+    }
+
+    private func releaseHeldSignIn() -> SignIn? {
         defer {
-            heldTokens = nil
-            otherMail = nil
+            heldSignIn = nil
+            keptMail = nil
         }
-        return heldTokens
+        return heldSignIn
     }
 
-    /// Signs out a Device that never opened an engine, so it isn't left on
-    /// the website's list. If that fails, it drops off once its tokens
-    /// expire.
+    /// Signs out a Device whose engine never started, so it isn't left on the
+    /// website's list. If that fails, it drops off once its tokens expire.
     private func abandon(_ tokens: TokenPair) {
         guard let auth = try? makeAuth() else { return }
         Task { try? await auth.signOut(tokens: tokens) }
     }
 
-    private func keepAndOpen(_ tokens: TokenPair) throws(TokenKeychainError) {
+    /// Opens the engine only if the store is this User's or new, and keeps
+    /// the pair only once it has.
+    private func openAndKeep(_ signIn: SignIn) throws {
+        let opened: (Engine, AsyncStream<EngineEvent>)
         do {
-            try keychain.save(tokens)
+            opened = try openEngine(
+                config(for: signIn.userID), signIn.tokens, saveTokens, report)
+        } catch EngineError.StoreTooNew {
+            abandon(signIn.tokens)
+            needUpdate()
+            return
+        } catch {
+            report(.error, "couldn't open the engine for a sign-in: \(error)")
+            throw error
+        }
+        do {
+            try keychain.save(signIn.tokens)
         } catch {
             report(.error, String(describing: error))
             throw error
         }
-        open(with: tokens)
+        run(opened)
     }
 
     private func needUpdate() {
@@ -258,17 +298,21 @@ public final class Session {
         try newAuth(settings.serverURL, settings.app)
     }
 
-    private func open(with tokens: TokenPair) {
-        let config = EngineConfig(
+    /// `userID` is who has just signed in, or `nil` at launch.
+    private func config(for userID: Uuid?) -> EngineConfig {
+        EngineConfig(
             dataDir: settings.dataDirectory.path,
             serverUrl: settings.serverURL,
-            app: settings.app
+            app: settings.app,
+            userId: userID
         )
-        // Each refreshed pair is kept before the engine uses it. A save the
-        // Keychain refuses is an error, not only the engine's warning: with
-        // this class it means something is misconfigured (ADR 0023).
-        let saveTokens: @Sendable (TokenPair) throws -> Void = {
-            [keychain, report] pair in
+    }
+
+    /// Keeps each refreshed pair before the engine uses it. A save the
+    /// Keychain refuses is an error, not only the engine's warning: with this
+    /// class it means something is misconfigured (ADR 0023).
+    private var saveTokens: @Sendable (TokenPair) throws -> Void {
+        { [keychain, report] pair in
             do {
                 try keychain.save(pair)
             } catch {
@@ -276,6 +320,11 @@ public final class Session {
                 throw error
             }
         }
+    }
+
+    /// Opens the engine with the pair kept beside the store.
+    private func openAtLaunch(with tokens: TokenPair) {
+        let config = config(for: nil)
         let opened: (Engine, AsyncStream<EngineEvent>)
         do {
             opened = try openEngine(config, tokens, saveTokens, report)
@@ -285,7 +334,8 @@ public final class Session {
         } catch {
             // The folder is only a copy of what the server holds, so a store
             // that won't open is deleted and the engine starts afresh once.
-            // Otherwise every launch and sign-in would fail the same way.
+            // Otherwise every launch would fail the same way. A sign-in never
+            // comes here: it deletes nothing without asking.
             report(.error, "couldn't open the engine, so its data is deleted: \(error)")
             try? FileManager.default.removeItem(at: settings.dataDirectory)
             do {
@@ -296,6 +346,10 @@ public final class Session {
                 return
             }
         }
+        run(opened)
+    }
+
+    private func run(_ opened: (Engine, AsyncStream<EngineEvent>)) {
         let (engine, events) = opened
         self.engine = engine
         // Until the engine says otherwise: nothing has synced yet.
@@ -397,10 +451,12 @@ public struct ViewsChange: Equatable, Sendable {
     public var views: [MailView]
 }
 
-/// Mail kept on this device by a User other than the one signing in.
-public struct OtherMail: Equatable, Sendable {
-    /// Its Mailboxes' primary addresses.
-    public var addresses: [String]
+/// Mail kept on this device that isn't known to be the User's signing in.
+public enum KeptMail: Equatable, Sendable {
+    /// Another User's, with its Mailboxes' primary addresses.
+    case someoneElses(addresses: [String])
+    /// It can't be read, or doesn't say whose it is. It may be anyone's.
+    case unreadable
 }
 
 /// Why the app is back at sign-in, for the one line it shows there.

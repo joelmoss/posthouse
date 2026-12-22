@@ -140,6 +140,7 @@ fn harness() -> Harness {
             version: "1.4.0".into(),
             build: "212".into(),
         },
+        user_id: None,
     };
     let seams = Seams {
         transport: Arc::new(server.clone()),

@@ -19,6 +19,8 @@ public final class FakeEngines: @unchecked Sendable {
     public private(set) var opened: Opened?
     /// Runs as the engine opens, before it returns.
     public var onOpen: () -> Void = {}
+    /// Runs as the engine starts.
+    public var onStart: () -> Void = {}
     /// What the next opens fail with, in order, before one works.
     public var openErrors: [EngineError] = []
 
@@ -29,6 +31,7 @@ public final class FakeEngines: @unchecked Sendable {
             self.onOpen()
             if !self.openErrors.isEmpty { throw self.openErrors.removeFirst() }
             let engine = FakeEngine()
+            engine.onStart = { self.onStart() }
             let (events, continuation) = AsyncStream.makeStream(of: EngineEvent.self)
             self.opened = Opened(
                 config: config, tokens: tokens, saveTokens: saveTokens,
@@ -40,10 +43,10 @@ public final class FakeEngines: @unchecked Sendable {
 
 /// An `Auth` that says whose mail is kept, and records who it signs out.
 public final class FakeAuth: Auth, @unchecked Sendable {
+    /// The User every sign-in is for.
+    public static let userID = UUID()
     /// What `keptStore` answers.
-    public var kept: Result<KeptStore, EngineError> = .success(.usable)
-    /// Runs as `keptStore` is asked, before it answers.
-    public var onAsk: () -> Void = {}
+    public var kept: Result<KeptStore, EngineError> = .success(.usable(userId: userID))
     public private(set) var signedOut: [TokenPair] = []
 
     public init() {
@@ -55,8 +58,7 @@ public final class FakeAuth: Auth, @unchecked Sendable {
     }
 
     public override func keptStore(dataDir: String, tokens: TokenPair) async throws -> KeptStore {
-        onAsk()
-        return try kept.get()
+        try kept.get()
     }
 
     public override func signOut(tokens: TokenPair) async throws {
@@ -77,8 +79,11 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         fatalError("a fake has no handle")
     }
 
+    public var onStart: () -> Void = {}
+
     public override func start() {
         started = true
+        onStart()
     }
 
     public override func stop() async {}
