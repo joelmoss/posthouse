@@ -18,7 +18,13 @@ RestartSec=5
 # job may run for up to 5 minutes (crates/server/src/jobs.rs).
 TimeoutStopSec=6min
 
-# The server needs the network and Postgres's socket, and writes no files.
+# /run/posthouse, for the admin pages' socket. Only the server's own user and
+# root, which tailscaled runs as, can reach into it (docs/adr/0028).
+RuntimeDirectory=posthouse
+RuntimeDirectoryMode=0700
+
+# The server needs the network and Postgres's socket, and writes no files but
+# that socket.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict

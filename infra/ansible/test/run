@@ -17,8 +17,8 @@
 #                       against a stand-in for Sentry
 #
 # A container can't take swap or a new hostname, and won't run timesyncd, so
-# those tasks are skipped here, as is joining the tailnet, which needs a real
-# auth key; the Cloud Firewall needs Hetzner. Those are checked on a throwaway
+# those tasks are skipped here, as are joining the tailnet, which needs a real
+# auth key, and serving the admin pages on it; the Cloud Firewall needs Hetzner. Those are checked on a throwaway
 # server (README.md).
 set -euo pipefail
 

@@ -21,6 +21,11 @@ posthouse_admin_allowlist:
   - 198.51.100.7/32
   - 2001:db8:1234::/48
 
+# The Tailscale logins allowed to use the admin pages (docs/adr/0028), as the
+# Users page of Tailscale's admin console shows them.
+posthouse_admin_page_logins:
+  - operator@example.com
+
 # The backup bucket, in Hetzner's Object Storage, in a project of its own
 # with object lock on. Its key and pgBackRest's passphrase are secrets.
 posthouse_backup_s3_endpoint: hel1.your-objectstorage.com

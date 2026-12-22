@@ -72,6 +72,12 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
    network's DNS could answer. Tailscale is told not to change the server's
    DNS, which the mail edge's blocklist lookups rely on, and to update
    itself, since unattended-upgrades installs only Debian's security fixes.
+   It also serves the admin pages on the tailnet, at
+   `https://mx1.<posthouse_tailnet_domain>:8443`, with `tailscale serve`
+   ([ADR 0028](../../docs/adr/0028-admin-pages-behind-tailscale-serve.md)).
+   The tailnet must have HTTPS certificates turned on, on the DNS page of
+   Tailscale's admin console, and its access rules must let the people allowed
+   reach the server on port 8443.
 5. **`database`**: Postgres 18 and its backups.
    - Postgres comes from the PostgreSQL project's apt repository. Its
      cluster is created once, with the builtin C.UTF-8 locale, as on the
@@ -124,8 +130,13 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      the two database addresses above, Spamhaus's DQS key, the master key,
      the Cloudflare token and zone, the mail bucket's five `POSTHOUSE_S3_*`
      settings, `POSTHOUSE_RP_ID` (the website's name) and
-     `POSTHOUSE_ORIGIN`, and `SENTRY_DSN` only once its secret exists. A
+     `POSTHOUSE_ORIGIN`, the admin pages' three `POSTHOUSE_ADMIN_*`
+     settings, and `SENTRY_DSN` only once its secret exists. A
      change to the file restarts the server if it's running.
+   - The server serves the admin pages on `/run/posthouse/admin.sock`, in a
+     folder only its own user and root can reach into, so tailscaled can
+     reach it and Caddy can't. The Tailscale logins allowed in are
+     `posthouse_admin_page_logins`, with no default.
    - The website's name is `posthouse_site_name`, with no default:
      `posthouse.email` on the real server only, and a throwaway server's
      own host name, such as `t7.test.posthousemail.net`, whose A and AAAA
@@ -404,7 +415,7 @@ the script.
 CI runs the same script.
 
 A container can't test swap, the hostname, time sync, the Cloud Firewall,
-joining the tailnet, the switch from root to the admin user, the backup
+joining the tailnet, serving the admin pages on it, the switch from root to the admin user, the backup
 bucket and its object lock, Let's Encrypt's certificate, a real build of
 the server, mail from outside, Spamhaus's answers, or Sentry's and
 UptimeRobot's alerts. To check
@@ -415,6 +426,22 @@ steps) and confirm:
   reaches it over the tailnet and reports `changed=0`.
 - Port 22 doesn't answer on the server's public address, from anywhere.
 - Over the tailnet, `ssh root@mx1` and a password sign-in are both refused.
+- After the first `bin/deploy`, the admin pages open at
+  `https://<tailnet name>:8443` from a device signed in to Tailscale as
+  someone in `posthouse_admin_page_logins`. They are refused with a 403 from
+  the server itself, a tagged device, with
+  `curl https://<tailnet name>:8443/audit`, and from someone not on the list.
+  With `-H 'Tailscale-User-Login: <a login on the list>'` added, the server's
+  own `curl` is still refused.
+- Port 8443 doesn't answer on the server's public address, and
+  `https://<its name>/audit` is a 404. On the server,
+  `sudo -u caddy curl --unix-socket /run/posthouse/admin.sock http://localhost/audit`
+  can't connect, and `tailscale funnel status` shows the port is for the
+  tailnet only.
+- The pages come back by themselves after `systemctl restart tailscaled`,
+  `systemctl restart posthouse-server` and a reboot, and don't answer while
+  tailscaled is stopped (stop it with `systemd-run --on-active=60 systemctl
+  start tailscaled` set first, since SSH goes over it too).
 - `swapon --show` lists the 2 GB swap file, `journalctl --disk-usage` stays
   under 1 GB, and `unattended-upgrade --dry-run --debug` lists only
   `Debian-Security`'s origins, the PostgreSQL project's, Caddy's and Rspamd's.

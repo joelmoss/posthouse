@@ -6,3 +6,9 @@ posthouse_service_user: posthouse
 # Where bin/deploy puts each build of posthouse-server, with the one before it
 # beside it as posthouse-server.previous. The backend role's service runs it.
 posthouse_server_binary: /usr/local/lib/posthouse/posthouse-server
+
+# The admin pages (docs/adr/0028): the Unix socket the server serves them on,
+# in a folder systemd makes for it, and the port Tailscale serves them on, on
+# the tailnet only. Not 443, where Caddy serves the website.
+posthouse_admin_socket: /run/posthouse/admin.sock
+posthouse_admin_port: 8443

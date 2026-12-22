@@ -287,6 +287,9 @@
           - "\"POSTHOUSE_S3_ENDPOINT='https://s3.example.net'\" in verify_environment_lines"
           - "\"POSTHOUSE_RP_ID='posthouse-test.localhost'\" in verify_environment_lines"
           - "\"POSTHOUSE_ORIGIN='https://posthouse-test.localhost'\" in verify_environment_lines"
+          - "\"POSTHOUSE_ADMIN_SOCKET='/run/posthouse/admin.sock'\" in verify_environment_lines"
+          - "\"POSTHOUSE_ADMIN_ORIGIN='https://posthouse-test.example.ts.net:8443'\" in verify_environment_lines"
+          - "\"POSTHOUSE_ADMIN_LOGINS='operator@example.com,second@example.com'\" in verify_environment_lines"
           - verify_environment_lines | select('match', 'SENTRY_DSN=') | list | length == 0
       vars:
         verify_environment_lines: "{{ (verify_environment.content | b64decode).splitlines() }}"

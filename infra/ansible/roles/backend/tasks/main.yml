@@ -11,13 +11,18 @@
       - backend_mail_key_id_secret | length > 0
       - backend_mail_key_secret_secret | length > 0
       - backend_cloudflare_zone_id | length > 0
+      - backend_admin_logins is not string
+      - backend_admin_logins | length > 0
+      - backend_admin_logins | select('search', '[\s,]') | list | length == 0
+      - backend_admin_socket is match('/run/posthouse/[^/]+$')
       - "'://' not in backend_mail_s3_endpoint"
     fail_msg: >-
       Set posthouse_site_name (the website's name: the server's own host name
       on a throwaway server), posthouse_mail_s3_endpoint, posthouse_mail_s3_region
       and posthouse_mail_s3_bucket (the endpoint without https://),
-      posthouse_mail_key_id_secret, posthouse_mail_key_secret_secret and
-      posthouse_cloudflare_zone_id in the inventory.
+      posthouse_mail_key_id_secret, posthouse_mail_key_secret_secret,
+      posthouse_cloudflare_zone_id and posthouse_admin_page_logins (a list of
+      Tailscale logins) in the inventory.
     quiet: true
 
 # Only the real server uses the real name and can reach real mail, so a

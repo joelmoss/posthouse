@@ -76,3 +76,7 @@
   ansible.builtin.command: tailscale set --auto-update
   when: not ((tailscale_prefs.stdout | from_json).AutoUpdate.Apply | default(false, true))
   changed_when: true
+
+- name: Serve the admin pages
+  ansible.builtin.import_tasks: serve.yml
+  tags: [tailscale_join]

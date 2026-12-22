@@ -32,6 +32,10 @@ posthouse:
     # stays missing, to check the backend role runs without one.
     monitoring_sentry_dsn_secret: test-sentry-dsn
     posthouse_cloudflare_zone_id: test-zone
+    posthouse_tailnet_name: posthouse-test.example.ts.net
+    posthouse_admin_socket: /run/posthouse/admin.sock
+    posthouse_admin_port: 8443
+    posthouse_admin_page_logins: [operator@example.com, second@example.com]
     # A name of its own, unlike a throwaway server's, so Caddy serves it as
     # the real server's mx1 is served: a redirect to the website. Under
     # .localhost, its certificate comes from Caddy's own authority.

@@ -11,7 +11,8 @@ argument_specs:
         read, which systemd reads before the server starts.
       - Installs Caddy from its own apt repository, which gets a Let's Encrypt
         certificate for the website's name and proxies the website and API
-        to the server on loopback.
+        to the server on loopback. It never serves the admin pages, which
+        the server puts on a Unix socket Caddy's user can't reach.
       - Only the real server may use the real website name and the real mail
         bucket's key.
     options:
@@ -33,6 +34,16 @@ argument_specs:
         description: Where the server listens for Caddy, as address:port on loopback.
         type: str
         default: 127.0.0.1:8080
+      backend_admin_socket:
+        description: The Unix socket the server serves the admin pages on, in /run/posthouse.
+        type: str
+      backend_admin_origin:
+        description: The admin pages' address on the tailnet.
+        type: str
+      backend_admin_logins:
+        description: The Tailscale logins allowed to use the admin pages, from posthouse_admin_page_logins.
+        type: list
+        elements: str
       backend_mail_s3_endpoint:
         description: The mail bucket's S3 endpoint, without https://, from posthouse_mail_s3_endpoint.
         type: str

@@ -38,6 +38,9 @@
       POSTHOUSE_S3_SECRET_KEY: "{{ lookup('posthouse_secret', backend_mail_key_secret_secret) }}"
       POSTHOUSE_RP_ID: "{{ backend_site_name }}"
       POSTHOUSE_ORIGIN: https://{{ backend_site_name }}
+      POSTHOUSE_ADMIN_SOCKET: "{{ backend_admin_socket }}"
+      POSTHOUSE_ADMIN_ORIGIN: "{{ backend_admin_origin }}"
+      POSTHOUSE_ADMIN_LOGINS: "{{ backend_admin_logins | join(',') }}"
     # Only once its secret exists: Sentry's project comes with monitoring
     # (docs/build-plan.md, step 10.5).
     backend_sentry_dsn: "{{ lookup('posthouse_secret', backend_sentry_dsn_secret, default='') }}"
