@@ -9,6 +9,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use posthouse_protocol::Refresh;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Executor, PgConnection, Postgres, Transaction};
@@ -16,6 +17,7 @@ use uuid::Uuid;
 
 use super::guard::SignedIn;
 use crate::audit::{self, Actor, Caller, Event, Via};
+use crate::history;
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 
@@ -209,9 +211,22 @@ pub async fn sign_out(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-pub struct Refresh {
-    refresh_token: String,
+/// Why a refresh token the server doesn't know is refused. In the history the
+/// Device last heard of, its token went when it was revoked. In another, a
+/// restore may have lost the token, and the Device may hold work that exists
+/// nowhere else, so it is only asked to sign in. An app that names no history
+/// holds no such work.
+async fn unknown_token(
+    state: &AppState,
+    conn: &mut PgConnection,
+    history: Option<Uuid>,
+) -> Result<Problem, Problem> {
+    match history {
+        Some(history) if history != history::current(conn, &state.db).await? => {
+            Ok(Problem::sign_in_again())
+        }
+        _ => Ok(Problem::device_revoked()),
+    }
 }
 
 /// Swaps a refresh token for a new pair. Each refresh token is used once: one
@@ -238,8 +253,10 @@ pub async fn refresh(
         hash
     )
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(Problem::device_revoked)?;
+    .await?;
+    let Some(device) = device else {
+        return Err(unknown_token(&state, &mut tx, request.history).await?);
+    };
     // A reused token revokes the Device, as if it had signed out.
     let acting = Actor::device(device.user_id, device.id).by(&caller);
     audit::act(&mut tx, &acting).await?;

@@ -70,6 +70,27 @@ impl Auth {
             .await?;
         Ok(pair.into())
     }
+
+    /// Whose store `data_dir` holds, for the User `tokens` has just signed
+    /// in. Call it before keeping the tokens and opening an engine. A store
+    /// from a newer engine fails with `StoreTooNew`.
+    pub async fn kept_store(
+        &self,
+        data_dir: String,
+        tokens: TokenPair,
+    ) -> Result<KeptStore, EngineError> {
+        let kept = self
+            .inner
+            .kept_store(data_dir.as_ref(), &tokens.into())
+            .await?;
+        Ok(kept.into())
+    }
+
+    /// Signs out a Device that signed in but never opened an engine. It
+    /// touches no store.
+    pub async fn sign_out(&self, tokens: TokenPair) -> Result<(), EngineError> {
+        Ok(self.inner.sign_out(&tokens.into()).await?)
+    }
 }
 
 /// The engine an app opens once signed in. The app reads through it too.

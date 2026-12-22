@@ -20,7 +20,7 @@ use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
-use crate::engine::{Clock, EngineError, Jitter, time_after};
+use crate::engine::{Clock, EngineError, Jitter, SignedOutReason, time_after};
 use crate::sanitise::{self, Options};
 use crate::store::{BodySource, Store};
 use crate::sync::client::{Failure, Session};
@@ -81,9 +81,9 @@ impl Hold {
 /// A download on its way, which every caller for its hash shares.
 type Download = Shared<BoxFuture<'static, Result<(), Failure>>>;
 
-/// What runs when a download finds the Device revoked: the engine's
-/// sign-out clean-up.
-pub(crate) type OnRevoked = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+/// What runs when a download finds the server ended the sign-in: the
+/// engine's sign-out.
+pub(crate) type OnSignedOut = Box<dyn Fn(SignedOutReason) -> BoxFuture<'static, ()> + Send + Sync>;
 
 pub(crate) struct Bodies {
     /// `<data_dir>/bodies`.
@@ -115,8 +115,8 @@ pub(crate) struct Bodies {
     halted: Arc<AtomicBool>,
     /// The folder has been checked for files no Message refers to.
     swept: AtomicBool,
-    /// Signs out, once a download finds the Device revoked.
-    on_revoked: OnceLock<OnRevoked>,
+    /// Signs out, once a download finds the server ended the sign-in.
+    on_signed_out: OnceLock<OnSignedOut>,
 }
 
 impl Bodies {
@@ -145,13 +145,13 @@ impl Bodies {
             slots: Arc::new(Semaphore::new(PREFETCH_AT_ONCE)),
             halted: Arc::new(AtomicBool::new(false)),
             swept: AtomicBool::new(false),
-            on_revoked: OnceLock::new(),
+            on_signed_out: OnceLock::new(),
         }
     }
 
-    /// Sets what runs when a download finds the Device revoked.
-    pub(crate) fn on_revoked(&self, on_revoked: OnRevoked) {
-        let _ = self.on_revoked.set(on_revoked);
+    /// Sets what runs when a download finds the server ended the sign-in.
+    pub(crate) fn on_signed_out(&self, on_signed_out: OnSignedOut) {
+        let _ = self.on_signed_out.set(on_signed_out);
     }
 
     fn halted(&self) -> bool {
@@ -346,10 +346,11 @@ impl Bodies {
         let task = async move {
             let outcome = bodies.fetch(&store, &source).await;
             lock(&bodies.in_flight).remove(&source.hash);
-            if outcome == Err(Failure::Revoked)
-                && let Some(on_revoked) = bodies.on_revoked.get()
+            if let Err(failure) = &outcome
+                && let Some(reason) = failure.signs_out()
+                && let Some(on_signed_out) = bodies.on_signed_out.get()
             {
-                on_revoked().await;
+                on_signed_out(reason).await;
             }
             outcome
         };
@@ -748,7 +749,12 @@ impl Bodies {
                 self.hold_for(wait);
                 self.requeue(store, source);
             }
-            Err(Failure::Unauthorized | Failure::Revoked | Failure::UpgradeRequired) => {
+            Err(
+                Failure::Unauthorized
+                | Failure::Revoked
+                | Failure::SignInAgain
+                | Failure::UpgradeRequired,
+            ) => {
                 self.pause();
                 self.requeue(store, source);
             }

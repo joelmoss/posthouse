@@ -38,6 +38,32 @@ public final class FakeEngines: @unchecked Sendable {
     }
 }
 
+/// An `Auth` that says whose mail is kept, and records who it signs out.
+public final class FakeAuth: Auth, @unchecked Sendable {
+    /// What `keptStore` answers.
+    public var kept: Result<KeptStore, EngineError> = .success(.usable)
+    /// Runs as `keptStore` is asked, before it answers.
+    public var onAsk: () -> Void = {}
+    public private(set) var signedOut: [TokenPair] = []
+
+    public init() {
+        super.init(noHandle: NoHandle())
+    }
+
+    public required init(unsafeFromHandle handle: UInt64) {
+        fatalError("a fake has no handle")
+    }
+
+    public override func keptStore(dataDir: String, tokens: TokenPair) async throws -> KeptStore {
+        onAsk()
+        return try kept.get()
+    }
+
+    public override func signOut(tokens: TokenPair) async throws {
+        signedOut.append(tokens)
+    }
+}
+
 public final class FakeEngine: Engine, @unchecked Sendable {
     public private(set) var started = false
     public var signOutError: EngineError?
@@ -183,22 +209,24 @@ public func aMessage(
 public func aSignedInSession(engines: FakeEngines = FakeEngines()) throws -> (
     Session, FakeEngine, AsyncStream<EngineEvent>.Continuation
 ) {
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: InMemorySecItems())
+    try keychain.save(
+        TokenPair(
+            deviceId: UUID(), accessToken: "made-up-access",
+            accessExpiresAt: "2026-12-05T12:00:00Z", refreshToken: "made-up-refresh",
+            refreshExpiresAt: "2027-01-05T12:00:00Z"))
     let session = Session(
         settings: Session.Settings(
             dataDirectory: URL(fileURLWithPath: "/nonexistent/Engine"),
             serverURL: "https://posthouse.invalid",
             app: AppVersion(platform: .mac, version: "0.1.0", build: "1")
         ),
-        keychain: TokenKeychain(accessGroup: "TEAMID.group", items: InMemorySecItems()),
+        keychain: keychain,
         report: { _, _ in },
         open: engines.open
     )
-    try session.signIn(
-        with: TokenPair(
-            deviceId: UUID(), accessToken: "made-up-access",
-            accessExpiresAt: "2026-12-05T12:00:00Z", refreshToken: "made-up-refresh",
-            refreshExpiresAt: "2027-01-05T12:00:00Z"))
-    guard let opened = engines.opened else { fatalError("signing in opens the engine") }
+    session.restore()
+    guard let opened = engines.opened else { fatalError("a saved pair opens the engine") }
     return (session, opened.engine, opened.events)
 }
 

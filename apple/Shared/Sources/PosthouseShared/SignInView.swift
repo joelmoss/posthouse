@@ -103,6 +103,17 @@ public struct SignInView: View {
         .padding(.bottom, 20)
         .animation(.default, value: message)
         .animation(.default, value: working)
+        .alert(
+            "Delete the mail kept on this \(Posthouse.device)?",
+            // The session clears it as either button is pressed.
+            isPresented: Binding(get: { session.otherMail != nil }, set: { _ in }),
+            presenting: session.otherMail
+        ) { _ in
+            Button("Delete and Sign In", role: .destructive) { deleteOtherMail() }
+            Button("Cancel", role: .cancel) { session.cancelSignIn() }
+        } message: { other in
+            Text(other.text)
+        }
     }
 
     private var header: some View {
@@ -192,7 +203,7 @@ public struct SignInView: View {
         defer { working = nil }
         do {
             let tokens = try await signIn()
-            try session.signIn(with: tokens)
+            try await session.signIn(with: tokens)
             password = ""
         } catch {
             message = Self.message(for: error, method: method, report: session.report)
@@ -200,6 +211,16 @@ public struct SignInView: View {
                 password = ""
                 focus = .password
             }
+        }
+    }
+
+    private func deleteOtherMail() {
+        do {
+            try session.deleteOtherMailAndSignIn()
+        } catch is TokenKeychainError {
+            message = "Posthouse couldn’t keep your sign-in in the Keychain."
+        } catch {
+            message = "Posthouse couldn’t delete the mail kept on this \(Posthouse.device)."
         }
     }
 
@@ -240,6 +261,19 @@ public struct SignInView: View {
     }
 }
 
+extension OtherMail {
+    /// What signing in would lose, for the question the sign-in screen asks.
+    var text: String {
+        let whose =
+            addresses.isEmpty
+            ? "Someone else’s mail" : "Mail for \(addresses.formatted(.list(type: .and)))"
+        return "\(whose) is kept on this \(Posthouse.device), from another person’s sign-in. "
+            + "To sign in, Posthouse has to delete it. Changes and drafts that haven’t reached "
+            + "the server yet are lost for good.\n\n"
+            + "To keep them, cancel, and have that person sign in."
+    }
+}
+
 extension SignedOutNotice {
     /// The line the sign-in screen shows.
     public var text: String {
@@ -247,6 +281,9 @@ extension SignedOutNotice {
         case .deviceRevoked:
             return "This \(Posthouse.device) was signed out of Posthouse. "
                 + "Sign in again to keep reading your mail."
+        case .signInAgain:
+            return "Posthouse needs you to sign in again. "
+                + "The mail kept on this \(Posthouse.device) hasn’t been deleted."
         case .keychainFailed:
             return "Posthouse couldn’t read your sign-in from the Keychain. Sign in again."
         case .engineFailed:

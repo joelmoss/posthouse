@@ -10,6 +10,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use posthouse_engine::auth as engine_auth;
 use posthouse_engine::bodies as engine_bodies;
 use posthouse_engine::engine as eng;
 use posthouse_engine::log as engine_log;
@@ -554,6 +555,10 @@ pub enum SignedOutReason {
     SignedOut,
     /// The server revoked the Device, or its refresh token expired.
     DeviceRevoked,
+    /// The server was restored from a backup and no longer knows the tokens,
+    /// or they are for someone other than the store's User. The store is
+    /// kept, since it may hold what the server doesn't.
+    SignInAgain,
 }
 
 impl From<eng::SignedOutReason> for SignedOutReason {
@@ -561,6 +566,29 @@ impl From<eng::SignedOutReason> for SignedOutReason {
         match reason {
             eng::SignedOutReason::SignedOut => SignedOutReason::SignedOut,
             eng::SignedOutReason::DeviceRevoked => SignedOutReason::DeviceRevoked,
+            eng::SignedOutReason::SignInAgain => SignedOutReason::SignInAgain,
+        }
+    }
+}
+
+/// The store an earlier sign-in left, to whoever has just signed in.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum KeptStore {
+    /// An engine may open: the store is this User's, or there is none. Or it
+    /// can't be read, which `Engine.open` will say.
+    Usable,
+    /// It is another User's, and deleting it loses whatever the server
+    /// hasn't got. These are its Mailboxes' primary addresses.
+    SomeoneElses { addresses: Vec<String> },
+}
+
+impl From<engine_auth::KeptStore> for KeptStore {
+    fn from(kept: engine_auth::KeptStore) -> KeptStore {
+        match kept {
+            engine_auth::KeptStore::Usable => KeptStore::Usable,
+            engine_auth::KeptStore::SomeoneElses { addresses } => {
+                KeptStore::SomeoneElses { addresses }
+            }
         }
     }
 }

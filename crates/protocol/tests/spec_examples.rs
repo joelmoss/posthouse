@@ -26,10 +26,7 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("Passkey (the default)", Is("PasskeySignIn")),
     ("Password (the fallback)", Is("PasswordSignIn")),
     ("Token pair", Is("TokenPair")),
-    (
-        "Refreshing and signing out",
-        NotBuilt("`history` joins the refresh in #155"),
-    ),
+    ("Refreshing and signing out", Is("Refresh")),
     ("3. What a User can open", Is("Me")),
     ("Asking for changes", Is("Changes")),
     ("Asking for changes", Is("Changes")),

@@ -81,6 +81,16 @@ impl Problem {
         )
     }
 
+    /// The server doesn't know the refresh token, because it was restored from
+    /// a backup made before the token was issued. The Device keeps its store.
+    pub const fn sign_in_again() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "sign-in-again",
+            "This device needs to sign in again",
+        )
+    }
+
     /// The Device is too far behind, or ahead, to catch up with changes, and
     /// must Resync. The detail says why.
     pub fn changes_expired(detail: String) -> Self {

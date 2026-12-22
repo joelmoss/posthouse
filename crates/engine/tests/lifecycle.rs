@@ -4,20 +4,21 @@
 
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use posthouse_engine::auth::Auth;
+use posthouse_engine::auth::{Auth, KeptStore};
 use posthouse_engine::engine::{
     Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus,
     TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::View;
+use posthouse_engine::store::{LastMe, Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Request, TransportError};
-use posthouse_protocol::{Assertion, NewDevice, Platform, TokenPair};
+use posthouse_protocol::{Assertion, LabelRole, NewDevice, Platform, TokenPair};
 use support::{FakeServer, PASSWORD, SIGN_IN_ADDRESS, problem, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -36,6 +37,10 @@ struct Recorder {
     heard: Mutex<Vec<Heard>>,
     changed: Notify,
     logs: Mutex<Vec<String>>,
+    /// The Keychain is locked: no pair is kept.
+    locked: AtomicBool,
+    /// Every refresh token offered to the token store.
+    offered: Mutex<Vec<String>>,
 }
 
 impl Recorder {
@@ -94,7 +99,11 @@ impl Observer for Recorder {
 }
 
 impl TokenStore for Recorder {
-    fn save(&self, _: TokenPair) -> Result<(), TokenSaveError> {
+    fn save(&self, pair: TokenPair) -> Result<(), TokenSaveError> {
+        self.offered.lock().unwrap().push(pair.refresh_token);
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(TokenSaveError("the Keychain is locked".into()));
+        }
         Ok(())
     }
 }
@@ -696,4 +705,283 @@ async fn device_revoked_with_a_data_directory_that_wont_delete_fails_until_sign_
     assert!(!h.data_dir().exists());
     assert_eq!(h.recorder.signed_out(), [SignedOutReason::DeviceRevoked]);
     assert!(h.server.requests_to("/auth/sign-out").is_empty());
+}
+
+// After a restore
+
+/// The subjects in the Mailbox's Inbox, from the store on disk.
+fn kept_subjects(data_dir: &Path, view: View) -> Vec<String> {
+    let store = Store::open(data_dir.join("store.sqlite")).unwrap();
+    let rows = store.rows(view, 0, 100).unwrap();
+    rows.into_iter().map(|row| row.subject).collect()
+}
+
+fn inbox(server: &FakeServer, mailbox: Uuid) -> View {
+    View {
+        mailbox_id: mailbox,
+        label_id: server.label(mailbox, LabelRole::Inbox),
+    }
+}
+
+/// A Device that synced one Message, then was told to sign in again by a
+/// server restored from a backup older than its tokens.
+async fn told_to_sign_in_again() -> (Harness, View) {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let view = inbox(&server, mailbox);
+    server.deliver(mailbox, "Lunch?", "ann@example.org", &[view.label_id]);
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+
+    h.server.restore_without_tokens();
+    h.engine.sync_now();
+    h.recorder
+        .wait_for(|heard| heard.contains(&Heard::SignedOut(SignedOutReason::SignInAgain)))
+        .await;
+    (h, view)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_that_lost_the_tokens_signs_out_and_keeps_the_store() {
+    let (h, view) = told_to_sign_in_again().await;
+    let requests = h.server.requests().len();
+
+    // Closed, and stopped for good.
+    assert_eq!(h.engine.store().err(), Some(EngineError::SignedOut));
+    h.engine.start();
+    h.engine.sync_now();
+    settle().await;
+    assert_eq!(h.server.requests().len(), requests);
+    // The app still holds the engine: signing out must not reach the store.
+    assert_eq!(h.engine.sign_out().await, Err(EngineError::SignedOut));
+
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignInAgain]);
+    assert_eq!(kept_subjects(&h.data_dir(), view), ["Lunch?"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_user_signing_in_again_opens_the_kept_store_and_resyncs() {
+    let (h, view) = told_to_sign_in_again().await;
+    let auth = auth(&h.server);
+    let labels_before = h.server.requests_to("/labels").len();
+    let tokens = h.server.sign_in();
+
+    let kept = auth.kept_store(&h.data_dir(), &tokens).await;
+    let (engine, recorder) = open(&h.server, h.data_dir());
+    let opened_with = engine.store().unwrap().row_count(view).unwrap();
+    engine.start();
+    recorder.idle(1).await;
+
+    assert_eq!(kept, Ok(KeptStore::Usable));
+    assert_eq!(opened_with, 1, "the store opens with what it held");
+    // A Resync is a first sync again, from the Labels.
+    assert_eq!(h.server.requests_to("/labels").len(), labels_before + 1);
+    let store = engine.store().unwrap();
+    assert_eq!(
+        store.synced_history(view.mailbox_id).unwrap(),
+        Some(h.server.history())
+    );
+    assert_eq!(store.row_count(view).unwrap(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn someone_elses_kept_store_is_named_and_left_alone() {
+    let (h, view) = told_to_sign_in_again().await;
+    let address = {
+        let store = Store::open(h.data_dir().join("store.sqlite")).unwrap();
+        store.mailboxes().unwrap()[0].primary_address.clone()
+    };
+    h.server.set_user(Uuid::now_v7());
+    h.server.remove_mailbox(view.mailbox_id);
+    h.server.add_mailbox();
+    let tokens = h.server.sign_in();
+    let auth = auth(&h.server);
+
+    let kept = auth.kept_store(&h.data_dir(), &tokens).await;
+    auth.sign_out(&tokens).await.unwrap();
+
+    let addresses = vec![address.unwrap()];
+    assert_eq!(kept, Ok(KeptStore::SomeoneElses { addresses }));
+    assert_eq!(kept_subjects(&h.data_dir(), view), ["Lunch?"]);
+}
+
+/// A store from before stores said whose they are: a Mailbox the User can
+/// open too says it is theirs.
+#[tokio::test(start_paused = true)]
+async fn an_older_store_is_matched_by_its_mailboxes() {
+    let (h, view) = told_to_sign_in_again().await;
+    let conn = rusqlite::Connection::open(h.data_dir().join("store.sqlite")).unwrap();
+    conn.execute("DELETE FROM last_me", []).unwrap();
+    drop(conn);
+    let auth = auth(&h.server);
+    let tokens = h.server.sign_in();
+
+    let same = auth.kept_store(&h.data_dir(), &tokens).await;
+    h.server.remove_mailbox(view.mailbox_id);
+    let other = auth.kept_store(&h.data_dir(), &tokens).await;
+
+    assert_eq!(same, Ok(KeptStore::Usable));
+    assert!(
+        matches!(other, Ok(KeptStore::SomeoneElses { .. })),
+        "{other:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_with_no_store_kept_asks_the_server_nothing() {
+    let server = FakeServer::new();
+    let dir = tempfile::tempdir().unwrap();
+
+    let kept = auth(&server)
+        .kept_store(dir.path(), &server.sign_in())
+        .await;
+
+    assert_eq!(kept, Ok(KeptStore::Usable));
+    assert!(server.requests().is_empty());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// If the app opens the store with another User's tokens all the same, their
+/// mail never mixes.
+#[tokio::test(start_paused = true)]
+async fn an_engine_with_another_users_tokens_writes_nothing_and_keeps_the_store() {
+    let (h, view) = told_to_sign_in_again().await;
+    let store = Store::open(h.data_dir().join("store.sqlite")).unwrap();
+    let before = store.last_me().unwrap();
+    drop(store);
+    h.server.set_user(Uuid::now_v7());
+    h.server.remove_mailbox(view.mailbox_id);
+    h.server.add_mailbox();
+
+    let (engine, recorder) = open(&h.server, h.data_dir());
+    engine.start();
+    recorder
+        .wait_for(|heard| heard.contains(&Heard::SignedOut(SignedOutReason::SignInAgain)))
+        .await;
+
+    assert_eq!(kept_subjects(&h.data_dir(), view), ["Lunch?"]);
+    let store = Store::open(h.data_dir().join("store.sqlite")).unwrap();
+    assert_eq!(store.last_me().unwrap(), before);
+}
+
+/// The restore is behind it: the Device has heard of the new history, so an
+/// unknown token means what it did before.
+#[tokio::test(start_paused = true)]
+async fn a_device_revoked_in_the_current_history_still_deletes_its_store() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    h.server.restore();
+    h.engine.refresh_mailboxes();
+    h.recorder.idle(2).await;
+    let last = h.engine.store().unwrap().last_me().unwrap();
+
+    h.server.revoke();
+    h.engine.sync_now();
+    h.recorder
+        .wait_for(|heard| heard.iter().any(|h| matches!(h, Heard::SignedOut(_))))
+        .await;
+
+    let (user_id, history) = (h.server.user(), h.server.history());
+    assert_eq!(last, Some(LastMe { user_id, history }));
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::DeviceRevoked]);
+    assert!(!h.data_dir().exists());
+}
+
+/// The history a refresh names comes from the store, before this engine has
+/// had a `/v1/me` of its own.
+#[tokio::test(start_paused = true)]
+async fn a_device_first_heard_from_after_the_restore_keeps_its_store() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let view = inbox(&server, mailbox);
+    server.deliver(mailbox, "Lunch?", "ann@example.org", &[view.label_id]);
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    h.engine.stop().await;
+    let (engine, recorder) = open(&h.server, h.data_dir());
+
+    h.server.restore_without_tokens();
+    engine.start();
+    recorder
+        .wait_for(|heard| heard.contains(&Heard::SignedOut(SignedOutReason::SignInAgain)))
+        .await;
+
+    assert_eq!(kept_subjects(&h.data_dir(), view), ["Lunch?"]);
+}
+
+/// The person asked for the store to go, and the server's answer doesn't
+/// change that.
+#[tokio::test(start_paused = true)]
+async fn signing_out_of_a_restored_server_deletes_the_store_as_asked() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    h.server.restore_without_tokens();
+
+    assert_eq!(h.engine.sign_out().await, Ok(()));
+
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignedOut]);
+    assert!(!h.data_dir().exists());
+}
+
+/// The app may still hold the old engine, such as in a view, when the next
+/// sign-in opens a new one on the same directory. Whatever the old one had
+/// on its way must neither delete the store nor save its old tokens over the
+/// new ones.
+#[tokio::test(start_paused = true)]
+async fn an_engine_told_to_sign_in_again_leaves_the_directory_and_tokens_to_the_next() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let view = inbox(&server, mailbox);
+    let raw = b"Subject: Lunch?\r\n\r\nHello\r\n";
+    let message = server.deliver_raw(mailbox, raw, SystemTime::now(), &[view.label_id]);
+    server.fail_next(
+        |request| request.path.contains("/raw/"),
+        Ok(problem(404, "not-found", None)),
+    );
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    settle().await;
+    // A refreshed pair the Keychain wouldn't keep, which the engine offers
+    // again and again.
+    h.recorder.locked.store(true, Ordering::SeqCst);
+    h.server.expire_access_tokens();
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+    assert!(!h.recorder.offered.lock().unwrap().is_empty());
+    // A download that ends only once the next engine is running.
+    let (arrived, release) = h.server.gate(|request| request.path.contains("/raw/"));
+    let mut body = std::pin::pin!(h.engine.body(message.id, false));
+    tokio::select! {
+        body = &mut body => panic!("{body:?}"),
+        arrived = arrived => arrived.unwrap(),
+    }
+
+    h.server.restore_without_tokens();
+    h.engine.sync_now();
+    h.recorder
+        .wait_for(|heard| heard.contains(&Heard::SignedOut(SignedOutReason::SignInAgain)))
+        .await;
+    let offered = h.recorder.offered.lock().unwrap().len();
+    let (engine, recorder) = open(&h.server, h.data_dir());
+    engine.start();
+    recorder.idle(1).await;
+    release.send(()).unwrap();
+    let late = body.await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+
+    assert_eq!(late, Err(EngineError::SignedOut));
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignInAgain]);
+    assert_eq!(h.recorder.offered.lock().unwrap().len(), offered);
+    assert!(recorder.signed_out().is_empty());
+    assert_eq!(engine.store().unwrap().row_count(view).unwrap(), 1);
+    assert!(h.data_dir().join("store.sqlite").exists());
 }

@@ -8,8 +8,10 @@ import Observation
 /// Whether the app is signed in, and the engine it runs while it is.
 ///
 /// It keeps the token pair in the Keychain, opens and starts the engine with
-/// it, and returns to sign-in when the engine signs out. The app shows
-/// `state` and `status`, and reports what `report` gets.
+/// it, and returns to sign-in when the engine signs out. Mail an earlier
+/// sign-in left is opened only for the same User, and deleted for another
+/// only once the person says so. The app shows `state` and `status`, and
+/// reports what `report` gets.
 @MainActor
 @Observable
 public final class Session {
@@ -59,6 +61,9 @@ public final class Session {
         @escaping @Sendable (LogLevel, String) -> Void
     ) throws -> (Engine, AsyncStream<EngineEvent>)
 
+    /// Makes an `Auth`, as its own `init` does. Tests make a fake.
+    public typealias MakeAuth = @Sendable (_ serverURL: String, AppVersion) throws -> Auth
+
     public private(set) var state: State = .signedOut(nil)
     public private(set) var status: SyncStatus = .idle
     /// The Views the engine last said changed. Each change is numbered, so
@@ -68,11 +73,18 @@ public final class Session {
     public private(set) var engine: Engine?
     /// A sign-out is on its way, so another can't start.
     public private(set) var isSigningOut = false
+    /// Someone has signed in where another User's mail is kept. Set until
+    /// `deleteOtherMailAndSignIn()` or `cancelSignIn()` answers.
+    public private(set) var otherMail: OtherMail?
 
     @ObservationIgnored public let settings: Settings
     @ObservationIgnored private let keychain: TokenKeychain
     @ObservationIgnored let report: @Sendable (LogLevel, String) -> Void
     @ObservationIgnored private let openEngine: OpenEngine
+    @ObservationIgnored private let newAuth: MakeAuth
+    /// The sign-in `otherMail` holds up. Not in the Keychain, so the next
+    /// launch can't open another User's mail with it.
+    @ObservationIgnored private var heldTokens: TokenPair?
     /// Watches the network while the engine runs.
     @ObservationIgnored private var network: NWPathMonitor?
     /// Whether the monitor has said how the network is yet.
@@ -90,6 +102,7 @@ public final class Session {
         keychain: TokenKeychain,
         report: @escaping @Sendable (LogLevel, String) -> Void,
         wakes: NotificationCenter = Session.systemWakes,
+        makeAuth: @escaping MakeAuth = { url, app in try Auth(serverUrl: url, app: app) },
         open: @escaping OpenEngine = { config, tokens, saveTokens, log in
             try Engine.open(config: config, tokens: tokens, saveTokens: saveTokens, log: log)
         }
@@ -99,6 +112,7 @@ public final class Session {
         self.report = report
         self.wakes = wakes
         self.openEngine = open
+        self.newAuth = makeAuth
     }
 
     /// The center the system posts its wake from sleep to.
@@ -129,9 +143,72 @@ public final class Session {
     }
 
     /// After `Auth` signs in: keeps the pair, then opens the engine with it.
-    /// Throws when the Keychain won't keep it, after reporting that, and
-    /// stays signed out: without the pair the next launch couldn't sign in.
-    public func signIn(with tokens: TokenPair) throws(TokenKeychainError) {
+    /// Mail kept here by another User holds the sign-in up, in `otherMail`,
+    /// until the person says what to do.
+    ///
+    /// Throws, and stays signed out, when the server can't say whose the kept
+    /// mail is, or when the Keychain won't keep the pair: without it the next
+    /// launch couldn't sign in.
+    public func signIn(with tokens: TokenPair) async throws {
+        let kept: KeptStore
+        do {
+            kept = try await makeAuth().keptStore(
+                dataDir: settings.dataDirectory.path, tokens: tokens)
+        } catch {
+            abandon(tokens)
+            if case EngineError.StoreTooNew = error {
+                needUpdate()
+                return
+            }
+            throw error
+        }
+        switch kept {
+        case .usable:
+            try keepAndOpen(tokens)
+        case .someoneElses(let addresses):
+            heldTokens = tokens
+            otherMail = OtherMail(addresses: addresses)
+        }
+    }
+
+    /// Deletes the other User's mail, as the person agreed to, then finishes
+    /// the sign-in it held up. Throws, keeping that mail, when it won't
+    /// delete.
+    public func deleteOtherMailAndSignIn() throws {
+        guard let tokens = releaseHeldTokens() else { return }
+        do {
+            try FileManager.default.removeItem(at: settings.dataDirectory)
+        } catch {
+            report(.error, "couldn't delete another User's store: \((error as NSError).code)")
+            abandon(tokens)
+            throw error
+        }
+        try keepAndOpen(tokens)
+    }
+
+    /// Keeps the other User's mail, and gives up the sign-in it held up.
+    public func cancelSignIn() {
+        guard let tokens = releaseHeldTokens() else { return }
+        abandon(tokens)
+    }
+
+    private func releaseHeldTokens() -> TokenPair? {
+        defer {
+            heldTokens = nil
+            otherMail = nil
+        }
+        return heldTokens
+    }
+
+    /// Signs out a Device that never opened an engine, so it isn't left on
+    /// the website's list. If that fails, it drops off once its tokens
+    /// expire.
+    private func abandon(_ tokens: TokenPair) {
+        guard let auth = try? makeAuth() else { return }
+        Task { try? await auth.signOut(tokens: tokens) }
+    }
+
+    private func keepAndOpen(_ tokens: TokenPair) throws(TokenKeychainError) {
         do {
             try keychain.save(tokens)
         } catch {
@@ -139,6 +216,11 @@ public final class Session {
             throw error
         }
         open(with: tokens)
+    }
+
+    private func needUpdate() {
+        report(.warn, "a newer version has used the store, so it is left until an update")
+        state = .needsUpdate
     }
 
     /// Whether there is a sign-in to end, and no sign-out on its way.
@@ -173,7 +255,7 @@ public final class Session {
 
     /// An `Auth` for this session's server, to sign in with.
     public func makeAuth() throws -> Auth {
-        try Auth(serverUrl: settings.serverURL, app: settings.app)
+        try newAuth(settings.serverURL, settings.app)
     }
 
     private func open(with tokens: TokenPair) {
@@ -198,8 +280,7 @@ public final class Session {
         do {
             opened = try openEngine(config, tokens, saveTokens, report)
         } catch EngineError.StoreTooNew {
-            report(.warn, "a newer version has used the store, so it is left until an update")
-            state = .needsUpdate
+            needUpdate()
             return
         } catch {
             // The folder is only a copy of what the server holds, so a store
@@ -292,8 +373,8 @@ public final class Session {
         case .status(let status):
             self.status = status
         case .signedOut(let reason):
-            // The engine has deleted its data. The tokens go too, so the
-            // next launch shows sign-in.
+            // The tokens go, so the next launch shows sign-in. The engine
+            // has deleted its data, or kept it for the next sign-in.
             do {
                 try keychain.delete()
             } catch {
@@ -304,7 +385,7 @@ public final class Session {
             network = nil
             stopWatchingWakes()
             status = .idle
-            state = .signedOut(reason == .deviceRevoked ? .deviceRevoked : nil)
+            state = .signedOut(SignedOutNotice(reason))
         }
     }
 }
@@ -316,12 +397,30 @@ public struct ViewsChange: Equatable, Sendable {
     public var views: [MailView]
 }
 
+/// Mail kept on this device by a User other than the one signing in.
+public struct OtherMail: Equatable, Sendable {
+    /// Its Mailboxes' primary addresses.
+    public var addresses: [String]
+}
+
 /// Why the app is back at sign-in, for the one line it shows there.
 public enum SignedOutNotice: Equatable, Sendable {
     /// The website revoked this Device, or its sign-in ran out.
     case deviceRevoked
+    /// The server no longer knows this sign-in, as after a restore from a
+    /// backup. The mail kept here is still there.
+    case signInAgain
     /// The Keychain couldn't read or keep the sign-in.
     case keychainFailed
     /// The engine couldn't open its data.
     case engineFailed
+
+    /// Nothing needs saying when the person signed out.
+    init?(_ reason: SignedOutReason) {
+        switch reason {
+        case .signedOut: return nil
+        case .deviceRevoked: self = .deviceRevoked
+        case .signInAgain: self = .signInAgain
+        }
+    }
 }

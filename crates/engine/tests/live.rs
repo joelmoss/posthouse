@@ -338,6 +338,17 @@ async fn close_4001_for_a_revoked_device_signs_out() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn close_4001_after_a_restore_signs_out_and_keeps_the_store() {
+    let h = started(FakeServer::new()).await;
+    h.server.restore_without_tokens();
+
+    h.server.close_live(4001);
+
+    assert_eq!(h.signed_out().await, SignedOutReason::SignInAgain);
+    assert!(h.data_dir.join("store.sqlite").exists());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_connection_refused_as_unauthorized_refreshes_and_tries_again_at_once() {
     let h = started(FakeServer::new()).await;
     h.server.expire_access_tokens();

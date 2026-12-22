@@ -14,7 +14,7 @@ use super::backoff;
 use super::client::{Failure, Session};
 use super::mailbox;
 use super::transport::{LiveEvent, LiveSocket};
-use crate::engine::{Clock, Jitter, LONGEST_RETRY, sleep_by_wall_clock};
+use crate::engine::{Clock, Jitter, LONGEST_RETRY, SignedOutReason, sleep_by_wall_clock};
 use crate::store::Store;
 
 /// How long the engine waits to hear anything, a ping included, before it
@@ -37,8 +37,9 @@ pub(crate) enum Wake {
     Me,
     /// This Mailbox, which the store is behind on.
     Mailbox(Uuid),
-    /// The server says the Device is revoked: sign out, with no request.
-    Revoked,
+    /// The server ended the sign-in, for this reason: sign out, with no
+    /// request.
+    SignedOut(SignedOutReason),
 }
 
 /// What the live connection needs from the loop it wakes.
@@ -209,9 +210,9 @@ impl Live<'_> {
 
     /// How long to wait after the socket couldn't open.
     fn failed(&self, failure: Failure, attempt: &mut u32) -> Duration {
-        if failure == Failure::Revoked {
+        if let Some(reason) = failure.signs_out() {
             // The loop signs out, without needing another request to work.
-            self.sync.wake(Wake::Revoked);
+            self.sync.wake(Wake::SignedOut(reason));
         }
         let wait = match failure {
             Failure::Busy {

@@ -3,6 +3,7 @@
 mod common;
 
 use axum::http::StatusCode;
+use common::mail::{history, restore};
 use common::*;
 use posthouse_server::db::MIGRATOR;
 use serde_json::{Value, json};
@@ -224,6 +225,86 @@ async fn a_refresh_waits_for_its_device_before_locking_its_refresh_token(db: PgP
     sign_out.rollback().await.unwrap();
     let response = refreshing.await.unwrap();
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+}
+
+/// The refresh an app from M2 on sends, with the history in its last
+/// `/v1/me`.
+async fn refresh_in(app: &axum::Router, refresh_token: &str, history: Value) -> Response {
+    let body = json!({ "refresh_token": refresh_token, "history": history });
+    post(app, "/v1/auth/refresh", body).await
+}
+
+/// A sign-in whose Device a restore lost: the backup was made before it.
+async fn lost_by_a_restore(db: &PgPool) -> (axum::Router, Value, Value) {
+    let (app, pair) = signed_in(db).await;
+    let before = json!(history(db).await);
+    sqlx::query("DELETE FROM devices")
+        .execute(&mut setup(db).await)
+        .await
+        .unwrap();
+    restore(db).await;
+    (app, pair, before)
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_token_a_restore_lost_means_signing_in_again(db: PgPool) {
+    let (app, pair, before) = lost_by_a_restore(&db).await;
+
+    let response = refresh_in(&app, token(&pair, "refresh_token"), before).await;
+
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response.problem(), "sign-in-again");
+}
+
+/// An app from before M2 leaves the history out, and a Device that has had
+/// no `/v1/me` sends null. Neither holds anything the server lacks.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_unknown_token_with_no_history_means_the_device_is_signed_out(db: PgPool) {
+    let (app, pair, _) = lost_by_a_restore(&db).await;
+
+    let left_out = refresh(&app, token(&pair, "refresh_token")).await;
+    let null = refresh_in(&app, token(&pair, "refresh_token"), Value::Null).await;
+
+    assert_eq!(left_out.problem(), "device-revoked");
+    assert_eq!(null.problem(), "device-revoked");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_device_revoked_in_the_current_history_is_signed_out(db: PgPool) {
+    let (app, pair) = signed_in(&db).await;
+    let current = json!(history(&db).await);
+    post_signed_in(&app, "/v1/auth/sign-out", token(&pair, "access_token")).await;
+
+    let response = refresh_in(&app, token(&pair, "refresh_token"), current).await;
+
+    assert_eq!(response.problem(), "device-revoked");
+}
+
+/// A restore the token survived changes nothing: the token still works once,
+/// and one that comes back was copied.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_known_token_is_judged_the_same_in_any_history(db: PgPool) {
+    let (app, first) = signed_in(&db).await;
+    let before = json!(history(&db).await);
+    restore(&db).await;
+
+    let second = refresh_in(&app, token(&first, "refresh_token"), before.clone()).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    let third = token(&second.body, "refresh_token").to_owned();
+    refresh_in(&app, &third, before.clone()).await;
+    let reused = refresh_in(&app, token(&first, "refresh_token"), before).await;
+
+    assert_eq!(reused.problem(), "device-revoked");
+    assert_eq!(devices(&db).await, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_history_that_isnt_a_uuid_is_a_bad_request(db: PgPool) {
+    let (app, pair) = signed_in(&db).await;
+
+    let response = refresh_in(&app, token(&pair, "refresh_token"), json!("not-one")).await;
+
+    assert_eq!(response.problem(), "bad-request");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

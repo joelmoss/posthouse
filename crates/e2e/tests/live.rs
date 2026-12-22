@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use posthouse_engine::auth::Auth;
+use posthouse_engine::auth::{Auth, KeptStore};
 use posthouse_engine::engine::{
     Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
 };
@@ -93,6 +93,61 @@ async fn a_message_sent_to_a_local_address_reaches_the_store_through_a_nudge(db:
     assert!(warnings.is_empty(), "{warnings:#?}");
 }
 
+/// A restore from a backup made before the Device signed in: the engine keeps
+/// its store, and the same User's next sign-in opens it and resyncs.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_restore_that_lost_the_tokens_keeps_the_store_for_the_next_sign_in(db: PgPool) {
+    let mailbox = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    let auth = Auth::new(&server.url, app()).unwrap();
+    let sign_in = || auth.sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device());
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("engine");
+    let open = |tokens| {
+        let recorder = Arc::new(Recorder::default());
+        let config = EngineConfig {
+            data_dir: data_dir.clone(),
+            server_url: server.url.clone(),
+            app: app(),
+        };
+        let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
+        let engine = Engine::open(config, tokens, saves, observes, logs).unwrap();
+        (engine, recorder)
+    };
+    server.deliver("Lunch on Friday?").await;
+    let (engine, recorder) = open(sign_in().await.unwrap());
+    engine.start();
+    recorder.wait_for(|| recorder.idle()).await;
+
+    // What the restored database lacks: the Device, and its history.
+    let conn = &mut setup(&db).await;
+    for change in [
+        "DELETE FROM devices",
+        "UPDATE histories SET timeline = timeline - 1",
+    ] {
+        sqlx::query(change).execute(&mut *conn).await.unwrap();
+    }
+    engine.sync_now();
+    let told = || {
+        let warnings = recorder.warnings.lock().unwrap();
+        warnings.contains(&"signed out: SignInAgain".to_owned())
+    };
+    recorder.wait_for(told).await;
+
+    let tokens = sign_in().await.unwrap();
+    let kept = auth.kept_store(&data_dir, &tokens).await;
+    assert_eq!(kept, Ok(KeptStore::Usable));
+    let (again, recorder) = open(tokens);
+    let store = again.store().unwrap();
+    assert_eq!(subjects(&store, mailbox), ["Lunch on Friday?"]);
+    let before = store.synced_history(mailbox).unwrap();
+    again.start();
+    recorder.wait_for(|| recorder.idle()).await;
+    assert_ne!(store.synced_history(mailbox).unwrap(), before);
+    assert_eq!(subjects(&store, mailbox), ["Lunch on Friday?"]);
+    again.stop().await;
+}
+
 fn app() -> AppVersion {
     AppVersion {
         platform: Platform::Mac,
@@ -174,6 +229,7 @@ impl Observer for Recorder {
     fn signed_out(&self, reason: SignedOutReason) {
         let heard = format!("signed out: {reason:?}");
         self.warnings.lock().unwrap().push(heard);
+        self.changed.notify_waiters();
     }
 }
 
