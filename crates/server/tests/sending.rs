@@ -3,119 +3,16 @@
 
 mod common;
 
-use common::checks::StandIns;
-use common::mail::{delete_message, label, mailbox, primary_address, workspace};
-use common::postfix::Postfix;
-use common::setup;
+use common::mail::delete_message;
+use common::sender::{MESSAGE, Sender};
 use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, Refused};
-use posthouse_server::jobs::{self, Kinds, Ran};
+use posthouse_server::jobs::Ran;
 use posthouse_server::sending;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-
-const FROM: &str = "joel@example.com";
-
-/// To, Cc and Bcc, one of them twice, and a line that starts with a dot.
-const MESSAGE: &str = "From: Joel <joel@example.com>\r\n\
-    To: Ann <ann@example.org>\r\n\
-    Cc: bob@example.org, ANN@example.org\r\n\
-    Bcc: cat@example.net\r\n\
-    Subject: Lunch\r\n\
-    Message-ID: <lunch@example.com>\r\n\
-    \r\n\
-    Hello\r\n\
-    .. and goodbye\r\n";
-
-/// A Workspace with a Mailbox that joel@example.com delivers into, at a
-/// Sending-ready Domain, and the outbound Postfix's stand-in.
-struct Sender {
-    db: PgPool,
-    stand_ins: StandIns,
-    postfix: Postfix,
-    workspace: Uuid,
-    mailbox: Uuid,
-}
-
-impl Sender {
-    /// One that hasn't been allowed to send.
-    async fn new(db: &PgPool) -> Self {
-        let workspace = workspace(db, "Moss household").await;
-        let mailbox = mailbox(db, workspace).await;
-        primary_address(db, workspace, mailbox, FROM).await;
-        label(db, mailbox, "Sent", Some("sent")).await;
-        let sender = Self {
-            db: db.clone(),
-            stand_ins: StandIns::default(),
-            postfix: Postfix::start().await,
-            workspace,
-            mailbox,
-        };
-        sender.stage("sending_ready").await;
-        sender
-    }
-
-    async fn allowed(db: &PgPool) -> Self {
-        let sender = Self::new(db).await;
-        sender.allow().await;
-        sender
-    }
-
-    async fn allow(&self) -> Option<usize> {
-        sending::allow(&self.db, self.workspace, "placement tests")
-            .await
-            .unwrap()
-    }
-
-    async fn pause(&self) -> bool {
-        sending::pause(&self.db, self.workspace, "looks like spam")
-            .await
-            .unwrap()
-    }
-
-    async fn stage(&self, stage: &str) {
-        sqlx::query("UPDATE domains SET stage = $1, dbl_clean_at = now()")
-            .bind(stage)
-            .execute(&mut setup(&self.db).await)
-            .await
-            .unwrap();
-    }
-
-    async fn send(&self, message: &str) -> Result<Uuid, Refused> {
-        let actor = Actor::Operator("send a message file".into());
-        let storage = self.stand_ins.storage();
-        deliver::send(&self.db, &storage, &actor, FROM, message.into()).await
-    }
-
-    /// Runs the next due job.
-    async fn work(&self) -> Option<Ran> {
-        let kinds = deliver::kinds(
-            Kinds::default(),
-            &self.db,
-            &self.stand_ins.storage(),
-            &self.postfix.outbound,
-        );
-        jobs::run_next(&self.db, &kinds).await.unwrap()
-    }
-
-    async fn state(&self, delivery: Uuid) -> String {
-        sqlx::query_scalar("SELECT state FROM deliveries WHERE id = $1")
-            .bind(delivery)
-            .fetch_one(&self.db)
-            .await
-            .unwrap()
-    }
-
-    /// Each job's failed tries and last error, and whether it is due.
-    async fn jobs(&self) -> Vec<(i32, Option<String>, bool)> {
-        sqlx::query_as("SELECT attempts, last_error, run_at <= now() FROM jobs")
-            .fetch_all(&self.db)
-            .await
-            .unwrap()
-    }
-}
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_message_goes_to_everyone_without_its_bcc_header(db: PgPool) {
@@ -137,7 +34,8 @@ async fn a_message_goes_to_everyone_without_its_bcc_header(db: PgPool) {
         ["ann@example.org", "bob@example.org", "cat@example.net"]
     );
     let without_bcc = MESSAGE.replace("Bcc: cat@example.net\r\n", "");
-    assert_eq!(handed[0].message, without_bcc);
+    let id_header = format!("X-Posthouse-Delivery: {delivery}:1\r\n");
+    assert_eq!(handed[0].message, id_header + &without_bcc);
     assert_eq!(joel.state(delivery).await, "handed_over");
     assert_eq!(joel.work().await, None);
 }
@@ -303,7 +201,7 @@ async fn nobody_is_sent_a_message_when_one_recipient_is_refused(db: PgPool) {
     let joel = Sender::allowed(&db).await;
     let delivery = joel.send(MESSAGE).await.unwrap();
 
-    joel.postfix.refuse(Some("bob@example.org"));
+    joel.postfix.refuse(Some(("bob@example.org", "550 5.1.1")));
     assert!(matches!(joel.work().await, Some(Ran::Failed { .. })));
     assert_eq!(joel.postfix.handed(), []);
     assert_eq!(joel.state(delivery).await, "waiting");
@@ -319,24 +217,6 @@ async fn nobody_is_sent_a_message_when_one_recipient_is_refused(db: PgPool) {
         .unwrap();
     joel.work().await;
     assert_eq!(joel.postfix.handed()[0].recipients.len(), 3);
-}
-
-#[sqlx::test(migrator = "MIGRATOR")]
-async fn a_delivery_fails_once_its_job_is_dead(db: PgPool) {
-    let joel = Sender::allowed(&db).await;
-    let delivery = joel.send(MESSAGE).await.unwrap();
-    joel.postfix.refuse(Some("bob@example.org"));
-    sqlx::query("UPDATE jobs SET attempts = $1")
-        .bind(jobs::MAX_ATTEMPTS - 1)
-        .execute(&db)
-        .await
-        .unwrap();
-
-    assert!(matches!(
-        joel.work().await,
-        Some(Ran::Failed { dead: true, .. })
-    ));
-    assert_eq!(joel.state(delivery).await, "failed");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -388,4 +268,18 @@ async fn a_delivery_outlives_its_message(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(kept, message);
+}
+
+/// A message can't pass itself off as another Delivery.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_id_header_in_the_message_itself_is_taken_out(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let forged = format!("x-posthouse-delivery: {}:1\r\n{MESSAGE}", Uuid::nil());
+    let delivery = joel.send(&forged).await.unwrap();
+
+    joel.work().await;
+
+    let message = &joel.postfix.handed()[0].message;
+    assert!(message.starts_with(&format!("X-Posthouse-Delivery: {delivery}:1\r\n")));
+    assert!(!message.contains(&Uuid::nil().to_string()), "{message}");
 }

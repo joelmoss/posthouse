@@ -9,12 +9,16 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::audit::Actor;
+use crate::deliver::Settle;
 use crate::state::Settings;
 use crate::{db, deliver, sending};
 
 pub const USAGE: &str = "       posthouse-server allow-sending <workspace ID or Domain> <reason>
        posthouse-server pause-sending <workspace ID or Domain> <reason>
-       posthouse-server send-file <From Address> <message file>";
+       posthouse-server send-file <From Address> <message file>
+       posthouse-server list-uncertain
+       posthouse-server resend-delivery <Delivery ID>:<handover> <reason>
+       posthouse-server close-delivery <Delivery ID>:<handover> sent|not-sent <reason>";
 
 /// Runs the operator's command these arguments name. Gives nothing if they
 /// name none, or one of them wrongly.
@@ -29,6 +33,16 @@ pub async fn run(args: &[String]) -> Option<ExitCode> {
             pause_sending(workspace, &reason.join(" ")).await
         }
         ["send-file", address, path] => send_file(address, path).await,
+        ["list-uncertain"] => list_uncertain().await,
+        ["resend-delivery", delivery, ref reason @ ..] if !reason.is_empty() => {
+            settle(delivery, Settle::Resend, &reason.join(" ")).await
+        }
+        ["close-delivery", delivery, "sent", ref reason @ ..] if !reason.is_empty() => {
+            settle(delivery, Settle::Sent, &reason.join(" ")).await
+        }
+        ["close-delivery", delivery, "not-sent", ref reason @ ..] if !reason.is_empty() => {
+            settle(delivery, Settle::NotSent, &reason.join(" ")).await
+        }
         _ => return None,
     };
     Some(match done {
@@ -65,15 +79,60 @@ async fn pause_sending(workspace: &str, reason: &str) -> Result<String, Box<dyn 
 /// The database, the Workspace, and the reason as the audit trail keeps it:
 /// on one line.
 async fn prepare(workspace: &str, reason: &str) -> Result<(PgPool, Uuid, String), Box<dyn Error>> {
-    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    if reason.is_empty() {
-        return Err("give a reason, for the audit trail".into());
-    }
+    let reason = one_line(reason)?;
     let db = db::connect().await?;
     let id = sending::find_workspace(&mut *db.acquire().await?, workspace)
         .await?
         .ok_or("no Workspace has that ID, or has that Domain past Unverified")?;
     Ok((db, id, reason))
+}
+
+/// The reason as the audit trail keeps it.
+fn one_line(reason: &str) -> Result<String, Box<dyn Error>> {
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if reason.is_empty() {
+        return Err("give a reason, for the audit trail".into());
+    }
+    Ok(reason)
+}
+
+async fn list_uncertain() -> Result<String, Box<dyn Error>> {
+    let uncertain = deliver::list_uncertain(&db::connect().await?).await?;
+    if uncertain.is_empty() {
+        return Ok("No Delivery is uncertain.".into());
+    }
+    let lines: Vec<String> = uncertain
+        .iter()
+        .map(|d| {
+            format!(
+                "{}:{}  since {} UTC, Workspace {}, recipients: {}",
+                d.id, d.handover, d.since, d.workspace_id, d.recipients
+            )
+        })
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+/// Settles the Delivery `named`, as `list-uncertain` and Postfix's log name
+/// it.
+async fn settle(named: &str, how: Settle, reason: &str) -> Result<String, Box<dyn Error>> {
+    let reason = one_line(reason)?;
+    let (id, handover) = named
+        .split_once(':')
+        .and_then(|(id, handover)| Some((id.parse::<Uuid>().ok()?, handover.parse().ok()?)))
+        .ok_or("name the Delivery as list-uncertain does, <Delivery ID>:<handover>")?;
+    if !deliver::settle(&db::connect().await?, id, handover, how, &reason).await? {
+        return Err(
+            "nothing changed: that handover isn't uncertain, or isn't any more. \
+             See list-uncertain."
+                .into(),
+        );
+    }
+    Ok(match how {
+        Settle::Resend => format!("Delivery {id} is waiting, and will be handed over again."),
+        Settle::Sent => format!("Delivery {id} is closed as sent."),
+        Settle::NotSent => format!("Delivery {id} is closed as not sent."),
+    })
 }
 
 async fn send_file(address: &str, path: &str) -> Result<String, Box<dyn Error>> {

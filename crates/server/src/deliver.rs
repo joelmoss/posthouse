@@ -12,18 +12,34 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::address::BaseAddress;
-use crate::audit::Actor;
+use crate::audit::{self, Actor};
 use crate::ingest::{self, Filed};
 use crate::jobs::{self, Job, Kinds, NewJob};
 use crate::mailbox::MailboxWrite;
-use crate::outbound::Outbound;
-use crate::storage::{Hash, Storage};
+use crate::outbound::{self, Outbound};
+use crate::storage::{BlobError, Hash, Storage};
 
 /// The job that hands a Delivery to the outbound Postfix.
 pub const DELIVER_JOB: &str = "deliver";
 /// How long a held Delivery waits before the job looks again. Allowing the
 /// Workspace to send brings it forward.
 const LOOK_AGAIN: Duration = Duration::from_secs(5 * 60);
+
+/// How long a Delivery is tried for, as Postfix's own queue does. Time held
+/// because its Domain isn't Sending-ready counts, so old mail doesn't go out
+/// weeks later. Time its Workspace was paused doesn't.
+const TRY_FOR: Duration = Duration::from_secs(5 * 24 * 60 * 60);
+/// How long it may fail to go before Joel is told.
+const LATE: Duration = Duration::from_secs(60 * 60);
+/// The waits between tries: a minute at first, then longer.
+const SHORTEST_WAIT: Duration = Duration::from_secs(60);
+const LONGEST_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// The header that starts every message sent, holding `<Delivery ID>:<which
+/// handover>`. Postfix logs it, and a bounce gives it back.
+pub const ID_HEADER: &str = "X-Posthouse-Delivery";
+
+const UNCERTAIN: &str = "a Delivery is uncertain: Postfix may or may not have it";
 
 /// Why a message wasn't sent. None of them holds an address.
 #[derive(Debug)]
@@ -218,8 +234,8 @@ fn delivery_of(job: &Job) -> Result<Uuid, jobs::Error> {
         .ok_or_else(|| format!("no delivery_id in {}", job.payload).into())
 }
 
-/// The `deliver` job, added to `kinds`. Its results are written through
-/// `db`, outside the job's own transaction.
+/// The `deliver` job, added to `kinds`. A Delivery's state is written through
+/// `db`, outside the job's own transaction, which rolls back if it fails.
 pub fn kinds(kinds: Kinds, db: &PgPool, storage: &Storage, outbound: &Outbound) -> Kinds {
     let (db, storage, outbound) = (db.clone(), storage.clone(), outbound.clone());
     kinds
@@ -227,18 +243,36 @@ pub fn kinds(kinds: Kinds, db: &PgPool, storage: &Storage, outbound: &Outbound) 
             let (db, storage, outbound) = (db.clone(), storage.clone(), outbound.clone());
             Box::pin(async move { deliver(conn, job, &db, &storage, &outbound).await })
         })
-        .on_death(DELIVER_JOB, |conn, job, _error| {
-            Box::pin(async move {
-                settle(conn, delivery_of(job)?, "failed").await?;
-                Ok(())
-            })
-        })
+        .on_death(DELIVER_JOB, |conn, job, _error| Box::pin(died(conn, job)))
 }
 
-/// Hands one Delivery to the outbound Postfix, if it is still waiting. It is
-/// held while its Workspace may not send, or its Domain isn't Sending-ready:
-/// the job finishes, having queued itself to look again, so holding one uses
-/// up no tries.
+/// A Delivery that is waiting, as the job read it.
+struct Waiting {
+    id: Uuid,
+    workspace_id: Uuid,
+    raw_hash: Vec<u8>,
+    sender: String,
+    recipients: Vec<String>,
+    /// How many times it has been handed over before.
+    handovers: i32,
+}
+
+/// What came of trying to hand a Delivery over, when nothing broke.
+enum Tried {
+    /// Postfix has it, or its state says why nobody should try again.
+    Settled,
+    /// It couldn't be marked, since something changed: look again.
+    Changed,
+    /// It wasn't taken, for a reason that may pass.
+    NotYet(jobs::Error),
+}
+
+/// Runs the job: hands its Delivery to the outbound Postfix, if it is waiting
+/// and may go.
+///
+/// It returns an error, which uses up one of the job's tries, only when trying
+/// again won't help by itself, such as a permanent refusal. Whatever may pass,
+/// and every hold, ends with the job finished and its next run queued.
 async fn deliver(
     conn: &mut PgConnection,
     job: &Job,
@@ -249,14 +283,18 @@ async fn deliver(
     let delivery_id = delivery_of(job)?;
     // Read without locking the row: its state is written on another
     // connection, which would wait for this one.
-    let Some(delivery) = sqlx::query!(
-        r#"SELECT d.workspace_id, d.raw_hash, d.sender, d.recipients, d.state,
-                  w.sending_allowed AND EXISTS (
+    let Some(row) = sqlx::query!(
+        r#"SELECT d.workspace_id, d.raw_hash, d.sender, d.recipients, d.state, d.handovers,
+                  d.held_since IS NOT NULL AS "held!",
+                  extract(epoch FROM coalesce(d.held_since, now()) - d.trying_since)::float8
+                      AS "waited!",
+                  w.sending_allowed,
+                  EXISTS (
                       SELECT 1 FROM domains
                       WHERE workspace_id = d.workspace_id
                         AND name = lower(split_part(d.sender, '@', 2))
                         AND stage IN ('sending_ready', 'receiving')
-                  ) AS "may_go!"
+                  ) AS "sending_ready!"
            FROM deliveries d JOIN workspaces w ON w.id = d.workspace_id
            WHERE d.id = $1"#,
         delivery_id
@@ -268,19 +306,154 @@ async fn deliver(
         tracing::info!(%delivery_id, "a Delivery is gone");
         return Ok(());
     };
-    if delivery.state != "waiting" {
-        return Ok(());
+    match row.state.as_str() {
+        "waiting" => {}
+        // An earlier run began to hand it over, and never said how that went.
+        "handing_over" => return uncertain(db, delivery_id, row.handovers).await,
+        _ => return Ok(()),
     }
-    if !delivery.may_go {
+
+    if !row.sending_allowed {
+        sqlx::query!(
+            "UPDATE deliveries SET held_since = now()
+             WHERE id = $1 AND state = 'waiting' AND held_since IS NULL",
+            delivery_id
+        )
+        .execute(db)
+        .await?;
         tracing::debug!(%delivery_id, "a Delivery is held");
         jobs::queue(conn, self::job(delivery_id, LOOK_AGAIN)).await?;
         return Ok(());
     }
+    if row.held {
+        // The time it was held doesn't count.
+        sqlx::query!(
+            "UPDATE deliveries SET trying_since = trying_since + (now() - held_since),
+                                   held_since = NULL
+             WHERE id = $1 AND held_since IS NOT NULL",
+            delivery_id
+        )
+        .execute(db)
+        .await?;
+    }
+    let waited = Duration::from_secs_f64(row.waited.max(0.0));
+    if waited >= TRY_FOR {
+        return give_up(db, delivery_id).await;
+    }
+    if !row.sending_ready {
+        tracing::debug!(%delivery_id, "a Delivery is held: its Domain isn't Sending-ready");
+        jobs::queue(conn, self::job(delivery_id, LOOK_AGAIN)).await?;
+        return Ok(());
+    }
 
-    let hash: Hash = delivery
-        .raw_hash
-        .try_into()
-        .map_err(|_| "the Delivery's hash isn't 32 bytes")?;
+    let delivery = Waiting {
+        id: delivery_id,
+        workspace_id: row.workspace_id,
+        raw_hash: row.raw_hash,
+        sender: row.sender,
+        recipients: row.recipients,
+        handovers: row.handovers,
+    };
+    let next = match hand_over(conn, &delivery, db, storage, outbound).await? {
+        Tried::Settled => return Ok(()),
+        Tried::Changed => LOOK_AGAIN,
+        Tried::NotYet(error) => {
+            tracing::info!(%delivery_id, %error, "a Delivery hasn't gone, and will be tried again");
+            if waited >= LATE {
+                late(db, delivery_id, &error).await?;
+            }
+            // As long again as it has waited, within limits.
+            waited
+                .clamp(SHORTEST_WAIT, LONGEST_WAIT)
+                .min(TRY_FOR - waited)
+        }
+    };
+    jobs::queue(conn, self::job(delivery_id, next)).await?;
+    Ok(())
+}
+
+/// Hands a waiting Delivery over, once.
+///
+/// Postfix is asked first whether it takes every recipient. Then, before it
+/// is given any of the message, the Delivery is marked as handing over, and
+/// that is committed. A crash from there on leaves the mark, and a run that
+/// finds it never sends.
+async fn hand_over(
+    conn: &mut PgConnection,
+    delivery: &Waiting,
+    db: &PgPool,
+    storage: &Storage,
+    outbound: &Outbound,
+) -> Result<Tried, jobs::Error> {
+    let delivery_id = delivery.id;
+    let handover = delivery.handovers + 1;
+    let mut message = match stored(conn, delivery, storage).await {
+        Ok(message) => message,
+        // Object storage out of reach is like Postfix out of reach.
+        Err(error) if error.is::<BlobError>() => return Ok(Tried::NotYet(error)),
+        Err(error) => return Err(error),
+    };
+    posthouse_mime::strip_headers(&mut message, &["Bcc", "Resent-Bcc", ID_HEADER]);
+    // Postfix logs it (edge/postfix-outbound/main.cf).
+    let id_header = format!("{ID_HEADER}: {delivery_id}:{handover}\r\n");
+    message.splice(0..0, id_header.into_bytes());
+
+    let accepted = match outbound
+        .open(&delivery.sender, &delivery.recipients, &message)
+        .await
+    {
+        Ok(accepted) => accepted,
+        Err(error) if error.is_permanent() => return Err(error.into()),
+        Err(error) => return Ok(Tried::NotYet(error.into())),
+    };
+    if !mark(db, delivery_id, handover).await? {
+        return Ok(Tried::Changed);
+    }
+    match accepted.give(&message).await {
+        Ok(queue_id) => {
+            handed_over(db, delivery_id, handover)
+                .await
+                // The mark is still there, so the next run won't send it.
+                .map_err(|error| {
+                    format!("the outbound Postfix took it, and that couldn't be recorded: {error}")
+                })?;
+            tracing::info!(
+                %delivery_id,
+                queue_id,
+                recipients = delivery.recipients.len(),
+                "handed over a Delivery"
+            );
+            Ok(Tried::Settled)
+        }
+        Err(error @ outbound::Error::Lost(_)) => {
+            tracing::info!(%delivery_id, handover, %error, "a Delivery's answer was lost");
+            uncertain(db, delivery_id, handover).await?;
+            Ok(Tried::Settled)
+        }
+        Err(error) => {
+            if !unmark(db, delivery_id, handover).await? {
+                // Another run found the mark meanwhile, and Joel settles it.
+                tracing::warn!(
+                    %delivery_id, handover, %error,
+                    "a Delivery that another run found handing over wasn't taken"
+                );
+                return Ok(Tried::Settled);
+            }
+            if error.is_permanent() {
+                return Err(error.into());
+            }
+            Ok(Tried::NotYet(error.into()))
+        }
+    }
+}
+
+/// The Delivery's raw message, from storage.
+async fn stored(
+    conn: &mut PgConnection,
+    delivery: &Waiting,
+    storage: &Storage,
+) -> Result<Vec<u8>, jobs::Error> {
+    let hash = Hash::try_from(&delivery.raw_hash[..])?;
     let key = storage
         .key(conn, delivery.workspace_id)
         .await?
@@ -289,32 +462,259 @@ async fn deliver(
         .find(&key, &hash)
         .await?
         .ok_or("the Delivery's message isn't in storage")?;
-    let mut message = storage.read(&stored, 0..stored.len()).await?;
-    posthouse_mime::strip_bcc(&mut message);
+    storage.read(&stored, 0..stored.len()).await
+}
 
-    let accepted = outbound
-        .open(&delivery.sender, &delivery.recipients, &message)
+/// Marks a waiting Delivery as being handed over, for the `handover`th time.
+/// Nothing is marked if it isn't waiting any more, if another run has marked
+/// it since this one read it, or if its Workspace was paused.
+async fn mark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<bool> {
+    let marked = sqlx::query!(
+        "UPDATE deliveries d
+         SET state = 'handing_over', state_changed_at = now(), handovers = $2
+         WHERE id = $1 AND state = 'waiting' AND handovers = $2 - 1
+           AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id AND w.sending_allowed)",
+        delivery_id,
+        handover
+    )
+    .execute(db)
+    .await?;
+    Ok(marked.rows_affected() > 0)
+}
+
+/// Puts a Delivery Postfix certainly doesn't have back to waiting. Only this
+/// handover's own mark is taken off: one that is uncertain by now, or marked
+/// again since, is left.
+async fn unmark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<bool> {
+    let unmarked = sqlx::query!(
+        "UPDATE deliveries SET state = 'waiting', state_changed_at = now()
+         WHERE id = $1 AND state = 'handing_over' AND handovers = $2",
+        delivery_id,
+        handover
+    )
+    .execute(db)
+    .await?;
+    Ok(unmarked.rows_affected() > 0)
+}
+
+/// Records that Postfix took the message. It is certain, however late it
+/// comes, so it also settles a Delivery another run has made uncertain, and
+/// one put back to waiting since, which must not go again.
+async fn handed_over(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<()> {
+    let recorded = sqlx::query!(
+        "UPDATE deliveries SET state = 'handed_over', state_changed_at = now()
+         WHERE id = $1 AND handovers = $2 AND state IN ('waiting', 'handing_over', 'uncertain')",
+        delivery_id,
+        handover
+    )
+    .execute(db)
+    .await?;
+    if recorded.rows_affected() == 0 {
+        let as_said = sqlx::query_scalar!(
+            r#"SELECT handovers = $2 AND state = 'handed_over' AS "as_said!"
+               FROM deliveries WHERE id = $1"#,
+            delivery_id,
+            handover
+        )
+        .fetch_optional(db)
         .await?;
-    let queue_id = accepted.give(&message).await?;
-    settle(&mut *db.acquire().await?, delivery_id, "handed_over").await?;
-    tracing::info!(
-        %delivery_id,
-        queue_id,
-        recipients = delivery.recipients.len(),
-        "handed over a Delivery"
-    );
+        if as_said == Some(false) {
+            tracing::error!(
+                %delivery_id, handover,
+                "Postfix took a Delivery that was settled as not sent, or sent again, meanwhile"
+            );
+        }
+    }
     Ok(())
 }
 
-/// Moves a Delivery that is waiting to `state`.
-async fn settle(conn: &mut PgConnection, delivery_id: Uuid, state: &str) -> sqlx::Result<()> {
-    sqlx::query!(
-        "UPDATE deliveries SET state = $2, state_changed_at = now()
-         WHERE id = $1 AND state = 'waiting'",
+/// Makes a Delivery uncertain, and tells Joel, unless another run just did, or
+/// has its answer.
+async fn uncertain(db: &PgPool, delivery_id: Uuid, handover: i32) -> Result<(), jobs::Error> {
+    let changed = sqlx::query!(
+        "UPDATE deliveries SET state = 'uncertain', state_changed_at = now()
+         WHERE id = $1 AND state = 'handing_over' AND handovers = $2",
         delivery_id,
+        handover
+    )
+    .execute(db)
+    .await?;
+    if changed.rows_affected() > 0 {
+        tracing::error!(%delivery_id, handover, "{UNCERTAIN}");
+    }
+    Ok(())
+}
+
+/// Fails a Delivery that has been tried for as long as it may be, and tells
+/// Joel.
+async fn give_up(db: &PgPool, delivery_id: Uuid) -> Result<(), jobs::Error> {
+    let changed = sqlx::query!(
+        "UPDATE deliveries SET state = 'failed', state_changed_at = now()
+         WHERE id = $1 AND state = 'waiting'",
+        delivery_id
+    )
+    .execute(db)
+    .await?;
+    if changed.rows_affected() > 0 {
+        tracing::error!(%delivery_id, "a Delivery failed: it couldn't go for 5 days");
+    }
+    Ok(())
+}
+
+/// Tells Joel, once, that a Delivery still hasn't gone.
+async fn late(db: &PgPool, delivery_id: Uuid, error: &jobs::Error) -> sqlx::Result<()> {
+    let first = sqlx::query!(
+        "UPDATE deliveries SET late_alerted_at = now()
+         WHERE id = $1 AND late_alerted_at IS NULL",
+        delivery_id
+    )
+    .execute(db)
+    .await?;
+    if first.rows_affected() > 0 {
+        tracing::warn!(%delivery_id, %error, "a Delivery hasn't gone after an hour");
+    }
+    Ok(())
+}
+
+/// What a dead `deliver` job leaves. A job can die because only its own last
+/// commit failed, so what happens depends on the Delivery's state: one still
+/// waiting fails, and one being handed over is uncertain. Any other stays.
+async fn died(conn: &mut PgConnection, job: &Job) -> Result<(), jobs::Error> {
+    let delivery_id = delivery_of(job)?;
+    let settled = sqlx::query!(
+        "UPDATE deliveries
+         SET state = CASE state WHEN 'waiting' THEN 'failed' ELSE 'uncertain' END,
+             state_changed_at = now()
+         WHERE id = $1 AND state IN ('waiting', 'handing_over')
+         RETURNING state, handovers",
+        delivery_id
+    )
+    .fetch_optional(conn)
+    .await?;
+    match settled {
+        Some(now) if now.state == "failed" => {
+            tracing::error!(%delivery_id, "a Delivery failed: its job is dead");
+        }
+        Some(now) => {
+            tracing::error!(%delivery_id, handover = now.handovers, "{UNCERTAIN}");
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Queues a job for every Delivery that needs one and has none, and tells
+/// Joel. A job that dies lets go of its Delivery first, but if even that
+/// fails, the job dies all the same (`jobs`). Run by the hourly clean-up.
+pub async fn queue_missing(db: &PgPool) -> sqlx::Result<()> {
+    let queued = sqlx::query!(
+        "INSERT INTO jobs (kind, payload, key)
+         SELECT $1, jsonb_build_object('delivery_id', d.id), $1 || ':' || d.id
+         FROM deliveries d
+         WHERE d.state IN ('waiting', 'handing_over')
+           AND NOT EXISTS (
+               SELECT 1 FROM jobs j WHERE j.key = $1 || ':' || d.id AND j.dead_at IS NULL)
+         ON CONFLICT (key) WHERE dead_at IS NULL DO NOTHING",
+        DELIVER_JOB
+    )
+    .execute(db)
+    .await?;
+    if queued.rows_affected() > 0 {
+        tracing::error!(
+            count = queued.rows_affected(),
+            "Deliveries had lost their jobs, and have new ones"
+        );
+    }
+    Ok(())
+}
+
+/// A Delivery Joel must settle.
+#[derive(Clone, Debug)]
+pub struct Uncertain {
+    pub id: Uuid,
+    /// Which handover is uncertain, counted from 1.
+    pub handover: i32,
+    pub workspace_id: Uuid,
+    pub recipients: i32,
+    /// When it was made uncertain, in UTC.
+    pub since: String,
+}
+
+/// Every uncertain Delivery, oldest first.
+pub async fn list_uncertain(db: &PgPool) -> sqlx::Result<Vec<Uncertain>> {
+    sqlx::query_as!(
+        Uncertain,
+        r#"SELECT id, handovers AS handover, workspace_id,
+                  cardinality(recipients) AS "recipients!",
+                  to_char(state_changed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "since!"
+           FROM deliveries WHERE state = 'uncertain' ORDER BY state_changed_at, id"#
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// How Joel settles an uncertain Delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// It never went: send it again.
+    Resend,
+    /// It went.
+    Sent,
+    /// It never went, and won't.
+    NotSent,
+}
+
+/// Settles an uncertain Delivery, for this reason, which the audit trail
+/// keeps. Returns whether it did: nothing changes if the Delivery isn't
+/// uncertain, or is uncertain about a later handover than this one, so two
+/// people who settle one can't send it twice.
+pub async fn settle(
+    db: &PgPool,
+    delivery_id: Uuid,
+    handover: i32,
+    how: Settle,
+    reason: &str,
+) -> sqlx::Result<bool> {
+    let actor = Actor::Operator(reason.to_owned());
+    let mut tx = audit::begin(db, &actor.clone().into()).await?;
+    let state = match how {
+        Settle::Resend => {
+            // Before the Delivery is locked: this waits for a run of its job,
+            // which may be waiting to write to the Delivery.
+            jobs::queue_or_bring_forward(&mut tx, job(delivery_id, Duration::ZERO)).await?;
+            "waiting"
+        }
+        Settle::Sent => "handed_over",
+        Settle::NotSent => "failed",
+    };
+    let settled = sqlx::query_scalar!(
+        "UPDATE deliveries
+         SET state = $3, state_changed_at = now(), trying_since = now(), held_since = NULL,
+             late_alerted_at = NULL
+         WHERE id = $1 AND handovers = $2 AND state = 'uncertain'
+         RETURNING workspace_id",
+        delivery_id,
+        handover,
         state
     )
-    .execute(conn)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(())
+    let Some(workspace_id) = settled else {
+        return Ok(false);
+    };
+    // Deliveries have no audit trigger, since they are mail. This names only
+    // the states.
+    sqlx::query!(
+        "INSERT INTO audit_entries (actor, workspace_id, table_name, row_id, action, before, after)
+         VALUES ($1, $2, 'deliveries', $3, 'update', $4, $5)",
+        actor.to_string(),
+        workspace_id,
+        delivery_id.to_string(),
+        json!({ "state": "uncertain" }),
+        json!({ "state": state })
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }

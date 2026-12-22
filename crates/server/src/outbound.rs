@@ -2,8 +2,10 @@
 //!
 //! It comes in two steps, so the caller always knows how far a failure got.
 //! [`Outbound::open`] names the sender and every recipient: if it fails,
-//! nobody is sent the message. [`Accepted::give`] then gives the message: if
-//! the connection is lost there, Postfix may or may not have it.
+//! nobody is sent the message. [`Accepted::give`] then gives the message.
+//! Postfix takes it only once it has read the line that ends it, so a failure
+//! before that line is sent still means nobody is sent it. After that, only
+//! Postfix's answer can say: without one, the error is [`Error::Lost`].
 //!
 //! A client of our own, like the LMTP listener on the way in, rather than a
 //! crate: it speaks to one known server on loopback, with no TLS or sign-in,
@@ -38,12 +40,23 @@ pub struct Outbound {
 #[derive(Debug)]
 pub enum Error {
     /// The connection failed, or Postfix took too long, while doing this.
+    /// Postfix doesn't have the message.
     Connection {
         doing: &'static str,
         error: std::io::Error,
     },
-    /// Postfix refused this.
+    /// Postfix refused this, and doesn't have the message.
     Refused { what: &'static str, reply: Reply },
+    /// The whole message was given, and no answer came that can be read.
+    /// Postfix may or may not have it.
+    Lost(std::io::Error),
+}
+
+impl Error {
+    /// Whether trying again would get the same answer: a 5xx reply.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, Self::Refused { reply, .. } if (500..600).contains(&reply.code))
+    }
 }
 
 impl fmt::Display for Error {
@@ -57,6 +70,12 @@ impl fmt::Display for Error {
             }
             Self::Refused { what, reply } => {
                 write!(f, "the outbound Postfix refused {what}: {reply}")
+            }
+            Self::Lost(error) => {
+                write!(
+                    f,
+                    "the outbound Postfix was given the message, and its answer was lost: {error}"
+                )
             }
         }
     }
@@ -154,10 +173,8 @@ impl Outbound {
 impl Accepted {
     /// Gives Postfix the message, whose lines end in CRLF, and returns the
     /// ID Postfix queued it under. From here Postfix has it, and tries until
-    /// its own queue gives up.
-    ///
-    /// [`Error::Refused`] means it didn't take it. After
-    /// [`Error::Connection`], nobody can say.
+    /// its own queue gives up. After any error but [`Error::Lost`], it
+    /// doesn't have it.
     pub async fn give(mut self, message: &[u8]) -> Result<Option<String>, Error> {
         within(STEP, "giving the message", async {
             self.connection
@@ -166,15 +183,23 @@ impl Accepted {
                 .map_err(failed("giving the message"))
         })
         .await?;
-        let text = within(
-            ANSWER,
-            "waiting for the answer",
-            self.connection.expect("the message", 250),
-        )
-        .await?;
-        // Postfix has it, so a goodbye that fails changes nothing.
+        // From the first byte of the line that ends it, Postfix may have it.
+        let answered = tokio::time::timeout(ANSWER, async {
+            self.connection.write.write_all(b".\r\n").await?;
+            self.connection.write.flush().await?;
+            self.connection.reply().await
+        });
+        let (code, text) = answered
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+            .map_err(Error::Lost)?;
+        // It has answered, so a goodbye that fails changes nothing.
         let _ = self.connection.write_line("QUIT").await;
-        Ok(queue_id(&text))
+        match code {
+            200..300 => Ok(queue_id(&text)),
+            400..600 => Err(refused("the message", code, &text)),
+            _ => Err(Error::Lost(std::io::ErrorKind::InvalidData.into())),
+        }
     }
 }
 
@@ -202,7 +227,7 @@ impl Connection {
     /// Sends a command, and fails unless the reply has the `wanted` code.
     async fn ask(&mut self, what: &'static str, line: &str, wanted: u16) -> Result<(), Error> {
         self.write_line(line).await.map_err(failed("asking"))?;
-        self.expect(what, wanted).await.map(drop)
+        self.expect(what, wanted).await
     }
 
     async fn write_line(&mut self, line: &str) -> std::io::Result<()> {
@@ -211,22 +236,15 @@ impl Connection {
         self.write.flush().await
     }
 
-    /// Reads a reply, and gives its last line's text. Fails unless it has the
-    /// `wanted` code, saying goodbye first.
-    async fn expect(&mut self, what: &'static str, wanted: u16) -> Result<String, Error> {
+    /// Reads a reply, and fails unless it has the `wanted` code, saying
+    /// goodbye first.
+    async fn expect(&mut self, what: &'static str, wanted: u16) -> Result<(), Error> {
         let (code, text) = self.reply().await.map_err(failed("waiting for a reply"))?;
         if code == wanted {
-            return Ok(text);
+            return Ok(());
         }
         let _ = self.write_line("QUIT").await;
-        let status = text.split(' ').next().filter(|word| is_status(word));
-        Err(Error::Refused {
-            what,
-            reply: Reply {
-                code,
-                status: status.map(str::to_owned),
-            },
-        })
+        Err(refused(what, code, &text))
     }
 
     /// A reply's code, and the text of its last line.
@@ -254,7 +272,7 @@ impl Connection {
     }
 
     /// Writes the message, a dot put before each line that starts with one,
-    /// then the line that ends it.
+    /// but not the line that ends it.
     async fn write_message(&mut self, message: &[u8]) -> std::io::Result<()> {
         for line in message.split_inclusive(|&byte| byte == b'\n') {
             if line.first() == Some(&b'.') {
@@ -265,8 +283,18 @@ impl Connection {
         if !message.ends_with(b"\r\n") {
             self.write.write_all(b"\r\n").await?;
         }
-        self.write.write_all(b".\r\n").await?;
         self.write.flush().await
+    }
+}
+
+fn refused(what: &'static str, code: u16, text: &str) -> Error {
+    let status = text.split(' ').next().filter(|word| is_status(word));
+    Error::Refused {
+        what,
+        reply: Reply {
+            code,
+            status: status.map(str::to_owned),
+        },
     }
 }
 

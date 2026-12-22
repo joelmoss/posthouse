@@ -5,7 +5,7 @@ use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use posthouse_mime::{
     Attachment, BodyText, ParsedMessage, Person, TransferEncoding, body, decode_part, decode_span,
-    parse, strip_bcc, subject_key, with_crlf,
+    parse, strip_headers, subject_key, with_crlf,
 };
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
@@ -781,15 +781,15 @@ fn everyone_in_every_copy_of_an_address_header_is_read() {
     );
 }
 
-/// `raw` once its Bcc is out.
+/// `raw` once its Bcc headers are out.
 fn stripped(raw: &str) -> String {
     let mut raw = raw.as_bytes().to_vec();
-    strip_bcc(&mut raw);
+    strip_headers(&mut raw, &["Bcc", "Resent-Bcc"]);
     String::from_utf8(raw).unwrap()
 }
 
 #[test]
-fn every_bcc_header_is_taken_out_and_nothing_else() {
+fn every_header_with_the_name_is_taken_out_and_nothing_else() {
     assert_eq!(
         stripped(
             "Bcc: ann@example.com,\r\n\tbob@example.com\r\n\

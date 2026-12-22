@@ -287,7 +287,7 @@ await_arrived() { # text, count
 # stand-in for another provider (docs/sending-mail.md). Needs smoke's server.
 smoke_sending() {
   local domain=smoke-sending.posthouse.test subject said reply
-  local from=marker-from@$domain run log queue_id tries=0
+  local from=marker-from@$domain run log queue_id delivery tries=0
   # Each part of the message holds a marker of its own, which no log may.
   run=$(uuidgen)
   subject="marker-subject $run"
@@ -341,6 +341,14 @@ smoke_sending() {
   [ "$(grep -c ": $queue_id: to=<.*status=sent (250 2.0.0" "$tmp/outbound.log")" = 3 ] \
     && pass "Postfix's log says what became of each recipient, by its queue ID" \
     || fail "The outbound Postfix's log doesn't show the three recipients by queue ID"
+  delivery=$(sed -n 's/.*handed over a Delivery.*delivery_id=\([0-9a-f-]*\).*/\1/p' "$tmp/server.log" | head -n 1)
+  [ -n "$delivery" ] && grep -q ": $queue_id: info: header X-Posthouse-Delivery: $delivery:1\$" "$tmp/outbound.log" \
+    && pass "Postfix's log finds a Delivery by its ID" || fail "The outbound Postfix's log doesn't show the Delivery's ID"
+  # The report the outbound Postfix sends the sender, which goes to the
+  # stand-in as any mail does.
+  delivery=$(sed -n 's/.*handed over a Delivery.*delivery_id=\([0-9a-f-]*\).*/\1/p' "$tmp/server.log" | tail -n 1)
+  await_arrived "^X-Posthouse-Delivery: $delivery:1" 1 && grep -q '^Return-Path: <>' "$tmp/arrived-1" \
+    && pass "A bounce gives the Delivery's ID back" || fail "No bounce holds the Delivery's ID"
   "${compose[@]}" logs --no-log-prefix stand-in > "$tmp/stand-in.log" 2>&1
   grep -q 'NOQUEUE: reject: RCPT from .*: 550 5.1.1' "$tmp/stand-in.log" \
     || fail "The stand-in's log doesn't show the refused recipient"

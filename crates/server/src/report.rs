@@ -29,6 +29,8 @@ pub const FIELDS: &[&str] = &[
     "domain_id",
     "review_id",
     "queue_id",
+    "delivery_id",
+    "handover",
     // Jobs.
     "kind",
     "attempts",

@@ -12,10 +12,6 @@ of it is still to come:
   ([#125](https://github.com/joelmoss/posthouse/issues/125)).
 - Mail to our own Receiving Domains follows their MX, like any other
   ([#126](https://github.com/joelmoss/posthouse/issues/126)).
-- **A crash can send a message twice.** If the server stops after Postfix takes
-  a message and before that is recorded, the job runs again and hands it over
-  again. The outbound Postfix isn't deployed until
-  [#127](https://github.com/joelmoss/posthouse/issues/127) fixes this.
 - Sending isn't turned off after a restore
   ([#128](https://github.com/joelmoss/posthouse/issues/128)).
 
@@ -47,6 +43,9 @@ They are run with the server's own program and its settings:
 | `posthouse-server allow-sending <Workspace> <reason>` | Lets the Workspace send, and brings its waiting Deliveries forward to now. |
 | `posthouse-server pause-sending <Workspace> <reason>` | Refuses its new sends, and holds its waiting Deliveries until it is allowed again. |
 | `posthouse-server send-file <From Address> <file>` | Sends a message file. Lines that end in LF alone are given CRLF first. |
+| `posthouse-server list-uncertain` | Lists the [uncertain Deliveries](#uncertain-deliveries), with no addresses. |
+| `posthouse-server resend-delivery <Delivery>:<handover> <reason>` | Sends an uncertain one again. |
+| `posthouse-server close-delivery <Delivery>:<handover> sent\|not-sent <reason>` | Closes an uncertain one, as handed over or as failed. |
 
 A Workspace is named by its ID, or by one of its Domains that is past
 Unverified. The reason is kept in the [audit trail](audit-trail.md), as the
@@ -76,36 +75,120 @@ A Delivery is a row of `deliveries`:
 | `message_id` | The Message, which keeps the ID its draft had. It isn't a foreign key, so it stays when the Message is deleted for good. |
 | `raw_hash` | The hash of the raw message. |
 | `sender`, `recipients` | The envelope: the From Address, and everyone in To, Cc and Bcc, each once. |
-| `state`, `state_changed_at` | `waiting`, `handing_over`, `handed_over`, `uncertain` or `failed`, and since when. `handing_over` and `uncertain` aren't used until #127. |
+| `state`, `state_changed_at` | `waiting`, `handing_over`, `handed_over`, `uncertain` or `failed`, and since when. |
+| `handovers` | How many times it has been marked as handing over. |
+| `trying_since`, `held_since` | Its 5 days of trying ([How long it is tried for](#how-long-it-is-tried-for)). |
+| `late_alerted_at` | When Joel was told it hadn't gone after an hour. |
 
 A Delivery goes with its Mailbox. It isn't audited, since it is mail.
 
 ## Handing it to Postfix
 
-The `deliver` job reads its Delivery, and does nothing unless it is waiting.
+The `deliver` job reads its Delivery, and does nothing unless it is waiting. It
+hands it over in these steps:
 
-**Held Deliveries.** While the Workspace may not send, or the Domain isn't
-Sending-ready or later, the job finishes without sending and queues itself to
-look again in 5 minutes. A job that finishes has used up no tries, so a Delivery
-can be held for as long as it takes.
+1. It reads the stored message, and takes out every `Bcc` header (and
+   `Resent-Bcc`). It adds a header on top with the Delivery's ID and which
+   handover this is, such as `X-Posthouse-Delivery: 5b0c…e6:1`.
+2. It connects to the outbound Postfix at `POSTHOUSE_OUTBOUND`, which is
+   `127.0.0.1:2526` unless set, and names the sender and every recipient. If
+   any is refused, nobody is sent the message.
+3. It **marks the Delivery** as handing over, and commits that. The mark is set
+   only on a Delivery that is waiting and hasn't been marked since the job read
+   it, so two runs can't both set it. A Workspace paused by now isn't marked
+   either.
+4. Only then does it give Postfix the message, and record the answer.
 
-**Handing over.** The job reads the stored message, takes out every `Bcc` header
-(and `Resent-Bcc`), and connects to the outbound Postfix at `POSTHOUSE_OUTBOUND`,
-which is `127.0.0.1:2526` unless set. It names the sender and every recipient
-first, and gives the message only if Postfix accepts them all. If one is
-refused, nobody is sent it, so the next try can't send anyone a second copy.
-
-**The result** is written on a connection of its own, not in the job's
+**The state is written on a second connection,** never in the job's own
 transaction, which rolls back if the job fails
-([ADR 0017](adr/0017-a-job-runs-inside-the-transaction-that-claims-it.md)). A
-Delivery that Postfix took is `handed_over`. One whose job has failed 8 times
-and is dead is `failed`.
+([ADR 0017](adr/0017-a-job-runs-inside-the-transaction-that-claims-it.md)). So
+the mark stays after a crash.
+
+| What happens | The Delivery | The job |
+| --- | --- | --- |
+| Postfix takes it | Handed over | Finishes |
+| Postfix or object storage can't be reached, Postfix refuses for now (4xx), or the connection fails before the whole message is given | Waiting | Finishes, and queues its next run. No try is used up. |
+| Postfix refuses for good (5xx) | Waiting | Fails, which uses up a try |
+| The whole message was given, and no answer came | Uncertain | Finishes |
+| A run finds it already handing over | Uncertain | Finishes, and never sends |
+| The answer can't be recorded | Handing over, so the next run makes it uncertain | Fails |
+| The job dies, after 8 tries | Failed if it was waiting, uncertain if it was being handed over. Any other state stays. | Is dead |
+
+Each time a Delivery becomes uncertain or fails, an error is logged, which
+reaches Joel through Sentry.
+
+**A late answer.** A run whose database connection drops doesn't know it, and
+goes on talking to Postfix while another run takes the job. The second makes the
+Delivery uncertain. The first's answer may still come:
+
+- That Postfix took the message is certain, so the Delivery becomes handed over,
+  even if it was uncertain, or was put back to waiting to be resent.
+- That Postfix refused it changes nothing. Only Joel puts an uncertain Delivery
+  back to waiting.
+- An answer counts only for its own handover, so it never undoes a later one.
+- If Joel had closed it as not sent, or sent it again, an error tells him that
+  the first had gone after all.
+
+**A dead job that couldn't settle its Delivery.** The job queue lets a job die
+even when what its death should leave can't be written. The hourly clean-up
+queues a new job for any Delivery that is waiting or handing over with none, and
+logs an error.
+
+### How long it is tried for
+
+A Delivery that can't go for a reason that may pass is tried for 5 days, as long
+as Postfix's own queue does. The waits begin at a minute, and each is as long as
+it has waited so far, up to 30 minutes. A warning tells Joel once it has been an
+hour. After 5 days it fails.
+
+A Delivery is **held** in two cases. The job finishes and looks again every 5
+minutes, which uses up no tries:
+
+- **While its Workspace may not send.** That time doesn't count towards the 5
+  days. `held_since` says when the job first found it held, and when it is let
+  go, `trying_since` moves later by as long. The job may find a pause up to 30
+  minutes after it began, and that much does count.
+- **While its Domain isn't Sending-ready or later.** That time does count, so
+  old mail doesn't go out weeks later.
+
+### Uncertain Deliveries
+
+Postfix may or may not have the message, so only Joel can say what to do.
+`list-uncertain` names each one as its log does, by the Delivery's ID and which
+handover is in doubt:
+
+```
+5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:1  since 2026-12-22 11:08:16 UTC, Workspace …, recipients: 3
+```
+
+1. Look for that name in the outbound Postfix's log (locally,
+   `bin/dev logs outbound`). Postfix logs it with its own queue ID as it reads
+   the message:
+
+   ```
+   postfix/cleanup[323]: 4jtsmw4D7PzBYjv: info: header X-Posthouse-Delivery: 5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:1
+   ```
+2. Look for the lines with that queue ID. **`(queue active)` means Postfix took
+   it:** close it as sent. `removed (canceled)`, or neither, or no line with the
+   name at all, means it didn't: resend it, or close it as not sent. The header
+   line alone proves nothing, since Postfix logs it before it has the whole
+   message.
+
+A command settles only the handover it names, and only while that one is
+uncertain. So two people who settle the same one can't send it twice, even if it
+has been resent and is uncertain again. Resending starts its 5 days again.
+
+The ID is in the message each recipient gets, and in a bounce, which gives the
+message's headers back.
+
+### The client and the log
 
 **The SMTP client** is a small one of our own, in
 `crates/server/src/outbound.rs`, like the LMTP listener on the way in. It speaks
 to one known server on loopback, so it needs no TLS and no sign-in. A crate such
 as `lettre` has both, but its way of sending a message hides whether a failure
-came before or after Postfix was given it, and #127 depends on knowing.
+came before or after Postfix was given it, and handing over once depends on
+knowing.
 
 **The log** has a line when a Delivery is made and one when it is handed over,
 with the Delivery's ID, how many recipients it has, and Postfix's queue ID, which
@@ -130,6 +213,10 @@ anyone. This one takes mail for anyone, but only from the server:
   with its own `myhostname`, so with one name our own Domains would refuse our
   mail. Each environment sets both.
 
+It logs the `X-Posthouse-Delivery` header each message starts with. It ignores
+one inside an attached message, and the server takes out any the message already
+had, so a sender can't write another Delivery's ID.
+
 Once it has a message, it tries for as long as its queue allows, which is 5
 days.
 
@@ -140,7 +227,8 @@ So `edge/postfix-outbound/log-filter` runs Postfix, reads all it writes down a
 pipe, and passes on only what is safe. The unfiltered log is never written
 anywhere.
 
-- **What is kept:** the time, the process, the queue ID, the other server's name
+- **What is kept:** the time, the process, the queue ID, the Delivery's ID, the
+  other server's name
   and IP, delays, sizes, TLS, the status, and reply codes such as `550 5.1.1`.
 - **What isn't:** every address, Message-ID and header, and the text of other
   servers' replies. Each is replaced with `[address]` or `[removed]`.
