@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\" FROM workspaces WHERE id = $1\n           UNION\n           SELECT workspace_id FROM domains WHERE name = $2 AND stage <> 'unverified'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "00be7efee067d771c307ce2c9b1af542cebd67ed0252248d2218ad22a8471c32"
+}

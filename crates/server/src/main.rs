@@ -4,6 +4,8 @@
 //!     posthouse-server migrate   bring the database up to date, then exit
 //!     posthouse-server serve     serve HTTP until stopped
 //!
+//! and the operator's commands, which `operator` lists.
+//!
 //! Both read `DATABASE_URL`. `migrate` refuses a database holding a
 //! migration it doesn't have, unless `POSTHOUSE_IGNORE_MISSING_MIGRATIONS`
 //! is `yes`, which only the local stack sets (docs/adr/0020). `serve` also reads `POSTHOUSE_AUDIT_DATABASE_URL`
@@ -13,7 +15,8 @@
 //! recipient lookups on `POSTHOUSE_SOCKETMAP_LISTEN` (default
 //! `127.0.0.1:7025`), and takes the mail Postfix delivers over LMTP on
 //! `POSTHOUSE_LMTP_LISTEN` (default `127.0.0.1:2424`), both of which only
-//! Postfix may reach. Its domain checks need
+//! Postfix may reach. It hands what it sends to the outbound Postfix at
+//! `POSTHOUSE_OUTBOUND` (default `127.0.0.1:2526`). Its domain checks need
 //! `POSTHOUSE_DQS_KEY`, Spamhaus's key, or it won't start: the local stack
 //! sets `POSTHOUSE_DBL_SERVER`, `POSTHOUSE_RDAP=stand-in` and
 //! `POSTHOUSE_CHECKER_DNS` in its place. DKIM keys need
@@ -28,8 +31,11 @@
 
 use posthouse_server::ingest::Ingest;
 use posthouse_server::lmtp::Lmtp;
+use posthouse_server::outbound::Outbound;
 use posthouse_server::state::{AppState, Settings};
-use posthouse_server::{audit, cleanup, db, history, http, jobs, live, report, socketmap};
+use posthouse_server::{
+    audit, cleanup, db, deliver, history, http, jobs, live, operator, report, socketmap,
+};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -69,16 +75,20 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let command = std::env::args().nth(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(done) = runtime.block_on(operator::run(&args)) {
+        return done;
+    }
+    let command = args.first();
     let result = runtime.block_on(async {
-        match command.as_deref() {
+        match command.map(String::as_str) {
             Some("migrate") => Some(migrate().await),
             Some("serve") => Some(serve().await),
             _ => None,
         }
     });
     let Some(result) = result else {
-        eprintln!("{USAGE}");
+        eprintln!("{USAGE}\n{}", operator::USAGE);
         return ExitCode::from(2);
     };
     match result {
@@ -141,9 +151,17 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     state.audit_db = audit_db;
     tokio::spawn(cleanup::every_hour(state.clone()));
     let (stop, stopping) = watch::channel(false);
+    let outbound = Outbound::at(
+        &std::env::var("POSTHOUSE_OUTBOUND").unwrap_or_else(|_| "127.0.0.1:2526".into()),
+    );
     let mut workers = jobs::start(
         state.db.clone(),
-        jobs::every_kind(&state.checks, &state.storage),
+        deliver::kinds(
+            jobs::every_kind(&state.checks, &state.storage),
+            &state.db,
+            &state.storage,
+            &outbound,
+        ),
         stopping.clone(),
     );
     let socketmap_address =

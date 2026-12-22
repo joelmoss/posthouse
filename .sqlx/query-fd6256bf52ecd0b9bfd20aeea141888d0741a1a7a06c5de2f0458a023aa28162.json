@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspaces\n         SET sending_allowed = true,\n             sending_first_allowed_at = coalesce(sending_first_allowed_at, now())\n         WHERE id = $1 AND NOT sending_allowed",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fd6256bf52ecd0b9bfd20aeea141888d0741a1a7a06c5de2f0458a023aa28162"
+}

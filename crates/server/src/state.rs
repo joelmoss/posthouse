@@ -198,6 +198,14 @@ impl Settings {
         }
         Ok(settings)
     }
+
+    /// Stored mail, where these settings say it lives.
+    pub fn storage(&self) -> Result<Storage, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Storage {
+            blobs: Arc::new(S3::new(&self.s3)?),
+            master_key: self.master_key.clone(),
+        })
+    }
 }
 
 /// Where DKIM keys are published: Cloudflare, which needs its token and
@@ -293,6 +301,7 @@ impl AppState {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         crate::auth::password::prepare();
         let checks = checks(&settings)?;
+        let storage = settings.storage()?;
         let webauthn = WebauthnBuilder::new(&settings.rp_id, &settings.origin)?
             .rp_name("Posthouse")
             .build()?;
@@ -302,10 +311,7 @@ impl AppState {
             webauthn: Arc::new(webauthn),
             limiter: Arc::new(Limiter::new(settings.limits)),
             website_origin: settings.origin.origin().ascii_serialization().into(),
-            storage: Storage {
-                blobs: Arc::new(S3::new(&settings.s3)?),
-                master_key: settings.master_key.clone(),
-            },
+            storage,
             checks,
             live: Arc::default(),
         })

@@ -5,6 +5,7 @@ pub mod checks;
 pub mod live;
 pub mod mail;
 pub mod passkey;
+pub mod postfix;
 pub mod web;
 
 use axum::Router;

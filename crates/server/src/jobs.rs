@@ -256,8 +256,9 @@ pub async fn delete_dead(db: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Every kind of job the server runs: the domain checks (docs/build-plan.md,
-/// step 6), and removing a deleted Workspace's stored mail (step 7).
+/// Every kind of job the server runs but `deliver`, which `serve` adds: the
+/// domain checks (docs/build-plan.md, step 6), and removing a deleted
+/// Workspace's stored mail (step 7).
 pub fn every_kind(checks: &Checks, storage: &Storage) -> Kinds {
     crate::storage::kinds(crate::checks::kinds(Kinds::default(), checks), storage)
 }
