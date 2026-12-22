@@ -17,4 +17,9 @@ if [ -n "${MAIL_DNS:-}" ]; then
   echo "nameserver $MAIL_DNS" > /etc/resolv.conf
 fi
 postfix check
+# The filter is the container's main process, so if it can't start, or dies,
+# the container stops: Postfix never runs with its log unfiltered.
+if [ -n "${LOG_FILTER:-}" ]; then
+  exec perl "$LOG_FILTER" postfix start-fg
+fi
 exec postfix start-fg

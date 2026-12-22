@@ -111,8 +111,8 @@ came before or after Postfix was given it, and #127 depends on knowing.
 with the Delivery's ID, how many recipients it has, and Postfix's queue ID, which
 finds it in Postfix's own log. The server never logs addresses, subjects or
 anything a message says. Postfix's replies repeat addresses, so an error keeps
-only their codes, such as `550 5.1.1`. Postfix's own log names the envelope's
-sender and recipients, as the inbound one's does.
+only their codes, such as `550 5.1.1`. Postfix's own log is
+[filtered](#its-log) to match.
 
 ## The outbound Postfix
 
@@ -133,13 +133,36 @@ anyone. This one takes mail for anyone, but only from the server:
 Once it has a message, it tries for as long as its queue allows, which is 5
 days.
 
+### Its log
+
+Postfix writes addresses in its log, and repeats whatever other servers reply.
+So `edge/postfix-outbound/log-filter` runs Postfix, reads all it writes down a
+pipe, and passes on only what is safe. The unfiltered log is never written
+anywhere.
+
+- **What is kept:** the time, the process, the queue ID, the other server's name
+  and IP, delays, sizes, TLS, the status, and reply codes such as `550 5.1.1`.
+- **What isn't:** every address, Message-ID and header, and the text of other
+  servers' replies. Each is replaced with `[address]` or `[removed]`.
+- **It takes each line apart** and writes only the parts it knows, so a kind of
+  line it doesn't know shows as `[removed]`. A warning keeps its reason only if
+  that is one the system gives, such as `Permission denied`.
+- **It is the main process** of its container, and must be of its service in
+  production. If it dies, Postfix stops too, rather than run unlogged.
+
+The stand-in's log is filtered in the same way. The inbound Postfix's isn't: it
+names senders and recipients, as decided in M1.
+
+`edge/test/test_log_filter.py` tests the filter, and CI runs it.
+
 ## Trying it locally
 
 The local stack has two more parts for this:
 
 - `outbound`, the outbound Postfix, on `127.0.0.1:2526`.
 - `stand-in`, which plays another provider's mail server. It takes mail for any
-  recipient at any domain and files a copy for each.
+  recipient at any domain and files a copy for each, but refuses one whose name
+  starts with `refused`.
 
 With the stack up (`bin/dev up`) and the server running (`bin/dev serve`), you
 need a Domain that is Sending-ready. `bin/dev smoke` makes one,

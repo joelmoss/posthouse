@@ -1,8 +1,9 @@
 # The stand-in for another provider's mail server (docs/sending-mail.md). It
-# takes mail for any recipient at any domain, and files a copy for each in
-# /var/mail/arrived, which bin/dev arrived shows. Its headers say how the
-# message came: Return-Path is the sender on the envelope, X-Original-To the
-# recipient, and Received the server's greeting and whether it used TLS.
+# takes mail for any recipient at any domain, but one whose name starts with
+# "refused", and files a copy for each in /var/mail/arrived, which
+# bin/dev arrived shows. Its headers say how the message came: Return-Path is
+# the sender on the envelope, X-Original-To the recipient, and Received the
+# server's greeting and whether it used TLS.
 
 compatibility_level = 3.9
 myhostname = mail.provider.test
@@ -14,6 +15,10 @@ mydestination =
 local_recipient_maps =
 mynetworks = 127.0.0.0/8
 smtpd_relay_restrictions = reject_unauth_destination
+# It refuses one kind of recipient, as a server does an address it doesn't
+# have, and says the address back in its reply.
+smtpd_recipient_restrictions =
+    check_recipient_access regexp:{ {/^refused/ 550 5.1.1 No such mailbox} }
 virtual_mailbox_domains = static:any
 virtual_mailbox_maps = static:arrived/
 virtual_mailbox_base = /var/mail
