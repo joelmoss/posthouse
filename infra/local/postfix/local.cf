@@ -8,10 +8,11 @@ maillog_file = /dev/stdout
 # Rspamd runs in its own container.
 smtpd_milters = inet:rspamd:11332
 
-# The server runs on the Mac (bin/dev serve), not in Docker.
-posthouse_socketmap = inet:host.docker.internal:7025
+# The server runs on the Mac (bin/dev serve), not in Docker. This network has
+# no way out, so Postfix reaches it through the gate (infra/local/gate/).
+posthouse_socketmap = inet:gate:7025
 
-# Mail goes to the server's ingest worker over LMTP, on the Mac too. Postfix
-# looks up host.docker.internal in /etc/hosts, not DNS.
-posthouse_lmtp = inet:host.docker.internal:2424
+# Mail goes to the server's ingest worker over LMTP, the same way. Postfix
+# looks up the gate's name as the system does, not through DNS alone.
+posthouse_lmtp = inet:gate:2424
 lmtp_host_lookup = native

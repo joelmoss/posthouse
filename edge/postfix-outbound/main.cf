@@ -1,0 +1,59 @@
+# The outbound Postfix's main.cf: the shared base for every environment
+# (docs/sending-mail.md). It is an instance of its own, beside the inbound
+# one in edge/postfix/, with its own queue. The server hands it each
+# Delivery, and it takes the message to its recipients' mail servers.
+#
+# Environment settings (its names, and where it listens if not on loopback)
+# are applied on top of this file, never edited into it. See edge/README.md.
+#
+# Each environment sets two names. `myhostname` is this instance's own, and
+# must differ from the inbound one's: Postfix refuses a server that greets it
+# with its own `myhostname`, as mail looping back, so with one name mail to
+# our own Domains would fail. `smtp_helo_name` is the name it greets other
+# servers with, which must match the sending IP's reverse DNS.
+
+compatibility_level = 3.9
+smtpd_banner = $myhostname ESMTP
+biff = no
+append_dot_mydomain = no
+readme_directory = no
+
+# Only the server may use it: it listens on loopback, on the port in
+# master.cf, and turns away every other client as it connects. Nothing on the
+# machine may queue mail with the sendmail command either.
+inet_interfaces = loopback-only
+mynetworks = 127.0.0.0/8
+smtpd_delay_reject = no
+smtpd_client_restrictions = permit_mynetworks, reject
+smtpd_relay_restrictions = permit_mynetworks, reject
+authorized_submit_users =
+
+# It delivers nothing itself: every recipient's mail goes to their Domain's
+# MX, with no relay.
+mydestination =
+local_recipient_maps =
+relay_domains =
+relayhost =
+
+# IPv4 only, so reputation builds on one address, and TLS whenever the other
+# server offers it.
+inet_protocols = ipv4
+smtp_tls_security_level = may
+smtp_tls_CApath = /etc/ssl/certs
+smtp_tls_loglevel = 1
+
+# The server's headers go out as it wrote them.
+local_header_rewrite_clients =
+
+# As the inbound instance's.
+message_size_limit = 52428800
+mailbox_size_limit = 0
+smtpd_helo_required = yes
+disable_vrfy_command = yes
+
+# Queue IDs that are never used again, so an ID in the server's log names one
+# message in Postfix's.
+enable_long_queue_ids = yes
+
+# Postfix's own troubles are in its log, never mailed out.
+notify_classes =
