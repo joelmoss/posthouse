@@ -702,7 +702,7 @@ once.
 | Step | Tickets |
 | --- | --- |
 | 1. Delivery | #124 to #130 |
-| 2. Actions and the outbox | #131 to #139 |
+| 2. Actions and the outbox | #131 to #139, and #155 |
 | 3. Uploads and drafts | #140 to #142 |
 | 4. Compose and send | #143 to #147 |
 | 5. Bounces and suppression | #148 and #149 |
@@ -880,7 +880,9 @@ Outlook blocks us, we want to know early.
      names. Otherwise, after a conflict, the send could use up the other
      Device's draft and lose its text.
    - If another Device has already sent the draft, the second send stops, its
-     text is kept as a draft, and the app says so.
+     text is kept as a draft, and the app says so. That holds even if the sent
+     message has been deleted for good: the Delivery keeps the draft's ID for 90
+     days, as long as an outbox can wait.
    - The server refuses a send unless the From Address delivers into that
      Mailbox, its Domain is Sending-ready or later with no open Review, and
      the Workspace may send. The spec gains a problem type for each refusal

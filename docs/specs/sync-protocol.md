@@ -885,7 +885,10 @@ new raw message first, then names it:
   Device): the save becomes a new draft rather than being lost. This is the
   one exception to "delete beats edit".
 - `saved_as` and `saved_because` appear only in these cases. `saved_because` is
-  `changed`, `deleted` or `sent`.
+  `changed`, `deleted` or `sent`. It is `sent` whenever the draft has been sent,
+  even if the sent Message has since been deleted for good. The server keeps the
+  draft's ID with its Delivery for at least 90 days after the send, as long as
+  an outbox can wait.
 - On replay, the Device moves any later outbox Actions for that draft to the
   new ID. The exception is a `send` when `saved_because` is `sent`: the message
   has already gone out once, so the Device drops the send, keeps the new draft,
@@ -912,10 +915,11 @@ new raw message first, then names it:
   rejected or conflicting save doesn't stop the Actions after it, and only its
   result says which draft the send is for.
 - **The server checks the draft** in the transaction that sends it. If
-  `message_id` has already been sent, the send is rejected with `already-sent`.
-  If the draft is gone, or its `raw` isn't the one named, it is rejected with
-  `draft-changed`. The engine then saves the `raw` it holds as a new draft, so
-  no text is lost, and tells the person.
+  `message_id` has already been sent, the send is rejected with `already-sent`,
+  even if the sent Message has since been deleted for good. If the draft is
+  gone, or its `raw` isn't the one named, it is rejected with `draft-changed`.
+  Either way the engine saves the `raw` it holds as a new draft, so no text is
+  lost, and tells the person.
 - `answers` is the Message this one replies to, which gains Answered, or `null`.
 - `first_tried_in` is the [History](#histories) the Device was in when it first
   tried this send, and stays the same on every retry, even under a new ID. If
