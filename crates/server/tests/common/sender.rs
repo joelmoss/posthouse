@@ -72,6 +72,15 @@ impl Sender {
             .unwrap()
     }
 
+    /// Makes the pause it is in one that began this long ago.
+    pub async fn paused_for(&self, how_long: &str) {
+        sqlx::query("UPDATE workspaces SET sending_paused_at = now() - $1::interval")
+            .bind(how_long)
+            .execute(&mut setup(&self.db).await)
+            .await
+            .unwrap();
+    }
+
     pub async fn stage(&self, stage: &str) {
         sqlx::query("UPDATE domains SET stage = $1, dbl_clean_at = now()")
             .bind(stage)

@@ -285,9 +285,7 @@ async fn deliver(
     // connection, which would wait for this one.
     let Some(row) = sqlx::query!(
         r#"SELECT d.workspace_id, d.raw_hash, d.sender, d.recipients, d.state, d.handovers,
-                  d.held_since IS NOT NULL AS "held!",
-                  extract(epoch FROM coalesce(d.held_since, now()) - d.trying_since)::float8
-                      AS "waited!",
+                  extract(epoch FROM now() - d.trying_since)::float8 AS "waited!",
                   w.sending_allowed,
                   EXISTS (
                       SELECT 1 FROM domains
@@ -314,27 +312,10 @@ async fn deliver(
     }
 
     if !row.sending_allowed {
-        sqlx::query!(
-            "UPDATE deliveries SET held_since = now()
-             WHERE id = $1 AND state = 'waiting' AND held_since IS NULL",
-            delivery_id
-        )
-        .execute(db)
-        .await?;
+        // `sending::allow` takes the time it was held off its 5 days.
         tracing::debug!(%delivery_id, "a Delivery is held");
         jobs::queue(conn, self::job(delivery_id, LOOK_AGAIN)).await?;
         return Ok(());
-    }
-    if row.held {
-        // The time it was held doesn't count.
-        sqlx::query!(
-            "UPDATE deliveries SET trying_since = trying_since + (now() - held_since),
-                                   held_since = NULL
-             WHERE id = $1 AND held_since IS NOT NULL",
-            delivery_id
-        )
-        .execute(db)
-        .await?;
     }
     let waited = Duration::from_secs_f64(row.waited.max(0.0));
     if waited >= TRY_FOR {
@@ -690,8 +671,7 @@ pub async fn settle(
     };
     let settled = sqlx::query_scalar!(
         "UPDATE deliveries
-         SET state = $3, state_changed_at = now(), trying_since = now(), held_since = NULL,
-             late_alerted_at = NULL
+         SET state = $3, state_changed_at = now(), trying_since = now(), late_alerted_at = NULL
          WHERE id = $1 AND handovers = $2 AND state = 'uncertain'
          RETURNING workspace_id",
         delivery_id,

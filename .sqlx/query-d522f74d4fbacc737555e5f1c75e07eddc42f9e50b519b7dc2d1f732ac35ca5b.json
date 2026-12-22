@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE deliveries\n         SET state = $3, state_changed_at = now(), trying_since = now(), held_since = NULL,\n             late_alerted_at = NULL\n         WHERE id = $1 AND handovers = $2 AND state = 'uncertain'\n         RETURNING workspace_id",
+  "query": "UPDATE deliveries\n         SET state = $3, state_changed_at = now(), trying_since = now(), late_alerted_at = NULL\n         WHERE id = $1 AND handovers = $2 AND state = 'uncertain'\n         RETURNING workspace_id",
   "describe": {
     "columns": [
       {
@@ -26,5 +26,5 @@
       false
     ]
   },
-  "hash": "a6852cc83a3b4f67c119e6e993287866ec9fd8c208343f89eb8c17675aff11de"
+  "hash": "d522f74d4fbacc737555e5f1c75e07eddc42f9e50b519b7dc2d1f732ac35ca5b"
 }

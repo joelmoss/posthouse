@@ -25,8 +25,9 @@ pub async fn find_workspace(conn: &mut PgConnection, name: &str) -> sqlx::Result
 }
 
 /// Lets the Workspace send, for this reason, and brings its waiting
-/// Deliveries forward to now. Returns how many there are, or nothing if it
-/// may send already. The first time it was allowed is kept for good.
+/// Deliveries forward to now. The time it was paused doesn't count towards
+/// their 5 days. Returns how many there are, or nothing if it may send
+/// already. The first time it was allowed is kept for good.
 pub async fn allow(db: &PgPool, workspace_id: Uuid, reason: &str) -> sqlx::Result<Option<usize>> {
     let mut tx = audit::begin(db, &Actor::Operator(reason.to_owned()).into()).await?;
     let changed = sqlx::query!(
@@ -53,6 +54,26 @@ pub async fn allow(db: &PgPool, workspace_id: Uuid, reason: &str) -> sqlx::Resul
     for &delivery_id in &waiting {
         jobs::queue_or_bring_forward(&mut tx, deliver::job(delivery_id, Duration::ZERO)).await?;
     }
+    // Only now, since a job that is running may be waiting to write to its
+    // Delivery, which this locks. One being handed over may yet go back to
+    // waiting. One made or resent during the pause was held only since then.
+    sqlx::query!(
+        "UPDATE deliveries d
+         SET trying_since = d.trying_since
+                            + (now() - greatest(d.trying_since, w.sending_paused_at))
+         FROM workspaces w
+         WHERE w.id = $1 AND d.workspace_id = w.id AND d.state IN ('waiting', 'handing_over')",
+        workspace_id
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query!(
+        "UPDATE workspaces SET sending_paused_at = NULL
+         WHERE id = $1 AND sending_paused_at IS NOT NULL",
+        workspace_id
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Some(waiting.len()))
 }
@@ -62,7 +83,8 @@ pub async fn allow(db: &PgPool, workspace_id: Uuid, reason: &str) -> sqlx::Resul
 pub async fn pause(db: &PgPool, workspace_id: Uuid, reason: &str) -> sqlx::Result<bool> {
     let mut tx = audit::begin(db, &Actor::Operator(reason.to_owned()).into()).await?;
     let changed = sqlx::query!(
-        "UPDATE workspaces SET sending_allowed = false WHERE id = $1 AND sending_allowed",
+        "UPDATE workspaces SET sending_allowed = false, sending_paused_at = now()
+         WHERE id = $1 AND sending_allowed",
         workspace_id
     )
     .execute(&mut *tx)

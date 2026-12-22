@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.workspace_id, d.raw_hash, d.sender, d.recipients, d.state, d.handovers,\n                  d.held_since IS NOT NULL AS \"held!\",\n                  extract(epoch FROM coalesce(d.held_since, now()) - d.trying_since)::float8\n                      AS \"waited!\",\n                  w.sending_allowed,\n                  EXISTS (\n                      SELECT 1 FROM domains\n                      WHERE workspace_id = d.workspace_id\n                        AND name = lower(split_part(d.sender, '@', 2))\n                        AND stage IN ('sending_ready', 'receiving')\n                  ) AS \"sending_ready!\"\n           FROM deliveries d JOIN workspaces w ON w.id = d.workspace_id\n           WHERE d.id = $1",
+  "query": "SELECT d.workspace_id, d.raw_hash, d.sender, d.recipients, d.state, d.handovers,\n                  extract(epoch FROM now() - d.trying_since)::float8 AS \"waited!\",\n                  w.sending_allowed,\n                  EXISTS (\n                      SELECT 1 FROM domains\n                      WHERE workspace_id = d.workspace_id\n                        AND name = lower(split_part(d.sender, '@', 2))\n                        AND stage IN ('sending_ready', 'receiving')\n                  ) AS \"sending_ready!\"\n           FROM deliveries d JOIN workspaces w ON w.id = d.workspace_id\n           WHERE d.id = $1",
   "describe": {
     "columns": [
       {
@@ -71,18 +71,12 @@
       },
       {
         "ordinal": 6,
-        "name": "held!",
-        "type_info": "Bool",
-        "origin": "Expression"
-      },
-      {
-        "ordinal": 7,
         "name": "waited!",
         "type_info": "Float8",
         "origin": "Expression"
       },
       {
-        "ordinal": 8,
+        "ordinal": 7,
         "name": "sending_allowed",
         "type_info": "Bool",
         "origin": {
@@ -93,7 +87,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 8,
         "name": "sending_ready!",
         "type_info": "Bool",
         "origin": "Expression"
@@ -112,10 +106,9 @@
       false,
       false,
       null,
-      null,
       false,
       null
     ]
   },
-  "hash": "33c33316321437aed2e5026ad69fcf1bfce8413e900dd91f313b1c032e1a2a24"
+  "hash": "11ebcc79087d8f7ff7ae7de0d4ec70e2cd92df8291638230c9c4940522d9273f"
 }

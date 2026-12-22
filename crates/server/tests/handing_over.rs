@@ -430,22 +430,20 @@ async fn it_is_tried_for_5_days_then_fails(db: PgPool) {
     assert_eq!(joel.postfix.handed(), []);
 }
 
-#[sqlx::test(migrator = "MIGRATOR")]
-async fn time_paused_doesnt_count_towards_the_5_days(db: PgPool) {
-    let joel = Sender::allowed(&db).await;
+/// Tried for two days, then paused for 30, and allowed again.
+async fn paused_for_30_days(db: &PgPool, a_worker_looks: bool) {
+    let joel = Sender::allowed(db).await;
     let delivery = joel.send(MESSAGE).await.unwrap();
     joel.pause().await;
-    joel.work().await;
-    // Two days in all, then paused for 30.
-    sqlx::query(
-        "UPDATE deliveries SET trying_since = now() - interval '32 days',
-                               held_since = now() - interval '30 days'",
-    )
-    .execute(&db)
-    .await
-    .unwrap();
-    joel.work_again().await;
-    assert_eq!(joel.state(delivery).await, "waiting");
+    sqlx::query("UPDATE deliveries SET trying_since = now() - interval '32 days'")
+        .execute(db)
+        .await
+        .unwrap();
+    joel.paused_for("30 days").await;
+    if a_worker_looks {
+        joel.work().await;
+        assert_eq!(joel.state(delivery).await, "waiting");
+    }
 
     joel.postfix.refuse(Some(("bob@example.org", "450 4.2.0")));
     joel.allow().await;
@@ -453,13 +451,41 @@ async fn time_paused_doesnt_count_towards_the_5_days(db: PgPool) {
 
     assert_eq!(joel.state(delivery).await, "waiting");
     let days: f64 = sqlx::query_scalar(
-        "SELECT extract(epoch FROM now() - trying_since)::float8 / 86400 FROM deliveries
-         WHERE held_since IS NULL",
+        "SELECT extract(epoch FROM now() - trying_since)::float8 / 86400 FROM deliveries",
     )
-    .fetch_one(&db)
+    .fetch_one(db)
     .await
     .unwrap();
     assert!((1.99..2.01).contains(&days), "{days}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn time_paused_doesnt_count_towards_the_5_days(db: PgPool) {
+    paused_for_30_days(&db, true).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn time_paused_doesnt_count_when_no_worker_ran_meanwhile(db: PgPool) {
+    paused_for_30_days(&db, false).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_delivery_resent_during_a_pause_was_held_only_since_then(db: PgPool) {
+    let (joel, delivery) = uncertain(&db).await;
+    joel.pause().await;
+    joel.paused_for("30 days").await;
+    assert!(joel.settle(delivery, 1, Settle::Resend).await);
+
+    joel.allow().await;
+
+    let in_the_future: bool =
+        sqlx::query_scalar("SELECT trying_since > now() + interval '1 minute' FROM deliveries")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(!in_the_future);
+    joel.work().await;
+    assert_eq!(joel.state(delivery).await, "handed_over");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

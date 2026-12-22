@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries d\n         SET trying_since = d.trying_since\n                            + (now() - greatest(d.trying_since, w.sending_paused_at))\n         FROM workspaces w\n         WHERE w.id = $1 AND d.workspace_id = w.id AND d.state IN ('waiting', 'handing_over')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6beed01c0c75d6832b04614847c9ba8d6d1cdbc797fe9c2547347aadcd9ceee3"
+}
