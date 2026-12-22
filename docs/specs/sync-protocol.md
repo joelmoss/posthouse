@@ -1001,6 +1001,9 @@ Every JSON example in this document is also a test fixture in
 `crates/protocol`: each is read into the shared types and written back out,
 and must come out the same. A change to this spec or to those types that
 breaks an example fails the build, so the two can't drift apart.
+The test finds the examples in this document itself. An example whose type
+isn't built yet is on a short list in the test, with the reason, and the test
+fails once the types can read it.
 
 How the server and the engine behave (versions, paging, conflict rules,
 replaying the outbox) is tested in those crates, where the behaviour lives.
