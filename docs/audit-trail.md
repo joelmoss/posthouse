@@ -35,7 +35,7 @@ The actor is one of:
 | `ingest: <queue id>` | The ingest worker, delivering the message Postfix queued under that ID; plain `ingest` when the ID couldn't be read. It writes only a Workspace's first key: mail itself isn't audited |
 | `clean-up` | The hourly clean-up |
 | `migration` | A migration that changes rows |
-| `operator: <reason>` | A fix made by hand |
+| `operator: <reason>` | A fix made by hand, or an [operator command](sending-mail.md#operator-commands) |
 
 A sign-out is recorded whenever a Device or Website session ends: when it is
 signed out, revoked because a used refresh token came back, removed by the

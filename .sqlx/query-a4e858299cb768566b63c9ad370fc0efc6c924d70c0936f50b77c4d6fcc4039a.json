@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO message_references (mailbox_id, message_id, referenced)\n         SELECT $1, $2, unnest($3::bytea[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "ByteaArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a4e858299cb768566b63c9ad370fc0efc6c924d70c0936f50b77c4d6fcc4039a"
+}

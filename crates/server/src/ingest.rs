@@ -77,11 +77,13 @@ struct Recipient {
     found: Option<(Uuid, Uuid)>,
 }
 
-/// The Label a delivered message is filed under.
+/// The Label a message is filed under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Filed {
+pub(crate) enum Filed {
     Inbox,
     Junk,
+    /// One the Mailbox sent itself, so it is Read from the start.
+    Sent,
 }
 
 impl Filed {
@@ -89,6 +91,7 @@ impl Filed {
         match self {
             Self::Inbox => "inbox",
             Self::Junk => "junk",
+            Self::Sent => "sent",
         }
     }
 }
@@ -162,7 +165,7 @@ impl Ingest {
 
         let parsed = {
             let raw = raw.clone();
-            match tokio::task::spawn_blocking(move || clean(posthouse_mime::parse(&raw))).await {
+            match tokio::task::spawn_blocking(move || read(&raw)).await {
                 Ok(parsed) => parsed,
                 // Every retry would fail the same way, so the message is
                 // stored with no fields, as bytes that aren't a message are.
@@ -322,68 +325,7 @@ impl Ingest {
                 .ok_or("the copy to merge with went while merging")?;
             return Ok(Some(Done::Merged(id)));
         }
-        let label_id = sqlx::query_scalar!(
-            "SELECT id FROM labels WHERE mailbox_id = $1 AND role = $2",
-            mailbox_id,
-            filed.role()
-        )
-        .fetch_optional(&mut *write)
-        .await?
-        .ok_or_else(|| format!("Mailbox {mailbox_id} has no {} label", filed.role()))?;
-        let references = references(parsed);
-        let thread_id = thread(&mut write, parsed, filed, &references).await?;
-        let mut delivered_to = delivered_to.to_vec();
-        delivered_to.sort();
-        delivered_to.dedup();
-        let spans: std::collections::BTreeMap<&str, &posthouse_mime::AttachmentSpan> = parsed
-            .attachment_spans
-            .iter()
-            .map(|span| (span.part.as_str(), span))
-            .collect();
-        let message_id = sqlx::query_scalar!(
-            "INSERT INTO messages (mailbox_id, thread_id, version, raw_hash, size, received_at,
-                                   date, from_addresses, to_addresses, cc_addresses,
-                                   reply_to_addresses, subject, message_id_header, snippet,
-                                   attachments, attachment_spans, delivered_to)
-             VALUES ($1, $2, $3, $4, $5, now(), $6::text::timestamptz, $7, $8, $9, $10, $11, $12,
-                     $13, $14, $15, $16)
-             RETURNING id",
-            mailbox_id,
-            thread_id,
-            write.version(),
-            &hash[..],
-            i64::try_from(raw.len()).unwrap_or(i64::MAX),
-            date(parsed.date.as_deref()),
-            json!(parsed.from),
-            json!(parsed.to),
-            json!(parsed.cc),
-            json!(parsed.reply_to),
-            parsed.subject,
-            parsed.message_id,
-            parsed.snippet,
-            json!(parsed.attachments),
-            json!(spans),
-            &delivered_to
-        )
-        .fetch_one(&mut *write)
-        .await?;
-        sqlx::query!(
-            "INSERT INTO message_references (mailbox_id, message_id, referenced)
-             SELECT $1, $2, unnest($3::bytea[])",
-            mailbox_id,
-            message_id,
-            &references as &[Vec<u8>]
-        )
-        .execute(&mut *write)
-        .await?;
-        sqlx::query!(
-            "INSERT INTO message_labels (mailbox_id, message_id, label_id) VALUES ($1, $2, $3)",
-            mailbox_id,
-            message_id,
-            label_id
-        )
-        .execute(&mut *write)
-        .await?;
+        let message_id = file(&mut write, parsed, &hash, raw.len(), filed, delivered_to).await?;
         write.commit().await?;
         Ok(Some(Done::New(message_id)))
     }
@@ -409,6 +351,84 @@ impl Ingest {
         .fetch_optional(&self.db)
         .await
     }
+}
+
+/// Adds a message the Mailbox doesn't have yet: its Message, in its Thread,
+/// under its Label, at the write's version. The raw message is in object
+/// storage already.
+pub(crate) async fn file(
+    write: &mut MailboxWrite,
+    parsed: &ParsedMessage,
+    hash: &Hash,
+    size: usize,
+    filed: Filed,
+    delivered_to: &[String],
+) -> Result<Uuid, jobs::Error> {
+    let mailbox_id = write.mailbox_id();
+    let label_id = sqlx::query_scalar!(
+        "SELECT id FROM labels WHERE mailbox_id = $1 AND role = $2",
+        mailbox_id,
+        filed.role()
+    )
+    .fetch_optional(&mut **write)
+    .await?
+    .ok_or_else(|| format!("Mailbox {mailbox_id} has no {} label", filed.role()))?;
+    let references = references(parsed);
+    let thread_id = thread(write, parsed, filed, &references).await?;
+    let mut delivered_to = delivered_to.to_vec();
+    delivered_to.sort();
+    delivered_to.dedup();
+    let spans: std::collections::BTreeMap<&str, &posthouse_mime::AttachmentSpan> = parsed
+        .attachment_spans
+        .iter()
+        .map(|span| (span.part.as_str(), span))
+        .collect();
+    let message_id = sqlx::query_scalar!(
+        "INSERT INTO messages (mailbox_id, thread_id, version, raw_hash, size, received_at,
+                               date, from_addresses, to_addresses, cc_addresses,
+                               reply_to_addresses, subject, message_id_header, snippet,
+                               attachments, attachment_spans, delivered_to, read)
+         VALUES ($1, $2, $3, $4, $5, now(), $6::text::timestamptz, $7, $8, $9, $10, $11, $12,
+                 $13, $14, $15, $16, $17)
+         RETURNING id",
+        mailbox_id,
+        thread_id,
+        write.version(),
+        &hash[..],
+        i64::try_from(size).unwrap_or(i64::MAX),
+        date(parsed.date.as_deref()),
+        json!(parsed.from),
+        json!(parsed.to),
+        json!(parsed.cc),
+        json!(parsed.reply_to),
+        parsed.subject,
+        parsed.message_id,
+        parsed.snippet,
+        json!(parsed.attachments),
+        json!(spans),
+        &delivered_to,
+        filed == Filed::Sent
+    )
+    .fetch_one(&mut **write)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO message_references (mailbox_id, message_id, referenced)
+         SELECT $1, $2, unnest($3::bytea[])",
+        mailbox_id,
+        message_id,
+        &references as &[Vec<u8>]
+    )
+    .execute(&mut **write)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO message_labels (mailbox_id, message_id, label_id) VALUES ($1, $2, $3)",
+        mailbox_id,
+        message_id,
+        label_id
+    )
+    .execute(&mut **write)
+    .await?;
+    Ok(message_id)
 }
 
 /// The most `References` IDs followed: the nearest ancestors.
@@ -525,6 +545,11 @@ fn date(date: Option<&str>) -> Option<String> {
         .then(|| timestamp.to_string())
 }
 
+/// The message, parsed, with nothing in it Postgres can't store.
+pub(crate) fn read(raw: &[u8]) -> ParsedMessage {
+    clean(posthouse_mime::parse(raw))
+}
+
 /// The parsed message without NUL characters, which Postgres's `text` and
 /// `jsonb` refuse: a malformed message is still stored.
 fn clean(mut parsed: ParsedMessage) -> ParsedMessage {
@@ -538,6 +563,7 @@ fn clean(mut parsed: ParsedMessage) -> ParsedMessage {
         .iter_mut()
         .chain(&mut parsed.to)
         .chain(&mut parsed.cc)
+        .chain(&mut parsed.bcc)
         .chain(&mut parsed.reply_to)
     {
         strip(&mut person.address);
