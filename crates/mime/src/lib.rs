@@ -31,6 +31,9 @@ pub struct ParsedMessage {
     pub from: Vec<Person>,
     pub to: Vec<Person>,
     pub cc: Vec<Person>,
+    /// Only a message on its way out has any: whoever sends it takes the
+    /// header out first ([`strip_bcc`]).
+    pub bcc: Vec<Person>,
     pub reply_to: Vec<Person>,
     /// Its `Subject` header, decoded; `""` if missing.
     pub subject: String,
@@ -112,10 +115,13 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
 
     ParsedMessage {
         date: root.date().and_then(utc_rfc3339),
-        from: people(root.from()),
-        to: people(root.to()),
-        cc: people(root.cc()),
-        reply_to: people(root.reply_to()),
+        // Everyone in every copy of the header, should it be repeated, so a
+        // sender or a recipient is never missed.
+        from: root.all_from().flat_map(people).collect(),
+        to: root.all_to().flat_map(people).collect(),
+        cc: root.all_cc().flat_map(people).collect(),
+        bcc: root.all_bcc().flat_map(people).collect(),
+        reply_to: root.reply_to().map(people).unwrap_or_default(),
         message_id: root.message_id().filter(|id| !id.is_empty()).map(bracketed),
         in_reply_to: message_ids(root.in_reply_to()),
         references: message_ids(root.references()),
@@ -125,6 +131,67 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
         attachment_spans: attachment_spans(&root),
         subject,
     }
+}
+
+/// Takes every `Bcc` header out of a raw message, and `Resent-Bcc` with it,
+/// so no recipient learns who else was sent it. Nothing else changes.
+pub fn strip_bcc(raw: &mut Vec<u8>) {
+    let mut line_start = 0;
+    // Where the `Bcc` header being read started.
+    let mut bcc = None;
+    loop {
+        let line_end = raw[line_start..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(raw.len(), |end| line_start + end + 1);
+        let line = &raw[line_start..line_end];
+        // A line that starts with a space goes on with the header before it.
+        if matches!(line, [b' ' | b'\t', ..]) {
+            line_start = line_end;
+            continue;
+        }
+        let headers_end = matches!(line, b"" | b"\n" | b"\r\n");
+        let name = line
+            .split(|&byte| byte == b':')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii_end();
+        let is_bcc = name.eq_ignore_ascii_case(b"bcc") || name.eq_ignore_ascii_case(b"resent-bcc");
+        let mut next = line_end;
+        if let Some(start) = bcc.take() {
+            raw.drain(start..line_start);
+            next -= line_start - start;
+            line_start = start;
+        }
+        if headers_end {
+            return;
+        }
+        if is_bcc {
+            bcc = Some(line_start);
+        }
+        line_start = next;
+    }
+}
+
+/// A raw message with every line ending CRLF, as mail is sent. A file saved
+/// on a Mac or Linux has LF alone.
+pub fn with_crlf(raw: Vec<u8>) -> Vec<u8> {
+    let bare = raw
+        .iter()
+        .enumerate()
+        .filter(|&(i, &byte)| byte == b'\n' && (i == 0 || raw[i - 1] != b'\r'))
+        .count();
+    if bare == 0 {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(raw.len() + bare);
+    for byte in raw {
+        if byte == b'\n' && out.last() != Some(&b'\r') {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    out
 }
 
 /// What a message shows as its body, and the parts its HTML can refer to.
@@ -264,10 +331,7 @@ fn utc_rfc3339(date: DateTime) -> Option<String> {
         .then(|| DateTime::from_timestamp(date.to_timestamp()).to_rfc3339())
 }
 
-fn people(list: Option<mail_parser::AddressList<'_>>) -> Vec<Person> {
-    let Some(list) = list else {
-        return Vec::new();
-    };
+fn people(list: mail_parser::AddressList<'_>) -> Vec<Person> {
     list.mailboxes()
         .filter_map(|mailbox| {
             let address = mailbox.address().filter(|address| !address.is_empty())?;

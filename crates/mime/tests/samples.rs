@@ -5,7 +5,7 @@ use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use posthouse_mime::{
     Attachment, BodyText, ParsedMessage, Person, TransferEncoding, body, decode_part, decode_span,
-    parse, subject_key,
+    parse, strip_bcc, subject_key, with_crlf,
 };
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
@@ -65,6 +65,7 @@ fn a_plain_text_reply() {
                 person(None, "carol@example.net"),
                 person(Some("Dan, Jr."), "dan@example.net"),
             ],
+            bcc: vec![],
             reply_to: vec![person(Some("Ann at home"), "ann.lee@example.net")],
             subject: "Re: Plans for Thursday".into(),
             message_id: Some("<CAF3x9@mail.example.com>".into()),
@@ -754,4 +755,66 @@ fn a_body_in_a_charset_that_cant_be_decoded_keeps_its_readable_text() {
         panic!("the malformed sample has no HTML");
     };
     assert!(text.contains("au lait"), "{text:?}");
+}
+
+#[test]
+fn everyone_in_every_copy_of_an_address_header_is_read() {
+    let parsed = parse(
+        b"From: joel@example.org\r\nFrom: other@example.org\r\n\
+          To: Ann <ann@example.com>\r\nBcc: team: bob@example.com, cat@example.com;\r\n\
+          To: dan@example.com\r\nCc: eve@example.com\r\nBCC: fay@example.com\r\n\r\nHello\r\n",
+    );
+    let addresses =
+        |people: &[Person]| -> Vec<String> { people.iter().map(|p| p.address.clone()).collect() };
+    assert_eq!(
+        addresses(&parsed.from),
+        ["joel@example.org", "other@example.org"]
+    );
+    assert_eq!(
+        addresses(&parsed.to),
+        ["ann@example.com", "dan@example.com"]
+    );
+    assert_eq!(addresses(&parsed.cc), ["eve@example.com"]);
+    assert_eq!(
+        addresses(&parsed.bcc),
+        ["bob@example.com", "cat@example.com", "fay@example.com"]
+    );
+}
+
+/// `raw` once its Bcc is out.
+fn stripped(raw: &str) -> String {
+    let mut raw = raw.as_bytes().to_vec();
+    strip_bcc(&mut raw);
+    String::from_utf8(raw).unwrap()
+}
+
+#[test]
+fn every_bcc_header_is_taken_out_and_nothing_else() {
+    assert_eq!(
+        stripped(
+            "Bcc: ann@example.com,\r\n\tbob@example.com\r\n\
+             bcc : cat@example.com\r\n\
+             Subject: Bcc: is in\r\n the subject\r\n\
+             BCC:\r\n dan@example.com\r\n\
+             Resent-Bcc: eve@example.com\r\n\
+             \r\n\
+             Bcc: this line is the body's\r\n"
+        ),
+        "Subject: Bcc: is in\r\n the subject\r\n\r\nBcc: this line is the body's\r\n"
+    );
+    // The last header, and a message with no body.
+    assert_eq!(
+        stripped("To: a@example.com\nBcc: b@example.com\n\nHi"),
+        "To: a@example.com\n\nHi"
+    );
+    assert_eq!(stripped("Bcc: b@example.com"), "");
+    assert_eq!(stripped("To: a@example.com\r\n"), "To: a@example.com\r\n");
+}
+
+#[test]
+fn bare_line_feeds_become_crlf() {
+    assert_eq!(
+        with_crlf(b"\nA: 1\r\nB: 2\n\nHi\n".to_vec()),
+        b"\r\nA: 1\r\nB: 2\r\n\r\nHi\r\n"
+    );
 }
