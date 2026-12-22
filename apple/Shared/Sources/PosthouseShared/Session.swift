@@ -45,6 +45,10 @@ public final class Session {
         /// Show sign-in, with a line saying why when there is one.
         case signedOut(SignedOutNotice?)
         case signedIn
+        /// A newer Posthouse has used the mail kept here, which this version
+        /// can't open. The mail and the tokens are kept for when the app is
+        /// updated, so nothing here can sign out.
+        case needsUpdate
     }
 
     /// Opens an engine, as `Engine.open` does. Tests open a fake.
@@ -137,12 +141,15 @@ public final class Session {
         open(with: tokens)
     }
 
+    /// Whether there is a sign-in to end, and no sign-out on its way.
+    public var canSignOut: Bool { engine != nil && !isSigningOut }
+
     /// Signs this Device out. The engine deletes its data, then its
     /// `signedOut` event returns the app to sign-in and deletes the tokens.
     /// Throws `Offline` when the server can't be reached, keeping everything,
     /// so the person can try again.
     public func signOut() async throws {
-        guard let engine, !isSigningOut else { return }
+        guard let engine, canSignOut else { return }
         isSigningOut = true
         defer { isSigningOut = false }
         do {
@@ -190,6 +197,10 @@ public final class Session {
         let opened: (Engine, AsyncStream<EngineEvent>)
         do {
             opened = try openEngine(config, tokens, saveTokens, report)
+        } catch EngineError.StoreTooNew {
+            report(.warn, "a newer version has used the store, so it is left until an update")
+            state = .needsUpdate
+            return
         } catch {
             // The folder is only a copy of what the server holds, so a store
             // that won't open is deleted and the engine starts afresh once.

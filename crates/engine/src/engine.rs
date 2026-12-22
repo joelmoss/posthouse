@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
-use crate::store::{Store, View};
+use crate::store::{self, Store, View};
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
 use crate::sync::mailbox::{self, Context};
@@ -107,6 +107,10 @@ pub enum EngineError {
     /// when to try again.
     #[error("too many tries; try again later")]
     TryLater { retry_at: SystemTime },
+    /// The store is a newer engine's, so the app must be updated to open it.
+    /// Nothing in the data directory has changed.
+    #[error("a newer version of the app made the store")]
+    StoreTooNew,
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -116,6 +120,15 @@ impl EngineError {
     pub(crate) fn bug(error: impl std::fmt::Display) -> EngineError {
         EngineError::Bug {
             reason: error.to_string(),
+        }
+    }
+}
+
+impl From<store::Error> for EngineError {
+    fn from(error: store::Error) -> EngineError {
+        match error {
+            store::Error::TooNew { .. } => EngineError::StoreTooNew,
+            error => EngineError::bug(error),
         }
     }
 }
@@ -205,7 +218,8 @@ pub struct Engine {
 
 impl Engine {
     /// Opens the store in `config.data_dir` and gets ready to sync, signed
-    /// in with `tokens`. Nothing is sent until `start()`.
+    /// in with `tokens`. Nothing is sent until `start()`. A store from a
+    /// newer engine fails with `StoreTooNew`, and is left as it was.
     pub fn open(
         config: EngineConfig,
         tokens: TokenPair,
@@ -233,8 +247,10 @@ impl Engine {
         logger: Arc<dyn Logger>,
         seams: Seams,
     ) -> Result<Engine, EngineError> {
+        std::fs::create_dir_all(&config.data_dir).map_err(EngineError::bug)?;
+        // The store first: if it is a newer engine's, so is the directory.
+        let store = Store::open(config.data_dir.join(STORE_FILE))?;
         std::fs::create_dir_all(config.data_dir.join(BODIES_DIR)).map_err(EngineError::bug)?;
-        let store = Store::open(config.data_dir.join(STORE_FILE)).map_err(EngineError::bug)?;
         let api = Api::new(seams.transport, &config.app);
         let dropped = Arc::new(AtomicBool::new(false));
         let session = Arc::new(Session::new(api, tokens, token_store));

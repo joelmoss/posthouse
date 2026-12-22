@@ -32,6 +32,10 @@ pub enum EngineError {
     /// A sign-in refused for now, after too many tries.
     #[error("too many tries; try again later")]
     TryLater { retry_at: SystemTime },
+    /// The store is a newer engine's, so the app must be updated to open it.
+    /// Nothing in the data directory has changed.
+    #[error("a newer version of the app made the store")]
+    StoreTooNew,
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -44,6 +48,7 @@ impl From<eng::EngineError> for EngineError {
             eng::EngineError::UpgradeRequired => EngineError::UpgradeRequired,
             eng::EngineError::NotFound => EngineError::NotFound,
             eng::EngineError::TryLater { retry_at } => EngineError::TryLater { retry_at },
+            eng::EngineError::StoreTooNew => EngineError::StoreTooNew,
             eng::EngineError::Bug { reason } => EngineError::Bug { reason },
         }
     }
@@ -51,9 +56,7 @@ impl From<eng::EngineError> for EngineError {
 
 impl From<engine_store::Error> for EngineError {
     fn from(error: engine_store::Error) -> EngineError {
-        EngineError::Bug {
-            reason: error.to_string(),
-        }
+        eng::EngineError::from(error).into()
     }
 }
 

@@ -19,18 +19,15 @@ public final class FakeEngines: @unchecked Sendable {
     public private(set) var opened: Opened?
     /// Runs as the engine opens, before it returns.
     public var onOpen: () -> Void = {}
-    /// How many opens fail, as a store that won't open does, before one works.
-    public var failures = 0
+    /// What the next opens fail with, in order, before one works.
+    public var openErrors: [EngineError] = []
 
     public init() {}
 
     public var open: Session.OpenEngine {
         { config, tokens, saveTokens, _ in
             self.onOpen()
-            if self.failures > 0 {
-                self.failures -= 1
-                throw EngineError.Bug(reason: "the store won't open")
-            }
+            if !self.openErrors.isEmpty { throw self.openErrors.removeFirst() }
             let engine = FakeEngine()
             let (events, continuation) = AsyncStream.makeStream(of: EngineEvent.self)
             self.opened = Opened(

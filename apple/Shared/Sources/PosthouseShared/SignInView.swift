@@ -245,21 +245,13 @@ extension SignedOutNotice {
     public var text: String {
         switch self {
         case .deviceRevoked:
-            return "This \(Self.device) was signed out of Posthouse. "
+            return "This \(Posthouse.device) was signed out of Posthouse. "
                 + "Sign in again to keep reading your mail."
         case .keychainFailed:
             return "Posthouse couldn’t read your sign-in from the Keychain. Sign in again."
         case .engineFailed:
-            return "Posthouse couldn’t open the mail it keeps on this \(Self.device). "
+            return "Posthouse couldn’t open the mail it keeps on this \(Posthouse.device). "
                 + "Sign in again."
         }
-    }
-
-    private static var device: String {
-        #if os(macOS)
-            "Mac"
-        #else
-            "iPhone"
-        #endif
     }
 }
