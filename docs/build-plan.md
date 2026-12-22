@@ -14,7 +14,7 @@ then a private beta. The what and why of the system live in the
 | Specs | The sync protocol is specced before any M1 code. Database designs take shape in code, each decision recorded as a short [ADR](adr/). |
 | Servers | A new Hetzner Cloud server for M1, set up from scratch by Ansible. The mail edge stays on cloud servers for good; the backend may move to dedicated hardware later. |
 | Storage | Postgres on our own server; messages and attachments in Hetzner Object Storage. |
-| Durability | Until beta, at most a few minutes of mail may be lost. Before beta: a live standby database and every message written to two places. |
+| Durability | Until beta, at most a few minutes of mail may be lost. Before beta: a live standby database, and [off-site backups](#off-site-backups) of all data. |
 | Resilience | Every part must survive failures, or be recoverable from them, without losing mail in silence or sending it twice. Each step says what happens when its part crashes, loses its network, or is restored from a backup, and tests it. A loss we accept for now is written down, with the milestone that ends it. |
 | Environments | Local (the whole stack on the Mac) and production. Staging is added before beta. |
 | Alerts | Sentry (errors, uptime, scheduled check-ins) plus an outside port-25 check, alerting by email to a mailbox outside Posthouse, so alerts arrive when Posthouse is down. |
@@ -479,7 +479,7 @@ anywhere, because it has no public mail IPs.
 | --- | --- | --- |
 | Mail edge: Postfix, Rspamd, sending IPs | On the one cloud server | Its own cloud server, plus a second one at Vultr for a second MX and more sending IPs |
 | Backend: API, website, workers, Postgres | On the same server | Its own server, cloud or dedicated depending on volume, linked to the edge over a private network |
-| Messages and attachments | Hetzner Object Storage | The same, also written to a second location |
+| Messages and attachments | Hetzner Object Storage | The same, also copied [off-site](#off-site-backups) |
 
 **How it's run**
 
@@ -565,7 +565,8 @@ anywhere, because it has no public mail IPs.
   without the second, the backups can't.
 - **Restore drills.** Once a month, rebuild a throwaway server from Ansible and
   restore the latest backup into it. A backup that has never been restored
-  doesn't count.
+  doesn't count. Before the beta, drills also restore from the
+  [off-site backups](#off-site-backups) alone.
 - **Monitoring.** Sentry reports errors and crashes from the server and the
   Mac app, checks that the website and API are up from outside, and expects
   regular check-ins from a script on the server that watches the mail queue
@@ -648,6 +649,24 @@ anywhere, because it has no public mail IPs.
   update needs one, the watch script tells Sentry, as a warning rather than an
   alert, when it first sees it and then once a day, and Joel reboots at a
   quiet moment.
+
+### Off-site backups
+
+Until the beta, the servers, the messages and the database backups are all with
+Hetzner, so losing that account would lose all of them. Before the beta, all
+data also has a copy with another provider:
+
+- **What is copied:** raw messages, the database's backups and change log, and
+  what a rebuild needs that isn't in this repository: `posthouse-ops` and the
+  secrets.
+- **Kept apart:** the copy has its own account and its own credentials. Nothing
+  on our servers can erase it, so a break-in there can't reach both.
+- **Encrypted before it leaves,** as messages and database backups already are.
+  The keys are kept somewhere other than with the copy.
+- **Deleted mail goes from it too,** after a fixed time counted from the
+  deletion. The privacy policy says how long.
+- **Watched and tested:** the watch script raises an alert when the copy falls
+  behind. A drill rebuilds the service from it, using nothing at Hetzner.
 
 ## Milestone 2: send from the Mac
 
@@ -886,7 +905,9 @@ flowchart LR
 
 **Beta entry conditions**
 
-- [ ] A live standby database, and every message written to two places.
+- [ ] A live standby database.
+- [ ] [Off-site backups](#off-site-backups) of all data, with a provider other
+  than Hetzner, and a drill that rebuilt the service from them alone.
 - [ ] A staging environment, and the edge and backend on separate servers,
   with a second MX at Vultr.
 - [ ] Abuse controls: sending limits, outbound spam scoring, automatic holds,
