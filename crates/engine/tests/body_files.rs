@@ -192,6 +192,24 @@ fn leak(path: String) -> &'static str {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_download_told_to_sign_in_again_keeps_the_store() {
+    let h = harness();
+    let message = h.deliver("Hello");
+    h.start().await;
+
+    h.server.restore_without_tokens();
+    let answer = h.engine.body(message.id, false).await;
+
+    assert_eq!(answer, Err(EngineError::SignedOut));
+    assert_eq!(
+        *h.recorder.signed_out.lock().unwrap(),
+        [SignedOutReason::SignInAgain]
+    );
+    assert!(h.data_dir().join("store.sqlite").exists());
+    assert!(matches!(h.engine.store(), Err(EngineError::SignedOut)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_revoke_seen_by_a_download_signs_out_with_the_loop_idle() {
     let h = harness();
     let message = h.deliver("Hello");

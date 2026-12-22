@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
-use crate::store::{self, Store, View};
+use crate::store::{self, LastMe, Store, View};
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
 use crate::sync::mailbox::{self, Context};
@@ -60,8 +60,9 @@ pub trait Observer: Send + Sync {
     /// These Views have new rows, or rows that changed or went.
     fn views_changed(&self, views: Vec<View>);
     fn status(&self, status: SyncStatus);
-    /// The engine has deleted its data. The app deletes the tokens and shows
-    /// the sign-in screen.
+    /// The sign-in has ended, and the engine has deleted its data, unless the
+    /// reason is `SignInAgain`. The app deletes the tokens and shows the
+    /// sign-in screen.
     fn signed_out(&self, reason: SignedOutReason);
 }
 
@@ -89,6 +90,10 @@ pub enum SignedOutReason {
     SignedOut,
     /// The server revoked the Device, or its refresh token expired.
     DeviceRevoked,
+    /// The server was restored from a backup and no longer knows the tokens,
+    /// or they are for someone other than the store's User. The store is
+    /// kept, since it may hold what the server doesn't.
+    SignInAgain,
 }
 
 /// What a call can fail with.
@@ -137,9 +142,10 @@ impl From<Failure> for EngineError {
     fn from(failure: Failure) -> EngineError {
         match failure {
             Failure::Offline(_) | Failure::Busy { .. } => EngineError::Offline,
-            Failure::Unauthorized | Failure::SignInFailed | Failure::Revoked => {
-                EngineError::SignedOut
-            }
+            Failure::Unauthorized
+            | Failure::SignInFailed
+            | Failure::Revoked
+            | Failure::SignInAgain => EngineError::SignedOut,
             Failure::NotFound => EngineError::NotFound,
             Failure::UpgradeRequired => EngineError::UpgradeRequired,
             Failure::ChangesExpired => EngineError::bug("changes expired"),
@@ -253,7 +259,8 @@ impl Engine {
         std::fs::create_dir_all(config.data_dir.join(BODIES_DIR)).map_err(EngineError::bug)?;
         let api = Api::new(seams.transport, &config.app);
         let dropped = Arc::new(AtomicBool::new(false));
-        let session = Arc::new(Session::new(api, tokens, token_store));
+        let history = store.last_me()?.map(|last| last.history);
+        let session = Arc::new(Session::new(api, tokens, history, token_store));
         let dispatch = log::dispatch(logger, seams.log_level);
         let bodies = Arc::new(Bodies::new(
             config.data_dir.join(BODIES_DIR),
@@ -290,11 +297,11 @@ impl Engine {
             run: Mutex::new(None),
         });
         let weak = Arc::downgrade(&core);
-        core.bodies.on_revoked(Box::new(move || {
+        core.bodies.on_signed_out(Box::new(move |reason| {
             let core = weak.clone();
             async move {
                 if let Some(core) = core.upgrade() {
-                    core.revoked().await;
+                    core.signed_out_by_download(reason).await;
                 }
             }
             .boxed()
@@ -580,7 +587,8 @@ struct Core {
     live_woken: Notify,
     /// What the next pass syncs.
     wanted: Mutex<Wanted>,
-    /// Signed out, and the data directory is gone.
+    /// Signed out, and the data directory is gone, or left for the next
+    /// sign-in.
     signed_out: AtomicBool,
     /// Signed out on the server, but the data directory wouldn't delete:
     /// the reason `signed_out` will give once it does.
@@ -643,10 +651,10 @@ impl Core {
                 previous.await;
             }
             let sync = async {
-                let revoked = Arc::clone(&core).run_loop(Arc::clone(&looping)).await;
+                let ended = Arc::clone(&core).run_loop(Arc::clone(&looping)).await;
                 // The live connection ends with the loop, however it ends.
                 looping.set();
-                revoked
+                ended
             };
             let live = Live {
                 session: Arc::clone(&core.session),
@@ -660,11 +668,11 @@ impl Core {
                 first_try: &looping.first_try,
             };
             let saving = core.session.keep_saving(&looping.saving);
-            let (revoked, (), ()) = tokio::join!(sync, live.run(), saving);
+            let (ended, (), ()) = tokio::join!(sync, live.run(), saving);
             // Only now, with the live connection closed, does nothing else
             // hold the store.
-            if revoked {
-                core.sign_out_revoked();
+            if let Some(reason) = ended {
+                core.signed_out_by_server(reason);
             } else {
                 // Nothing can refresh now, so this is the last pair: an app
                 // stopping for the background may be killed before it runs
@@ -711,15 +719,16 @@ impl Core {
         self.wake.notify_one();
     }
 
-    /// Runs passes until the run stops. Returns whether the Device was
-    /// revoked; the caller signs out once the live connection has closed.
-    async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) -> bool {
+    /// Runs passes until the run stops. Returns why the server ended the
+    /// sign-in, if it did; the caller signs out once the live connection has
+    /// closed.
+    async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) -> Option<SignedOutReason> {
         lock(&self.wanted).me = true;
         // The live connection's first open asks for `/v1/me` too, so a
         // start fetches it once. Without a live connection, or with a slow
         // one, the loop goes ahead.
         tokio::select! {
-            () = stop.notify.notified() => return false,
+            () = stop.notify.notified() => return None,
             () = stop.first_try.notified() => {}
             () = tokio::time::sleep(FIRST_TRY_WAIT) => {}
         }
@@ -742,12 +751,16 @@ impl Core {
                 }
                 continue;
             }
-            let outcome = if work.revoked {
-                Err(Failure::Revoked)
-            } else {
-                self.observer.status(SyncStatus::Syncing);
-                self.pass(&stop, work).await
-            };
+            if work.signed_out.is_some() {
+                return work.signed_out;
+            }
+            self.observer.status(SyncStatus::Syncing);
+            let outcome = self.pass(&stop, work).await;
+            if let Err(failure) = &outcome
+                && let Some(reason) = failure.signs_out()
+            {
+                return Some(reason);
+            }
             let wait = match outcome {
                 Ok(()) => {
                     attempt = 0;
@@ -755,9 +768,6 @@ impl Core {
                     None
                 }
                 Err(Failure::Stopped) => break,
-                Err(Failure::Revoked) => {
-                    return true;
-                }
                 Err(Failure::UpgradeRequired) => {
                     tracing::warn!("app version no longer supported");
                     self.observer.status(SyncStatus::UpgradeRequired);
@@ -824,7 +834,7 @@ impl Core {
             }
         }
         self.bodies.stop_prefetch();
-        false
+        None
     }
 
     /// `/v1/me` if wanted, then the Mailboxes wanted, at once. What fails
@@ -895,10 +905,16 @@ impl Core {
     /// Fetches `/v1/me`, keeps each Mailbox it lists, and removes any it
     /// doesn't. Returns the Mailboxes the store is behind on: a server
     /// version or history other than the synced one, or no synced version, as
-    /// a new Mailbox has.
+    /// a new Mailbox has. An answer for someone other than the store's User
+    /// writes nothing, and ends the sign-in.
     async fn sync_me(&self, cx: &Context) -> Result<Vec<Uuid>, Failure> {
         let me = cx.session.me().await?;
-        let stored = mailbox::read(&cx.store, |s| s.mailboxes()).await?;
+        let (last, stored) =
+            mailbox::read(&cx.store, |s| Ok((s.last_me()?, s.mailboxes()?))).await?;
+        if last.is_some_and(|last| last.user_id != me.user.id) {
+            tracing::error!("the store is another User's; signing out and keeping it");
+            return Err(Failure::SignInAgain);
+        }
         let gone: Vec<Uuid> = stored
             .iter()
             .map(|m| m.id)
@@ -912,11 +928,12 @@ impl Core {
                 label_id: l.id,
             }));
         }
-        let history = me.history;
+        let (user_id, history) = (me.user.id, me.history);
         let listed = me.mailboxes;
         let versions: Vec<(Uuid, i64)> = listed.iter().map(|m| (m.id, m.version)).collect();
         let removing = gone.clone();
         mailbox::write(&cx.store, move |w| {
+            w.set_last_me(LastMe { user_id, history })?;
             for summary in &listed {
                 w.put_mailbox(summary)?;
             }
@@ -949,25 +966,30 @@ impl Core {
         .await
     }
 
-    /// A download found the Device revoked: stops the loop, then signs out
-    /// as the loop does.
-    async fn revoked(&self) {
+    /// A download found the server ended the sign-in: stops the loop, then
+    /// signs out as the loop does.
+    async fn signed_out_by_download(&self, reason: SignedOutReason) {
         if self.dropped.load(Ordering::SeqCst) || self.signed_out.load(Ordering::SeqCst) {
             return;
         }
         self.stop().await;
-        self.sign_out_revoked();
+        self.signed_out_by_server(reason);
     }
 
-    /// Signs out after a `device-revoked`. If the data directory won't
-    /// delete, the status says `Failing`, and `sign_out()` tries again.
-    fn sign_out_revoked(&self) {
-        // During `sign_out()`, the revoke is the sign-out's own.
-        let reason = if self.signing_out.load(Ordering::SeqCst) {
-            SignedOutReason::SignedOut
-        } else {
-            tracing::warn!("device revoked; signing out");
-            SignedOutReason::DeviceRevoked
+    /// Signs out after a `device-revoked` or `sign-in-again`. If the data
+    /// directory won't delete, the status says `Failing`, and `sign_out()`
+    /// tries again.
+    fn signed_out_by_server(&self, reason: SignedOutReason) {
+        // During `sign_out()`, the refusal is the sign-out's own.
+        let signing_out = self.signing_out.load(Ordering::SeqCst);
+        let reason = match reason {
+            // The person asked for the store to go: `sign_out()` sees to it.
+            SignedOutReason::SignInAgain if signing_out => return,
+            _ if signing_out => SignedOutReason::SignedOut,
+            reason => {
+                tracing::warn!(?reason, "the server ended the sign-in; signing out");
+                reason
+            }
         };
         if let Err(error) = self.finish_sign_out(reason) {
             self.observer.status(SyncStatus::Failing {
@@ -976,11 +998,15 @@ impl Core {
         }
     }
 
-    /// Deletes the data directory, then tells the app, once. If the
-    /// directory won't delete, it fails and keeps the reason, so a later
-    /// `sign_out()` can try again. The loop is stopped by the caller, or is
-    /// the caller. A dropped engine's loop does nothing here: a new engine
-    /// may now use the directory.
+    /// Closes the store, deletes the data directory, unless the person is to
+    /// sign in again, then tells the app, once. If the directory won't
+    /// delete, it fails and keeps the reason, so a later `sign_out()` can try
+    /// again. The loop is stopped by the caller, or is the caller.
+    ///
+    /// From here on the engine neither deletes nor writes anything, nor saves
+    /// a token pair, even if the app still holds it: a new engine may use the
+    /// directory as soon as the app hears. A dropped engine's loop does
+    /// nothing here, for the same reason.
     fn finish_sign_out(&self, reason: SignedOutReason) -> Result<(), EngineError> {
         let _finishing = lock(&self.finishing);
         if self.dropped.load(Ordering::SeqCst) || self.signed_out.load(Ordering::SeqCst) {
@@ -991,23 +1017,30 @@ impl Core {
         if let Some(run) = lock(&self.run).as_ref() {
             run.stop.set();
         }
+        self.session.stop_saving();
         // The store closes before its files go.
         drop(lock(&self.store).take());
-        match std::fs::remove_dir_all(&self.data_dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                tracing::error!(error = ?e.kind(), "couldn't delete the data directory");
-                return Err(EngineError::bug(format!(
-                    "couldn't delete the data directory ({:?})",
-                    e.kind()
-                )));
-            }
-            _ => {}
+        if reason != SignedOutReason::SignInAgain {
+            self.delete_data_dir()?;
         }
         if !self.signed_out.swap(true, Ordering::SeqCst) {
             lock(&self.cleanup).take();
             self.observer.signed_out(reason);
         }
         Ok(())
+    }
+
+    fn delete_data_dir(&self) -> Result<(), EngineError> {
+        match std::fs::remove_dir_all(&self.data_dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::error!(error = ?e.kind(), "couldn't delete the data directory");
+                Err(EngineError::bug(format!(
+                    "couldn't delete the data directory ({:?})",
+                    e.kind()
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1019,8 +1052,8 @@ impl live::Loop for Core {
                 ..Wanted::default()
             },
             Wake::Mailbox(mailbox_id) => Wanted::mailbox(mailbox_id),
-            Wake::Revoked => Wanted {
-                revoked: true,
+            Wake::SignedOut(reason) => Wanted {
+                signed_out: Some(reason),
                 ..Wanted::default()
             },
         });
@@ -1045,8 +1078,8 @@ struct Wanted {
     all: bool,
     /// Sync these Mailboxes, which Nudges said are behind.
     mailboxes: BTreeSet<Uuid>,
-    /// The live connection heard the Device is revoked: sign out.
-    revoked: bool,
+    /// The live connection heard the server ended the sign-in: sign out.
+    signed_out: Option<SignedOutReason>,
 }
 
 impl Wanted {
@@ -1065,14 +1098,14 @@ impl Wanted {
     }
 
     fn is_empty(&self) -> bool {
-        !self.me && !self.all && self.mailboxes.is_empty() && !self.revoked
+        !self.me && !self.all && self.mailboxes.is_empty() && self.signed_out.is_none()
     }
 
     fn merge(&mut self, other: Wanted) {
         self.me |= other.me;
         self.all |= other.all;
         self.mailboxes.extend(other.mailboxes);
-        self.revoked |= other.revoked;
+        self.signed_out = self.signed_out.or(other.signed_out);
     }
 }
 
@@ -1080,7 +1113,7 @@ impl Wanted {
 /// one worth waiting for, then a bug.
 fn rank(failure: &Failure) -> u8 {
     match failure {
-        Failure::Revoked => 6,
+        Failure::Revoked | Failure::SignInAgain => 6,
         Failure::Stopped => 5,
         Failure::UpgradeRequired => 4,
         Failure::Offline(_) | Failure::Busy { .. } => 3,
@@ -1113,6 +1146,7 @@ fn describe(failure: &Failure) -> String {
         Failure::Unauthorized => "unauthorized".into(),
         Failure::SignInFailed => "sign-in-failed".into(),
         Failure::Revoked => "device-revoked".into(),
+        Failure::SignInAgain => "sign-in-again".into(),
         Failure::NotFound => "not-found".into(),
         Failure::ChangesExpired => "changes-expired".into(),
         Failure::UpgradeRequired => "upgrade-required".into(),

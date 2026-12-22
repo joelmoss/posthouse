@@ -40,7 +40,8 @@ func aSession(
     engines: FakeEngines,
     reports: Reports = Reports(),
     dataDirectory: URL = URL(fileURLWithPath: "/nonexistent/Engine"),
-    wakes: NotificationCenter = NotificationCenter()
+    wakes: NotificationCenter = NotificationCenter(),
+    auth: FakeAuth = FakeAuth()
 ) -> Session {
     Session(
         settings: Session.Settings(
@@ -51,6 +52,7 @@ func aSession(
         keychain: keychain,
         report: reports.report,
         wakes: wakes,
+        makeAuth: { _, _ in auth },
         open: engines.open
     )
 }

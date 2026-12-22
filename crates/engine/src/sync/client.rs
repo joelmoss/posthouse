@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::transport::{LiveAnswer, LiveSocket, Method, Request, Response, Streamed, Transport};
-use crate::engine::{LONGEST_RETRY, TokenStore};
+use crate::engine::{LONGEST_RETRY, SignedOutReason, TokenStore};
 
 /// How long before its access token expires a pair is refreshed.
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
@@ -76,6 +76,10 @@ pub(crate) enum Failure {
     SignInFailed,
     /// `401 device-revoked`.
     Revoked,
+    /// `401 sign-in-again`: the server was restored, and no longer knows the
+    /// refresh token. Or the pair belongs to someone other than the store's
+    /// User. Either way the store is kept.
+    SignInAgain,
     /// `404 not-found`.
     NotFound,
     /// `410 changes-expired`.
@@ -93,6 +97,15 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
+    /// Why this ends the sign-in, if it does.
+    pub(crate) fn signs_out(&self) -> Option<SignedOutReason> {
+        match self {
+            Failure::Revoked => Some(SignedOutReason::DeviceRevoked),
+            Failure::SignInAgain => Some(SignedOutReason::SignInAgain),
+            _ => None,
+        }
+    }
+
     /// The failure an answer of this status and problem is.
     fn from_response(response: &Response) -> Failure {
         let problem: Option<Problem> = serde_json::from_slice(&response.body).ok();
@@ -105,6 +118,7 @@ impl Failure {
             .map(|seconds| Duration::from_secs(seconds).min(LONGEST_RETRY));
         match (response.status, name) {
             (401, Some("device-revoked")) => Failure::Revoked,
+            (401, Some("sign-in-again")) => Failure::SignInAgain,
             (401, Some("sign-in-failed")) => Failure::SignInFailed,
             (401, _) => Failure::Unauthorized,
             (404, _) => Failure::NotFound,
@@ -120,7 +134,8 @@ impl Failure {
     }
 }
 
-/// The calls that need no token: sign-in and refresh.
+/// The calls outside a [`Session`]: sign-in, refresh, and what a new sign-in
+/// does with its access token before there is an engine.
 pub(crate) struct Api {
     transport: Arc<dyn Transport>,
     app: String,
@@ -230,8 +245,18 @@ impl Api {
         }
     }
 
-    async fn refresh(&self, refresh_token: String) -> Result<TokenPair, Failure> {
-        let mut request = self.post("/v1/auth/refresh", &Refresh { refresh_token })?;
+    pub(crate) async fn me(&self, access_token: &str) -> Result<Me, Failure> {
+        let request = self.request(Method::Get, "/v1/me".into());
+        read(&self.send(signed(request, access_token)).await?)
+    }
+
+    pub(crate) async fn sign_out(&self, access_token: &str) -> Result<(), Failure> {
+        let request = self.request(Method::Post, "/v1/auth/sign-out".into());
+        self.send(signed(request, access_token)).await.map(|_| ())
+    }
+
+    async fn refresh(&self, body: &Refresh) -> Result<TokenPair, Failure> {
+        let mut request = self.post("/v1/auth/refresh", body)?;
         request.timeout = Some(REFRESH_TIMEOUT);
         read(&self.send(request).await?)
     }
@@ -289,6 +314,9 @@ impl Current {
 pub(crate) struct Session {
     api: Api,
     current: Mutex<Current>,
+    /// The history in the last `/v1/me`, which a refresh names, so a server
+    /// that was restored can tell a token it lost from one it revoked.
+    history: Mutex<Option<Uuid>>,
     /// Held while a refresh is on its way, so there is only ever one. It
     /// keeps the last refresh's outcome for those who waited on it.
     refreshing: tokio::sync::Mutex<Result<(), Failure>>,
@@ -304,10 +332,17 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(api: Api, pair: TokenPair, token_store: Arc<dyn TokenStore>) -> Session {
+    /// `history` is the one in the last `/v1/me` the store saw.
+    pub(crate) fn new(
+        api: Api,
+        pair: TokenPair,
+        history: Option<Uuid>,
+        token_store: Arc<dyn TokenStore>,
+    ) -> Session {
         Session {
             api,
             current: Mutex::new(Current::new(pair)),
+            history: Mutex::new(history),
             refreshing: tokio::sync::Mutex::new(Ok(())),
             refreshes: AtomicU64::new(0),
             token_store,
@@ -348,17 +383,22 @@ impl Session {
             }
             current.pair.refresh_token.clone()
         };
+        let refresh = Refresh {
+            refresh_token,
+            history: *self.history.lock().unwrap_or_else(|e| e.into_inner()),
+        };
         // With no answer, the server may have used the token anyway, so the
         // same token goes again at once, inside the server's grace, rather
         // than after the loop's backoff.
-        let answer = match self.api.refresh(refresh_token.clone()).await {
-            Err(Failure::Offline(_)) => self.api.refresh(refresh_token).await,
+        let answer = match self.api.refresh(&refresh).await {
+            Err(Failure::Offline(_)) => self.api.refresh(&refresh).await,
             answer => answer,
         };
         let pair = match answer {
             Ok(pair) => pair,
-            // The server answers `unauthorized` only for an access token.
-            Err(Failure::Unauthorized) => return Err(Failure::Revoked),
+            // A `401` that doesn't say why, which the server never sends for
+            // a refresh. Only `device-revoked` may cost the store.
+            Err(Failure::Unauthorized) => return Err(Failure::SignInAgain),
             Err(failure) => return Err(failure),
         };
         tracing::info!(device_id = %pair.device_id, "refreshed the token pair");
@@ -411,6 +451,13 @@ impl Session {
     pub(crate) fn retry_save(&self) {
         let saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         self.save_unsaved(&saving);
+    }
+
+    /// Offers the pair to the `TokenStore` no more, once a save on its way
+    /// has ended: the app is about to delete it, and may then keep another's.
+    pub(crate) fn stop_saving(&self) {
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        self.current.lock().unwrap_or_else(|e| e.into_inner()).saved = true;
     }
 
     /// Before a request: tries again to save an unsaved pair, unless a save
@@ -499,7 +546,9 @@ impl Session {
     }
 
     pub(crate) async fn me(&self) -> Result<Me, Failure> {
-        self.get("/v1/me".into(), Vec::new()).await
+        let me: Me = self.get("/v1/me".into(), Vec::new()).await?;
+        *self.history.lock().unwrap_or_else(|e| e.into_inner()) = Some(me.history);
+        Ok(me)
     }
 
     pub(crate) async fn labels(&self, mailbox_id: Uuid) -> Result<Labels, Failure> {

@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0001_store.sql"),
     include_str!("store/migrations/0002_bodies.sql"),
     include_str!("store/migrations/0003_history.sql"),
+    include_str!("store/migrations/0004_last_me.sql"),
 ];
 
 /// How many read-only connections the pool keeps.
@@ -71,6 +72,15 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct View {
     pub mailbox_id: Uuid,
     pub label_id: Uuid,
+}
+
+/// What the last `/v1/me` said of the Device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastMe {
+    /// The User the store belongs to.
+    pub user_id: Uuid,
+    /// The history the server was in.
+    pub history: Uuid,
 }
 
 /// A Thread as a View lists it. Everything but `sorted_at` describes the
@@ -550,6 +560,7 @@ mod tests {
             assert_eq!(store.thread(MAILBOX, THREAD).unwrap(), [message()]);
             assert_eq!(store.synced_version(MAILBOX).unwrap(), Some(7));
             assert_eq!(store.synced_history(MAILBOX).unwrap(), None);
+            assert_eq!(store.last_me().unwrap(), None);
         }
     }
 }

@@ -227,6 +227,21 @@ impl FakeServer {
         self.state().history = Uuid::now_v7();
     }
 
+    /// `restore`, from a backup made before the Device's tokens were issued.
+    pub fn restore_without_tokens(&self) {
+        self.restore();
+        self.revoke();
+    }
+
+    /// Everyone who signs in from now on is this User.
+    pub fn set_user(&self, user: Uuid) {
+        self.state().user = user;
+    }
+
+    pub fn user(&self) -> Uuid {
+        self.state().user
+    }
+
     pub fn history(&self) -> Uuid {
         self.state().history
     }
@@ -835,7 +850,13 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
         (Method::Post, "/v1/auth/refresh") => {
             let refresh: Refresh = serde_json::from_slice(body).unwrap();
             if state.refresh.as_deref() != Some(refresh.refresh_token.as_str()) {
-                return problem(401, "device-revoked", None);
+                let restored = refresh.history.is_some_and(|h| h != state.history);
+                let name = if restored {
+                    "sign-in-again"
+                } else {
+                    "device-revoked"
+                };
+                return problem(401, name, None);
             }
             return json(&issue(state));
         }

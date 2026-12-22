@@ -54,6 +54,7 @@ store.write(move |w| {
 
 | Table | What |
 | --- | --- |
+| `last_me` | What the last `/v1/me` said: the User the store belongs to, and the server's History. Empty until the first one, and in an older store until its next one |
 | `mailboxes` | Each Mailbox from `/v1/me`, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
 | `labels` | Each Label, as the protocol sends it |
 | `messages` | Each Message, with every field in section 6 of the sync spec |
@@ -151,6 +152,16 @@ The sync client keeps the store up to date with the server, as the
   now without one.
 - `Auth` keeps the challenge until the server accepts or refuses it, so a
   `passkey_finish` that got no answer can be tried again.
+- `kept_store(data_dir, tokens)` says whether the new sign-in may open the store
+  an earlier one left there. The app calls it before it keeps the tokens or
+  opens an engine. With a store there, it fetches `/v1/me` and compares the
+  User with the store's. It returns `Usable`, or `SomeoneElses { addresses }`
+  with the primary addresses of the store's Mailboxes. With no store, it sends
+  nothing. A store from before `last_me` is the User's if `/v1/me` lists one of
+  its Mailboxes. One that can't be read is `Usable`, since `Engine::open` then
+  says what is wrong.
+- `sign_out(tokens)` signs out a Device that never opened an engine, such as
+  when the person decides to keep someone else's store.
 
 ### Opening the engine
 
@@ -214,6 +225,9 @@ tests use.
   read, the Device's clock is taken to be wrong, and the token gets an hour
   from its arrival.
   A token that really has expired gets a `401`, and the engine refreshes.
+- **Each refresh names the History** in the last `/v1/me`, which the store
+  keeps. A restored server then knows that it lost the token, and answers
+  `sign-in-again` rather than `device-revoked`.
 - A refresh that gets no answer leaves the pair as it was, so the next try
   sends the same refresh token, as the spec's retry rule expects.
 - **A refresh times out after 15 seconds, not the usual 60, and with no
@@ -255,6 +269,9 @@ tests use.
 
 ### Mailboxes
 
+- **Whose store it is.** Each `/v1/me` records its User and History. If the User
+  isn't the store's, the engine writes nothing and signs out with
+  `SignInAgain`, keeping the store.
 - **`/v1/me`** runs at start, each time the live connection opens, on a
   `me` Nudge, on `refresh_mailboxes()`, and after a `404 not-found` for a
   Mailbox. Each Mailbox listed is kept. One gone from
@@ -287,7 +304,8 @@ The engine acts on each problem's `type`:
 | No answer, `5xx` | Waits, doubling from 1 second to 5 minutes; status `Offline` |
 | `429`, `503` | Waits for `Retry-After`, or as above; status `Offline` |
 | `401 unauthorized` | Refreshes and retries once |
-| `401 device-revoked` | Signs out, as below |
+| `401 device-revoked` | Signs out and deletes the data directory, as below |
+| `401 sign-in-again`, or a refresh refused with no reason | Signs out and keeps the data directory, as below |
 | `404 not-found` | Fetches `/v1/me`, and waits as above |
 | `410 changes-expired` | Runs a Resync, at most twice in a row |
 | `426` | Status `UpgradeRequired`; waits until woken |
@@ -335,6 +353,14 @@ and calls `signed_out`. The app deletes the tokens.
   app stops waiting on `sign_out()`, the sign-out still finishes: the data
   directory goes and `signed_out` is called, or with no answer the loop
   starts again.
+- **On `sign-in-again`** the server was restored from a backup, and the store may
+  hold work that exists nowhere else. The engine stops, closes the store and
+  calls `signed_out(SignInAgain)`, and deletes nothing. From then on it never
+  touches the directory and saves no token pair, even if the app still holds
+  it, since the next sign-in may open a new engine there. `start()` does
+  nothing, and `sign_out()` fails with `SignedOut`.
+- If the person has already asked to sign out, a `sign-in-again` still deletes
+  the data directory.
 - Sign-out deletes the store's files even while the app holds a store
   handle, so the app must drop its handles on `signed_out`.
 
@@ -387,9 +413,9 @@ device by content hash. The code is `crates/engine/src/bodies.rs` and
   fails with `NotFound` when the raw message isn't cached. `body()` fails
   with `Offline` when it isn't cached and the server can't be reached. A
   cached body needs no network.
-- A download that gets `device-revoked` signs out as the loop does, even
-  while the loop is stopped or idle: the data directory goes and
-  `signed_out` is called. The call fails with `SignedOut`.
+- A download that gets `device-revoked` or `sign-in-again` signs out as the
+  loop does, even while the loop is stopped or idle, and `signed_out` is
+  called. The call fails with `SignedOut`.
 - A Message ID names one Message. The store keys Messages by Mailbox and
   ID, so if two Mailboxes held the same ID, the first by Mailbox ID is used.
 
@@ -485,10 +511,10 @@ Nudges wake the loop. The code is in `crates/engine/src/sync/live.rs`.
 - **A Nudge the engine can't read** is logged and ignored, since a later
   server may send new kinds.
 - **Close `4001`**, or a `401` before the socket opens, refreshes the token
-  through the one shared refresh, then reconnects at once. A `4001` on a
-  socket that hasn't proved itself (below) backs off instead, as for other
-  closes. If the Device was revoked, the refresh fails, and the loop signs
-  out once the live connection has closed, with no further request.
+  through the one shared refresh, then reconnects at once. A `4001` on a socket
+  that hasn't proved itself (below) backs off instead, as for other closes. If
+  the Device was revoked, or must sign in again, the refresh fails, and the
+  loop signs out once the live connection has closed, with no further request.
 - **Close `1000`, `1001` or `1012`, or a lost connection**, reconnects after
   the backoff in [Errors and backoff](#errors-and-backoff): 1 second, then
   doubling up to 5 minutes while tries fail. A `429` or `503` waits for its
@@ -690,8 +716,9 @@ Device ID, never a token.
 
 1. **Sign in.** Make an `Auth` with the server's URL and the app's version.
    Call `passkeyBegin()`, show the passkey sheet, then `passkeyFinish`, or
-   call `signInPassword` with the Sign-in address. Keep the token pair
-   with `TokenKeychain.save`.
+   call `signInPassword` with the Sign-in address. Ask `keptStore` whose
+   store is there, and if it is someone else's, ask the person before
+   deleting it. Then keep the token pair with `TokenKeychain.save`.
 2. **Open.** Call `Engine.open` with a data directory, the server's URL, the
    app's version and the token pair. It sends nothing yet.
 3. **Start.** Call `start()`. The engine syncs, and keeps the live
@@ -705,7 +732,8 @@ Device ID, never a token.
 5. **Read.** Call `rowCount` and `rows` for the visible part of a View,
    `thread` for a Thread's Messages, and `body` and `part` for the reader.
 6. **Sign out.** Call `signOut()`. The engine deletes its data and the
-   stream hears `signedOut`.
+   stream hears `signedOut`. After `signedOut(.signInAgain)` the data is still
+   there, so don't delete it.
 
 ```swift
 let auth = try Auth(serverUrl: url, app: app)
@@ -733,7 +761,12 @@ reading:
 
 - **Launch.** `restore()` reads the pair and opens and starts the engine,
   or leaves the app signed out.
-- **Sign-in.** `signIn(with:)` keeps the new pair, then opens the engine.
+- **Sign-in.** `signIn(with:)` asks `keptStore`, keeps the new pair, then opens
+  the engine. If another User's store is there, it sets `otherMail` and waits,
+  with the pair in memory only. `SignInView` then asks, naming the addresses.
+  `deleteOtherMailAndSignIn()` deletes that store and goes on.
+  `cancelSignIn()` keeps it, and signs the new Device out on the server. If
+  the server can't be reached to say whose the store is, the sign-in fails.
 - **Open.** A store from a newer version is kept, with the token pair, and
   `state` is `needsUpdate`. `NeedsUpdateView` then says to update, and offers
   only to quit: there is no engine to sign out of. Any other store that won't
@@ -742,11 +775,12 @@ reading:
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
 - **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`
-  it deletes the pair and returns to sign-in.
-- **What it shows.** `state` is signed in, needing an update, or signed
-  out, with one line when the Device was revoked, the Keychain failed or the store couldn't
-  open. `status` starts at `syncing` until the engine reports. The app
-  reads through `engine`.
+  it deletes the pair and returns to sign-in. After `signInAgain` the store
+  stays, and sign-in says that the mail hasn't been deleted.
+- **What it shows.** `state` is signed in, needing an update, or signed out,
+  with one line when the Device was revoked or must sign in again, the Keychain
+  failed or the store couldn't open. `status` starts at `syncing` until the
+  engine reports. The app reads through `engine`.
 - **One sign-in per server.** The Keychain item and the engine's folder,
   `Application Support/Engine/<host>`, are named after the server's host,
   so a Debug build on the local server never shares a sign-in or mail

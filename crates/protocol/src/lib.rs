@@ -264,6 +264,9 @@ impl std::fmt::Debug for PasswordSignIn {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refresh {
     pub refresh_token: String,
+    /// The history in the Device's last `/v1/me`, or `None` if it has had
+    /// none. An app from before M2 leaves it out.
+    pub history: Option<Uuid>,
 }
 
 impl std::fmt::Debug for Refresh {

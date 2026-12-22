@@ -38,14 +38,14 @@ import PosthouseTestSupport
 }
 
 @MainActor
-@Test func signingInKeepsThePairBeforeOpeningTheEngine() throws {
+@Test func signingInKeepsThePairBeforeOpeningTheEngine() async throws {
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     let engines = FakeEngines()
     var savedWhenOpened: TokenPair?
     engines.onOpen = { savedWhenOpened = try? keychain.read() }
     let session = aSession(keychain: keychain, engines: engines)
 
-    try session.signIn(with: aPair())
+    try await session.signIn(with: aPair())
 
     #expect(savedWhenOpened == aPair())
     #expect(engines.opened?.engine.started == true)
@@ -53,13 +53,13 @@ import PosthouseTestSupport
 }
 
 @MainActor
-@Test func aRefreshedPairIsKeptAndAFailedSaveIsReportedAsAnError() throws {
+@Test func aRefreshedPairIsKeptAndAFailedSaveIsReportedAsAnError() async throws {
     let items = FakeSecItems()
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: items)
     let engines = FakeEngines()
     let reports = Reports()
     let session = aSession(keychain: keychain, engines: engines, reports: reports)
-    try session.signIn(with: aPair(refresh: "secret-refresh-1"))
+    try await session.signIn(with: aPair(refresh: "secret-refresh-1"))
     let saveTokens = try #require(engines.opened?.saveTokens)
 
     try saveTokens(aPair(refresh: "secret-refresh-2"))
@@ -79,7 +79,7 @@ import PosthouseTestSupport
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     let engines = FakeEngines()
     let session = aSession(keychain: keychain, engines: engines)
-    try session.signIn(with: aPair())
+    try await session.signIn(with: aPair())
     let events = try #require(engines.opened?.events)
 
     events.yield(.status(.syncing))
@@ -98,7 +98,7 @@ import PosthouseTestSupport
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     let engines = FakeEngines()
     let session = aSession(keychain: keychain, engines: engines)
-    try session.signIn(with: aPair())
+    try await session.signIn(with: aPair())
     let engine = try #require(engines.opened?.engine)
     engine.signOutError = .Offline
 
@@ -110,7 +110,7 @@ import PosthouseTestSupport
 }
 
 @MainActor
-@Test func aStoreThatWontOpenIsDeletedAndOpenedAfresh() throws {
+@Test func aStoreThatWontOpenIsDeletedAndOpenedAfresh() async throws {
     let dataDirectory = FileManager.default.temporaryDirectory
         .appending(path: "posthouse-session-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
@@ -124,12 +124,144 @@ import PosthouseTestSupport
     let session = aSession(
         keychain: keychain, engines: engines, reports: reports, dataDirectory: dataDirectory)
 
-    try session.signIn(with: aPair())
+    try await session.signIn(with: aPair())
 
     #expect(session.state == .signedIn)
     #expect(!FileManager.default.fileExists(atPath: leftover.path))
     #expect(reports.entries.count == 1)
 }
+
+// MARK: - Mail an earlier sign-in kept
+
+/// The server was restored from a backup and no longer knows the tokens.
+@MainActor
+@Test func beingToldToSignInAgainDeletesTheTokensAndKeepsTheMail() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let session = aSession(keychain: keychain, engines: engines, dataDirectory: dataDirectory)
+    try await session.signIn(with: aPair())
+
+    try #require(engines.opened?.events).yield(.signedOut(.signInAgain))
+    await waitUntil { session.state != .signedIn }
+
+    #expect(session.state == .signedOut(.signInAgain))
+    #expect(session.engine == nil)
+    #expect(try keychain.read() == nil)
+    #expect(FileManager.default.fileExists(atPath: store.path))
+}
+
+/// Before the answer the pair isn't in the Keychain either: a launch would
+/// open the other User's mail with it.
+@MainActor
+@Test func signingInAsSomeoneElseAsksBeforeDeletingTheirMail() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let auth = FakeAuth()
+    auth.kept = .success(.someoneElses(addresses: ["ada@example.org"]))
+    let session = aSession(
+        keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
+
+    try await session.signIn(with: aPair())
+
+    #expect(session.otherMail == OtherMail(addresses: ["ada@example.org"]))
+    #expect(session.otherMail?.text.contains("ada@example.org") == true)
+    #expect(session.state == .signedOut(nil))
+    #expect(engines.opened == nil)
+    #expect(try keychain.read() == nil)
+    #expect(FileManager.default.fileExists(atPath: store.path))
+    #expect(auth.signedOut.isEmpty)
+
+    var storeWhenOpened = true
+    engines.onOpen = { storeWhenOpened = FileManager.default.fileExists(atPath: store.path) }
+    try session.deleteOtherMailAndSignIn()
+
+    #expect(session.otherMail == nil)
+    #expect(session.state == .signedIn)
+    #expect(!storeWhenOpened)
+    #expect(engines.opened?.tokens == aPair())
+    #expect(try keychain.read() == aPair())
+}
+
+@MainActor
+@Test func cancellingKeepsTheOtherUsersMailAndSignsTheNewDeviceOut() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let auth = FakeAuth()
+    auth.kept = .success(.someoneElses(addresses: []))
+    let session = aSession(
+        keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
+    try await session.signIn(with: aPair())
+
+    session.cancelSignIn()
+    await waitUntil { !auth.signedOut.isEmpty }
+
+    #expect(auth.signedOut == [aPair()])
+    #expect(session.otherMail == nil)
+    #expect(session.state == .signedOut(nil))
+    #expect(engines.opened == nil)
+    #expect(try keychain.read() == nil)
+    #expect(FileManager.default.fileExists(atPath: store.path))
+    // A second answer to the same question does nothing.
+    try session.deleteOtherMailAndSignIn()
+    #expect(FileManager.default.fileExists(atPath: store.path))
+}
+
+/// Offline, nobody can say whose the kept mail is, so it stays shut.
+@MainActor
+@Test func aSignInThatCantCheckWhoseMailIsKeptFails() async throws {
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let auth = FakeAuth()
+    auth.kept = .failure(.Offline)
+    let session = aSession(keychain: keychain, engines: engines, auth: auth)
+
+    await #expect(throws: EngineError.Offline) { try await session.signIn(with: aPair()) }
+
+    #expect(engines.opened == nil)
+    #expect(try keychain.read() == nil)
+}
+
+@MainActor
+@Test func signingInWhereANewerVersionLeftMailAsksForAnUpdate() async throws {
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let auth = FakeAuth()
+    auth.kept = .failure(.StoreTooNew)
+    let session = aSession(keychain: keychain, engines: engines, auth: auth)
+
+    try await session.signIn(with: aPair())
+
+    #expect(session.state == .needsUpdate)
+    #expect(engines.opened == nil)
+    #expect(try keychain.read() == nil)
+}
+
+/// The bridge's side of the check, with no store to ask about.
+@Test func withNoStoreKeptTheRealAuthLetsASignInGoAhead() async throws {
+    let auth = try Auth(
+        serverUrl: "https://posthouse.invalid",
+        app: AppVersion(platform: .mac, version: "0.1.0", build: "1"))
+
+    #expect(try await auth.keptStore(dataDir: "/nonexistent/Engine", tokens: aPair()) == .usable)
+}
+
+/// A data directory with a file where the store is.
+private func aKeptStore() throws -> (dataDirectory: URL, store: URL) {
+    let dataDirectory = FileManager.default.temporaryDirectory
+        .appending(path: "posthouse-session-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+    let store = dataDirectory.appending(path: "store.sqlite")
+    try Data("kept".utf8).write(to: store)
+    return (dataDirectory, store)
+}
+
+// MARK: - A store from a newer version
 
 /// The real engine, on a store marked as a later version's.
 @MainActor
@@ -178,12 +310,12 @@ private func makeStoreFromANewerVersion(in dataDirectory: URL) throws {
 
 #if canImport(AppKit)
 @MainActor
-@Test func whenTheMacWakesTheEngineIsTold() throws {
+@Test func whenTheMacWakesTheEngineIsTold() async throws {
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     let engines = FakeEngines()
     let wakes = NotificationCenter()
     let session = aSession(keychain: keychain, engines: engines, wakes: wakes)
-    try session.signIn(with: aPair())
+    try await session.signIn(with: aPair())
 
     wakes.post(name: NSWorkspace.didWakeNotification, object: nil)
 

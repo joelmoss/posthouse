@@ -42,8 +42,9 @@ pub trait Observer: Send + Sync {
     /// These Views have new rows, or rows that changed or went.
     fn views_changed(&self, views: Vec<MailView>);
     fn status(&self, status: SyncStatus);
-    /// The engine has deleted its data. The app deletes the tokens and
-    /// shows the sign-in screen.
+    /// The sign-in has ended, and the engine has deleted its data, unless
+    /// the reason is `SignInAgain`. The app deletes the tokens and shows the
+    /// sign-in screen.
     fn signed_out(&self, reason: SignedOutReason);
 }
 

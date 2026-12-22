@@ -8,7 +8,7 @@ use posthouse_protocol::{Deleted, DeletedKind, Flag, Label, MailboxSummary, Mess
 use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
-use super::{Error, Result, View, role_name};
+use super::{Error, LastMe, Result, View, role_name};
 
 /// The writes allowed inside one transaction of [`Store::write`].
 ///
@@ -72,6 +72,18 @@ impl<'a> Writes<'a> {
 
     fn touch(&self, mailbox_id: Uuid, thread_id: Uuid) {
         self.touched.borrow_mut().insert((mailbox_id, thread_id));
+    }
+
+    /// Records what `/v1/me` said of the Device.
+    pub fn set_last_me(&self, last: LastMe) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "INSERT INTO last_me (one, user_id, history) VALUES (1, ?1, ?2)
+                 ON CONFLICT (one) DO UPDATE SET
+                   user_id = excluded.user_id, history = excluded.history",
+            )?
+            .execute(params![last.user_id, last.history])?;
+        Ok(())
     }
 
     /// Adds a Mailbox, or updates one already stored. Its synced version is

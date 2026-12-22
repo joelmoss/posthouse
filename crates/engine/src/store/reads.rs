@@ -4,9 +4,26 @@ use posthouse_protocol::{Flag, Label, MailboxSummary, Message};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
-use super::{Result, Row, Store, View, role_from_name};
+use super::{LastMe, Result, Row, Store, View, role_from_name};
 
 impl Store {
+    /// What the last `/v1/me` said, or `None` before the first one, or in a
+    /// store from an older engine until its next one.
+    pub fn last_me(&self) -> Result<Option<LastMe>> {
+        self.readers.read(|conn| {
+            let last = conn
+                .prepare_cached("SELECT user_id, history FROM last_me")?
+                .query_row([], |row| {
+                    Ok(LastMe {
+                        user_id: row.get(0)?,
+                        history: row.get(1)?,
+                    })
+                })
+                .optional()?;
+            Ok(last)
+        })
+    }
+
     /// Every Mailbox in the store.
     pub fn mailboxes(&self) -> Result<Vec<MailboxSummary>> {
         self.readers.read(|conn| {

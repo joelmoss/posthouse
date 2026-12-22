@@ -9,8 +9,9 @@ public enum EngineEvent: Sendable, Equatable {
     /// These Views have new rows, or rows that changed or went.
     case viewsChanged([MailView])
     case status(SyncStatus)
-    /// The engine has deleted its data. Delete the tokens and show the
-    /// sign-in screen.
+    /// The sign-in has ended, and the engine has deleted its data, unless the
+    /// reason is `signInAgain`. Delete the tokens and show the sign-in
+    /// screen.
     case signedOut(SignedOutReason)
 }
 
