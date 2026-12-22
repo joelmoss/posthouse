@@ -152,7 +152,7 @@ answers() { # host, port
 
 # The Domains smoke sends to, one Verified, with the Address hello@ and its
 # Required addresses, and one Unverified, with hello@, and the one it sends
-# from, Sending-ready, with hello@. Each Mailbox has its system Labels. Made
+# from, Sending-ready, with hello@ and marker-from@. Each Mailbox has its system Labels. Made
 # once and kept; Labels are added to a Mailbox made before they were.
 smoke_domains() {
   "${compose[@]}" exec -T postgres psql -q -v ON_ERROR_STOP=1 -U posthouse -d posthouse_dev >/dev/null <<'SQL'
@@ -187,6 +187,12 @@ INSERT INTO labels (mailbox_id, version, name, role)
 SELECT bare.id, bare.version, l.name, l.role FROM bare
 CROSS JOIN (VALUES ('Inbox', 'inbox'), ('Sent', 'sent'), ('Drafts', 'drafts'),
                    ('Junk', 'junk'), ('Trash', 'trash')) AS l(name, role);
+-- The Address smoke sends from, whose name is looked for in the logs.
+INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part)
+SELECT a.workspace_id, a.domain_id, a.mailbox_id, 'marker-from'
+FROM addresses a JOIN domains d ON d.id = a.domain_id
+WHERE d.name = 'smoke-sending.posthouse.test' AND a.is_primary
+ON CONFLICT DO NOTHING;
 -- Its Required addresses, as a Check that verified it would have made.
 SELECT create_required_addresses(id) FROM domains WHERE name = 'smoke.posthouse.test';
 COMMIT;
@@ -281,8 +287,10 @@ await_arrived() { # text, count
 # stand-in for another provider (docs/sending-mail.md). Needs smoke's server.
 smoke_sending() {
   local domain=smoke-sending.posthouse.test subject said reply
-  local from=hello@$domain
-  subject="sent $(uuidgen)"
+  local from=marker-from@$domain run log queue_id tries=0
+  # Each part of the message holds a marker of its own, which no log may.
+  run=$(uuidgen)
+  subject="marker-subject $run"
 
   reply=$("${compose[@]}" exec -T postfix bash -c \
     'exec 3<>/dev/tcp/outbound/2526 && timeout 5 head -n 1 <&3' || true)
@@ -293,9 +301,9 @@ smoke_sending() {
   [ "$("${compose[@]}" exec -T outbound postconf -h inet_protocols)" = ipv4 ] \
     && pass "It sends over IPv4 only" || fail "The outbound Postfix may use IPv6"
 
-  printf '%s\n' "From: Smoke Test <$from>" "To: Ann <ann@example.org>" "Cc: bob@provider.test" \
-    "Bcc: cat@example.net" "Subject: $subject" "Message-ID: <$(uuidgen)@$domain>" \
-    "Date: $(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "" "Sent by bin/dev smoke." > "$tmp/sent.eml"
+  printf '%s\n' "From: marker-name <$from>" "To: Ann <marker-to@example.org>" "Cc: marker-cc@provider.test" \
+    "Bcc: marker-bcc@example.net" "Subject: $subject" "Message-ID: <marker-id.$run@$domain>" \
+    "Date: $(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "" "marker-body" > "$tmp/sent.eml"
   operator pause-sending "$domain" "bin/dev smoke" >/dev/null || fail "Couldn't pause sending"
   said=$(operator send-file "$from" "$tmp/sent.eml") \
     && fail "A Workspace that isn't allowed to could send"
@@ -308,7 +316,7 @@ smoke_sending() {
 
   await_arrived "$subject" 3 || fail "The message file didn't arrive for its three recipients"
   [ "$(sed -n 's/^X-Original-To: //p' "$tmp"/arrived-* | sort | tr '\n' ' ')" \
-    = "ann@example.org bob@provider.test cat@example.net " ] \
+    = "marker-bcc@example.net marker-cc@provider.test marker-to@example.org " ] \
     && pass "A message file reaches everyone in its To, Cc and Bcc" || fail "It went to the wrong recipients"
   grep -qi '^bcc:' "$tmp"/arrived-* && fail "Its Bcc header was sent" || pass "Its Bcc header isn't sent"
   [ "$(grep -h '^Return-Path:' "$tmp"/arrived-* | sort -u)" = "Return-Path: <$from>" ] \
@@ -317,8 +325,31 @@ smoke_sending() {
     && pass "It was greeted with the name both Postfix instances share" || fail "The outbound Postfix gave another name"
   [ "$(grep -l 'using TLSv1' "$tmp"/arrived-* | wc -l | tr -d ' ')" = 3 ] \
     && pass "It went over TLS, which the other server offers" || fail "It went without TLS"
-  grep -qE "$subject|$from|ann@|bob@|cat@" "$tmp/server.log" \
-    && fail "The server logged an address or a subject" || pass "The server logged no address or subject"
+
+  # A recipient the other server refuses, saying the address back.
+  sed -e 's/^To: .*/To: refused-marker@example.org/' -e '/^Cc: /d' -e '/^Bcc: /d' -e "s/ $run/ refused $run/" \
+    -e 's/<marker-id/<marker-id-refused/' "$tmp/sent.eml" > "$tmp/refused.eml"
+  said=$(operator send-file "$from" "$tmp/refused.eml") || fail "Couldn't send a message to be refused: $said"
+  until "${compose[@]}" logs --no-log-prefix outbound > "$tmp/outbound.log" 2>&1 \
+    && [ "$(sed -n 's/.*handed over a Delivery.*queue_id="\([0-9A-Za-z]*\)".*/\1/p' "$tmp/server.log" | wc -l)" -eq 2 ] \
+    && queue_id=$(sed -n 's/.*handed over a Delivery.*queue_id="\([0-9A-Za-z]*\)".*/\1/p' "$tmp/server.log" | tail -n 1) \
+    && grep -q ": $queue_id: .*status=bounced (host .* said: 550 5.1.1" "$tmp/outbound.log"; do
+    [ $tries -lt 20 ] || fail "The outbound Postfix's log doesn't show the refused recipient"
+    tries=$((tries + 1)); sleep 0.5
+  done
+  queue_id=$(sed -n 's/.*handed over a Delivery.*queue_id="\([0-9A-Za-z]*\)".*/\1/p' "$tmp/server.log" | head -n 1)
+  [ "$(grep -c ": $queue_id: to=<.*status=sent (250 2.0.0" "$tmp/outbound.log")" = 3 ] \
+    && pass "Postfix's log says what became of each recipient, by its queue ID" \
+    || fail "The outbound Postfix's log doesn't show the three recipients by queue ID"
+  "${compose[@]}" logs --no-log-prefix stand-in > "$tmp/stand-in.log" 2>&1
+  grep -q 'NOQUEUE: reject: RCPT from .*: 550 5.1.1' "$tmp/stand-in.log" \
+    || fail "The stand-in's log doesn't show the refused recipient"
+  for log in server outbound stand-in; do
+    # Only a count: the lines hold what mustn't be shown.
+    ! grep -qiE "marker|$run" "$tmp/$log.log" \
+      || fail "The $log log holds an address, or part of a message, in $(grep -ciE "marker|$run" "$tmp/$log.log") lines"
+  done
+  pass "No log of theirs, or the server's, holds an address, a subject or content"
 }
 
 smoke() {

@@ -1,0 +1,174 @@
+#!/usr/bin/perl
+# Runs the outbound Postfix, and passes on its log with nothing in it that
+# came from mail: no address, subject, Message-ID or header, and nothing
+# another server said but its codes (docs/sending-mail.md).
+#
+#     log-filter postfix start-fg     run Postfix, and filter all it writes
+#     log-filter < lines              filter standard input, for the tests
+#
+# A line is never edited to take the bad parts out. It is taken apart, and
+# only the parts known to be safe are written: times, queue IDs, server names
+# and IPs, delays, sizes and codes. Text no rule here knows is replaced with
+# "[removed]", so a new kind of line hides too much, never too little.
+#
+# Postfix's output goes only to this process, down a pipe. It must be the main
+# process of its container or service, so if it dies, Postfix is stopped with
+# it and nothing runs unlogged or unfiltered.
+#
+# It uses only perl-base, which every Debian system has.
+
+use strict;
+use warnings;
+use Errno qw(EINTR);
+
+my $ID   = qr/[0-9A-Za-z]{6,20}/;
+my $HOST = qr/[A-Za-z0-9._-]+\[[0-9A-Fa-f.:]+\](?::\d+)?/;
+my $CODE = qr/[2-5]\d\d(?:[ -][245]\.\d{1,3}\.\d{1,3})?/;
+my $DSN  = qr/[245]\.\d{1,3}\.\d{1,3}/;
+# An SMTP step, as Postfix names it, such as "RCPT TO" or "end of DATA".
+my $STEP = qr/[A-Z]{4}(?: (?:FROM|TO))?|end of DATA|CONNECT|UNKNOWN|STARTTLS|END-OF-MESSAGE/;
+# What the system says of a connection.
+my $WHY = join '|', 'Connection refused', 'Connection timed out', 'Connection reset by peer',
+    'Operation timed out', 'Network is unreachable', 'No route to host', 'Broken pipe',
+    'Address already in use', 'No such file or directory', 'Permission denied',
+    'No space left on device';
+
+# The parts of an explanation that are safe, whoever wrote it: Postfix's own
+# words, matched whole, and another server's codes.
+sub explanation {
+    my ($text) = @_;
+    return $text if $text =~ /^(?:queue active|delivered to maildir|canceled)$/;
+    my @kept;
+    push @kept, 'delivery temporarily suspended' if $text =~ s/^delivery temporarily suspended: //;
+    if ($text =~ /^host ($HOST) (said|refused to talk to me): ($CODE)\b/) {
+        push @kept, "host $1 $2: $3";
+        push @kept, "in reply to $1 command" if $text =~ /\(in reply to ($STEP) command\)$/;
+    }
+    elsif ($text =~ /^connect to ($HOST): ($WHY)$/) { push @kept, "connect to $1: $2" }
+    elsif ($text =~ /^(lost connection with|conversation with) ($HOST) (timed out )?while (receiving the initial server greeting|performing the [A-Z]+ handshake|sending (?:message body|end of data -- message may be sent more than once|$STEP))$/) {
+        push @kept, "$1 $2 " . ($3 // '') . "while $4";
+    }
+    elsif ($text =~ /^Host or domain name not found\b.* type=([A-Z]+): (Host not found(?:, try again)?|Host found but no data record of requested type)$/) {
+        push @kept, "Host or domain name not found: type=$1: $2";
+    }
+    elsif ($text =~ /^($CODE)\b/) { push @kept, "$1 [removed]" }
+    else                          { push @kept, '[removed]' }
+    return join '; ', @kept;
+}
+
+# What a process said, after its name and any queue ID.
+sub said {
+    my ($text) = @_;
+    # One recipient's outcome. The fields are read from the first place they
+    # all fit, so another server's reply, at the end, can't pass for them.
+    if ($text =~ /^to=<.*?>, relay=($HOST|none|virtual|local|error|retry|discard)((?:, conn_use=\d+)?, delay=[\d.]+, delays=[\d.\/]+), dsn=($DSN), status=([a-z]+)(?: \((.*)\))?$/) {
+        my $line = "to=<[address]>, relay=$1$2, dsn=$3, status=$4";
+        return defined $5 ? "$line (" . explanation($5) . ')' : $line;
+    }
+    return "from=<[address]>, size=$1, nrcpt=$2 (queue active)"
+        if $text =~ /^from=<.*>, size=(\d+), nrcpt=(\d+) \(queue active\)$/;
+    return "from=<[address]>, status=$1"
+        if $text =~ /^from=<.*>, status=(expired, returned to sender|force-expired, returned to sender|deferred)\b/;
+    return $text if $text =~ /^removed(?: \(canceled\))?$/;
+    return $text if $text =~ /^(?:sender (?:non-delivery|delivery status|delay) notification|postmaster non-delivery notification): $ID$/;
+    return $1 if $text =~ /^(client=$HOST)(?:,.*)?$/;
+    return $text if $text =~ /^connect from $HOST$/;
+    return $text if $text =~ /^disconnect from $HOST(?: [a-z]+=\d+(?:\/\d+)?)*$/;
+    return $text if $text =~ /^(?:lost connection|timeout) after (?:$STEP)(?: \(\d+ bytes\))? from $HOST$/;
+    return $text if $text =~ /^(?:Anonymous|Untrusted|Trusted|Verified) TLS connection established (?:to|from) $HOST: TLSv[\d.]+ with cipher [A-Z0-9_-]+ \(\d+\/\d+ bits\)[\w ()\/-]*$/;
+    return $text if $text =~ /^statistics: max [a-z ]+ [\d\/s]+ for \([a-z0-9]+:[0-9A-Fa-f.:]+\) at [\w :]+$/;
+    return $text if $text =~ /^statistics: max cache size \d+ at [\w :]+$/;
+    return "$1 [removed]"
+        if $text =~ /^((?:reject|reject_warning|hold|discard): (?:$STEP) from $HOST: $CODE)\b/;
+    if ($text =~ /^(host|connect to|lost connection with|conversation with) /) {
+        return explanation($text);
+    }
+    return 'message-id=[removed]' if $text =~ /^(?:resent-)?message-id=/;
+    if ($text =~ /^((?:warning|error|fatal|panic): )(.*)$/) {
+        my ($how_bad, $what) = ($1, $2);
+        return "$how_bad$1" if $what =~ /($WHY)$/;
+        return "$how_bad\[removed]";
+    }
+    return '[removed]';
+}
+
+# A whole line.
+sub filtered {
+    my ($line) = @_;
+    # Postfix's own copies of system files, as it starts.
+    return $line if $line =~ /^updating \/etc\/[\w.\/-]+ => \/var\/spool\/[\w.\/-]+$/;
+    my ($start, $process, $text) =
+        $line =~ /^((?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d [\w.-]+ )?postfix[\w-]*(?:\/([\w-]+))*(?:\[\d+\])?: )(.*)$/
+        or return '[a line was removed]';
+    # The master process and its scripts never see mail: what they say is
+    # about settings and processes. Still, nothing like an address goes by.
+    return $line
+        if (!defined $process || $process =~ /^(?:master|postfix-script|postlog|postsuper)$/)
+        && $text !~ /[@<>"]/;
+    if ($text =~ /^(?!(?:warning|statistics|reject_warning|discard|reject): )($ID): (.*)$/) {
+        return "$start$1: " . said($2);
+    }
+    return $start . said($text);
+}
+
+# Reads lines from $in until it ends, writing each once it is filtered.
+sub pass_on {
+    my ($in) = @_;
+    my ($held, $skipping) = ('', 0);
+    while (1) {
+        my $read = sysread $in, $held, 65536, length $held;
+        if (!defined $read) {
+            next if $! == EINTR;
+            die "couldn't read the log: $!\n";
+        }
+        my $out = '';
+        while ($held =~ s/^([^\n]*)\n//) {
+            $out .= ($skipping ? '[a line was removed]' : filtered($1)) . "\n";
+            $skipping = 0;
+        }
+        # No line of Postfix's is this long.
+        ($held, $skipping) = ('', 1) if length $held > 1_000_000;
+        $out .= "[a line was removed]\n" if !$read && ($skipping || length $held);
+        while (length $out) {
+            my $wrote = syswrite STDOUT, $out;
+            if (!defined $wrote) {
+                next if $! == EINTR;
+                die "couldn't write the log: $!\n";
+            }
+            substr $out, 0, $wrote, '';
+        }
+        return if !$read;
+    }
+}
+
+if (!@ARGV) {
+    pass_on(\*STDIN);
+    exit 0;
+}
+
+pipe my $log, my $to_log or die "couldn't make a pipe: $!\n";
+
+# Starts a command, all of whose output goes to $out.
+sub start {
+    my ($out, @command) = @_;
+    my $pid = fork // die "couldn't fork: $!\n";
+    return $pid if $pid;
+    $SIG{$_} = 'DEFAULT' for qw(TERM INT QUIT);
+    open STDOUT, '>&', $out or exit 126;
+    open STDERR, '>&', $out or exit 126;
+    { no warnings 'exec'; exec { $command[0] } @command; }
+    exit 127;
+}
+
+# Told to stop, it stops Postfix, then goes on until the log ends. What the
+# stop command itself says isn't needed: Postfix logs that it is stopping.
+open my $nowhere, '>', '/dev/null' or die "couldn't open /dev/null: $!\n";
+my $stopping = 0;
+$SIG{$_} = sub { start($nowhere, 'postfix', 'stop') if !$stopping++ } for qw(TERM INT QUIT);
+
+my $postfix = start($to_log, @ARGV);
+# Only Postfix holds the pipe's far end now, so the log ends when it does.
+close $to_log;
+pass_on($log);
+waitpid $postfix, 0;
+exit($stopping ? 0 : $? >> 8 || 1);

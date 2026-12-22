@@ -54,7 +54,10 @@ services:
     volumes:
       - ../../edge/postfix-outbound:/edge/postfix:ro
       - ./postfix/outbound.cf:/local/local.cf:ro
-    environment: { MAIL_DNS: 10.213.25.53 }
+    environment:
+      MAIL_DNS: 10.213.25.53
+      # Its log holds nothing that came from mail.
+      LOG_FILTER: /edge/postfix/log-filter
     networks: [mail]
     healthcheck: *postfix-health
 
@@ -67,6 +70,8 @@ services:
       - ./stand-in/entrypoint.sh:/stand-in/entrypoint.sh:ro
       - ./stand-in/main.cf:/edge/postfix/main.cf:ro
       - ../../edge/postfix/master.cf:/edge/postfix/master.cf:ro
+      - ../../edge/postfix-outbound/log-filter:/edge/postfix/log-filter:ro
+    environment: { LOG_FILTER: /edge/postfix/log-filter }
     networks:
       mail: { ipv4_address: 10.213.25.25 }
     healthcheck: *postfix-health
