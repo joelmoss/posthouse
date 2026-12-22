@@ -1,20 +1,20 @@
 import AppKit
-import PosthouseShared
 import SwiftUI
 
-/// The small window a signed-out app shows, holding the shared sign-in
-/// screen.
+/// The small window the app shows in place of the main one, holding one of
+/// the shared screens: sign-in, or that Posthouse needs updating.
 @MainActor
-final class SignInWindowController: NSWindowController {
-    init(session: Session, device: NewDevice) {
-        let host = NSHostingController(rootView: SignInView(session: session, device: device))
+final class SmallWindowController: NSWindowController {
+    /// The title isn't drawn, but VoiceOver and the Window menu read it.
+    init(title: String, screen: some View) {
+        let host = NSHostingController(rootView: screen)
         host.sizingOptions = [.preferredContentSize]
         let window = NSWindow(contentViewController: host)
         window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
-        window.title = "Sign In to \(Posthouse.name)"
+        window.title = title
         super.init(window: window)
         window.center()
     }

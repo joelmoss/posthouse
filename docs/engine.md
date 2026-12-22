@@ -118,10 +118,13 @@ Migrations are numbered `.sql` files in
 the migrations inside one `BEGIN IMMEDIATE` transaction. So when two openers
 make a new store at once, the second waits, then finds it made.
 
-Until M2, a store at a `user_version` this engine doesn't know, such as one
-left by a newer engine, is deleted with its `-wal` and `-shm` files and made
-again. It opens empty, with no synced version for any Mailbox, so the engine
-runs a first sync.
+A store from an older engine is migrated, and keeps what it holds. One from a
+newer engine, at a `user_version` this one doesn't know, may hold work the
+server hasn't got. So `Store::open` fails with `Error::TooNew` and leaves the
+database, its `-wal` and its `-shm` as they were. It reads the version first,
+in SQLite's exclusive mode with no checkpoint on close, since opening the store
+for writing and closing it again would already change those files. The app then
+says it needs updating, and the newer engine opens the store with nothing lost.
 
 The store isn't encrypted: it lives in the app's sandbox container, under
 FileVault.
@@ -160,6 +163,8 @@ engine.start();
   the app's version.
 - The store is `store.sqlite` in that directory. Bodies go in its
   `bodies/` folder (see [Bodies](#bodies)).
+- A store from a newer engine fails with `StoreTooNew`. Nothing in the data
+  directory changes.
 - The engine runs on its own tokio runtime, shared by every engine and
   `Auth`.
 - Its calls that wait, such as `sign_out()` and `stop()`, are `async`. They
@@ -307,8 +312,8 @@ The `Observer` hears:
 - `signed_out(reason)`, as below.
 
 Calls fail with one `EngineError`: `Offline`, `SignedOut`,
-`UpgradeRequired`, `NotFound`, `TryLater { retry_at }` or `Bug`. Problems in the background loop only
-change the status.
+`UpgradeRequired`, `NotFound`, `TryLater { retry_at }`, `StoreTooNew` or
+`Bug`. Problems in the background loop only change the status.
 
 ### Signing out
 
@@ -729,14 +734,17 @@ reading:
 - **Launch.** `restore()` reads the pair and opens and starts the engine,
   or leaves the app signed out.
 - **Sign-in.** `signIn(with:)` keeps the new pair, then opens the engine.
-- **Open.** A store that won't open is deleted and opened afresh once,
-  since it only copies what the server holds.
+- **Open.** A store from a newer version is kept, with the token pair, and
+  `state` is `needsUpdate`. `NeedsUpdateView` then says to update, and offers
+  only to quit: there is no engine to sign out of. Any other store that won't
+  open is deleted and opened afresh once, since it only copies what the
+  server holds.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
 - **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`
   it deletes the pair and returns to sign-in.
-- **What it shows.** `state` is signed in or signed out, with one line
-  when the Device was revoked, the Keychain failed or the store couldn't
+- **What it shows.** `state` is signed in, needing an update, or signed
+  out, with one line when the Device was revoked, the Keychain failed or the store couldn't
   open. `status` starts at `syncing` until the engine reports. The app
   reads through `engine`.
 - **One sign-in per server.** The Keychain item and the engine's folder,

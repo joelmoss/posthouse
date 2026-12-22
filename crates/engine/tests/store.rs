@@ -499,34 +499,6 @@ fn a_store_keeps_its_contents_when_reopened() {
 }
 
 #[test]
-fn a_store_at_an_unknown_version_opens_empty() {
-    let f = fixture();
-    let mailbox = f.mailbox;
-    f.store
-        .write(move |w| w.set_synced_version(mailbox, 9))
-        .unwrap();
-    f.apply(&message(
-        Uuid::now_v7(),
-        1,
-        "2026-12-01T09:00:00Z",
-        &[INBOX],
-    ));
-    let Fixture {
-        _dir, path, store, ..
-    } = f;
-    drop(store);
-
-    // A newer engine left the store at a version this one doesn't know.
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 999).unwrap();
-    drop(conn);
-
-    let store = Store::open(&path).unwrap();
-    assert_eq!(store.mailboxes().unwrap(), vec![]);
-    assert_eq!(store.synced_version(mailbox).unwrap(), None);
-}
-
-#[test]
 fn the_store_is_in_wal_mode() {
     // So that a commit, too, never makes a read wait.
     let f = fixture();

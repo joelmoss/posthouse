@@ -1,16 +1,19 @@
 import AppKit
 import Observation
 import PosthouseShared
+import SwiftUI
 import SystemConfiguration
 import os
 
-/// The Mac app's entry point. It shows sign-in while signed out and the main
-/// window while signed in, as the session's state says.
+/// The Mac app's entry point. It shows sign-in while signed out, the main
+/// window while signed in, and that it needs updating when it does, as the
+/// session's state says.
 @main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let session: Session
-    private var signInWindow: SignInWindowController?
+    /// Sign-in, or that Posthouse needs updating.
+    private var smallWindow: SmallWindowController?
     private var mainWindow: MainWindowController?
     private var shownState: Session.State?
 
@@ -95,25 +98,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             Task { @MainActor in self?.showWindowForState() }
         }
         guard state != shownState else { return }
+        let before = shownState
         shownState = state
 
+        // The new window opens before the old one closes, since closing the
+        // last one quits the app.
         switch state {
         case .signedIn:
             let main = MainWindowController(session: session)
             mainWindow = main
             main.showWindow(nil)
-            signInWindow?.close()
-            signInWindow = nil
+            smallWindow?.close()
+            smallWindow = nil
         case .signedOut:
-            // A new screen each time, so no address or password is left over.
-            if signInWindow == nil {
-                let signIn = SignInWindowController(session: session, device: Self.device)
-                signInWindow = signIn
-                signIn.showWindow(nil)
-            }
-            mainWindow?.close()
-            mainWindow = nil
+            // A new screen each time, so no address or password is left over,
+            // unless only the line saying why has changed.
+            if case .signedOut = before { return }
+            showSmallWindow(
+                title: "Sign In to \(Posthouse.name)",
+                screen: SignInView(session: session, device: Self.device))
+        case .needsUpdate:
+            showSmallWindow(
+                title: "Update \(Posthouse.name)",
+                screen: NeedsUpdateView(quit: { NSApp.terminate(nil) }))
         }
+    }
+
+    private func showSmallWindow(title: String, screen: some View) {
+        let old: [NSWindowController?] = [smallWindow, mainWindow]
+        let small = SmallWindowController(title: title, screen: screen)
+        smallWindow = small
+        small.showWindow(nil)
+        for window in old { window?.close() }
+        mainWindow = nil
     }
 
     // MARK: - Syncing
@@ -161,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(signOut(_:)) {
-            return session.state == .signedIn && !session.isSigningOut
+            return session.canSignOut
         }
         if menuItem.action == #selector(syncNow(_:)) {
             return session.engine != nil && !session.isSigningOut

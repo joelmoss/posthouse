@@ -138,6 +138,14 @@ fn harness(server: FakeServer) -> Harness {
 }
 
 fn open(server: &FakeServer, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
+    let (engine, recorder) = try_open(server, data_dir);
+    (engine.unwrap(), recorder)
+}
+
+fn try_open(
+    server: &FakeServer,
+    data_dir: PathBuf,
+) -> (Result<Engine, EngineError>, Arc<Recorder>) {
     let recorder = Arc::new(Recorder::default());
     let config = EngineConfig {
         data_dir,
@@ -158,8 +166,7 @@ fn open(server: &FakeServer, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
         recorder.clone(),
         recorder.clone(),
         seams,
-    )
-    .unwrap();
+    );
     (engine, recorder)
 }
 
@@ -442,6 +449,32 @@ async fn a_dropped_engines_loop_deletes_nothing_and_calls_nothing() {
             .path
             .ends_with("/auth/refresh")
     );
+}
+
+/// The whole data directory is left, not only the store: the next engine to
+/// open it is the newer one.
+#[tokio::test(start_paused = true)]
+async fn a_newer_engines_data_directory_is_refused_and_left_as_it_was() {
+    let server = FakeServer::new();
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("engine");
+    drop(open(&server, data_dir.clone()));
+    let store = data_dir.join("store.sqlite");
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.pragma_update(None, "user_version", 999).unwrap();
+    drop(conn);
+    std::fs::remove_dir(data_dir.join("bodies")).unwrap();
+    let before = std::fs::read(&store).unwrap();
+
+    let refused = try_open(&server, data_dir.clone()).0.map(|_| ());
+
+    assert_eq!(refused, Err(EngineError::StoreTooNew));
+    let left: Vec<_> = std::fs::read_dir(&data_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["store.sqlite"]);
+    assert_eq!(std::fs::read(&store).unwrap(), before);
 }
 
 // Signing out

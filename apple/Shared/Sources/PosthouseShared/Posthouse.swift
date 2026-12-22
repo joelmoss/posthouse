@@ -14,4 +14,13 @@ public enum Posthouse {
     static func host(of serverURL: String) -> String {
         URL(string: serverURL)?.host() ?? serverURL
     }
+
+    /// What the app's words call the device it runs on.
+    static var device: String {
+        #if os(macOS)
+            "Mac"
+        #else
+            "iPhone"
+        #endif
+    }
 }

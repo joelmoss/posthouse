@@ -81,7 +81,8 @@ pub struct Engine {
 #[uniffi::export]
 impl Engine {
     /// Opens the store in `config.data_dir`, signed in with `tokens`.
-    /// Nothing is sent until `start()`.
+    /// Nothing is sent until `start()`. A store from a newer engine fails
+    /// with `StoreTooNew`, and is left as it was.
     #[uniffi::constructor]
     pub fn open(
         config: EngineConfig,

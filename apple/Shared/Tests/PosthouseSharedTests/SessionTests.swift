@@ -119,7 +119,7 @@ import PosthouseTestSupport
     defer { try? FileManager.default.removeItem(at: dataDirectory) }
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     let engines = FakeEngines()
-    engines.failures = 1
+    engines.openErrors = [.Bug(reason: "the store won't open")]
     let reports = Reports()
     let session = aSession(
         keychain: keychain, engines: engines, reports: reports, dataDirectory: dataDirectory)
@@ -129,6 +129,51 @@ import PosthouseTestSupport
     #expect(session.state == .signedIn)
     #expect(!FileManager.default.fileExists(atPath: leftover.path))
     #expect(reports.entries.count == 1)
+}
+
+/// The real engine, on a store marked as a later version's.
+@MainActor
+@Test func aStoreFromANewerVersionAsksForAnUpdateAndIsKept() async throws {
+    let dataDirectory = FileManager.default.temporaryDirectory
+        .appending(path: "posthouse-session-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    try makeStoreFromANewerVersion(in: dataDirectory)
+    let store = dataDirectory.appending(path: "store.sqlite")
+    let before = try Data(contentsOf: store)
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    try keychain.save(aPair())
+    let session = Session(
+        settings: Session.Settings(
+            dataDirectory: dataDirectory, serverURL: "https://posthouse.invalid",
+            app: AppVersion(platform: .mac, version: "0.1.0", build: "1")),
+        keychain: keychain, report: { _, _ in }, wakes: NotificationCenter())
+
+    session.restore()
+    #expect(session.state == .needsUpdate)
+    #expect(session.engine == nil)
+    // The menu's Sign Out is off then, and does nothing if it is called.
+    #expect(!session.canSignOut)
+    try await session.signOut()
+
+    #expect(session.state == .needsUpdate)
+    #expect(try Data(contentsOf: store) == before)
+    #expect(try keychain.read() == aPair())
+}
+
+/// A store as a later version leaves it: SQLite keeps `user_version` as four
+/// big-endian bytes at offset 60 of the file.
+private func makeStoreFromANewerVersion(in dataDirectory: URL) throws {
+    do {
+        _ = try Engine.open(
+            config: EngineConfig(
+                dataDir: dataDirectory.path, serverUrl: "https://posthouse.invalid",
+                app: AppVersion(platform: .mac, version: "0.1.0", build: "1")),
+            tokens: aPair(), saveTokens: { _ in }, log: { _, _ in })
+    }
+    let file = try FileHandle(forUpdating: dataDirectory.appending(path: "store.sqlite"))
+    try file.seek(toOffset: 60)
+    try file.write(contentsOf: Data([0, 0, 0x03, 0xE7]))
+    try file.close()
 }
 
 #if canImport(AppKit)
