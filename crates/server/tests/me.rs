@@ -33,6 +33,7 @@ async fn me_lists_workspaces_by_membership_and_mailboxes_by_access(db: PgPool) {
         response.body,
         json!({
             "user": { "id": joel },
+            "history": history(&db).await,
             "workspaces": [
                 { "id": household, "name": "Moss household" },
                 { "id": club, "name": "Book club" },

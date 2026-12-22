@@ -11,6 +11,8 @@ use uuid::Uuid;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Me {
     pub user: UserSummary,
+    /// The history every Mailbox's version belongs to (section 4).
+    pub history: Uuid,
     pub workspaces: Vec<WorkspaceSummary>,
     pub mailboxes: Vec<MailboxSummary>,
 }
@@ -129,6 +131,8 @@ pub struct Message {
 pub struct Labels {
     pub labels: Vec<Label>,
     pub version: i64,
+    /// The history the version belongs to (section 4).
+    pub history: Uuid,
 }
 
 /// `GET /v1/mailboxes/{id}/messages`: a page of Messages, newest first

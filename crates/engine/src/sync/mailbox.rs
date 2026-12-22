@@ -83,12 +83,19 @@ fn store_failure(error: store::Error) -> Failure {
 const MORE_FIRST_SYNCS: u32 = 1;
 
 /// Brings the Mailbox up to date: a first sync if it has never finished
-/// one, changes otherwise, and a Resync if the changes have expired.
+/// one, changes otherwise, and a Resync if the changes have expired or the
+/// store doesn't know which history its version belongs to.
 pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
-    let synced = read(&cx.store, move |s| s.synced_version(mailbox_id)).await?;
+    let synced = read(&cx.store, move |s| {
+        Ok((s.synced_version(mailbox_id)?, s.synced_history(mailbox_id)?))
+    })
+    .await?;
     match synced {
-        None => tracing::info!(%mailbox_id, "first sync"),
-        Some(since) => match changes(cx, mailbox_id, since).await {
+        (None, _) => tracing::info!(%mailbox_id, "first sync"),
+        (Some(since), None) => {
+            tracing::info!(%mailbox_id, since, "synced before histories; resyncing");
+        }
+        (Some(since), Some(history)) => match changes(cx, mailbox_id, since, history).await {
             Err(Failure::ChangesExpired) => {
                 tracing::warn!(%mailbox_id, since, "changes expired; resyncing");
             }
@@ -107,8 +114,8 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
 }
 
 /// Labels and the version `V`, then Messages page by page, then changes
-/// since `V`. `V` is saved with the last page, so a first sync stopped
-/// part-way starts again.
+/// since `V`. `V` and its history are saved with the last page, so a first
+/// sync stopped part-way starts again.
 ///
 /// The server's copy replaces the store's whatever its version: rows held
 /// from a first sync that stopped, or from before a server restore, can't
@@ -116,7 +123,7 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
 /// return.
 async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let labels = cx.session.labels(mailbox_id).await?;
-    let version = labels.version;
+    let (version, history) = (labels.version, labels.history);
     let label_ids: Vec<Uuid> = labels.labels.iter().map(|l| l.id).collect();
     cx.write(move |w| {
         for label in &labels.labels {
@@ -142,6 +149,7 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
             if let Some((labels, messages)) = keep {
                 w.remove_absent(mailbox_id, &labels, &messages)?;
                 w.set_synced_version(mailbox_id, version)?;
+                w.set_synced_history(mailbox_id, history)?;
             }
             Ok(())
         })
@@ -151,16 +159,19 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
         }
     }
     tracing::info!(%mailbox_id, version, "first sync done");
-    changes(cx, mailbox_id, version).await
+    changes(cx, mailbox_id, version, history).await
 }
 
-/// Pulls changes since `since`, page by page, and saves the new version with
-/// the last page.
-async fn changes(cx: &Context, mailbox_id: Uuid, since: i64) -> Result<(), Failure> {
+/// Pulls changes since `since` in `history`, page by page, and saves the new
+/// version with the last page.
+async fn changes(cx: &Context, mailbox_id: Uuid, since: i64, history: Uuid) -> Result<(), Failure> {
     let mut cursor = None;
     loop {
         cx.check_stop()?;
-        let page: Changes = cx.session.changes(mailbox_id, since, cursor).await?;
+        let page: Changes = cx
+            .session
+            .changes(mailbox_id, since, history, cursor)
+            .await?;
         let version = page.version;
         cursor = page.next_cursor.clone();
         cx.write(move |w| {

@@ -6,12 +6,14 @@ use axum::extract::State;
 use posthouse_protocol::{MailboxSummary, Me, UserSummary, WorkspaceSummary};
 
 use crate::auth::guard::SignedIn;
+use crate::history;
 use crate::problem::Problem;
 use crate::state::AppState;
 
 /// The Workspaces the User is a member of, and the Mailboxes they can open,
 /// each with its current version.
 pub async fn me(State(state): State<AppState>, signed_in: SignedIn) -> Result<Json<Me>, Problem> {
+    let history = history::current(&mut *state.db.acquire().await?, &state.db).await?;
     let workspaces = sqlx::query_as!(
         WorkspaceSummary,
         "SELECT w.id, w.name FROM workspaces w
@@ -37,6 +39,7 @@ pub async fn me(State(state): State<AppState>, signed_in: SignedIn) -> Result<Js
         user: UserSummary {
             id: signed_in.user_id,
         },
+        history,
         workspaces,
         mailboxes,
     }))

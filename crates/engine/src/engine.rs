@@ -878,8 +878,8 @@ impl Core {
 
     /// Fetches `/v1/me`, keeps each Mailbox it lists, and removes any it
     /// doesn't. Returns the Mailboxes the store is behind on: a server
-    /// version other than the synced one, or no synced version, as a new
-    /// Mailbox has.
+    /// version or history other than the synced one, or no synced version, as
+    /// a new Mailbox has.
     async fn sync_me(&self, cx: &Context) -> Result<Vec<Uuid>, Failure> {
         let me = cx.session.me().await?;
         let stored = mailbox::read(&cx.store, |s| s.mailboxes()).await?;
@@ -896,6 +896,7 @@ impl Core {
                 label_id: l.id,
             }));
         }
+        let history = me.history;
         let listed = me.mailboxes;
         let versions: Vec<(Uuid, i64)> = listed.iter().map(|m| (m.id, m.version)).collect();
         let removing = gone.clone();
@@ -919,10 +920,11 @@ impl Core {
             let mut behind = Vec::new();
             for (mailbox_id, version) in versions {
                 match s.synced_version(mailbox_id)? {
-                    // A store ahead of the server, after a server restore,
-                    // syncs too: its changes call answers `410` and the
-                    // Mailbox resyncs.
-                    Some(synced) if synced == version => {}
+                    // After a server restore the history is another, even
+                    // where the version is the same: the changes call
+                    // answers `410` and the Mailbox resyncs.
+                    Some(synced)
+                        if synced == version && s.synced_history(mailbox_id)? == Some(history) => {}
                     _ => behind.push(mailbox_id),
                 }
             }

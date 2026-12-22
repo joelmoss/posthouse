@@ -121,6 +121,18 @@ impl<'a> Writes<'a> {
         Ok(())
     }
 
+    /// Records the history the Mailbox's synced version belongs to.
+    pub fn set_synced_history(&self, mailbox_id: Uuid, history: Uuid) -> Result<()> {
+        let changed = self
+            .tx
+            .prepare_cached("UPDATE mailboxes SET synced_history = ?2 WHERE id = ?1")?
+            .execute(params![mailbox_id, history])?;
+        if changed == 0 {
+            return Err(Error::UnknownMailbox(mailbox_id));
+        }
+        Ok(())
+    }
+
     /// Keeps the Label unless the store holds it at the same or a higher
     /// version.
     pub fn apply_label(&self, mailbox_id: Uuid, label: &Label) -> Result<()> {

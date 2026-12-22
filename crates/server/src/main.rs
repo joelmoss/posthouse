@@ -29,7 +29,7 @@
 use posthouse_server::ingest::Ingest;
 use posthouse_server::lmtp::Lmtp;
 use posthouse_server::state::{AppState, Settings};
-use posthouse_server::{audit, cleanup, db, http, jobs, live, report, socketmap};
+use posthouse_server::{audit, cleanup, db, history, http, jobs, live, report, socketmap};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -135,6 +135,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     audit::keep_months(&audit_db)
         .await
         .map_err(|error| format!("couldn't keep the audit trail's months: {error}"))?;
+    // So the log says at once when the database has been restored.
+    history::current(&mut *db.acquire().await?, &db).await?;
     let mut state = AppState::new(db, Settings::from_env()?).map_err(|error| error.to_string())?;
     state.audit_db = audit_db;
     tokio::spawn(cleanup::every_hour(state.clone()));

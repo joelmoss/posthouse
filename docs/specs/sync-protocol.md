@@ -224,6 +224,7 @@ GET /v1/me
   "user": {
     "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d03"
   },
+  "history": "5f0c8d1e-3b7a-4c52-9e64-d1a2b3c4d5e6",
   "workspaces": [
     {
       "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d04",
@@ -241,6 +242,8 @@ GET /v1/me
 }
 ```
 
+- `history` is the [History](#histories) every version in the answer belongs
+  to.
 - `workspaces` lists every Workspace the User is a member of, even one in
   which they can open no Mailbox.
 - `mailboxes` lists every Mailbox the User can open, with its current version.
@@ -269,14 +272,28 @@ Each Mailbox has one Version, a counter that only goes up.
 - A Message or Label removed from a Mailbox leaves a deletion marker, recording
   the version at which it went. Deletion markers are kept for 30 days.
 
+### Histories
+
+A version means something only within its History. When the server's data is
+restored from a backup, each Mailbox goes back to an earlier version, and the
+same numbers are then used again for other changes. So a restore begins a new
+History, with a new random ID ([ADR 0026](../adr/0026-a-restore-begins-a-new-history.md)).
+
+- The Device keeps the History its version belongs to, from first sync, and
+  sends it with every request for changes.
+- When `/v1/me` names another History than the Device's, every Mailbox is
+  behind, even one whose version is the same.
+- A Device that has a version but no History, since it synced before the server
+  named them, does a [Resync](#resync).
+
 ### Asking for changes
 
 ```
-GET /v1/mailboxes/{mailbox_id}/changes?since={N}&cursor={cursor}
+GET /v1/mailboxes/{mailbox_id}/changes?since={N}&history={H}&cursor={cursor}
 ```
 
-`since` is the last version the Device finished syncing. `cursor` is left out
-for the first page.
+`since` is the last version the Device finished syncing, and `history` the
+[History](#histories) it belongs to. `cursor` is left out for the first page.
 
 The answer holds the latest state of every Message and Label whose version is
 above `N`, sent whole, plus every deletion marker above `N`
@@ -374,13 +391,17 @@ The last page:
   marker, the answer is `410 Gone` with the
   [`changes-expired` problem](#10-errors-and-busy-servers), and the Device does
   a [Resync](#resync).
-- **Ahead of the server:** if `N` is above the Mailbox's current version (the
-  server's data was restored from a backup, say), the Device's copy can't be
-  trusted, and the answer is the same `410 changes-expired`.
+- **Another History:** if `H` isn't the server's current one, the server was
+  restored from a backup since the Device synced. The Device's copy can't be
+  trusted, whatever `N` is, and the answer is the same `410 changes-expired`.
+  An app from before Histories sends no `history`, and is checked by `N`
+  alone.
+- **Ahead of the server:** if `N` is above the Mailbox's current version, the
+  answer is `410 changes-expired` too.
 - **Bad requests:** a `since` that is missing or not a whole number of at
-  least 0, or a cursor the server didn't issue for this `since`, is a
-  `400 bad-request`. A Mailbox ID that isn't a UUID is a `404 not-found`, as
-  for a Mailbox the User can't open.
+  least 0, a `history` that isn't a UUID, or a cursor the server didn't issue
+  for this `since`, is a `400 bad-request`. A Mailbox ID that isn't a UUID is a
+  `404 not-found`, as for a Mailbox the User can't open.
 
 ### Applying changes
 
@@ -424,11 +445,13 @@ iPhone keeps is decided in M4.)
          "role": null
        }
      ],
-     "version": 1042
+     "version": 1042,
+     "history": "5f0c8d1e-3b7a-4c52-9e64-d1a2b3c4d5e6"
    }
    ```
 
-   Every Label, unpaged, read together with the Mailbox's current version `V`.
+   Every Label, unpaged, read together with the Mailbox's current version `V`
+   and the [History](#histories) it belongs to.
 
 2. **Messages, newest first.**
 
@@ -458,8 +481,9 @@ the Device ends up with the newest copy of everything.
 ### Resync
 
 When a Device gets `410 Gone` for changes, it has been away longer than the
-Mailbox's deletion markers are kept. It runs first sync again, then removes
-any local Message or Label that the new first sync didn't return.
+Mailbox's deletion markers are kept, or the server was restored from a backup.
+It runs first sync again, then removes any local Message or Label that the new
+first sync didn't return.
 
 Bodies and attachments already on the Device are kept: they are stored by
 content hash and never change, so none is downloaded twice. The outbox is kept
@@ -865,7 +889,7 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 | 401 | `sign-in-failed` | Wrong sign-in address, password or passkey. Show the sign-in screen. |
 | 401 | `device-revoked` | The Device was revoked or signed out. Delete the local store and tokens; show the sign-in screen. |
 | 404 | `not-found` | No such Mailbox for this User, or no such raw message in it. A Mailbox the User can't open also answers `404`. Fetch `/v1/me`. |
-| 410 | `changes-expired` | `since` is older than the oldest kept deletion marker. [Resync](#resync). |
+| 410 | `changes-expired` | `since` is older than the oldest kept deletion marker, or belongs to another History. [Resync](#resync). |
 | 413 | `too-large` | The upload or request is over the size limit. Show the person. |
 | 422 | `hash-mismatch` | The uploaded bytes don't match the hash. Rebuild and upload again. |
 | 422 | (Action rejections) | Inside an Action result only. See below. |

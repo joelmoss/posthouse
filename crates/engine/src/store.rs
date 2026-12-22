@@ -29,6 +29,7 @@ pub use writes::Writes;
 const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0001_store.sql"),
     include_str!("store/migrations/0002_bodies.sql"),
+    include_str!("store/migrations/0003_history.sql"),
 ];
 
 /// How many read-only connections the pool keeps.

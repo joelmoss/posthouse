@@ -27,6 +27,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "heartbeats",
         "the server's own bookkeeping, rewritten every minute",
     ),
+    (
+        "histories",
+        "the server's own bookkeeping, one row for each restore",
+    ),
     ("auth_challenges", "short-lived: half of a passkey ceremony"),
     (
         "access_tokens",

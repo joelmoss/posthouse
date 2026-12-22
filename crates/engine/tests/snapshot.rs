@@ -213,6 +213,87 @@ async fn a_resync_after_a_server_restore_keeps_the_servers_older_copies() {
     assert_eq!(h.store().synced_version(mailbox).unwrap(), Some(3));
 }
 
+/// A Mailbox synced to version 3, which the server then loses a Message
+/// from in a restore, before new mail takes it to `versions_later` past it.
+async fn restored_and_moved_on(versions_later: usize) -> (Harness, Uuid) {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let inbox = server.label(mailbox, LabelRole::Inbox);
+    server.deliver(mailbox, "Kept", "ann@example.org", &[inbox]);
+    let lost = server.deliver(mailbox, "Lost", "bo@example.org", &[inbox]);
+    let h = Harness::new(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    assert_eq!(h.store().synced_version(mailbox).unwrap(), Some(3));
+
+    h.server.restore();
+    h.server.edit(mailbox, |m| {
+        m.summary.version = 2;
+        m.messages.retain(|m| m.id != lost.id);
+    });
+    // Takes version 3, as the lost Message had.
+    h.server.deliver(mailbox, "New", "cy@example.org", &[inbox]);
+    for _ in 0..versions_later {
+        h.server
+            .deliver(mailbox, "Newer", "di@example.org", &[inbox]);
+    }
+    (h, mailbox)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_mailbox_resyncs_though_its_version_is_the_synced_one() {
+    let (h, mailbox) = restored_and_moved_on(0).await;
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    let subjects: Vec<String> = h.messages(mailbox).into_iter().map(|(s, _)| s).collect();
+    assert_eq!(subjects, ["Kept", "New"]);
+    assert_eq!(
+        h.store().synced_history(mailbox).unwrap(),
+        Some(h.server.history())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_mailbox_resyncs_though_its_version_has_passed_the_synced_one() {
+    let (h, mailbox) = restored_and_moved_on(1).await;
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+
+    let subjects: Vec<String> = h.messages(mailbox).into_iter().map(|(s, _)| s).collect();
+    assert_eq!(subjects, ["Kept", "New", "Newer"]);
+
+    // In step with the new history, it pulls changes as before.
+    h.engine.sync_now();
+    h.recorder.idle(3).await;
+    assert_eq!(h.server.requests_to("/labels").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mailbox_synced_before_histories_resyncs_once() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let h = Harness::new(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    // As the store's migration leaves a Mailbox an earlier engine synced.
+    let store = h._dir.path().join("engine/store.sqlite");
+    let conn = rusqlite::Connection::open(store).unwrap();
+    conn.execute("UPDATE mailboxes SET synced_history = NULL", [])
+        .unwrap();
+
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+    h.engine.sync_now();
+    h.recorder.idle(3).await;
+
+    assert_eq!(h.server.requests_to("/labels").len(), 2);
+    assert_eq!(
+        h.store().synced_history(mailbox).unwrap(),
+        Some(h.server.history())
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_interrupted_first_sync_drops_a_message_deleted_before_it_restarts() {
     let server = FakeServer::new();

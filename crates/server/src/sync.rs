@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::auth::guard::SignedIn;
+use crate::history;
 use crate::problem::{ApiQuery, Problem};
 use crate::state::AppState;
 
@@ -241,6 +242,7 @@ pub async fn labels(
     Ok(Json(Labels {
         labels: load_labels(&mut tx, mailbox.id, &ids).await?,
         version: mailbox.version,
+        history: history::current(&mut tx, &state.db).await?,
     }))
 }
 
@@ -329,6 +331,9 @@ pub async fn messages(
 #[derive(Deserialize)]
 pub struct ChangesQuery {
     since: Option<String>,
+    /// The history `since` belongs to. Apps from before histories leave it
+    /// out, and only their version is checked.
+    history: Option<Uuid>,
     cursor: Option<String>,
 }
 
@@ -419,6 +424,15 @@ pub async fn changes(
         .as_deref()
         .and_then(whole_number)
         .ok_or_else(Problem::bad_request)?;
+    // A restore uses the same versions again for other changes, so a version
+    // from before it says nothing, however it compares with the Mailbox's.
+    if let Some(history) = query.history
+        && history != history::current(&mut tx, &state.db).await?
+    {
+        return Err(Problem::changes_expired(
+            "The server was restored from a backup since the Device synced; resync it.".into(),
+        ));
+    }
     // Checked on every page: deletion markers cleaned out while the Device
     // pages through would be missed.
     if since < mailbox.pruned_through {

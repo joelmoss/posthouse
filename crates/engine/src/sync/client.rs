@@ -521,9 +521,13 @@ impl Session {
         &self,
         mailbox_id: Uuid,
         since: i64,
+        history: Uuid,
         cursor: Option<String>,
     ) -> Result<Changes, Failure> {
-        let mut query = vec![("since".into(), since.to_string())];
+        let mut query = vec![
+            ("since".into(), since.to_string()),
+            ("history".into(), history.to_string()),
+        ];
         query.extend(cursor.map(|c| ("cursor".into(), c)));
         self.get(format!("/v1/mailboxes/{mailbox_id}/changes"), query)
             .await

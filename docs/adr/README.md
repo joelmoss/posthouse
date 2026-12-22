@@ -31,3 +31,4 @@ record instead.
 | [0023](0023-tokens-in-the-keychain-after-first-unlock.md) | Tokens in the Keychain after first unlock, on this Device only |
 | [0024](0024-ssh-over-tailscale-with-port-22-shut.md) | SSH over Tailscale, with port 22 shut except for a first run or a way back in |
 | [0025](0025-archive-is-a-system-label.md) | Archive is a System label, which replaces Inbox |
+| [0026](0026-a-restore-begins-a-new-history.md) | A restore begins a new history, and every version belongs to one |
