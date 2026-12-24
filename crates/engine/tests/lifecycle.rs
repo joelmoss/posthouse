@@ -656,60 +656,161 @@ async fn a_store_that_wont_open_at_launch_is_left_as_it_was_until_it_does() {
     }
 }
 
-/// An older engine's store is migrated, then the engine fails to open. The migration only adds to
-/// the WAL: neither it nor what was there goes into the database file, however big the WAL.
+/// Where opening an older engine's store fails, once its migrations have run.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum Refused {
+    /// At a launch, `bodies/` can't be made.
+    LaunchWithNoBodies,
+    /// At a sign-in, the check finds the store is this User's, and `bodies/` can't be made.
+    CheckWithNoBodies,
+    /// The server can't be reached to say who signed in.
+    CheckOffline,
+    /// The User can't open the Mailbox in it.
+    CheckNotTheirs,
+    /// The store doesn't say whose it is as a sign-in opens it.
+    SignInNotConfirmed,
+}
+
+/// The migrations the engine before `last_me` knew.
+#[cfg(unix)]
+const EARLIER: [&str; 3] = [
+    include_str!("../src/store/migrations/0001_store.sql"),
+    include_str!("../src/store/migrations/0002_bodies.sql"),
+    include_str!("../src/store/migrations/0003_history.sql"),
+];
+
+/// Makes the store that engine left, with one Message, whose changes are all in the WAL if it quit
+/// with the store open.
+#[cfg(unix)]
+fn older_store(path: &Path, mailbox: Uuid, wal_left: bool) {
+    let conn = if wal_left {
+        leaving_a_wal(path)
+    } else {
+        rusqlite::Connection::open(path).unwrap()
+    };
+    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))
+        .unwrap();
+    for sql in EARLIER {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 3).unwrap();
+    conn.execute(
+        "INSERT INTO mailboxes (id, workspace_id, version) VALUES (?1, ?1, 1)",
+        [mailbox],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO messages (mailbox_id, id, thread_id, version, raw, size, received_at,
+             "from", "to", cc, reply_to, subject, snippet, attachments, read, starred, answered)
+           VALUES (?1, ?1, ?1, 1, ?2, 100, '2026-12-01T09:00:00Z',
+             '[]', '[]', '[]', '[]', 'Lunch?', 'Hi', '[]', 0, 0, 0)"#,
+        rusqlite::params![mailbox, "0".repeat(64)],
+    )
+    .unwrap();
+}
+
+/// The store's version, and the subjects in it.
+#[cfg(unix)]
+fn version_and_subjects(path: &Path) -> (i64, Vec<String>) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let version = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    let subjects = conn
+        .prepare("SELECT subject FROM messages")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (version, subjects)
+}
+
+/// The engine before can still open an older store that this one couldn't: nothing is migrated
+/// until everything that can fail has worked. A later open that works migrates it.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn a_store_migrated_by_a_launch_that_fails_keeps_its_database_file() {
-    for wal_left in [true, false] {
-        let server = FakeServer::new();
-        let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().join("engine");
-        drop(open(&server, data_dir.clone()));
-        settle().await;
-        let path = data_dir.join("store.sqlite");
-        let conn = if wal_left {
-            leaving_a_wal(&path)
-        } else {
-            rusqlite::Connection::open(&path).unwrap()
-        };
-        // More than the 1000 pages at which SQLite checkpoints by itself.
-        conn.execute_batch(
-            "DROP TABLE last_me; PRAGMA user_version = 3; CREATE TABLE unsent (what BLOB);
-             INSERT INTO unsent VALUES (zeroblob(5000000));",
-        )
-        .unwrap();
-        drop(conn);
-        let wal = data_dir.join("store.sqlite-wal");
-        assert_eq!(wal.exists(), wal_left);
-        std::fs::remove_dir(data_dir.join("bodies")).unwrap();
-        std::fs::write(data_dir.join("bodies"), "").unwrap();
-        let database = std::fs::read(&path).unwrap();
-        let changes = if wal_left {
-            std::fs::read(&wal).unwrap()
-        } else {
-            vec![]
-        };
+async fn an_older_store_is_left_unmigrated_until_an_open_works() {
+    use Refused::*;
+    let mut changed = vec![];
+    for refused in [
+        LaunchWithNoBodies,
+        CheckWithNoBodies,
+        CheckOffline,
+        CheckNotTheirs,
+        SignInNotConfirmed,
+    ] {
+        for wal_left in [true, false] {
+            let server = FakeServer::new();
+            let listed = server.add_mailbox();
+            let mailbox = match refused {
+                CheckNotTheirs => Uuid::now_v7(),
+                _ => listed,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("engine");
+            std::fs::create_dir(&data_dir).unwrap();
+            let path = data_dir.join("store.sqlite");
+            older_store(&path, mailbox, wal_left);
+            assert_eq!(data_dir.join("store.sqlite-wal").exists(), wal_left);
+            let blocked = matches!(refused, LaunchWithNoBodies | CheckWithNoBodies);
+            if blocked {
+                std::fs::write(data_dir.join("bodies"), "").unwrap();
+            }
+            let before = files(&data_dir);
+            let signed_in = signed_in(&server);
 
-        let failed = try_open(&server, data_dir.clone()).0.map(|_| ());
+            match refused {
+                LaunchWithNoBodies => {
+                    let failed = try_open(&server, data_dir.clone()).0.map(|_| ());
+                    assert!(matches!(failed, Err(EngineError::Bug { .. })), "{failed:?}");
+                }
+                SignInNotConfirmed => {
+                    let failed = try_open_as(&server, data_dir.clone(), Some(signed_in));
+                    assert_eq!(failed.0.map(|_| ()), Err(EngineError::StoreNotConfirmed));
+                }
+                CheckWithNoBodies | CheckOffline | CheckNotTheirs => {
+                    let tokens = server.sign_in();
+                    if matches!(refused, CheckOffline) {
+                        server.set_offline(true);
+                    }
+                    let kept = auth(&server).kept_store(&data_dir, &tokens).await;
+                    match refused {
+                        CheckOffline => assert_eq!(kept, Err(EngineError::Offline)),
+                        CheckNotTheirs => assert_eq!(kept, Ok(KeptStore::Unreadable { signed_in })),
+                        _ => {
+                            // The check may leave this for the engine's open to find.
+                            let opened = try_open_as(&server, data_dir.clone(), Some(signed_in));
+                            assert!(opened.0.is_err());
+                        }
+                    }
+                }
+            }
+            settle().await;
 
-        assert!(matches!(failed, Err(EngineError::Bug { .. })), "{failed:?}");
-        assert!(std::fs::read(&path).unwrap() == database, "{wal_left}");
-        assert!(
-            std::fs::read(&wal).unwrap().starts_with(&changes),
-            "{wal_left}"
-        );
+            if files(&data_dir) != before {
+                changed.push((refused, wal_left));
+                continue;
+            }
+            // On a copy, since reading it checks the WAL in.
+            let copy = tempfile::tempdir().unwrap();
+            for (name, bytes) in &before {
+                std::fs::write(copy.path().join(name), bytes).unwrap();
+            }
+            let read = version_and_subjects(&copy.path().join("store.sqlite"));
+            assert_eq!(read, (3, vec!["Lunch?".into()]));
 
-        std::fs::remove_file(data_dir.join("bodies")).unwrap();
-        drop(open(&server, data_dir.clone()));
-        settle().await;
-        assert!(!wal.exists(), "an open that works checks the WAL in");
-        let kept: i64 = rusqlite::Connection::open(&path)
-            .unwrap()
-            .query_row("SELECT length(what) FROM unsent", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(kept, 5_000_000);
+            if blocked {
+                std::fs::remove_file(data_dir.join("bodies")).unwrap();
+            }
+            drop(open(&server, data_dir.clone()));
+            settle().await;
+            assert!(!data_dir.join("store.sqlite-wal").exists());
+            assert_eq!(version_and_subjects(&path), (4, vec!["Lunch?".into()]));
+        }
     }
+    assert!(changed.is_empty(), "changed: {changed:?}");
 }
 
 /// Another connection holds the store for a moment, as a backup or an old engine still closing may:

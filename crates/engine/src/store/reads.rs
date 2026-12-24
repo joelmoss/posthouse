@@ -1,47 +1,64 @@
 //! What the apps read, on the reader pool.
 
 use posthouse_protocol::{Flag, Label, MailboxSummary, Message};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use super::{LastMe, Result, Row, Store, View, role_from_name};
+use super::{LastMe, Result, Row, Store, View, Writes, role_from_name};
+
+fn last_me(conn: &Connection) -> Result<Option<LastMe>> {
+    let last = conn
+        .prepare_cached("SELECT user_id, history FROM last_me")?
+        .query_row([], |row| {
+            Ok(LastMe {
+                user_id: row.get(0)?,
+                history: row.get(1)?,
+            })
+        })
+        .optional()?;
+    Ok(last)
+}
+
+fn mailboxes(conn: &Connection) -> Result<Vec<MailboxSummary>> {
+    let mailboxes = conn
+        .prepare_cached(
+            "SELECT id, workspace_id, primary_address, version FROM mailboxes ORDER BY id",
+        )?
+        .query_map([], |row| {
+            Ok(MailboxSummary {
+                id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                primary_address: row.get(2)?,
+                version: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(mailboxes)
+}
+
+/// What opening a store reads, before the readers can see it migrated.
+impl Writes<'_> {
+    /// As [`Store::last_me`].
+    pub(crate) fn last_me(&self) -> Result<Option<LastMe>> {
+        last_me(self.tx)
+    }
+
+    /// As [`Store::mailboxes`].
+    pub(crate) fn mailboxes(&self) -> Result<Vec<MailboxSummary>> {
+        mailboxes(self.tx)
+    }
+}
 
 impl Store {
     /// What the last `/v1/me` said, or `None` before the first one, or in a
     /// store from an older engine until its next one.
     pub fn last_me(&self) -> Result<Option<LastMe>> {
-        self.readers.read(|conn| {
-            let last = conn
-                .prepare_cached("SELECT user_id, history FROM last_me")?
-                .query_row([], |row| {
-                    Ok(LastMe {
-                        user_id: row.get(0)?,
-                        history: row.get(1)?,
-                    })
-                })
-                .optional()?;
-            Ok(last)
-        })
+        self.readers.read(last_me)
     }
 
     /// Every Mailbox in the store.
     pub fn mailboxes(&self) -> Result<Vec<MailboxSummary>> {
-        self.readers.read(|conn| {
-            let mailboxes = conn
-                .prepare_cached(
-                    "SELECT id, workspace_id, primary_address, version FROM mailboxes ORDER BY id",
-                )?
-                .query_map([], |row| {
-                    Ok(MailboxSummary {
-                        id: row.get(0)?,
-                        workspace_id: row.get(1)?,
-                        primary_address: row.get(2)?,
-                        version: row.get(3)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(mailboxes)
-        })
+        self.readers.read(mailboxes)
     }
 
     /// The version the store has synced the Mailbox to, or `None` before
