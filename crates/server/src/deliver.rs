@@ -493,14 +493,11 @@ async fn hand_over(
 }
 
 /// The message as Postfix is given it, and as it must arrive: with no `Bcc`,
-/// with the name of this handover on top, and signed.
-///
-/// Postfix makes a space of a CR that isn't part of a line ending, and drops
-/// one before a line ending. Either would break the signature, so each is made
-/// a space here first. A signature takes no notice of a space that ends a line.
+/// with the name of this handover on top, and signed. It is laid out properly
+/// first, or Postfix would do that after it was signed.
 fn as_sent(mut message: Vec<u8>, name: &str, signer: &Signer) -> Result<Vec<u8>, jobs::Error> {
     posthouse_mime::strip_headers(&mut message, &["Bcc", "Resent-Bcc", ID_HEADER]);
-    posthouse_mime::blank_stray_crs(&mut message);
+    posthouse_mime::lay_out(&mut message);
     if !message.ends_with(b"\r\n") {
         message.extend(b"\r\n");
     }

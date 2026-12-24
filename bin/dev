@@ -345,11 +345,12 @@ expect_signed() { # Domain, record, what it shows, message files
 
 # A message that Postfix or Rspamd would change or refuse if it could, to one
 # recipient: 8-bit text, in its Subject too, a line and a header longer than
-# mail allows, a CR on its own, and the spam test Rspamd always refuses.
+# mail allows, a space before a header's colon, a CR on its own, and the spam
+# test Rspamd always refuses.
 hard_message() { # From Address, subject
   local references
   references=$(printf '<%040d@example.org> ' $(seq 2500))
-  printf '%s\n' "From: Zoë marker-name <$1>" "To: marker-to@example.org" "Subject: $2 café" \
+  printf '%s\n' "From: Zoë marker-name <$1>" "To: marker-to@example.org" "Subject : $2 café" \
     "References: $references" "Message-ID: <marker-id.$(uuidgen)@example.org>" "MIME-Version: 1.0" \
     "Date: $(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "Content-Type: text/plain; charset=utf-8" \
     "Content-Transfer-Encoding: 8bit" "" "marker-body: naïve, 日本語  " ".a dot first" \
@@ -424,6 +425,13 @@ smoke_sending() {
   expect_signed "$domain" "$record" "A signature holds over 8-bit text and lines of any length" "$tmp/arrived-1"
   cmp -s <(sed '1,/^$/d' "$tmp/hard.eml" | tr '\r' ' ') <(sed '1,/^$/d' "$tmp/arrived-1") \
     && pass "Its text arrives as it was sent, spam test and all" || fail "The hard message's text was changed"
+  # As a file has whose every CRLF was made into one again.
+  sed -e $'s/$/\r\r/' -e "s/marker-hard/marker-doubled/" "$tmp/hard.eml" > "$tmp/doubled.eml"
+  said=$(operator send-file "$from" "$tmp/doubled.eml") || fail "Couldn't send doubled line endings: $said"
+  await_arrived "marker-doubled $run" 1 || fail "The message with doubled line endings didn't arrive"
+  expect_signed "$domain" "$record" "A signature holds over doubled line endings" "$tmp/arrived-1"
+  cmp -s <(sed '1,/^$/d' "$tmp/hard.eml" | tr '\r' ' ') <(sed '1,/^$/d' "$tmp/arrived-1") \
+    && pass "They arrive as single ones" || fail "The text with doubled line endings was changed"
   until "${compose[@]}" logs --no-log-prefix rspamd > "$tmp/rspamd.log" 2>&1 \
     && grep -q "qid: <$scored:1>, (default: .*GTUBE" "$tmp/rspamd.log"; do
     [ $tries -lt 20 ] || fail "Rspamd's log doesn't have the message's score"

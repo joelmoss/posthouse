@@ -212,10 +212,19 @@ and have the signature still hold. It isn't in the message as stored.
 
 **It must arrive as it was signed.** So the outbound Postfix is told to change
 nothing: not to encode 8-bit text again, break long lines, or cut short a long
-header (`edge/postfix-outbound/main.cf`). It would still change a CR that isn't
-part of a line ending, so the server makes each one a space before it signs. A
-line among the headers that isn't a header, which only a broken message file
-has, makes Postfix end the headers there, and its signature doesn't hold.
+header (`edge/postfix-outbound/main.cf`). The inbound one adds no header that is
+missing either, since mail to our own Domains comes through it already signed.
+
+Postfix would still put right what isn't laid out as mail must be. So the server
+does that first, to what it sends and never to what it stores (`lay_out` in
+`crates/mime/src/lib.rs`):
+
+- The headers are the ones the parser read the recipients from, and an empty line
+  ends them where the parser says they end. A space before a header's colon goes.
+  So does a line among them that is no header, or whose name mail can't hold, such
+  as one with an accent.
+- A CR just before a line ending goes, as in a file whose line endings were
+  doubled. A CR anywhere else becomes a space.
 
 **No key, no mail.** A key is stored only once it is published. While a Domain
 has none, or has one that can't be read, its mail waits and is tried again. It

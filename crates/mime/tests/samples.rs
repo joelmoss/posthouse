@@ -4,8 +4,8 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use posthouse_mime::{
-    Attachment, BodyText, ParsedMessage, Person, TransferEncoding, blank_stray_crs, body,
-    decode_part, decode_span, parse, strip_headers, subject_key, with_crlf,
+    Attachment, BodyText, ParsedMessage, Person, TransferEncoding, body, decode_part, decode_span,
+    lay_out, parse, strip_headers, subject_key, with_crlf,
 };
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
@@ -928,11 +928,97 @@ fn bare_line_feeds_become_crlf() {
     );
 }
 
+/// `raw` as it would be sent.
+fn laid_out(raw: &str) -> String {
+    let mut raw = raw.as_bytes().to_vec();
+    lay_out(&mut raw);
+    String::from_utf8(raw).unwrap()
+}
+
 #[test]
-fn a_cr_that_ends_no_line_becomes_a_space() {
-    let mut raw = b"\rA: 1\r2\r\n\r\nHi\r\r\nBye\r".to_vec();
+fn a_message_is_laid_out_as_mail_must_be() {
+    let proper = "From: a@example.com\r\nSubject: Hi\r\n there\r\n\r\nBody: text\r\n more\r\n";
+    for raw in [
+        proper.to_owned(),
+        proper.replace('\r', "\r\r"),
+        proper.replace('\r', "\r\r\r"),
+        proper
+            .replace("From:", "From :")
+            .replace("Subject:", "Subject\t :"),
+        proper.replace("Subject:", "\rSubject:"),
+        proper.replace("Subject:", "\x0cSubject:"),
+        // Lines among the headers that aren't headers, or whose names mail can't hold.
+        proper.replace("Subject:", "no colon\r\nSubject:"),
+        proper.replace("Subject:", "X-Café: 1\r\nSubject:"),
+        proper.replace("Subject:", "Two words: 1\r\nSubject:"),
+        proper.replace("Subject:", "Bcc\r: b@example.com\r\nSubject:"),
+        // Lines that end the headers, though they aren't empty.
+        proper.replace("\r\n\r\n", "\r\n\r \r\n"),
+        proper.replace("\r\n\r\n", "\r\n\x0c\r\n"),
+    ] {
+        assert_eq!(laid_out(&raw), proper, "{raw:?}");
+    }
+    assert_eq!(laid_out("A: 1\r2\r\n\r\n3\r4\r\r"), "A: 1 2\r\n\r\n3 4  ");
+    // With no body, or not even an end to its last line.
+    for raw in ["A: 1", "A: 1\r\n", "A: 1\r\n\r\n"] {
+        assert_eq!(laid_out(raw), "A: 1\r\n\r\n", "{raw:?}");
+    }
+}
 
-    blank_stray_crs(&mut raw);
+/// Whatever lines it is made of, a mail server that goes by the rules finds the headers the parser
+/// did, and the same body.
+#[test]
+fn what_is_laid_out_ends_its_headers_where_the_parser_does() {
+    const LINES: &[&str] = &[
+        "To: a@example.com",
+        "To : a@example.com\r",
+        "\rTo: a@example.com",
+        "\x0cTo: a@example.com",
+        "To\r: a@example.com",
+        ":To: a@example.com",
+        "\tb@example.com",
+        "no colon",
+        " ",
+        " \r",
+        "\r",
+        "\r ",
+        "\x0c",
+        "",
+    ];
+    let count = LINES.len();
+    for n in 0..count.pow(4) {
+        let picked = [n, n / count, n / count.pow(2), n / count.pow(3)].map(|n| LINES[n % count]);
+        let raw = picked.join("\r\n") + "\r\n\r\nTo: the body's\r\n";
+        let (read, body) = read_headers(raw.as_bytes());
+        let to = read.iter().filter(|(name, _)| name == "To").count();
 
-    assert_eq!(raw, b" A: 1 2\r\n\r\nHi \r\nBye ");
+        let sent = laid_out(&raw);
+
+        assert_eq!(
+            sent.replace("\r\n", "").find('\r'),
+            None,
+            "{raw:?} became {sent:?}"
+        );
+        let (head, sent_body) = match sent.strip_prefix("\r\n") {
+            Some(body) => ("", body),
+            None => sent.split_once("\r\n\r\n").unwrap(),
+        };
+        let mut body = body;
+        body.retain(|&byte| byte != b'\r' && byte != b' ');
+        assert_eq!(
+            sent_body.replace(['\r', ' '], ""),
+            String::from_utf8(body).unwrap(),
+            "{raw:?}"
+        );
+        let (headers, folds): (Vec<&str>, Vec<&str>) = head
+            .split("\r\n")
+            .filter(|line| !line.is_empty())
+            .partition(|line| !line.starts_with([' ', '\t']));
+        assert!(
+            headers.iter().all(|line| line.starts_with("To:")),
+            "{raw:?} became {sent:?}"
+        );
+        assert_eq!(headers.len(), to, "{raw:?} became {sent:?}");
+        assert!(folds.is_empty() || to > 0, "{raw:?} became {sent:?}");
+    }
 }
