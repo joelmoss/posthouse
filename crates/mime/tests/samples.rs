@@ -811,6 +811,98 @@ fn every_header_with_the_name_is_taken_out_and_nothing_else() {
     assert_eq!(stripped("To: a@example.com\r\n"), "To: a@example.com\r\n");
 }
 
+/// A line can be read as a header though it isn't laid out as one should be. Whoever is read from
+/// a Bcc is sent the message, so the header must go however it was found.
+#[test]
+fn a_header_goes_whatever_its_layout() {
+    for (raw, left) in [
+        // Indented, on the first line, where there is nothing for it to go on with.
+        (
+            " Bcc: bob@example.com\r\nTo: a@example.com\r\n\r\nHi",
+            "To: a@example.com\r\n\r\nHi",
+        ),
+        // Indented, after a line with no colon.
+        (
+            "Hello\r\n Bcc: bob@example.com\r\nTo: a@example.com\r\n\r\nHi",
+            "Hello\r\nTo: a@example.com\r\n\r\nHi",
+        ),
+        (
+            "\x0cBcc: bob@example.com\r\nTo: a@example.com\r\n\r\nHi",
+            "To: a@example.com\r\n\r\nHi",
+        ),
+        (
+            "\rBcc: bob@example.com\r\nTo: a@example.com\r\n\r\nHi",
+            "To: a@example.com\r\n\r\nHi",
+        ),
+        (
+            " Resent-Bcc: bob@example.com\r\nTo: a@example.com\r\n\r\nHi",
+            "To: a@example.com\r\n\r\nHi",
+        ),
+        // Its value goes on over several lines.
+        (
+            "To: a@example.com\r\n\x0cBcc: bob@example.com,\r\n\tcat@example.com,\r\n dan@example.com\r\n\r\nHi",
+            "To: a@example.com\r\n\r\nHi",
+        ),
+        // Headers end at a line with only a CR, so what follows is the body's.
+        (
+            "To: a@example.com\r\n\r\r\nBcc: the body's\r\n",
+            "To: a@example.com\r\n\r\r\nBcc: the body's\r\n",
+        ),
+    ] {
+        assert_eq!(stripped(raw), left, "{raw:?}");
+    }
+}
+
+/// Every header the parser reads, and the body.
+fn read_headers(raw: &[u8]) -> (Vec<(String, Vec<u8>)>, Vec<u8>) {
+    let Some(message) = mail_parser::MessageParser::new().parse(raw) else {
+        return (vec![], raw.to_vec());
+    };
+    let headers = message.root().headers();
+    let headers = headers
+        .iter()
+        .map(|h| (h.raw_name().to_owned(), h.raw_value().to_vec()));
+    let body = message.root().root_part().offset_body() as usize;
+    (headers.collect(), raw[body..].to_vec())
+}
+
+/// `strip_headers` and the parser agree on what is a header, in every arrangement of these lines:
+/// each header to go is gone, and every other one and the body are as they were.
+#[test]
+fn what_is_taken_out_is_what_the_parser_reads() {
+    const LINES: &[&str] = &[
+        "To: a@example.com",
+        "Bcc: b@example.com",
+        " Bcc: b@example.com",
+        "\x0cBcc: b@example.com",
+        "\rBcc: b@example.com",
+        "resent-bcc : b@example.com",
+        ":Bcc: b@example.com",
+        "\tc@example.com",
+        "no colon",
+        " ",
+        "\r",
+        "",
+    ];
+    let goes = |name: &str| ["bcc", "resent-bcc"].contains(&name.to_lowercase().as_str());
+    let count = LINES.len();
+    for n in 0..count.pow(4) {
+        let picked = [n, n / count, n / count.pow(2), n / count.pow(3)].map(|n| LINES[n % count]);
+        let raw = picked.join("\r\n") + "\r\n\r\nBcc: the body's\r\n";
+        let (mut headers, body) = read_headers(raw.as_bytes());
+        headers.retain(|(name, _)| !goes(name));
+
+        let left = stripped(&raw);
+
+        assert_eq!(
+            read_headers(left.as_bytes()),
+            (headers, body),
+            "{raw:?} became {left:?}"
+        );
+        assert_eq!(parse(left.as_bytes()).bcc, [], "{raw:?} became {left:?}");
+    }
+}
+
 #[test]
 fn bare_line_feeds_become_crlf() {
     assert_eq!(
