@@ -478,7 +478,7 @@ impl Engine {
 /// fail, so a store that won't do is left as it was.
 fn open_store(path: &Path, config: &EngineConfig) -> Result<(Store, Option<LastMe>), EngineError> {
     // A path that can't be looked at may hold one.
-    let existed = path.try_exists().unwrap_or(true);
+    let existed = store::is_there(path).unwrap_or(true);
     let mut confirmed = config.signed_in.is_none();
     let opened = Store::open_checked(path, |w| -> Result<_, EngineError> {
         if let Some(signed_in) = config.signed_in {
