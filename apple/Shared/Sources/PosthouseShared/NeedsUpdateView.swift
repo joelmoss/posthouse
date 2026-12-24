@@ -11,14 +11,7 @@ public struct NeedsUpdateView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "arrow.up.circle.fill")
-                .font(.system(size: 40, weight: .regular))
-                .foregroundStyle(.tint)
-                .accessibilityHidden(true)
-            Text("Update Posthouse")
-                .font(.title2.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
+        SmallScreen(icon: "arrow.up.circle.fill", title: "Update Posthouse") {
             Text(
                 "A newer version of Posthouse has used the mail kept on this "
                     + "\(Posthouse.device), and this version can’t open it."
@@ -37,10 +30,5 @@ public struct NeedsUpdateView: View {
                 .padding(.top, 18)
             }
         }
-        .font(.callout)
-        .multilineTextAlignment(.center)
-        .frame(width: 320)
-        .padding(.horizontal, 48)
-        .padding(.vertical, 36)
     }
 }

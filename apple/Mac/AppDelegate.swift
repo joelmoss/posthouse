@@ -6,13 +6,13 @@ import SystemConfiguration
 import os
 
 /// The Mac app's entry point. It shows sign-in while signed out, the main
-/// window while signed in, and that it needs updating when it does, as the
-/// session's state says.
+/// window while signed in, and that it needs updating or can't open the mail
+/// when that is so, as the session's state says.
 @main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let session: Session
-    /// Sign-in, or that Posthouse needs updating.
+    /// Sign-in, or why there is no mail to show.
     private var smallWindow: SmallWindowController?
     private var mainWindow: MainWindowController?
     private var shownState: Session.State?
@@ -121,6 +121,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             showSmallWindow(
                 title: "Update \(Posthouse.name)",
                 screen: NeedsUpdateView(quit: { NSApp.terminate(nil) }))
+        case .mailWontOpen:
+            showSmallWindow(
+                title: "\(Posthouse.name) Can’t Open Your Mail",
+                screen: MailWontOpenView(session: session, quit: { NSApp.terminate(nil) }))
         }
     }
 

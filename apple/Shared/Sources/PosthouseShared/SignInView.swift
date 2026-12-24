@@ -302,9 +302,6 @@ extension SignedOutNotice {
                 + "The mail kept on this \(Posthouse.device) hasn’t been deleted."
         case .keychainFailed:
             return "Posthouse couldn’t read your sign-in from the Keychain. Sign in again."
-        case .engineFailed:
-            return "Posthouse couldn’t open the mail it keeps on this \(Posthouse.device). "
-                + "Sign in again."
         }
     }
 }

@@ -703,7 +703,7 @@ once.
 | Step | Tickets |
 | --- | --- |
 | 1. Delivery | #124 to #130 |
-| 2. Actions and the outbox | #131 to #139, and #155 |
+| 2. Actions and the outbox | #131 to #139, #155 and #157 |
 | 3. Uploads and drafts | #140 to #142 |
 | 4. Compose and send | #143 to #147 |
 | 5. Bounces and suppression | #148 and #149 |

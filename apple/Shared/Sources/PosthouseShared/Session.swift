@@ -51,6 +51,10 @@ public final class Session {
         /// can't open. The mail and the tokens are kept for when the app is
         /// updated, so nothing here can sign out.
         case needsUpdate
+        /// The mail kept here wouldn't open at launch. It and the tokens are
+        /// kept until it opens, or the person has it deleted: `mailProblem`
+        /// says what went wrong last.
+        case mailWontOpen
     }
 
     /// Opens an engine, as `Engine.open` does. Tests open a fake.
@@ -77,6 +81,13 @@ public final class Session {
     /// theirs. Set until `deleteKeptMailAndSignIn()` or `cancelSignIn()`
     /// answers.
     public private(set) var keptMail: KeptMail?
+    /// What went wrong last, in `mailWontOpen`.
+    public private(set) var mailProblem = MailProblem.wontOpen
+    /// What is being tried now, in `mailWontOpen`, so nothing else can start.
+    public private(set) var mailRepair: MailRepair?
+    /// When the person's last try failed, in `mailWontOpen`. Each is a new
+    /// time, so the same failure again still shows.
+    public private(set) var lastFailedTry: Date?
 
     @ObservationIgnored public let settings: Settings
     @ObservationIgnored private let keychain: TokenKeychain
@@ -93,6 +104,8 @@ public final class Session {
         var tokens: TokenPair
         var signedIn: SignedIn
     }
+    /// The pair a launch couldn't open the mail with, in `mailWontOpen`.
+    @ObservationIgnored private var unopened: TokenPair?
     /// Watches the network while the engine runs.
     @ObservationIgnored private var network: NWPathMonitor?
     /// Whether the monitor has said how the network is yet.
@@ -135,6 +148,10 @@ public final class Session {
     /// At launch: opens the engine with the saved pair, or shows sign-in
     /// when there is none.
     public func restore() {
+        let directory = settings.dataDirectory
+        Task.detached(priority: .utility) { [report] in
+            DataDirectory.finishDeleting(directory, report: report)
+        }
         let tokens: TokenPair?
         do {
             tokens = try keychain.read()
@@ -195,7 +212,8 @@ public final class Session {
             }
         case .someoneElses(let signedIn, let addresses):
             hold(
-                SignIn(tokens: tokens, signedIn: signedIn), for: .someoneElses(addresses: addresses))
+                SignIn(tokens: tokens, signedIn: signedIn),
+                for: .someoneElses(addresses: addresses))
         case .unreadable(let signedIn):
             hold(SignIn(tokens: tokens, signedIn: signedIn), for: .unreadable)
         }
@@ -207,7 +225,7 @@ public final class Session {
         guard let signIn = releaseHeldSignIn() else { return }
         do {
             do {
-                try FileManager.default.removeItem(at: settings.dataDirectory)
+                try DataDirectory.delete(settings.dataDirectory, report: report)
             } catch {
                 report(.error, "couldn't delete the kept store: \((error as NSError).code)")
                 throw error
@@ -336,30 +354,79 @@ public final class Session {
         }
     }
 
-    /// Opens the engine with the pair kept beside the store.
+    /// Opens the engine with the pair kept beside the store. One that won't
+    /// open is kept, whatever the reason: it may pass, and the store may hold
+    /// what the server doesn't.
     private func openAtLaunch(with tokens: TokenPair) {
-        let config = config(for: nil)
-        let opened: (Engine, AsyncStream<EngineEvent>)
         do {
-            opened = try openEngine(config, tokens, saveTokens, report)
+            run(try openEngine(config(for: nil), tokens, saveTokens, report))
         } catch EngineError.StoreTooNew {
             needUpdate()
-            return
         } catch {
-            // Until #157, a store that won't open is deleted and the engine starts afresh once.
-            // Otherwise every launch would fail the same way. A sign-in never comes here: it
-            // deletes nothing without asking.
-            report(.error, "couldn't open the engine, so its data is deleted: \(error)")
-            try? FileManager.default.removeItem(at: settings.dataDirectory)
-            do {
-                opened = try openEngine(config, tokens, saveTokens, report)
-            } catch {
-                report(.error, "couldn't open the engine on fresh data: \(error)")
-                state = .signedOut(.engineFailed)
-                return
-            }
+            report(.error, "couldn't open the mail kept here, so it is left: \(error)")
+            unopened = tokens
+            state = .mailWontOpen
         }
-        run(opened)
+    }
+
+    /// Tries again to open the mail that wouldn't at launch.
+    public func openMailAgain() async {
+        guard let tokens = unopened, mailRepair == nil else { return }
+        let problem: MailProblem = mailProblem == .wontStartAfresh ? .wontStartAfresh : .wontOpen
+        await repair(.tryingAgain) { await self.openAgain(with: tokens, orSay: problem) }
+    }
+
+    /// Deletes the mail that wouldn't open, as the person agreed to, then
+    /// syncs afresh with the same tokens. Mail that won't delete is all kept.
+    public func deleteMailAndSyncAgain() async {
+        guard let tokens = unopened, mailRepair == nil else { return }
+        await repair(.deleting) {
+            let directory = self.settings.dataDirectory
+            let deleted = await Task.detached { [report = self.report] in
+                Result { try DataDirectory.delete(directory, report: report) }
+            }.value
+            if case .failure(let error) = deleted {
+                self.report(
+                    .error, "couldn't delete the mail kept here: \((error as NSError).code)")
+                return .wontDelete
+            }
+            return await self.openAgain(with: tokens, orSay: .wontStartAfresh)
+        }
+    }
+
+    /// Runs `work`, and shows what it says went wrong, if anything did. A
+    /// failure waits for a moment, or a quick one would look like nothing
+    /// had been tried.
+    private func repair(_ what: MailRepair, _ work: () async -> MailProblem?) async {
+        mailRepair = what
+        let began = ContinuousClock.now
+        if let problem = await work() {
+            try? await Task.sleep(until: began + .milliseconds(600))
+            mailProblem = problem
+            lastFailedTry = .now
+        }
+        mailRepair = nil
+    }
+
+    /// Opens the engine away from the main actor, since a locked store is
+    /// waited for. Returns `problem` if it won't open.
+    private func openAgain(
+        with tokens: TokenPair, orSay problem: MailProblem
+    ) async -> MailProblem? {
+        let config = config(for: nil)
+        let opened = await Task.detached { [openEngine, saveTokens, report] in
+            Result { try openEngine(config, tokens, saveTokens, report) }
+        }.value
+        do {
+            run(try opened.get())
+        } catch EngineError.StoreTooNew {
+            needUpdate()
+        } catch {
+            report(.warn, "still couldn't open the mail kept here: \(error)")
+            return problem
+        }
+        unopened = nil
+        return nil
     }
 
     private func run(_ opened: (Engine, AsyncStream<EngineEvent>)) {
@@ -472,6 +539,22 @@ public enum KeptMail: Equatable, Sendable {
     case unreadable
 }
 
+/// What went wrong last with mail that wouldn't open at launch.
+public enum MailProblem: Equatable, Sendable {
+    /// It won't open. All of it is still there.
+    case wontOpen
+    /// The person had it deleted, and it wouldn't go. All of it is still
+    /// there.
+    case wontDelete
+    /// It was deleted, and the engine couldn't start afresh.
+    case wontStartAfresh
+}
+
+/// What is being done about mail that wouldn't open at launch.
+public enum MailRepair: Equatable, Sendable {
+    case tryingAgain, deleting
+}
+
 /// Why the app is back at sign-in, for the one line it shows there.
 public enum SignedOutNotice: Equatable, Sendable {
     /// The website revoked this Device, or its sign-in ran out.
@@ -481,8 +564,6 @@ public enum SignedOutNotice: Equatable, Sendable {
     case signInAgain
     /// The Keychain couldn't read or keep the sign-in.
     case keychainFailed
-    /// The engine couldn't open its data.
-    case engineFailed
 
     /// Nothing needs saying when the person signed out.
     init?(_ reason: SignedOutReason) {
