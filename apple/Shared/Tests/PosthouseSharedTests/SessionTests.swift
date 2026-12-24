@@ -276,14 +276,18 @@ import PosthouseTestSupport
 /// The store has gone, and a folder of bodies beside it won't.
 @MainActor
 @Test func whatAnEarlierDeleteLeftDoesntStopTheNext() async throws {
-    let (session, engines, _, store) = try aSessionWhoseMailWontOpen()
-    let dataDirectory = store.deletingLastPathComponent()
     let manager = FileManager.default
-    let leftover = URL(fileURLWithPath: dataDirectory.path + ".deleting", isDirectory: true)
-    let bodies = leftover.appending(path: "bodies")
-    try manager.createDirectory(at: bodies, withIntermediateDirectories: true)
-    try Data("a body".utf8).write(to: bodies.appending(path: "one"))
-    try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: bodies.path)
+    var leftover = URL(fileURLWithPath: "/nonexistent")
+    var bodies = leftover
+    // Before the launch, whose clean-up looks for it.
+    let (session, engines, _, store) = try aSessionWhoseMailWontOpen { dataDirectory in
+        leftover = dataDirectory.appendingPathExtension("deleting")
+        bodies = leftover.appending(path: "bodies")
+        try manager.createDirectory(at: bodies, withIntermediateDirectories: true)
+        try Data("a body".utf8).write(to: bodies.appending(path: "one"))
+        try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: bodies.path)
+    }
+    let dataDirectory = store.deletingLastPathComponent()
     defer {
         try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bodies.path)
         try? manager.removeItem(at: leftover)
@@ -373,6 +377,187 @@ func aSignInPutsBackMailWhoseDeleteNeverFinished(somethingInItsPlace: Bool) asyn
     #expect(try movedAside(from: dataDirectory).isEmpty)
 }
 
+/// It fails rather than make a new store in the place of one that is still there.
+@MainActor
+@Test func aSignInFailsWhileMailMovedAsideWontGoBack() async throws {
+    let manager = FileManager.default
+    let parent = manager.temporaryDirectory.appending(path: "posthouse-\(UUID().uuidString)")
+    let (dataDirectory, store) = try aKeptStore(in: parent)
+    let aside = dataDirectory.appendingPathExtension("deleting-1")
+    try manager.moveItem(at: dataDirectory, to: aside)
+    try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
+    defer {
+        try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+        try? manager.removeItem(at: parent)
+    }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let auth = FakeAuth()
+    let session = aSession(
+        keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
+
+    await #expect(throws: DataDirectory.NotPutBack.self) {
+        try await session.signIn(with: aPair())
+    }
+    await waitUntil { auth.signedOut == [aPair()] }
+
+    #expect(session.state == .signedOut(nil))
+    #expect(auth.checks == 0)
+    #expect(engines.opened == nil)
+    #expect(try keychain.read() == nil)
+    #expect(!manager.fileExists(atPath: dataDirectory.path))
+    #expect(manager.fileExists(atPath: aside.appending(path: store.lastPathComponent).path))
+}
+
+/// A launch opens a store without asking the server whose it is, so it never puts back one that
+/// wasn't beside its own tokens.
+@MainActor
+@Test func aLaunchNeverOpensMailMovedAsideThatMayBeSomeoneElses() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    let manager = FileManager.default
+    let aside = dataDirectory.appendingPathExtension("deleting-1")
+    try manager.moveItem(at: dataDirectory, to: aside)
+    defer { for folder in [dataDirectory, aside] { try? manager.removeItem(at: folder) } }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    try keychain.save(aPair())
+    let session = aSession(
+        keychain: keychain, engines: FakeEngines(), dataDirectory: dataDirectory)
+
+    session.restore()
+
+    #expect(session.state == .signedIn)
+    #expect(!manager.fileExists(atPath: store.path))
+    #expect(try Data(contentsOf: aside.appending(path: "store.sqlite")) == Data("kept".utf8))
+}
+
+/// One store in place, and another moved aside, which may be someone else's. Deleting the first
+/// starts afresh, in that try or a later one.
+@MainActor
+@Test(arguments: ["", aPair().deviceId.uuidString + "-"])
+func deletingMailNeverBringsOtherMailBack(device: String) async throws {
+    let manager = FileManager.default
+    var aside = URL(fileURLWithPath: "/nonexistent")
+    let (session, engines, _, store) = try aSessionWhoseMailWontOpen { dataDirectory in
+        aside = dataDirectory.appendingPathExtension("deleting-\(device)1")
+        try manager.createDirectory(at: aside, withIntermediateDirectories: true)
+        try Data("other".utf8).write(to: aside.appending(path: "store.sqlite"))
+    }
+    defer {
+        for folder in [store.deletingLastPathComponent(), aside] {
+            try? manager.removeItem(at: folder)
+        }
+    }
+    engines.openErrors = Array(repeating: .Bug(reason: "it won't open"), count: 2)
+
+    await session.deleteMailAndSyncAgain()
+    #expect(session.mailProblem == .wontStartAfresh)
+    #expect(!manager.fileExists(atPath: store.path))
+    await session.openMailAgain()
+
+    #expect(session.state == .signedIn)
+    #expect(!manager.fileExists(atPath: store.path))
+    #expect(try Data(contentsOf: aside.appending(path: "store.sqlite")) == Data("other".utf8))
+}
+
+/// The folder can't be listed, and this run has moved nothing aside, so nothing says there is mail
+/// to put back.
+@MainActor
+@Test func aLaunchThatCantLookForMailMovedAsideReportsItAndGoesOn() throws {
+    let manager = FileManager.default
+    let parent = manager.temporaryDirectory.appending(path: "posthouse-\(UUID().uuidString)")
+    try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+    try manager.setAttributes([.posixPermissions: 0o300], ofItemAtPath: parent.path)
+    defer {
+        try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+        try? manager.removeItem(at: parent)
+    }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    try keychain.save(aPair())
+    let reports = Reports()
+    let session = aSession(
+        keychain: keychain, engines: FakeEngines(), reports: reports,
+        dataDirectory: parent.appending(path: "engine"))
+
+    session.restore()
+
+    #expect(session.state == .signedIn)
+    #expect(
+        reports.entries.contains {
+            $0.hasPrefix("error couldn't look for a store that was moved aside")
+        })
+}
+
+/// This run knows where the mail is, so it neither needs to list the folder nor goes on without it.
+@MainActor
+@Test func mailThisRunMovedAsideIsFoundWithoutLookingForIt() async throws {
+    let manager = FileManager.default
+    let parent = manager.temporaryDirectory.appending(path: "posthouse-\(UUID().uuidString)")
+    let (session, engines, _, store) = try aSessionWhoseMailWontOpen(in: parent)
+    let allow = { (mode: Int) in
+        try manager.setAttributes([.posixPermissions: mode], ofItemAtPath: parent.path)
+    }
+    defer {
+        try? allow(0o755)
+        try? manager.removeItem(at: parent)
+    }
+    session.removeStore = { _ in
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o000], ofItemAtPath: parent.path)
+        throw CocoaError(.fileWriteNoPermission)
+    }
+    engines.openErrors = [.Bug(reason: "the store won't open")]
+    await session.deleteMailAndSyncAgain()
+    #expect(session.mailProblem == .wontPutBack)
+
+    await session.openMailAgain()
+    #expect(session.mailProblem == .wontPutBack)
+    #expect(engines.opened == nil)
+    try allow(0o300)
+    await session.openMailAgain()
+
+    #expect(session.state == .signedIn)
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+}
+
+/// The database has gone, and its changes haven't. The engine won't open that, so it is mail to
+/// keep, until the person has it deleted. What a delete leaves of a whole store isn't.
+@MainActor
+@Test func aWALWithNoDatabaseIsMailUntilItIsDeleted() async throws {
+    let manager = FileManager.default
+    let parent = manager.temporaryDirectory.appending(path: "posthouse-\(UUID().uuidString)")
+    let (dataDirectory, store) = try aKeptStore(in: parent)
+    let wal = dataDirectory.appending(path: "store.sqlite-wal")
+    try manager.moveItem(at: store, to: wal)
+    let left = dataDirectory.appendingPathExtension("deleting-1")
+    try manager.createDirectory(at: left, withIntermediateDirectories: true)
+    try Data("agreed".utf8).write(to: left.appending(path: "store.sqlite-wal"))
+    defer {
+        try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+        try? manager.removeItem(at: parent)
+    }
+    let ignore = { (_: LogLevel, _: String) in }
+
+    // It won't delete, nor go back.
+    #expect(throws: DataDirectory.NotPutBack.self) {
+        try DataDirectory.delete(
+            dataDirectory, device: nil,
+            removeStore: { file in
+                #expect(file.lastPathComponent == "store.sqlite-wal")
+                try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
+                throw CocoaError(.fileWriteNoPermission)
+            }, report: ignore)
+    }
+    try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+    DataDirectory.finishDeleting(dataDirectory, report: ignore)
+    #expect(!manager.fileExists(atPath: left.path))
+    #expect(try DataDirectory.putBack(dataDirectory, device: nil, known: nil, report: ignore))
+    #expect(try Data(contentsOf: wal) == Data("kept".utf8))
+
+    try DataDirectory.delete(dataDirectory, device: nil, report: ignore)
+    #expect(try manager.contentsOfDirectory(atPath: parent.path).isEmpty)
+    #expect(try !DataDirectory.putBack(dataDirectory, device: nil, known: nil, report: ignore))
+}
+
 /// The app quit once the store had gone, so only bodies are left. A store is never cleared, even
 /// one with another in its place.
 @MainActor
@@ -455,9 +640,11 @@ private func movedAside(from dataDirectory: URL) throws -> [String] {
 /// A launch with a saved pair, whose engine wouldn't open the store.
 @MainActor
 private func aSessionWhoseMailWontOpen(
-    in parent: URL = FileManager.default.temporaryDirectory, reports: Reports = Reports()
+    in parent: URL = FileManager.default.temporaryDirectory, reports: Reports = Reports(),
+    beforeLaunch: (_ dataDirectory: URL) throws -> Void = { _ in }
 ) throws -> (Session, FakeEngines, TokenKeychain, URL) {
     let (dataDirectory, store) = try aKeptStore(in: parent)
+    try beforeLaunch(dataDirectory)
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     try keychain.save(aPair())
     let engines = FakeEngines()
@@ -517,6 +704,7 @@ private func aSessionWhoseMailWontOpen(
 
     var storeWhenOpened = true
     engines.onOpen = { storeWhenOpened = FileManager.default.fileExists(atPath: store.path) }
+    engines.openErrors = [.StoreNotConfirmed]
     try await session.deleteKeptMailAndSignIn()
 
     #expect(session.keptMail == nil)
@@ -590,6 +778,62 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     #expect(try Data(contentsOf: store) == Data("kept".utf8))
 }
 
+/// What the person is asked about can change before they answer: a newer version uses it, it reads
+/// again and is theirs, or another copy of the app moves it aside and quits.
+@MainActor
+@Test(arguments: ["newer", "theirs", "moved"])
+func deletingKeptMailLooksAtItOnceMoreFirst(change: String) async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    let manager = FileManager.default
+    defer { try? manager.removeItem(at: dataDirectory) }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let auth = FakeAuth()
+    auth.kept = .success(.unreadable(signedIn: FakeAuth.signedIn))
+    let session = aSession(
+        keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
+    try await session.signIn(with: aPair())
+
+    switch change {
+    case "newer":
+        engines.openErrors = [.StoreTooNew]
+        try await session.deleteKeptMailAndSignIn()
+        #expect(session.state == .needsUpdate)
+        #expect(try keychain.read() == nil)
+    case "theirs":
+        try await session.deleteKeptMailAndSignIn()
+        #expect(session.state == .signedIn)
+        #expect(engines.opened?.config.signedIn == FakeAuth.signedIn)
+        #expect(try keychain.read() == aPair())
+    default:
+        try manager.moveItem(
+            at: dataDirectory, to: dataDirectory.appendingPathExtension("deleting-1"))
+        await #expect(throws: DataDirectory.MovedAside.self) {
+            try await session.deleteKeptMailAndSignIn()
+        }
+        #expect(session.state == .signedOut(nil))
+        #expect(engines.opened == nil)
+    }
+
+    #expect(session.keptMail == nil)
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+}
+
+/// It is moved just as the delete begins.
+@Test func aDeleteThatFindsNothingKeepsMailMovedAside() throws {
+    let (dataDirectory, _) = try aKeptStore()
+    let aside = dataDirectory.appendingPathExtension("deleting-1")
+    try FileManager.default.moveItem(at: dataDirectory, to: aside)
+    defer { try? FileManager.default.removeItem(at: aside) }
+
+    #expect(throws: DataDirectory.MovedAside.self) {
+        try DataDirectory.delete(dataDirectory, device: nil) { _, _ in }
+    }
+
+    let store = aside.appending(path: "store.sqlite")
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+}
+
 @MainActor
 @Test func anUnreadableStoreCanBeDeletedToSignIn() async throws {
     let (dataDirectory, store) = try aKeptStore()
@@ -601,6 +845,7 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     let session = aSession(
         keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
     try await session.signIn(with: aPair())
+    engines.openErrors = [.StoreNotConfirmed]
 
     try await session.deleteKeptMailAndSignIn()
 
@@ -629,7 +874,7 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     try await session.signIn(with: aPair())
     #expect(session.state == .signedOut(.signInAgain))
 
-    engines.openErrors = [.Bug(reason: "the disk is full")]
+    engines.openErrors = [.StoreNotConfirmed, .Bug(reason: "the disk is full")]
     await #expect(throws: EngineError.self) { try await session.deleteKeptMailAndSignIn() }
 
     #expect(!FileManager.default.fileExists(atPath: store.path))
@@ -657,6 +902,7 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     try await session.signIn(with: aPair())
 
     try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dataDirectory.path)
+    engines.openErrors = [.StoreNotConfirmed]
     await #expect(throws: (any Error).self) { try await session.deleteKeptMailAndSignIn() }
 
     #expect(manager.fileExists(atPath: store.path))

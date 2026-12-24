@@ -21,15 +21,24 @@ public final class FakeEngines: @unchecked Sendable {
     public var onOpen: () -> Void = {}
     /// Runs as the engine starts.
     public var onStart: () -> Void = {}
-    /// What the next opens fail with, in order, before one works.
-    public var openErrors: [EngineError] = []
+    /// What the next opens fail with, in order, before one works. The session may open the engine
+    /// off the main actor, while a test polls this from it.
+    public var openErrors: [EngineError] {
+        get { lock.withLock { _openErrors } }
+        set { lock.withLock { _openErrors = newValue } }
+    }
+    private let lock = NSLock()
+    private var _openErrors: [EngineError] = []
 
     public init() {}
 
     public var open: Session.OpenEngine {
         { config, tokens, saveTokens, _ in
             self.onOpen()
-            if !self.openErrors.isEmpty { throw self.openErrors.removeFirst() }
+            let error = self.lock.withLock {
+                self._openErrors.isEmpty ? nil : self._openErrors.removeFirst()
+            }
+            if let error { throw error }
             let engine = FakeEngine()
             engine.onStart = { self.onStart() }
             let (events, continuation) = AsyncStream.makeStream(of: EngineEvent.self)
