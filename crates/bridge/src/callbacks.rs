@@ -42,6 +42,9 @@ pub trait Observer: Send + Sync {
     /// These Views have new rows, or rows that changed or went.
     fn views_changed(&self, views: Vec<MailView>);
     fn status(&self, status: SyncStatus);
+    /// The outbox gave up an Action, so its effect has gone.
+    /// `Engine.dropped_actions` says which, and why.
+    fn actions_dropped(&self);
     /// The sign-in has ended, and the engine has deleted its data, unless
     /// the reason is `SignInAgain`. The app deletes the tokens and shows the
     /// sign-in screen.
@@ -75,6 +78,10 @@ impl eng::Observer for ToObserver {
 
     fn status(&self, status: eng::SyncStatus) {
         self.0.status(status.into());
+    }
+
+    fn actions_dropped(&self) {
+        self.0.actions_dropped();
     }
 
     fn signed_out(&self, reason: eng::SignedOutReason) {

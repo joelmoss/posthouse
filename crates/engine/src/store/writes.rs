@@ -2,12 +2,13 @@
 //! spec, section 4), and keeping the threads and views tables in step.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use posthouse_protocol::{Deleted, DeletedKind, Flag, Label, MailboxSummary, Message, Person};
 use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
+use super::outbox::{Shown, lay_over, waiting_on_thread};
 use super::{Error, LastMe, Result, View, role_name};
 
 /// The writes allowed inside one transaction of [`Store::write`].
@@ -70,12 +71,20 @@ impl<'a> Writes<'a> {
         Ok(())
     }
 
-    fn touch(&self, mailbox_id: Uuid, thread_id: Uuid) {
+    pub(super) fn touch(&self, mailbox_id: Uuid, thread_id: Uuid) {
         self.touched.borrow_mut().insert((mailbox_id, thread_id));
     }
 
-    /// Records what `/v1/me` said of the Device.
+    /// Records what `/v1/me` said of the Device. A store that becomes another
+    /// User's, as one with no Mailboxes may, tells them nothing of the last
+    /// one's Actions.
     pub fn set_last_me(&self, last: LastMe) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "DELETE FROM dropped_actions
+                 WHERE EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)",
+            )?
+            .execute([last.user_id])?;
         self.tx
             .prepare_cached(
                 "INSERT INTO last_me (one, user_id, history) VALUES (1, ?1, ?2)
@@ -83,7 +92,16 @@ impl<'a> Writes<'a> {
                    user_id = excluded.user_id, history = excluded.history",
             )?
             .execute(params![last.user_id, last.history])?;
-        Ok(())
+        self.forget_results_before(last.history)
+    }
+
+    /// Records the History the server is in, when a first sync is what heard
+    /// of it.
+    pub fn set_last_history(&self, history: Uuid) -> Result<()> {
+        self.tx
+            .prepare_cached("UPDATE last_me SET history = ?1")?
+            .execute([history])?;
+        self.forget_results_before(history)
     }
 
     /// Adds a Mailbox, or updates one already stored. Its synced version is
@@ -107,8 +125,10 @@ impl<'a> Writes<'a> {
         Ok(())
     }
 
-    /// Removes a Mailbox and everything in it.
-    pub fn remove_mailbox(&self, mailbox_id: Uuid) -> Result<()> {
+    /// Removes a Mailbox and everything in it. Returns whether that dropped
+    /// any Action the server hadn't answered.
+    pub fn remove_mailbox(&self, mailbox_id: Uuid) -> Result<bool> {
+        let dropped = self.drop_actions_of_gone(mailbox_id)?;
         self.tx
             .prepare_cached("DELETE FROM mailboxes WHERE id = ?1")?
             .execute([mailbox_id])?;
@@ -118,7 +138,7 @@ impl<'a> Writes<'a> {
         self.views
             .borrow_mut()
             .retain(|view| view.mailbox_id != mailbox_id);
-        Ok(())
+        Ok(dropped)
     }
 
     /// Records the version the store has synced the Mailbox to.
@@ -361,7 +381,7 @@ impl<'a> Writes<'a> {
         Ok(())
     }
 
-    fn require_mailbox(&self, mailbox_id: Uuid) -> Result<()> {
+    pub(super) fn require_mailbox(&self, mailbox_id: Uuid) -> Result<()> {
         let known = self
             .tx
             .prepare_cached("SELECT 1 FROM mailboxes WHERE id = ?1")?
@@ -374,19 +394,21 @@ impl<'a> Writes<'a> {
     }
 
     /// Works out a Thread's row and its place in each View again from its
-    /// Messages, and removes both if it has none left.
+    /// Messages, with the outbox laid over them, and removes both if it has none left.
     fn refresh_thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<()> {
         struct Part {
+            id: Uuid,
             received_at: String,
             subject: String,
             snippet: String,
             people: [String; 3],
-            read: bool,
+            shown: Shown,
         }
-        let parts = self
+        let mut parts = self
             .tx
             .prepare_cached(
-                r#"SELECT received_at, subject, snippet, "from", "to", cc, read
+                r#"SELECT received_at, subject, snippet, "from", "to", cc, read,
+                     starred, answered, id
                    FROM messages WHERE mailbox_id = ?1 AND thread_id = ?2
                    ORDER BY received_at, id"#,
             )?
@@ -396,10 +418,20 @@ impl<'a> Writes<'a> {
                     subject: row.get(1)?,
                     snippet: row.get(2)?,
                     people: [row.get(3)?, row.get(4)?, row.get(5)?],
-                    read: row.get(6)?,
+                    shown: Shown {
+                        read: row.get(6)?,
+                        starred: row.get(7)?,
+                        answered: row.get(8)?,
+                    },
+                    id: row.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let waiting = waiting_on_thread(self.tx, mailbox_id, thread_id)?;
+        if !waiting.is_empty() {
+            let mut shown: HashMap<_, _> = parts.iter_mut().map(|p| (p.id, &mut p.shown)).collect();
+            lay_over(&waiting, &mut shown);
+        }
 
         self.note_thread_views(mailbox_id, thread_id)?;
         self.tx
@@ -434,8 +466,9 @@ impl<'a> Writes<'a> {
         self.tx
             .prepare_cached(
                 "INSERT OR REPLACE INTO threads (
-                   mailbox_id, id, received_at, subject, snippet, people, message_count, unread)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                   mailbox_id, id, received_at, subject, snippet, people, message_count, unread,
+                   starred)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
             .execute(params![
                 mailbox_id,
@@ -445,7 +478,8 @@ impl<'a> Writes<'a> {
                 newest.snippet,
                 serde_json::to_string(&people)?,
                 i64::try_from(parts.len()).unwrap_or(i64::MAX),
-                parts.iter().any(|part| !part.read),
+                parts.iter().any(|part| !part.shown.read),
+                parts.iter().any(|part| part.shown.starred),
             ])?;
         self.tx
             .prepare_cached(

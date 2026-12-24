@@ -63,6 +63,7 @@ impl Observer for Recorder {
         self.statuses.lock().unwrap().push(status);
         self.changed.notify_waiters();
     }
+    fn actions_dropped(&self) {}
     fn signed_out(&self, reason: SignedOutReason) {
         let open = self.store.lock().unwrap().strong_count();
         *self.open_at_sign_out.lock().unwrap() = Some(open);

@@ -1,11 +1,12 @@
-//! The local store: a copy of each Mailbox's server state in SQLite, and the
-//! queries the message list reads (docs/engine.md, "The store").
+//! The local store: a copy of each Mailbox's server state in SQLite, the outbox
+//! of Actions laid over it, and the queries the message list reads (docs/engine.md, "The store").
 //!
 //! One writer thread takes every write, each inside one transaction. Reads go
 //! through a pool of read-only connections, and with SQLite in WAL mode they
 //! never wait on a write.
 
 mod bodies;
+mod outbox;
 mod reads;
 mod writes;
 
@@ -23,6 +24,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use uuid::Uuid;
 
 pub use bodies::BodySource;
+pub use outbox::{DropReason, DroppedAction, Waiting};
 pub use writes::Writes;
 
 /// The migrations, in order. A store's `user_version` is how many of them it
@@ -32,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0002_bodies.sql"),
     include_str!("store/migrations/0003_history.sql"),
     include_str!("store/migrations/0004_last_me.sql"),
+    include_str!("store/migrations/0005_outbox.sql"),
 ];
 
 /// How many read-only connections the pool keeps.
@@ -53,6 +56,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("the Mailbox {0} isn't in the store")]
     UnknownMailbox(Uuid),
+    #[error("the store holds a dropped Action with no reason it knows")]
+    UnknownDropReason,
     #[error("the store's writer has stopped")]
     WriterStopped,
     /// `Store::write` was called from inside a write, where it would wait
@@ -123,6 +128,8 @@ pub struct Row {
     pub message_count: i64,
     /// Whether any Message lacks the Read Flag.
     pub unread: bool,
+    /// Whether any Message is Starred.
+    pub starred: bool,
 }
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -666,6 +673,55 @@ mod tests {
             assert_eq!(store.synced_history(MAILBOX).unwrap(), None);
             assert_eq!(store.last_me().unwrap(), None);
         }
+    }
+
+    /// Its Threads' rows were worked out before they said whether one is Starred.
+    #[test]
+    fn a_thread_starred_before_rows_said_so_shows_it_once_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let other = Uuid::from_u128(0xa5);
+        let label = Uuid::from_u128(0xa6);
+        drop(Store::open_at(&path, &MIGRATIONS[..4]).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO mailboxes (id, workspace_id, version) VALUES (?1, ?1, 1)",
+            [MAILBOX],
+        )
+        .unwrap();
+        for (thread, starred) in [(THREAD, true), (other, false)] {
+            conn.execute(
+                r#"INSERT INTO messages (mailbox_id, id, thread_id, version, raw, size, received_at,
+                     "from", "to", cc, reply_to, subject, snippet, attachments, read, starred, answered)
+                   VALUES (?1, ?2, ?2, 1, '', 1, '', '[]', '[]', '[]', '[]', '', '', '[]', 0, ?3, 0)"#,
+                rusqlite::params![MAILBOX, thread, starred],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads VALUES (?1, ?2, '', '', '', '[]', 1, 1)",
+                [MAILBOX, thread],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO view_threads VALUES (?1, ?2, ?3, '')",
+                [MAILBOX, label, thread],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+
+        let view = View {
+            mailbox_id: MAILBOX,
+            label_id: label,
+        };
+        let rows = store.rows(view, 0, 10).unwrap();
+        let starred: Vec<_> = rows
+            .iter()
+            .map(|row| (row.thread_id, row.starred))
+            .collect();
+        assert_eq!(starred, [(other, false), (THREAD, true)]);
     }
 
     /// Opens the store as an engine that knows these migrations does, reading who it belongs to.

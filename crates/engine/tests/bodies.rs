@@ -55,6 +55,7 @@ impl Observer for Recorder {
         self.statuses.lock().unwrap().push(status);
         self.changed.notify_waiters();
     }
+    fn actions_dropped(&self) {}
     fn signed_out(&self, _reason: SignedOutReason) {}
 }
 

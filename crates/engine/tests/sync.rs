@@ -25,6 +25,7 @@ use uuid::Uuid;
 enum Heard {
     Views(Vec<View>),
     Status(SyncStatus),
+    Dropped,
     SignedOut(SignedOutReason),
 }
 
@@ -84,6 +85,9 @@ impl Observer for Recorder {
             on_status(&status);
         }
         self.hear(Heard::Status(status));
+    }
+    fn actions_dropped(&self) {
+        self.hear(Heard::Dropped);
     }
     fn signed_out(&self, reason: SignedOutReason) {
         self.hear(Heard::SignedOut(reason));

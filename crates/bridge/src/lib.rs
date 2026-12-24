@@ -3,8 +3,8 @@
 //!
 //! **Async.** UniFFI polls a Rust future from Swift's side, on no tokio
 //! runtime. Every async call here goes straight to an engine call that
-//! already runs where tokio is: `body`, `part`, `sign_out` and `Auth`'s calls
-//! spawn their work onto the engine's own runtime and await its
+//! already runs where tokio is: `body`, `part`, `set_flag`,
+//! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work onto the engine's own runtime and await its
 //! `JoinHandle`, which any executor can poll, and `stop` only sets a flag and
 //! awaits a channel. So the bridge needs neither UniFFI's tokio feature nor
 //! a runtime of its own, and it must never call tokio itself.
@@ -208,6 +208,42 @@ impl Engine {
     pub fn thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>, EngineError> {
         let messages = self.store()?.thread(mailbox_id, thread_id)?;
         messages.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// Sets or clears a Flag on each of these Messages that doesn't show it so
+    /// already, and returns those, for an undo to put back. The change is
+    /// kept, and shows in every read, before this returns, and is sent to the
+    /// server once it can be reached. Calls made one after another, each
+    /// awaited, are applied in that order.
+    pub async fn set_flag(
+        &self,
+        mailbox_id: Uuid,
+        message_ids: Vec<Uuid>,
+        flag: Flag,
+        set: bool,
+    ) -> Result<Vec<Uuid>, EngineError> {
+        Ok(self
+            .inner
+            .set_flag(mailbox_id, message_ids, flag.into(), set)
+            .await?)
+    }
+
+    /// How many Actions the server hasn't answered: what signing out would
+    /// lose.
+    pub fn unsent_actions(&self) -> Result<u32, EngineError> {
+        Ok(self.store()?.unsent_actions()?)
+    }
+
+    /// The Actions the outbox gave up that the person hasn't been told of,
+    /// oldest first.
+    pub fn dropped_actions(&self) -> Result<Vec<DroppedAction>, EngineError> {
+        let dropped = self.store()?.dropped_actions()?;
+        Ok(dropped.into_iter().map(Into::into).collect())
+    }
+
+    /// Forgets the dropped Actions up to `position`: the person has been told.
+    pub async fn forget_dropped_actions(&self, position: i64) -> Result<(), EngineError> {
+        Ok(self.inner.forget_dropped_actions(position).await?)
     }
 
     /// The Message's body, sanitised for the web view. Its raw message is

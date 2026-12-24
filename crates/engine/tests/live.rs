@@ -41,6 +41,7 @@ impl Observer for Recorder {
         }
         self.changed.notify_waiters();
     }
+    fn actions_dropped(&self) {}
     fn signed_out(&self, reason: SignedOutReason) {
         if let Some(server) = &*self.server.lock().unwrap() {
             *self.live_open_at_sign_out.lock().unwrap() = Some(server.live_is_open());

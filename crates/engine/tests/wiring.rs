@@ -34,6 +34,7 @@ impl Observer for Callbacks {
     fn status(&self, status: SyncStatus) {
         let _ = self.0.lock().unwrap().send(status);
     }
+    fn actions_dropped(&self) {}
     fn signed_out(&self, _: SignedOutReason) {}
 }
 

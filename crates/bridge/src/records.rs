@@ -406,6 +406,8 @@ pub struct Row {
     pub message_count: i64,
     /// Whether any Message lacks the Read Flag.
     pub unread: bool,
+    /// Whether any Message is Starred.
+    pub starred: bool,
 }
 
 impl TryFrom<engine_store::Row> for Row {
@@ -421,6 +423,7 @@ impl TryFrom<engine_store::Row> for Row {
             people: people(r.people),
             message_count: r.message_count,
             unread: r.unread,
+            starred: r.starred,
         })
     }
 }
@@ -438,6 +441,69 @@ impl From<protocol::Flag> for Flag {
             protocol::Flag::Read => Flag::Read,
             protocol::Flag::Starred => Flag::Starred,
             protocol::Flag::Answered => Flag::Answered,
+        }
+    }
+}
+
+impl From<Flag> for protocol::Flag {
+    fn from(flag: Flag) -> protocol::Flag {
+        match flag {
+            Flag::Read => protocol::Flag::Read,
+            Flag::Starred => protocol::Flag::Starred,
+            Flag::Answered => protocol::Flag::Answered,
+        }
+    }
+}
+
+/// An Action the outbox gave up, whose effect has gone.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DroppedAction {
+    /// Which one, for `forget_dropped_actions`.
+    pub position: i64,
+    /// The Flags it set and cleared, and on how many Messages.
+    pub add: Vec<Flag>,
+    pub remove: Vec<Flag>,
+    pub message_count: u32,
+    /// The subject of the first of them, if the store held it.
+    pub subject: Option<String>,
+    pub reason: DropReason,
+}
+
+impl From<engine_store::DroppedAction> for DroppedAction {
+    fn from(dropped: engine_store::DroppedAction) -> DroppedAction {
+        let protocol::Change::ChangeFlags {
+            message_ids,
+            add,
+            remove,
+        } = dropped.change;
+        DroppedAction {
+            position: dropped.position,
+            add: add.into_iter().map(Into::into).collect(),
+            remove: remove.into_iter().map(Into::into).collect(),
+            message_count: u32::try_from(message_ids.len()).unwrap_or(u32::MAX),
+            subject: dropped.subject,
+            reason: dropped.reason.into(),
+        }
+    }
+}
+
+/// Why the outbox gave up an Action.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DropReason {
+    /// The server rejected it, and says why, for people.
+    Rejected { title: String },
+    /// Its Mailbox was deleted, or this User can't open it any more.
+    MailboxGone,
+    /// It waited over 90 days, longer than the server remembers Actions.
+    TooOld,
+}
+
+impl From<engine_store::DropReason> for DropReason {
+    fn from(reason: engine_store::DropReason) -> DropReason {
+        match reason {
+            engine_store::DropReason::Rejected(why) => DropReason::Rejected { title: why.title },
+            engine_store::DropReason::MailboxGone => DropReason::MailboxGone,
+            engine_store::DropReason::TooOld => DropReason::TooOld,
         }
     }
 }

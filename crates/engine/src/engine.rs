@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use futures::future::{FutureExt, join_all};
-use posthouse_protocol::TokenPair;
+use posthouse_protocol::{Flag, TokenPair};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Notify, watch};
 use tracing::Dispatch;
@@ -67,6 +67,9 @@ pub trait Observer: Send + Sync {
     /// These Views have new rows, or rows that changed or went.
     fn views_changed(&self, views: Vec<View>);
     fn status(&self, status: SyncStatus);
+    /// The outbox gave up an Action, so its effect has gone. `Store::dropped_actions` says which,
+    /// and why, until the app says that the person has been told.
+    fn actions_dropped(&self);
     /// The sign-in has ended, and the engine has deleted its data, unless the
     /// reason is `SignInAgain`. The app deletes the tokens and shows the
     /// sign-in screen.
@@ -144,6 +147,7 @@ impl From<store::Error> for EngineError {
     fn from(error: store::Error) -> EngineError {
         match error {
             store::Error::TooNew { .. } => EngineError::StoreTooNew,
+            store::Error::UnknownMailbox(_) => EngineError::NotFound,
             error => EngineError::bug(error),
         }
     }
@@ -175,6 +179,14 @@ pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
 /// can't overflow the clock.
 pub(crate) fn time_after(now: SystemTime, wait: Duration) -> SystemTime {
     now.checked_add(wait).unwrap_or_else(|| now + LONGEST_RETRY)
+}
+
+/// The time in seconds since 1970, or 0 before then.
+pub(crate) fn unix_seconds(time: SystemTime) -> i64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    since.map_or(0, |since| {
+        i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+    })
 }
 
 /// Waits `wait`, a time on tokio's clock, which stops while the Mac
@@ -297,6 +309,7 @@ impl Engine {
             dispatch,
             wake: Notify::new(),
             wakes: AtomicU64::new(0),
+            queued: Notify::new(),
             live_retry: Notify::new(),
             woken: Notify::new(),
             live_woken: Notify::new(),
@@ -442,6 +455,53 @@ impl Engine {
     /// The store, for reading.
     pub fn store(&self) -> Result<Arc<Store>, EngineError> {
         self.core.store().ok_or(EngineError::SignedOut)
+    }
+
+    /// Sets or clears a Flag on each of these Messages that doesn't show it so already, and returns
+    /// those, for an undo to put back. The Action is in the outbox before this returns, so it
+    /// outlasts the app, and every read shows it. The server is told once it can be reached.
+    pub async fn set_flag(
+        &self,
+        mailbox_id: Uuid,
+        message_ids: Vec<Uuid>,
+        flag: Flag,
+        set: bool,
+    ) -> Result<Vec<Uuid>, EngineError> {
+        let core = Arc::clone(&self.core);
+        self.core
+            .on_runtime(async move {
+                let store = core.store().ok_or(EngineError::SignedOut)?;
+                let now = unix_seconds((core.clock)());
+                let write = move || {
+                    store.write_views(move |w| w.set_flag(mailbox_id, &message_ids, flag, set, now))
+                };
+                let (changed, views) = tokio::task::spawn_blocking(write)
+                    .await
+                    .map_err(|_| EngineError::bug("the store's write panicked"))??;
+                if !changed.is_empty() {
+                    // Even with no View, as for a Thread with no Label, which may be on show.
+                    core.observer.views_changed(views);
+                    core.want_again(Wanted::mailbox(mailbox_id));
+                    core.queued.notify_one();
+                }
+                Ok(changed)
+            })
+            .await
+    }
+
+    /// Forgets the dropped Actions up to `position`, once the person has been told of them.
+    pub async fn forget_dropped_actions(&self, position: i64) -> Result<(), EngineError> {
+        let core = Arc::clone(&self.core);
+        self.core
+            .on_runtime(async move {
+                let store = core.store().ok_or(EngineError::SignedOut)?;
+                let write = move || store.write(move |w| w.forget_dropped(position));
+                tokio::task::spawn_blocking(write)
+                    .await
+                    .map_err(|_| EngineError::bug("the store's write panicked"))??;
+                Ok(())
+            })
+            .await
     }
 
     /// The Message's body, sanitised for the web view, with remote content
@@ -597,6 +657,11 @@ impl Observer for Guarded {
             self.inner.status(status);
         }
     }
+    fn actions_dropped(&self) {
+        if self.live() {
+            self.inner.actions_dropped();
+        }
+    }
     fn signed_out(&self, reason: SignedOutReason) {
         if self.live() {
             self.inner.signed_out(reason);
@@ -649,6 +714,9 @@ struct Core {
     /// How many times the loop has been woken, so it can tell a new wake
     /// from one whose work it already took.
     wakes: AtomicU64,
+    /// An Action joined the outbox. Unlike `wake`, it doesn't cut short a wait after a failure,
+    /// or each Action taken offline would try again.
+    queued: Notify,
     /// Cuts short a wait to reconnect the live connection has under way.
     live_retry: Notify,
     /// The Mac woke: a wait for a retry checks the wall clock again.
@@ -820,6 +888,7 @@ impl Core {
                 // A wake whose work an earlier pass did.
                 tokio::select! {
                     () = stop.notify.notified() => {}
+                    () = self.queued.notified() => {}
                     () = self.wake.notified() => {}
                 }
                 continue;
@@ -902,6 +971,7 @@ impl Core {
                             break;
                         }
                     }
+                    () = self.queued.notified(), if wait.is_none() => break,
                     () = sleep_until(deadline) => break,
                 }
             }
@@ -923,6 +993,7 @@ impl Core {
             store,
             observer: Arc::clone(&self.observer),
             stopping: Arc::clone(&stop.stopping),
+            clock: Arc::clone(&self.clock),
         };
         let mut targets = BTreeSet::new();
         if work.me {
@@ -969,8 +1040,8 @@ impl Core {
         worst
     }
 
-    /// Puts back work a pass didn't finish, without waking the loop: the
-    /// loop's wait after the failure decides when it runs.
+    /// Adds work without waking the loop, such as what a pass didn't finish:
+    /// the loop's wait after the failure decides when it runs.
     fn want_again(&self, work: Wanted) {
         lock(&self.wanted).merge(work);
     }
@@ -978,7 +1049,7 @@ impl Core {
     /// Fetches `/v1/me`, keeps each Mailbox it lists, and removes any it
     /// doesn't. Returns the Mailboxes the store is behind on: a server
     /// version or history other than the synced one, or no synced version, as
-    /// a new Mailbox has. An answer for someone other than the store's User
+    /// a new Mailbox has, or anything waiting in its outbox. An answer for someone other than the store's User
     /// writes nothing, and ends the sign-in.
     async fn sync_me(&self, cx: &Context) -> Result<Vec<Uuid>, Failure> {
         let me = cx.session.me().await?;
@@ -1005,15 +1076,16 @@ impl Core {
         let listed = me.mailboxes;
         let versions: Vec<(Uuid, i64)> = listed.iter().map(|m| (m.id, m.version)).collect();
         let removing = gone.clone();
-        mailbox::write(&cx.store, move |w| {
+        let (dropped, _) = mailbox::write(&cx.store, move |w| {
             w.set_last_me(LastMe { user_id, history })?;
+            let mut dropped = false;
             for summary in &listed {
                 w.put_mailbox(summary)?;
             }
             for &mailbox_id in &removing {
-                w.remove_mailbox(mailbox_id)?;
+                dropped |= w.remove_mailbox(mailbox_id)?;
             }
-            Ok(())
+            Ok(dropped)
         })
         .await?;
         for mailbox_id in gone {
@@ -1022,8 +1094,12 @@ impl Core {
         if !gone_views.is_empty() {
             self.observer.views_changed(gone_views);
         }
+        if dropped {
+            tracing::warn!("a Mailbox went with Actions waiting for it; dropped");
+            self.observer.actions_dropped();
+        }
         mailbox::read(&cx.store, move |s| {
-            let mut behind = Vec::new();
+            let mut behind = s.mailboxes_waiting()?;
             for (mailbox_id, version) in versions {
                 match s.synced_version(mailbox_id)? {
                     // After a server restore the history is another, even

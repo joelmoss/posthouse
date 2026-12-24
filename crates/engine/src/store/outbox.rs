@@ -1,0 +1,494 @@
+//! The outbox: Actions queued on this Device, laid over the server's state
+//! until it holds them (sync spec, section 9; ADR 0010).
+//!
+//! The `messages` table is only ever the server's state. What the apps read is
+//! that with the outbox replayed over it: [`waiting_on_thread`] finds the
+//! changes that lie over a Thread, and [`Shown::replay`] applies one. A write
+//! to the outbox works out the rows of the Threads it touches again, so listing
+//! a View costs the same however many Actions wait.
+
+use std::collections::HashMap;
+
+use posthouse_protocol::{
+    Action, ActionOutcome, ActionResult, Change, Flag, MAX_ACTION_MESSAGES, MAX_ACTIONS, Problem,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+use super::{Error, Result, Store, Writes};
+
+/// The most bytes of Actions sent in one batch: the server takes 64 KiB, and
+/// this leaves room for what surrounds them. One Action always fits.
+const BATCH_BYTES: usize = 60 * 1024;
+
+/// What a Message shows of what Actions change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Shown {
+    pub(super) read: bool,
+    pub(super) starred: bool,
+    pub(super) answered: bool,
+}
+
+impl Shown {
+    fn flag(&mut self, flag: Flag) -> &mut bool {
+        match flag {
+            Flag::Read => &mut self.read,
+            Flag::Starred => &mut self.starred,
+            Flag::Answered => &mut self.answered,
+        }
+    }
+
+    /// Applies the change, as the server will.
+    fn replay(&mut self, change: &Change) {
+        match change {
+            Change::ChangeFlags { add, remove, .. } => {
+                for flag in add {
+                    *self.flag(*flag) = true;
+                }
+                for flag in remove {
+                    *self.flag(*flag) = false;
+                }
+            }
+        }
+    }
+
+    /// The Flags that are set.
+    pub(super) fn flags(mut self) -> Vec<Flag> {
+        [Flag::Read, Flag::Starred, Flag::Answered]
+            .into_iter()
+            .filter(|flag| *self.flag(*flag))
+            .collect()
+    }
+}
+
+/// The Messages a change is made to.
+fn messages_of(change: &Change) -> &[Uuid] {
+    match change {
+        Change::ChangeFlags { message_ids, .. } => message_ids,
+    }
+}
+
+/// The changes waiting on any of the Thread's Messages, in order.
+pub(super) fn waiting_on_thread(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    thread_id: Uuid,
+) -> Result<Vec<Change>> {
+    conn.prepare_cached(
+        "SELECT action FROM outbox WHERE position IN (
+           SELECT o.position FROM messages m
+           JOIN outbox_messages o ON o.mailbox_id = m.mailbox_id AND o.message_id = m.id
+           WHERE m.mailbox_id = ?1 AND m.thread_id = ?2)
+         ORDER BY position",
+    )?
+    .query_map(params![mailbox_id, thread_id], |row| {
+        row.get::<_, String>(0)
+    })?
+    .map(|action| Ok(serde_json::from_str::<Action>(&action?)?.change))
+    .collect()
+}
+
+/// Lays the changes over the Messages, in order.
+pub(super) fn lay_over(changes: &[Change], messages: &mut HashMap<Uuid, &mut Shown>) {
+    for change in changes {
+        for message_id in messages_of(change) {
+            if let Some(shown) = messages.get_mut(message_id) {
+                shown.replay(change);
+            }
+        }
+    }
+}
+
+/// An Action the outbox gave up, which the person is to be told of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedAction {
+    /// Which one, for [`Writes::forget_dropped`].
+    pub position: i64,
+    pub change: Change,
+    /// The subject of the first Message it names, if the store held it.
+    pub subject: Option<String>,
+    pub reason: DropReason,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    /// The server rejected it, for this reason.
+    Rejected(Problem),
+    /// The User can no longer open its Mailbox, or it was deleted.
+    MailboxGone,
+    /// It waited longer than the server remembers Actions.
+    TooOld,
+}
+
+impl DropReason {
+    fn name(&self) -> &'static str {
+        match self {
+            DropReason::Rejected(_) => "rejected",
+            DropReason::MailboxGone => "mailbox_gone",
+            DropReason::TooOld => "too_old",
+        }
+    }
+}
+
+/// An Action's result, without the wrapper that says the server had seen it.
+fn original(result: &ActionResult) -> &ActionOutcome {
+    match &result.outcome {
+        ActionOutcome::Duplicate { original } => self::original(original),
+        outcome => outcome,
+    }
+}
+
+impl Writes<'_> {
+    /// Sets or clears the Flag on each of these Messages that doesn't show it
+    /// so already, by queueing an Action, and returns those. `now` is in
+    /// seconds since 1970.
+    pub fn set_flag(
+        &self,
+        mailbox_id: Uuid,
+        message_ids: &[Uuid],
+        flag: Flag,
+        set: bool,
+        now: i64,
+    ) -> Result<Vec<Uuid>> {
+        self.require_mailbox(mailbox_id)?;
+        let mut changing = Vec::new();
+        for &message_id in message_ids {
+            let shown = self.shown(mailbox_id, message_id)?;
+            if shown.is_some_and(|mut shown| *shown.flag(flag) != set) {
+                changing.push(message_id);
+            }
+        }
+        for message_ids in changing.chunks(MAX_ACTION_MESSAGES) {
+            let (add, remove) = if set {
+                (vec![flag], vec![])
+            } else {
+                (vec![], vec![flag])
+            };
+            let change = Change::ChangeFlags {
+                message_ids: message_ids.to_vec(),
+                add,
+                remove,
+            };
+            self.queue(mailbox_id, change, now)?;
+        }
+        Ok(changing)
+    }
+
+    /// Puts an Action at the end of the outbox, under a new ID.
+    fn queue(&self, mailbox_id: Uuid, change: Change, now: i64) -> Result<()> {
+        let action = Action {
+            id: Uuid::now_v7(),
+            change,
+        };
+        self.tx
+            .prepare_cached(
+                "INSERT INTO outbox (id, mailbox_id, action, queued_at) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![
+                action.id,
+                mailbox_id,
+                serde_json::to_string(&action)?,
+                now
+            ])?;
+        let position = self.tx.last_insert_rowid();
+        let mut name = self.tx.prepare_cached(
+            "INSERT OR IGNORE INTO outbox_messages (mailbox_id, message_id, position)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for message_id in messages_of(&action.change) {
+            name.execute(params![mailbox_id, message_id, position])?;
+        }
+        self.touch_under("position = ?1", params![position])
+    }
+
+    /// What the Message shows, or `None` if the store doesn't hold it.
+    fn shown(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<Shown>> {
+        let held = self
+            .tx
+            .prepare_cached(
+                "SELECT read, starred, answered FROM messages WHERE mailbox_id = ?1 AND id = ?2",
+            )?
+            .query_row(params![mailbox_id, message_id], |row| {
+                Ok(Shown {
+                    read: row.get(0)?,
+                    starred: row.get(1)?,
+                    answered: row.get(2)?,
+                })
+            })
+            .optional()?;
+        let Some(mut shown) = held else {
+            return Ok(None);
+        };
+        let mut waiting = self.tx.prepare_cached(
+            "SELECT o.action FROM outbox_messages m JOIN outbox o ON o.position = m.position
+             WHERE m.mailbox_id = ?1 AND m.message_id = ?2 ORDER BY m.position",
+        )?;
+        for action in waiting.query_map(params![mailbox_id, message_id], |row| {
+            row.get::<_, String>(0)
+        })? {
+            shown.replay(&serde_json::from_str::<Action>(&action?)?.change);
+        }
+        Ok(Some(shown))
+    }
+
+    /// Notes the Threads that lie under the outbox's Actions `which` picks,
+    /// which are about to join or leave it.
+    fn touch_under(&self, which: &str, params: impl rusqlite::Params) -> Result<()> {
+        let under = self
+            .tx
+            .prepare_cached(&format!(
+                "SELECT DISTINCT m.mailbox_id, m.thread_id
+                 FROM outbox_messages o
+                 JOIN messages m ON m.mailbox_id = o.mailbox_id AND m.id = o.message_id
+                 WHERE o.position IN (SELECT position FROM outbox WHERE {which})"
+            ))?
+            .query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(Uuid, Uuid)>>>()?;
+        for (mailbox_id, thread_id) in under {
+            self.touch(mailbox_id, thread_id);
+        }
+        Ok(())
+    }
+
+    /// Keeps the results the server gave a batch while it was in `history`. A
+    /// rejected Action leaves the outbox for [`Store::dropped_actions`].
+    /// Returns whether there was one.
+    pub fn record_results(
+        &self,
+        mailbox_id: Uuid,
+        history: Option<Uuid>,
+        results: &[ActionResult],
+    ) -> Result<bool> {
+        let mut rejected = false;
+        for result in results {
+            match original(result) {
+                ActionOutcome::Rejected { problem } => {
+                    let reason = DropReason::Rejected(problem.clone());
+                    self.drop_actions(&reason, "id = ?1", params![result.id])?;
+                    rejected = true;
+                }
+                ActionOutcome::Applied { version } => {
+                    self.tx
+                        .prepare_cached(
+                            "UPDATE outbox SET result_version = ?2, result_history = ?3
+                             WHERE id = ?1",
+                        )?
+                        .execute(params![result.id, version, history])?;
+                }
+                ActionOutcome::Duplicate { .. } => unreachable!("unwrapped above"),
+            }
+        }
+        self.settle_outbox(mailbox_id)?;
+        Ok(rejected)
+    }
+
+    /// Takes each Action out of the outbox whose result's version the store
+    /// has reached, in the same history. Its effect is in the server's state
+    /// by then, unless something has changed it since.
+    pub fn settle_outbox(&self, mailbox_id: Uuid) -> Result<()> {
+        let settled = "mailbox_id = ?1 AND EXISTS (
+            SELECT 1 FROM mailboxes m
+            WHERE m.id = ?1 AND outbox.result_version <= m.synced_version
+              AND outbox.result_history = m.synced_history)";
+        self.touch_under(settled, [mailbox_id])?;
+        self.tx
+            .prepare_cached(&format!("DELETE FROM outbox WHERE {settled}"))?
+            .execute([mailbox_id])?;
+        Ok(())
+    }
+
+    /// Forgets every result from another history than the one the server is
+    /// in: a restore may have undone those Actions, so they are sent again
+    /// (sync spec, section 5). It happens as soon as the store hears of the
+    /// restore, so they go before any Action taken since.
+    pub(super) fn forget_results_before(&self, history: Uuid) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "UPDATE outbox SET result_version = NULL, result_history = NULL
+                 WHERE result_version IS NOT NULL AND result_history IS NOT ?1",
+            )?
+            .execute([history])?;
+        Ok(())
+    }
+
+    /// Gives up the Mailbox's Actions that were queued before `then`, in
+    /// seconds since 1970, and still have no result. Returns whether there
+    /// were any.
+    pub fn drop_old_actions(&self, mailbox_id: Uuid, then: i64) -> Result<bool> {
+        self.drop_actions(
+            &DropReason::TooOld,
+            "mailbox_id = ?1 AND queued_at < ?2 AND result_version IS NULL",
+            params![mailbox_id, then],
+        )
+    }
+
+    /// Gives up what waits for a Mailbox that is going. What has a result was
+    /// applied, so it isn't lost.
+    pub(super) fn drop_actions_of_gone(&self, mailbox_id: Uuid) -> Result<bool> {
+        self.drop_actions(
+            &DropReason::MailboxGone,
+            "mailbox_id = ?1 AND result_version IS NULL",
+            [mailbox_id],
+        )
+    }
+
+    /// Moves the outbox's Actions `which` picks to `dropped_actions`.
+    fn drop_actions(
+        &self,
+        reason: &DropReason,
+        which: &str,
+        params: impl rusqlite::Params + Clone,
+    ) -> Result<bool> {
+        self.touch_under(which, params.clone())?;
+        let dropped = self
+            .tx
+            .prepare_cached(&format!(
+                "SELECT position, mailbox_id, action FROM outbox WHERE {which} ORDER BY position"
+            ))?
+            .query_map(params, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, Uuid, String)>>>()?;
+        let problem = match reason {
+            DropReason::Rejected(problem) => Some(serde_json::to_string(problem)?),
+            _ => None,
+        };
+        for (position, mailbox_id, action) in &dropped {
+            let change = serde_json::from_str::<Action>(action)?.change;
+            let subject: Option<String> = self
+                .tx
+                .prepare_cached("SELECT subject FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
+                .query_row(params![mailbox_id, messages_of(&change).first()], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            self.tx
+                .prepare_cached(
+                    "INSERT INTO dropped_actions (action, subject, reason, problem)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![action, subject, reason.name(), problem])?;
+            self.tx
+                .prepare_cached("DELETE FROM outbox WHERE position = ?1")?
+                .execute([position])?;
+        }
+        Ok(!dropped.is_empty())
+    }
+
+    /// Forgets the dropped Actions up to `position`: the person has been told.
+    pub fn forget_dropped(&self, position: i64) -> Result<()> {
+        self.tx
+            .prepare_cached("DELETE FROM dropped_actions WHERE position <= ?1")?
+            .execute([position])?;
+        Ok(())
+    }
+}
+
+/// What waits in one Mailbox's outbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// When the oldest Action with no result was queued, in seconds since
+    /// 1970.
+    pub oldest_unsent: Option<i64>,
+    /// Whether any Action has a result whose version hasn't synced.
+    pub has_results: bool,
+}
+
+impl Store {
+    /// What waits in the Mailbox's outbox.
+    pub fn waiting(&self, mailbox_id: Uuid) -> Result<Waiting> {
+        self.readers.read(|conn| {
+            let waiting = conn
+                .prepare_cached(
+                    "SELECT min(queued_at) FILTER (WHERE result_version IS NULL),
+                       count(result_version) > 0
+                     FROM outbox WHERE mailbox_id = ?1",
+                )?
+                .query_row([mailbox_id], |row| {
+                    Ok(Waiting {
+                        oldest_unsent: row.get(0)?,
+                        has_results: row.get(1)?,
+                    })
+                })?;
+            Ok(waiting)
+        })
+    }
+
+    /// The Mailboxes with anything in their outbox.
+    pub fn mailboxes_waiting(&self) -> Result<Vec<Uuid>> {
+        self.readers.read(|conn| {
+            let mailboxes = conn
+                .prepare_cached("SELECT DISTINCT mailbox_id FROM outbox")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(mailboxes)
+        })
+    }
+
+    /// How many Actions the server hasn't answered, in every Mailbox: what
+    /// deleting the store would lose.
+    pub fn unsent_actions(&self) -> Result<u32> {
+        self.readers.read(|conn| {
+            let count = conn
+                .prepare_cached("SELECT count(*) FROM outbox WHERE result_version IS NULL")?
+                .query_row([], |row| row.get(0))?;
+            Ok(count)
+        })
+    }
+
+    /// The Mailbox's next Actions to send, in order: as many as one batch may
+    /// hold.
+    pub fn next_batch(&self, mailbox_id: Uuid) -> Result<Vec<Action>> {
+        self.readers.read(|conn| {
+            let mut unsent = conn.prepare_cached(
+                "SELECT action FROM outbox WHERE mailbox_id = ?1 AND result_version IS NULL
+                 ORDER BY position LIMIT ?2",
+            )?;
+            let mut rows = unsent.query(params![mailbox_id, MAX_ACTIONS as i64])?;
+            let (mut batch, mut bytes) = (Vec::new(), 0);
+            while let Some(row) = rows.next()? {
+                let action: String = row.get(0)?;
+                bytes += action.len() + 1;
+                if bytes > BATCH_BYTES && !batch.is_empty() {
+                    break;
+                }
+                batch.push(serde_json::from_str(&action)?);
+            }
+            Ok(batch)
+        })
+    }
+
+    /// The Actions given up that the person hasn't been told of, oldest first.
+    pub fn dropped_actions(&self) -> Result<Vec<DroppedAction>> {
+        self.readers.read(|conn| {
+            conn.prepare_cached(
+                "SELECT position, action, subject, reason, problem FROM dropped_actions
+                 ORDER BY position",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .map(|row| {
+                let (position, action, subject, reason, problem) = row?;
+                Ok(DroppedAction {
+                    position,
+                    change: serde_json::from_str::<Action>(&action)?.change,
+                    subject,
+                    reason: match (reason.as_str(), problem) {
+                        ("rejected", Some(problem)) => {
+                            DropReason::Rejected(serde_json::from_str(&problem)?)
+                        }
+                        ("mailbox_gone", _) => DropReason::MailboxGone,
+                        ("too_old", _) => DropReason::TooOld,
+                        _ => return Err(Error::UnknownDropReason),
+                    },
+                })
+            })
+            .collect()
+        })
+    }
+}
