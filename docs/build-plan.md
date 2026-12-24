@@ -664,7 +664,8 @@ data also has a copy with another provider:
 - **Encrypted before it leaves,** as messages and database backups already are.
   The keys are kept somewhere other than with the copy.
 - **Deleted mail goes from it too,** after a fixed time counted from the
-  deletion. The privacy policy says how long.
+  deletion. The privacy policy says how long, with the times in
+  [deleted mail](deleted-mail.md).
 - **Watched and tested:** the watch script raises an alert when the copy falls
   behind. A drill rebuilds the service from it, using nothing at Hetzner, and
   checks that every Message it brings back has its raw message and its
@@ -837,7 +838,8 @@ Outlook blocks us, we want to know early.
      deletion. It undoes a deletion made by a bug or by mistake, and lets a
      restored database find messages deleted since its backup. It doesn't
      guard against a stolen key, which could erase the hidden versions too. A
-     test deletes an object and brings it back.
+     test deletes an object and brings it back. [Deleted mail](deleted-mail.md)
+     says how long it lasts, backups included, and how it comes back.
    - **The engine.** The outbox is kept in the store, and every read shows the
      server's state with the outbox on top. The Thread list must stay as fast
      as now at 100,000 Messages. Signing out with Actions still waiting warns
