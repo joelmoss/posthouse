@@ -199,7 +199,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     private var _flagChanges: [FlagChange] = []
     /// The next change can't be kept, as on a full disk.
     public var failNextFlag = false
-    public var unsent: UInt32 = 0
+    public var unsent: Result<UInt32, EngineError> = .success(0)
     public var dropped: [DroppedAction] = []
 
     /// Changes `threadMessages`, but not the rows, and says nothing: a test yields `viewsChanged`.
@@ -231,7 +231,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         }
     }
 
-    public override func unsentActions() throws -> UInt32 { unsent }
+    public override func unsentActions() throws -> UInt32 { try unsent.get() }
 
     public override func droppedActions() throws -> [DroppedAction] {
         lock.withLock { dropped }

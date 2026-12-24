@@ -519,8 +519,8 @@ too, and replays over the new state as usual.
 If the [History](#histories) changed, an Action still in the outbox may already
 have a result from the old one. That result's version means nothing now, and
 the restore may have lost the Action's effect. So the Device forgets the result
-and sends the Action again with the same ID. It does so before it sends any Action
-taken later, so they apply in the order they were taken.
+and sends the Action again with the same ID. It goes before any Action taken later,
+since the server takes no batch that names [another History](#sending-the-outbox).
 
 ## 6. Messages and Labels
 
@@ -736,6 +736,7 @@ POST /v1/mailboxes/{mailbox_id}/actions
 
 ```json
 {
+  "history": "5f0c8d1e-3b7a-4c52-9e64-d1a2b3c4d5e6",
   "actions": [
     {
       "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d30",
@@ -791,6 +792,13 @@ POST /v1/mailboxes/{mailbox_id}/actions
 }
 ```
 
+- **The batch names the [History](#histories)** the Device believes the server is
+  in, the one it last heard of. If the server is in another, it was restored since,
+  and Actions taken before these may have been lost. So it applies none of the
+  batch, remembers none of it, and answers `410` with the
+  [`changes-expired` problem](#10-errors-and-busy-servers), as for changes. The
+  Device does a [Resync](#resync), then sends its outbox again in order. A Device
+  that has not heard of a History yet sends no Actions.
 - **Order:** the server applies a batch's Actions in order, each in its own
   transaction. A rejected Action doesn't stop the rest: later Actions apply to
   whatever the server's state is then.
@@ -809,9 +817,14 @@ POST /v1/mailboxes/{mailbox_id}/actions
 - **If the request fails** (no connection, a timeout, `5xx`), the engine sends
   the same Actions again with the same IDs. The server applies each ID once.
 - **Remembering Action IDs:** the server keeps each Action's ID and result for
-  90 days, the time a refresh token lasts without use. A Device away longer
-  than that must sign in again, and the engine clears an outbox older than 90
-  days instead of replaying it, telling the person what was dropped.
+  90 days, the time a refresh token lasts without use. The engine never sends an
+  Action that has waited longer than that. It drops it, and tells the person what
+  was dropped.
+- **A Device that hasn't connected for 90 days** usually has no outbox left to
+  drop. Its refresh token has expired, so the server answers `device-revoked`, and
+  the engine [deletes the store](#10-errors-and-busy-servers), outbox included,
+  without saying which Actions went. Only a store kept through that, such as after
+  a [restore](#after-a-restore), still has old Actions to drop and tell of.
 
 ### The Actions
 
@@ -966,7 +979,7 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 | 401 | `sign-in-again` | The server was restored and no longer knows the refresh token (M2). Delete the tokens, keep the store; show the sign-in screen. |
 | 401 | `device-revoked` | The Device was revoked or signed out. If the refresh named a `history`, delete the local store and tokens. If it named none, delete the tokens and [keep the store](#after-a-restore). Show the sign-in screen. |
 | 404 | `not-found` | No such Mailbox for this User, or no such raw message in it. A Mailbox the User can't open also answers `404`. Fetch `/v1/me`. |
-| 410 | `changes-expired` | `since` is older than the oldest kept deletion marker, or belongs to another History. [Resync](#resync). |
+| 410 | `changes-expired` | `since` is older than the oldest kept deletion marker, or it or a batch of Actions belongs to another History. [Resync](#resync). |
 | 413 | `too-large` | The upload or request is over the size limit. Show the person. |
 | 422 | `hash-mismatch` | The uploaded bytes don't match the hash. Rebuild and upload again. |
 | 422 | (Action rejections) | Inside an Action result only. See below. |

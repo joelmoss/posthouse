@@ -604,14 +604,16 @@ impl Session {
             .await
     }
 
-    /// Sends a batch from the Mailbox's outbox.
+    /// Sends a batch from the Mailbox's outbox. If the server isn't in
+    /// `history`, it refuses it with `ChangesExpired`.
     pub(crate) async fn act(
         &self,
         mailbox_id: Uuid,
+        history: Uuid,
         actions: Vec<Action>,
     ) -> Result<ActionResults, Failure> {
         let path = format!("/v1/mailboxes/{mailbox_id}/actions");
-        let request = self.api.post(&path, &Actions { actions })?;
+        let request = self.api.post(&path, &Actions { history, actions })?;
         read(&self.send(request).await?)
     }
 

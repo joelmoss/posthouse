@@ -649,8 +649,8 @@ supports macOS 26 and later.
   became Read by itself has nothing to undo.
 - **A change the outbox gave up** is explained below the Thread list until the
   person presses OK.
-- **Signing out with changes waiting** says how many would be lost, and Return
-  cancels.
+- **Signing out with changes waiting** says how many would be lost, or that some may
+  be when the store can't say, and Return cancels.
 
 ### The Mac app in M1
 

@@ -192,6 +192,10 @@ private func dropped(
 @MainActor
 @Test func aSessionCountsTheChangesTheServerHasntAnswered() throws {
     let (session, engine, _) = try aSignedInSession()
-    engine.unsent = 3
+    engine.unsent = .success(3)
     #expect(session.unsentActions == 3)
+    engine.unsent = .failure(.Bug(reason: "the store is busy"))
+    #expect(session.unsentActions == nil)
+    engine.unsent = .failure(.SignedOut)
+    #expect(session.unsentActions == 0)
 }

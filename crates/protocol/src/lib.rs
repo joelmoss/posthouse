@@ -285,6 +285,9 @@ pub const MAX_ACTION_MESSAGES: usize = 1000;
 /// (section 9).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Actions {
+    /// The history the Device believes the server is in. In another one, the
+    /// server refuses the batch.
+    pub history: Uuid,
     pub actions: Vec<Action>,
 }
 
