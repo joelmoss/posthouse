@@ -5,7 +5,7 @@ use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use std::time::Duration;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
@@ -13,7 +13,7 @@ use tracing::Level;
 
 use crate::problem::Problem;
 use crate::state::AppState;
-use crate::{auth, live, me, raw, sync, web};
+use crate::{actions, auth, live, me, raw, sync, web};
 
 /// Requests to the API are small: bodies of uploads will get their own limit.
 const API_BODY_LIMIT: usize = 64 * 1024;
@@ -25,6 +25,7 @@ pub fn router(state: AppState) -> Router {
         .route("/mailboxes/{mailbox_id}/labels", get(sync::labels))
         .route("/mailboxes/{mailbox_id}/messages", get(sync::messages))
         .route("/mailboxes/{mailbox_id}/changes", get(sync::changes))
+        .route("/mailboxes/{mailbox_id}/actions", post(actions::apply_all))
         // With gzip or zstd, when the request allows it.
         .layer(CompressionLayer::new())
         // Downloads aren't compressed, so a Range counts bytes of the

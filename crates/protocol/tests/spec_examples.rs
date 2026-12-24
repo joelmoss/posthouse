@@ -18,8 +18,19 @@ enum Example {
     /// A type that isn't built yet, and why. No shared type may read it and know any field of it
     /// but `id`.
     NotBuilt(&'static str),
+    /// A list, at the first JSON pointer, that the shared type of this name doesn't read yet, and
+    /// why. The items at these places in it are read as the second type, and no other is.
+    Partly {
+        whole: &'static str,
+        list: &'static str,
+        item: &'static str,
+        read: &'static [usize],
+        why: &'static str,
+    },
+    /// The shared type of this name, but for these fields, which it doesn't know yet, and why.
+    IsBut(&'static str, &'static [&'static str], &'static str),
 }
-use Example::{Holds, Is, NotBuilt};
+use Example::{Holds, Is, IsBut, NotBuilt, Partly};
 
 /// Each example in the spec, in order, under the heading it follows.
 const EXAMPLES: &[(&str, Example)] = &[
@@ -38,16 +49,23 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("Silent push", Holds("/posthouse", "Nudge")),
     (
         "Sending the outbox",
-        NotBuilt("Actions come with their endpoint, in #133"),
+        Partly {
+            whole: "Actions",
+            list: "/actions",
+            item: "Action",
+            read: &[1],
+            why: "`change_labels` comes in #134, and `rename_label` in #137",
+        },
     ),
-    (
-        "Sending the outbox",
-        NotBuilt("Action results come with their endpoint, in #133"),
-    ),
+    ("Sending the outbox", Is("ActionResults")),
     ("Drafts", NotBuilt("`save_draft` comes in #140")),
     (
         "Drafts",
-        NotBuilt("`saved_as` and `saved_because` come in #142"),
+        IsBut(
+            "ActionResult",
+            &["saved_as", "saved_because"],
+            "they come in #142",
+        ),
     ),
     ("Sending", NotBuilt("`send` comes in #143")),
     ("10. Errors and busy servers", Is("Problem")),
@@ -64,8 +82,14 @@ macro_rules! types {
 /// Every shared type, so an example listed as not built is tried against all of them.
 /// `every_shared_type_is_listed` keeps it whole.
 const TYPES: &[(&str, Rewrite)] = types![
+    Action,
+    ActionOutcome,
+    ActionResult,
+    ActionResults,
+    Actions,
     Assertion,
     Attachment,
+    Change,
     Changes,
     Deleted,
     DeletedKind,
@@ -202,6 +226,47 @@ fn every_example_in_the_spec_reads_into_its_type_and_back() {
                 let held = found.json.pointer(pointer).unwrap_or(&Value::Null);
                 if let Err(why) = reads_as(name, held) {
                     wrong.push(format!("{at}: no {name} at {pointer}: {why}"));
+                }
+            }
+            Partly {
+                whole,
+                list,
+                item,
+                read,
+                why,
+            } => {
+                if reads_as(whole, &found.json).is_ok() {
+                    wrong.push(format!(
+                        "{at}: listed as read in part ({why}), but {whole} reads it all now; list \
+                         it as Is(\"{whole}\")"
+                    ));
+                }
+                let items = found.json.pointer(list).and_then(Value::as_array);
+                for (place, json) in items.expect("a list").iter().enumerate() {
+                    match (read.contains(&place), reads_as(item, json)) {
+                        (true, Err(e)) => wrong.push(format!("{at}: {place} isn't a {item}: {e}")),
+                        (false, Ok(())) => {
+                            wrong.push(format!("{at}: {item} reads {place} now; list it as read"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            IsBut(name, missing, why) => {
+                let mut known = found.json.clone();
+                for field in *missing {
+                    let taken = known
+                        .as_object_mut()
+                        .and_then(|fields| fields.remove(*field));
+                    assert!(taken.is_some(), "{at}: it has no {field}");
+                }
+                if let Err(e) = reads_as(name, &known) {
+                    wrong.push(format!("{at}: not a {name}, even without {missing:?}: {e}"));
+                }
+                let (_, rewrite) = TYPES.iter().find(|(listed, _)| listed == name).unwrap();
+                let now = fields_known(*rewrite, &found.json);
+                if missing.iter().any(|field| now.contains(field)) {
+                    wrong.push(format!("{at}: {name} knows one of {missing:?} now ({why})"));
                 }
             }
             NotBuilt(reason) => {

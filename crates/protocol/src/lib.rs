@@ -275,6 +275,67 @@ impl std::fmt::Debug for Refresh {
     }
 }
 
+/// The most Actions one batch holds (section 9).
+pub const MAX_ACTIONS: usize = 100;
+
+/// The most Messages one Action names (section 9).
+pub const MAX_ACTION_MESSAGES: usize = 1000;
+
+/// `POST /v1/mailboxes/{id}/actions`: a batch from the outbox, in order
+/// (section 9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Actions {
+    pub actions: Vec<Action>,
+}
+
+/// Something a User did to mail on a Device. Its ID, which the Device
+/// creates, is also its idempotency key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Action {
+    pub id: Uuid,
+    #[serde(flatten)]
+    pub change: Change,
+}
+
+/// What an Action does. It names no more than it changes, so applying it
+/// depends only on the state it is applied to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Change {
+    /// Sets and clears Flags on each Message. A Flag in both lists is
+    /// cleared.
+    ChangeFlags {
+        message_ids: Vec<Uuid>,
+        add: Vec<Flag>,
+        remove: Vec<Flag>,
+    },
+}
+
+/// What became of each Action in a batch, in the same order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionResults {
+    pub results: Vec<ActionResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionResult {
+    /// The Action's ID.
+    pub id: Uuid,
+    #[serde(flatten)]
+    pub outcome: ActionOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ActionOutcome {
+    /// The Mailbox's version once it was applied.
+    Applied { version: i64 },
+    /// The server had seen this ID before, and gave this result then.
+    Duplicate { original: Box<ActionResult> },
+    /// It changed nothing, and never will under this ID.
+    Rejected { problem: Problem },
+}
+
 /// Where every problem type lives; the part after it names the problem.
 pub const PROBLEM_PREFIX: &str = "https://posthouse.email/problems/";
 

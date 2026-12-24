@@ -54,6 +54,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
     ("deletion_markers", "mail: they are the record of deletions"),
     (
+        "action_results",
+        "mail: what became of each Action, for 90 days",
+    ),
+    (
         "deliveries",
         "routine work changes it constantly; an operator's own action records itself \
          (docs/adr/0028)",

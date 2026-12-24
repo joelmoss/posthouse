@@ -7,8 +7,8 @@ use axum::extract::{FromRequest, FromRequestParts, Query, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use posthouse_protocol::PROBLEM_PREFIX;
 use serde::de::DeserializeOwned;
-use serde_json::json;
 
 #[derive(Debug)]
 pub struct Problem {
@@ -140,6 +140,15 @@ impl Problem {
         )
     }
 
+    /// An Action's rejection: it names more Messages than one may.
+    pub const fn too_many_messages() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too-large",
+            "Too many messages to change at once",
+        )
+    }
+
     pub fn rate_limited(retry_after_seconds: u64) -> Self {
         Self {
             retry_after_seconds: Some(retry_after_seconds),
@@ -170,23 +179,32 @@ impl From<sqlx::Error> for Problem {
     }
 }
 
+/// The problem document, as an answer or an Action's result carries it.
+impl From<Problem> for posthouse_protocol::Problem {
+    fn from(problem: Problem) -> Self {
+        Self {
+            kind: match problem.kind {
+                Some(kind) => format!("{PROBLEM_PREFIX}{kind}"),
+                None => "about:blank".into(),
+            },
+            title: problem.title.into(),
+            status: problem.status.as_u16(),
+            detail: problem.detail,
+        }
+    }
+}
+
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
-        let kind = match self.kind {
-            Some(kind) => format!("https://posthouse.email/problems/{kind}"),
-            None => "about:blank".into(),
-        };
-        let mut body = json!({ "type": kind, "title": self.title, "status": self.status.as_u16() });
-        if let Some(detail) = self.detail {
-            body["detail"] = detail.into();
-        }
-        let mut response = (self.status, Json(body)).into_response();
+        let (status, retry_after_seconds) = (self.status, self.retry_after_seconds);
+        let document = posthouse_protocol::Problem::from(self);
+        let mut response = (status, Json(document)).into_response();
         let headers = response.headers_mut();
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if let Some(seconds) = self.retry_after_seconds {
+        if let Some(seconds) = retry_after_seconds {
             headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         }
         response

@@ -1,0 +1,296 @@
+//! Applying the Actions a Device sends (docs/specs/sync-protocol.md, section 9).
+
+mod common;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::StatusCode;
+use common::mail::*;
+use common::*;
+use posthouse_server::cleanup;
+use posthouse_server::db::MIGRATOR;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn act(app: &Router, token: &str, mailbox: Uuid, actions: &[Value]) -> Response {
+    let request = request("POST", &format!("/v1/mailboxes/{mailbox}/actions"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "actions": actions }).to_string()))
+        .unwrap();
+    send(app, request).await
+}
+
+/// The results of a batch the server took.
+async fn results(app: &Router, token: &str, mailbox: Uuid, actions: &[Value]) -> Value {
+    let response = act(app, token, mailbox, actions).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    response.body["results"].clone()
+}
+
+fn change_flags(messages: &[Uuid], add: &[&str], remove: &[&str]) -> Value {
+    json!({
+        "id": Uuid::now_v7(), "type": "change_flags",
+        "message_ids": messages, "add": add, "remove": remove
+    })
+}
+
+/// The Message's Flags and version, as a Device syncs them.
+async fn synced(app: &Router, token: &str, mailbox: Uuid, message: Uuid) -> (Value, i64) {
+    let path = format!("/v1/mailboxes/{mailbox}/changes?since=0");
+    let page = get_signed_in(app, &path, token).await.body;
+    let found = page["messages"].as_array().unwrap().iter();
+    let message = found.clone().find(|m| m["id"] == json!(message)).unwrap();
+    (
+        message["flags"].clone(),
+        message["version"].as_i64().unwrap(),
+    )
+}
+
+async fn one_message(db: &PgPool, mailbox: Uuid) -> Uuid {
+    message(db, mailbox, "Lunch", "2026-12-01T08:00:00Z", &[]).await
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_batch_applies_in_order_with_a_version_for_each_action(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+    let batch = [
+        change_flags(&[message], &["read", "starred"], &[]),
+        change_flags(&[message], &[], &["read"]),
+    ];
+
+    let results = results(&app, &token, mailbox, &batch).await;
+
+    assert_eq!(
+        results,
+        json!([
+            { "id": batch[0]["id"], "status": "applied", "version": 2 },
+            { "id": batch[1]["id"], "status": "applied", "version": 3 }
+        ])
+    );
+    assert_eq!(
+        synced(&app, &token, mailbox, message).await,
+        (json!(["starred"]), 3)
+    );
+    assert_eq!(version(&db, mailbox).await, 3);
+}
+
+/// As when the first answer was lost, and another change came before the Device tried again.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_batch_sent_again_changes_nothing_and_gets_the_first_results(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+    let batch = [
+        change_flags(&[message], &["starred"], &[]),
+        change_flags(&[message], &["read"], &[]),
+    ];
+    let first = results(&app, &token, mailbox, &batch).await;
+    let unstar = change_flags(&[message], &[], &["starred"]);
+    results(&app, &token, mailbox, &[unstar]).await;
+
+    let again = results(&app, &token, mailbox, &batch).await;
+
+    for (n, action) in batch.iter().enumerate() {
+        let duplicate = json!({ "id": action["id"], "status": "duplicate", "original": first[n] });
+        assert_eq!(again[n], duplicate);
+    }
+    assert_eq!(
+        synced(&app, &token, mailbox, message).await,
+        (json!(["read"]), 4)
+    );
+    assert_eq!(version(&db, mailbox).await, 4);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_same_batch_sent_twice_at_once_applies_once(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+    let batch = [change_flags(&[message], &["starred"], &[])];
+    // Holds the Mailbox until both are waiting for it.
+    let held = begin(&db, mailbox).await;
+    let both = async {
+        tokio::join!(
+            results(&app, &token, mailbox, &batch),
+            results(&app, &token, mailbox, &batch)
+        )
+    };
+    let release = async {
+        let waiting = "SELECT count(*) FROM pg_stat_activity
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        while sqlx::query_scalar::<_, i64>(waiting)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+            < 2
+        {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+    };
+
+    let ((one, other), ()) = tokio::join!(both, release);
+
+    let mut statuses = [&one[0]["status"], &other[0]["status"]];
+    statuses.sort_by_key(|status| status.to_string());
+    assert_eq!(statuses, ["applied", "duplicate"]);
+    assert_eq!(version(&db, mailbox).await, 2);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn changes_to_one_message_from_two_devices_merge(db: PgPool) {
+    let (app, joel, mac) = signed_in_user(&db).await;
+    let phone = sign_in_with_password(&app).await.body["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+
+    // Neither has seen the other's.
+    let starred = change_flags(&[message], &["starred"], &[]);
+    results(&app, &mac, mailbox, &[starred]).await;
+    let read = change_flags(&[message], &["read"], &[]);
+    results(&app, &phone, mailbox, &[read]).await;
+
+    let (flags, _) = synced(&app, &mac, mailbox, message).await;
+    assert_eq!(flags, json!(["read", "starred"]));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_action_that_changes_nothing_is_applied_and_makes_no_version(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let read = one_message(&db, mailbox).await;
+    mark_read(&db, mailbox, read).await;
+    let deleted = one_message(&db, mailbox).await;
+    delete_message(&db, mailbox, deleted).await;
+    let batch = [change_flags(&[read, deleted], &["read"], &[])];
+
+    let results = results(&app, &token, mailbox, &batch).await;
+
+    assert_eq!(results[0]["status"], "applied");
+    assert_eq!(results[0]["version"], 4);
+    assert_eq!(version(&db, mailbox).await, 4);
+}
+
+/// The most Messages one Action may name fit in a request; one more is rejected.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_rejected_action_doesnt_stop_the_rest_and_stays_rejected(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+    let mut most = vec![Uuid::nil(); 999];
+    most.push(message);
+    let mut too_many = most.clone();
+    too_many.push(message);
+    let too_large = change_flags(&too_many, &["starred"], &[]);
+
+    let first = results(&app, &token, mailbox, std::slice::from_ref(&too_large)).await;
+    let next = change_flags(&most, &["read"], &[]);
+    let second = results(&app, &token, mailbox, &[next]).await;
+    let small = change_flags(&[message], &["read"], &[]);
+    let mut reused = change_flags(&[message], &["starred"], &[]);
+    reused["id"] = too_large["id"].clone();
+    let third = results(&app, &token, mailbox, &[reused, small]).await;
+
+    let rejected = json!({
+        "id": too_large["id"], "status": "rejected",
+        "problem": {
+            "type": "https://posthouse.email/problems/too-large",
+            "title": "Too many messages to change at once",
+            "status": 413
+        }
+    });
+    assert_eq!(first, json!([rejected]));
+    assert_eq!(second[0]["status"], "applied");
+    // Under the same ID it stays rejected, and the Action after it is applied.
+    assert_eq!(third[0]["status"], "duplicate");
+    assert_eq!(third[0]["original"], rejected);
+    assert_eq!(third[1]["status"], "applied");
+    let (flags, _) = synced(&app, &token, mailbox, message).await;
+    assert_eq!(flags, json!(["read"]));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn nobody_can_act_on_mail_in_a_mailbox_they_cant_open(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let own = own_mailbox(&db, joel).await;
+    let ada = user(&db, "ada@example.net", None).await;
+    let foreign = own_mailbox(&db, ada).await;
+    let theirs = one_message(&db, foreign).await;
+    let star = [change_flags(&[theirs], &["starred"], &[])];
+
+    let refused = act(&app, &token, foreign, &star).await;
+    // Nor through a Mailbox of their own.
+    let through_own = results(&app, &token, own, &star).await;
+
+    assert_eq!(refused.status, StatusCode::NOT_FOUND);
+    assert_eq!(refused.problem(), "not-found");
+    assert_eq!(through_own[0]["status"], "applied");
+    let starred: bool = sqlx::query_scalar("SELECT starred FROM messages WHERE id = $1")
+        .bind(theirs)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!starred);
+    assert_eq!(version(&db, foreign).await, 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_batch_the_spec_doesnt_allow_is_a_bad_request_and_changes_nothing(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+    let star = || change_flags(&[message], &["starred"], &[]);
+    let mut unknown_type = star();
+    unknown_type["type"] = json!("explode");
+
+    for batch in [
+        (0..101).map(|_| star()).collect(),
+        vec![star(), unknown_type],
+        vec![star(), change_flags(&[message], &["shiny"], &[])],
+    ] {
+        let response = act(&app, &token, mailbox, &batch).await;
+
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        assert_eq!(response.problem(), "bad-request");
+    }
+    assert_eq!(version(&db, mailbox).await, 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn results_are_kept_for_90_days_rejections_included(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+    let applied = change_flags(&[message], &["starred"], &[]);
+    let rejected = change_flags(&vec![message; 1001], &["starred"], &[]);
+    let forgotten = change_flags(&[message], &["read"], &[]);
+    for action in [&applied, &rejected, &forgotten] {
+        results(&app, &token, mailbox, std::slice::from_ref(action)).await;
+    }
+    let age = |days: i32, id: &Value| {
+        sqlx::query("UPDATE action_results SET created_at = now() - make_interval(days => $1) WHERE id = $2::uuid")
+            .bind(days)
+            .bind(id.as_str().unwrap().to_owned())
+            .execute(&db)
+    };
+    age(89, &applied["id"]).await.unwrap();
+    age(89, &rejected["id"]).await.unwrap();
+    age(91, &forgotten["id"]).await.unwrap();
+
+    cleanup::run(&db).await.unwrap();
+
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT result ->> 'status' FROM action_results ORDER BY result ->> 'status'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(kept, ["applied", "rejected"]);
+}
