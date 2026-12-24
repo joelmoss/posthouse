@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The small window the app shows in place of the main one, holding one of
-/// the shared screens: sign-in, or that Posthouse needs updating.
+/// the shared screens: sign-in, or why there is no mail to show.
 @MainActor
 final class SmallWindowController: NSWindowController {
     /// The title isn't drawn, but VoiceOver and the Window menu read it.

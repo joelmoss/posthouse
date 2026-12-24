@@ -111,27 +111,169 @@ import PosthouseTestSupport
     #expect(try keychain.read() == aPair())
 }
 
-@MainActor
-@Test func atLaunchAStoreThatWontOpenIsDeletedAndOpenedAfresh() throws {
-    let dataDirectory = FileManager.default.temporaryDirectory
-        .appending(path: "posthouse-session-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
-    let leftover = dataDirectory.appending(path: "store.sqlite")
-    try Data("not a database".utf8).write(to: leftover)
-    defer { try? FileManager.default.removeItem(at: dataDirectory) }
-    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
-    let engines = FakeEngines()
-    engines.openErrors = [.Bug(reason: "the store won't open")]
-    let reports = Reports()
-    let session = aSession(
-        keychain: keychain, engines: engines, reports: reports, dataDirectory: dataDirectory)
+// MARK: - Mail that won't open at launch
 
+/// The real engine, on a file that isn't a database. Its reason goes to Sentry.
+@MainActor
+@Test func atLaunchAStoreThatWontOpenIsKeptWithItsTokens() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    try Data("ada@example.org says hello".utf8).write(to: store)
+    let before = try Data(contentsOf: store)
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     try keychain.save(aPair())
+    let reports = Reports()
+    let session = Session(
+        settings: Session.Settings(
+            dataDirectory: dataDirectory, serverURL: "https://posthouse.invalid",
+            app: AppVersion(platform: .mac, version: "0.1.0", build: "1")),
+        keychain: keychain, report: reports.report, wakes: NotificationCenter())
+
     session.restore()
+    #expect(session.state == .mailWontOpen)
+    #expect(session.mailProblem == .wontOpen)
+    #expect(session.lastFailedTry == nil)
+    await session.openMailAgain()
+
+    #expect(session.state == .mailWontOpen)
+    #expect(session.lastFailedTry != nil)
+    #expect(session.mailRepair == nil)
+    #expect(try Data(contentsOf: store) == before)
+    #expect(try keychain.read() == aPair())
+    // One error, and a try again is only a breadcrumb.
+    #expect(reports.entries.map { $0.prefix(5) } == ["error", "warn "])
+    for entry in reports.entries {
+        #expect(!entry.contains(dataDirectory.lastPathComponent) && !entry.contains("ada"))
+    }
+}
+
+@MainActor
+@Test func tryingAgainOpensTheMailWithTheSameTokensOnceItCan() async throws {
+    let (session, engines, keychain, store) = try aSessionWhoseMailWontOpen()
+    defer { try? FileManager.default.removeItem(at: store.deletingLastPathComponent()) }
+
+    await session.openMailAgain()
 
     #expect(session.state == .signedIn)
-    #expect(!FileManager.default.fileExists(atPath: leftover.path))
-    #expect(reports.entries.count == 1)
+    #expect(engines.opened?.tokens == aPair())
+    #expect(engines.opened?.config.signedIn == nil)
+    #expect(engines.opened?.engine.started == true)
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+    #expect(try keychain.read() == aPair())
+}
+
+@MainActor
+@Test func tryingAgainOnAStoreFromANewerVersionAsksForAnUpdate() async throws {
+    let (session, engines, _, store) = try aSessionWhoseMailWontOpen()
+    defer { try? FileManager.default.removeItem(at: store.deletingLastPathComponent()) }
+    engines.openErrors = [.StoreTooNew]
+
+    await session.openMailAgain()
+
+    #expect(session.state == .needsUpdate)
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+    // Nothing on the update screen can delete it.
+    await session.deleteMailAndSyncAgain()
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+}
+
+@MainActor
+@Test func deletingMailThatWontOpenSyncsAfreshWithTheSameTokens() async throws {
+    let (session, engines, keychain, store) = try aSessionWhoseMailWontOpen()
+    let dataDirectory = store.deletingLastPathComponent()
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    var folderWhenOpened = true
+    engines.onOpen = {
+        folderWhenOpened = FileManager.default.fileExists(atPath: dataDirectory.path)
+    }
+
+    await session.deleteMailAndSyncAgain()
+
+    #expect(!folderWhenOpened)
+    #expect(!FileManager.default.fileExists(atPath: dataDirectory.path + ".deleting"))
+    #expect(session.state == .signedIn)
+    #expect(engines.opened?.tokens == aPair())
+    #expect(engines.opened?.engine.started == true)
+    #expect(try keychain.read() == aPair())
+}
+
+@MainActor
+@Test func mailThatWontOpenOrDeleteIsAllKept() async throws {
+    let (session, engines, keychain, store) = try aSessionWhoseMailWontOpen()
+    let dataDirectory = store.deletingLastPathComponent()
+    let manager = FileManager.default
+    defer {
+        try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dataDirectory.path)
+        try? manager.removeItem(at: dataDirectory)
+    }
+    // A body goes first or last, whichever the system picks: neither may go without the store.
+    let body = dataDirectory.appending(path: "bodies/one")
+    try manager.createDirectory(
+        at: body.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("a body".utf8).write(to: body)
+    try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dataDirectory.path)
+
+    await session.deleteMailAndSyncAgain()
+
+    #expect(session.state == .mailWontOpen)
+    #expect(session.mailProblem == .wontDelete)
+    #expect(session.lastFailedTry != nil)
+    #expect(engines.opened == nil)
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+    #expect(manager.fileExists(atPath: body.path))
+    #expect(try keychain.read() == aPair())
+}
+
+@MainActor
+@Test func aFreshStoreThatWontOpenEitherSaysTheOldMailIsGone() async throws {
+    let (session, engines, keychain, store) = try aSessionWhoseMailWontOpen()
+    defer { try? FileManager.default.removeItem(at: store.deletingLastPathComponent()) }
+    engines.openErrors = [.Bug(reason: "the disk is full"), .Bug(reason: "the disk is full")]
+
+    await session.deleteMailAndSyncAgain()
+    #expect(session.mailProblem == .wontStartAfresh)
+    await session.openMailAgain()
+
+    #expect(session.state == .mailWontOpen)
+    #expect(session.mailProblem == .wontStartAfresh)
+    #expect(!FileManager.default.fileExists(atPath: store.path))
+    #expect(try keychain.read() == aPair())
+}
+
+/// The app quit part-way through deleting. The person had agreed, so the next launch finishes, and
+/// leaves the store opened since alone.
+@MainActor
+@Test func aLaunchFinishesDeletingWhatThePersonAgreedTo() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    let leftover = URL(fileURLWithPath: dataDirectory.path + ".deleting", isDirectory: true)
+    try FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
+    try Data("old".utf8).write(to: leftover.appending(path: "store.sqlite"))
+    defer {
+        try? FileManager.default.removeItem(at: dataDirectory)
+        try? FileManager.default.removeItem(at: leftover)
+    }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let session = aSession(
+        keychain: keychain, engines: FakeEngines(), dataDirectory: dataDirectory)
+
+    session.restore()
+    await waitUntil { !FileManager.default.fileExists(atPath: leftover.path) }
+
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+}
+
+/// A launch with a saved pair, whose engine wouldn't open the store.
+@MainActor
+private func aSessionWhoseMailWontOpen() throws -> (Session, FakeEngines, TokenKeychain, URL) {
+    let (dataDirectory, store) = try aKeptStore()
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    try keychain.save(aPair())
+    let engines = FakeEngines()
+    engines.openErrors = [.Bug(reason: "the store won't open")]
+    let session = aSession(keychain: keychain, engines: engines, dataDirectory: dataDirectory)
+    session.restore()
+    #expect(session.state == .mailWontOpen)
+    return (session, engines, keychain, store)
 }
 
 // MARK: - Mail an earlier sign-in kept

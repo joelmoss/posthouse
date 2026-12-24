@@ -128,6 +128,12 @@ in SQLite's exclusive mode with no checkpoint on close, since opening the store
 for writing and closing it again would already change those files. The app then
 says it needs updating, and the newer engine opens the store with nothing lost.
 
+A store that won't open for any other reason, such as a damaged file, a migration
+that fails or a file that can't be read, is left as it was too, with any `-wal`
+beside it. SQLite may only make a new `-shm`, which it works out from the `-wal`.
+What an `Error` says is logged and reported, so it gives SQLite's code and never
+SQLite's message, which can hold the store's path, or a value from the store.
+
 The store isn't encrypted: it lives in the app's sandbox container, under
 FileVault.
 
@@ -247,7 +253,10 @@ tests use.
   A token that really has expired gets a `401`, and the engine refreshes.
 - **Each refresh names the History** in the last `/v1/me`, which the store
   keeps. A restored server then knows that it lost the token, and answers
-  `sign-in-again` rather than `device-revoked`.
+  `sign-in-again` rather than `device-revoked`. A store that has never heard one,
+  such as a new one at a launch, names none, and the server then answers
+  `device-revoked` either way. The engine takes that as `sign-in-again`, and keeps
+  the store.
 - A refresh that gets no answer leaves the pair as it was, so the next try
   sends the same refresh token, as the spec's retry rule expects.
 - **A refresh times out after 15 seconds, not the usual 60, and with no
@@ -806,17 +815,27 @@ reading:
   fails. A sign-in never deletes a store without asking.
 - **Open.** A store from a newer version is kept, with the token pair, and
   `state` is `needsUpdate`. `NeedsUpdateView` then says to update, and offers
-  only to quit: there is no engine to sign out of. At launch, any other
-  store that won't open is still deleted and opened afresh once, until #157.
+  only to quit: there is no engine to sign out of.
+- **A store that won't open at launch** is kept, with the token pair, and `state`
+  is `mailWontOpen`. `MailWontOpenView` says so. `openMailAgain()` tries again with
+  the same pair. `deleteMailAndSyncAgain()`, once the person has agreed, deletes
+  the data directory and opens a new store with the same pair. Both work away from
+  the main actor, since a locked store is waited for and a large folder takes a
+  while. `mailRepair` says which is under way, `mailProblem` what went wrong last,
+  and `lastFailedTry` when. The first failure is reported as an error, with no
+  path in it, and later ones as warnings.
+- **Deleting the data directory**, here or in a sign-in, renames it to end in
+  `.deleting` first, then deletes the store, then the rest. If the store won't go,
+  everything is put back. If the app quits part-way, the next launch finishes it.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
 - **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`
   it deletes the pair and returns to sign-in. After `signInAgain` the store
   stays, and sign-in says that the mail hasn't been deleted.
-- **What it shows.** `state` is signed in, needing an update, or signed out,
-  with one line when the Device was revoked or must sign in again, the Keychain
-  failed or the store couldn't open. `status` starts at `syncing` until the
-  engine reports. The app reads through `engine`.
+- **What it shows.** `state` is signed in, needing an update, unable to open the
+  mail, or signed out, with one line when the Device was revoked or must sign in
+  again, or the Keychain failed. `status` starts at `syncing` until the engine
+  reports. The app reads through `engine`.
 - **One sign-in per server.** The Keychain item and the engine's folder,
   `Application Support/Engine/<host>`, are named after the server's host,
   so a Debug build on the local server never shares a sign-in or mail
