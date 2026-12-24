@@ -39,6 +39,9 @@ const READERS: usize = 4;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many pages the WAL grows to before SQLite checkpoints it: its own default.
+const AUTO_CHECKPOINT: i64 = 1000;
+
 /// Why a store call failed. What it says is logged and reported, so it never quotes SQLite, whose
 /// messages can hold the store's path, nor a value from the store, which could be mail.
 #[derive(Debug, thiserror::Error)]
@@ -142,18 +145,32 @@ impl Store {
         Store::open_at(path.as_ref(), MIGRATIONS)
     }
 
+    /// `open`, for a caller that can still fail. Until it calls [`Store::accept`], a WAL that was
+    /// there, or that a migration made, never goes into the database file, which may be damaged.
+    /// The next open that works checks it in.
+    pub(crate) fn open_on_trial(path: &Path) -> Result<Store> {
+        Store::open_trial_at(path, MIGRATIONS)
+    }
+
     /// `open`, for an engine that knows these migrations.
     fn open_at(path: &Path, migrations: &[&str]) -> Result<Store> {
+        let store = Store::open_trial_at(path, migrations)?;
+        store.accept()?;
+        Ok(store)
+    }
+
+    /// `open_on_trial`, for an engine that knows these migrations.
+    fn open_trial_at(path: &Path, migrations: &[&str]) -> Result<Store> {
         // Before the store is opened for writing, which alone changes its
         // files: closing it again would check its WAL in and delete it.
         check_version(version_on_disk(path)?, migrations)?;
-        // If it fails, a WAL that was there stays too, rather than go into a database that may be
-        // damaged. The next open that works checks it in.
         let mut conn = open_writer(path, has_wal(path)?)?;
-        migrate(&mut conn, migrations)?;
+        if migrate(&mut conn, migrations)? {
+            // Now there is a WAL, if there wasn't.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        }
 
         let readers = Readers::open(path)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         let (writer, jobs) = mpsc::channel::<Job>();
         let writer_thread = std::thread::Builder::new()
             .name("posthouse-store-writer".into())
@@ -169,6 +186,24 @@ impl Store {
             writer_thread: Some(writer_thread),
             readers,
         })
+    }
+
+    /// Ends the trial [`Store::open_on_trial`] began: SQLite checkpoints the WAL as it grows, and as
+    /// the store closes.
+    pub(crate) fn accept(&self) -> Result<()> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let job: Job = Box::new(move |conn| {
+            let accepted = conn
+                .pragma_update(None, "wal_autocheckpoint", AUTO_CHECKPOINT)
+                .and_then(|()| {
+                    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+                });
+            let _ = reply.send(accepted);
+        });
+        let writer = self.writer.as_ref().ok_or(Error::WriterStopped)?;
+        writer.send(job).map_err(|_| Error::WriterStopped)?;
+        answer.recv().map_err(|_| Error::WriterStopped)??;
+        Ok(())
     }
 
     /// Runs `f` on the writer thread, inside one transaction, and waits for
@@ -233,7 +268,8 @@ impl Drop for Store {
     }
 }
 
-/// A connection that writes. With `keep_wal`, closing it leaves the WAL alone.
+/// A connection that writes, and never checkpoints the WAL by itself. With `keep_wal`, closing it
+/// leaves the WAL alone too.
 fn open_writer(path: &Path, keep_wal: bool) -> Result<Connection> {
     let conn = Connection::open(path)?;
     // Before any pragma, so that one waits for another opener too.
@@ -244,14 +280,15 @@ fn open_writer(path: &Path, keep_wal: bool) -> Result<Connection> {
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(Error::NotWal(mode));
     }
+    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
 }
 
-/// Runs the migrations the store hasn't run, and sets its `user_version`.
-/// It reads the version and migrates inside one `IMMEDIATE` transaction, so
-/// a second opener of a new file waits, then sees the version reached.
-fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
+/// Runs the migrations the store hasn't run, sets its `user_version`, and says whether there were
+/// any. It reads the version and migrates inside one `IMMEDIATE` transaction, so a second opener of
+/// a new file waits, then sees the version reached.
+fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let done: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     // Again, since a newer engine may have opened the store meanwhile.
@@ -266,7 +303,7 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
         tx.pragma_update(None, "user_version", known)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(done < known)
 }
 
 /// Fails if a store at version `found` is a newer engine's.

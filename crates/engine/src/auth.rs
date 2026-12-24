@@ -142,7 +142,7 @@ impl Auth {
             if !path.try_exists()? {
                 return Ok(None);
             }
-            let store = Store::open(&path)?;
+            let store = Store::open_on_trial(&path)?;
             let (last, mailboxes) = (store.last_me()?, store.mailboxes()?);
             Ok(Some((store, last, mailboxes)))
         };

@@ -269,12 +269,14 @@ impl Engine {
         let path = config.data_dir.join(STORE_FILE);
         let store = match config.signed_in {
             Some(signed_in) => open_confirmed(&path, signed_in)?,
-            None => Store::open(&path)?,
+            None => Store::open_on_trial(&path)?,
         };
         std::fs::create_dir_all(config.data_dir.join(BODIES_DIR)).map_err(EngineError::bug)?;
         let api = Api::new(seams.transport, &config.app);
         let dropped = Arc::new(AtomicBool::new(false));
         let history = store.last_me()?.map(|last| last.history);
+        // Nothing after this can fail.
+        store.accept()?;
         let session = Arc::new(Session::new(api, tokens, history, token_store));
         let dispatch = log::dispatch(logger, seams.log_level);
         let bodies = Arc::new(Bodies::new(
@@ -478,11 +480,11 @@ impl Engine {
 
 /// Opens the store if it is this User's or empty, and tells it who signed in.
 /// `Auth::kept_store` said so earlier, but the file may have changed or stopped
-/// reading since.
+/// reading since. The store is still on trial.
 fn open_confirmed(path: &Path, signed_in: LastMe) -> Result<Store, EngineError> {
     // A path that can't be looked at may hold one.
     let existed = path.try_exists().unwrap_or(true);
-    let opened = Store::open(path).and_then(|store| {
+    let opened = Store::open_on_trial(path).and_then(|store| {
         let last = store.last_me()?;
         let own = last.is_some_and(|last| last.user_id == signed_in.user_id)
             || store.mailboxes()?.is_empty();

@@ -520,6 +520,20 @@ enum Broken {
     Unreadable,
     ReadOnly,
     FolderUnreadable,
+    /// The store opens, then `bodies/` can't be made. Its last changes are still in the WAL.
+    BodiesBlocked,
+    /// The store opens, then who it belongs to can't be read, with changes still in its WAL.
+    OwnerUnreadable,
+}
+
+/// A connection that leaves every change it makes in the WAL, as an app that quit does.
+#[cfg(unix)]
+fn leaving_a_wal(path: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let no_checkpoint = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+    conn.set_db_config(no_checkpoint, true).unwrap();
+    conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    conn
 }
 
 /// Every file in the folder and its bytes, but the `-shm`, which SQLite works out again from the WAL.
@@ -552,6 +566,8 @@ async fn a_store_that_wont_open_at_launch_is_left_as_it_was_until_it_does() {
         Unreadable,
         ReadOnly,
         FolderUnreadable,
+        BodiesBlocked,
+        OwnerUnreadable,
     ] {
         let server = FakeServer::new();
         let mailbox = server.add_mailbox();
@@ -575,10 +591,21 @@ async fn a_store_that_wont_open_at_launch_is_left_as_it_was_until_it_does() {
                 std::fs::write(&path, bytes).unwrap();
             }
             MigrationFails => {
-                let conn = rusqlite::Connection::open(&path).unwrap();
-                let no_checkpoint = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
-                conn.set_db_config(no_checkpoint, true).unwrap();
+                let conn = leaving_a_wal(&path);
                 conn.pragma_update(None, "user_version", 3).unwrap();
+            }
+            BodiesBlocked => {
+                leaving_a_wal(&path)
+                    .execute_batch("CREATE TABLE unsent (what TEXT)")
+                    .unwrap();
+                std::fs::remove_dir_all(data_dir.join("bodies")).unwrap();
+                std::fs::write(data_dir.join("bodies"), "").unwrap();
+            }
+            OwnerUnreadable => {
+                let changed = leaving_a_wal(&path)
+                    .execute("UPDATE last_me SET history = CAST('Lunch?' AS BLOB)", [])
+                    .unwrap();
+                assert_eq!(changed, 1);
             }
             Unreadable => set_mode(&path, 0o000),
             ReadOnly => set_mode(&path, 0o444),
@@ -613,6 +640,11 @@ async fn a_store_that_wont_open_at_launch_is_left_as_it_was_until_it_does() {
                 let conn = rusqlite::Connection::open(&path).unwrap();
                 conn.pragma_update(None, "user_version", 4).unwrap();
             }
+            BodiesBlocked => std::fs::remove_file(data_dir.join("bodies")).unwrap(),
+            OwnerUnreadable => {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute("DELETE FROM last_me", []).unwrap();
+            }
             _ => set_mode(&path, 0o644),
         }
         let (engine, _) = open(&server, data_dir);
@@ -621,6 +653,62 @@ async fn a_store_that_wont_open_at_launch_is_left_as_it_was_until_it_does() {
             1,
             "{broken:?}"
         );
+    }
+}
+
+/// An older engine's store is migrated, then the engine fails to open. The migration only adds to
+/// the WAL: neither it nor what was there goes into the database file, however big the WAL.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_store_migrated_by_a_launch_that_fails_keeps_its_database_file() {
+    for wal_left in [true, false] {
+        let server = FakeServer::new();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("engine");
+        drop(open(&server, data_dir.clone()));
+        settle().await;
+        let path = data_dir.join("store.sqlite");
+        let conn = if wal_left {
+            leaving_a_wal(&path)
+        } else {
+            rusqlite::Connection::open(&path).unwrap()
+        };
+        // More than the 1000 pages at which SQLite checkpoints by itself.
+        conn.execute_batch(
+            "DROP TABLE last_me; PRAGMA user_version = 3; CREATE TABLE unsent (what BLOB);
+             INSERT INTO unsent VALUES (zeroblob(5000000));",
+        )
+        .unwrap();
+        drop(conn);
+        let wal = data_dir.join("store.sqlite-wal");
+        assert_eq!(wal.exists(), wal_left);
+        std::fs::remove_dir(data_dir.join("bodies")).unwrap();
+        std::fs::write(data_dir.join("bodies"), "").unwrap();
+        let database = std::fs::read(&path).unwrap();
+        let changes = if wal_left {
+            std::fs::read(&wal).unwrap()
+        } else {
+            vec![]
+        };
+
+        let failed = try_open(&server, data_dir.clone()).0.map(|_| ());
+
+        assert!(matches!(failed, Err(EngineError::Bug { .. })), "{failed:?}");
+        assert!(std::fs::read(&path).unwrap() == database, "{wal_left}");
+        assert!(
+            std::fs::read(&wal).unwrap().starts_with(&changes),
+            "{wal_left}"
+        );
+
+        std::fs::remove_file(data_dir.join("bodies")).unwrap();
+        drop(open(&server, data_dir.clone()));
+        settle().await;
+        assert!(!wal.exists(), "an open that works checks the WAL in");
+        let kept: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT length(what) FROM unsent", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 5_000_000);
     }
 }
 
