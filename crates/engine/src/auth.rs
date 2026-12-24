@@ -1,13 +1,14 @@
 //! Signing in, before there is an engine: passkey or password, each ending
-//! in a token pair (sync spec, section 2). `Auth` keeps nothing on disk. It
-//! also says whether a new sign-in may open the store an earlier one left.
+//! in a token pair (sync spec, section 2). `Auth` never keeps the tokens. It
+//! also says whether a new sign-in may open the store an earlier one left, and
+//! tells the store who signed in.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use posthouse_protocol::{
-    Assertion, NewDevice, PasskeyOptions, PasskeySignIn, PasswordSignIn, TokenPair,
+    Assertion, MailboxSummary, NewDevice, PasskeyOptions, PasskeySignIn, PasswordSignIn, TokenPair,
 };
 use tokio::runtime::Handle;
 use uuid::Uuid;
@@ -25,7 +26,7 @@ const TRY_LATER: Duration = Duration::from_secs(60);
 /// `user_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeptStore {
-    /// The store is this User's, or there is none. `Engine::open` may go
+    /// The store is this User's, or was empty or missing. `Engine::open` may go
     /// ahead, with `EngineConfig::user_id` set to them.
     Usable { user_id: Uuid },
     /// It is another User's, and deleting it loses whatever the server
@@ -37,6 +38,24 @@ pub enum KeptStore {
     /// There is a store, but it can't be read, or doesn't say whose it is. It
     /// may be anyone's, and may read next time.
     Unreadable { user_id: Uuid },
+}
+
+/// A store an earlier sign-in left, open, and what it says of its owner.
+struct Kept {
+    store: Store,
+    last: Option<LastMe>,
+    mailboxes: Vec<MailboxSummary>,
+}
+
+impl Kept {
+    fn read(path: &Path) -> store::Result<Kept> {
+        let store = Store::open(path)?;
+        Ok(Kept {
+            last: store.last_me()?,
+            mailboxes: store.mailboxes()?,
+            store,
+        })
+    }
 }
 
 pub struct Auth {
@@ -129,6 +148,10 @@ impl Auth {
     /// tokens: a store may hold work that exists nowhere else, and only its
     /// own User may see it.
     ///
+    /// A store that is theirs, or empty, or not there yet, is told their User and the server's
+    /// History before this answers. If the server is restored before the store's first sync, the
+    /// refresh can then name the History the tokens are from, and the store is kept.
+    ///
     /// A store another connection has locked is waited for, for a few
     /// seconds. A store from a newer engine fails with `StoreTooNew`.
     pub async fn kept_store(
@@ -137,16 +160,14 @@ impl Auth {
         tokens: &TokenPair,
     ) -> Result<KeptStore, EngineError> {
         let path = data_dir.join(STORE_FILE);
-        let read = move || -> store::Result<_> {
-            if !path.try_exists()? {
-                return Ok(None);
-            }
-            let store = Store::open(&path)?;
-            let (last, mailboxes) = (store.last_me()?, store.mailboxes()?);
-            Ok(Some((store, last, mailboxes)))
-        };
-        let read = self.handle.spawn_blocking(read).await;
-        let kept = read.map_err(|_| EngineError::bug("reading the store panicked"))?;
+        let kept = self
+            .blocking(move || {
+                if !path.try_exists()? {
+                    return Ok(None);
+                }
+                Kept::read(&path).map(Some)
+            })
+            .await?;
         if let Err(error @ store::Error::TooNew { .. }) = kept {
             return Err(error.into());
         }
@@ -155,37 +176,65 @@ impl Auth {
         let access_token = tokens.access_token.clone();
         let me = self.run(async move { api.me(&access_token).await }).await?;
         let user_id = me.user.id;
-        let (store, last, mailboxes) = match kept {
+        let kept = match kept {
             Ok(Some(kept)) => kept,
-            Ok(None) => return Ok(KeptStore::Usable { user_id }),
+            Ok(None) => {
+                let data_dir = data_dir.to_owned();
+                self.blocking(move || {
+                    std::fs::create_dir_all(&data_dir)?;
+                    Kept::read(&data_dir.join(STORE_FILE))
+                })
+                .await??
+            }
             Err(_) => return Ok(KeptStore::Unreadable { user_id }),
         };
-        match last {
-            Some(last) if last.user_id == user_id => Ok(KeptStore::Usable { user_id }),
-            Some(_) => Ok(KeptStore::SomeoneElses {
-                user_id,
-                addresses: mailboxes
-                    .into_iter()
-                    .filter_map(|mailbox| mailbox.primary_address)
-                    .collect(),
-            }),
-            None if mailboxes.is_empty() => Ok(KeptStore::Usable { user_id }),
-            // From before stores said whose they are. It is this User's only
-            // if they can open every Mailbox in it, and now it says so.
+        let theirs = match kept.last {
+            // Nobody's: everything a store holds is in a Mailbox. A sign-in that went no further
+            // leaves one, with its User recorded.
+            _ if kept.mailboxes.is_empty() => true,
+            Some(last) if last.user_id == user_id => true,
+            Some(_) => {
+                return Ok(KeptStore::SomeoneElses {
+                    user_id,
+                    addresses: kept
+                        .mailboxes
+                        .into_iter()
+                        .filter_map(|mailbox| mailbox.primary_address)
+                        .collect(),
+                });
+            }
+            // From before stores said whose they are. It is this User's only if they can open every
+            // Mailbox in it.
             None => {
                 let listed = |id| me.mailboxes.iter().any(|m| m.id == id);
-                if !mailboxes.iter().all(|kept| listed(kept.id)) {
-                    return Ok(KeptStore::Unreadable { user_id });
-                }
-                let history = me.history;
-                let claim =
-                    move || store.write(move |w| w.set_last_me(LastMe { user_id, history }));
-                match self.handle.spawn_blocking(claim).await {
-                    Ok(Ok(())) => Ok(KeptStore::Usable { user_id }),
-                    _ => Ok(KeptStore::Unreadable { user_id }),
-                }
+                kept.mailboxes.iter().all(|kept| listed(kept.id))
             }
+        };
+        if !theirs {
+            return Ok(KeptStore::Unreadable { user_id });
         }
+        // Each Mailbox keeps the History it was synced in, so one from before a restore still
+        // resyncs.
+        let history = me.history;
+        let store = kept.store;
+        let told = self
+            .blocking(move || store.write(move |w| w.set_last_me(LastMe { user_id, history })))
+            .await?;
+        match told {
+            Ok(()) => Ok(KeptStore::Usable { user_id }),
+            Err(_) => Ok(KeptStore::Unreadable { user_id }),
+        }
+    }
+
+    /// Runs what waits on the store's files away from the runtime's tasks.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> store::Result<T> + Send + 'static,
+    ) -> Result<store::Result<T>, EngineError> {
+        self.handle
+            .spawn_blocking(work)
+            .await
+            .map_err(|_| EngineError::bug("reading the store panicked"))
     }
 
     /// Signs out a Device that signed in but never opened an engine, so it

@@ -54,7 +54,7 @@ store.write(move |w| {
 
 | Table | What |
 | --- | --- |
-| `last_me` | What the last `/v1/me` said: the User the store belongs to, and the server's History. Empty until the first one, and in an older store until its next one |
+| `last_me` | What the last `/v1/me` said: the User the store belongs to, and the server's History. A sign-in records it before the first sync. It is empty in an older store until its next `/v1/me` |
 | `mailboxes` | Each Mailbox from `/v1/me`, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
 | `labels` | Each Label, as the protocol sends it |
 | `messages` | Each Message, with every field in section 6 of the sync spec |
@@ -139,7 +139,7 @@ The sync client keeps the store up to date with the server, as the
 
 ### Signing in
 
-`Auth` signs in before there is an engine. It keeps nothing on disk.
+`Auth` signs in before there is an engine. It never keeps the tokens.
 
 - `passkey_begin()` returns the WebAuthn options the system's passkey sheet
   needs. `Auth` remembers the challenge.
@@ -155,7 +155,8 @@ The sync client keeps the store up to date with the server, as the
 - `kept_store(data_dir, tokens)` says whose store an earlier sign-in left
   there. The app calls it before it keeps the tokens or opens an engine. It
   fetches `/v1/me` and names the User, as `user_id`, in each answer:
-  - `Usable`: the store is this User's, or there is none.
+  - `Usable`: the store is this User's, or was empty or missing. A store with
+    no Mailboxes holds nothing, so it is anyone's.
   - `SomeoneElses`: it is another User's, with its Mailboxes' primary
     addresses.
   - `Unreadable`: there is a store, but it can't be read, or doesn't say whose
@@ -163,8 +164,16 @@ The sync client keeps the store up to date with the server, as the
     step. It may read next time, so the app must not take it for anyone's.
 
   A store from before `last_me` is the User's only if `/v1/me` lists every
-  Mailbox in it, and then the check records them as its User. Otherwise it is
-  `Unreadable`.
+  Mailbox in it. Otherwise it is `Unreadable`.
+
+  Before it answers `Usable`, the check records the User and the server's
+  History in the store, making the store if there is none. The app keeps the
+  tokens after that, so a refresh always names the History they came from, even
+  if the app quits before its first sync. If the server is then restored, it
+  answers `sign-in-again` and the store is kept. Each Mailbox still keeps the
+  History it was synced in, so a changed History still means a Resync. If the
+  check can't record them, the answer is `Unreadable`, or for a new store the
+  call fails.
 - `sign_out(tokens)` signs out a Device that never opened an engine, such as
   when the person decides to keep someone else's store.
 
