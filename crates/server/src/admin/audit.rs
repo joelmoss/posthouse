@@ -24,7 +24,17 @@ const PAGE: usize = 50;
 /// a table added later shows nothing until someone has checked it and added
 /// it here.
 const SHOWN: &[(&str, &[&str])] = &[
-    ("workspaces", &["id", "name", "created_at"]),
+    (
+        "workspaces",
+        &[
+            "id",
+            "name",
+            "created_at",
+            "sending_allowed",
+            "sending_first_allowed_at",
+            "sending_paused_at",
+        ],
+    ),
     (
         "workspace_members",
         &["workspace_id", "user_id", "created_at"],
@@ -146,6 +156,9 @@ const SHOWN: &[(&str, &[&str])] = &[
             "created_at",
         ],
     ),
+    // Written when an operator settles an uncertain one (`deliver::settle`).
+    // The rest of a Delivery's row holds its envelope, or is of no use here.
+    ("deliveries", &["state"]),
     // Written when a dead job is run again (`jobs::run_again`).
     ("jobs", &["kind", "attempts", "dead_at", "run_at"]),
 ];
@@ -368,14 +381,14 @@ fn time(value: &str) -> Result<Option<DateTime>, ()> {
     (time.year() >= 1).then_some(Some(time)).ok_or(())
 }
 
-/// The tables an entry can be about: those with an audit trigger, and the two
-/// the server records itself.
+/// The tables an entry can be about: those with an audit trigger, and the
+/// three the server records itself.
 async fn tables(conn: &mut PgConnection) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar!(
         r#"SELECT c.relname::text AS "name!"
            FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
            WHERE t.tgfoid = 'audit_row'::regproc AND c.relnamespace = 'public'::regnamespace
-           UNION SELECT unnest(ARRAY['jobs', 'web_sessions'])
+           UNION SELECT unnest(ARRAY['deliveries', 'jobs', 'web_sessions'])
            ORDER BY 1"#
     )
     .fetch_all(conn)

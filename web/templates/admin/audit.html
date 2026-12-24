@@ -3,7 +3,7 @@
 {% block on_audit %} aria-current="page"{% endblock %}
 {% block content %}
 <h1>Audit trail</h1>
-<p class="lede">Who changed a Workspace's people and setup, and every sign-in and sign-out, for the last 12 months. Times are in UTC.</p>
+<p class="lede">Who changed a Workspace's people and setup, every sign-in and sign-out, and what an operator did to a Delivery or a job, for the last 12 months. Times are in UTC.</p>
 <search>
   <form class="filter" method="get" action="/audit">
     <div class="field{% if errors.workspace.is_some() %} invalid{% endif %}">

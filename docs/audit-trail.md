@@ -30,7 +30,12 @@ The trail never covers mail, and the page makes sure of it. It shows the
 values of the columns listed in `crates/server/src/admin/audit.rs`, which were
 checked to hold no subject, content or recipient of a message. Any other
 column, and the row ID of any other table, shows as "not shown". Add a new
-audited table to that list once it has been checked.
+audited table or column to that list once it has been checked.
+
+Allowing or pausing a Workspace's sending is a change to `workspaces`: the actor
+gives the reason, and `sending_allowed`, `sending_first_allowed_at` and
+`sending_paused_at` say what changed and when. Of a Delivery, only `state` is
+shown, since the rest of its row holds who the message is from and to.
 
 ## What an entry holds
 

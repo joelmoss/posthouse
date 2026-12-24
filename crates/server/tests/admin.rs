@@ -6,11 +6,13 @@ mod common;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use common::sender::{MESSAGE, Sender};
 use common::web::{Page, load, sign_up};
 use common::{PASSWORD, app, setup};
 use posthouse_server::admin::{self, Listener, Settings};
 use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
+use posthouse_server::deliver::{DELIVER_JOB, Settle};
 use posthouse_server::jobs::{self, Kinds, NewJob, Ran, RunAgain};
 use posthouse_server::state::{AppState, Settings as ServerSettings};
 use serde_json::{Value, json};
@@ -365,6 +367,68 @@ async fn an_entry_about_a_table_nobody_has_checked_shows_no_values(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn who_let_a_workspace_send_or_paused_it_is_shown_with_when(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    joel.pause().await;
+    let times: Vec<String> = sqlx::query_scalar(
+        "SELECT unnest(ARRAY[to_jsonb(sending_first_allowed_at), to_jsonb(sending_paused_at)]) #>> '{}'
+         FROM workspaces",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+
+    let page = open(&db, "/audit?table=workspaces").await;
+
+    for shown in ["operator: placement tests", "operator: looks like spam"]
+        .into_iter()
+        .chain(times.iter().map(String::as_str))
+        .chain(["sending_allowed"])
+    {
+        assert!(page.text.contains(shown), "{shown}: {}", page.text);
+    }
+    assert!(!page.text.contains("not shown"), "{}", page.text);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_settled_delivery_shows_its_states_and_nothing_else(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    sqlx::query("UPDATE deliveries SET state = 'uncertain'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(joel.settle(delivery, 0, Settle::Sent).await);
+
+    let page = open(&db, "/audit?table=deliveries").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    for shown in [
+        &delivery.to_string(),
+        "Moss household",
+        "operator: looked in the log",
+        "<code>uncertain</code>",
+        "<code>handed_over</code>",
+    ] {
+        assert!(page.text.contains(shown), "{shown}: {}", page.text);
+    }
+    assert!(!page.text.contains("not shown"), "{}", page.text);
+
+    // Should an entry ever hold the envelope, it stays hidden.
+    sqlx::query(
+        "INSERT INTO audit_entries (actor, table_name, row_id, action, after)
+         SELECT 'clean-up', 'deliveries', id::text, 'create', to_jsonb(d) FROM deliveries d",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let page = open(&db, "/audit?table=deliveries").await;
+    assert!(page.text.contains("recipients"), "{}", page.text);
+    for hidden in ["joel@example.com", "ann@example.org", "cat@example.net"] {
+        assert!(!page.text.contains(hidden), "{hidden}: {}", page.text);
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn the_job_queue_shows_what_is_waiting_failing_and_dead(db: PgPool) {
     job(&db, "rdap-age", Some("waiting-key"), 0, false).await;
     job(&db, "dbl-lookup", Some("failing-key"), 3, false).await;
@@ -388,12 +452,14 @@ async fn the_job_queue_shows_what_is_waiting_failing_and_dead(db: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_job_that_may_read_mail_shows_no_key_payload_or_error(db: PgPool) {
-    let id = job(&db, "read-mail", Some("key@example.net"), 8, true).await;
-    for path in ["/jobs".to_owned(), format!("/jobs/{id}")] {
-        let page = open(&db, &path).await;
-        assert!(page.text.contains("read-mail"), "{}", page.text);
-        for hidden in ["key@example.net", "payload@example.net", "the error of"] {
-            assert!(!page.text.contains(hidden), "{hidden} on {path}");
+    for kind in ["read-mail", DELIVER_JOB] {
+        let id = job(&db, kind, Some("key@example.net"), 8, true).await;
+        for path in ["/jobs".to_owned(), format!("/jobs/{id}")] {
+            let page = open(&db, &path).await;
+            assert!(page.text.contains(kind), "{}", page.text);
+            for hidden in ["key@example.net", "payload@example.net", "the error of"] {
+                assert!(!page.text.contains(hidden), "{hidden} on {path}");
+            }
         }
     }
 }
