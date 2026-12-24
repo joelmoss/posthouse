@@ -226,7 +226,8 @@ days.
 Postfix writes addresses in its log, and repeats whatever other servers reply.
 So `edge/postfix-outbound/log-filter` runs Postfix, reads all it writes down a
 pipe, and passes on only what is safe. The unfiltered log is never written
-anywhere.
+anywhere: the shared `main.cf` sends it to standard output, so an environment
+that sets only its names is filtered too.
 
 - **What is kept:** the time, the process, the queue ID, the Delivery's ID, the
   other server's name
@@ -254,9 +255,11 @@ The local stack has two more parts for this:
   starts with `refused`.
 
 With the stack up (`bin/dev up`) and the server running (`bin/dev serve`), you
-need a Domain that is Sending-ready. `bin/dev smoke` makes one,
-`smoke-sending.posthouse.test`, with the Address `hello@`. To use a Domain of
-your own, sign up with `records-ready.test` and follow the notes in
+need a Domain that is Sending-ready. `bin/dev sender` makes one,
+`smoke-sending.posthouse.test`, with the Address `hello@`. The local DNS has no
+records for it, so the server's hourly Checks drop it to Verified after two or
+three hours. Run `bin/dev sender` again to make it Sending-ready again, which
+works while the server is running. To use a Domain of your own, sign up with `records-ready.test` and follow the notes in
 `infra/local/coredns/records.zone`.
 
 Write a message file, with a blank line between its headers and its text:
@@ -273,6 +276,7 @@ It works.
 Then allow the Workspace to send, send the file, and see what arrived:
 
 ```sh
+bin/dev sender
 bin/dev operator allow-sending smoke-sending.posthouse.test "trying it out"
 bin/dev operator send-file hello@smoke-sending.posthouse.test hello.eml
 bin/dev arrived 2
