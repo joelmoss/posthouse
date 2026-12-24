@@ -66,9 +66,11 @@ what state the Delivery is in now, and what to do:
 | The Delivery is | What to do |
 | --- | --- |
 | Uncertain | Postfix may or may not have the message. Check Postfix's log before you resend it, or the message could be sent twice. The steps are in [sending mail](sending-mail.md#uncertain-deliveries). |
-| Failed | It was not sent, and won't be tried again. The message has to be sent afresh. |
+| Failed, and never handed over | It was not sent, and won't be tried again. The message has to be sent afresh. |
+| Failed, after a handover | It won't be tried again, but Postfix may have the message: it may have been closed as not sent with no log to check, or its answer came too late. Look for the Delivery's ID, with any handover number, in Postfix's log and the server's errors before you send the message afresh, or it could be sent twice. |
 | Handed over | Nothing. Postfix has the message. |
-| Waiting, or being handed over | Nothing. The job's death couldn't settle it, or it has been resent since. The page links to its new job. If there is none yet, the hourly clean-up queues one. |
+| Waiting | Nothing. The job's death couldn't settle it, or it has been resent since. The page links to its new job. If there is none yet, the hourly clean-up queues one. |
+| Being handed over | Wait for its new job, as above. That job sends nothing: it makes the Delivery uncertain, unless Postfix's answer comes first. Then settle it. |
 | Gone | Nothing. It was deleted with its Mailbox. |
 
 The kinds that can't be run again are listed in `crates/server/src/jobs.rs`.

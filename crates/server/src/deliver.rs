@@ -295,6 +295,11 @@ impl Subject {
             handover => format!("{}:{handover}", self.id),
         }
     }
+
+    /// Whether Postfix was never given the message, so a failed one certainly wasn't sent.
+    pub(crate) fn never_handed_over(&self) -> bool {
+        self.handovers == 0
+    }
 }
 
 /// The Delivery a `deliver` job with this payload is for.
