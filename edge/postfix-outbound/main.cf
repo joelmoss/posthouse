@@ -55,6 +55,10 @@ disable_vrfy_command = yes
 # message in Postfix's.
 enable_long_queue_ids = yes
 
+# The log goes to standard output, down the pipe to log-filter, and nowhere
+# else: written to syslog or a file, it would hold addresses.
+maillog_file = /dev/stdout
+
 # Postfix's own troubles are in its log, never mailed out.
 notify_classes =
 
