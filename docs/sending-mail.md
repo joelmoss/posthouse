@@ -6,7 +6,8 @@ becomes a Delivery, how a job hands that to the outbound Postfix, and how
 Postfix sends it on. Then comes how [the sender is told](#telling-the-sender)
 when a Delivery fails. It ends with how to try it locally.
 
-This is the first path through sending. It isn't on production yet.
+This is the first path through sending. A new server, production's included, has
+all of it but sends nothing until an operator [turns sending on](#turning-sending-on).
 
 ## Who may send
 

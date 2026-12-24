@@ -408,19 +408,10 @@ Tailscale's settings, an installed secret, and Postgres:
   Caddy's in place, as a renewal writes it, and a new one, forced by
   removing Caddy's and restarting it, each offered with no reload by hand.
 
-It also checks that the edge role refuses to run without the Rspamd
-overlay, or with one holding `logging.inc`, and that it removes log files Rspamd wrote before its settings were
-in place, as on Hetzner's image.
-
-Last, `bin/deploy` ships stand-in builds (`test/stand-in-server`) to the
-container, whose `/health`, through Caddy, names the build and the role
-it signs in to Postgres as. It checks that a first build which fails
-stops the server and is removed; that a deploy migrates as `posthouse_admin` and serves
-as `posthouse`; that `--rollback` switches to the previous build; and that
-a build which fails `/health` is switched back on its own and dropped.
-
-`test/verify-outbound.yml` checks the outbound Postfix, once it has been taken
-off the server and added back, with a preview first, to a running inbound one:
+The outbound Postfix is then taken off the server and added back, after a preview,
+which must leave the inbound one running. Settings that don't check out must stop
+the run and leave the outbound one running too. `test/verify-outbound.yml` then
+checks it:
 - its two names, its listener on loopback alone, and that each instance stops
   and restarts without the other;
 - mail to a stand-in for another provider (`test/stand-in-provider`), inside the
@@ -428,8 +419,20 @@ off the server and added back, with a preview first, to a running inbound one:
   Its names end in `.test`, so none of it can leave the container;
 - that nothing from a message or a reply reaches the journal, and its service
   can't reach the journal past the filter;
+- its next start after someone has tried `postfix start` by hand;
 - its queue after a restart, Postfix stopping when the filter dies or won't
   start, and its restart when the package is installed again.
+
+It also checks that the edge role refuses to run without the Rspamd
+overlay, or with one holding `logging.inc`, and that it removes log files Rspamd wrote before its settings were
+in place, as on Hetzner's image.
+
+Next, `bin/deploy` ships stand-in builds (`test/stand-in-server`) to the
+container, whose `/health`, through Caddy, names the build and the role
+it signs in to Postgres as. It checks that a first build which fails
+stops the server and is removed; that a deploy migrates as `posthouse_admin` and serves
+as `posthouse`; that `--rollback` switches to the previous build; and that
+a build which fails `/health` is switched back on its own and dropped.
 
 Then `test/verify-monitoring.yml` runs the watch script against a stand-in
 for Sentry (`test/stand-in-sentry`), which records what it is sent. With
@@ -542,7 +545,7 @@ sudo ss -Hltnp 'sport = :2526'
 On the Mac, it can't be reached from outside. This must time out or be refused:
 
 ```sh
-nc -vz -w 5 mx1.posthousemail.net 2526
+nc -vz -G 5 mx1.posthousemail.net 2526
 ```
 
 The names. The first line is its own, and must differ from the third, the inbound
@@ -550,8 +553,8 @@ one's. The second is the one it greets with, and must be the same as the last, t
 reverse DNS of the IP it sends from:
 
 ```sh
-postconf -c /etc/postfix-outbound -h myhostname smtp_helo_name
-postconf -h myhostname
+sudo postconf -c /etc/postfix-outbound -h myhostname smtp_helo_name
+sudo postconf -h myhostname
 dig +short -x "$(ip -4 route get 1.1.1.1 | grep -oP 'src \K\S+')"
 ```
 
@@ -582,14 +585,16 @@ sudo systemctl start posthouse-watch
 sudo systemctl start posthouse-postfix-outbound
 ```
 
-A security update leaves it running, on the new build. It must say `active` twice,
-and the two process numbers must differ:
+A security update leaves it running, on the new build. The package's install waits
+for its restart. The two process numbers must differ, `active` must come twice, and
+the last line must be `/usr/lib/postfix/sbin/master`, with no `(deleted)` after it:
 
 ```sh
-sudo cat /var/spool/postfix-outbound/pid/master.pid
+systemctl show --property=MainPID posthouse-postfix-outbound
 sudo apt-get install --reinstall --yes postfix
-sudo cat /var/spool/postfix-outbound/pid/master.pid
+systemctl show --property=MainPID posthouse-postfix-outbound
 systemctl is-active postfix posthouse-postfix-outbound
+sudo sh -c 'readlink /proc/$(tr -d " " </var/spool/postfix-outbound/pid/master.pid)/exe'
 ```
 
 A reboot does too. Do it at a quiet moment:
