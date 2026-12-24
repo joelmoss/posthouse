@@ -82,8 +82,8 @@ private let group = "TEAMID.email.posthouse.shared"
     #expect(!described.contains("secret"), "\(described)")
 }
 
-/// A read that fails isn't "no tokens": at launch that would remove the
-/// engine's data and ask to sign in again (#64).
+/// A read that fails isn't "no tokens": at launch that would ask the person to sign in again, with
+/// a sign-in still in the Keychain.
 @Test func aReadTheKeychainRefusesThrows() throws {
     let items = FakeSecItems()
     let keychain = TokenKeychain(accessGroup: group, items: items)

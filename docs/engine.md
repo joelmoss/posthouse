@@ -121,7 +121,8 @@ make a new store at once, the second waits, then finds it made.
 
 A store from an older engine is migrated, and keeps what it holds. One from a
 newer engine, at a `user_version` this one doesn't know, may hold work the
-server hasn't got. So `Store::open` fails with `Error::TooNew` and leaves the
+server hasn't got ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)).
+So `Store::open` fails with `Error::TooNew` and leaves the
 database, its `-wal` and its `-shm` as they were. It reads the version first,
 in SQLite's exclusive mode with no checkpoint on close, since opening the store
 for writing and closing it again would already change those files. The app then
@@ -785,7 +786,9 @@ first, then a Sign-in address and password. `Session` does the rest but
 reading:
 
 - **Launch.** `restore()` reads the pair and opens and starts the engine,
-  or leaves the app signed out.
+  or leaves the app signed out. With no pair, any store there is kept for the
+  next sign-in
+  ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)).
 - **Sign-in.** `signIn(with:)` asks `keptStore`, opens the engine for the User
   it names, keeps the new pair, then starts the engine. If the kept store is
   another User's, or can't be read, or stops reading before the engine opens,
@@ -800,8 +803,7 @@ reading:
 - **Open.** A store from a newer version is kept, with the token pair, and
   `state` is `needsUpdate`. `NeedsUpdateView` then says to update, and offers
   only to quit: there is no engine to sign out of. At launch, any other
-  store that won't open is deleted and opened afresh once, since it only
-  copies what the server holds.
+  store that won't open is still deleted and opened afresh once, until #157.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
 - **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`

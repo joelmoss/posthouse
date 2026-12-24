@@ -334,10 +334,9 @@ public final class Session {
             needUpdate()
             return
         } catch {
-            // The folder is only a copy of what the server holds, so a store
-            // that won't open is deleted and the engine starts afresh once.
-            // Otherwise every launch would fail the same way. A sign-in never
-            // comes here: it deletes nothing without asking.
+            // Until #157, a store that won't open is deleted and the engine starts afresh once.
+            // Otherwise every launch would fail the same way. A sign-in never comes here: it
+            // deletes nothing without asking.
             report(.error, "couldn't open the engine, so its data is deleted: \(error)")
             try? FileManager.default.removeItem(at: settings.dataDirectory)
             do {
