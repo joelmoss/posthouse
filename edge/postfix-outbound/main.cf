@@ -28,12 +28,22 @@ smtpd_client_restrictions = permit_mynetworks, reject
 smtpd_relay_restrictions = permit_mynetworks, reject
 authorized_submit_users =
 
-# It delivers nothing itself: every recipient's mail goes to their Domain's
-# MX, with no relay.
+# It delivers nothing itself. Mail to a Domain that is Receiving goes to our own
+# port 25, as anyone else's does, and all other mail to its Domain's MX, with no
+# relay. A Domain at an earlier stage still gets its mail at its old provider,
+# whatever Addresses it has here.
+#
+# The server says which Domains are Receiving, each time a message is tried.
+# When it can't, the message waits. The inbound instance is found by the name
+# they share, so it sees the address our mail comes from, not loopback, whose
+# mail Rspamd checks less. Where the server listens is set per environment.
 mydestination =
 local_recipient_maps =
 relay_domains =
 relayhost =
+posthouse_socketmap = inet:127.0.0.1:7025
+transport_maps =
+    pipemap:{socketmap:$posthouse_socketmap:receiving, static:{smtp:[$smtp_helo_name]:25}}
 
 # IPv4 only, so reputation builds on one address, and TLS whenever the other
 # server offers it.

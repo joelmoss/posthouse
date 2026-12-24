@@ -37,7 +37,7 @@ my $WHY = join '|', 'Connection refused', 'Connection timed out', 'Connection re
 # words, matched whole, and another server's codes.
 sub explanation {
     my ($text) = @_;
-    return $text if $text =~ /^(?:queue active|delivered to maildir|canceled)$/;
+    return $text if $text =~ /^(?:queue active|delivered to maildir|canceled|address resolver failure)$/;
     my @kept;
     push @kept, 'delivery temporarily suspended' if $text =~ s/^delivery temporarily suspended: //;
     if ($text =~ /^host ($HOST) (said|refused to talk to me): ($CODE)\b/) {

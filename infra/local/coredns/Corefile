@@ -29,13 +29,17 @@ dbl.posthouse.test:5354 {
 }
 
 # The outbound Postfix's DNS (docs/sending-mail.md): every domain's MX is the
-# stand-in for another provider's mail server, and no other name exists.
+# stand-in for another provider's mail server. The only other name is the
+# inbound Postfix's, where mail to a Domain that is Receiving goes.
 .:53 {
     template IN MX . {
         answer "{{ .Name }} 5 IN MX 10 mail.provider.test."
     }
     template IN A mail.provider.test {
         answer "{{ .Name }} 5 IN A 10.213.25.25"
+    }
+    template IN A mx.posthouse.test {
+        answer "{{ .Name }} 5 IN A 10.213.25.26"
     }
     template IN ANY . {
         rcode NOERROR
