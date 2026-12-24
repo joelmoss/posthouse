@@ -66,6 +66,7 @@ fn a_plain_text_reply() {
                 person(Some("Dan, Jr."), "dan@example.net"),
             ],
             bcc: vec![],
+            without_address: vec![],
             reply_to: vec![person(Some("Ann at home"), "ann.lee@example.net")],
             subject: "Re: Plans for Thursday".into(),
             message_id: Some("<CAF3x9@mail.example.com>".into()),
@@ -900,6 +901,22 @@ fn what_is_taken_out_is_what_the_parser_reads() {
             "{raw:?} became {left:?}"
         );
         assert_eq!(parse(left.as_bytes()).bcc, [], "{raw:?} became {left:?}");
+    }
+}
+
+#[test]
+fn a_header_naming_somebody_with_no_address_is_known() {
+    for (headers, named) in [
+        ("To: ann, bob@example.org", &["To"][..]),
+        ("Cc: Ann <>, bob@example.org", &["Cc"]),
+        ("Bcc: Friends: ann, bob@example.org;", &["Bcc"]),
+        ("To: bob@example.org\r\nTo: ann\r\nBcc: cat", &["To", "Bcc"]),
+        ("To: undisclosed-recipients:;\r\nBcc: bob@example.org", &[]),
+        ("To: bob@example.org,\r\nCc:", &[]),
+        ("From: ann\r\nTo: Bob <bob@example.org>", &[]),
+    ] {
+        let parsed = parse(format!("{headers}\r\n\r\nHi").as_bytes());
+        assert_eq!(parsed.without_address, named, "{headers:?}");
     }
 }
 

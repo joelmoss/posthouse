@@ -216,6 +216,65 @@ async fn a_message_needs_recipients_mail_can_be_sent_to(db: PgPool) {
     assert!(matches!(sent, Err(Refused::BadRecipients(2))), "{sent:?}");
 }
 
+/// `To: ann, bob@example.org` would go to Bob alone, so nobody is sent it, and whoever sends it is
+/// told which header is wrong, with nothing from it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_naming_somebody_with_no_address_isnt_sent(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let to = |headers: &str| format!("From: joel@example.com\r\n{headers}\r\n\r\nHello\r\n");
+    for (headers, named) in [
+        ("To: ann, bob@example.org", "To"),
+        ("To: bob@example.org\r\nCc: Ann <>", "Cc"),
+        (
+            "To: bob@example.org\r\nBcc: Friends: ann, cat@example.net;",
+            "Bcc",
+        ),
+        ("To: ann\r\nBcc: ann", "To and Bcc"),
+    ] {
+        let refused = joel.send(&to(headers)).await.unwrap_err();
+        assert!(
+            matches!(refused, Refused::WithoutAddress(_)),
+            "{headers}: {refused:?}"
+        );
+        let said = refused.to_string();
+        assert!(
+            said.ends_with(&format!("in the message's {named}")),
+            "{said}"
+        );
+        assert!(!said.contains("ann"), "{said}");
+    }
+
+    let empty_group = to("To: undisclosed-recipients:;\r\nBcc: bob@example.org");
+    joel.send(&empty_group).await.unwrap();
+    joel.work().await;
+    assert_eq!(joel.postfix.handed()[0].recipients, ["bob@example.org"]);
+}
+
+/// Postfix would never take more, so it isn't tried for 5 days first.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_has_at_most_1000_recipients(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let to = |count: usize| {
+        let mut people: Vec<String> = (1..=count).map(|n| format!("p{n}@example.org")).collect();
+        // Somebody named twice counts once.
+        people.push("P1@example.org".into());
+        let people = people.join(",\r\n ");
+        format!("From: joel@example.com\r\nTo: {people}\r\n\r\nHello\r\n")
+    };
+
+    let sent = joel.send(&to(1001)).await;
+    assert!(
+        matches!(sent, Err(Refused::TooManyRecipients(1001))),
+        "{sent:?}"
+    );
+    assert_eq!(joel.stand_ins.blobs.puts(), 0);
+    assert_eq!(joel.jobs().await, []);
+
+    joel.send(&to(1000)).await.unwrap();
+    joel.work().await;
+    assert_eq!(joel.postfix.handed()[0].recipients.len(), 1000);
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn nobody_is_sent_a_message_when_one_recipient_is_refused(db: PgPool) {
     let joel = Sender::allowed(&db).await;

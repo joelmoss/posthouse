@@ -33,7 +33,12 @@ A message is sent only if:
 - the Workspace is allowed to send;
 - it names somebody in To, Cc or Bcc, and every address there can be put on an
   envelope. An address with a quoted local part, such as `"a b"@example.org`,
-  is refused, and so is a domain with no dot.
+  is refused, and so is a domain with no dot;
+- nobody in To, Cc or Bcc is without an address. `To: ann, bob@example.org` would
+  go to Bob alone, so it is refused, and the error names the header. An empty
+  group, such as `undisclosed-recipients:;`, names nobody, so it is allowed;
+- it has at most 1,000 recipients, each counted once. Postfix takes no more for
+  one message (`smtpd_recipient_limit`), so more could never go.
 
 ### Operator commands
 
@@ -91,15 +96,17 @@ The `deliver` job reads its Delivery, and does nothing unless it is waiting. It
 hands it over in these steps:
 
 1. It reads the stored message, and takes out every `Bcc` header (and
-   `Resent-Bcc`). It adds a header on top with the Delivery's ID and which
+   `Resent-Bcc`). The parser that read the recipients says where each header
+   starts and ends, so one that is badly laid out goes too. It adds a header on top with the Delivery's ID and which
    handover this is, such as `X-Posthouse-Delivery: 5b0c…e6:1`.
 2. It connects to the outbound Postfix at `POSTHOUSE_OUTBOUND`, which is
    `127.0.0.1:2526` unless set, and names the sender and every recipient. If
    any is refused, nobody is sent the message.
 3. It **marks the Delivery** as handing over, and commits that. The mark is set
    only on a Delivery that is waiting and hasn't been marked since the job read
-   it, so two runs can't both set it. A Workspace paused by now isn't marked
-   either.
+   it, so two runs can't both set it. Nor is it set if the Workspace has been
+   paused by now, or its Domain is no longer Sending-ready or Receiving: the
+   Delivery is held.
 4. Only then does it give Postfix the message, and record the answer.
 
 **The state is written on a second connection,** never in the job's own
