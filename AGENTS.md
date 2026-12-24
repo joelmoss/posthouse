@@ -4,11 +4,12 @@
 
 ### Issue tracker
 
-Issues live in GitHub Issues on joelmoss/posthouse, through the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Codaset is the only tracker: cards such as `POST-12`, through the `codaset` CLI. Before you read, create,
+claim or close one, or name one in a commit or pull request, read `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-The five default labels: needs-triage, needs-info, ready-for-agent, ready-for-human and wontfix. See `docs/agents/triage-labels.md`.
+Statuses and types stand in for labels. See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
