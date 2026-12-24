@@ -550,7 +550,7 @@ async fn assert_refused(joel: &Sender, id: Uuid) {
     assert_eq!(page.status, StatusCode::CONFLICT, "{}", page.text);
     assert!(
         page.text
-            .contains("would do nothing, so nothing was changed"),
+            .contains("This kind of job can&#39;t be run again, so nothing was changed"),
         "{}",
         page.text
     );
@@ -561,20 +561,48 @@ async fn assert_refused(joel: &Sender, id: Uuid) {
     assert_eq!(after, before);
 }
 
-/// The page of a dead `deliver` job, which offers no way to run it again.
-async fn dead_deliver_page(db: &PgPool, id: Uuid) -> String {
+/// What a dead `deliver` job's page says, by the state its Delivery is in now. Each is on the page
+/// for that state only.
+const ADVICE: [(&str, &str); 6] = [
+    ("waiting", "Its Delivery is still waiting"),
+    (
+        "handing_over",
+        "Its Delivery is marked as being handed over",
+    ),
+    ("handed_over", "Postfix has the message"),
+    ("uncertain", "Postfix may or may not have the message"),
+    ("failed", "Its Delivery failed, and was not sent"),
+    ("gone", "Its Delivery is gone"),
+];
+
+/// The page of a dead `deliver` job, which offers no way to run it again, and says what to do about
+/// a Delivery in this state, and no other.
+async fn dead_deliver_page(db: &PgPool, id: Uuid, state: &str) -> String {
     let page = open(db, &format!("/jobs/{id}")).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text);
-    assert!(!page.text.contains("<form"), "{}", page.text);
-    for shown in [
-        "Running it again would send nothing",
+    for (other, advice) in ADVICE {
+        assert_eq!(
+            page.text.contains(advice),
+            other == state,
+            "{advice}, when {state}: {}",
+            page.text
+        );
+    }
+    for only_uncertain in [
         "posthouse-server list-uncertain",
-        "Check Postfix's log before you resend one",
+        "Check Postfix's log before you resend it",
         "docs/sending-mail.md",
     ] {
-        assert!(page.text.contains(shown), "{shown}: {}", page.text);
+        assert_eq!(
+            page.text.contains(only_uncertain),
+            state == "uncertain",
+            "{only_uncertain}, when {state}: {}",
+            page.text
+        );
     }
-    assert!(!page.text.contains("resend-delivery"), "{}", page.text);
+    for hidden in ["<form", "resend-delivery", "@example"] {
+        assert!(!page.text.contains(hidden), "{hidden}: {}", page.text);
+    }
     page.text
 }
 
@@ -584,6 +612,7 @@ async fn a_dead_deliver_job_cannot_be_run_again(db: PgPool) {
     for (being_handed_over, state) in [(false, "failed"), (true, "uncertain")] {
         let delivery = joel.send(MESSAGE).await.unwrap();
         if being_handed_over {
+            // Postfix takes the message, and that can't be recorded.
             joel.sql(
                 "CREATE FUNCTION fail_record() RETURNS trigger LANGUAGE plpgsql AS
                      $$ BEGIN RAISE EXCEPTION 'it cannot be recorded'; END $$;
@@ -600,45 +629,95 @@ async fn a_dead_deliver_job_cannot_be_run_again(db: PgPool) {
             panic!("the job didn't die");
         };
         assert_eq!(joel.state(delivery).await, state);
+        // The clean-up has nothing to do for either.
+        deliver::queue_missing(&db).await.unwrap();
+        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE dead_at IS NULL")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(pending, 0);
 
-        dead_deliver_page(&db, id).await;
+        let page = dead_deliver_page(&db, id, state).await;
+        assert!(!page.contains("clean-up"), "{page}");
+        assert!(page.contains(&delivery.to_string()), "{page}");
+        for uncertain in deliver::list_uncertain(&db).await.unwrap() {
+            let name = format!("<code>{}:{}</code>", uncertain.id, uncertain.handover);
+            assert!(page.contains(&name), "{name}: {page}");
+        }
         assert_refused(&joel, id).await;
     }
 }
 
-// The clean-up has queued a new job, since the death couldn't settle the Delivery.
-#[sqlx::test(migrator = "MIGRATOR")]
-async fn a_dead_deliver_job_that_left_its_delivery_waiting_points_to_the_new_one(db: PgPool) {
-    let joel = Sender::allowed(&db).await;
-    joel.send(MESSAGE).await.unwrap();
-    let dead: Uuid = sqlx::query_scalar(
-        "UPDATE jobs SET dead_at = now(), attempts = 8 WHERE kind = $1 RETURNING id",
+/// A Delivery whose job is dead, and that job.
+async fn dead_deliver(joel: &Sender) -> (Uuid, Uuid) {
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    let dead = sqlx::query_scalar(
+        "UPDATE jobs SET dead_at = now(), attempts = 8,
+                         last_error = 'panicked: ann@example.org'
+         WHERE kind = $1 RETURNING id",
     )
     .bind(DELIVER_JOB)
-    .fetch_one(&db)
+    .fetch_one(&joel.db)
     .await
     .unwrap();
-    let page = dead_deliver_page(&db, dead).await;
-    assert!(page.contains("clean-up queues a new job"), "{page}");
-    assert_refused(&joel, dead).await;
+    (delivery, dead)
+}
 
-    deliver::queue_missing(&db).await.unwrap();
-    let new: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE dead_at IS NULL")
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    for (wait, says) in [("0", "is due already"), ("1 hour", "is waiting, due")] {
-        sqlx::query("UPDATE jobs SET run_at = now() + $1::interval WHERE id = $2")
-            .bind(wait)
-            .bind(new)
+// Joel may have settled it since the job died, or its Mailbox may have been deleted.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_dead_deliver_job_says_what_its_delivery_is_now(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let (delivery, dead) = dead_deliver(&joel).await;
+    for state in ["uncertain", "handed_over", "failed"] {
+        sqlx::query("UPDATE deliveries SET state = $1, handovers = 3")
+            .bind(state)
             .execute(&db)
             .await
             .unwrap();
-        let page = dead_deliver_page(&db, dead).await;
-        for shown in [&format!("/jobs/{new}"), says] {
-            assert!(page.contains(shown), "{shown}: {page}");
-        }
+        let page = dead_deliver_page(&db, dead, state).await;
+        assert!(page.contains(&format!("{delivery}:3")), "{page}");
+    }
+    joel.sql("DELETE FROM deliveries").await;
+    let page = dead_deliver_page(&db, dead, "gone").await;
+    assert!(page.contains(&delivery.to_string()), "{page}");
+    assert_refused(&joel, dead).await;
+}
+
+// The job's death couldn't settle the Delivery, so the clean-up queues a new job.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_dead_deliver_job_with_an_unsettled_delivery_points_to_the_new_one(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let (_, dead) = dead_deliver(&joel).await;
+    for state in ["waiting", "handing_over"] {
+        joel.sql("DELETE FROM jobs WHERE dead_at IS NULL").await;
+        sqlx::query("UPDATE deliveries SET state = $1")
+            .bind(state)
+            .execute(&db)
+            .await
+            .unwrap();
+        let page = dead_deliver_page(&db, dead, state).await;
+        assert!(page.contains("clean-up will queue a new job"), "{page}");
         assert_refused(&joel, dead).await;
+
+        deliver::queue_missing(&db).await.unwrap();
+        let new: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE dead_at IS NULL")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        for (wait, says) in [("0", "is due already"), ("1 hour", "is waiting, due")] {
+            sqlx::query("UPDATE jobs SET run_at = now() + $1::interval WHERE id = $2")
+                .bind(wait)
+                .bind(new)
+                .execute(&db)
+                .await
+                .unwrap();
+            let page = dead_deliver_page(&db, dead, state).await;
+            for shown in [&format!("/jobs/{new}"), says] {
+                assert!(page.contains(shown), "{shown}: {page}");
+            }
+            assert!(!page.contains("clean-up"), "{page}");
+            assert_refused(&joel, dead).await;
+        }
     }
 }
 
@@ -658,7 +737,12 @@ async fn a_dead_job_run_again_twice_at_once_runs_once(db: PgPool) {
 
     let mut outcomes = [first.unwrap(), second.unwrap()];
     outcomes.sort_by_key(|outcome| *outcome != RunAgain::Queued);
-    assert_eq!(outcomes, [RunAgain::Queued, RunAgain::NotDead]);
+    // The second may look while the first is at work, or after it.
+    assert_eq!(outcomes[0], RunAgain::Queued);
+    assert!(
+        matches!(outcomes[1], RunAgain::NotDead | RunAgain::SomeoneElse),
+        "{outcomes:?}"
+    );
     assert_eq!(job_entries(&db).await.len(), 1);
 }
 
@@ -774,7 +858,11 @@ async fn a_waiting_job_brought_forward_twice_at_once_moves_once(db: PgPool) {
 
     let mut outcomes = [first.unwrap(), second.unwrap()];
     outcomes.sort_by_key(|outcome| *outcome != RunAgain::BroughtForward);
-    assert_eq!(outcomes, [RunAgain::BroughtForward, RunAgain::AlreadyDue]);
+    assert_eq!(outcomes[0], RunAgain::BroughtForward);
+    assert!(
+        matches!(outcomes[1], RunAgain::AlreadyDue | RunAgain::SomeoneElse),
+        "{outcomes:?}"
+    );
     assert_eq!(job_entries(&db).await.len(), 1);
 }
 
@@ -834,14 +922,71 @@ async fn run_again_during(db: &PgPool, id: Uuid, other: Transaction<'_, Postgres
     outcome.unwrap()
 }
 
-// Such as a second press, whose transaction began before the first press set the time.
+// Two people press the button. Before the first is done, a worker finishes the job it brought
+// forward, and may queue its next run. The second must not move that run, nor run the dead job.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_someone_else_is_running_again_is_left_alone(db: PgPool) {
+    for has_next in [true, false] {
+        let key = format!("domain-check:{has_next}");
+        let id = job(&db, "domain-check", Some(&key), 8, true).await;
+        let waiting = pending(&db, &key, DAY).await;
+        let dead = row(&db, id).await;
+        let mut first = db.begin().await.unwrap();
+        sqlx::query("SELECT FROM jobs WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *first)
+            .await
+            .unwrap();
+
+        let second = tokio::spawn({
+            let db = db.clone();
+            async move { run_again(&db, id, "testing").await }
+        });
+        // It either answers at once, or waits for the first.
+        tokio::select! {
+            () = until_waiting(&db) => {}
+            () = async {
+                while !second.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        sqlx::query("DELETE FROM jobs WHERE id = $1")
+            .bind(waiting)
+            .execute(&mut *first)
+            .await
+            .unwrap();
+        let mut next = None;
+        if has_next {
+            let new = NewJob::new("domain-check").key(&key).after(DAY);
+            next = jobs::queue(&mut first, new).await.unwrap();
+        }
+        first.commit().await.unwrap();
+
+        let page = second.await.unwrap();
+        assert_eq!(page.status, StatusCode::CONFLICT, "{}", page.text);
+        assert!(
+            page.text
+                .contains("Someone else is running this job again right now"),
+            "{}",
+            page.text
+        );
+        assert_eq!(row(&db, id).await, dead);
+        if let Some(next) = next {
+            assert!(!is_due(&db, next).await);
+        }
+        assert!(job_entries(&db).await.is_empty());
+    }
+}
+
+// Such as by a `dkim-publish`, which brings its Domain's `domain-check` forward.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_job_brought_forward_while_this_waited_is_not_moved_again(db: PgPool) {
     let id = job(&db, "domain-check", Some("domain-check:1"), 8, true).await;
     let waiting = pending(&db, "domain-check:1", DAY).await;
     let mut first = db.begin().await.unwrap();
     sqlx::query("SELECT FROM jobs WHERE id = $1 FOR UPDATE")
-        .bind(id)
+        .bind(waiting)
         .execute(&mut *first)
         .await
         .unwrap();

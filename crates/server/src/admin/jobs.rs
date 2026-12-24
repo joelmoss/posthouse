@@ -16,7 +16,7 @@ use super::Operator;
 use crate::jobs::{self, RunAgain};
 use crate::state::AppState;
 use crate::web::{PageError, render};
-use crate::{checks, dkim, storage};
+use crate::{checks, deliver, dkim, storage};
 
 /// How many jobs a page holds.
 const PAGE: usize = 50;
@@ -206,6 +206,8 @@ struct JobPage {
     payload: String,
     /// The pending job that will do a dead one's work, and is brought forward in its place.
     twin: Option<Twin>,
+    /// The Delivery a `deliver` job is for.
+    delivery: Option<deliver::Subject>,
     reason: String,
     /// What is wrong with the reason.
     error: Option<String>,
@@ -246,15 +248,21 @@ async fn load(conn: &mut PgConnection, id: &str) -> Result<JobPage, PageError> {
                    FROM jobs WHERE key = $1 AND dead_at IS NULL"#,
                 job.key
             )
-            .fetch_optional(conn)
+            .fetch_optional(&mut *conn)
             .await?
         }
         None => None,
+    };
+    let delivery = if job.kind == deliver::DELIVER_JOB {
+        deliver::subject(conn, &job.payload).await?
+    } else {
+        None
     };
     Ok(JobPage {
         payload: format!("{:#}", job.payload),
         job,
         twin,
+        delivery,
         reason: String::new(),
         error: None,
         refused: None,
@@ -312,8 +320,11 @@ pub async fn run_again(
         RunAgain::NotDead => {
             "This job isn't dead any more, so nothing was changed. Someone may have run it again a moment ago."
         }
-        RunAgain::NoUse => {
-            "Running this kind of job again would do nothing, so nothing was changed. What to do instead is below."
+        RunAgain::NotThisKind => {
+            "This kind of job can't be run again, so nothing was changed. What to do instead is below."
+        }
+        RunAgain::SomeoneElse => {
+            "Someone else is running this job again right now, so nothing was changed. Look at the job queue in a few seconds."
         }
         RunAgain::AlreadyDue => {
             "Another job with the same key is due already, so nothing was changed. It will do the same work."
