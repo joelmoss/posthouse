@@ -14,7 +14,7 @@ Each environment layers its own settings on top:
 | Layer | Local (`bin/dev`) | Production |
 | --- | --- | --- |
 | Postfix, inbound | `infra/local/postfix/local.cf`, applied with `postconf -e` | the Ansible edge role |
-| Postfix, outbound | `infra/local/postfix/outbound.cf`, applied the same way | not deployed yet |
+| Postfix, outbound | `infra/local/postfix/outbound.cf`, applied the same way | the Ansible edge role |
 | Rspamd | `infra/local/rspamd/override.d/` | the Ansible edge role, and posthouse-ops' `rspamd/` in `override.d/` |
 
 The outbound Postfix's base sends its log to standard output, where

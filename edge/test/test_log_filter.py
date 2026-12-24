@@ -195,6 +195,28 @@ class Running(unittest.TestCase):
         )
         self.assertEqual((err, running.returncode), ("", 0))
 
+    def test_told_to_stop_while_postfix_starts_it_asks_until_it_can(self):
+        # `postfix stop` fails until Postfix is up, which here it is only once
+        # it has been asked to stop.
+        script = """
+        if [ "$1" = stop ]; then
+          touch "$FOLDER/asked"
+          [ -f "$FOLDER/up" ] || exit 1
+          touch "$FOLDER/stop"; exit
+        fi
+        echo "postfix/postlog: starting the Postfix mail system"
+        until [ -f "$FOLDER/asked" ]; do sleep 0.05; done
+        sleep 0.1
+        touch "$FOLDER/up"
+        until [ -f "$FOLDER/stop" ]; do [ -d "$FOLDER" ] || exit; sleep 0.05; done
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            running = self.start(folder, script)
+            running.stdout.readline()
+            running.send_signal(signal.SIGTERM)
+            running.communicate(timeout=10)
+        self.assertEqual(running.returncode, 0)
+
     def test_it_fails_when_postfix_stops_by_itself(self):
         with tempfile.TemporaryDirectory() as folder:
             running = self.start(folder, "exit 0\n")
