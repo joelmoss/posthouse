@@ -309,6 +309,13 @@ impl Current {
     }
 }
 
+/// Whether pairs may still go to the `TokenStore`.
+#[derive(Default)]
+struct Saving {
+    /// The sign-in has ended, for good.
+    stopped: bool,
+}
+
 /// The signed-in calls: each carries the access token, which is refreshed a
 /// few minutes before it expires and after a `401 unauthorized`.
 pub(crate) struct Session {
@@ -326,7 +333,7 @@ pub(crate) struct Session {
     /// Held while the `TokenStore` saves, so saves reach it one at a time,
     /// in order, and an older pair never lands after a newer one. `current`
     /// isn't held meanwhile, so a slow Keychain doesn't hold up requests.
-    saving: Mutex<()>,
+    saving: Mutex<Saving>,
     /// Told when a new pair couldn't be saved, for `keep_saving`.
     save_failed: Notify,
 }
@@ -346,7 +353,7 @@ impl Session {
             refreshing: tokio::sync::Mutex::new(Ok(())),
             refreshes: AtomicU64::new(0),
             token_store,
-            saving: Mutex::new(()),
+            saving: Mutex::default(),
             save_failed: Notify::new(),
         }
     }
@@ -402,7 +409,11 @@ impl Session {
             Err(failure) => return Err(failure),
         };
         tracing::info!(device_id = %pair.device_id, "refreshed the token pair");
-        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        if saving.stopped {
+            // The `TokenStore` may hold the next sign-in's pair by now.
+            return Err(Failure::Stopped);
+        }
         let saved = match self.token_store.save(pair.clone()) {
             Ok(()) => true,
             Err(error) => {
@@ -453,11 +464,14 @@ impl Session {
         self.save_unsaved(&saving);
     }
 
-    /// Offers the pair to the `TokenStore` no more, once a save on its way
-    /// has ended: the app is about to delete it, and may then keep another's.
+    /// Offers no pair to the `TokenStore` again, not even one from a refresh still on its way: the
+    /// app is about to delete the pair it holds, and may then keep another sign-in's. It waits for a
+    /// save under way, which calls out to the app, so the caller must hold nothing a save needs.
     pub(crate) fn stop_saving(&self) {
-        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
-        self.current.lock().unwrap_or_else(|e| e.into_inner()).saved = true;
+        self.saving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped = true;
     }
 
     /// Before a request: tries again to save an unsaved pair, unless a save
@@ -472,9 +486,12 @@ impl Session {
         self.save_unsaved(&saving);
     }
 
-    /// Saves the pair if it is unsaved. `_saving` is the held `saving`
-    /// lock: no refresh can replace the pair until this ends.
-    fn save_unsaved(&self, _saving: &MutexGuard<'_, ()>) {
+    /// Saves the pair if it is unsaved, unless saving has stopped. `saving`
+    /// is the held lock: no refresh can replace the pair until this ends.
+    fn save_unsaved(&self, saving: &MutexGuard<'_, Saving>) {
+        if saving.stopped {
+            return;
+        }
         let pair = {
             let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
             if current.saved {

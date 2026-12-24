@@ -168,6 +168,8 @@ struct LiveState {
     delay: Duration,
     /// How many sockets the engine closed with a Close.
     closes: usize,
+    /// How long the server takes to answer a Close.
+    close_delay: Duration,
     /// How many pings the engine sent.
     pings: usize,
     /// The payload of the engine's last ping.
@@ -503,6 +505,11 @@ impl FakeServer {
         self.state().live.delay = delay;
     }
 
+    /// The server takes this long to answer a Close from now on.
+    pub fn delay_live_close(&self, delay: Duration) {
+        self.state().live.close_delay = delay;
+    }
+
     /// Each live connection opened: when, and with which access token.
     pub fn live_opened(&self) -> Vec<(Instant, String)> {
         self.state().live.opened.clone()
@@ -628,7 +635,7 @@ pub fn problem(status: u16, name: &str, retry_after: Option<u64>) -> Response {
     }
 }
 
-fn json(value: &impl Serialize) -> Response {
+pub fn json(value: &impl Serialize) -> Response {
     Response {
         status: 200,
         headers: vec![("content-type".into(), "application/json".into())],
@@ -832,7 +839,16 @@ impl FakeServer {
             })
         };
         Ok(LiveAnswer::Open(LiveSocket::new(stream, ping, move || {
-            Box::pin(async move { server.state().live.closes += 1 })
+            Box::pin(async move {
+                let delay = {
+                    let mut state = server.state();
+                    state.live.closes += 1;
+                    state.live.close_delay
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            })
         })))
     }
 }

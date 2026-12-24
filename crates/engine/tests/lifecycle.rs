@@ -17,9 +17,9 @@ use posthouse_engine::engine::{
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{LastMe, Store, View};
 use posthouse_engine::sync::AppVersion;
-use posthouse_engine::sync::transport::{Request, TransportError};
+use posthouse_engine::sync::transport::{Request, Response, TransportError};
 use posthouse_protocol::{Assertion, LabelRole, NewDevice, Platform, TokenPair};
-use support::{FakeServer, PASSWORD, SIGN_IN_ADDRESS, problem, to};
+use support::{FakeServer, PASSWORD, SIGN_IN_ADDRESS, json, problem, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -194,7 +194,7 @@ async fn settle() {
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
-fn no_route() -> Result<posthouse_engine::sync::transport::Response, TransportError> {
+fn no_route() -> Result<Response, TransportError> {
     Err(TransportError("no route".into()))
 }
 
@@ -954,59 +954,101 @@ async fn signing_out_of_a_restored_server_deletes_the_store_as_asked() {
     assert!(!h.data_dir().exists());
 }
 
-/// The app may still hold the old engine, such as in a view, when the next
-/// sign-in opens a new one on the same directory. Whatever the old one had
-/// on its way must neither delete the store nor save its old tokens over the
-/// new ones.
-#[tokio::test(start_paused = true)]
-async fn an_engine_told_to_sign_in_again_leaves_the_directory_and_tokens_to_the_next() {
+/// A Device whose tokens are for someone other than its store's User, which ends the sign-in, while
+/// a download's refresh is still on its way. The refresh gets `answer` only once the next sign-in's
+/// engine runs on the same directory, as it may: the app can still hold the old engine, such as in
+/// a view.
+async fn refresh_answered_once_the_next_engine_runs(answer: Response) {
     let server = FakeServer::new();
     let mailbox = server.add_mailbox();
     let view = inbox(&server, mailbox);
     let raw = b"Subject: Lunch?\r\n\r\nHello\r\n";
     let message = server.deliver_raw(mailbox, raw, SystemTime::now(), &[view.label_id]);
-    server.fail_next(
-        |request| request.path.contains("/raw/"),
-        Ok(problem(404, "not-found", None)),
-    );
+    // So prefetch leaves it to `body()`.
+    let not_found = problem(404, "not-found", None);
+    server.fail_next(|request| request.path.contains("/raw/"), Ok(not_found));
     let h = harness(server);
     h.engine.start();
     h.recorder.idle(1).await;
     settle().await;
-    // A refreshed pair the Keychain wouldn't keep, which the engine offers
-    // again and again.
-    h.recorder.locked.store(true, Ordering::SeqCst);
-    h.server.expire_access_tokens();
-    h.engine.sync_now();
-    h.recorder.idle(2).await;
-    assert!(!h.recorder.offered.lock().unwrap().is_empty());
-    // A download that ends only once the next engine is running.
-    let (arrived, release) = h.server.gate(|request| request.path.contains("/raw/"));
+    let unauthorized = problem(401, "unauthorized", None);
+    h.server
+        .fail_next(|request| request.path.contains("/raw/"), Ok(unauthorized));
+    h.server.fail_next(to("/auth/refresh"), Ok(answer));
+    let (arrived, release) = h.server.gate(to("/auth/refresh"));
     let mut body = std::pin::pin!(h.engine.body(message.id, false));
     tokio::select! {
         body = &mut body => panic!("{body:?}"),
         arrived = arrived => arrived.unwrap(),
     }
 
-    h.server.restore_without_tokens();
-    h.engine.sync_now();
+    let user_id = h.server.user();
+    h.server.set_user(Uuid::now_v7());
+    h.engine.refresh_mailboxes();
     h.recorder
         .wait_for(|heard| heard.contains(&Heard::SignedOut(SignedOutReason::SignInAgain)))
         .await;
-    let offered = h.recorder.offered.lock().unwrap().len();
+    h.server.set_user(user_id);
     let (engine, recorder) = open(&h.server, h.data_dir());
     engine.start();
     recorder.idle(1).await;
     release.send(()).unwrap();
     let late = body.await;
-    tokio::time::sleep(Duration::from_secs(3600)).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
 
     assert_eq!(late, Err(EngineError::SignedOut));
     assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignInAgain]);
-    assert_eq!(h.recorder.offered.lock().unwrap().len(), offered);
+    // Nothing had to be saved before the sign-in ended, and nothing may be after.
+    assert_eq!(*h.recorder.offered.lock().unwrap(), [""; 0]);
     assert!(recorder.signed_out().is_empty());
     assert_eq!(engine.store().unwrap().row_count(view).unwrap(), 1);
     assert!(h.data_dir().join("store.sqlite").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pair_refreshed_after_the_sign_in_ended_never_replaces_the_next_ones() {
+    let pair = FakeServer::new().sign_in();
+    refresh_answered_once_the_next_engine_runs(json(&pair)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoke_heard_after_the_sign_in_ended_never_deletes_the_next_ones_store() {
+    let revoked = problem(401, "device-revoked", None);
+    refresh_answered_once_the_next_engine_runs(revoked).await;
+}
+
+/// The download asks to sign out before the loop has, and gets its turn after: the store the loop
+/// kept stays.
+#[tokio::test(start_paused = true)]
+async fn a_revoke_heard_as_the_loop_ends_the_sign_in_keeps_the_store_the_loop_kept() {
+    let server = FakeServer::new();
+    server.accept_live();
+    let mailbox = server.add_mailbox();
+    let view = inbox(&server, mailbox);
+    let raw = b"Subject: Lunch?\r\n\r\nHello\r\n";
+    let message = server.deliver_raw(mailbox, raw, SystemTime::now(), &[view.label_id]);
+    let not_found = problem(404, "not-found", None);
+    server.fail_next(|request| request.path.contains("/raw/"), Ok(not_found));
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    settle().await;
+
+    // The loop has heard, and waits for the live connection to close.
+    h.server.delay_live_close(Duration::from_secs(1));
+    h.server.set_user(Uuid::now_v7());
+    h.engine.refresh_mailboxes();
+    settle().await;
+    assert_eq!(h.server.live_closes(), 1);
+    assert!(h.recorder.signed_out().is_empty());
+    let revoked = problem(401, "device-revoked", None);
+    h.server
+        .fail_next(|request| request.path.contains("/raw/"), Ok(revoked));
+    let body = h.engine.body(message.id, false).await;
+
+    assert_eq!(body, Err(EngineError::SignedOut));
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignInAgain]);
+    assert_eq!(kept_subjects(&h.data_dir(), view), ["Raw"]);
 }
 
 /// A read that fails for a moment says nothing of whose the store is.

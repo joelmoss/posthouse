@@ -366,8 +366,9 @@ and calls `signed_out`. The app deletes the tokens.
 - **On `sign-in-again`** the server was restored from a backup, and the store may
   hold work that exists nowhere else. The engine stops, closes the store and
   calls `signed_out(SignInAgain)`, and deletes nothing. From then on it never
-  touches the directory and saves no token pair, even if the app still holds
-  it, since the next sign-in may open a new engine there. `start()` does
+  touches the directory and saves no token pair, not even one from a refresh
+  still on its way, and even if the app still holds the engine, since the next
+  sign-in may open a new engine there. `start()` does
   nothing, and `sign_out()` fails with `SignedOut`.
 - If the person has already asked to sign out, a `sign-in-again` still deletes
   the data directory.

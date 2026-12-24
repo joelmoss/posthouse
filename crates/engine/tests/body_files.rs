@@ -265,6 +265,36 @@ async fn a_download_answered_after_a_halt_leaves_the_partial_file_alone() {
     drop(dir);
 }
 
+/// Told to sign in again, the engine leaves the directory to the next one, though the app may still
+/// hold it.
+#[tokio::test(start_paused = true)]
+async fn a_download_answered_after_the_sign_in_ended_leaves_the_partial_file_alone() {
+    let h = harness();
+    let message = h.deliver("Hello");
+    h.start().await;
+    let (arrived, release) = h.server.gate(to(leak(raw_path(&message))));
+    let partial = h.partial(&message);
+    let mut body = std::pin::pin!(h.engine.body(message.id, false));
+    tokio::select! {
+        outcome = &mut body => panic!("answered while held: {outcome:?}"),
+        heard = arrived => heard.unwrap(),
+    }
+
+    h.server.set_user(uuid::Uuid::now_v7());
+    h.engine.refresh_mailboxes();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let ended = h.recorder.signed_out.lock().unwrap().clone();
+    // The next engine's download, in the same folder.
+    std::fs::write(&partial, b"From").unwrap();
+    release.send(()).unwrap();
+    let late = body.await;
+
+    assert_eq!(ended, [SignedOutReason::SignInAgain]);
+    assert_eq!(late, Err(EngineError::SignedOut));
+    assert_eq!(std::fs::read(&partial).unwrap(), b"From");
+    assert_eq!(h.files(), [format!("{}.part", message.raw)]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_partial_file_whose_message_is_deleted_goes_after_the_next_pass() {
     let h = harness();
