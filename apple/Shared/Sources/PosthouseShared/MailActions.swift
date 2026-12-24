@@ -1,0 +1,170 @@
+import Foundation
+import SwiftUI
+
+/// A Flag the person sets and clears.
+public enum MarkedFlag: Sendable, Equatable {
+    case read, starred
+
+    var flag: Flag {
+        switch self {
+        case .read: .read
+        case .starred: .starred
+        }
+    }
+
+    /// The Messages of a Thread, oldest first, that setting or clearing the Flag on it is for.
+    ///
+    /// A Thread shows as unread or Starred when any of its Messages is. So marking it as read, or
+    /// taking its star off, is for all of them. Marking it as unread, or starring it, is for the
+    /// newest alone.
+    func targets(in thread: [Message], set: Bool) -> [Uuid] {
+        switch (self, set) {
+        case (.read, true), (.starred, false): thread.map(\.id)
+        case (.read, false), (.starred, true): thread.suffix(1).map(\.id)
+        }
+    }
+
+    /// What the command that sets or clears it is called.
+    public func title(set: Bool) -> String {
+        switch (self, set) {
+        case (.read, true): "Mark as Read"
+        case (.read, false): "Mark as Unread"
+        case (.starred, true): "Star"
+        case (.starred, false): "Remove Star"
+        }
+    }
+
+    /// What VoiceOver says once it has been.
+    func outcome(set: Bool) -> String {
+        switch (self, set) {
+        case (.read, true): "Marked as read"
+        case (.read, false): "Marked as unread"
+        case (.starred, true): "Starred"
+        case (.starred, false): "Star removed"
+        }
+    }
+}
+
+/// What the person does to mail, handed to the engine one change at a time, in order. Each manual
+/// one can be undone, and VoiceOver says what each did.
+@MainActor
+public final class MailActions {
+    /// Called when a change couldn't be kept, so it won't happen.
+    public var onFailure: (() -> Void)?
+    /// Says a line through VoiceOver. A quiet one waits for what is being read.
+    var announce: (_ line: String, _ quietly: Bool) -> Void = { line, quietly in
+        var line = AttributedString(line)
+        line.accessibilitySpeechAnnouncementPriority = quietly ? .low : .high
+        AccessibilityNotification.Announcement(line).post()
+    }
+
+    private weak var session: Session?
+    /// The last change asked for. The next waits for it.
+    private var last: Task<Void, Never>?
+
+    init(session: Session) {
+        self.session = session
+    }
+
+    /// Sets or clears a Flag on a Thread, or switches it when `set` is nil. It can be undone.
+    public func mark(
+        _ flag: MarkedFlag, set: Bool?, mailboxID: Uuid, threadID: Uuid, undo: UndoManager?
+    ) {
+        enqueue { actions, engine in
+            // Read once the changes before this one show.
+            let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
+            let set = set ?? !thread.shows(flag)
+            let change = Change(
+                flag: flag, set: set, mailboxID: mailboxID,
+                messageIDs: flag.targets(in: thread, set: set))
+            let changed = try await actions.make(change, engine: engine, quietly: false)
+            if let undo, !changed.messageIDs.isEmpty {
+                actions.offer(toUndo: changed, called: flag.title(set: set), in: undo)
+            }
+        }
+    }
+
+    /// Marks a Message as read because its body was on screen. There is nothing to undo.
+    func markRead(mailboxID: Uuid, messageID: Uuid) {
+        enqueue { actions, engine in
+            let change = Change(
+                flag: .read, set: true, mailboxID: mailboxID, messageIDs: [messageID])
+            _ = try await actions.make(change, engine: engine, quietly: true)
+        }
+    }
+
+    /// Returns once every change asked for so far is kept, so quitting loses none.
+    public func finish() async {
+        await last?.value
+    }
+
+    private struct Change {
+        var flag: MarkedFlag
+        var set: Bool
+        var mailboxID: Uuid
+        var messageIDs: [Uuid]
+    }
+
+    private func enqueue(
+        _ work: @escaping @MainActor (MailActions, Engine) async throws -> Void
+    ) {
+        last = Task { [last] in
+            await last?.value
+            guard let session, let engine = session.engine else { return }
+            do {
+                try await work(self, engine)
+            } catch EngineError.SignedOut, EngineError.NotFound {
+                // Signed out, or the Mailbox has gone: so has what it was for.
+            } catch {
+                session.report(.error, "couldn't keep a change: \(error)")
+                onFailure?()
+            }
+        }
+    }
+
+    /// Makes the change, and returns it with only the Messages it changed.
+    private func make(_ change: Change, engine: Engine, quietly: Bool) async throws -> Change {
+        var changed = change
+        changed.messageIDs = try await engine.setFlag(
+            mailboxId: change.mailboxID, messageIds: change.messageIDs, flag: change.flag.flag,
+            set: change.set)
+        if !changed.messageIDs.isEmpty {
+            announce(change.flag.outcome(set: change.set), quietly)
+        }
+        return changed
+    }
+
+    /// Undoing makes the opposite change, to the same Messages, and offers to redo this one.
+    private func offer(toUndo change: Change, called name: String, in undo: UndoManager) {
+        undo.registerUndo(withTarget: self) { [weak undo] actions in
+            var opposite = change
+            opposite.set.toggle()
+            // At once, while the undo is under way, so that it is kept as the redo.
+            if let undo { actions.offer(toUndo: opposite, called: name, in: undo) }
+            actions.enqueue { actions, engine in
+                _ = try await actions.make(opposite, engine: engine, quietly: false)
+            }
+        }
+        undo.setActionName(name)
+    }
+}
+
+extension [Message] {
+    /// Whether the Thread these are shows as read, or as Starred.
+    public func shows(_ flag: MarkedFlag) -> Bool {
+        switch flag {
+        case .read: allSatisfy { $0.flags.contains(.read) }
+        case .starred: contains { $0.flags.contains(.starred) }
+        }
+    }
+}
+
+extension Row {
+    /// Whether the Thread shows as read, or as Starred.
+    public func shows(_ flag: MarkedFlag) -> Bool {
+        switch flag {
+        case .read: !unread
+        case .starred: starred
+        }
+    }
+}

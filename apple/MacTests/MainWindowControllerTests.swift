@@ -86,7 +86,7 @@ private func aRow() -> Row {
     Row(
         threadId: UUID(), sortedAt: .now, receivedAt: .now, subject: "Hello", snippet: "",
         people: [Person(name: "Ada Lovelace", address: "ada@example.org")], messageCount: 1,
-        unread: false)
+        unread: false, starred: false)
 }
 
 @MainActor
@@ -103,4 +103,130 @@ private func aRow() -> Row {
     #expect(window.firstResponder === table)
     window.selectNextKeyView(nil)
     #expect(window.firstResponder === outline)
+}
+
+// MARK: - Marking mail
+
+/// A window whose list has two Threads of one unread Message each, the first selected.
+@MainActor
+private func aWindowWithMail() throws -> (MainWindowController, Session, FakeEngine, [Message]) {
+    let (session, engine, events) = try aSignedInSession()
+    let messages = [aMessage(), aMessage()]
+    for message in messages { engine.threadMessages[message.threadId] = [message] }
+    showRows(of: messages, in: engine)
+    session.actions.onFailure = { Issue.record("a change failed") }
+    windowEvents = events
+    let controller = MainWindowController(session: session)
+    controller.listController.tableView.selectRowIndexes([0], byExtendingSelection: false)
+    controller.window?.makeFirstResponder(controller.listController.tableView)
+    return (controller, session, engine, messages)
+}
+
+@MainActor private var windowEvents: AsyncStream<EngineEvent>.Continuation?
+
+/// Gives each Message's Thread the row the store would work out.
+@MainActor
+private func showRows(of messages: [Message], in engine: FakeEngine) {
+    engine.inboxRows = messages.map { message in
+        let flags = engine.threadMessages[message.threadId]![0].flags
+        return Row(
+            threadId: message.threadId, sortedAt: .now, receivedAt: .now, subject: "Hello",
+            snippet: "", people: [], messageCount: 1, unread: !flags.contains(.read),
+            starred: flags.contains(.starred))
+    }
+}
+
+@MainActor
+@Test func keysMarkTheThreadInTheListAndInTheReader() async throws {
+    let (controller, session, engine, messages) = try aWindowWithMail()
+    defer { controller.close() }
+    let table = controller.listController.tableView
+    let reader = controller.readerController
+
+    table.keyDown(with: try key("s", code: 1))
+    table.keyDown(with: try key("u", code: 32))
+    await session.actions.finish()
+    // The reader has another Thread, and the keyboard.
+    reader.reader.open(mailboxID: engine.mailbox.id, threadID: messages[1].threadId)
+    controller.window?.makeFirstResponder(reader.documentView)
+    reader.documentView.keyDown(with: try key("s", code: 1))
+    await session.actions.finish()
+
+    #expect(
+        engine.flagChanges == [
+            .init([messages[0].id], .starred, true), .init([messages[0].id], .read, true),
+            .init([messages[1].id], .starred, true),
+        ])
+}
+
+@MainActor
+@Test func movingThroughTheListOpensAndMarksNothing() async throws {
+    let (controller, session, engine, _) = try aWindowWithMail()
+    defer { controller.close() }
+    controller.readerController.windowIsVisible = { _ in true }
+    let table = controller.listController.tableView
+
+    for character in ["j", "k", "j"] {
+        table.keyDown(with: try key(character, code: 0))
+    }
+
+    #expect(table.selectedRow == 1)
+    #expect(controller.readerController.reader.shown == nil)
+    #expect(controller.readerController.reader.onScreen.isEmpty)
+    await session.actions.finish()
+    #expect(engine.flagChanges.isEmpty)
+}
+
+@MainActor
+@Test func theMenuAndToolbarOfferWhatTheThreadLacksAndDoIt() async throws {
+    let (controller, session, engine, messages) = try aWindowWithMail()
+    defer { controller.close() }
+    let toolbar = try #require(controller.window?.toolbar)
+    let item = try #require(toolbar.items.first { $0.itemIdentifier == .markStarred })
+    let menuItem = NSMenuItem(
+        title: "", action: #selector(MainWindowController.markRead(_:)), keyEquivalent: "")
+    #expect(controller.validateMenuItem(menuItem))
+    #expect(menuItem.title == "Mark as Read")
+    #expect(item.label == "Star")
+
+    controller.markRead(menuItem)
+    controller.markStarred(item)
+    await session.actions.finish()
+    #expect(engine.threadMessages[messages[0].threadId]?[0].flags == [.read, .starred])
+    showRows(of: messages, in: engine)
+    windowEvents?.yield(.viewsChanged([engine.inbox]))
+
+    // The toolbar follows without the person doing anything.
+    try await until { item.label == "Remove Star" }
+    #expect(controller.validateMenuItem(menuItem))
+    #expect(menuItem.title == "Mark as Unread")
+
+    controller.window?.undoManager?.undo()
+    await session.actions.finish()
+    #expect(engine.flagChanges.last?.set == false)
+
+    // With nothing selected or open, there is nothing to mark.
+    controller.listController.tableView.deselectAll(nil)
+    #expect(!controller.validateMenuItem(menuItem))
+    #expect(!controller.validateToolbarItem(item))
+}
+
+// MARK: - Signing out
+
+@MainActor
+@Test func signingOutWithChangesWaitingWarnsAndReturnCancels() {
+    let warning = SignOutAlert.make(unsent: 2)
+    #expect(warning.messageText == "2 changes you made haven’t reached the server")
+    #expect(warning.buttons.map(\.title) == ["Cancel", "Sign Out Anyway"])
+    warning.layout()
+    #expect(warning.buttons.map(\.keyEquivalent) == ["\r", ""])
+    let answers = warning.buttons.map { NSApplication.ModalResponse(rawValue: $0.tag) }
+    #expect(answers.map(SignOutAlert.agreed) == [false, true])
+    #expect(
+        SignOutAlert.make(unsent: 1).messageText == "A change you made hasn’t reached the server")
+
+    let plain = SignOutAlert.make(unsent: 0)
+    #expect(plain.buttons.map(\.title) == ["Sign Out", "Cancel"])
+    let plainAnswers = plain.buttons.map { NSApplication.ModalResponse(rawValue: $0.tag) }
+    #expect(plainAnswers.map(SignOutAlert.agreed) == [true, false])
 }

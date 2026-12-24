@@ -13,6 +13,7 @@ public struct ThreadRowText: Equatable, Sendable {
     /// date for older mail.
     public var date: String
     public var unread: Bool
+    public var starred: Bool
 
     public init(
         _ row: Row,
@@ -33,6 +34,7 @@ public struct ThreadRowText: Equatable, Sendable {
         snippet = row.snippet
         date = Self.date(row.sortedAt, now: now, calendar: calendar, locale: locale)
         unread = row.unread
+        starred = row.starred
     }
 
     /// The time for today, the weekday for the past week, and the date

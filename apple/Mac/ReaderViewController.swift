@@ -18,6 +18,13 @@ final class ReaderViewController: NSViewController {
     private let openURL: @MainActor (URL) -> Void
     /// The Thread the views show, so another opens at its top.
     private var shownThread: Uuid?
+    private var noting: Task<Void, Never>?
+    /// Called when the Thread shown, or its Messages, may have changed.
+    var onChange: () -> Void = {}
+    /// Whether the person can see any of the window. Tests, whose windows never show, say so.
+    var windowIsVisible: (NSWindow?) -> Bool = {
+        $0?.occlusionState.contains(.visible) ?? false
+    }
 
     init(
         session: Session, reader: Reader,
@@ -85,8 +92,52 @@ final class ReaderViewController: NSViewController {
         reader.onReload = { [weak self] in self?.reload() }
         reader.onMessageChange = { [weak self] id in
             self?.messageViews.first { $0.messageID == id }?.update()
+            self?.noteOnScreen()
+        }
+
+        // Whatever moves a body on or off the screen: a scroll, a new height or size, or the
+        // window being covered, closed or put in the Dock.
+        clip.postsBoundsChangedNotifications = true
+        documentView.postsFrameChangedNotifications = true
+        for (name, object) in [
+            (NSView.boundsDidChangeNotification, clip),
+            (NSView.frameDidChangeNotification, documentView),
+            (NSWindow.didChangeOcclusionStateNotification, nil),
+        ] as [(Notification.Name, NSView?)] {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(somethingMoved(_:)), name: name, object: object)
         }
         reload()
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        noteOnScreen()
+    }
+
+    @objc private func somethingMoved(_ notification: Notification) {
+        noteOnScreen()
+    }
+
+    /// Tells the reader which bodies are on screen, once the layout under way has placed them all.
+    /// A pane hears that it has moved before what is in it has.
+    private func noteOnScreen() {
+        guard noting == nil else { return }
+        noting = Task { [weak self] in
+            guard let self else { return }
+            self.noting = nil
+            self.view.layoutSubtreeIfNeeded()
+            self.noteOnScreenNow()
+        }
+    }
+
+    /// Those open, loaded, and with at least a line in view.
+    private func noteOnScreenNow() {
+        guard windowIsVisible(view.window) else {
+            reader.onScreen = []
+            return
+        }
+        reader.onScreen = Set(messageViews.filter(\.bodyIsInView).map(\.messageID))
     }
 
     // MARK: - Showing the Thread
@@ -111,6 +162,8 @@ final class ReaderViewController: NSViewController {
         scrollView.isHidden = reader.messages.isEmpty
         guard !reader.messages.isEmpty else {
             messageViews = []
+            noteOnScreen()
+            onChange()
             return
         }
 
@@ -145,6 +198,8 @@ final class ReaderViewController: NSViewController {
             clip.scroll(to: NSPoint(x: 0, y: -clip.contentInsets.top))
             scrollView.reflectScrolledClipView(clip)
         }
+        noteOnScreen()
+        onChange()
     }
 
     private func add(_ view: NSView) {
@@ -176,9 +231,11 @@ final class ReaderViewController: NSViewController {
 }
 
 /// The reader's scrolling content. It takes the keyboard once a Thread is
-/// shown, so Space, the arrows and Page Up and Down scroll it.
+/// shown, so Space, the arrows and Page Up and Down scroll it, and `u` and
+/// `s` mark the Thread.
 @MainActor
-final class ReaderDocumentView: NSView {
+final class ReaderDocumentView: NSView, MarksMail {
+    var onMark: (MarkedFlag) -> Void = { _ in }
     /// The reader whose Thread this shows, which says whether there is
     /// anything to focus.
     weak var reader: Reader?
@@ -195,6 +252,8 @@ final class ReaderDocumentView: NSView {
             .subtracting([.capsLock, .numericPad, .function])
         if event.charactersIgnoringModifiers == " " && modifiers.subtracting(.shift).isEmpty {
             scroll(byPages: modifiers.contains(.shift) ? -1 : 1)
+        } else if marked(with: event) {
+            return
         } else {
             interpretKeyEvents([event])
         }
@@ -320,6 +379,14 @@ final class MessageView: NSView {
         fatalError("not from a nib")
     }
 
+    /// Whether at least a line of the body is in view, in a window that may not be.
+    var bodyIsInView: Bool {
+        guard let webView, !webView.isHidden else { return false }
+        let line = min(20, webView.bounds.height)
+        // A view doesn't clip to its bounds, so the visible rect can lie outside them.
+        return line > 0 && webView.visibleRect.intersection(webView.bounds).height >= line
+    }
+
     /// The buttons Tab can reach, in order.
     var keyViews: [NSView] { [header, remoteBar.button, bodyState.retry] }
 
@@ -410,6 +477,8 @@ final class MessageHeaderView: NSView {
     private let date = NSTextField(labelWithString: "")
     private let recipients = NSTextField(labelWithString: "")
     private let snippet = NSTextField(labelWithString: "")
+    private let dot = UnreadDot()
+    private let star = StarMark()
     private var canToggle = false
     private var openConstraints: [NSLayoutConstraint] = []
     private var closedConstraints: [NSLayoutConstraint] = []
@@ -432,7 +501,7 @@ final class MessageHeaderView: NSView {
         sender.setContentHuggingPriority(.required, for: .horizontal)
         address.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
-        for label in [sender, address, date, recipients, snippet] {
+        for label in [sender, address, date, recipients, snippet, dot, star] as [NSView] {
             label.translatesAutoresizingMaskIntoConstraints = false
             addSubview(label)
         }
@@ -442,13 +511,19 @@ final class MessageHeaderView: NSView {
             sender.topAnchor.constraint(equalTo: topAnchor, constant: 12),
             date.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
             date.firstBaselineAnchor.constraint(equalTo: sender.firstBaselineAnchor),
+            dot.centerXAnchor.constraint(equalTo: leadingAnchor, constant: inset / 2),
+            dot.centerYAnchor.constraint(equalTo: sender.centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: UnreadDot.size),
+            dot.heightAnchor.constraint(equalToConstant: UnreadDot.size),
+            star.trailingAnchor.constraint(equalTo: date.leadingAnchor, constant: -6),
+            star.centerYAnchor.constraint(equalTo: date.centerYAnchor),
         ]
         NSLayoutConstraint.activate(shared)
         openConstraints = [
             address.leadingAnchor.constraint(equalTo: sender.trailingAnchor, constant: 6),
             address.firstBaselineAnchor.constraint(equalTo: sender.firstBaselineAnchor),
             address.trailingAnchor.constraint(
-                lessThanOrEqualTo: date.leadingAnchor, constant: -12),
+                lessThanOrEqualTo: star.leadingAnchor, constant: -6),
             recipients.leadingAnchor.constraint(equalTo: sender.leadingAnchor),
             recipients.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
             recipients.topAnchor.constraint(equalTo: sender.bottomAnchor, constant: 3),
@@ -458,7 +533,7 @@ final class MessageHeaderView: NSView {
             snippet.leadingAnchor.constraint(equalTo: sender.trailingAnchor, constant: 8),
             snippet.firstBaselineAnchor.constraint(equalTo: sender.firstBaselineAnchor),
             snippet.trailingAnchor.constraint(
-                lessThanOrEqualTo: date.leadingAnchor, constant: -12),
+                lessThanOrEqualTo: star.leadingAnchor, constant: -6),
             sender.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
         ]
         setAccessibilityElement(true)
@@ -480,17 +555,20 @@ final class MessageHeaderView: NSView {
         recipients.stringValue = [text.to.map { "To: \($0)" }, text.cc.map { "Cc: \($0)" }]
             .compactMap { $0 }.joined(separator: "   ")
         self.snippet.stringValue = snippet
+        dot.isHidden = !text.unread
+        star.isHidden = !text.starred
         address.isHidden = !open
         recipients.isHidden = !open
         self.snippet.isHidden = open
         NSLayoutConstraint.deactivate(open ? closedConstraints : openConstraints)
         NSLayoutConstraint.activate(open ? openConstraints : closedConstraints)
         canToggle = !open || canClose
-        setAccessibilityLabel(
+        let marks = [text.unread ? "Unread" : nil, text.starred ? "Starred" : nil]
+        let about =
             open
-                ? [text.sender, text.to.map { "to \($0)" }, text.date].compactMap { $0 }
-                    .joined(separator: ", ")
-                : "\(text.sender), \(text.shortDate), \(snippet)")
+            ? [text.sender, text.to.map { "to \($0)" }, text.date]
+            : [text.sender, text.shortDate, snippet]
+        setAccessibilityLabel((marks + about).compactMap(\.self).joined(separator: ", "))
         setAccessibilityHelp(canToggle ? (open ? "Closes the message" : "Opens the message") : nil)
     }
 

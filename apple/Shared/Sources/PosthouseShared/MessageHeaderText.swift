@@ -14,6 +14,8 @@ public struct MessageHeaderText: Equatable, Sendable {
     public var date: String
     /// The date as a closed Message's one line shows it, like a row's.
     public var shortDate: String
+    public var unread: Bool
+    public var starred: Bool
 
     public init(
         _ message: Message,
@@ -48,6 +50,8 @@ public struct MessageHeaderText: Equatable, Sendable {
         style.timeZone = calendar.timeZone
         style.locale = locale
         date = sent.formatted(style)
+        unread = !message.flags.contains(.read)
+        starred = message.flags.contains(.starred)
         shortDate = ThreadRowText.date(sent, now: now, calendar: calendar, locale: locale)
     }
 }

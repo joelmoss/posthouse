@@ -19,6 +19,8 @@ public final class FakeEngines: @unchecked Sendable {
     public private(set) var opened: Opened?
     /// Runs as the engine opens, before it returns.
     public var onOpen: () -> Void = {}
+    /// Sets up each engine as it is made.
+    public var onMake: (FakeEngine) -> Void = { _ in }
     /// Runs as the engine starts.
     public var onStart: () -> Void = {}
     /// What the next opens fail with, in order, before one works. The session may open the engine
@@ -40,6 +42,7 @@ public final class FakeEngines: @unchecked Sendable {
             }
             if let error { throw error }
             let engine = FakeEngine()
+            self.onMake(engine)
             engine.onStart = { self.onStart() }
             let (events, continuation) = AsyncStream.makeStream(of: EngineEvent.self)
             self.opened = Opened(
@@ -178,10 +181,74 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         view == inbox ? inboxRows : viewRows[view] ?? []
     }
 
+    // MARK: Actions
+
+    public struct FlagChange: Equatable, Sendable {
+        public var messageIDs: [Uuid]
+        public var flag: Flag
+        public var set: Bool
+
+        public init(_ messageIDs: [Uuid], _ flag: Flag, _ set: Bool) {
+            self.messageIDs = messageIDs
+            self.flag = flag
+            self.set = set
+        }
+    }
+    /// The changes made, in order, each with only the Messages it changed.
+    public var flagChanges: [FlagChange] { lock.withLock { _flagChanges } }
+    private var _flagChanges: [FlagChange] = []
+    /// The next change can't be kept, as on a full disk.
+    public var failNextFlag = false
+    public var unsent: UInt32 = 0
+    public var dropped: [DroppedAction] = []
+
+    /// Changes `threadMessages`, but not the rows, and says nothing: a test yields `viewsChanged`.
+    public override func setFlag(
+        mailboxId: Uuid, messageIds: [Uuid], flag: Flag, set: Bool
+    ) async throws -> [Uuid] {
+        try lock.withLock {
+            if failNextFlag {
+                failNextFlag = false
+                throw EngineError.Bug(reason: "the disk is full")
+            }
+            var changed: [Uuid] = []
+            for (thread, var messages) in _threadMessages {
+                for index in messages.indices
+                where messageIds.contains(messages[index].id)
+                    && messages[index].flags.contains(flag) != set
+                {
+                    if set {
+                        messages[index].flags.append(flag)
+                    } else {
+                        messages[index].flags.removeAll { $0 == flag }
+                    }
+                    changed.append(messages[index].id)
+                }
+                _threadMessages[thread] = messages
+            }
+            _flagChanges.append(FlagChange(changed, flag, set))
+            return changed
+        }
+    }
+
+    public override func unsentActions() throws -> UInt32 { unsent }
+
+    public override func droppedActions() throws -> [DroppedAction] {
+        lock.withLock { dropped }
+    }
+
+    public override func forgetDroppedActions(position: Int64) async throws {
+        lock.withLock { dropped.removeAll { $0.position <= position } }
+    }
+
     // MARK: Reading
 
     /// Each Thread's Messages, oldest first, by Thread ID.
-    public var threadMessages: [Uuid: [Message]] = [:]
+    public var threadMessages: [Uuid: [Message]] {
+        get { lock.withLock { _threadMessages } }
+        set { lock.withLock { _threadMessages = newValue } }
+    }
+    private var _threadMessages: [Uuid: [Message]] = [:]
     /// Each Message's body. One with none can't be downloaded: `Offline`.
     public var bodies: [Uuid: Body] = [:]
     /// The bodies asked for, in order, with whether remote content was
@@ -211,18 +278,67 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 }
 
+/// The second a body must be on screen, which ends when the test says.
+public final class ReadingTime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [Int: CheckedContinuation<Void, any Error>] = [:]
+    private var _begun = 0
+    private var _cancelled = 0
+
+    public init() {}
+
+    /// How many waits have begun, and how many were cancelled.
+    public var begun: Int { lock.withLock { _begun } }
+    public var cancelled: Int { lock.withLock { _cancelled } }
+
+    public func wait() async throws {
+        let id = lock.withLock { () -> Int in
+            _begun += 1
+            return _begun
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, any Error>) in
+                lock.withLock { () -> Void in
+                    if Task.isCancelled {
+                        _cancelled += 1
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        waiting[id] = continuation
+                    }
+                }
+            }
+        } onCancel: {
+            lock.withLock { () -> Void in
+                guard let continuation = waiting.removeValue(forKey: id) else { return }
+                _cancelled += 1
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    /// The second is up for every wait under way.
+    public func end() {
+        lock.withLock {
+            for continuation in waiting.values { continuation.resume() }
+            waiting = [:]
+        }
+    }
+}
+
 /// A Message from Ada to joel@example.com, `FakeEngine`'s primary address.
 public func aMessage(
     threadID: Uuid = UUID(),
     receivedAt: Date = .now,
     from: Person = Person(name: "Ada Lovelace", address: "ada@example.org"),
-    subject: String = "Hello"
+    subject: String = "Hello",
+    flags: [Flag] = []
 ) -> Message {
     Message(
         id: UUID(), threadId: threadID, version: 1, size: 100, receivedAt: receivedAt,
         date: receivedAt, from: [from], to: [Person(name: nil, address: "joel@example.com")],
         cc: [], replyTo: [], subject: subject, messageId: nil, snippet: "Hi there",
-        attachments: [], labels: [], flags: [])
+        attachments: [], labels: [], flags: flags)
 }
 
 /// A Session signed in to a `FakeEngine`, with its tokens in an in-memory

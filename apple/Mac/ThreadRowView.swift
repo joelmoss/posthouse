@@ -2,8 +2,8 @@ import AppKit
 import PosthouseShared
 
 /// One Thread in the list: its people, Message count and date on the first
-/// line, then the subject, then the snippet in grey. An unread Thread is
-/// bold, with a blue dot. Laid out by hand, since every row is the same
+/// line, then the subject, with a star if any Message is Starred, then the
+/// snippet in grey. An unread Thread is bold, with a blue dot. Laid out by hand, since every row is the same
 /// height.
 @MainActor
 final class ThreadRowView: NSTableCellView {
@@ -11,6 +11,7 @@ final class ThreadRowView: NSTableCellView {
     static let height: CGFloat = 64
 
     private let dot = UnreadDot()
+    private let star = StarMark()
     private let people = ThreadRowView.label()
     private let count = ThreadRowView.label()
     private let date = ThreadRowView.label()
@@ -26,7 +27,7 @@ final class ThreadRowView: NSTableCellView {
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 300, height: Self.height))
         identifier = Self.identifier
-        for view in [dot, people, count, date, subject, snippet] as [NSView] {
+        for view in [dot, star, people, count, date, subject, snippet] as [NSView] {
             addSubview(view)
         }
         count.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -53,6 +54,7 @@ final class ThreadRowView: NSTableCellView {
         subject.stringValue = text?.subject ?? ""
         snippet.stringValue = text?.snippet ?? ""
         dot.isHidden = text?.unread != true
+        star.isHidden = text?.starred != true
         setAccessibilityLabel(text.map(Self.spoken))
         needsLayout = true
     }
@@ -74,6 +76,7 @@ final class ThreadRowView: NSTableCellView {
         count.textColor = secondary
         date.textColor = secondary
         snippet.textColor = secondary
+        star.contentTintColor = secondary
         dot.colour = selected ? .alternateSelectedControlTextColor : .systemBlue
     }
 
@@ -97,7 +100,10 @@ final class ThreadRowView: NSTableCellView {
         let peopleWidth = min(Self.textWidth(people), peopleSpace)
         people.frame = NSRect(x: left, y: y(0), width: peopleWidth, height: line)
         count.frame = NSRect(x: people.frame.maxX + 6, y: y(0), width: countWidth, height: line)
-        subject.frame = NSRect(x: left, y: y(1), width: right - left, height: line)
+        let starWidth = star.isHidden ? 0 : star.intrinsicContentSize.width
+        star.frame = NSRect(x: right - starWidth, y: y(1), width: starWidth, height: line)
+        let subjectWidth = right - left - (starWidth > 0 ? starWidth + 6 : 0)
+        subject.frame = NSRect(x: left, y: y(1), width: subjectWidth, height: line)
         snippet.frame = NSRect(x: left, y: y(2), width: right - left, height: line)
 
         let size = UnreadDot.size
@@ -125,6 +131,7 @@ final class ThreadRowView: NSTableCellView {
     private static func spoken(_ text: ThreadRowText) -> String {
         [
             text.unread ? "Unread" : nil,
+            text.starred ? "Starred" : nil,
             text.people,
             text.count.map { "\($0) messages" },
             text.subject,
@@ -136,7 +143,27 @@ final class ThreadRowView: NSTableCellView {
     }
 }
 
-/// The blue dot an unread row carries.
+/// The star a Starred row or Message carries. The row or header says so to
+/// VoiceOver itself.
+@MainActor
+final class StarMark: NSImageView {
+    init() {
+        super.init(frame: .zero)
+        image = NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)
+        symbolConfiguration = .init(pointSize: NSFont.smallSystemFontSize, weight: .regular)
+        contentTintColor = .secondaryLabelColor
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setAccessibilityElement(false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+}
+
+/// The blue dot an unread row or Message carries.
 @MainActor
 final class UnreadDot: NSView {
     static let size: CGFloat = 8

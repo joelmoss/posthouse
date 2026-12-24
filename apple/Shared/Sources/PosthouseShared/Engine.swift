@@ -9,6 +9,8 @@ public enum EngineEvent: Sendable, Equatable {
     /// These Views have new rows, or rows that changed or went.
     case viewsChanged([MailView])
     case status(SyncStatus)
+    /// The outbox gave up an Action. `Engine.droppedActions()` says which.
+    case actionsDropped
     /// The sign-in has ended, and the engine has deleted its data, unless the
     /// reason is `signInAgain`. Delete the tokens and show the sign-in
     /// screen.
@@ -90,6 +92,10 @@ private final class StreamsEvents: Observer {
 
     func status(status: SyncStatus) {
         continuation.yield(.status(status))
+    }
+
+    func actionsDropped() {
+        continuation.yield(.actionsDropped)
     }
 
     func signedOut(reason: SignedOutReason) {

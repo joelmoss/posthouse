@@ -81,10 +81,10 @@ private func aRow(threadID: Uuid) -> Row {
     Row(
         threadId: threadID, sortedAt: .now, receivedAt: .now, subject: "Hello", snippet: "",
         people: [Person(name: "Ada Lovelace", address: "ada@example.org")], messageCount: 1,
-        unread: false)
+        unread: false, starred: false)
 }
 
-private func key(_ characters: String, code: UInt16) throws -> NSEvent {
+func key(_ characters: String, code: UInt16) throws -> NSEvent {
     try #require(
         NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
@@ -95,11 +95,13 @@ private func key(_ characters: String, code: UInt16) throws -> NSEvent {
 /// Lets the main actor run until `condition` holds, or fails after ten
 /// seconds: a web view starting on a busy CI runner can be slow.
 @MainActor
-private func until(_ condition: () -> Bool) async throws {
+func until(
+    sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool
+) async throws {
     for _ in 0..<1000 where !condition() {
         try await Task.sleep(for: .milliseconds(10))
     }
-    #expect(condition())
+    #expect(condition(), sourceLocation: sourceLocation)
 }
 
 @MainActor
@@ -142,4 +144,63 @@ private func until(_ condition: () -> Bool) async throws {
     header.keyDown(with: try key("\r", code: 36))
 
     #expect(reader.reader.isOpen(older.id))
+}
+
+// MARK: - Which bodies are on screen
+
+@MainActor
+@Test func onlyAnOpenBodyInViewInAVisibleWindowIsOnScreen() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let thread = UUID()
+    let older = aMessage(threadID: thread, receivedAt: .now - 3600)
+    let newest = aMessage(threadID: thread)
+    engine.threadMessages[thread] = [older, newest]
+    let tall = String(repeating: "<p>Hi</p>", count: 200)
+    engine.bodies = [
+        older.id: Body(html: tall, hasRemoteContent: false),
+        newest.id: Body(html: "<p>Hi</p>", hasRemoteContent: false),
+    ]
+    let controller = MainWindowController(session: session)
+    defer { controller.close() }
+    controller.window?.setContentSize(NSSize(width: 1100, height: 600))
+    let view = controller.readerController
+    let reader = view.reader
+    var visible = true
+    view.windowIsVisible = { _ in visible }
+
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    // The older Message is one line, so its body isn't on screen.
+    try await until { reader.onScreen == [newest.id] }
+
+    // Opened, it fills the pane, and the newest is below.
+    reader.toggle(older.id)
+    try await until { reader.onScreen == [older.id] }
+    let clip = view.scrollView.contentView
+    try await until {
+        // Again until the older body has its full height.
+        clip.scroll(to: NSPoint(x: 0, y: view.documentView.frame.maxY - clip.bounds.height))
+        return reader.onScreen.contains(newest.id)
+    }
+
+    visible = false
+    NotificationCenter.default.post(
+        name: NSWindow.didChangeOcclusionStateNotification, object: controller.window)
+    try await until { reader.onScreen.isEmpty }
+}
+
+@MainActor
+@Test func aHeaderSaysWhetherItsMessageIsUnreadOrStarred() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let thread = UUID()
+    let older = aMessage(threadID: thread, receivedAt: .now - 3600, flags: [.starred])
+    let newest = aMessage(threadID: thread, flags: [.read])
+    engine.threadMessages[thread] = [older, newest]
+    let reader = ReaderViewController(session: session, reader: Reader(session: session))
+    _ = reader.view
+
+    reader.reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+
+    let spoken = reader.messageViews.map { $0.header.accessibilityLabel() ?? "" }
+    #expect(spoken[0].hasPrefix("Unread, Starred, Ada Lovelace"))
+    #expect(spoken[1].hasPrefix("Ada Lovelace"))
 }
