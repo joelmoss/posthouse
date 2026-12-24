@@ -220,7 +220,7 @@
       ansible.builtin.shell: |
         set -o pipefail
         postqueue -c {{ verify_config }} -j | grep -c '"{{ verify_waiting.stdout }}"'
-        postqueue -j | wc -l
+        postqueue -j | grep -c '"{{ verify_waiting.stdout }}"'
       args:
         executable: /bin/bash
       register: verify_queues

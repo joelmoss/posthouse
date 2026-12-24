@@ -86,6 +86,12 @@
       ansible.builtin.shell: systemctl reset-failed && rm -f /var/lib/posthouse-watch/*
       changed_when: true
 
+    # sudo mails root when Caddy tries to add its test certificate authority to
+    # the system's. Without it, only the outbound queue holds anything.
+    - name: Empty the inbound queue
+      ansible.builtin.command: postsuper -d ALL
+      changed_when: true
+
     - name: Run the watch script with every limit holding
       ansible.builtin.command: /usr/local/bin/run-watch
       register: verify_watch_healthy
@@ -126,7 +132,7 @@
           mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
         # test/verify-outbound.yml left one message in the outbound queue.
         - limit: outbound-queue
-          break: sed -i 's/queued > 50 /queued > 0 /' /usr/local/sbin/posthouse-watch
+          break: sed -i '/(postqueue -c/,/^fi/ s/queued > 50 /queued > 0 /' /usr/local/sbin/posthouse-watch
           mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
         - limit: disk
           break: sed -i 's/used > 80 /used > -1 /' /usr/local/sbin/posthouse-watch
