@@ -519,7 +519,8 @@ too, and replays over the new state as usual.
 If the [History](#histories) changed, an Action still in the outbox may already
 have a result from the old one. That result's version means nothing now, and
 the restore may have lost the Action's effect. So the Device forgets the result
-and sends the Action again with the same ID.
+and sends the Action again with the same ID. It does so before it sends any Action
+taken later, so they apply in the order they were taken.
 
 ## 6. Messages and Labels
 
@@ -794,11 +795,14 @@ POST /v1/mailboxes/{mailbox_id}/actions
   transaction. A rejected Action doesn't stop the rest: later Actions apply to
   whatever the server's state is then.
 - **One result per Action,** in the same order:
-  - `applied`, with the version it produced;
+  - `applied`, with the version it produced, or the Mailbox's current one when
+    it changed nothing;
   - `duplicate`: the server had already seen this ID, and `original` is the
     result it gave then;
   - `rejected`, with a [problem](#10-errors-and-busy-servers) saying why.
-- **Batches** hold up to 100 Actions.
+- **Batches** hold up to 100 Actions, in a request of up to 64 KiB. One Action
+  names up to 1,000 Messages; one that names more is rejected with `too-large`.
+  The engine splits what is larger.
 - **One batch at a time per Mailbox.** The engine sends each Mailbox's outbox
   in order and waits for a batch's results before sending the next.
   Mailboxes are sent independently, so one failing doesn't hold up another.
@@ -821,6 +825,8 @@ POST /v1/mailboxes/{mailbox_id}/actions
 | `create_label` | `label_id`, `name` | Creates a Label with the ID the Device chose |
 | `rename_label` | `label_id`, `name` | Renames a Label |
 | `delete_label` | `label_id` | Deletes a Label and removes it from every Message |
+
+A Flag or Label in both `add` and `remove` ends up removed.
 
 Archiving is a `change_labels` that removes Inbox and adds Archive, a System
 label that M2 adds with the `role` `archive`

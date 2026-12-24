@@ -8,8 +8,8 @@ reads. This page says how it works and how an app drives it.
 ## The store
 
 The store is a SQLite database in a file the app chooses, opened with
-`Store::open(path)`. It holds a copy of each Mailbox's server state, and the
-Threads and Views worked out from it. It is plain Rust, with no network: the
+`Store::open(path)`. It holds a copy of each Mailbox's server state, the
+[outbox](#the-outbox), and the Threads and Views worked out from both. It is plain Rust, with no network: the
 sync client writes into it, and the app reads from it. The code is in
 `crates/engine/src/store.rs` and `crates/engine/src/store/`.
 
@@ -57,10 +57,13 @@ store.write(move |w| {
 | `last_me` | What the last `/v1/me` said: the User the store belongs to, and the server's History. A sign-in records it before the first sync. It is empty in an older store until its next `/v1/me` |
 | `mailboxes` | Each Mailbox from `/v1/me`, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
 | `labels` | Each Label, as the protocol sends it |
-| `messages` | Each Message, with every field in section 6 of the sync spec |
+| `messages` | Each Message as the server last described it, with every field in section 6 of the sync spec |
 | `message_labels` | The Labels each Message carries |
-| `threads` | One row per Thread, describing all its Messages |
+| `threads` | One row per Thread, describing all its Messages, with the outbox laid over them |
 | `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages |
+| `outbox` | The Actions taken here, in order, until each one's result has synced, with that result |
+| `outbox_messages` | The Messages each Action in the outbox names |
+| `dropped_actions` | The Actions given up, and why, until the person has been told |
 
 Objects in a Mailbox are keyed by Mailbox and ID, as on the server
 ([ADR 0012](adr/0012-mailbox-scoped-keys.md)).
@@ -104,12 +107,21 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
   after a change without reading every row.
 - Each `Row` describes the whole Thread: the newest Message's `received_at`,
   subject and snippet, everyone in `from`, `to` and `cc` of any Message (each
-  address once, oldest Message first), the Message count, and `unread` if any
-  Message lacks the Read Flag. `sorted_at` is the time the View sorts it by.
+  address once, oldest Message first), the Message count, `unread` if any
+  Message lacks the Read Flag, and `starred` if any has the Starred one. `sorted_at` is the time the View sorts it by.
 - `thread(mailbox, thread_id)` returns the Thread's Messages, oldest first.
+- Both show the outbox's Actions as if the server had applied them.
 
 Times sort as text. This works because the server sends every time in one
 form, in UTC to the second.
+
+### Speed
+
+`cargo run --release --package posthouse-engine --example thread_list` measures
+the Thread list at 100,000 Messages, with Actions waiting and without. Two of the
+queries that work out a Thread's row, and the one that finds what waits on it, say
+which table SQLite starts from. Left to itself, it starts from everything in the
+Mailbox.
 
 ### Migrations
 
@@ -152,6 +164,48 @@ SQLite's message, which can hold the store's path, or a value from the store.
 
 The store isn't encrypted: it lives in the app's sandbox container, under
 FileVault.
+
+## The outbox
+
+What a User does to mail is an Action. It joins the outbox, in the store, before
+it shows, and stays there until the server's own state holds its effect (sync
+spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
+`crates/engine/src/store/outbox.rs`, and `sync/mailbox.rs` sends it.
+
+- **Taking one.** `Engine::set_flag(mailbox, messages, flag, set)` queues a
+  `change_flags` for the Messages that don't already show the Flag so, and returns
+  those, for an undo. Two calls apply in order only if the second waits for the
+  first.
+- **Showing it.** `messages` is only ever the server's state. A write that changes
+  the outbox works out the rows of the Threads under it again, with the outbox
+  replayed over their Messages, so listing a View costs the same however many
+  Actions wait. `thread()` replays it as it reads. `Shown::replay` is the one
+  place that says what an Action does to a Message on the Device.
+- **Sending.** A Mailbox's sync sends its outbox first, in order, a batch at a
+  time, then pulls changes. An Action taken while the loop is idle wakes it. One
+  taken while the loop waits after a failure doesn't cut that wait short. When the
+  server can't take a batch (a `400` or a `500`), the Mailbox still pulls changes,
+  so mail keeps arriving, and the batch is tried again on the next pass.
+- **Leaving.** An Action leaves once the store has synced the version in its
+  result, in the same History, in the write that brings that version in.
+- **A Resync** keeps the outbox.
+- **After a restore,** the results from another History are forgotten in the write
+  that records the new one, whether `/v1/me` or a first sync brought it, and
+  those Actions go again under the same IDs. A Mailbox with a result still to sync
+  pulls before it sends, so a restore it hasn't heard of is found before any later
+  Action goes. If the server is restored between that pull and the send, a later
+  Action can still go first.
+- **Given up.** An Action the server rejects, one that has waited over 90 days, and
+  one for a Mailbox the User can't open any more move to `dropped_actions`, and
+  their effect goes. The observer hears `actions_dropped`. The app says which and
+  why, then calls `forget_dropped_actions`. A store that becomes another User's
+  forgets them.
+- **Deleting the store** loses what hasn't been sent. `unsent_actions()` says how
+  many, so the app can warn before a sign-out. A `device-revoked` still deletes it
+  ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)).
+
+`crates/engine/tests/outbox.rs` tests this against `FakeServer`, and `crates/e2e`
+runs two Devices against the real server.
 
 ## Sync
 
@@ -290,7 +344,8 @@ tests use.
   Then it waits until something wakes it. It doesn't poll; the live
   connection wakes it.
 - A Mailbox is behind when `/v1/me` gives it a version other than the
-  store's synced version, or when it has never had a first sync. It is also
+  store's synced version, when it has never had a first sync, or when anything
+  waits in its outbox. It is also
   behind when `/v1/me` names a History other than the one it was synced in,
   which means a server restore: the changes call answers `410` and the Mailbox
   resyncs.
@@ -374,6 +429,7 @@ The `Observer` hears:
   that changes nothing names none.
 - `status(status)`: `Idle`, `Syncing`, `Offline { retry_at }`,
   `UpgradeRequired` or `Failing { reason }`.
+- `actions_dropped()`: the [outbox](#the-outbox) gave up an Action.
 - `signed_out(reason)`, as below.
 
 Calls fail with one `EngineError`: `Offline`, `SignedOut`,
@@ -721,7 +777,7 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
 - `Auth` and `Engine`, as objects. `Engine` takes the engine's calls and its
   reads: `mailboxes()`, `labels(mailbox_id)`, `row_count(view)`,
   `rows(view, offset, limit)` and `thread(mailbox_id, thread_id)`, the
-  Thread's Messages. The app reads through `Engine`, with no store object.
+  Thread's Messages, with `unsent_actions()` and `dropped_actions()`. The app reads through `Engine`, with no store object.
 - `TokenStore`, `Observer` and `EngineLogger`, as traits the app implements.
   `TokenStore.save` throws a `TokenSaveError` when it can't keep a pair.
 - Records for the token pair, Mailboxes, Labels (`MailLabel`), Views
@@ -869,6 +925,10 @@ reading:
   is. If the folder can't be listed, that is reported as an error, and the app goes
   on, unless this run moved a store aside. With no store in it, it is only what a
   delete left, even if a `-wal` is left, and each launch tries to clear it.
+- **Actions.** `actions` is a `MailActions`, which every change goes through. It
+  makes them one at a time, in order, offers each to undo, and has VoiceOver say
+  what it did. Before quitting, wait for its `finish()`. `droppedActions` are the
+  changes given up, which `DroppedActionsView` explains.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
 - **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`

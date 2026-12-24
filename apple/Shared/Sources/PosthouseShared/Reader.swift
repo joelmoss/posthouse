@@ -105,7 +105,6 @@ public final class Reader {
         bodies = [:]
         remoteAllowed = []
         requests = [:]
-        beenRead = []
         onScreen = []
         messages = read(mailboxID: mailboxID, threadID: threadID) ?? []
         if let newest = messages.last {
