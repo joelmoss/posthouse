@@ -43,7 +43,9 @@ concurrency:
 
 jobs:
   mac:
-    runs-on: macos-26
+    # A runner profile on Namespace, which sets its macOS and size:
+    # https://cloud.namespace.so/workspace/actions/profiles
+    runs-on: namespace-profile-macos
     steps:
       - uses: actions/checkout@v7
       # The engine's XCFramework and its Swift bindings, from bin/build-bridge.
