@@ -4,7 +4,7 @@
 //! subscriber reaches it at the same moment.
 
 use posthouse_server::report;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::filter::EnvFilter;
 use uuid::Uuid;
 
 /// The events Sentry would get while `log` runs, through the server's own
@@ -15,7 +15,7 @@ fn reported(log: impl FnOnce()) -> Vec<String> {
     options.dsn = Some("https://public@sentry.invalid/1".parse().unwrap());
     let events = sentry::test::with_captured_events_options(
         || {
-            let subscriber = tracing_subscriber::registry().with(report::layer());
+            let subscriber = report::subscriber(EnvFilter::new("info"), std::io::sink);
             tracing::subscriber::with_default(subscriber, log);
         },
         options,
@@ -64,6 +64,19 @@ fn warnings_are_reported_but_not_info() {
 
     assert_eq!(events.len(), 1, "{events:?}");
     assert!(events[0].contains("a domain dropped back a stage"));
+}
+
+/// As sqlx asks, through the `log` crate, before each query's own line.
+#[test]
+fn an_error_isnt_lost_after_something_asks_if_a_level_is_logged() {
+    tracing_log::LogTracer::init().unwrap();
+
+    let events = reported(|| {
+        let _ = log::log_enabled!(target: "sqlx::query", log::Level::Debug);
+        tracing::error!(target: "posthouse_server::deliver", "a Delivery is uncertain");
+    });
+
+    assert_eq!(events.len(), 1, "{events:?}");
 }
 
 #[test]

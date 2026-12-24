@@ -12,7 +12,9 @@ use sentry::types::Dsn;
 use std::sync::{Arc, LazyLock};
 use tracing::{Level, Subscriber};
 use tracing_subscriber::Layer;
-use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::filter::{EnvFilter, FilterExt, dynamic_filter_fn, filter_fn};
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 
 /// The `tracing` fields that may reach Sentry: IDs, job kinds, attempt
@@ -77,18 +79,46 @@ pub fn options(dsn: Option<Dsn>) -> sentry::ClientOptions {
     options
 }
 
+/// Where the server's logs go: what `asked` lets through to `writer`, but never
+/// the DNS resolver's own logs. They name each query, and a blocklist query
+/// carries Spamhaus's key. That is a filter of its own, so no `RUST_LOG`
+/// directive, however specific, can turn them back on. The server's own
+/// warnings and errors go to Sentry too, whatever `asked` says.
+pub fn subscriber<W>(asked: EnvFilter, writer: W) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    let not_resolver = filter_fn(|metadata| !metadata.target().starts_with("hickory"));
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_filter(asked.and(not_resolver)),
+        )
+        .with(layer())
+}
+
 /// The layer that sends the server's own warnings and errors to Sentry.
 /// Never another crate's: those are written for their own debugging, with
 /// fields no allow-list knows, and some, such as webauthn-rs's on each
 /// malformed passkey answer, anyone can cause. The DNS resolver's carry
 /// Spamhaus's key. Panics still come through the SDK's panic hook.
+///
+/// Its filter is a dynamic one so that it is asked about every event, as then
+/// so is every other layer's. With filters that always let an event through,
+/// tracing doesn't ask, and each uses its last answer instead. sqlx asks through
+/// the `log` crate whether each query is logged, so that answer was often no, and
+/// an error just after a query was lost, from here and from the log.
 pub fn layer<S>() -> impl Layer<S>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    sentry::integrations::tracing::ErrorLayer::new().with_filter(filter_fn(|metadata| {
-        *metadata.level() <= Level::WARN && metadata.target().starts_with("posthouse_server")
-    }))
+    sentry::integrations::tracing::ErrorLayer::new().with_filter(
+        dynamic_filter_fn(|metadata, _| {
+            *metadata.level() <= Level::WARN && metadata.target().starts_with("posthouse_server")
+        })
+        .with_max_level_hint(Level::WARN),
+    )
 }
 
 /// An event as it may leave the server.

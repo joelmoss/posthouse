@@ -53,9 +53,7 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::sync::watch;
-use tracing_subscriber::Layer;
-use tracing_subscriber::filter::{EnvFilter, FilterExt, filter_fn};
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::util::SubscriberInitExt;
 
 const USAGE: &str = "usage: posthouse-server migrate | serve | missing-raw";
@@ -116,22 +114,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// Logs to standard error what `RUST_LOG` asks for, or `info`, but never
-/// the DNS resolver's own logs: they name each query, and a blocklist query
-/// carries Spamhaus's key. That is a filter of its own, so no `RUST_LOG`
-/// directive, however specific, can turn them back on. The server's own
-/// warnings and errors go to Sentry too, whatever `RUST_LOG` says.
+/// Logs to standard error what `RUST_LOG` asks for, or `info`, and to Sentry.
 fn start_logging() {
     let asked = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let not_resolver = filter_fn(|metadata| !metadata.target().starts_with("hickory"));
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_filter(asked.and(not_resolver)),
-        )
-        .with(report::layer())
-        .init();
+    report::subscriber(asked, std::io::stderr).init();
 }
 
 async fn migrate() -> Result<(), Box<dyn Error>> {
