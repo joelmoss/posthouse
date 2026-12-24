@@ -16,6 +16,12 @@ local_recipient_maps =
 mynetworks = 127.0.0.0/8 [::1]/128
 relayhost =
 
+# Headers stay as they came, even from this machine. Mail from one of our own
+# Domains to another comes from it, by the outbound instance, already signed
+# (DKIM). By default Postfix would add a Date or Message-ID that such mail lacks,
+# and its signature, which says it has none, would no longer hold.
+local_header_rewrite_clients =
+
 # Limits.
 message_size_limit = 52428800
 mailbox_size_limit = 0
