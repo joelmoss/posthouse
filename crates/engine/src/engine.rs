@@ -1049,8 +1049,9 @@ impl Core {
     /// Fetches `/v1/me`, keeps each Mailbox it lists, and removes any it
     /// doesn't. Returns the Mailboxes the store is behind on: a server
     /// version or history other than the synced one, or no synced version, as
-    /// a new Mailbox has, or anything waiting in its outbox. An answer for someone other than the store's User
-    /// writes nothing, and ends the sign-in.
+    /// a new Mailbox has, or anything waiting in its outbox. An answer for
+    /// someone other than the store's User writes nothing, and ends the
+    /// sign-in.
     async fn sync_me(&self, cx: &Context) -> Result<Vec<Uuid>, Failure> {
         let me = cx.session.me().await?;
         let (last, stored) =
