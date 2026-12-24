@@ -1,0 +1,16 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Restarts the outbound Postfix if it still runs a build that has been replaced.
+# Debian's package restarts only its own service, the inbound one, so apt runs
+# this after every install (/etc/apt/apt.conf.d/), unattended-upgrades' too.
+set -u
+
+pid=$(tr -d '[:space:]' <'{{ edge_outbound_queue }}/pid/master.pid' 2>/dev/null)
+case "$(readlink "/proc/${pid:-none}/exe" 2>/dev/null)" in
+  */postfix/*' (deleted)')
+    echo "Restarting the outbound Postfix, on its new build."
+    systemctl try-restart {{ edge_outbound_service }}
+    ;;
+esac
+# Never apt's failure: the watch script says if it isn't running.
+exit 0

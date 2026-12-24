@@ -24,6 +24,24 @@ edge_postfix_settings:
   default_transport: error:5.7.1 this server sends no mail
   relay_transport: error:5.7.1 this server sends no mail
 
+# The outbound Postfix's settings, on edge/postfix-outbound/main.cf the same
+# way. Where it listens and that its log goes to its filter are the shared
+# base's, and must stay so.
+edge_outbound_settings:
+  # Its own name, and the one it greets other servers with, which the sending
+  # IP's reverse DNS gives.
+  myhostname: "{{ edge_outbound_name }}"
+  smtp_helo_name: "{{ edge_mail_name }}"
+  posthouse_socketmap: inet:{{ edge_socketmap }}
+  # Postfix's defaults for these are the inbound one's.
+  queue_directory: "{{ edge_outbound_queue }}"
+  data_directory: "{{ edge_outbound_data }}"
+edge_outbound_service: posthouse-postfix-outbound.service
+edge_outbound_config: /etc/postfix-outbound
+edge_outbound_queue: /var/spool/postfix-outbound
+edge_outbound_data: /var/lib/postfix-outbound
+edge_outbound_log_filter: /usr/local/sbin/posthouse-postfix-log-filter
+
 # Mail's key and certificate chain, in one file, so Postfix never reads a key
 # from one certificate and the chain from another.
 edge_postfix_certificate: /etc/postfix/tls/mail.pem
