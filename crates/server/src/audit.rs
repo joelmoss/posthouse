@@ -5,8 +5,8 @@
 //! the code does is name who is acting, with [`act`], at the start of every
 //! transaction that writes to an audited table; the trigger refuses a write
 //! without one. Events that aren't row changes, such as a sign-in, are
-//! written here with [`record`], and an operator's action on a job with
-//! [`record_change`].
+//! written here with [`record`], and an operator's action on a Delivery
+//! or a job with [`record_change`].
 //!
 //! Entries are kept 12 months (docs/adr/0016). [`keep_months`] adds and drops
 //! their month partitions, as the one role allowed to.
@@ -249,11 +249,13 @@ pub async fn record(
 }
 
 /// Records a change to a row of a table with no audit trigger, as `acting`
-/// says: the columns that changed, before and after. For an operator's action
-/// on a job, which the code records itself (docs/adr/0028).
+/// says: the columns that changed, before and after, and the Workspace it is
+/// about, if it is about one. For an operator's action on a Delivery or a job,
+/// which the code records itself (docs/adr/0028).
 pub async fn record_change(
     conn: &mut PgConnection,
     acting: &Acting<'_>,
+    workspace_id: Option<Uuid>,
     table: &str,
     row_id: &str,
     before: Value,
@@ -261,9 +263,10 @@ pub async fn record_change(
 ) -> sqlx::Result<()> {
     sqlx::query!(
         "INSERT INTO audit_entries
-             (actor, table_name, row_id, action, before, after, ip, user_agent)
-         VALUES ($1, $2, $3, 'update', $4, $5, $6::text::inet, $7)",
+             (actor, workspace_id, table_name, row_id, action, before, after, ip, user_agent)
+         VALUES ($1, $2, $3, $4, 'update', $5, $6, $7::text::inet, $8)",
         acting.actor.to_string(),
+        workspace_id,
         table,
         row_id,
         before,

@@ -798,8 +798,8 @@ pub async fn settle(
     how: Settle,
     reason: &str,
 ) -> sqlx::Result<bool> {
-    let actor = Actor::Operator(reason.to_owned());
-    let mut tx = audit::begin(db, &actor.clone().into()).await?;
+    let acting = Actor::Operator(reason.to_owned()).into();
+    let mut tx = audit::begin(db, &acting).await?;
     let state = match how {
         Settle::Resend => {
             // Before the Delivery is locked: this waits for a run of its job,
@@ -826,16 +826,15 @@ pub async fn settle(
     };
     // Deliveries have no audit trigger, since routine work changes them
     // constantly (docs/adr/0028). This names only the states.
-    sqlx::query!(
-        "INSERT INTO audit_entries (actor, workspace_id, table_name, row_id, action, before, after)
-         VALUES ($1, $2, 'deliveries', $3, 'update', $4, $5)",
-        actor.to_string(),
-        workspace_id,
-        delivery_id.to_string(),
+    audit::record_change(
+        &mut tx,
+        &acting,
+        Some(workspace_id),
+        "deliveries",
+        &delivery_id.to_string(),
         json!({ "state": "uncertain" }),
-        json!({ "state": state })
+        json!({ "state": state }),
     )
-    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(true)
