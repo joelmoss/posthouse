@@ -256,6 +256,15 @@ pub async fn delete_dead(db: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// The kinds whose dead jobs are never run again, since that would do nothing: a `deliver` job works
+/// only on a Delivery that is waiting, and its death leaves the Delivery failed or uncertain.
+const NEVER_RUN_AGAIN: &[&str] = &[crate::deliver::DELIVER_JOB];
+
+/// Whether a dead job of this kind can be run again.
+pub fn can_run_again(kind: &str) -> bool {
+    !NEVER_RUN_AGAIN.contains(&kind)
+}
+
 /// What [`run_again`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunAgain {
@@ -265,6 +274,8 @@ pub enum RunAgain {
     BroughtForward,
     /// No dead job has this ID. Someone else may have run it again first.
     NotDead,
+    /// Its kind is one that running again does nothing for ([`can_run_again`]). Nothing was changed.
+    NoUse,
     /// Another job with its key is due already. Nothing was changed.
     AlreadyDue,
     /// A job with its key is running, someone else is running this one again and didn't finish in
@@ -312,6 +323,9 @@ async fn try_run_again(db: &PgPool, id: Uuid, acting: &Acting<'_>) -> sqlx::Resu
     let Some(dead) = dead else {
         return Ok(RunAgain::NotDead);
     };
+    if !can_run_again(&dead.kind) {
+        return Ok(RunAgain::NoUse);
+    }
     let twin = sqlx::query_scalar!(
         "SELECT id FROM jobs WHERE key = $1 AND dead_at IS NULL",
         dead.key

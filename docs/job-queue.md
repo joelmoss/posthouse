@@ -18,7 +18,8 @@ Open `https://<the server's tailnet name>:8443/jobs`, as for
 Each job has a page with its payload and last error. A job being run right now
 is still listed as waiting or failing.
 
-To give a dead job another go, first fix what made it fail, then give a reason
+To give a dead job another go, unless it is
+[a `deliver` job](#a-dead-deliver-job), first fix what made it fail, then give a reason
 on its page and press "Run again". It is due at once, with all its tries
 again. The audit trail records who did it and why.
 
@@ -50,10 +51,25 @@ ID, and the errors it returns only codes and IDs. But it runs the mail parser
 over the raw message, to take its `Bcc` out, and a panic there could quote a
 header.
 
-Running a dead `deliver` job again sends nothing by itself: its Delivery became
-failed or uncertain when the job died, and the job touches only one that is
-waiting. Settle an uncertain one as in
-[sending mail](sending-mail.md#uncertain-deliveries).
+### A dead `deliver` job
+
+A dead `deliver` job can't be run again. Its page has no "Run again", and the
+server refuses the request, changes nothing and writes no audit entry. Running
+it would send nothing, since the job touches only a Delivery that is waiting,
+and this one stopped waiting by the time its job died:
+
+- **It failed** if it was waiting. It was not sent.
+- **It is uncertain** if it was being handed over. Postfix may or may not have
+  the message. `posthouse-server list-uncertain` lists it. Check Postfix's log
+  before you resend it, or the message could be sent twice. The steps are in
+  [sending mail](sending-mail.md#uncertain-deliveries).
+- **It is handed over** if Postfix had already said it took the message.
+
+If that couldn't be recorded, the Delivery is still waiting or being handed
+over, and the hourly clean-up queues a new job for it. The dead job's page then
+links to the new one, which does the work.
+
+The kinds that can't be run again are listed in `crates/server/src/jobs.rs`.
 
 ## How it works
 
@@ -85,6 +101,7 @@ On shutdown, each worker finishes the job it is running and stops.
 | `dkim-publish` | Makes a Domain's two DKIM keys if it has none, publishes them, stores them encrypted, and brings its `domain-check` forward to now ([DKIM keys](domain-checks.md#dkim-keys)). Queued when the Domain becomes Verified, and by the hourly clean-up for one left without keys. A failed try rolls back, and the next makes new keys. For a Domain gone, it removes both records. Once dead, it queues a fresh one a day later. | `dkim-publish:<domain id>` |
 | `deliver` | Hands a Delivery to the outbound Postfix, once ([sending mail](sending-mail.md#handing-it-to-postfix)). While it is held, or can't go for a reason that may pass, the job finishes and queues its own next run, so only a permanent refusal or a fault of ours uses up a try. Once dead, a Delivery still waiting becomes failed, and one being handed over uncertain. The hourly clean-up queues one for any Delivery left without. | `deliver:<delivery id>` |
 | `dkim-unpublish` | Removes a deleted DKIM key's published record. Queued by a trigger on `dkim_keys`, so a Domain deleted by hand is caught too. Once dead, it queues a fresh one a day later. | `dkim-unpublish:<record name>` |
+| `raw-delete` | Removes a deleted Workspace's raw messages from object storage, a batch at a time, and queues its own next run while any are left. Queued by a trigger on `workspaces`, so one deleted by hand is caught too. It removes nothing for a Workspace that still exists. Once dead, it queues a fresh one a day later. | `raw-delete:<workspace id>` |
 
 A kind can do something when one of its jobs dies, in the same transaction
 that marks it dead, acting as the job. If that fails, it is logged as an

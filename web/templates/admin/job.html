@@ -22,7 +22,25 @@
   <div class="field-row"><dt>Details</dt><dd>Its key, payload and last error aren't shown, since this kind of job may read mail.</dd></div>
   {% endif %}
 </dl>
-{% if job.dead_at.is_some() %}
+{% if job.dead_at.is_some() && !job.can_run_again() %}
+{# Only `deliver` jobs, so this is about Deliveries. #}
+<section class="again" aria-labelledby="again-title">
+  <h2 id="again-title">This job can't be run again</h2>
+  {% if let Some(twin) = twin %}
+  <p>Running it again would send nothing. <a href="/jobs/{{ twin.id }}">Another job for the same Delivery</a> is {% if twin.due %}due already{% else %}waiting, due {{ twin.run_at }}{% endif %}, and will deal with it.</p>
+  <p>If the Delivery is uncertain after that, Postfix may or may not have the message.</p>
+  {% else %}
+  <p>Running it again would send nothing. What became of its Delivery depends on how far it had got when this job died:</p>
+  <ul>
+    <li>If it was waiting, it failed, and was not sent.</li>
+    <li>If it was being handed over, it is uncertain: Postfix may or may not have the message.</li>
+    <li>If Postfix had already said it took the message, it is handed over.</li>
+  </ul>
+  <p>If that couldn't be recorded, the hourly clean-up queues a new job for the Delivery.</p>
+  {% endif %}
+  <p>To see which Deliveries are uncertain, and since when, run <code>posthouse-server list-uncertain</code> on the server. Check Postfix's log before you resend one, or the message could be sent twice. The steps are in <code>docs/sending-mail.md</code>, under “Uncertain Deliveries”.</p>
+</section>
+{% else if job.dead_at.is_some() %}
 <section class="again" aria-labelledby="again-title">
   <h2 id="again-title">Run it again</h2>
   {% if let Some(twin) = twin && twin.due %}

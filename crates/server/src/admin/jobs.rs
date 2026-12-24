@@ -87,6 +87,11 @@ impl Job {
         NO_MAIL.contains(&self.kind.as_str())
     }
 
+    /// Whether it can be run again, once dead.
+    fn can_run_again(&self) -> bool {
+        jobs::can_run_again(&self.kind)
+    }
+
     fn state(&self) -> &'static str {
         match (&self.dead_at, self.attempts) {
             (Some(_), _) => "Dead",
@@ -306,6 +311,9 @@ pub async fn run_again(
         }
         RunAgain::NotDead => {
             "This job isn't dead any more, so nothing was changed. Someone may have run it again a moment ago."
+        }
+        RunAgain::NoUse => {
+            "Running this kind of job again would do nothing, so nothing was changed. What to do instead is below."
         }
         RunAgain::AlreadyDue => {
             "Another job with the same key is due already, so nothing was changed. It will do the same work."

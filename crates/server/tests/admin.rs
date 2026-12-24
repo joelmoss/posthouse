@@ -12,7 +12,7 @@ use common::{PASSWORD, app, setup};
 use posthouse_server::admin::{self, Listener, Settings};
 use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
-use posthouse_server::deliver::{DELIVER_JOB, Settle};
+use posthouse_server::deliver::{self, DELIVER_JOB, Settle};
 use posthouse_server::jobs::{self, Kinds, NewJob, Ran, RunAgain};
 use posthouse_server::state::{AppState, Settings as ServerSettings};
 use serde_json::{Value, json};
@@ -508,6 +508,114 @@ async fn a_dead_job_is_run_again_by_the_operator_with_a_reason(db: PgPool) {
         jobs::run_next(&db, &kinds).await.unwrap(),
         Some(Ran::Finished(id))
     );
+}
+
+/// Refuses to run a dead `deliver` job again, and changes nothing.
+async fn assert_refused(joel: &Sender, id: Uuid) {
+    let everything = "SELECT jsonb_build_object(
+             'jobs', (SELECT jsonb_agg(to_jsonb(j) ORDER BY j.id) FROM jobs j),
+             'deliveries', (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM deliveries d),
+             'audit', (SELECT count(*) FROM audit_entries))";
+    let before: Value = sqlx::query_scalar(everything)
+        .fetch_one(&joel.db)
+        .await
+        .unwrap();
+
+    let page = run_again(&joel.db, id, "try once more").await;
+
+    assert_eq!(page.status, StatusCode::CONFLICT, "{}", page.text);
+    assert!(
+        page.text
+            .contains("would do nothing, so nothing was changed"),
+        "{}",
+        page.text
+    );
+    let after: Value = sqlx::query_scalar(everything)
+        .fetch_one(&joel.db)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+/// The page of a dead `deliver` job, which offers no way to run it again.
+async fn dead_deliver_page(db: &PgPool, id: Uuid) -> String {
+    let page = open(db, &format!("/jobs/{id}")).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert!(!page.text.contains("<form"), "{}", page.text);
+    for shown in [
+        "Running it again would send nothing",
+        "posthouse-server list-uncertain",
+        "Check Postfix's log before you resend one",
+        "docs/sending-mail.md",
+    ] {
+        assert!(page.text.contains(shown), "{shown}: {}", page.text);
+    }
+    assert!(!page.text.contains("resend-delivery"), "{}", page.text);
+    page.text
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_dead_deliver_job_cannot_be_run_again(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    for (being_handed_over, state) in [(false, "failed"), (true, "uncertain")] {
+        let delivery = joel.send(MESSAGE).await.unwrap();
+        if being_handed_over {
+            joel.sql(
+                "CREATE FUNCTION fail_record() RETURNS trigger LANGUAGE plpgsql AS
+                     $$ BEGIN RAISE EXCEPTION 'it cannot be recorded'; END $$;
+                 CREATE TRIGGER fail_record BEFORE UPDATE ON deliveries FOR EACH ROW
+                     WHEN (NEW.state = 'handed_over') EXECUTE FUNCTION fail_record();",
+            )
+            .await;
+            joel.postfix.refuse(None);
+        } else {
+            joel.postfix.refuse(Some(("bob@example.org", "550 5.1.1")));
+        }
+        joel.last_attempt().await;
+        let Some(Ran::Failed { id, dead: true, .. }) = joel.work().await else {
+            panic!("the job didn't die");
+        };
+        assert_eq!(joel.state(delivery).await, state);
+
+        dead_deliver_page(&db, id).await;
+        assert_refused(&joel, id).await;
+    }
+}
+
+// The clean-up has queued a new job, since the death couldn't settle the Delivery.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_dead_deliver_job_that_left_its_delivery_waiting_points_to_the_new_one(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    joel.send(MESSAGE).await.unwrap();
+    let dead: Uuid = sqlx::query_scalar(
+        "UPDATE jobs SET dead_at = now(), attempts = 8 WHERE kind = $1 RETURNING id",
+    )
+    .bind(DELIVER_JOB)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let page = dead_deliver_page(&db, dead).await;
+    assert!(page.contains("clean-up queues a new job"), "{page}");
+    assert_refused(&joel, dead).await;
+
+    deliver::queue_missing(&db).await.unwrap();
+    let new: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE dead_at IS NULL")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    for (wait, says) in [("0", "is due already"), ("1 hour", "is waiting, due")] {
+        sqlx::query("UPDATE jobs SET run_at = now() + $1::interval WHERE id = $2")
+            .bind(wait)
+            .bind(new)
+            .execute(&db)
+            .await
+            .unwrap();
+        let page = dead_deliver_page(&db, dead).await;
+        for shown in [&format!("/jobs/{new}"), says] {
+            assert!(page.contains(shown), "{shown}: {page}");
+        }
+        assert_refused(&joel, dead).await;
+    }
 }
 
 fn by_hand() -> Actor {
