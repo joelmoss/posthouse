@@ -257,13 +257,19 @@ pub fn only_headers_before_the_body(raw: &[u8]) -> bool {
     raw[read..body].trim_ascii().is_empty()
 }
 
-/// A raw message without the line a mailbox file puts before it, if it has one.
+/// A raw message without the line a mailbox file puts before it, if it has one. An indented line
+/// after it would go on with it for the parser, and be left out with it, so then it stays.
 fn after_from_line(raw: &[u8]) -> &[u8] {
     let is_header = |rest: &[u8]| rest.trim_ascii_start().starts_with(b":");
     match raw.strip_prefix(b">").unwrap_or(raw).strip_prefix(b"From ") {
         Some(rest) if !is_header(rest) => {
             let end = raw.iter().position(|&byte| byte == b'\n');
-            end.map_or(&[], |end| &raw[end + 1..])
+            let after = end.map_or(&[][..], |end| &raw[end + 1..]);
+            if after.starts_with(b" ") || after.starts_with(b"\t") {
+                raw
+            } else {
+                after
+            }
         }
         _ => raw,
     }

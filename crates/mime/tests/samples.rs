@@ -954,6 +954,15 @@ fn a_line_among_the_headers_that_is_no_header_is_noticed() {
         ("A: 1\r\n: x\r\n\r\n", false),
         ("A: 1\r\nBcc\r: x\r\n\r\n", false),
         ("text", false),
+        // The parser takes these for more of the mailbox file's line, so they would be left out.
+        (
+            "From a@example.com Thu Dec 24 10:00:00 2026\r\n Bcc: b@example.com\r\nTo: c@example.com\r\n\r\nHi",
+            false,
+        ),
+        (
+            "From a@example.com\r\n\tBcc: b@example.com\r\nTo: c@example.com\r\n\r\nHi",
+            false,
+        ),
     ] {
         assert_eq!(
             only_headers_before_the_body(raw.as_bytes()),
