@@ -20,15 +20,28 @@ use uuid::Uuid;
 const COPY: &str = include_str!("../../../infra/recovery/copy-message.sql");
 const PASTE: &str = include_str!("../../../infra/recovery/paste-message.sql");
 
-/// What copy-message.sql prints for the Message.
-async fn copied(db: &PgPool, message: Uuid) -> String {
+/// What copy-message.sql prints, a statement each, with these settings.
+async fn copy(db: &PgPool, settings: &[(&str, Uuid)]) -> sqlx::Result<Vec<String>> {
     let mut conn = db.acquire().await.unwrap().detach();
-    sqlx::query("SELECT set_config('posthouse.message', $1, false)")
-        .bind(message.to_string())
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query_scalar(COPY).fetch_one(&mut conn).await.unwrap()
+    for (name, value) in settings {
+        sqlx::query("SELECT set_config($1, $2, false)")
+            .bind(name)
+            .bind(value.to_string())
+            .execute(&mut conn)
+            .await?;
+    }
+    sqlx::query_scalar(COPY).fetch_all(&mut conn).await
+}
+
+/// The one statement copy-message.sql prints for the Mailbox's Message.
+async fn copied(db: &PgPool, mailbox: Uuid, message: Uuid) -> String {
+    let settings = [
+        ("posthouse.mailbox", mailbox),
+        ("posthouse.message", message),
+    ];
+    let mut statements = copy(db, &settings).await.unwrap();
+    assert_eq!(statements.len(), 1, "one Message is copied");
+    statements.remove(0)
 }
 
 /// Runs paste-message.sql after what copy-message.sql printed, in a session
@@ -69,7 +82,7 @@ async fn a_message_copied_from_a_backup_comes_back_to_every_device(db: PgPool) {
     .await
     .unwrap();
     let before = changes(&app, &token, mailbox, 0).await;
-    let copied = copied(&db, old).await;
+    let copied = copied(&db, mailbox, old).await;
     delete_message(&db, mailbox, old).await;
     sqlx::query("DELETE FROM threads")
         .execute(&db)
@@ -110,13 +123,54 @@ async fn a_message_with_no_label_left_comes_back_to_the_inbox(db: PgPool) {
     let inbox = label(&db, mailbox, "Inbox", Some("inbox")).await;
     let trash = label(&db, mailbox, "Trash", Some("trash")).await;
     let old = message(&db, mailbox, "Lunch", "2026-12-01T09:00:00Z", &[trash]).await;
-    let copied = copied(&db, old).await;
+    let copied = copied(&db, mailbox, old).await;
     delete_message(&db, mailbox, old).await;
 
     paste(&db, &copied).await.unwrap();
 
     let after = changes(&app, &token, mailbox, 0).await;
     assert_eq!(after["messages"][0]["labels"], json!([inbox]));
+}
+
+/// Messages are keyed by their Mailbox and ID (docs/adr/0012), so another
+/// Mailbox can hold the same ID.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn only_the_named_mailboxs_message_is_copied(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let other = own_mailbox(&db, joel).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    for mailbox in [other, mailbox] {
+        label(&db, mailbox, "Inbox", Some("inbox")).await;
+    }
+    let id = message(&db, other, "Theirs", "2026-12-01T09:00:00Z", &[]).await;
+    let ours = message(&db, mailbox, "Ours", "2026-12-01T09:00:00Z", &[]).await;
+    sqlx::query("UPDATE messages SET id = $1 WHERE id = $2")
+        .bind(id)
+        .bind(ours)
+        .execute(&db)
+        .await
+        .unwrap();
+    let untouched = changes(&app, &token, other, 0).await;
+
+    let copied = copied(&db, mailbox, id).await;
+    delete_message(&db, mailbox, id).await;
+    paste(&db, &copied).await.unwrap();
+
+    let back = changes(&app, &token, mailbox, 0).await;
+    assert_eq!(back["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(back["messages"][0]["subject"], "Ours");
+    assert_eq!(changes(&app, &token, other, 0).await, untouched);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn copying_needs_both_the_mailbox_and_the_message(db: PgPool) {
+    for (given, missing) in [
+        ("posthouse.message", "posthouse.mailbox"),
+        ("posthouse.mailbox", "posthouse.message"),
+    ] {
+        let error = copy(&db, &[(given, Uuid::nil())]).await.unwrap_err();
+        assert!(error.to_string().contains(missing), "{error}");
+    }
 }
 
 /// The command itself, against an object storage that holds nothing.
