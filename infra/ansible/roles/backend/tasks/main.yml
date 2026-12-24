@@ -13,6 +13,7 @@
       - backend_cloudflare_zone_id | length > 0
       - backend_admin_logins is not string
       - backend_admin_logins | length > 0
+      - backend_admin_logins is all
       - backend_admin_logins | select('search', '[\s,]') | list | length == 0
       - backend_admin_socket is match('/run/posthouse/[^/]+$')
       - "'://' not in backend_mail_s3_endpoint"
