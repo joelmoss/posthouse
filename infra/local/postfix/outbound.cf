@@ -14,3 +14,6 @@ mynetworks = 10.213.25.10/32
 # It asks the server which Domains are Receiving through the gate too. Its DNS
 # doesn't know the gate's name.
 posthouse_socketmap = inet:10.213.25.10:7025
+
+# And brings it its reports the same way.
+posthouse_reports = inet:10.213.25.10:2425

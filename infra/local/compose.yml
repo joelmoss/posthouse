@@ -60,7 +60,9 @@ services:
       MAIL_DNS: 10.213.25.53
       # Its log holds nothing that came from mail.
       LOG_FILTER: /edge/postfix/log-filter
-    networks: [mail]
+    networks:
+      # The gate lets only this address bring the server its reports.
+      mail: { ipv4_address: 10.213.25.27 }
     healthcheck: *postfix-health
 
   stand-in:
@@ -80,7 +82,7 @@ services:
     healthcheck: *postfix-health
 
   gate:
-    # The only way in and out of the mail network, for four connections
+    # The only way in and out of the mail network, for five connections
     # between it and the server on the host (gate/haproxy.cfg).
     image: haproxy:3.2-alpine
     volumes: [./gate/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro]

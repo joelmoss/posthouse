@@ -39,6 +39,7 @@ caddy_admin=http://localhost:2019
 site_host=posthouse.localhost
 socketmap_port=7025
 lmtp_port=2424
+reports_port=2425
 admin_port=8091
 admin_socket=${TMPDIR:-/tmp}/posthouse-admin.sock
 admin_login=operator@example.com
@@ -123,8 +124,8 @@ dbl() { # name, dig options
   dig @127.0.0.1 -p 5354 +tries=1 +time=2 "$1.dbl.posthouse.test" A "${@:2}"
 }
 
-# Where the server listens for Postfix, on this port: its lookups and its
-# deliveries. Postfix reaches it through host.docker.internal: on a Mac,
+# Where the server listens for Postfix, on this port: its lookups, its
+# deliveries and its reports. Postfix reaches it through host.docker.internal: on a Mac,
 # Docker Desktop takes that to the Mac's loopback; on Linux, as in CI, it is
 # Docker's bridge, so the server listens there, never on every interface.
 postfix_listen() { # port
@@ -149,7 +150,8 @@ server_settings() {
     POSTHOUSE_S3_ENDPOINT=$s3_endpoint POSTHOUSE_S3_REGION=us-east-1 POSTHOUSE_S3_BUCKET=posthouse
     POSTHOUSE_S3_ACCESS_KEY=posthouse POSTHOUSE_S3_SECRET_KEY=posthouse-local-only
     POSTHOUSE_SOCKETMAP_LISTEN="$(postfix_listen $socketmap_port)"
-    POSTHOUSE_LMTP_LISTEN="$(postfix_listen $lmtp_port)" DATABASE_URL=$database_url
+    POSTHOUSE_LMTP_LISTEN="$(postfix_listen $lmtp_port)"
+    POSTHOUSE_REPORTS_LISTEN="$(postfix_listen $reports_port)" DATABASE_URL=$database_url
   )
 }
 
@@ -236,7 +238,7 @@ start_server() {
   local listen host port
   listen=$(postfix_listen $socketmap_port)
   host=${listen%:*}
-  for port in $socketmap_port $lmtp_port; do
+  for port in $socketmap_port $lmtp_port $reports_port; do
     if answers "$host" "$port"; then
       fail "Something already listens on $host:$port. Stop bin/dev serve, then run bin/dev smoke again."
     fi
@@ -252,7 +254,7 @@ start_server() {
   env "${server_env[@]}" NO_COLOR=1 POSTHOUSE_LISTEN=127.0.0.1:8090 "$server_bin" serve >>"$tmp/server.log" 2>&1 &
   server_pid=$!
   local tries=0
-  until answers "$host" "$socketmap_port" && answers "$host" "$lmtp_port"; do
+  until answers "$host" "$socketmap_port" && answers "$host" "$lmtp_port" && answers "$host" "$reports_port"; do
     kill -0 "$server_pid" 2>/dev/null || { cat "$tmp/server.log" >&2; fail "The server stopped as it started"; }
     [ $tries -lt 120 ] || { cat "$tmp/server.log" >&2; fail "The server never listened for Postfix"; }
     tries=$((tries + 1)); sleep 0.5
@@ -462,8 +464,8 @@ smoke_sending() {
   done
   pass "Rspamd logs its score, by its Delivery's ID"
 
-  # A recipient the other server refuses, saying the address back.
-  sed -e 's/^To: .*/To: refused-marker@example.org/' -e '/^Cc: /d' -e '/^Bcc: /d' -e "s/ $run/ refused $run/" \
+  # A recipient the other server refuses, saying the address back, and one it takes.
+  sed -e 's/^To: .*/To: refused-marker@example.org, marker-taken@example.org/' -e '/^Cc: /d' -e '/^Bcc: /d' -e "s/ $run/ refused $run/" \
     -e 's/<marker-id/<marker-id-refused/' "$tmp/sent.eml" > "$tmp/refused.eml"
   tries=0
   said=$(operator send-file "$from" "$tmp/refused.eml") || fail "Couldn't send a message to be refused: $said"
@@ -480,10 +482,8 @@ smoke_sending() {
     || fail "The outbound Postfix's log doesn't show the three recipients by queue ID"
   grep -q ": $queue_id: info: header X-Posthouse-Delivery: $sent:1\$" "$tmp/outbound.log" \
     && pass "Postfix's log finds a Delivery by its ID" || fail "The outbound Postfix's log doesn't show the Delivery's ID"
-  # The report the outbound Postfix sends the sender, which goes to the
-  # stand-in as any mail does.
-  await_arrived "^X-Posthouse-Delivery: $refused:1" 1 && grep -q '^Return-Path: <>' "$tmp/arrived-1" \
-    && pass "A bounce gives the Delivery's ID back" || fail "No bounce holds the Delivery's ID"
+  expect_report "$refused" "refused-marker@example.org 5.1.1 550" \
+    "When another server refuses a recipient, the sender is told, in the message's Thread"
   "${compose[@]}" logs --no-log-prefix stand-in > "$tmp/stand-in.log" 2>&1
   grep -q 'NOQUEUE: reject: RCPT from .*: 550 5.1.1' "$tmp/stand-in.log" \
     || fail "The stand-in's log doesn't show the refused recipient"
@@ -493,6 +493,102 @@ smoke_sending() {
       || fail "The $log log holds an address, or part of a message, in $(grep -ciE "marker|$run" "$tmp/$log.log") lines"
   done
   pass "No log of theirs, or the server's, holds an address, a subject or content"
+}
+
+# How the reports the outbound Postfix wrote about a Delivery were filed, once
+# there is one, each as its Label, whether it is in the Thread of the message it
+# is about, and the recipients it names, with why. Waits up to 10 seconds.
+reported() { # Delivery's ID
+  local found="" tries=0
+  until [ -n "$found" ] || [ $tries -ge 20 ]; do
+    found=$(sql "SELECT concat_ws(' ', l.role, m.thread_id = sent.thread_id,
+                        (SELECT string_agg(concat_ws(' ', f.recipient, f.status, f.reply_code), ',' ORDER BY f.recipient)
+                         FROM failed_recipients f WHERE f.delivery_id = d.id AND f.raw_hash = r.raw_hash))
+                 FROM deliveries d
+                 JOIN delivery_reports r ON r.delivery_id = d.id AND r.from_postfix
+                 JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.raw_hash = r.raw_hash
+                 JOIN messages sent ON sent.mailbox_id = d.mailbox_id AND sent.id = d.message_id
+                 JOIN message_labels ml ON ml.mailbox_id = m.mailbox_id AND ml.message_id = m.id
+                 JOIN labels l ON l.mailbox_id = ml.mailbox_id AND l.id = ml.label_id
+                 WHERE d.id = '$1'")
+    [ -n "$found" ] || { tries=$((tries + 1)); sleep 0.5; }
+  done
+  echo "$found"
+}
+
+# Check that the sender was told, once, of one recipient that failed, and why.
+expect_report() { # Delivery's ID, recipient and why, what it shows
+  local found
+  found=$(reported "$1")
+  [ "$found" = "inbox t $2" ] && pass "$3" || fail "$3: the reports are \"$(sed 's/marker/m/g' <<<"$found")\""
+}
+
+# What the server answers as a container connects to where it takes reports.
+reports_greeting() { # service
+  "${compose[@]}" exec -T "$1" bash -c 'exec 3<>/dev/tcp/10.213.25.10/2425 && timeout 5 head -n 1 <&3' 2>/dev/null || true
+}
+
+# Checks the way reports come (docs/sending-mail.md), which mail from outside
+# can't take. Needs smoke's server and a Workspace that may send.
+smoke_reports() {
+  local domain=smoke-sending.posthouse.test said id subject queue_id="" tries=0
+  # Rspamd logs who mail from outside is to, and smoke_sending looks in its log for
+  # a marker, from every run.
+  local from=hello@$domain
+  case "$(reports_greeting outbound)" in
+    220*) pass "The outbound Postfix can reach where the server takes reports" ;;
+    *) fail "The outbound Postfix can't reach where the server takes reports" ;;
+  esac
+  [ -z "$(reports_greeting postfix)" ] \
+    && pass "The inbound Postfix, which takes mail from anyone, can't" \
+    || fail "The inbound Postfix can reach where the server takes reports"
+
+  # Its Domain's mail comes to port 25 now, but its reports still don't.
+  sql "BEGIN; SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
+       UPDATE domains SET stage = 'receiving' WHERE name = '$domain'; COMMIT" >/dev/null
+  printf '%s\n' "From: $from" "To: refused-marker@example.org" "Subject: report $(uuidgen)" "" "Hello" > "$tmp/receiving.eml"
+  said=$(operator send-file "$from" "$tmp/receiving.eml") || fail "Couldn't send from a Receiving Domain: $said"
+  id=$(delivery_id "$said")
+  expect_report "$id" "refused-marker@example.org 5.1.1 550" "The sender is told when its Domain is Receiving too"
+
+  # As it does after 5 days of trying, which another of its services reports.
+  printf '%s\n' "From: $from" "To: later-marker@example.org" "Subject: report $(uuidgen)" "" "Hello" > "$tmp/later.eml"
+  said=$(operator send-file "$from" "$tmp/later.eml") || fail "Couldn't send a message to expire: $said"
+  id=$(delivery_id "$said")
+  until queue_id=$(queue_id "$id") && [ -n "$queue_id" ]; do
+    [ $tries -lt 20 ] || fail "A message to expire wasn't handed over"
+    tries=$((tries + 1)); sleep 0.5
+  done
+  await_outbound "$queue_id" "status=deferred" || fail "A message to expire wasn't deferred"
+  "${compose[@]}" exec -T outbound postsuper -e "$queue_id" >/dev/null 2>&1
+  "${compose[@]}" exec -T outbound postqueue -i "$queue_id"
+  expect_report "$id" "later-marker@example.org 4.2.0 450" "The sender is told when Postfix has tried for as long as it may"
+
+  # Postfix writes a report of another kind for an address that isn't ASCII. The
+  # stand-in doesn't say it takes one, so Postfix gives up with no reply.
+  printf '%s\n' "From: $from" "To: zoë@example.org" "Subject: report $(uuidgen)" "" "Hello" > "$tmp/utf8.eml"
+  said=$(operator send-file "$from" "$tmp/utf8.eml") || fail "Couldn't send to an address that isn't ASCII: $said"
+  expect_report "$(delivery_id "$said")" "zoë@example.org 5.6.7" "The sender is told of an address that isn't ASCII"
+
+  # As a recipient could write it, who has the Delivery's ID from its message.
+  subject="forged report $(uuidgen)"
+  printf '%s\r\n' "From: Mail Delivery System <MAILER-DAEMON@out.posthouse.test>" "To: $from" "Subject: $subject" \
+    "Auto-Submitted: auto-replied" "X-Posthouse-Delivery: $id:1" "MIME-Version: 1.0" \
+    'Content-Type: multipart/report; report-type=delivery-status; boundary="part"' "" \
+    "--part" "Content-Type: text/plain" "" "It failed." "--part" "Content-Type: message/delivery-status" "" \
+    "Reporting-MTA: dns; out.posthouse.test" "Original-Envelope-Id: $id:1" "" \
+    "Final-Recipient: rfc822; refused-marker@example.org" "Action: failed" "Status: 5.1.1" \
+    "Diagnostic-Code: smtp; 550 5.1.1 forged" "--part--" > "$tmp/forged-report.eml"
+  curl -s --url smtp://127.0.0.1:2525 --mail-from "<>" --mail-rcpt "$from" --upload-file "$tmp/forged-report.eml" \
+    >/dev/null 2>&1 || fail "Postfix refused the forged report"
+  expect_filed "$subject" "inbox $from" "A forged report sent to port 25 arrives as any mail does"
+  [ "$(sql "SELECT (SELECT count(*) FROM delivery_reports WHERE delivery_id = d.id) = 1
+                   AND NOT EXISTS (SELECT 1 FROM messages f JOIN messages sent ON sent.mailbox_id = f.mailbox_id
+                                   AND sent.thread_id = f.thread_id
+                                   WHERE f.subject = '$subject' AND sent.id = d.message_id)
+            FROM deliveries d WHERE d.id = '$id'")" = t ] \
+    && pass "It says nothing of the Delivery, and isn't in its message's Thread" \
+    || fail "A forged report was taken for one of ours"
 }
 
 # Waits for the outbound Postfix to log a line about a message, by its queue ID,
@@ -650,6 +746,7 @@ smoke() {
     && fail "The GTUBE spam test message was accepted" || pass "Rspamd refuses the GTUBE spam test message"
 
   smoke_sending
+  smoke_reports
   smoke_routing
 
   stop_server
@@ -700,7 +797,7 @@ serve() {
   # The bucket stored mail goes in; making it again is harmless.
   curl -sf "${s3_auth[@]}" -X PUT "$s3_endpoint/posthouse" >/dev/null || true
   cargo run --quiet --package posthouse-server -- migrate
-  echo "Serving https://$site_host, Postfix's lookups on $(postfix_listen $socketmap_port) and its mail on $(postfix_listen $lmtp_port) (Ctrl-C to stop)"
+  echo "Serving https://$site_host, Postfix's lookups on $(postfix_listen $socketmap_port), its mail on $(postfix_listen $lmtp_port) and its reports on $(postfix_listen $reports_port) (Ctrl-C to stop)"
   server_settings
   env "${server_env[@]}" POSTHOUSE_ADMIN_SOCKET="$admin_socket" \
     POSTHOUSE_ADMIN_ORIGIN="http://localhost:$admin_port" POSTHOUSE_ADMIN_LOGINS="$admin_login" \
