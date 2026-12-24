@@ -415,6 +415,35 @@ async fn a_resync_keeps_the_outbox_and_lays_it_over_the_new_state() {
     }
 }
 
+/// The Device has heard of the restore, but not resynced: its versions are the old History's, so
+/// they say nothing of a result in the new one.
+#[tokio::test(start_paused = true)]
+async fn a_result_after_a_restore_isnt_settled_by_a_version_from_before_it() {
+    let d = Device::new().await;
+    for _ in 0..5 {
+        d.server.mark_read(d.mailbox, d.message.id);
+    }
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    d.set(Flag::Starred, true).await;
+    d.server.restore();
+    d.server.edit(d.mailbox, |mailbox| {
+        mailbox.messages[0].version = 2;
+        mailbox.summary.version = 2;
+    });
+    d.server.set_offline(false);
+    d.server.fail_next(to("/changes"), offline());
+
+    d.recorder
+        .failure_after(|| d.engine.refresh_mailboxes())
+        .await;
+
+    assert!(d.on_server().contains(&Flag::Starred));
+    assert!(d.shown().contains(&Flag::Starred));
+    assert!(!d.outbox_is_empty());
+}
+
 /// The restored server doesn't know the Device's tokens, so the person signs in again.
 #[tokio::test(start_paused = true)]
 async fn actions_wait_through_signing_in_again_after_a_restore() {
