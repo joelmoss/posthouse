@@ -10,9 +10,9 @@ use common::reports::{Failed, Listening, NO_SUCH, bounce, report_on};
 use common::sender::{FROM, MESSAGE, Sender};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::Settle;
-use posthouse_server::history;
 use posthouse_server::ingest::{Ingest, Outcome};
 use posthouse_server::jobs::Ran;
+use posthouse_server::{history, sending};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -327,6 +327,140 @@ async fn a_report_settles_a_delivery_that_is_uncertain(db: PgPool) {
     assert!(!joel.settle(delivery, 1, Settle::NotSent).await);
     assert_eq!(joel.work().await, None);
     report(&joel).await;
+}
+
+/// Postfix's report that it gave up on Ann at this handover.
+fn report_at(delivery: Uuid, handover: i32) -> String {
+    let id = format!("{delivery}:{handover}");
+    bounce(&id, &id, &[ANN_IS_UNKNOWN])
+}
+
+async fn handovers(joel: &Sender, delivery: Uuid) -> i32 {
+    sqlx::query_scalar("SELECT handovers FROM deliveries WHERE id = $1")
+        .bind(delivery)
+        .fetch_one(&joel.db)
+        .await
+        .unwrap()
+}
+
+/// Postfix took the first handover, and its answer was lost. Joel resends it,
+/// and Postfix refuses the second for now.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_report_of_an_earlier_handover_stops_one_that_waits_to_go_again(db: PgPool) {
+    let (joel, delivery) = uncertain(&db).await;
+    assert!(joel.settle(delivery, 1, Settle::Resend).await);
+    joel.postfix.on_data(OnData::Reply("451 4.3.0 Later"));
+    joel.work_again().await;
+    assert_eq!(joel.state(delivery).await, "waiting");
+    joel.postfix.on_data(OnData::Take);
+    let given = joel.postfix.handed().len();
+
+    let postfix = Listening::start(&joel).await;
+    postfix.bring(&report_at(delivery, 1)).await;
+    assert!(finished(Some(joel.work_again().await)));
+
+    assert_eq!(joel.state(delivery).await, "handed_over");
+    assert_eq!(handovers(&joel, delivery).await, 2);
+    assert_eq!(joel.postfix.handed().len(), given);
+    report(&joel).await;
+}
+
+/// The report of the first comes while Postfix is being given the second, which
+/// it then answers so.
+async fn a_report_while_a_second_is_handed_over(
+    db: &PgPool,
+    joel: Sender,
+    delivery: Uuid,
+    at: i32,
+) {
+    assert!(joel.settle(delivery, 1, Settle::Resend).await);
+    for answer in ["451 4.3.0 Later", "not an answer"] {
+        joel.sql("UPDATE deliveries SET state = 'waiting', handovers = 1")
+            .await;
+        joel.sql("DELETE FROM jobs").await;
+        posthouse_server::deliver::queue_missing(db).await.unwrap();
+        let given = joel.postfix.handed().len();
+        joel.postfix.on_data(OnData::Hold(answer));
+        let second = joel.start();
+        joel.postfix.until_handed(given + 1).await;
+        assert_eq!(joel.state(delivery).await, "handing_over");
+
+        let postfix = Listening::start(&joel).await;
+        postfix.bring(&report_at(delivery, at)).await;
+        joel.postfix.go_on();
+        assert!(finished(second.await.unwrap()));
+
+        assert_eq!(joel.state(delivery).await, "handed_over", "{answer}");
+        assert_eq!(handovers(&joel, delivery).await, 2);
+        assert_eq!(joel.work().await, None, "{answer}");
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_second_handover_that_fails_cant_undo_the_firsts_report(db: PgPool) {
+    let (joel, delivery) = uncertain(&db).await;
+    a_report_while_a_second_is_handed_over(&db, joel, delivery, 1).await;
+}
+
+/// A backup has the Delivery waiting, never handed over. After it was made,
+/// Postfix refused the first handover for now, and took the second.
+async fn restored(db: &PgPool) -> (Sender, Uuid) {
+    let joel = Sender::allowed(db).await;
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    restore(db).await;
+    sending::turn_on(db, "restored").await.unwrap();
+    assert_eq!(joel.state(delivery).await, "uncertain");
+    assert_eq!(handovers(&joel, delivery).await, 1);
+    (joel, delivery)
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn after_a_restore_a_report_settles_a_delivery_by_a_handover_it_doesnt_know(db: PgPool) {
+    let (joel, delivery) = restored(&db).await;
+    let postfix = Listening::start(&joel).await;
+
+    postfix.bring(&report_at(delivery, 2)).await;
+
+    assert_eq!(joel.state(delivery).await, "handed_over");
+    assert_eq!(handovers(&joel, delivery).await, 2);
+    assert!(!joel.settle(delivery, 1, Settle::Resend).await);
+    report(&joel).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn after_a_restore_a_report_stops_a_resend_that_hasnt_gone_yet(db: PgPool) {
+    let (joel, delivery) = restored(&db).await;
+    assert!(joel.settle(delivery, 1, Settle::Resend).await);
+    let postfix = Listening::start(&joel).await;
+
+    postfix.bring(&report_at(delivery, 2)).await;
+    assert!(finished(Some(joel.work_again().await)));
+
+    assert_eq!(joel.state(delivery).await, "handed_over");
+    assert_eq!(joel.postfix.handed(), []);
+}
+
+/// The resend uses the number 2 again, so the report of the one from before the
+/// restore has its name.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn after_a_restore_a_report_with_a_resends_own_number_settles_it_for_good(db: PgPool) {
+    let (joel, delivery) = restored(&db).await;
+    a_report_while_a_second_is_handed_over(&db, joel, delivery, 2).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn after_a_restore_one_closed_as_not_sent_stays_failed_when_a_report_comes(db: PgPool) {
+    let (joel, delivery) = restored(&db).await;
+    assert!(joel.settle(delivery, 1, Settle::NotSent).await);
+    while joel.work().await.is_some() {}
+    let postfix = Listening::start(&joel).await;
+
+    postfix.bring(&report_at(delivery, 2)).await;
+
+    assert_eq!(joel.state(delivery).await, "failed");
+    // Joel's, and then Postfix's, which names only who it gave up on.
+    assert_eq!(reports(&joel).await.len(), 2);
+    assert_eq!(failed(&db).await.len(), 1);
 }
 
 // The server's own reports.

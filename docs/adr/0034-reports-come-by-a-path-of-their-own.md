@@ -36,6 +36,9 @@ every other rule about where mail goes.
 
 ## Consequences
 
+- A report proves that Postfix had the message, whichever handover it names. So it
+  settles a Delivery that is waiting, handing over or uncertain, and that isn't sent
+  again. One on record as failed stays so.
 - The listener has no sign-in, so whoever can connect to it can write a report. In
   production, that is anything on the server.
 - A report that another server sends later, after it took the message, comes to

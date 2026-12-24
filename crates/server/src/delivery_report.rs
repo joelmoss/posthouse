@@ -290,8 +290,8 @@ impl Reports {
             return Ok(());
         };
         // Postfix can't give up on a message it doesn't have, so the report
-        // settles a Delivery that is uncertain. Left so, it could yet be
-        // closed as sent to nobody, when only some of them failed.
+        // settles a Delivery that isn't settled yet. Left so, it could go again,
+        // or be closed as sent to nobody, when only some of them failed.
         deliver::handed_over(&self.db, delivery_id, status.handover).await?;
         let mut failed = BTreeMap::new();
         for (address, why) in status.failed {
