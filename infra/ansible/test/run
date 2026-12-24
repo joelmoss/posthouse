@@ -98,6 +98,7 @@ GCLOUD
   with_ansible ansible-playbook -i test/inventory.yml test/verify.yml
   with_ansible ansible-playbook -i test/inventory.yml test/verify-edge.yml
   outbound_added
+  outbound_broken
   with_ansible ansible-playbook -i test/inventory.yml test/verify-outbound.yml
   echo "The edge role refuses to run without the private Rspamd overlay:"
   expect_failure "There is no Rspamd overlay with an actions.conf" \
@@ -156,6 +157,33 @@ outbound_added() {
   fi
 }
 
+# Settings that don't check out stop the run, which must leave the outbound
+# Postfix running. The second run finds them already there and changes only the
+# filter, so what is left to stop is the restart.
+outbound_broken() {
+  echo "Broken settings leave the outbound Postfix running, with a changed filter too:"
+  local filter=/usr/local/sbin/posthouse-postfix-log-filter unit=posthouse-postfix-outbound.service
+  local task="edge : Check the outbound Postfix's name" before after run
+  before="$(docker exec "$container" systemctl show --property=MainPID,ActiveState "$unit")"
+  for run in 1 2; do
+    if [[ "$run" == 2 ]]; then
+      docker exec "$container" sh -c "echo '# An older filter' >>$filter"
+    fi
+    expect_failure "unknown inet_protocols value" converge --start-at-task "$task" \
+      --extra-vars '{"edge_outbound_settings": {"inet_protocols": "ipv5"}}'
+  done
+  after="$(docker exec "$container" systemctl show --property=MainPID,ActiveState "$unit")"
+  if [[ "$before" != "$after" || "$after" != *ActiveState=active* ]]; then
+    echo "It was \"$before\", and is \"$after\"." >&2
+    exit 1
+  fi
+  if docker exec "$container" grep -q "An older filter" "$filter"; then
+    echo "The second run didn't change the filter." >&2
+    exit 1
+  fi
+  converge --start-at-task "$task"
+}
+
 # Last, since a container's restart undoes what other checks set up. The message
 # test/verify-outbound.yml left must still be in the queue.
 reboot() {
@@ -168,7 +196,10 @@ reboot() {
   # unit failed, which a container's may.
   timeout 120 docker exec "$container" sh -c \
     'until systemctl is-system-running --wait >/tmp/state 2>/dev/null || grep -q degraded /tmp/state; do sleep 1; done'
-  docker exec "$container" systemctl is-active postfix.service posthouse-postfix-outbound.service
+  # One at a time: asked about both, is-active is content with either.
+  docker exec "$container" systemctl is-active postfix.service
+  docker exec "$container" systemctl is-active posthouse-postfix-outbound.service
+  docker exec "$container" python3 -c 'import smtplib; smtplib.SMTP("127.0.0.1", 2526, timeout=30).quit()'
   after="$(held || true)"
   if [[ -z "$before" || "$before" != "$after" ]]; then
     echo "The outbound queue's held message was \"$before\", and is \"$after\"." >&2
