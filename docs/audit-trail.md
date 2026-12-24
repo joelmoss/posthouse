@@ -1,7 +1,8 @@
 # Reading the audit trail
 
 The audit trail records who created, changed or removed a Workspace's people
-and setup, and every sign-in and sign-out (build plan, step 5). Until the
+and setup, every sign-in and sign-out (build plan, step 5), and what an operator
+did to a Delivery or a job. Until the
 admin pages arrive in M2, it is read with SQL on the server. The table is
 made in `migrations/0004_audit.sql`.
 
@@ -23,10 +24,12 @@ made in `migrations/0004_audit.sql`.
 them with a comma, in the key's order: `workspace_members` as
 `<workspace id>,<user id>`, and `mailbox_access` as `<mailbox id>,<user id>`.
 
-A Delivery is mail, so `deliveries` has no trigger. When Joel settles an
-uncertain one, the command itself records an entry: `table_name` is
-`deliveries`, `row_id` the Delivery's ID, and `before` and `after` hold only its
-state.
+Routine work changes `deliveries` and `jobs` constantly, so neither has a
+trigger. The code records an operator's own action on one instead, in the same
+transaction ([ADR 0028](adr/0028-operators-actions-audited-by-code.md)). When
+Joel settles an uncertain Delivery, `table_name` is `deliveries`, `row_id` the
+Delivery's ID, and `before` and `after` hold only its state. No other change to
+a Delivery is recorded.
 
 The actor is one of:
 

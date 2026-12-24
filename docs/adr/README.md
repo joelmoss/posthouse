@@ -33,3 +33,4 @@ record instead.
 | [0025](0025-archive-is-a-system-label.md) | Archive is a System label, which replaces Inbox |
 | [0026](0026-a-restore-begins-a-new-history.md) | A restore begins a new history, and every version belongs to one |
 | [0027](0027-keep-the-store-until-someone-says-otherwise.md) | Keep the store until someone says otherwise, superseding a consequence each of 0022 and 0023 |
+| [0028](0028-operators-actions-audited-by-code.md) | An operator's action on a Delivery or a job is audited by code, not by trigger |
