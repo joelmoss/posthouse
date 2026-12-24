@@ -4,6 +4,10 @@
 # console, through RSPAMD_LOG_TYPE; Debian's package doesn't.
 type = "console";
 
+# At its default, "info", Rspamd logs each message's Message-ID and what each
+# module looked for. The line below is logged at "notice".
+level = "notice";
+
 # One line a scan, with what Postfix's own lines hold: the queue ID, the
 # sending server's address, the envelope sender and recipients, and the
 # verdict with the symbols' names and scores. Rspamd's default line also
