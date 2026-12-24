@@ -1,6 +1,8 @@
 -- Copies one Message out of a database restored from a backup, for
 -- paste-message.sql to put in the live one (docs/deleted-mail.md). Run it
--- after setting posthouse.message to the Message's ID. It changes nothing.
+-- after setting posthouse.mailbox and posthouse.message to the Mailbox's ID and
+-- the Message's: another Mailbox may hold the same Message ID (docs/adr/0012).
+-- Without either, it fails, naming the one missing. It changes nothing.
 --
 -- It prints one SQL statement, which holds the Message's addresses, subject
 -- and snippet: pass it straight on, and never save it. It first turns off the
@@ -23,4 +25,5 @@ SELECT format(
 )
 FROM messages m
 JOIN threads t ON t.mailbox_id = m.mailbox_id AND t.id = m.thread_id
-WHERE m.id = current_setting('posthouse.message')::uuid;
+WHERE m.mailbox_id = current_setting('posthouse.mailbox')::uuid
+  AND m.id = current_setting('posthouse.message')::uuid;

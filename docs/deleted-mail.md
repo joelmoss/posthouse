@@ -97,7 +97,9 @@ names.
   1. Restore a backup from before the deletion to a throwaway server.
   2. Copy the Message's row from it to the live database, with
      `infra/recovery/copy-message.sql` and `infra/recovery/paste-message.sql`.
-     It comes back as a new Message with a new ID, since the old ID's deletion
+     The copy needs both the Mailbox's ID and the Message's, since two Mailboxes
+     can hold the same Message ID
+     ([ADR 0012](adr/0012-mailbox-scoped-keys.md)). It comes back as a new Message with a new ID, since the old ID's deletion
      marker tells Devices to remove it. It keeps the Labels that still exist,
      apart from Trash, or goes to the Inbox if it has none.
   3. Run `missing-raw` on the live server, and bring back what it names.
