@@ -28,19 +28,17 @@
     state: reloaded
 
 # Deliveries under way carry on through a reload, which a restart would cut
-# short. Neither one touches the inbound Postfix. A preview of its first run has
-# no service for them.
+# short. Neither one touches the inbound Postfix. As for Rspamd, only once its
+# settings check out, so broken ones leave the running one up.
 - name: Reload the outbound Postfix
-  ansible.builtin.systemd_service:
-    name: "{{ edge_outbound_service }}"
-    state: reloaded
-  when: edge_outbound_installed.stat.exists or not ansible_check_mode
+  ansible.builtin.shell: >-
+    {{ edge_outbound_checks | join(' && ') }} && systemctl reload {{ edge_outbound_service }}
+  changed_when: true
 
 - name: Restart the outbound Postfix
-  ansible.builtin.systemd_service:
-    name: "{{ edge_outbound_service }}"
-    state: restarted
-  when: edge_outbound_installed.stat.exists or not ansible_check_mode
+  ansible.builtin.shell: >-
+    {{ edge_outbound_checks | join(' && ') }} && systemctl restart {{ edge_outbound_service }}
+  changed_when: true
 
 # Only a server that is already running: Ansible never starts it (the backend
 # role). systemd_service has no try-restart.

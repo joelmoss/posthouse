@@ -99,7 +99,8 @@
     mode: "0644"
 
 - name: Check its settings
-  ansible.builtin.command: postfix -c {{ edge_outbound_config }} check
+  ansible.builtin.command: "{{ item }}"
+  loop: "{{ edge_outbound_checks }}"
   changed_when: false
 
 # In a preview of its first run there is no service to start yet.

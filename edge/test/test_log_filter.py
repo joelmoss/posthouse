@@ -5,6 +5,7 @@ Run with `python3 edge/test/test_log_filter.py`. Needs only Python and Perl.
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -151,13 +152,13 @@ class Removed(unittest.TestCase):
 class Running(unittest.TestCase):
     """It runs Postfix, and the two stop together."""
 
-    def start(self, folder, script):
+    def start(self, folder, script, **settings):
         """Runs `script` as Postfix's stand-in, with `postfix stop` in reach."""
         path = os.path.join(folder, "postfix")
         with open(path, "w") as file:
             file.write("#!/bin/sh\n" + script)
         os.chmod(path, 0o755)
-        env = {**os.environ, "PATH": folder + ":" + os.environ["PATH"], "FOLDER": folder}
+        env = {**os.environ, "PATH": folder + ":" + os.environ["PATH"], "FOLDER": folder, **settings}
         return subprocess.Popen(
             ["perl", FILTER, "postfix", "start-fg"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -216,6 +217,26 @@ class Running(unittest.TestCase):
             running.send_signal(signal.SIGTERM)
             running.communicate(timeout=10)
         self.assertEqual(running.returncode, 0)
+
+    def test_it_tells_systemd_once_postfix_is_up(self):
+        script = """
+        echo "postfix/postlog: starting the Postfix mail system"
+        until [ -f "$FOLDER/go" ]; do sleep 0.05; done
+        echo "Dec 22 11:08:16 out postfix/master[1]: daemon started -- version 3.10.13"
+        """
+        with tempfile.TemporaryDirectory() as folder, socket.socket(
+            socket.AF_UNIX, socket.SOCK_DGRAM
+        ) as systemd:
+            systemd.bind(os.path.join(folder, "systemd"))
+            running = self.start(folder, script, NOTIFY_SOCKET=os.path.join(folder, "systemd"))
+            running.stdout.readline()
+            systemd.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                systemd.recv(100)
+            open(os.path.join(folder, "go"), "w").close()
+            systemd.settimeout(10)
+            self.assertEqual(systemd.recv(100), b"READY=1")
+            self.rest(running)
 
     def test_it_fails_when_postfix_stops_by_itself(self):
         with tempfile.TemporaryDirectory() as folder:

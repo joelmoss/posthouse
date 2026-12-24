@@ -18,6 +18,9 @@ argument_specs:
         description: The most messages the outbound Postfix's queue may hold.
         type: int
         default: 50
+      monitoring_outbound_config:
+        description: The outbound Postfix's settings folder, from posthouse_outbound_config.
+        type: str
       monitoring_disk_limit:
         description: The most the disk may be full, in percent.
         type: int

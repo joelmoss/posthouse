@@ -36,11 +36,15 @@ edge_outbound_settings:
   # Postfix's defaults for these are the inbound one's.
   queue_directory: "{{ edge_outbound_queue }}"
   data_directory: "{{ edge_outbound_data }}"
-edge_outbound_service: posthouse-postfix-outbound.service
-edge_outbound_config: /etc/postfix-outbound
+edge_outbound_service: "{{ posthouse_outbound_service }}"
+edge_outbound_config: "{{ posthouse_outbound_config }}"
 edge_outbound_queue: /var/spool/postfix-outbound
 edge_outbound_data: /var/lib/postfix-outbound
 edge_outbound_log_filter: /usr/local/sbin/posthouse-postfix-log-filter
+# postfix check doesn't read master.cf; postconf -M does.
+edge_outbound_checks:
+  - postfix -c {{ edge_outbound_config }} check
+  - postconf -c {{ edge_outbound_config }} -M
 
 # Mail's key and certificate chain, in one file, so Postfix never reads a key
 # from one certificate and the chain from another.
