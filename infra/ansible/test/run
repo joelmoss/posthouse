@@ -14,7 +14,10 @@
 #                       before its settings, and bin/deploy ships
 #                       stand-in builds to it, rolls back, and switches back
 #                       from a build that fails; then the watch script runs
-#                       against a stand-in for Sentry
+#                       against a stand-in for Sentry. The outbound Postfix
+#                       is added to a server without it, and checked with
+#                       mail to a stand-in provider (test/verify-outbound.yml),
+#                       and the container's restart, last, must leave it running
 #
 # A container can't take swap or a new hostname, and won't run timesyncd, so
 # those tasks are skipped here, as are joining the tailnet, which needs a real
@@ -94,6 +97,8 @@ GCLOUD
   fi
   with_ansible ansible-playbook -i test/inventory.yml test/verify.yml
   with_ansible ansible-playbook -i test/inventory.yml test/verify-edge.yml
+  outbound_added
+  with_ansible ansible-playbook -i test/inventory.yml test/verify-outbound.yml
   echo "The edge role refuses to run without the private Rspamd overlay:"
   expect_failure "There is no Rspamd overlay with an actions.conf" \
     converge --start-at-task "edge : Check the private Rspamd overlay" \
@@ -123,6 +128,52 @@ GCLOUD
   deploys
   echo "The watch script, against a stand-in for Sentry:"
   with_ansible ansible-playbook -i test/inventory.yml test/verify-monitoring.yml
+  reboot
+}
+
+# The outbound Postfix added to a server that has run without it, as the first
+# one had: a preview must get through, and the inbound one must run on.
+outbound_added() {
+  local task="edge : Check the outbound Postfix's name" before after
+  echo "A preview of adding the outbound Postfix to a server without it:"
+  docker exec "$container" sh -c 'systemctl disable --now posthouse-postfix-outbound &&
+    rm -r /etc/systemd/system/posthouse-postfix-outbound.service /etc/systemd/system/postfix@outbound.service \
+      /etc/apt/apt.conf.d/56posthouse-postfix-outbound /usr/local/sbin/posthouse-postfix-log-filter /usr/local/sbin/posthouse-postfix-outbound-upgraded \
+      /etc/postfix-outbound /var/spool/postfix-outbound /var/lib/postfix-outbound &&
+    systemctl daemon-reload'
+  converge --check --diff --start-at-task "$task"
+  if docker exec "$container" test -e /etc/postfix-outbound; then
+    echo "The preview made its settings folder." >&2
+    exit 1
+  fi
+  echo "Adding it, which must leave the inbound one running:"
+  before="$(docker exec "$container" cat /var/spool/postfix/pid/master.pid)"
+  converge --start-at-task "$task"
+  after="$(docker exec "$container" cat /var/spool/postfix/pid/master.pid)"
+  if [[ "$before" != "$after" ]]; then
+    echo "The inbound Postfix was restarted." >&2
+    exit 1
+  fi
+}
+
+# Last, since a container's restart undoes what other checks set up. The message
+# test/verify-outbound.yml left must still be in the queue.
+reboot() {
+  echo "A reboot leaves both Postfix instances running, and the queue as it was:"
+  held() { docker exec "$container" postqueue -c /etc/postfix-outbound -j | grep '"queue_name": "hold"'; }
+  local before after
+  before="$(held)"
+  docker restart "$container" >/dev/null
+  # Until every service that starts at boot has. "degraded" only means some
+  # unit failed, which a container's may.
+  timeout 120 docker exec "$container" sh -c \
+    'until systemctl is-system-running --wait >/tmp/state 2>/dev/null || grep -q degraded /tmp/state; do sleep 1; done'
+  docker exec "$container" systemctl is-active postfix.service posthouse-postfix-outbound.service
+  after="$(held || true)"
+  if [[ -z "$before" || "$before" != "$after" ]]; then
+    echo "The outbound queue's held message was \"$before\", and is \"$after\"." >&2
+    exit 1
+  fi
 }
 
 # expect_failure TEXT COMMAND...: the command must fail, saying TEXT.

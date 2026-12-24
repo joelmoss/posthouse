@@ -1,0 +1,121 @@
+#!/usr/bin/python3
+"""The parts around the outbound Postfix in test/run's container.
+
+  smtp       another provider's mail server, on port 25. It takes mail for
+             anyone but a recipient whose name starts with "refused", or with
+             "later", which it says to try again. It offers STARTTLS, and
+             records each message and refusal as a JSON line in
+             /var/tmp/stand-in-provider.log
+  socketmap  the server's answer to Postfix's lookups, on 127.0.0.1:7025: no
+             Domain is Receiving
+  send       hands the outbound Postfix a message, as the server does, and
+             prints its queue ID; with "later", one that will be deferred
+
+Its marker stands for what must never reach the log. Ansible logs the
+commands it runs, so the marker is only in this file.
+"""
+import json
+import re
+import smtplib
+import socketserver
+import ssl
+import sys
+
+LOG = "/var/tmp/stand-in-provider.log"
+MARKER = "m4rker"
+DELIVERY = "5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:1"
+
+
+class Smtp(socketserver.StreamRequestHandler):
+    def reply(self, text):
+        self.wfile.write(text.encode() + b"\r\n")
+
+    def record(self, **what):
+        with open(LOG, "a") as log:
+            log.write(json.dumps({"greeted": self.greeted, "from_ip": self.client_address[0],
+                                  "tls": self.tls, "sender": self.sender, **what}) + "\n")
+
+    def handle(self):
+        self.greeted, self.tls, self.sender, recipients = None, False, None, []
+        self.reply("220 mx.provider.test ESMTP")
+        while line := self.rfile.readline().decode().strip():
+            verb = line.upper()
+            if verb.startswith("EHLO"):
+                self.greeted = line[5:]
+                self.reply("250 mx.provider.test" if self.tls else "250-mx.provider.test\r\n250 STARTTLS")
+            elif verb == "STARTTLS":
+                self.reply("220 Go ahead")
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain("/var/tmp/stand-in-provider.pem")
+                self.request = context.wrap_socket(self.request, server_side=True)
+                self.rfile, self.wfile = self.request.makefile("rb"), self.request.makefile("wb", 0)
+                self.tls = True
+            elif verb.startswith("MAIL"):
+                self.sender, recipients = re.search("<(.*?)>", line)[1], []
+                self.reply("250 2.1.0 Ok")
+            elif verb.startswith("RCPT"):
+                recipient = re.search("<(.*?)>", line)[1]
+                if recipient.startswith("refused"):
+                    self.record(refused=recipient)
+                    self.reply(f"550 5.1.1 <{recipient}>: no {MARKER}-reply here")
+                elif recipient.startswith("later"):
+                    self.reply(f"450 4.2.0 <{recipient}>: {MARKER}-later")
+                else:
+                    recipients.append(recipient)
+                    self.reply("250 2.1.5 Ok")
+            elif verb == "DATA":
+                self.reply("354 Go on")
+                lines = []
+                while (data := self.rfile.readline()) not in (b".\r\n", b""):
+                    lines.append(data.decode())
+                self.record(taken=recipients, message="".join(lines))
+                self.reply(f"250 2.0.0 Ok: {MARKER}-taken")
+            elif verb == "QUIT":
+                self.reply("221 2.0.0 Bye")
+                return
+            else:
+                self.reply("250 2.0.0 Ok")
+
+
+class Socketmap(socketserver.StreamRequestHandler):
+    def handle(self):
+        while length := self.rfile.readline(1):
+            while (digit := self.rfile.read(1)) != b":":
+                length += digit
+            self.rfile.read(int(length) + 1)
+            self.wfile.write(b"9:NOTFOUND ,")
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def send(names):
+    # .test is reserved, and Unbound answers for it itself, so no name here can
+    # lead out of the container.
+    message = (
+        f"X-Posthouse-Delivery: {DELIVERY}\r\n"
+        f"From: {MARKER}-from@sender.test\r\nTo: {MARKER}-to@provider.test\r\n"
+        f"Message-ID: <{MARKER}-id@sender.test>\r\nSubject: {MARKER}-subject\r\n\r\n{MARKER}-body\r\n"
+    )
+    with smtplib.SMTP("127.0.0.1", 2526, timeout=30) as smtp:
+        smtp.ehlo("localhost")
+        smtp.mail(f"{MARKER}-from@sender.test")
+        for name in names:
+            code, answer = smtp.rcpt(f"{name}-{MARKER}-to@provider.test")
+            assert code == 250, answer
+        code, answer = smtp.data(message)
+        assert code == 250, answer
+    print(answer.decode().rsplit(" ", 1)[1])
+
+
+match sys.argv[1:]:
+    case ["smtp"]:
+        Server(("", 25), Smtp).serve_forever()
+    case ["socketmap"]:
+        Server(("127.0.0.1", 7025), Socketmap).serve_forever()
+    case ["send"]:
+        send(["refused", "taken"])
+    case ["send", "later"]:
+        send(["later"])
