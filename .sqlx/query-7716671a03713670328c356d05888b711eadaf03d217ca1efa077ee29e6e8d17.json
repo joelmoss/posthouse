@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE messages SET read = coalesce($3, read), starred = coalesce($4, starred),\n                             answered = coalesce($5, answered), version = $6\n         WHERE mailbox_id = $1 AND id = ANY($2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7716671a03713670328c356d05888b711eadaf03d217ca1efa077ee29e6e8d17"
+}

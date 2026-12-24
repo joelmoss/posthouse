@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT result AS \"result: Jsonb<ActionResult>\" FROM action_results\n           WHERE mailbox_id = $1 AND id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "result: Jsonb<ActionResult>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "action_results",
+            "name": "result"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3c4cb9b8a0e7e8c56bae3d42505838ce4a5f6b672e45235149691053c7fa0144"
+}
