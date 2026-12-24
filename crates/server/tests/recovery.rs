@@ -1,0 +1,178 @@
+//! Bringing deleted mail back (docs/deleted-mail.md): `missing-raw`, and the
+//! SQL in `infra/recovery/` that copies one Message from a restored database
+//! to the live one.
+
+mod common;
+
+use axum::Router;
+use bytes::Bytes;
+use common::checks::StandIns;
+use common::mail::*;
+use common::*;
+use posthouse_server::audit::Actor;
+use posthouse_server::db::MIGRATOR;
+use posthouse_server::master_key::LOCAL_MASTER_KEY;
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use std::process::Command;
+use uuid::Uuid;
+
+const COPY: &str = include_str!("../../../infra/recovery/copy-message.sql");
+const PASTE: &str = include_str!("../../../infra/recovery/paste-message.sql");
+
+/// What copy-message.sql prints for the Message.
+async fn copied(db: &PgPool, message: Uuid) -> String {
+    let mut conn = db.acquire().await.unwrap().detach();
+    sqlx::query("SELECT set_config('posthouse.message', $1, false)")
+        .bind(message.to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query_scalar(COPY).fetch_one(&mut conn).await.unwrap()
+}
+
+/// Runs paste-message.sql after what copy-message.sql printed, in a session
+/// of its own.
+async fn paste(db: &PgPool, copied: &str) -> sqlx::Result<()> {
+    let mut conn: PgConnection = db.acquire().await.unwrap().detach();
+    sqlx::raw_sql(AssertSqlSafe(format!("{copied}\n{PASTE}")))
+        .execute(&mut conn)
+        .await?;
+    Ok(())
+}
+
+async fn changes(app: &Router, token: &str, mailbox: Uuid, since: i64) -> Value {
+    let path = format!("/v1/mailboxes/{mailbox}/changes?since={since}");
+    get_signed_in(app, &path, token).await.body
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_copied_from_a_backup_comes_back_to_every_device(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let work = label(&db, mailbox, "Work", None).await;
+    let trash = label(&db, mailbox, "Trash", Some("trash")).await;
+    // Quotes and backslashes, which must cross from one database to the other.
+    let subject = r#"It's a "test" \n"#;
+    let old = message(
+        &db,
+        mailbox,
+        subject,
+        "2026-12-01T09:00:00Z",
+        &[work, trash],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO message_references SELECT mailbox_id, id, sha256('parent') FROM messages",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let before = changes(&app, &token, mailbox, 0).await;
+    let copied = copied(&db, old).await;
+    delete_message(&db, mailbox, old).await;
+    sqlx::query("DELETE FROM threads")
+        .execute(&db)
+        .await
+        .unwrap();
+    let deleted = changes(&app, &token, mailbox, 0).await["version"]
+        .as_i64()
+        .unwrap();
+
+    paste(&db, &copied).await.unwrap();
+
+    let after = changes(&app, &token, mailbox, deleted).await;
+    assert_eq!(after["version"], deleted + 1);
+    let mut expected = before["messages"][0].clone();
+    let back = &after["messages"][0];
+    assert_ne!(back["id"], expected["id"], "the old ID stays deleted");
+    expected["id"] = back["id"].clone();
+    expected["version"] = json!(deleted + 1);
+    expected["labels"] = json!([work]);
+    assert_eq!(*back, expected);
+    let references: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM message_references r JOIN messages m ON m.id = r.message_id
+         WHERE r.referenced = sha256('parent')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(references, 1);
+
+    let again = paste(&db, &copied).await.unwrap_err().to_string();
+    assert!(again.contains("already holds this Message"), "{again}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_with_no_label_left_comes_back_to_the_inbox(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let inbox = label(&db, mailbox, "Inbox", Some("inbox")).await;
+    let trash = label(&db, mailbox, "Trash", Some("trash")).await;
+    let old = message(&db, mailbox, "Lunch", "2026-12-01T09:00:00Z", &[trash]).await;
+    let copied = copied(&db, old).await;
+    delete_message(&db, mailbox, old).await;
+
+    paste(&db, &copied).await.unwrap();
+
+    let after = changes(&app, &token, mailbox, 0).await;
+    assert_eq!(after["messages"][0]["labels"], json!([inbox]));
+}
+
+/// The command itself, against an object storage that holds nothing.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn missing_raw_prints_only_the_names_of_missing_objects(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let storage = stand_ins.storage();
+    let workspace = workspace(&db, "Moss household").await;
+    let mailbox = mailbox(&db, workspace).await;
+    let key = storage
+        .key_for_delivery(&db, &Actor::Operator("test".into()), workspace)
+        .await
+        .unwrap();
+    let hash = storage
+        .store(&db, &key, Bytes::from_static(b"Subject: One\r\n\r\n"))
+        .await
+        .unwrap();
+    message(&db, mailbox, "One", "2026-12-01T09:00:00Z", &[]).await;
+    sqlx::query("UPDATE messages SET raw_hash = $1")
+        .bind(&hash[..])
+        .execute(&db)
+        .await
+        .unwrap();
+    let empty = Router::new().fallback(|| async {
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>mail</Name><Prefix></Prefix><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>"#
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, empty).await });
+    let name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let mut url = url::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+    url.set_path(&name);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_posthouse-server"));
+    command
+        .arg("missing-raw")
+        .env("DATABASE_URL", url.as_str())
+        .env("POSTHOUSE_DBL_SERVER", "127.0.0.1:5354")
+        .env("POSTHOUSE_DKIM_PUBLISH", "log")
+        .env("POSTHOUSE_MASTER_KEY", LOCAL_MASTER_KEY)
+        .env("POSTHOUSE_S3_ENDPOINT", endpoint)
+        .env("POSTHOUSE_S3_REGION", "us-east-1")
+        .env("POSTHOUSE_S3_BUCKET", "mail")
+        .env("POSTHOUSE_S3_ACCESS_KEY", "key")
+        .env("POSTHOUSE_S3_SECRET_KEY", "secret");
+    let ran = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let logs = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{logs}");
+    let printed = String::from_utf8(ran.stdout).unwrap();
+    assert_eq!(printed, format!("{}\n", key.object_name(&hash)));
+}
