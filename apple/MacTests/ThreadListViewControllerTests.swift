@@ -135,5 +135,32 @@ private func aRow() -> Row {
     Row(
         threadId: UUID(), sortedAt: .now, receivedAt: .now, subject: "Hello", snippet: "",
         people: [Person(name: "Ada Lovelace", address: "ada@example.org")], messageCount: 1,
-        unread: false)
+        unread: false, starred: false)
+}
+
+@MainActor
+@Test func aNoticeIsAsTallAsItsTextNeedsAndGoesOnceDismissed() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let controller = ThreadListViewController(session: session)
+    controller.view.frame = NSRect(x: 0, y: 0, width: 280, height: 600)
+    controller.view.layoutSubtreeIfNeeded()
+    #expect(controller.scrollView.frame.height == 600)
+
+    engine.dropped = [
+        DroppedAction(
+            position: 1, add: [.starred], remove: [], messageCount: 1, subject: "Lunch",
+            reason: .rejected(title: "Too many messages to change at once"))
+    ]
+    events.yield(.actionsDropped)
+
+    // Several lines at this width, where one is about 35 points with its padding.
+    try await until {
+        controller.view.layoutSubtreeIfNeeded()
+        return controller.scrollView.frame.height < 520
+    }
+    session.dismissDroppedActions()
+    try await until {
+        controller.view.layoutSubtreeIfNeeded()
+        return controller.scrollView.frame.height == 600
+    }
 }

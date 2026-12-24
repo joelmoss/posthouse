@@ -49,15 +49,15 @@ func aRowLooksRightInEachState(appearance: NSAppearance.Name) {
     _ = NSApplication.shared
     let rows: [(ThreadRowText, selected: Bool)] = [
         (text(unread: true, count: 3), false),
-        (text(unread: false), false),
+        (text(unread: false, starred: true), false),
         (
             text(
-                unread: true,
+                unread: true, starred: true,
                 people: "Ada Lovelace, Grace Hopper, Margaret Hamilton, Katherine Johnson",
                 subject: "A subject far too long to fit on one line of the Thread list"),
             false
         ),
-        (text(unread: true, count: 2), true),
+        (text(unread: true, starred: true, count: 2), true),
     ]
     let view = Stack(rows: rows)
     view.appearance = NSAppearance(named: appearance)
@@ -70,11 +70,21 @@ func aRowLooksRightInEachState(appearance: NSAppearance.Name) {
     if let failure { Issue.record(Comment(rawValue: failure)) }
 }
 
+@MainActor
+@Test func aRowSaysWhetherItsThreadIsUnreadOrStarred() {
+    let cell = ThreadRowView()
+    cell.show(text(unread: true, starred: true))
+    #expect(cell.accessibilityLabel()?.hasPrefix("Unread, Starred, Ada Lovelace") == true)
+    cell.show(text(unread: false))
+    #expect(cell.accessibilityLabel()?.hasPrefix("Ada Lovelace") == true)
+}
+
 // 14:02 in London on Saturday 5 December 2026.
 private let now = Date(timeIntervalSince1970: 1_796_479_320)
 
 private func text(
     unread: Bool,
+    starred: Bool = false,
     count: Int64 = 1,
     people: String = "Ada Lovelace",
     subject: String = "Lunch on Thursday?"
@@ -85,7 +95,7 @@ private func text(
         threadId: UUID(), sortedAt: now - 3600, receivedAt: now - 3600, subject: subject,
         snippet: "Are you free around one? There’s a new place on the corner.",
         people: people.split(separator: ", ").map { Person(name: String($0), address: "x@example.org") },
-        messageCount: count, unread: unread)
+        messageCount: count, unread: unread, starred: starred)
     return ThreadRowText(
         row, primaryAddress: "joel@example.com", now: now, calendar: calendar,
         locale: Locale(identifier: "en_GB"))

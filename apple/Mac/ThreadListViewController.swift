@@ -1,5 +1,6 @@
 import AppKit
 import PosthouseShared
+import SwiftUI
 
 /// The Thread list: the View picked in the sidebar, or the first Mailbox's
 /// Inbox, in a table with fixed row
@@ -24,14 +25,19 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     private var shownView: MailView?
     /// Opens a Thread in the reader: a click, Return or Space on its row.
     var onOpen: ((_ mailboxID: Uuid, _ threadID: Uuid) -> Void)?
+    /// Called when the selected Thread, or what it shows, may have changed.
+    var onChange: () -> Void = {}
+    /// Says which changes were given up, below the list.
+    private let notices: NoticeView
 
-    init(list: ThreadList) {
+    init(session: Session, list: ThreadList) {
         self.list = list
+        notices = NoticeView(DroppedActionsView(session: session))
         super.init(nibName: nil, bundle: nil)
     }
 
     convenience init(session: Session) {
-        self.init(list: ThreadList(session: session))
+        self.init(session: session, list: ThreadList(session: session))
     }
 
     @available(*, unavailable)
@@ -68,13 +74,16 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         noMail.textColor = .tertiaryLabelColor
 
         let view = NSView()
-        for subview in [scrollView, gettingMail, noMail] as [NSView] {
+        for subview in [scrollView, gettingMail, noMail, notices] as [NSView] {
             subview.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(subview)
         }
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: notices.topAnchor),
+            notices.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            notices.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            notices.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             gettingMail.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -154,6 +163,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         scrollView.isHidden = list.isGettingMail
         noMail.stringValue = list.emptyText
         noMail.isHidden = list.isGettingMail || list.count > 0
+        onChange()
     }
 
     @objc private func scrolled(_ notification: Notification) {
@@ -231,6 +241,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
             tableView.deselectAll(nil)
             isRestoring = false
         }
+        onChange()
     }
 }
 
@@ -242,10 +253,11 @@ struct ScrollAnchor {
     var offset: CGFloat
 }
 
-/// The table, with `j` and `k` moving down and up as the arrow keys do, and
-/// Return or Space opening the selected Thread.
+/// The table, with `j` and `k` moving down and up as the arrow keys do,
+/// Return or Space opening the selected Thread, and `u` and `s` marking it.
 @MainActor
-final class ThreadTableView: NSTableView {
+final class ThreadTableView: NSTableView, MarksMail {
+    var onMark: (MarkedFlag) -> Void = { _ in }
     var onOpen: () -> Void = {}
 
     override func keyDown(with event: NSEvent) {
@@ -257,6 +269,7 @@ final class ThreadTableView: NSTableView {
         case ("j", true): move(by: 1)
         case ("k", true): move(by: -1)
         case ("\r", true), ("\u{3}", true), (" ", true): onOpen()
+        case _ where marked(with: event): break
         default: super.keyDown(with: event)
         }
     }
@@ -291,6 +304,41 @@ final class GettingMailView: NSStackView {
         setAccessibilityElement(true)
         setAccessibilityRole(.progressIndicator)
         setAccessibilityLabel("Getting your mail")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+}
+
+/// A SwiftUI notice as tall as its text needs at the width it is given, and of no height while it
+/// is empty. A hosting view's own size is for text that never wraps.
+@MainActor
+final class NoticeView: NSView {
+    private lazy var height = heightAnchor.constraint(equalToConstant: 0)
+
+    init(_ notice: some View) {
+        super.init(frame: .zero)
+        let sized = VStack(spacing: 0) { notice }
+            .frame(maxWidth: .infinity)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) {
+                $0.size.height
+            } action: { [weak self] in
+                self?.height.constant = $0
+            }
+        let hosting = NSHostingView(rootView: sized)
+        hosting.sizingOptions = []
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(hosting)
+        NSLayoutConstraint.activate([
+            height,
+            hosting.topAnchor.constraint(equalTo: topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: bottomAnchor),
+            hosting.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
     }
 
     @available(*, unavailable)

@@ -76,11 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         true
     }
 
-    /// Stops the engine's loop and live connection before quitting, so no
-    /// request is cut off halfway.
+    /// Keeps the changes just made, then stops the engine's loop and live
+    /// connection before quitting, so no request is cut off halfway.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let engine = session.engine else { return .terminateNow }
         Task {
+            await session.actions.finish()
             await engine.stop()
             sender.reply(toApplicationShouldTerminate: true)
         }
@@ -146,18 +147,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     // MARK: - Signing out
 
     @objc func signOut(_ sender: Any?) {
-        guard let window = mainWindow?.window else { return }
-        let alert = NSAlert()
-        alert.messageText = "Sign out of Posthouse on this Mac?"
-        alert.informativeText =
-            "The mail Posthouse keeps on this Mac is deleted. Your mail stays on the server, "
-            + "and signing in again downloads it."
-        alert.addButton(withTitle: "Sign Out")
-        alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
-            Task { @MainActor in await self?.confirmSignOut() }
-        }
+        Task { await askToSignOut() }
+    }
+
+    private func askToSignOut() async {
+        var warnedOf = 0
+        repeat {
+            guard let window = mainWindow?.window, session.canSignOut else { return }
+            await session.actions.finish()
+            warnedOf = session.unsentActions
+            let answer = await SignOutAlert.make(unsent: warnedOf).beginSheetModal(for: window)
+            guard SignOutAlert.agreed(answer) else { return }
+            // One made while the question was up, as when a body became Read, is asked about too.
+            await session.actions.finish()
+        } while session.unsentActions > warnedOf
+        await confirmSignOut()
     }
 
     private func confirmSignOut() async {

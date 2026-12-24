@@ -75,6 +75,8 @@ public final class Session {
     public private(set) var viewsChange = ViewsChange(serial: 0, views: [])
     /// The running engine, while signed in.
     public private(set) var engine: Engine?
+    /// The changes the engine gave up that the person hasn't been told of, oldest first.
+    public private(set) var droppedActions: [DroppedAction] = []
     /// A sign-out is on its way, so another can't start.
     public private(set) var isSigningOut = false
     /// Someone has signed in where mail is kept that isn't known to be
@@ -88,6 +90,9 @@ public final class Session {
     /// When the person's last try failed, in `mailWontOpen`. Each is a new
     /// time, so the same failure again still shows.
     public private(set) var lastFailedTry: Date?
+
+    /// What the person does to mail.
+    @ObservationIgnored public private(set) lazy var actions = MailActions(session: self)
 
     @ObservationIgnored public let settings: Settings
     @ObservationIgnored private let keychain: TokenKeychain
@@ -367,6 +372,40 @@ public final class Session {
         state = .needsUpdate
     }
 
+    /// How many changes haven't reached the server, which signing out would lose.
+    public var unsentActions: Int {
+        guard let engine else { return 0 }
+        do {
+            return Int(try engine.unsentActions())
+        } catch {
+            report(.error, "couldn't count the changes waiting: \(error)")
+            return 0
+        }
+    }
+
+    /// The person has read why each change was given up.
+    public func dismissDroppedActions() {
+        guard let engine, let last = droppedActions.last else { return }
+        droppedActions = []
+        Task {
+            do {
+                try await engine.forgetDroppedActions(position: last.position)
+            } catch EngineError.SignedOut {
+                // They went with the rest.
+            } catch {
+                report(.error, "couldn't forget the changes given up: \(error)")
+            }
+        }
+    }
+
+    private func readDroppedActions(from engine: Engine) {
+        do {
+            droppedActions = try engine.droppedActions()
+        } catch {
+            report(.error, "couldn't read the changes given up: \(error)")
+        }
+    }
+
     /// Whether there is a sign-in to end, and no sign-out on its way.
     public var canSignOut: Bool { engine != nil && !isSigningOut }
 
@@ -537,6 +576,7 @@ public final class Session {
         self.engine = engine
         // Until the engine says otherwise: nothing has synced yet.
         status = .syncing
+        readDroppedActions(from: engine)
         listen(to: events, from: engine)
         watchNetwork(for: engine)
         watchWakes(for: engine)
@@ -609,6 +649,8 @@ public final class Session {
             viewsChange = ViewsChange(serial: viewsChange.serial + 1, views: views)
         case .status(let status):
             self.status = status
+        case .actionsDropped:
+            if let engine { readDroppedActions(from: engine) }
         case .signedOut(let reason):
             // The tokens go, so the next launch shows sign-in. The engine
             // has deleted its data, or kept it for the next sign-in.
@@ -618,6 +660,7 @@ public final class Session {
                 report(.error, String(describing: error))
             }
             engine = nil
+            droppedActions = []
             network?.cancel()
             network = nil
             stopWatchingWakes()

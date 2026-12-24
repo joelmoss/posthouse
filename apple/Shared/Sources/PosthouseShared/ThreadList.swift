@@ -57,6 +57,11 @@ public final class ThreadList {
         return offset < rows.count ? rows[offset] : nil
     }
 
+    /// The selected Thread's row.
+    public var selectedRow: Row? {
+        selectedIndex.flatMap(row(at:))
+    }
+
     /// Selects the Thread at `index`, or nothing.
     public func select(index: Int?) {
         let selected = index.flatMap { self.row(at: $0) }

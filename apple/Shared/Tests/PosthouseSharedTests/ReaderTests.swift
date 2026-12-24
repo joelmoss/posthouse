@@ -143,3 +143,82 @@ import Testing
     #expect(
         reader.body(of: message.id) == .loaded(Body(html: "<p>Hi</p>", hasRemoteContent: false)))
 }
+
+// MARK: - Marking as Read
+
+@MainActor
+@Test func aBodyOnScreenForASecondBecomesRead() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let thread = UUID()
+    let older = aMessage(threadID: thread, receivedAt: .now - 3600)
+    let newest = aMessage(threadID: thread)
+    engine.threadMessages[thread] = [older, newest]
+    let time = ReadingTime()
+    let reader = Reader(session: session, readingTime: time.wait)
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+
+    reader.onScreen = [newest.id]
+    await waitUntil { time.begun == 1 }
+    await session.actions.finish()
+    #expect(engine.flagChanges.isEmpty)
+    time.end()
+
+    await waitUntil { !engine.flagChanges.isEmpty }
+    #expect(engine.flagChanges == [.init([newest.id], .read, true)])
+}
+
+@MainActor
+@Test func aBodyThatLeavesWithinASecondStaysUnread() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let message = aMessage()
+    engine.threadMessages[message.threadId] = [message]
+    let time = ReadingTime()
+    let reader = Reader(session: session, readingTime: time.wait)
+    reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
+    reader.onScreen = [message.id]
+    await waitUntil { time.begun == 1 }
+
+    // Another Thread opens in its place.
+    reader.open(mailboxID: engine.mailbox.id, threadID: UUID())
+    await waitUntil { time.cancelled == 1 }
+    time.end()
+    await session.actions.finish()
+    #expect(engine.flagChanges.isEmpty)
+
+    // Its second starts again from nothing.
+    reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
+    reader.onScreen = [message.id]
+    await waitUntil { time.begun == 2 }
+}
+
+@MainActor
+@Test func aMessageMarkedUnreadWhileOnScreenStaysUnreadUntilOpenedAgain() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let message = aMessage()
+    let thread = message.threadId
+    engine.threadMessages[thread] = [message]
+    let time = ReadingTime()
+    let reader = Reader(session: session, readingTime: time.wait)
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    reader.onScreen = [message.id]
+    await waitUntil { time.begun == 1 }
+
+    // Marked as read, then unread, all within the second.
+    for expected in [[Flag.read], []] {
+        session.actions.mark(
+            .read, set: nil, mailboxID: engine.mailbox.id, threadID: thread, undo: nil)
+        await session.actions.finish()
+        events.yield(.viewsChanged([]))
+        await waitUntil { reader.messages[0].flags == expected }
+    }
+    // Scrolled away and back.
+    reader.onScreen = []
+    reader.onScreen = [message.id]
+    #expect(time.cancelled == 1)
+    #expect(time.begun == 1)
+
+    reader.open(mailboxID: engine.mailbox.id, threadID: UUID())
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    reader.onScreen = [message.id]
+    await waitUntil { time.begun == 2 }
+}

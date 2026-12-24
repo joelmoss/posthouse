@@ -38,7 +38,20 @@ public final class Reader {
     /// Called when one Message opens or closes, or its body changes.
     public var onMessageChange: ((Uuid) -> Void)?
 
+    /// The Messages whose bodies are on screen now, as the view says. One that stays for a second
+    /// becomes Read.
+    public var onScreen: Set<Uuid> = [] {
+        didSet { if onScreen != oldValue { watchReading() } }
+    }
+
     private let session: Session
+    /// Waits for as long as a body must be on screen. Tests end it when they like.
+    private let readingTime: @Sendable () async throws -> Void
+    /// The unread Messages on screen, each waiting to become Read.
+    private var reading: [Uuid: Task<Void, Never>] = [:]
+    /// Messages that have been Read since they were opened. If one is unread now, someone marked
+    /// it so, and it stays that way.
+    private var beenRead: Set<Uuid> = []
     private var open: Set<Uuid> = []
     private var bodies: [Uuid: BodyState] = [:]
     /// Messages whose remote content is allowed, for this open only.
@@ -49,8 +62,14 @@ public final class Reader {
     private var nextRequest = 0
 
     /// A reader with no Thread shown, which follows the session's changes.
-    public init(session: Session) {
+    public init(
+        session: Session,
+        readingTime: @escaping @Sendable () async throws -> Void = {
+            try await Task.sleep(for: .seconds(1))
+        }
+    ) {
         self.session = session
+        self.readingTime = readingTime
         observe()
     }
 
@@ -86,6 +105,8 @@ public final class Reader {
         bodies = [:]
         remoteAllowed = []
         requests = [:]
+        beenRead = []
+        onScreen = []
         messages = read(mailboxID: mailboxID, threadID: threadID) ?? []
         if let newest = messages.last {
             openMessage(newest.id)
@@ -127,6 +148,7 @@ public final class Reader {
 
     private func openMessage(_ messageID: Uuid) {
         open.insert(messageID)
+        beenRead.remove(messageID)
         if bodies[messageID] == nil || bodies[messageID] == .failed(.offline) {
             bodies[messageID] = .loading
             loadBody(messageID)
@@ -168,6 +190,31 @@ public final class Reader {
         }
     }
 
+    // MARK: - Marking as Read
+
+    /// Starts the wait for each unread Message whose body has come on screen, and ends it for each
+    /// that has left, or has been Read.
+    private func watchReading() {
+        for message in messages where message.flags.contains(.read) && onScreen.contains(message.id)
+        {
+            beenRead.insert(message.id)
+        }
+        let waiting = onScreen.subtracting(beenRead)
+        for (id, wait) in reading where !waiting.contains(id) {
+            wait.cancel()
+            reading[id] = nil
+        }
+        guard let mailboxID = shown?.mailboxID else { return }
+        for id in waiting where reading[id] == nil {
+            reading[id] = Task { [weak self, readingTime] in
+                guard (try? await readingTime()) != nil, !Task.isCancelled, let self else { return }
+                self.reading[id] = nil
+                self.beenRead.insert(id)
+                self.session.actions.markRead(mailboxID: mailboxID, messageID: id)
+            }
+        }
+    }
+
     // MARK: - Hearing the engine
 
     private func observe() {
@@ -199,6 +246,7 @@ public final class Reader {
         let before = Set(messages.map(\.id))
         let after = Set(read.map(\.id))
         messages = read
+        watchReading()
         for gone in before.subtracting(after) {
             open.remove(gone)
             bodies[gone] = nil

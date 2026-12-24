@@ -74,6 +74,7 @@ targets:
       - Mac/SidebarViewController.swift
       - Mac/MainWindowController.swift
       - Mac/ReaderViewController.swift
+      - Mac/SignOutAlert.swift
     dependencies:
       - package: PosthouseShared
         products: [PosthouseShared, PosthouseTestSupport]

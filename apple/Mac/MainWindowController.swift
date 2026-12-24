@@ -5,12 +5,16 @@ import PosthouseShared
 /// `NSSplitViewController` whose pane sizes and collapsed sidebar are
 /// remembered.
 @MainActor
-final class MainWindowController: NSWindowController, NSToolbarDelegate {
+final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuItemValidation,
+    NSToolbarItemValidation
+{
     let sidebarController: SidebarViewController
     let listController: ThreadListViewController
     let readerController: ReaderViewController
+    private let session: Session
 
     init(session: Session) {
+        self.session = session
         let split = NSSplitViewController()
         split.splitView.isVertical = true
         split.splitView.dividerStyle = .thin
@@ -19,7 +23,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         // One list, shown by the Thread list and picked from the sidebar.
         let threadList = ThreadList(session: session)
         sidebarController = SidebarViewController(session: session, list: threadList)
-        listController = ThreadListViewController(list: threadList)
+        listController = ThreadListViewController(session: session, list: threadList)
         let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarController)
         sidebar.minimumThickness = 180
         sidebar.maximumThickness = 320
@@ -66,6 +70,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         sidebarController.outlineView.nextKeyView = listController.tableView
         listController.tableView.nextKeyView = readerController.documentView
         readerController.nextKeyViewAfterReader = sidebarController.outlineView
+
+        for pane in [listController.tableView, readerController.documentView] as [any MarksMail] {
+            pane.onMark = { [weak self] flag in self?.mark(flag, set: nil) }
+        }
+        listController.onChange = { [weak self] in self?.showMarks() }
+        readerController.onChange = { [weak self] in self?.showMarks() }
+        session.actions.onFailure = { [weak self] in self?.sayChangeFailed() }
+        showMarks()
     }
 
     @available(*, unavailable)
@@ -73,10 +85,99 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         fatalError("not from a nib")
     }
 
+    // MARK: - Marking mail
+
+    /// The Thread the commands act on: the reader's while the keyboard is there, or the one
+    /// selected in the list. With none selected, the reader's all the same.
+    private var target: (mailboxID: Uuid, threadID: Uuid, shows: (MarkedFlag) -> Bool)? {
+        let reader = readerController.reader
+        let inReader = (window?.firstResponder as? NSView)?.isDescendant(of: readerController.view)
+        if inReader != true, let mailboxID = listController.list.view?.mailboxId,
+            let row = listController.list.selectedRow
+        {
+            return (mailboxID, row.threadId, row.shows)
+        }
+        guard let shown = reader.shown, !reader.messages.isEmpty else { return nil }
+        return (shown.mailboxID, shown.threadID, reader.messages.shows)
+    }
+
+    /// Sets or clears the Flag, or switches it when `set` is nil.
+    private func mark(_ flag: MarkedFlag, set: Bool?) {
+        guard let target else {
+            NSSound.beep()
+            return
+        }
+        session.actions.mark(
+            flag, set: set, mailboxID: target.mailboxID, threadID: target.threadID,
+            undo: window?.undoManager)
+    }
+
+    /// From a menu or the toolbar, whose item's tag is what its title offered, so it does that
+    /// even if the Thread has changed since.
+    @objc func markRead(_ sender: Any?) { mark(.read, set: Self.offered(by: sender)) }
+    @objc func markStarred(_ sender: Any?) { mark(.starred, set: Self.offered(by: sender)) }
+
+    private static let setTag = 1
+    private static let clearTag = 2
+
+    private static func offered(by sender: Any?) -> Bool? {
+        let tag = (sender as? NSMenuItem)?.tag ?? (sender as? NSToolbarItem)?.tag
+        switch tag {
+        case setTag: return true
+        case clearTag: return false
+        default: return nil
+        }
+    }
+
+    private static func flag(of action: Selector?) -> MarkedFlag? {
+        switch action {
+        case #selector(markRead(_:)): .read
+        case #selector(markStarred(_:)): .starred
+        default: nil
+        }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard let flag = Self.flag(of: menuItem.action) else { return true }
+        let target = target
+        let set = target.map { !$0.shows(flag) } ?? true
+        menuItem.title = flag.title(set: set)
+        menuItem.tag = set ? Self.setTag : Self.clearTag
+        return target != nil
+    }
+
+    func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        guard let flag = Self.flag(of: item.action) else { return true }
+        let target = target
+        let set = target.map { !$0.shows(flag) } ?? true
+        let title = flag.title(set: set)
+        if item.label != title || item.image == nil {
+            item.label = title
+            item.toolTip = title
+            item.image = NSImage(
+                systemSymbolName: flag.symbol(set: set), accessibilityDescription: title)
+        }
+        item.tag = set ? Self.setTag : Self.clearTag
+        return target != nil
+    }
+
+    /// The toolbar follows the Thread as it changes, not only once the person does something.
+    private func showMarks() {
+        window?.toolbar?.validateVisibleItems()
+    }
+
+    private func sayChangeFailed() {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Posthouse couldn’t save that change"
+        alert.informativeText = "Nothing has changed. Try again."
+        alert.beginSheetModal(for: window)
+    }
+
     // MARK: - Toolbar
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator]
+        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .markRead, .markStarred]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -87,6 +188,56 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         _ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
-        nil
+        let action: Selector
+        switch itemIdentifier {
+        case .markRead: action = #selector(markRead(_:))
+        case .markStarred: action = #selector(markStarred(_:))
+        default: return nil
+        }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.isBordered = true
+        item.target = self
+        item.action = action
+        item.isEnabled = validateToolbarItem(item)
+        return item
     }
+}
+
+/// A pane whose keys mark mail: `u` as read or unread, and `s` with a star.
+@MainActor
+protocol MarksMail: NSResponder {
+    var onMark: (MarkedFlag) -> Void { get set }
+}
+
+extension MarksMail {
+    /// Marks mail if the key does that, and says whether it did.
+    func marked(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
+        guard modifiers.isEmpty else { return false }
+        // Lowercased, since Caps Lock makes the s key "S".
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "u": onMark(.read)
+        case "s": onMark(.starred)
+        default: return false
+        }
+        return true
+    }
+}
+
+extension MarkedFlag {
+    /// The toolbar's symbol for setting or clearing it.
+    fileprivate func symbol(set: Bool) -> String {
+        switch (self, set) {
+        case (.read, true): "envelope.open"
+        case (.read, false): "envelope.badge"
+        case (.starred, true): "star"
+        case (.starred, false): "star.slash"
+        }
+    }
+}
+
+extension NSToolbarItem.Identifier {
+    static let markRead = Self("MarkRead")
+    static let markStarred = Self("MarkStarred")
 }

@@ -65,5 +65,5 @@ func aRow(
 ) -> Row {
     Row(
         threadId: threadID, sortedAt: sortedAt, receivedAt: sortedAt, subject: subject,
-        snippet: snippet, people: people, messageCount: messageCount, unread: unread)
+        snippet: snippet, people: people, messageCount: messageCount, unread: unread, starred: false)
 }
