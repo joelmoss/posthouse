@@ -781,12 +781,16 @@ async fn the_same_user_signing_in_again_opens_the_kept_store_and_resyncs() {
     let (engine, recorder) = try_open_as(&h.server, h.data_dir(), Some(h.server.user()));
     let engine = engine.unwrap();
     let opened_with = engine.store().unwrap().row_count(view).unwrap();
+    let last = engine.store().unwrap().last_me().unwrap();
     engine.start();
     recorder.idle(1).await;
 
     let user_id = h.server.user();
     assert_eq!(kept, Ok(KeptStore::Usable { user_id }));
     assert_eq!(opened_with, 1, "the store opens with what it held");
+    // The check already told the store of the new history, which mustn't pass for having synced it.
+    let history = h.server.history();
+    assert_eq!(last, Some(LastMe { user_id, history }));
     // A Resync is a first sync again, from the Labels.
     assert_eq!(h.server.requests_to("/labels").len(), labels_before + 1);
     let store = engine.store().unwrap();
@@ -853,14 +857,85 @@ async fn an_older_store_is_matched_by_all_its_mailboxes() {
 async fn a_sign_in_with_no_store_kept_goes_ahead() {
     let server = FakeServer::new();
     let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("engine");
 
-    let kept = auth(&server)
-        .kept_store(dir.path(), &server.sign_in())
-        .await;
+    let kept = auth(&server).kept_store(&data_dir, &server.sign_in()).await;
 
     let user_id = server.user();
     assert_eq!(kept, Ok(KeptStore::Usable { user_id }));
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let (opened, _) = try_open_as(&server, data_dir, Some(user_id));
+    assert!(opened.is_ok());
+}
+
+/// The app quits before its first sync, and then the server is restored: the History the sign-in
+/// was in, which the next launch's refresh names, is all that says the token was lost, not revoked.
+#[tokio::test(start_paused = true)]
+async fn a_restore_before_a_new_or_empty_stores_first_sync_keeps_it() {
+    for store_before in [false, true] {
+        let server = FakeServer::new();
+        server.add_mailbox();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("engine");
+        if store_before {
+            drop(open(&server, data_dir.clone()));
+        }
+
+        let kept = auth(&server).kept_store(&data_dir, &server.sign_in()).await;
+        let user_id = server.user();
+        drop(
+            try_open_as(&server, data_dir.clone(), Some(user_id))
+                .0
+                .unwrap(),
+        );
+        let (engine, recorder) = open(&server, data_dir.clone());
+        server.restore_without_tokens();
+        engine.start();
+        recorder
+            .wait_for(|heard| heard.iter().any(|h| matches!(h, Heard::SignedOut(_))))
+            .await;
+
+        assert_eq!(kept, Ok(KeptStore::Usable { user_id }));
+        assert_eq!(recorder.signed_out(), [SignedOutReason::SignInAgain]);
+        assert!(data_dir.join("store.sqlite").exists());
+    }
+}
+
+/// The other way round: a Device revoked in the History it signed in to deletes its store, though
+/// it never synced there.
+#[tokio::test(start_paused = true)]
+async fn a_device_revoked_before_it_syncs_a_kept_store_deletes_it() {
+    let (h, _) = told_to_sign_in_again().await;
+    let user_id = h.server.user();
+
+    let tokens = h.server.sign_in();
+    let kept = auth(&h.server).kept_store(&h.data_dir(), &tokens).await;
+    let (engine, recorder) = open(&h.server, h.data_dir());
+    h.server.revoke();
+    engine.start();
+    recorder
+        .wait_for(|heard| heard.iter().any(|h| matches!(h, Heard::SignedOut(_))))
+        .await;
+
+    assert_eq!(kept, Ok(KeptStore::Usable { user_id }));
+    assert_eq!(recorder.signed_out(), [SignedOutReason::DeviceRevoked]);
+    assert!(!h.data_dir().exists());
+}
+
+/// A sign-in that went no further left a store with its User's name and nothing in it.
+#[tokio::test(start_paused = true)]
+async fn an_empty_store_is_anyones() {
+    let server = FakeServer::new();
+    let dir = tempfile::tempdir().unwrap();
+    let auth = auth(&server);
+    auth.kept_store(dir.path(), &server.sign_in())
+        .await
+        .unwrap();
+
+    server.set_user(Uuid::now_v7());
+    let kept = auth.kept_store(dir.path(), &server.sign_in()).await;
+
+    let user_id = server.user();
+    assert_eq!(kept, Ok(KeptStore::Usable { user_id }));
     let (opened, _) = try_open_as(&server, dir.path().into(), Some(user_id));
     assert!(opened.is_ok());
 }
