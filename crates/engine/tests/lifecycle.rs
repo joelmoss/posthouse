@@ -779,11 +779,7 @@ async fn an_older_store_is_left_unmigrated_until_an_open_works() {
                     match refused {
                         CheckOffline => assert_eq!(kept, Err(EngineError::Offline)),
                         CheckNotTheirs => assert_eq!(kept, Ok(KeptStore::Unreadable { signed_in })),
-                        _ => {
-                            // The check may leave this for the engine's open to find.
-                            let opened = try_open_as(&server, data_dir.clone(), Some(signed_in));
-                            assert!(opened.0.is_err());
-                        }
+                        _ => assert!(matches!(kept, Err(EngineError::Bug { .. })), "{kept:?}"),
                     }
                 }
             }
@@ -811,6 +807,94 @@ async fn an_older_store_is_left_unmigrated_until_an_open_works() {
         }
     }
     assert!(changed.is_empty(), "changed: {changed:?}");
+}
+
+/// What another copy of the app does to an older store while a sign-in asks the server whose it is.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    /// A newer version upgrades it.
+    Upgraded,
+    /// The same User signs in there.
+    Claimed,
+    /// Someone else does.
+    ClaimedByAnother,
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn an_older_store_that_changes_during_the_check_is_looked_at_again() {
+    use Meanwhile::*;
+    for meanwhile in [Upgraded, Claimed, ClaimedByAnother] {
+        let server = FakeServer::new();
+        let mailbox = server.add_mailbox();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("engine");
+        std::fs::create_dir(&data_dir).unwrap();
+        let path = data_dir.join("store.sqlite");
+        older_store(&path, mailbox, false);
+        let signed_in = signed_in(&server);
+        let (arrived, release) = server.gate(to("/me"));
+        let (auth, tokens) = (auth(&server), server.sign_in());
+        let check = auth.kept_store(&data_dir, &tokens);
+
+        let (kept, ()) = tokio::join!(check, async {
+            arrived.await.unwrap();
+            if matches!(meanwhile, Upgraded) {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.pragma_update(None, "user_version", 999).unwrap();
+            } else {
+                let mut last = signed_in;
+                if matches!(meanwhile, ClaimedByAnother) {
+                    last.user_id = Uuid::now_v7();
+                }
+                let store = Store::open(&path).unwrap();
+                store.write(move |w| w.set_last_me(last)).unwrap();
+            }
+            release.send(()).unwrap();
+        });
+
+        let expected = match meanwhile {
+            Upgraded => Err(EngineError::StoreTooNew),
+            Claimed => Ok(KeptStore::Usable { signed_in }),
+            ClaimedByAnother => Ok(KeptStore::Unreadable { signed_in }),
+        };
+        assert_eq!(kept, expected, "{meanwhile:?}");
+        assert_eq!(version_and_subjects(&path).1, ["Lunch?"]);
+    }
+}
+
+/// The database has gone, or is empty, and its changes are still in the WAL. SQLite would drop them
+/// without a word, so nothing opens it.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_wal_with_no_database_is_kept_and_never_opened() {
+    for empty in [true, false] {
+        let server = FakeServer::new();
+        let mailbox = server.add_mailbox();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("engine");
+        std::fs::create_dir(&data_dir).unwrap();
+        let path = data_dir.join("store.sqlite");
+        older_store(&path, mailbox, true);
+        if empty {
+            std::fs::write(&path, "").unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let before = files(&data_dir);
+        let signed_in = signed_in(&server);
+
+        let launch = try_open(&server, data_dir.clone()).0.map(|_| ());
+        let kept = auth(&server).kept_store(&data_dir, &server.sign_in()).await;
+        let sign_in = try_open_as(&server, data_dir.clone(), Some(signed_in)).0;
+
+        assert!(matches!(launch, Err(EngineError::Bug { .. })), "{launch:?}");
+        assert_eq!(kept, Ok(KeptStore::Unreadable { signed_in }));
+        assert_eq!(sign_in.map(|_| ()), Err(EngineError::StoreNotConfirmed));
+        assert!(files(&data_dir) == before, "{empty}");
+        assert!(!data_dir.join("bodies").exists());
+    }
 }
 
 /// Another connection holds the store for a moment, as a backup or an old engine still closing may:

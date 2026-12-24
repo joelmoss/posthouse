@@ -215,7 +215,8 @@ pub async fn sign_out(
 /// Device last heard of, its token went when it was revoked. In another, a
 /// restore may have lost the token, and the Device may hold work that exists
 /// nowhere else, so it is only asked to sign in. An app that names no history
-/// holds no such work.
+/// may hold such work too, but the server can't tell which happened to its
+/// token. It says revoked, and the app keeps its mail all the same (ADR 0030).
 async fn unknown_token(
     state: &AppState,
     conn: &mut PgConnection,

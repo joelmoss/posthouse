@@ -140,7 +140,7 @@ impl Auth {
         let path = data_dir.join(STORE_FILE);
         let store_path = path.clone();
         let read = move || -> store::Result<_> {
-            if !path.try_exists()? {
+            if !store::is_there(&path)? {
                 return Ok(None);
             }
             Store::inspect(&path, |w| Ok((w.last_me()?, w.mailboxes()?))).map(Some)
@@ -190,16 +190,19 @@ impl Auth {
                 make_bodies_dir(data_dir)?;
                 let claim = move || {
                     Store::open_checked(&store_path, |w| {
-                        // It may have changed since it was read.
-                        if w.last_me()?.is_some() || !listed(&w.mailboxes()?) {
-                            return Err(EngineError::StoreNotConfirmed);
+                        // Another copy of the app may have signed in there since it was read.
+                        match w.last_me()? {
+                            Some(last) if last.user_id == signed_in.user_id => Ok(()),
+                            None if listed(&w.mailboxes()?) => Ok(w.set_last_me(signed_in)?),
+                            _ => Err(EngineError::StoreNotConfirmed),
                         }
-                        Ok(w.set_last_me(signed_in)?)
                     })
                     .map(drop)
                 };
                 match self.handle.spawn_blocking(claim).await {
                     Ok(Ok(())) => Ok(KeptStore::Usable { signed_in }),
+                    // Or a newer version may have upgraded it.
+                    Ok(Err(EngineError::StoreTooNew)) => Err(EngineError::StoreTooNew),
                     _ => Ok(KeptStore::Unreadable { signed_in }),
                 }
             }

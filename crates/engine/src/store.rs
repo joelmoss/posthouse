@@ -11,7 +11,7 @@ mod writes;
 
 use std::ffi::OsString;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Condvar, Mutex};
 use std::thread::{JoinHandle, ThreadId};
@@ -45,6 +45,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Error {
     #[error("{}", describe_sqlite(.0))]
     Sqlite(#[from] rusqlite::Error),
+    #[error("the store's changes are there without its database")]
+    LoneWal,
     #[error("an I/O call failed: {:?}", .0.kind())]
     Io(#[from] std::io::Error),
     #[error("the store holds JSON it can't read ({:?})", .0.classify())]
@@ -277,6 +279,9 @@ impl Drop for Store {
 /// A connection that writes, to a store no newer than `migrations`. Until it commits, it changes
 /// neither the database file nor the WAL, and closing it leaves a WAL that was there alone.
 fn open_writer(path: &Path, migrations: &[&str]) -> Result<Connection> {
+    if is_lone_wal(path)? {
+        return Err(Error::LoneWal);
+    }
     // Before the store is opened for writing, which alone changes its files: closing it again would
     // check its WAL in and delete it.
     check_version(version_on_disk(path)?, migrations)?;
@@ -358,9 +363,34 @@ fn version_on_disk(path: &Path) -> Result<i64> {
 
 /// Whether the store has a WAL, as one an engine didn't close does.
 fn has_wal(path: &Path) -> Result<bool> {
+    Ok(wal_of(path).try_exists()?)
+}
+
+/// Whether there is a store, or what is left of one, at `path`.
+pub(crate) fn is_there(path: &Path) -> Result<bool> {
+    Ok(path.try_exists()? || is_lone_wal(path)?)
+}
+
+/// Whether there is a WAL with changes in it, and no database for them to go into. SQLite would
+/// take the database for a new one, and delete them.
+fn is_lone_wal(path: &Path) -> Result<bool> {
+    // The WAL first: an engine making a new store writes to its database before its WAL.
+    Ok(size(&wal_of(path))? > 0 && size(path)? == 0)
+}
+
+/// The file's size, or 0 if there is none.
+fn size(path: &Path) -> Result<u64> {
+    match std::fs::metadata(path) {
+        Ok(file) => Ok(file.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn wal_of(path: &Path) -> PathBuf {
     let mut wal = OsString::from(path.as_os_str());
     wal.push("-wal");
-    Ok(Path::new(&wal).try_exists()?)
+    wal.into()
 }
 
 /// The name the store keeps a Label's role under. The match is exhaustive,
@@ -457,7 +487,6 @@ mod tests {
     //! `open_at` can make.
 
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
     use posthouse_protocol::{MailboxSummary, Message};
     use tempfile::TempDir;
