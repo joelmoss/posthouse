@@ -34,7 +34,9 @@ audited table or column to that list once it has been checked.
 
 Allowing or pausing a Workspace's sending is a change to `workspaces`: the actor
 gives the reason, and `sending_allowed`, `sending_first_allowed_at` and
-`sending_paused_at` say what changed and when. Of a Delivery, only `state` is
+`sending_paused_at` say what changed and when. Turning the server's sending on
+adds a row to `sending_histories`: the actor gives the reason, `history_id` says
+for which History, and `turned_on_at` when. Of a Delivery, only `state` is
 shown, since the rest of its row holds who the message is from and to.
 
 ## What an entry holds
@@ -85,7 +87,9 @@ them or the clean-up removes an unverified one.
 Running a dead job again, on the admin pages, is recorded as an `update` of
 the `jobs` table. The entry names the job that is now due: the dead one, or the
 one waiting with its key ([the job queue](job-queue.md#the-admin-page)). It
-holds the job's kind, and its old and new time. The `jobs` table has no audit
+holds the job's kind, and its old and new time (`run_at`). For the dead one it
+also holds its failed tries (`attempts`) and when it died (`dead_at`), before
+and after. The `jobs` table has no audit
 trigger, so the server's code writes this entry
 ([ADR 0028](adr/0028-operators-actions-audited-by-code.md)). No other change to
 that table is recorded.

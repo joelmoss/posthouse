@@ -156,6 +156,8 @@ const SHOWN: &[(&str, &[&str])] = &[
             "created_at",
         ],
     ),
+    // A row says that sending was turned on (`sending::turn_on`).
+    ("sending_histories", &["history_id", "turned_on_at"]),
     // Written when an operator settles an uncertain one (`deliver::settle`).
     // The rest of a Delivery's row holds its envelope, or is of no use here.
     ("deliveries", &["state"]),
