@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-use mail_parser::{DateTime, Encoding, MessageParser, MessagePart, MessageRef, PartKind};
+use mail_parser::{DateTime, Encoding, Header, MessageParser, MessagePart, MessageRef, PartKind};
 pub use posthouse_protocol::{Attachment, Person};
 use serde::{Deserialize, Serialize};
 
@@ -200,12 +200,14 @@ pub fn with_crlf(raw: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Lays a raw message out as mail must be, so that a mail server finds what the parser did, and
-/// has nothing to put right. Its lines must already end in CRLF ([`with_crlf`]).
+/// Lays a raw message's headers and line endings out as mail must be, so that a mail server finds
+/// the headers and the body that the parser did. Its lines must already end in CRLF
+/// ([`with_crlf`]). The headers of its parts, and of messages attached to it, stay as they are.
 ///
 /// - Its headers are the ones the parser reads, each with nothing before its name or between its
 ///   name and its colon. A line that is no header, or whose name mail can't hold, is left out: a
-///   mail server would end the headers there, and show the rest as text.
+///   mail server would end the headers there, and show the rest as text. Nothing is lost if
+///   [`only_headers_before_the_body`] was asked first.
 /// - An empty line ends them, where the parser says they end.
 /// - A CR just before a line ending goes, and one anywhere else becomes a space.
 pub fn lay_out(raw: &mut Vec<u8>) {
@@ -214,15 +216,14 @@ pub fn lay_out(raw: &mut Vec<u8>) {
         let body = root.root_part().offset_body() as usize;
         let mut head = Vec::with_capacity(body + 2);
         for header in root.headers().iter() {
-            let value = header.offset_start() as usize;
-            let name = raw[header.offset_field() as usize..value - 1].trim_ascii_end();
-            // As the parser has it, so no header is sent under a name it didn't read.
-            if name != header.raw_name().as_bytes() || !name.iter().all(is_name_byte) {
+            let Some(name) = header_name(raw, &header) else {
                 continue;
-            }
+            };
             head.extend_from_slice(name);
             head.push(b':');
-            head.extend_from_slice(&raw[value..header.offset_end() as usize]);
+            head.extend_from_slice(
+                &raw[header.offset_start() as usize..header.offset_end() as usize],
+            );
             if !head.ends_with(b"\n") {
                 head.extend_from_slice(b"\r\n");
             }
@@ -231,6 +232,49 @@ pub fn lay_out(raw: &mut Vec<u8>) {
         raw.splice(..body, head);
     }
     settle_crs(raw);
+}
+
+/// Whether every line of a raw message before its body belongs to a header that mail can hold.
+///
+/// One that doesn't may be the start of its text, when nothing divides that from the headers.
+/// [`lay_out`] would leave it out. The `From ` line that a mailbox file puts before each message
+/// is never text, so as the first line it is passed over.
+pub fn only_headers_before_the_body(raw: &[u8]) -> bool {
+    let raw = after_from_line(raw);
+    let Some(message) = MessageParser::new().parse_headers(raw) else {
+        return raw.trim_ascii().is_empty();
+    };
+    let root = message.root();
+    let mut read = 0;
+    for header in root.headers().iter() {
+        let before = &raw[read..header.offset_field() as usize];
+        if !before.trim_ascii().is_empty() || header_name(raw, &header).is_none() {
+            return false;
+        }
+        read = header.offset_end() as usize;
+    }
+    let body = root.root_part().offset_body() as usize;
+    raw[read..body].trim_ascii().is_empty()
+}
+
+/// A raw message without the line a mailbox file puts before it, if it has one.
+fn after_from_line(raw: &[u8]) -> &[u8] {
+    let is_header = |rest: &[u8]| rest.trim_ascii_start().starts_with(b":");
+    match raw.strip_prefix(b">").unwrap_or(raw).strip_prefix(b"From ") {
+        Some(rest) if !is_header(rest) => {
+            let end = raw.iter().position(|&byte| byte == b'\n');
+            end.map_or(&[], |end| &raw[end + 1..])
+        }
+        _ => raw,
+    }
+}
+
+/// The header's name as the raw message has it, if mail can hold it and it is the name the parser
+/// read.
+fn header_name<'a>(raw: &'a [u8], header: &Header<'_>) -> Option<&'a [u8]> {
+    let colon = header.offset_start() as usize - 1;
+    let name = raw[header.offset_field() as usize..colon].trim_ascii_end();
+    (name == header.raw_name().as_bytes() && name.iter().all(is_name_byte)).then_some(name)
 }
 
 /// Whether a header's name can hold it (RFC 5322, section 2.2).

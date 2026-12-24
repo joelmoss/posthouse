@@ -295,6 +295,46 @@ async fn a_message_naming_somebody_with_no_address_isnt_sent(db: PgPool) {
     assert_eq!(joel.postfix.handed()[0].recipients, ["bob@example.org"]);
 }
 
+/// A mail server would end the headers there. Leaving the line out could lose text without a word,
+/// as when a file has no empty line between its headers and its text.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_with_other_lines_among_its_headers_isnt_sent(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let headers = "From: joel@example.com\r\nTo: ann@example.org\r\n";
+    for lines in [
+        "Secret: text\r\nis here\r\n",
+        "Dear Secret: text\r\n\r\nmore\r\n",
+        "X-Secrét: text\r\n\r\nmore\r\n",
+        "secret text\r\n Bcc: cat@example.net\r\n\r\nmore\r\n",
+        "Secret text",
+    ] {
+        let refused = joel.send(&format!("{headers}{lines}")).await.unwrap_err();
+
+        assert!(
+            matches!(refused, Refused::NotAHeader),
+            "{lines:?}: {refused:?}"
+        );
+        let said = refused.to_string();
+        assert!(!said.to_lowercase().contains("secr"), "{said}");
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!((stored, joel.stand_ins.blobs.puts()), (0, 0));
+
+    // The line a mailbox file puts before each message is no part of it.
+    let mbox = format!("From joel@example.com Thu Dec 24 10:00:00 2026\r\n{MESSAGE}");
+    joel.send(&mbox).await.unwrap();
+    joel.work().await;
+    let message = &joel.postfix.handed()[0].message;
+    assert!(
+        message.contains("\r\nFrom: Joel <joel@example.com>\r\n"),
+        "{message}"
+    );
+    assert!(!message.contains("10:00:00"), "{message}");
+}
+
 /// Postfix would never take more, so it isn't tried for 5 days first.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_message_has_at_most_1000_recipients(db: PgPool) {
@@ -403,7 +443,6 @@ async fn a_badly_laid_out_header_is_taken_out_too(db: PgPool) {
     let forged = format!("X-Posthouse-Delivery: {}:1", Uuid::nil());
     for (count, start) in [
         " Bcc: cat@example.net\r\nFrom: joel@example.com\r\n".to_owned(),
-        "From: joel@example.com\r\nno colon\r\n Bcc: cat@example.net\r\n".to_owned(),
         "From: joel@example.com\r\n\x0cBcc: cat@example.net\r\n".to_owned(),
         "From: joel@example.com\r\n\rBcc: dan@example.net,\r\n\tcat@example.net\r\n".to_owned(),
         format!("From: joel@example.com\r\n\x0c{forged}\r\nBcc: cat@example.net\r\n"),
