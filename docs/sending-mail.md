@@ -30,6 +30,11 @@ A message is sent only if:
 - nobody in To, Cc or Bcc is without an address. `To: ann, bob@example.org` would
   go to Bob alone, so it is refused, and the error names the header. An empty
   group, such as `undisclosed-recipients:;`, names nobody, so it is allowed;
+- every line before its text belongs to a header, with a name mail can hold. A
+  mail server ends the headers at any other line, and in a file with no empty line
+  after its headers it is the start of the text. So `Dear Bob: hi` and `X-Café: x`
+  are refused there, and nothing is stored. The `From ` line that a mailbox file
+  puts first is never text, so it is allowed, and isn't sent;
 - it has at most 1,000 recipients, each counted once. Postfix takes no more for
   one message (`smtpd_recipient_limit`), so more could never go.
 
@@ -221,8 +226,8 @@ does that first, to what it sends and never to what it stores (`lay_out` in
 
 - The headers are the ones the parser read the recipients from, and an empty line
   ends them where the parser says they end. A space before a header's colon goes.
-  So does a line among them that is no header, or whose name mail can't hold, such
-  as one with an accent.
+  So does any line among them that is no header. Only a message stored before such
+  lines were refused has one, but for a mailbox file's `From ` line.
 - A CR just before a line ending goes, as in a file whose line endings were
   doubled. A CR anywhere else becomes a space.
 

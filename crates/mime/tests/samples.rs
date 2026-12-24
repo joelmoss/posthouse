@@ -5,7 +5,7 @@ use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use posthouse_mime::{
     Attachment, BodyText, ParsedMessage, Person, TransferEncoding, body, decode_part, decode_span,
-    lay_out, parse, strip_headers, subject_key, with_crlf,
+    lay_out, only_headers_before_the_body, parse, strip_headers, subject_key, with_crlf,
 };
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
@@ -928,6 +928,41 @@ fn bare_line_feeds_become_crlf() {
     );
 }
 
+#[test]
+fn a_line_among_the_headers_that_is_no_header_is_noticed() {
+    for (raw, only) in [
+        ("A: 1\r\nB : 2\r\n on\r\n\r\nno header\r\n", true),
+        // Read as they are, and laid out properly when sent.
+        (" A: 1\r\n\rB: 2\r\n\x0cC: 3\r\r\n\r \r\ntext", true),
+        ("A: 1", true),
+        ("A: 1\r\n", true),
+        (
+            "From a@example.com Thu Dec 24 10:00:00 2026\r\nA: 1\r\n\r\n",
+            true,
+        ),
+        (">From a@example.com\r\nA: 1\r\n\r\n", true),
+        ("From : a@example.com\r\n\r\n", true),
+        // Only as the first line.
+        ("A: 1\r\nFrom here on\r\nB: 2\r\n\r\n", false),
+        ("text\r\nA: 1\r\n\r\n", false),
+        ("A: 1\r\ntext\r\nB: 2\r\n\r\n", false),
+        ("A: 1\r\ntext\r\n B: 2\r\n\r\n", false),
+        ("A: 1\r\ntext\r\n\r\nmore", false),
+        ("A: 1\r\ntext", false),
+        ("A: 1\r\nDear Bob: hi\r\n\r\n", false),
+        ("A: 1\r\nX-Café: x\r\n\r\n", false),
+        ("A: 1\r\n: x\r\n\r\n", false),
+        ("A: 1\r\nBcc\r: x\r\n\r\n", false),
+        ("text", false),
+    ] {
+        assert_eq!(
+            only_headers_before_the_body(raw.as_bytes()),
+            only,
+            "{raw:?}"
+        );
+    }
+}
+
 /// `raw` as it would be sent.
 fn laid_out(raw: &str) -> String {
     let mut raw = raw.as_bytes().to_vec();
@@ -947,7 +982,8 @@ fn a_message_is_laid_out_as_mail_must_be() {
             .replace("Subject:", "Subject\t :"),
         proper.replace("Subject:", "\rSubject:"),
         proper.replace("Subject:", "\x0cSubject:"),
-        // Lines among the headers that aren't headers, or whose names mail can't hold.
+        // Lines among the headers that aren't headers, or whose names mail can't hold. A message
+        // stored before they were refused may have some.
         proper.replace("Subject:", "no colon\r\nSubject:"),
         proper.replace("Subject:", "X-Café: 1\r\nSubject:"),
         proper.replace("Subject:", "Two words: 1\r\nSubject:"),

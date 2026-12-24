@@ -53,6 +53,9 @@ const UNCERTAIN: &str = "a Delivery is uncertain: Postfix may or may not have it
 pub enum Refused {
     /// Its From header must name one Address, the one it is sent from.
     From,
+    /// A line among its headers is no header, or has a name mail can't hold.
+    /// It may be the start of its text.
+    NotAHeader,
     NoRecipients,
     /// These headers, of its To, Cc and Bcc, name somebody with no address,
     /// who wouldn't be sent it.
@@ -76,6 +79,10 @@ impl fmt::Display for Refused {
         match self {
             Self::From => f.write_str(
                 "the message's From must name one person, at the Address it is sent from",
+            ),
+            Self::NotAHeader => f.write_str(
+                "a line among the message's headers isn't a header. Put an empty line before its \
+                 text, and only letters, digits and hyphens in a header's name",
             ),
             Self::NoRecipients => f.write_str("the message names nobody in To, Cc or Bcc"),
             Self::WithoutAddress(headers) => write!(
@@ -137,6 +144,9 @@ pub async fn send(
         .filter(|_| sendable(&sender))
         .ok_or(Refused::From)?;
     let recipients = recipients(&parsed)?;
+    if !posthouse_mime::only_headers_before_the_body(&raw) {
+        return Err(Refused::NotAHeader);
+    }
 
     let from = sqlx::query!(
         r#"SELECT a.workspace_id, a.mailbox_id, w.sending_allowed,
