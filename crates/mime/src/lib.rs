@@ -200,14 +200,69 @@ pub fn with_crlf(raw: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Makes a space of every CR in a raw message that no LF follows, which mail
-/// may not hold. Of those before a line ending, only the last is part of it.
-pub fn blank_stray_crs(raw: &mut [u8]) {
-    for i in 0..raw.len() {
-        if raw[i] == b'\r' && raw.get(i + 1) != Some(&b'\n') {
-            raw[i] = b' ';
+/// Lays a raw message out as mail must be, so that a mail server finds what the parser did, and
+/// has nothing to put right. Its lines must already end in CRLF ([`with_crlf`]).
+///
+/// - Its headers are the ones the parser reads, each with nothing before its name or between its
+///   name and its colon. A line that is no header, or whose name mail can't hold, is left out: a
+///   mail server would end the headers there, and show the rest as text.
+/// - An empty line ends them, where the parser says they end.
+/// - A CR just before a line ending goes, and one anywhere else becomes a space.
+pub fn lay_out(raw: &mut Vec<u8>) {
+    if let Some(message) = MessageParser::new().parse_headers(raw) {
+        let root = message.root();
+        let body = root.root_part().offset_body() as usize;
+        let mut head = Vec::with_capacity(body + 2);
+        for header in root.headers().iter() {
+            let value = header.offset_start() as usize;
+            let name = raw[header.offset_field() as usize..value - 1].trim_ascii_end();
+            // As the parser has it, so no header is sent under a name it didn't read.
+            if name != header.raw_name().as_bytes() || !name.iter().all(is_name_byte) {
+                continue;
+            }
+            head.extend_from_slice(name);
+            head.push(b':');
+            head.extend_from_slice(&raw[value..header.offset_end() as usize]);
+            if !head.ends_with(b"\n") {
+                head.extend_from_slice(b"\r\n");
+            }
+        }
+        head.extend_from_slice(b"\r\n");
+        raw.splice(..body, head);
+    }
+    settle_crs(raw);
+}
+
+/// Whether a header's name can hold it (RFC 5322, section 2.2).
+fn is_name_byte(byte: &u8) -> bool {
+    byte.is_ascii_graphic() && *byte != b':'
+}
+
+/// Takes out every CR that comes just before a line ending, and makes a space of any other that
+/// is no part of one.
+fn settle_crs(raw: &mut Vec<u8>) {
+    let mut kept = 0;
+    let mut read = 0;
+    while read < raw.len() {
+        let crs = raw[read..]
+            .iter()
+            .take_while(|&&byte| byte == b'\r')
+            .count();
+        read += crs;
+        if crs > 0 && raw.get(read) == Some(&b'\n') {
+            raw[kept] = b'\r';
+            kept += 1;
+        } else {
+            raw[kept..kept + crs].fill(b' ');
+            kept += crs;
+        }
+        if let Some(&byte) = raw.get(read) {
+            raw[kept] = byte;
+            kept += 1;
+            read += 1;
         }
     }
+    raw.truncate(kept);
 }
 
 /// What a message shows as its body, and the parts its HTML can refer to.

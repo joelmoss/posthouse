@@ -71,7 +71,37 @@ async fn a_cr_that_ends_no_line_is_gone_before_it_is_signed(db: PgPool) {
     assert!(finished(joel.work().await));
 
     let (_, message) = take_out_signature(&joel.postfix.handed()[0].message);
-    assert!(message.contains("\r\n\r\nHel lo \r\n"), "{message:?}");
+    assert!(message.contains("\r\n\r\nHel lo\r\n"), "{message:?}");
+}
+
+/// As a file has whose every CRLF was made into one again. The stored message is as it was given.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn doubled_line_endings_go_as_single_ones(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    joel.send(&MESSAGE.replace('\r', "\r\r")).await.unwrap();
+    assert!(finished(joel.work().await));
+
+    let (signature, message) = take_out_signature(&joel.postfix.handed()[0].message);
+    let (_, sent) = message.split_once("\r\n").unwrap();
+    assert_eq!(sent, MESSAGE.replace("Bcc: cat@example.net\r\n", ""));
+    let (_, body) = MESSAGE.split_once("\r\n\r\n").unwrap();
+    assert_eq!(tag(&signature, "bh"), STANDARD.encode(Sha256::digest(body)));
+}
+
+/// Postfix takes such a space out, and the signature doesn't cover a header laid out so.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_space_before_a_headers_colon_is_gone_before_it_is_signed(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let spaced = MESSAGE
+        .replace("From:", "From :")
+        .replace("Bcc:", "Bcc :")
+        .replace("Subject:", "Subject \t:");
+    joel.send(&spaced).await.unwrap();
+    assert!(finished(joel.work().await));
+
+    let (_, message) = take_out_signature(&joel.postfix.handed()[0].message);
+    let (_, sent) = message.split_once("\r\n").unwrap();
+    assert_eq!(sent, MESSAGE.replace("Bcc: cat@example.net\r\n", ""));
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
