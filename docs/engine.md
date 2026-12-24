@@ -191,7 +191,9 @@ engine.start();
   with `StoreNotConfirmed`, and nothing is deleted. At launch `signed_in` is
   `None`, because the tokens were kept with the store.
 - Any store it does open after a sign-in, new ones included, is told that User
-  and History before `open` returns. The app keeps the new token pair after that. A server restored before the first
+  and History before `open` returns. The app removes any older token pair first,
+  and keeps the new one last. So the pair kept is always from the History the
+  store names, even if the app quits part-way. A server restored before the first
   sync then answers `sign-in-again`, and the store is kept. Each Mailbox still
   keeps the History it was synced in, so a changed History still means a Resync.
 - The engine runs on its own tokio runtime, shared by every engine and
@@ -737,7 +739,8 @@ Device ID, never a token.
 
 1. **Sign in.** Make an `Auth` with the server's URL and the app's version.
    Call `passkeyBegin()`, show the passkey sheet, then `passkeyFinish`, or
-   call `signInPassword` with the Sign-in address. Ask `keptStore` whose
+   call `signInPassword` with the Sign-in address. Call `TokenKeychain.delete`,
+   so no older pair is left beside the store. Ask `keptStore` whose
    store is there. Unless it is `usable`, ask the person before deleting it.
 2. **Open.** Call `Engine.open` with a data directory, the server's URL, the
    app's version, the `signedIn` that `keptStore` named and the token pair. It sends
@@ -762,6 +765,7 @@ let auth = try Auth(serverUrl: url, app: app)
 let tokens = try await auth.signInPassword(
     signInAddress: address, password: password, device: device)
 let keychain = TokenKeychain(accessGroup: group, serverURL: url)
+try keychain.delete()
 guard case .usable(let signedIn) = try await auth.keptStore(dataDir: dir, tokens: tokens)
 else { return askAboutTheKeptMail() }
 
@@ -787,8 +791,10 @@ reading:
   or leaves the app signed out. With no pair, any store there is kept for the
   next sign-in
   ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)).
-- **Sign-in.** `signIn(with:)` asks `keptStore`, opens the engine for the User it names, keeps the new pair, then
-  starts the engine. If the kept store is
+- **Sign-in.** `signIn(with:)` removes any older pair from the Keychain, asks
+  `keptStore`, opens the engine for the User it names, keeps the new pair, then
+  starts the engine. If the older pair won't go, the sign-in fails before the
+  store is looked at. If the kept store is
   another User's, or can't be read, or stops reading before the engine opens,
   it sets `keptMail` and waits, with the pair in memory only. `SignInView` then
   asks, with Cancel as the button Return presses.
