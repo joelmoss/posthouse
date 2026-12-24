@@ -332,6 +332,7 @@ async fn try_run_again(db: &PgPool, id: Uuid, acting: &Acting<'_>) -> sqlx::Resu
     audit::record_change(
         &mut tx,
         acting,
+        None,
         "jobs",
         &id.to_string(),
         json!({
@@ -380,6 +381,7 @@ async fn bring_forward(
     audit::record_change(
         &mut tx,
         acting,
+        None,
         "jobs",
         &id.to_string(),
         json!({ "kind": waiting.kind, "run_at": waiting.run_at }),
