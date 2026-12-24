@@ -93,10 +93,10 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      fills, and within a minute of any change, and takes a full backup
      every night at 02:30 UTC (`posthouse-backup.timer`). Backups are encrypted, and
      kept 14 days, then hidden in the bucket for 15 more before they go
-     ([deleted mail](../../docs/deleted-mail.md)). The first run creates the stanza, pgBackRest's name for
-     one database's backups, and takes the first full backup. Every run
-     ends with `pgbackrest check`, which proves this cluster's change log
-     reaches the bucket.
+     ([deleted mail](../../docs/deleted-mail.md)). The first run creates the
+     stanza, pgBackRest's name for one database's backups, and takes the
+     first full backup. Every run ends with `pgbackrest check`, which proves
+     this cluster's change log reaches the bucket.
    - Its passphrase and the bucket's key are in
      `/etc/pgbackrest/pgbackrest.conf`, which only root and `postgres` can
      read: the one exception to root-only secrets
