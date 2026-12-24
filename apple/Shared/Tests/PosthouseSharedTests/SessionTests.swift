@@ -274,6 +274,58 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     #expect(try keychain.read() == aPair())
 }
 
+/// The notice says the kept mail hasn't been deleted. Once it has been, a sign-in that then fails
+/// must not leave it saying so.
+@MainActor
+@Test func aSignInThatFailsOnceTheKeptMailIsDeletedNoLongerSaysItIsKept() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let auth = FakeAuth()
+    let session = aSession(
+        keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
+    try await session.signIn(with: aPair())
+    try #require(engines.opened?.events).yield(.signedOut(.signInAgain))
+    await waitUntil { session.state != .signedIn }
+    auth.kept = .success(.unreadable(userId: FakeAuth.userID))
+    try await session.signIn(with: aPair())
+    #expect(session.state == .signedOut(.signInAgain))
+
+    engines.openErrors = [.Bug(reason: "the disk is full")]
+    #expect(throws: EngineError.self) { try session.deleteKeptMailAndSignIn() }
+
+    #expect(!FileManager.default.fileExists(atPath: store.path))
+    #expect(session.state == .signedOut(nil))
+}
+
+/// Mail that won't delete is still there, and the notice still says so.
+@MainActor
+@Test func keptMailThatWontDeleteIsStillSaidToBeKept() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    let manager = FileManager.default
+    defer {
+        try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dataDirectory.path)
+        try? manager.removeItem(at: dataDirectory)
+    }
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    let auth = FakeAuth()
+    let session = aSession(
+        keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
+    try await session.signIn(with: aPair())
+    try #require(engines.opened?.events).yield(.signedOut(.signInAgain))
+    await waitUntil { session.state != .signedIn }
+    auth.kept = .success(.unreadable(userId: FakeAuth.userID))
+    try await session.signIn(with: aPair())
+
+    try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dataDirectory.path)
+    #expect(throws: (any Error).self) { try session.deleteKeptMailAndSignIn() }
+
+    #expect(manager.fileExists(atPath: store.path))
+    #expect(session.state == .signedOut(.signInAgain))
+}
+
 /// The check said it could be used, then it wouldn't open: launch's "delete
 /// and start afresh" isn't for a sign-in.
 @MainActor

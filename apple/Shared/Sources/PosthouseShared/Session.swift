@@ -200,6 +200,8 @@ public final class Session {
                 report(.error, "couldn't delete the kept store: \((error as NSError).code)")
                 throw error
             }
+            // The notice may have said the mail was kept. It is gone now, whatever comes next.
+            state = .signedOut(nil)
             try openAndKeep(signIn)
         } catch {
             abandon(signIn.tokens)
