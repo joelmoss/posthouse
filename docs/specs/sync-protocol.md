@@ -226,6 +226,10 @@ exist nowhere else.
   `null`, or an app from before M2 left it out, it answers `device-revoked`.
 - On `sign-in-again` the app deletes its tokens, keeps its store, and asks the
   person to sign in.
+- An app that named no `history` does the same on `device-revoked`, because the
+  server can't tell it whether the token was revoked or lost. Only a store that
+  has never recorded a History names none: one from before M2, or one just begun
+  afresh, that hasn't fetched `/v1/me` since.
 - The engine opens the kept store again only for the same User, whose ID the
   store holds. If someone else signs in, the app says what would be lost and
   asks before deleting it.
@@ -954,7 +958,7 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 | 401 | `unauthorized` | Access token missing or expired. Refresh, then retry once. |
 | 401 | `sign-in-failed` | Wrong sign-in address, password or passkey. Show the sign-in screen. |
 | 401 | `sign-in-again` | The server was restored and no longer knows the refresh token (M2). Delete the tokens, keep the store; show the sign-in screen. |
-| 401 | `device-revoked` | The Device was revoked or signed out. Delete the local store and tokens; show the sign-in screen. |
+| 401 | `device-revoked` | The Device was revoked or signed out. If the refresh named a `history`, delete the local store and tokens. If it named none, delete the tokens and [keep the store](#after-a-restore). Show the sign-in screen. |
 | 404 | `not-found` | No such Mailbox for this User, or no such raw message in it. A Mailbox the User can't open also answers `404`. Fetch `/v1/me`. |
 | 410 | `changes-expired` | `since` is older than the oldest kept deletion marker, or belongs to another History. [Resync](#resync). |
 | 413 | `too-large` | The upload or request is over the size limit. Show the person. |

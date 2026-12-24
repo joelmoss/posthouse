@@ -17,8 +17,7 @@ the engine and the apps delete a store only when someone has said so:
   refresh token expired after 90 days unused, and when a refresh token came back
   a second time, which means it was copied.
 - **The person agrees to delete it.** A sign-in that finds a store it can't open
-  for that User, or a launch whose store won't open, says what would be lost, and
-  asks first.
+  for that User says what would be lost, and asks first.
 
 In every other case the store is kept, and nobody else sees what is in it:
 
@@ -30,10 +29,9 @@ In every other case the store is kept, and nobody else sees what is in it:
   that finds one shows sign-in and removes nothing.
 - **A store whose owner can't be confirmed**, because it can't be read or
   doesn't say whose it is. It opens for nobody until it can be confirmed.
-- **A store that won't open at launch**, whatever the reason. Its files stay as
-  they were, and so do the tokens. The app says so, and offers to try again.
-- **A store with no History.** The server can't say whether its tokens were
-  revoked or lost, so the engine asks the person to sign in again.
+
+One case doesn't follow this yet. At launch, a store from this engine or an older
+one that won't open is still deleted and synced again. #157 ends that.
 
 ## Considered options
 

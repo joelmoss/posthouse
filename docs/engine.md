@@ -130,7 +130,12 @@ says it needs updating, and the newer engine opens the store with nothing lost.
 
 A store that won't open for any other reason, such as a damaged file, a migration
 that fails or a file that can't be read, is left as it was too, with any `-wal`
-beside it. SQLite may only make a new `-shm`, which it works out from the `-wal`.
+beside it ([ADR 0030](adr/0030-keep-a-store-that-wont-open-or-has-no-history.md)).
+SQLite may only make a new `-shm`, which it works out from the `-wal`. The same
+goes when the store opens and the rest of the engine doesn't, such as when
+`bodies/` can't be made. Until the whole engine has opened, SQLite checkpoints
+nothing, so if an older store was migrated first, the migration is only in the
+`-wal`. The next open that works checks the `-wal` in.
 What an `Error` says is logged and reported, so it gives SQLite's code and never
 SQLite's message, which can hold the store's path, or a value from the store.
 
@@ -256,7 +261,8 @@ tests use.
   `sign-in-again` rather than `device-revoked`. A store that has never heard one,
   such as a new one at a launch, names none, and the server then answers
   `device-revoked` either way. The engine takes that as `sign-in-again`, and keeps
-  the store.
+  the store
+  ([ADR 0030](adr/0030-keep-a-store-that-wont-open-or-has-no-history.md)).
 - A refresh that gets no answer leaves the pair as it was, so the next try
   sends the same refresh token, as the spec's retry rule expects.
 - **A refresh times out after 15 seconds, not the usual 60, and with no
@@ -334,6 +340,7 @@ The engine acts on each problem's `type`:
 | `429`, `503` | Waits for `Retry-After`, or as above; status `Offline` |
 | `401 unauthorized` | Refreshes and retries once |
 | `401 device-revoked` | Signs out and deletes the data directory, as below |
+| `401 device-revoked`, when the refresh named no History | Signs out and keeps the data directory, as below |
 | `401 sign-in-again`, or a refresh refused with no reason | Signs out and keeps the data directory, as below |
 | `404 not-found` | Fetches `/v1/me`, and waits as above |
 | `410 changes-expired` | Runs a Resync, at most twice in a row |
@@ -383,10 +390,11 @@ and calls `signed_out`. The app deletes the tokens.
   directory goes and `signed_out` is called, or with no answer the loop
   starts again.
 - **On `sign-in-again`** the server was restored from a backup, and the store may
-  hold work that exists nowhere else. The engine stops, closes the store and
-  calls `signed_out(SignInAgain)`, and deletes nothing. From then on it never
-  touches the directory and saves no token pair, not even one from a refresh
-  still on its way, and even if the app still holds the engine, since the next
+  hold work that exists nowhere else. A `device-revoked` to a refresh that named
+  no History may mean the same, and is treated the same. The engine stops, closes
+  the store and calls `signed_out(SignInAgain)`, and deletes nothing. From then on
+  it never touches the directory and saves no token pair, not even one from a
+  refresh still on its way, and even if the app still holds the engine, since the next
   sign-in may open a new engine there. `start()` does
   nothing, and `sign_out()` fails with `SignedOut`.
 - If the person has already asked to sign out, a `sign-in-again` still deletes
@@ -797,7 +805,8 @@ first, then a Sign-in address and password. `Session` does the rest but
 reading:
 
 - **Launch.** `restore()` reads the pair and opens and starts the engine,
-  or leaves the app signed out. With no pair, any store there is kept for the
+  or leaves the app signed out. First it puts back any store that a delete moved
+  aside and didn't delete. With no pair, any store there is kept for the
   next sign-in
   ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)).
 - **Sign-in.** `signIn(with:)` removes any older pair from the Keychain, asks
@@ -818,15 +827,26 @@ reading:
   only to quit: there is no engine to sign out of.
 - **A store that won't open at launch** is kept, with the token pair, and `state`
   is `mailWontOpen`. `MailWontOpenView` says so. `openMailAgain()` tries again with
-  the same pair. `deleteMailAndSyncAgain()`, once the person has agreed, deletes
-  the data directory and opens a new store with the same pair. Both work away from
-  the main actor, since a locked store is waited for and a large folder takes a
-  while. `mailRepair` says which is under way, `mailProblem` what went wrong last,
-  and `lastFailedTry` when. The first failure is reported as an error, with no
-  path in it, and later ones as warnings.
-- **Deleting the data directory**, here or in a sign-in, renames it to end in
-  `.deleting` first, then deletes the store, then the rest. If the store won't go,
-  everything is put back. If the app quits part-way, the next launch finishes it.
+  the same pair. `deleteMailAndSyncAgain()`, once the person has agreed, tries to
+  open the store once more. If it opens, the app uses it, and if a newer version
+  has used it, the app says to update. Neither deletes anything. Otherwise it
+  deletes the data directory and opens a new store with the same pair. Both work
+  away from the main actor, since a locked store is waited for and a large folder
+  takes a while. The person can quit meanwhile. `mailRepair` says which is under
+  way, `mailProblem` what went wrong last, and `lastFailedTry` when. The first
+  failure is reported as an error, with no path in it, and later ones as warnings.
+  A delete that fails is an error, and so is a new store that won't open after one.
+- **Deleting the data directory**, here or in a sign-in, waits for the launch's
+  clean-up. It then renames the directory to end in `.deleting-` and an ID, which
+  no other delete uses. Then it deletes the store, then the rest. If the store
+  won't go, everything is put back.
+- **A renamed directory with a store in it** was never deleted, because the app
+  quit first, or the store wouldn't go and nor would the directory go back. No
+  launch deletes it. The next launch, try or sign-in puts it back before it opens
+  the engine. If it won't go back, `mailProblem` is `wontPutBack` or the sign-in
+  fails, and no new store is made in its place. If there is another store in its
+  place already, it is left where it is. With no store in it, it is only what a
+  delete left, and each launch tries to clear it.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
 - **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`
