@@ -16,7 +16,7 @@ backend_database_login: posthouse
 # Where the server listens for Caddy, on loopback only.
 backend_listen: 127.0.0.1:8080
 
-# The admin pages (docs/adr/0028): the Unix socket the server serves them on,
+# The admin pages (docs/adr/0029): the Unix socket the server serves them on,
 # their address on the tailnet, and the Tailscale logins allowed in, from the
 # inventory. No default for the logins: without any, the server would have
 # nobody to let in.

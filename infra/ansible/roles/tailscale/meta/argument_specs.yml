@@ -16,7 +16,7 @@ argument_specs:
         leaves it alone.
       - Serves the admin pages on the tailnet with tailscale serve, from the
         server's Unix socket, saying who each request is from
-        (docs/adr/0028). The tailnet must have HTTPS certificates turned on.
+        (docs/adr/0029). The tailnet must have HTTPS certificates turned on.
     options:
       tailscale_hostname:
         description: The server's name on the tailnet.
