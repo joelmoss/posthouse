@@ -16,7 +16,7 @@ public struct SignInView: View {
     @State private var message: String?
     @FocusState private var focus: Field?
 
-    private enum Method { case passkey, password }
+    private enum Method { case passkey, password, deletingKeptMail }
     private enum Field { case address, password }
 
     public init(session: Session, device: NewDevice) {
@@ -109,7 +109,7 @@ public struct SignInView: View {
             isPresented: Binding(get: { session.keptMail != nil }, set: { _ in }),
             presenting: session.keptMail
         ) { _ in
-            Button("Delete and Sign In", role: .destructive) { deleteKeptMail() }
+            Button("Delete and Sign In", role: .destructive) { Task { await deleteKeptMail() } }
             // Return's button, so a second Return on the password, just as this appears, deletes
             // nothing.
             Button("Cancel", role: .cancel) { session.cancelSignIn() }
@@ -217,9 +217,11 @@ public struct SignInView: View {
         }
     }
 
-    private func deleteKeptMail() {
+    private func deleteKeptMail() async {
+        working = .deletingKeptMail
+        defer { working = nil }
         do {
-            try session.deleteKeptMailAndSignIn()
+            try await session.deleteKeptMailAndSignIn()
         } catch is TokenKeychainError {
             message = "Posthouse couldn’t keep your sign-in in the Keychain."
         } catch is EngineError {

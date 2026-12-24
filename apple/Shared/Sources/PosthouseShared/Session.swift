@@ -106,6 +106,11 @@ public final class Session {
     }
     /// The pair a launch couldn't open the mail with, in `mailWontOpen`.
     @ObservationIgnored private var unopened: TokenPair?
+    /// The launch clearing what earlier deletes left. A delete waits for it, so the two never work
+    /// on the same files.
+    @ObservationIgnored private var cleanUp: Task<Void, Never>?
+    /// Deletes a store's file. Tests make it fail.
+    @ObservationIgnored var removeStore = DataDirectory.removeStore
     /// Watches the network while the engine runs.
     @ObservationIgnored private var network: NWPathMonitor?
     /// Whether the monitor has said how the network is yet.
@@ -149,7 +154,7 @@ public final class Session {
     /// when there is none.
     public func restore() {
         let directory = settings.dataDirectory
-        Task.detached(priority: .utility) { [report] in
+        cleanUp = Task.detached(priority: .utility) { [report] in
             DataDirectory.finishDeleting(directory, report: report)
         }
         let tokens: TokenPair?
@@ -188,6 +193,7 @@ public final class Session {
         }
         let kept: KeptStore
         do {
+            try putMailBack()
             kept = try await makeAuth().keptStore(
                 dataDir: settings.dataDirectory.path, tokens: tokens)
         } catch {
@@ -221,15 +227,10 @@ public final class Session {
 
     /// Deletes the kept mail, as the person agreed to, then finishes the
     /// sign-in it held up. Throws, keeping that mail, when it won't delete.
-    public func deleteKeptMailAndSignIn() throws {
+    public func deleteKeptMailAndSignIn() async throws {
         guard let signIn = releaseHeldSignIn() else { return }
         do {
-            do {
-                try DataDirectory.delete(settings.dataDirectory, report: report)
-            } catch {
-                report(.error, "couldn't delete the kept store: \((error as NSError).code)")
-                throw error
-            }
+            try await deleteDataDirectory()
             // The notice may have said the mail was kept. It is gone now, whatever comes next.
             state = .signedOut(nil)
             try openAndKeep(signIn)
@@ -244,6 +245,34 @@ public final class Session {
     public func cancelSignIn() {
         guard let signIn = releaseHeldSignIn() else { return }
         abandon(signIn.tokens)
+    }
+
+    /// Deletes the data directory away from the main actor, once the launch's clean-up is done.
+    private func deleteDataDirectory() async throws {
+        await cleanUp?.value
+        let directory = settings.dataDirectory
+        do {
+            try await Task.detached { [removeStore, report] in
+                try DataDirectory.delete(directory, removeStore: removeStore, report: report)
+            }.value
+        } catch let error as DataDirectory.NotPutBack {
+            report(.error, "couldn't delete the mail kept here, nor put it back: \(error.code)")
+            throw error
+        } catch {
+            report(.error, "couldn't delete the mail kept here: \((error as NSError).code)")
+            throw error
+        }
+    }
+
+    /// Puts back mail that a delete moved aside and couldn't delete. Before that nothing may open
+    /// the engine, which would make a new store in its place.
+    private func putMailBack() throws(DataDirectory.NotPutBack) {
+        do {
+            try DataDirectory.putBack(settings.dataDirectory)
+        } catch {
+            report(.error, "couldn't put the mail kept here back: \(error.code)")
+            throw error
+        }
     }
 
     private func hold(_ signIn: SignIn, for mail: KeptMail) {
@@ -359,11 +388,16 @@ public final class Session {
     /// what the server doesn't.
     private func openAtLaunch(with tokens: TokenPair) {
         do {
+            try putMailBack()
             run(try openEngine(config(for: nil), tokens, saveTokens, report))
         } catch EngineError.StoreTooNew {
             needUpdate()
         } catch {
-            report(.error, "couldn't open the mail kept here, so it is left: \(error)")
+            if error is DataDirectory.NotPutBack {
+                mailProblem = .wontPutBack
+            } else {
+                report(.error, "couldn't open the mail kept here, so it is left: \(error)")
+            }
             unopened = tokens
             state = .mailWontOpen
         }
@@ -372,25 +406,50 @@ public final class Session {
     /// Tries again to open the mail that wouldn't at launch.
     public func openMailAgain() async {
         guard let tokens = unopened, mailRepair == nil else { return }
-        let problem: MailProblem = mailProblem == .wontStartAfresh ? .wontStartAfresh : .wontOpen
-        await repair(.tryingAgain) { await self.openAgain(with: tokens, orSay: problem) }
+        let afresh = mailProblem == .wontStartAfresh
+        let what = afresh ? "a new store" : "the mail kept here"
+        await repair(.tryingAgain) {
+            do {
+                try await self.openAgain(with: tokens)
+                return nil
+            } catch is DataDirectory.NotPutBack {
+                return .wontPutBack
+            } catch {
+                self.report(.warn, "still couldn't open \(what): \(error)")
+                return afresh ? .wontStartAfresh : .wontOpen
+            }
+        }
     }
 
     /// Deletes the mail that wouldn't open, as the person agreed to, then
     /// syncs afresh with the same tokens. Mail that won't delete is all kept.
+    ///
+    /// It tries to open the mail once more first. What stopped it may have passed, and then
+    /// nothing is deleted. Nor is it when a newer version turns out to have used it.
     public func deleteMailAndSyncAgain() async {
         guard let tokens = unopened, mailRepair == nil else { return }
         await repair(.deleting) {
-            let directory = self.settings.dataDirectory
-            let deleted = await Task.detached { [report = self.report] in
-                Result { try DataDirectory.delete(directory, report: report) }
-            }.value
-            if case .failure(let error) = deleted {
-                self.report(
-                    .error, "couldn't delete the mail kept here: \((error as NSError).code)")
-                return .wontDelete
+            do {
+                try await self.openAgain(with: tokens)
+                return nil
+            } catch is DataDirectory.NotPutBack {
+                return .wontPutBack
+            } catch {
+                self.report(.warn, "still couldn't open the mail kept here: \(error)")
             }
-            return await self.openAgain(with: tokens, orSay: .wontStartAfresh)
+            do {
+                try await self.deleteDataDirectory()
+            } catch {
+                return error is DataDirectory.NotPutBack ? .wontPutBack : .wontDelete
+            }
+            do {
+                try await self.openAgain(with: tokens)
+                return nil
+            } catch {
+                self.report(
+                    .error, "deleted the mail kept here, then couldn't open a new store: \(error)")
+                return .wontStartAfresh
+            }
         }
     }
 
@@ -409,10 +468,9 @@ public final class Session {
     }
 
     /// Opens the engine away from the main actor, since a locked store is
-    /// waited for. Returns `problem` if it won't open.
-    private func openAgain(
-        with tokens: TokenPair, orSay problem: MailProblem
-    ) async -> MailProblem? {
+    /// waited for. Throws if it won't open. A newer version's store asks for an update instead.
+    private func openAgain(with tokens: TokenPair) async throws {
+        try putMailBack()
         let config = config(for: nil)
         let opened = await Task.detached { [openEngine, saveTokens, report] in
             Result { try openEngine(config, tokens, saveTokens, report) }
@@ -421,12 +479,8 @@ public final class Session {
             run(try opened.get())
         } catch EngineError.StoreTooNew {
             needUpdate()
-        } catch {
-            report(.warn, "still couldn't open the mail kept here: \(error)")
-            return problem
         }
         unopened = nil
-        return nil
     }
 
     private func run(_ opened: (Engine, AsyncStream<EngineEvent>)) {
@@ -546,6 +600,9 @@ public enum MailProblem: Equatable, Sendable {
     /// The person had it deleted, and it wouldn't go. All of it is still
     /// there.
     case wontDelete
+    /// The person had it deleted, and it would neither go nor go back where
+    /// it was. All of it is still there, and the next try or launch puts it back.
+    case wontPutBack
     /// It was deleted, and the engine couldn't start afresh.
     case wontStartAfresh
 }
