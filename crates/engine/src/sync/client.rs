@@ -406,6 +406,11 @@ impl Session {
             // A `401` that doesn't say why, which the server never sends for
             // a refresh. Only `device-revoked` may cost the store.
             Err(Failure::Unauthorized) => return Err(Failure::SignInAgain),
+            // With no History named, the server can't tell a token it revoked from one a restore
+            // lost, and says revoked for both.
+            Err(Failure::Revoked) if refresh.history.is_none() => {
+                return Err(Failure::SignInAgain);
+            }
             Err(failure) => return Err(failure),
         };
         tracing::info!(device_id = %pair.device_id, "refreshed the token pair");

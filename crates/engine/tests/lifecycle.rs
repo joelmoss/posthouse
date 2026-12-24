@@ -504,6 +504,171 @@ async fn a_newer_engines_data_directory_is_refused_and_left_as_it_was() {
     assert_eq!(std::fs::read(&store).unwrap(), before);
 }
 
+// A store that won't open at launch
+
+/// Ways a store won't open that a real Mac can meet. Each may be passing, or hold what the server
+/// doesn't, so nothing in the folder may change.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum Broken {
+    /// Not a database, so its version can't be read either.
+    NotADatabase,
+    /// Its first page is there, and what the schema should say isn't.
+    Corrupt,
+    /// An older engine's, whose migration fails with changes still in its WAL.
+    MigrationFails,
+    Unreadable,
+    ReadOnly,
+    FolderUnreadable,
+}
+
+/// Every file in the folder and its bytes, but the `-shm`, which SQLite works out again from the WAL.
+#[cfg(unix)]
+fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .filter(|entry| entry.file_name() != "store.sqlite-shm")
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(entry.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// The store stays as it was, and opens with everything still in it once the cause has passed. The
+/// reason goes to Sentry, so it names neither the folder nor anything in it.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_store_that_wont_open_at_launch_is_left_as_it_was_until_it_does() {
+    use Broken::*;
+    for broken in [
+        NotADatabase,
+        Corrupt,
+        MigrationFails,
+        Unreadable,
+        ReadOnly,
+        FolderUnreadable,
+    ] {
+        let server = FakeServer::new();
+        let mailbox = server.add_mailbox();
+        let view = inbox(&server, mailbox);
+        server.deliver(mailbox, "Lunch?", "ann@example.org", &[view.label_id]);
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("joel@example.com");
+        let (engine, recorder) = open(&server, data_dir.clone());
+        engine.start();
+        recorder.idle(1).await;
+        engine.stop().await;
+        drop(engine);
+        settle().await;
+        let path = data_dir.join("store.sqlite");
+        let whole = std::fs::read(&path).unwrap();
+        match broken {
+            NotADatabase => std::fs::write(&path, b"Lunch? ann@example.org".repeat(300)).unwrap(),
+            Corrupt => {
+                let mut bytes = whole.clone();
+                bytes[100..4096].fill(0xff);
+                std::fs::write(&path, bytes).unwrap();
+            }
+            MigrationFails => {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                let no_checkpoint = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+                conn.set_db_config(no_checkpoint, true).unwrap();
+                conn.pragma_update(None, "user_version", 3).unwrap();
+            }
+            Unreadable => set_mode(&path, 0o000),
+            ReadOnly => set_mode(&path, 0o444),
+            FolderUnreadable => set_mode(&data_dir, 0o000),
+        }
+        let readable = |readable: bool| match broken {
+            Unreadable => set_mode(&path, if readable { 0o644 } else { 0o000 }),
+            FolderUnreadable => set_mode(&data_dir, if readable { 0o755 } else { 0o000 }),
+            _ => {}
+        };
+        readable(true);
+        let before = files(&data_dir);
+        readable(false);
+
+        let failed = try_open(&server, data_dir.clone()).0.map(|_| ());
+        let again = try_open(&server, data_dir.clone()).0.map(|_| ());
+
+        readable(true);
+        assert_eq!(files(&data_dir), before, "{broken:?}");
+        for failed in [failed, again] {
+            let Err(EngineError::Bug { reason }) = failed else {
+                panic!("{broken:?}: {failed:?}")
+            };
+            for private in ["example", "Lunch", "joel", "store.sqlite"] {
+                assert!(!reason.contains(private), "{broken:?}: {reason}");
+            }
+        }
+
+        match broken {
+            NotADatabase | Corrupt => std::fs::write(&path, &whole).unwrap(),
+            MigrationFails => {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.pragma_update(None, "user_version", 4).unwrap();
+            }
+            _ => set_mode(&path, 0o644),
+        }
+        let (engine, _) = open(&server, data_dir);
+        assert_eq!(
+            engine.store().unwrap().row_count(view).unwrap(),
+            1,
+            "{broken:?}"
+        );
+    }
+}
+
+/// Another connection holds the store for a moment, as a backup or an old engine still closing may:
+/// a launch waits, and opens it.
+#[tokio::test]
+async fn a_store_locked_for_a_moment_at_launch_opens() {
+    let (h, view) = told_to_sign_in_again().await;
+    let conn = rusqlite::Connection::open(h.data_dir().join("store.sqlite")).unwrap();
+    conn.pragma_update_and_check(None, "locking_mode", "EXCLUSIVE", |_| Ok(()))
+        .unwrap();
+    conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(conn);
+    });
+
+    let (engine, _) = open(&h.server, h.data_dir());
+
+    unlock.join().unwrap();
+    assert_eq!(engine.store().unwrap().row_count(view).unwrap(), 1);
+}
+
+/// A launch with tokens and a new store, as after the person deletes one that wouldn't open. Whose
+/// History the tokens are from isn't known, so a refresh the server refuses says nothing of a
+/// revoke.
+#[tokio::test(start_paused = true)]
+async fn a_store_with_no_history_is_never_deleted_for_a_revoke() {
+    for restored in [true, false] {
+        let server = FakeServer::new();
+        server.add_mailbox();
+        let h = harness(server);
+        if restored {
+            h.server.restore_without_tokens();
+        } else {
+            h.server.revoke();
+        }
+
+        h.engine.start();
+        h.recorder
+            .wait_for(|heard| heard.iter().any(|h| matches!(h, Heard::SignedOut(_))))
+            .await;
+
+        assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignInAgain]);
+        assert!(h.data_dir().join("store.sqlite").exists());
+    }
+}
+
 // Signing out
 
 #[tokio::test(start_paused = true)]

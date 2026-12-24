@@ -39,13 +39,15 @@ const READERS: usize = 4;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Why a store call failed. What it says is logged and reported, so it never quotes SQLite, whose
+/// messages can hold the store's path, nor a value from the store, which could be mail.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("SQLite failed: {0}")]
+    #[error("{}", describe_sqlite(.0))]
     Sqlite(#[from] rusqlite::Error),
-    #[error("an I/O call failed: {0}")]
+    #[error("an I/O call failed: {:?}", .0.kind())]
     Io(#[from] std::io::Error),
-    #[error("the store holds JSON it can't read: {0}")]
+    #[error("the store holds JSON it can't read ({:?})", .0.classify())]
     Json(#[from] serde_json::Error),
     #[error("the Mailbox {0} isn't in the store")]
     UnknownMailbox(Uuid),
@@ -63,6 +65,22 @@ pub enum Error {
     /// server doesn't, so it is left as it is until the app is updated.
     #[error("the store is at version {found}, but this engine knows only {known}")]
     TooNew { found: i64, known: i64 },
+}
+
+fn describe_sqlite(error: &rusqlite::Error) -> String {
+    use rusqlite::Error as Sqlite;
+    match error {
+        Sqlite::SqliteFailure(code, _) | Sqlite::SqlInputError { error: code, .. } => {
+            format!("SQLite failed: {code}")
+        }
+        Sqlite::FromSqlConversionFailure(column, found, _) => {
+            format!("SQLite failed: column {column} holds {found} that can't be read")
+        }
+        Sqlite::InvalidColumnType(_, name, found) => {
+            format!("SQLite failed: column {name} holds {found}")
+        }
+        _ => "SQLite failed".into(),
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -129,10 +147,13 @@ impl Store {
         // Before the store is opened for writing, which alone changes its
         // files: closing it again would check its WAL in and delete it.
         check_version(version_on_disk(path)?, migrations)?;
-        let mut conn = open_writer(path)?;
+        // If it fails, a WAL that was there stays too, rather than go into a database that may be
+        // damaged. The next open that works checks it in.
+        let mut conn = open_writer(path, has_wal(path)?)?;
         migrate(&mut conn, migrations)?;
 
         let readers = Readers::open(path)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         let (writer, jobs) = mpsc::channel::<Job>();
         let writer_thread = std::thread::Builder::new()
             .name("posthouse-store-writer".into())
@@ -212,10 +233,12 @@ impl Drop for Store {
     }
 }
 
-fn open_writer(path: &Path) -> Result<Connection> {
+/// A connection that writes. With `keep_wal`, closing it leaves the WAL alone.
+fn open_writer(path: &Path, keep_wal: bool) -> Result<Connection> {
     let conn = Connection::open(path)?;
     // Before any pragma, so that one waits for another opener too.
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, keep_wal)?;
     let mode: String =
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
@@ -266,9 +289,7 @@ fn version_on_disk(path: &Path) -> Result<i64> {
     if !path.try_exists()? {
         return Ok(0);
     }
-    let mut wal = OsString::from(path.as_os_str());
-    wal.push("-wal");
-    let keep_wal = Path::new(&wal).try_exists()?;
+    let keep_wal = has_wal(path)?;
     // The exclusive lock needs a file open for writing.
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let read = || -> rusqlite::Result<i64> {
@@ -286,6 +307,13 @@ fn version_on_disk(path: &Path) -> Result<i64> {
         Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(0),
         version => Ok(version?),
     }
+}
+
+/// Whether the store has a WAL, as one an engine didn't close does.
+fn has_wal(path: &Path) -> Result<bool> {
+    let mut wal = OsString::from(path.as_os_str());
+    wal.push("-wal");
+    Ok(Path::new(&wal).try_exists()?)
 }
 
 /// The name the store keeps a Label's role under. The match is exhaustive,
