@@ -430,14 +430,14 @@ steps) and confirm:
   `https://<tailnet name>:8443` from a device signed in to Tailscale as
   someone in `posthouse_admin_page_logins`. They are refused with a 403 from
   someone not on the list, and from the server itself, a tagged device, with
-  `curl --resolve <tailnet name>:8443:<its Tailscale IP> https://<tailnet name>:8443/audit`.
+  `curl -i --resolve <tailnet name>:8443:<its Tailscale IP> https://<tailnet name>:8443/audit`.
   `tailscale ip -4` on the server prints that IP. `--resolve` is needed since
   Tailscale leaves the server's DNS alone, so the server can't look up its own
   tailnet name. With `-H 'Tailscale-User-Login: <a login on the list>'` added,
   the server's own `curl` is still refused.
 - Port 8443 doesn't answer on the server's public address, and
   `https://<its name>/audit` is a 404. On the server,
-  `sudo -u caddy curl --unix-socket /run/posthouse/admin.sock http://localhost/audit`
+  `sudo -u caddy curl -i --unix-socket /run/posthouse/admin.sock http://localhost/audit`
   can't connect, and `tailscale funnel status` shows the port is for the
   tailnet only.
 - The pages come back by themselves after `systemctl restart tailscaled`,
