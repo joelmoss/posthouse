@@ -113,7 +113,7 @@ impl Harness {
                 version: "1.4.0".into(),
                 build: "212".into(),
             },
-            user_id: None,
+            signed_in: None,
         };
         let seams = Seams {
             transport: Arc::new(server.clone()),

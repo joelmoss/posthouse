@@ -38,10 +38,13 @@ pub struct EngineConfig {
     /// Such as `https://posthouse.email`.
     pub server_url: String,
     pub app: AppVersion,
-    /// The User who has just signed in, as `Auth::kept_store` named them: a
-    /// store that isn't known to be theirs fails with `StoreNotConfirmed`.
-    /// `None` at launch, when the tokens were kept with the store.
-    pub user_id: Option<Uuid>,
+    /// The User who has just signed in, and the server's History, as
+    /// `Auth::kept_store` named them. A store that isn't known to be theirs
+    /// fails with `StoreNotConfirmed`. Any other is told both before `open`
+    /// returns, so once the app keeps the tokens, a refresh names the History
+    /// they are from, even in a store that has never synced. `None` at launch,
+    /// when the tokens were kept with the store.
+    pub signed_in: Option<LastMe>,
 }
 
 /// Keeps the token pair, in the Keychain. Every new pair reaches `save`
@@ -264,8 +267,8 @@ impl Engine {
         std::fs::create_dir_all(&config.data_dir).map_err(EngineError::bug)?;
         // The store first: if it is a newer engine's, so is the directory.
         let path = config.data_dir.join(STORE_FILE);
-        let store = match config.user_id {
-            Some(user_id) => open_confirmed(&path, user_id)?,
+        let store = match config.signed_in {
+            Some(signed_in) => open_confirmed(&path, signed_in)?,
             None => Store::open(&path)?,
         };
         std::fs::create_dir_all(config.data_dir.join(BODIES_DIR)).map_err(EngineError::bug)?;
@@ -473,16 +476,21 @@ impl Engine {
     }
 }
 
-/// Opens the store if it is this User's or empty. `Auth::kept_store` said so
-/// earlier, but the file may have changed or stopped reading since.
-fn open_confirmed(path: &Path, user_id: Uuid) -> Result<Store, EngineError> {
+/// Opens the store if it is this User's or empty, and tells it who signed in.
+/// `Auth::kept_store` said so earlier, but the file may have changed or stopped
+/// reading since.
+fn open_confirmed(path: &Path, signed_in: LastMe) -> Result<Store, EngineError> {
     // A path that can't be looked at may hold one.
     let existed = path.try_exists().unwrap_or(true);
     let opened = Store::open(path).and_then(|store| {
-        let own = match store.last_me()? {
-            Some(last) => last.user_id == user_id,
-            None => store.mailboxes()?.is_empty(),
-        };
+        let last = store.last_me()?;
+        let own = last.is_some_and(|last| last.user_id == signed_in.user_id)
+            || store.mailboxes()?.is_empty();
+        if own {
+            // Each Mailbox keeps the History it was synced in, so one from before a restore still
+            // resyncs.
+            store.write(move |w| w.set_last_me(signed_in))?;
+        }
         Ok((store, own))
     });
     match opened {

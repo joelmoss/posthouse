@@ -15,7 +15,7 @@ import PosthouseShared
             dataDir: dataDir.path,
             serverUrl: "https://posthouse.invalid",
             app: AppVersion(platform: .mac, version: "0.1.0", build: "1"),
-            userId: nil
+            signedIn: nil
         ),
         tokens: TokenPair(
             deviceId: UUID(),

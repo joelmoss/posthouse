@@ -126,7 +126,7 @@ fn harness() -> Harness {
             version: "1.4.0".into(),
             build: "212".into(),
         },
-        user_id: None,
+        signed_in: None,
     };
     let clock = WallClock::new();
     let seams = Seams {

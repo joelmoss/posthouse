@@ -155,7 +155,8 @@ The sync client keeps the store up to date with the server, as the
   `passkey_finish` that got no answer can be tried again.
 - `kept_store(data_dir, tokens)` says whose store an earlier sign-in left
   there. The app calls it before it keeps the tokens or opens an engine. It
-  fetches `/v1/me` and names the User, as `user_id`, in each answer:
+  fetches `/v1/me` and names the User and the server's History, as `signed_in`,
+  in each answer:
   - `Usable`: the store is this User's, or was empty or missing. A store with
     no Mailboxes holds nothing, so it is anyone's.
   - `SomeoneElses`: it is another User's, with its Mailboxes' primary
@@ -165,16 +166,8 @@ The sync client keeps the store up to date with the server, as the
     step. It may read next time, so the app must not take it for anyone's.
 
   A store from before `last_me` is the User's only if `/v1/me` lists every
-  Mailbox in it. Otherwise it is `Unreadable`.
-
-  Before it answers `Usable`, the check records the User and the server's
-  History in the store, making the store if there is none. The app keeps the
-  tokens after that, so a refresh always names the History they came from, even
-  if the app quits before its first sync. If the server is then restored, it
-  answers `sign-in-again` and the store is kept. Each Mailbox still keeps the
-  History it was synced in, so a changed History still means a Resync. If the
-  check can't record them, the answer is `Unreadable`, or for a new store the
-  call fails.
+  Mailbox in it, and then the check records them as its User. Otherwise it is
+  `Unreadable`.
 - `sign_out(tokens)` signs out a Device that never opened an engine, such as
   when the person decides to keep someone else's store.
 
@@ -191,11 +184,16 @@ engine.start();
   `bodies/` folder (see [Bodies](#bodies)).
 - A store from a newer engine fails with `StoreTooNew`. Nothing in the data
   directory changes.
-- After a sign-in, `EngineConfig::user_id` is the User `kept_store` named.
+- After a sign-in, `EngineConfig::signed_in` is the User and History
+  `kept_store` named.
   `Engine::open` then checks the store again as it opens it, since it may have
   changed. One that can't be read, or has mail and isn't that User's, fails
-  with `StoreNotConfirmed`, and nothing is deleted. At launch `user_id` is
+  with `StoreNotConfirmed`, and nothing is deleted. At launch `signed_in` is
   `None`, because the tokens were kept with the store.
+- Any store it does open after a sign-in, new ones included, is told that User
+  and History before `open` returns. The app keeps the new token pair after that. A server restored before the first
+  sync then answers `sign-in-again`, and the store is kept. Each Mailbox still
+  keeps the History it was synced in, so a changed History still means a Resync.
 - The engine runs on its own tokio runtime, shared by every engine and
   `Auth`.
 - Its calls that wait, such as `sign_out()` and `stop()`, are `async`. They
@@ -742,7 +740,7 @@ Device ID, never a token.
    call `signInPassword` with the Sign-in address. Ask `keptStore` whose
    store is there. Unless it is `usable`, ask the person before deleting it.
 2. **Open.** Call `Engine.open` with a data directory, the server's URL, the
-   app's version, the User `keptStore` named and the token pair. It sends
+   app's version, the `signedIn` that `keptStore` named and the token pair. It sends
    nothing yet. Then keep the pair with `TokenKeychain.save`. At launch, read
    the pair from there and name no User.
 3. **Start.** Call `start()`. The engine syncs, and keeps the live
@@ -763,12 +761,12 @@ Device ID, never a token.
 let auth = try Auth(serverUrl: url, app: app)
 let tokens = try await auth.signInPassword(
     signInAddress: address, password: password, device: device)
-guard case .usable(let userID) = try await auth.keptStore(dataDir: dir, tokens: tokens)
-else { return askAboutTheKeptMail() }
 let keychain = TokenKeychain(accessGroup: group, serverURL: url)
+guard case .usable(let signedIn) = try await auth.keptStore(dataDir: dir, tokens: tokens)
+else { return askAboutTheKeptMail() }
 
 let (engine, events) = try Engine.open(
-    config: EngineConfig(dataDir: dir, serverUrl: url, app: app, userId: userID),
+    config: EngineConfig(dataDir: dir, serverUrl: url, app: app, signedIn: signedIn),
     tokens: tokens,
     saveTokens: { pair in
         do { try keychain.save(pair) } catch { report(.error, "\(error)"); throw error }
@@ -789,8 +787,8 @@ reading:
   or leaves the app signed out. With no pair, any store there is kept for the
   next sign-in
   ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)).
-- **Sign-in.** `signIn(with:)` asks `keptStore`, opens the engine for the User
-  it names, keeps the new pair, then starts the engine. If the kept store is
+- **Sign-in.** `signIn(with:)` asks `keptStore`, opens the engine for the User it names, keeps the new pair, then
+  starts the engine. If the kept store is
   another User's, or can't be read, or stops reading before the engine opens,
   it sets `keptMail` and waits, with the pair in memory only. `SignInView` then
   asks, with Cancel as the button Return presses.

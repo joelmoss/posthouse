@@ -87,10 +87,11 @@ public final class Session {
     /// launch can't open the kept mail with it.
     @ObservationIgnored private var heldSignIn: SignIn?
 
-    /// A sign-in that has no engine yet, and the User the server says it is.
+    /// A sign-in that has no engine yet, and the User and History the server
+    /// says it is in, for the store the engine opens.
     private struct SignIn {
         var tokens: TokenPair
-        var userID: Uuid
+        var signedIn: SignedIn
     }
     /// Watches the network while the engine runs.
     @ObservationIgnored private var network: NWPathMonitor?
@@ -155,8 +156,8 @@ public final class Session {
     /// deleted before that, whatever fails.
     ///
     /// Throws, and stays signed out, when the server can't say who signed in,
-    /// or when the Keychain won't keep the pair: without it the next launch
-    /// couldn't sign in.
+    /// or when the Keychain won't keep the pair:
+    /// without it the next launch couldn't sign in.
     public func signIn(with tokens: TokenPair) async throws {
         let kept: KeptStore
         do {
@@ -171,8 +172,8 @@ public final class Session {
             throw error
         }
         switch kept {
-        case .usable(let userID):
-            let signIn = SignIn(tokens: tokens, userID: userID)
+        case .usable(let signedIn):
+            let signIn = SignIn(tokens: tokens, signedIn: signedIn)
             do {
                 try openAndKeep(signIn)
             } catch EngineError.StoreNotConfirmed {
@@ -182,10 +183,11 @@ public final class Session {
                 abandon(tokens)
                 throw error
             }
-        case .someoneElses(let userID, let addresses):
-            hold(SignIn(tokens: tokens, userID: userID), for: .someoneElses(addresses: addresses))
-        case .unreadable(let userID):
-            hold(SignIn(tokens: tokens, userID: userID), for: .unreadable)
+        case .someoneElses(let signedIn, let addresses):
+            hold(
+                SignIn(tokens: tokens, signedIn: signedIn), for: .someoneElses(addresses: addresses))
+        case .unreadable(let signedIn):
+            hold(SignIn(tokens: tokens, signedIn: signedIn), for: .unreadable)
         }
     }
 
@@ -242,7 +244,7 @@ public final class Session {
         let opened: (Engine, AsyncStream<EngineEvent>)
         do {
             opened = try openEngine(
-                config(for: signIn.userID), signIn.tokens, saveTokens, report)
+                config(for: signIn.signedIn), signIn.tokens, saveTokens, report)
         } catch EngineError.StoreTooNew {
             abandon(signIn.tokens)
             needUpdate()
@@ -300,13 +302,13 @@ public final class Session {
         try newAuth(settings.serverURL, settings.app)
     }
 
-    /// `userID` is who has just signed in, or `nil` at launch.
-    private func config(for userID: Uuid?) -> EngineConfig {
+    /// `signedIn` is who has just signed in, or `nil` at launch.
+    private func config(for signedIn: SignedIn?) -> EngineConfig {
         EngineConfig(
             dataDir: settings.dataDirectory.path,
             serverUrl: settings.serverURL,
             app: settings.app,
-            userId: userID
+            signedIn: signedIn
         )
     }
 
