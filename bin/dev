@@ -91,7 +91,8 @@ sql() { # query
 
 # How the Message with this subject was filed once it has arrived: its
 # Labels' roles, then who it was delivered to, such as
-# "inbox hello@smoke.posthouse.test". Waits up to 10 seconds.
+# "inbox hello@smoke.posthouse.test", in each Mailbox it arrived in. One that
+# was sent from a Mailbox here didn't arrive in it. Waits up to 10 seconds.
 filed() { # subject
   local found="" tries=0
   until [ -n "$found" ] || [ $tries -ge 20 ]; do
@@ -99,7 +100,7 @@ filed() { # subject
                  FROM messages m
                  JOIN message_labels ml ON ml.mailbox_id = m.mailbox_id AND ml.message_id = m.id
                  JOIN labels l ON l.mailbox_id = ml.mailbox_id AND l.id = ml.label_id
-                 WHERE m.subject = '$1' GROUP BY m.mailbox_id, m.id" || true)
+                 WHERE m.subject = '$1' AND l.role <> 'sent' GROUP BY m.mailbox_id, m.id" || true)
     [ -n "$found" ] || { tries=$((tries + 1)); sleep 0.5; }
   done
   echo "$found"
@@ -153,17 +154,19 @@ answers() { # host, port
 }
 
 # The Domains smoke sends to, one Verified, with the Address hello@ and its
-# Required addresses, and one Unverified, with hello@, and the one it sends
-# from, Sending-ready, with hello@ and marker-from@. Each Mailbox has its
-# system Labels. Made once and kept; Labels are added to a Mailbox made before
-# they were, and the one it sends from is made Sending-ready again each time.
+# Required addresses, one Unverified, with hello@, the one it sends from,
+# Sending-ready, with hello@ and marker-from@, and one Receiving, with hello@
+# and later@. Each Mailbox has its system Labels. Made once and kept; Labels are
+# added to a Mailbox made before they were, and the last two are put back at
+# their stages each time.
 smoke_domains() {
   "${compose[@]}" exec -T postgres psql -q -v ON_ERROR_STOP=1 -U posthouse -d posthouse_dev >/dev/null <<'SQL'
 BEGIN;
 SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
 WITH wanted (name, stage) AS (
   VALUES ('smoke.posthouse.test', 'verified'), ('smoke-unverified.posthouse.test', 'unverified'),
-         ('smoke-sending.posthouse.test', 'sending_ready')
+         ('smoke-sending.posthouse.test', 'sending_ready'),
+         ('smoke-receiving.posthouse.test', 'receiving')
 ), w AS (
   INSERT INTO workspaces (name)
   SELECT name FROM wanted WHERE NOT EXISTS (SELECT 1 FROM domains d WHERE d.name = wanted.name)
@@ -182,7 +185,7 @@ WITH bare AS (
   FROM addresses a JOIN domains d ON d.id = a.domain_id
   WHERE a.mailbox_id = m.id
     AND d.name IN ('smoke.posthouse.test', 'smoke-unverified.posthouse.test',
-                   'smoke-sending.posthouse.test')
+                   'smoke-sending.posthouse.test', 'smoke-receiving.posthouse.test')
     AND NOT EXISTS (SELECT 1 FROM labels l WHERE l.mailbox_id = m.id)
   RETURNING m.id, m.version
 )
@@ -190,18 +193,22 @@ INSERT INTO labels (mailbox_id, version, name, role)
 SELECT bare.id, bare.version, l.name, l.role FROM bare
 CROSS JOIN (VALUES ('Inbox', 'inbox'), ('Sent', 'sent'), ('Drafts', 'drafts'),
                    ('Junk', 'junk'), ('Trash', 'trash')) AS l(name, role);
--- The Address smoke sends from, whose name is looked for in the logs.
+-- The Address smoke sends from, whose name is looked for in the logs, and one
+-- whose name the stand-in asks to try later.
 INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part)
-SELECT a.workspace_id, a.domain_id, a.mailbox_id, 'marker-from'
+SELECT a.workspace_id, a.domain_id, a.mailbox_id, extra.local_part
 FROM addresses a JOIN domains d ON d.id = a.domain_id
-WHERE d.name = 'smoke-sending.posthouse.test' AND a.is_primary
+JOIN (VALUES ('smoke-sending.posthouse.test', 'marker-from'),
+             ('smoke-receiving.posthouse.test', 'later')) AS extra(name, local_part) USING (name)
+WHERE a.is_primary
 ON CONFLICT DO NOTHING;
--- The local DNS has no records for it, so after three background Checks the
--- server drops it to Verified. The count goes too, or the next Check could.
+-- The local DNS has no records for them, so after three background Checks the
+-- server drops them to Verified. The count goes too, or the next Check could.
 UPDATE domains
-SET stage = 'sending_ready', stage_changed_at = now(), failures_in_a_row = 0,
-    dropped_from = NULL, dropped_at = NULL
-WHERE name = 'smoke-sending.posthouse.test' AND stage <> 'unverified';
+SET stage = CASE name WHEN 'smoke-sending.posthouse.test' THEN 'sending_ready' ELSE 'receiving' END,
+    stage_changed_at = now(), failures_in_a_row = 0, dropped_from = NULL, dropped_at = NULL
+WHERE name IN ('smoke-sending.posthouse.test', 'smoke-receiving.posthouse.test')
+  AND stage <> 'unverified';
 -- Its keys to sign with, as a Check that verified it would have queued.
 INSERT INTO jobs (kind, payload, key)
 SELECT 'dkim-publish', jsonb_build_object('domain_id', d.id), 'dkim-publish:' || d.id
@@ -237,7 +244,7 @@ start_server() {
   env "${server_env[@]}" "$server_bin" migrate >/dev/null
   smoke_domains
   # Its log is read, so it has no colour codes, whatever the terminal shows.
-  env "${server_env[@]}" NO_COLOR=1 POSTHOUSE_LISTEN=127.0.0.1:8090 "$server_bin" serve >"$tmp/server.log" 2>&1 &
+  env "${server_env[@]}" NO_COLOR=1 POSTHOUSE_LISTEN=127.0.0.1:8090 "$server_bin" serve >>"$tmp/server.log" 2>&1 &
   server_pid=$!
   local tries=0
   until answers "$host" "$socketmap_port" && answers "$host" "$lmtp_port"; do
@@ -443,6 +450,72 @@ smoke_sending() {
   pass "No log of theirs, or the server's, holds an address, a subject or content"
 }
 
+# Waits for the outbound Postfix to log a line about a message, by its queue ID,
+# that matches this. Up to 40 seconds: it tries several times to ask a server
+# that doesn't answer.
+await_outbound() { # queue ID, pattern
+  local tries=0
+  until "${compose[@]}" logs --no-log-prefix outbound > "$tmp/outbound.log" 2>&1 \
+    && grep -q ": $1: .*$2" "$tmp/outbound.log"; do
+    [ $tries -lt 80 ] || return 1
+    tries=$((tries + 1)); sleep 0.5
+  done
+}
+
+# Has the outbound Postfix try a message now, by its queue ID. It keeps its last
+# answer about where one goes for 30 seconds, unless it reads its settings again.
+try_now() { # queue ID
+  "${compose[@]}" exec -T outbound postfix reload >/dev/null 2>&1
+  "${compose[@]}" exec -T outbound postqueue -i "$1"
+}
+
+# Sends to Domains Posthouse knows, at each stage (docs/sending-mail.md): one
+# that is Receiving gets its mail here, and any other at its MX. Needs smoke's
+# server and a Workspace that may send, and starts the server again.
+smoke_routing() {
+  local receiving=smoke-receiving.posthouse.test from=hello@smoke-sending.posthouse.test
+  local subject said id queue_id="" tries=0
+
+  # Verified, with the Address hello@, and with no Address nobody@.
+  subject="routed $(uuidgen)"
+  printf '%s\n' "From: $from" "To: hello+news@$receiving" "Cc: hello@smoke.posthouse.test" \
+    "Bcc: nobody@smoke.posthouse.test" "Subject: $subject" "" "Hello" > "$tmp/routed.eml"
+  said=$(operator send-file "$from" "$tmp/routed.eml") || fail "Couldn't send to our own Domains: $said"
+  expect_filed "$subject" "inbox hello+news@$receiving" \
+    "Mail to a Receiving Domain's Address arrives in its Mailbox, and to no other"
+  await_arrived "$subject" 2 || fail "Mail to a Verified Domain didn't go to its MX"
+  [ "$(sed -n 's/^X-Original-To: //p' "$tmp"/arrived-{1,2} | sort | tr '\n' ' ')" \
+    = "hello@smoke.posthouse.test nobody@smoke.posthouse.test " ] \
+    && pass "Mail to a Verified Domain goes to its MX, whether or not we have the Address" \
+    || fail "Mail to our own Domains went to the wrong place"
+  grep -q "without Rspamd's verdict" "$tmp/server.log" \
+    && fail "Mail to a Receiving Domain arrived without Rspamd's verdict" || pass "Rspamd scanned what came back in"
+
+  # Its Domain changes stage while it waits in Postfix's queue, and for a time
+  # the server can't be asked.
+  sql "BEGIN; SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
+       UPDATE domains SET stage = 'sending_ready' WHERE name = '$receiving'; COMMIT" >/dev/null
+  subject="moved $(uuidgen)"
+  printf '%s\n' "From: $from" "To: later@$receiving" "Subject: $subject" "" "Hello" > "$tmp/moved.eml"
+  said=$(operator send-file "$from" "$tmp/moved.eml") || fail "Couldn't send to a Sending-ready Domain: $said"
+  id=$(delivery_id "$said")
+  until queue_id=$(queue_id "$id") && [ -n "$queue_id" ]; do
+    [ $tries -lt 20 ] || fail "A message to a Sending-ready Domain wasn't handed over"
+    tries=$((tries + 1)); sleep 0.5
+  done
+  await_outbound "$queue_id" "relay=mail.provider.test.*status=deferred (host .* said: 450 4.2.0" \
+    && pass "Mail to a Sending-ready Domain goes to its MX" || fail "Mail to a Sending-ready Domain didn't go to its MX"
+  stop_server
+  try_now "$queue_id"
+  await_outbound "$queue_id" "relay=none.*status=deferred (.*address resolver failure" \
+    && pass "While the server can't say what stage a Domain is at, its mail waits" \
+    || fail "Mail didn't wait while the server couldn't be asked"
+  # Which makes it Receiving again.
+  start_server
+  try_now "$queue_id"
+  expect_filed "$subject" "inbox later@$receiving" "It goes where its Domain's mail does by then"
+}
+
 smoke() {
   tmp=$(mktemp -d)
   trap 'stop_server; rm -rf "$tmp"' EXIT
@@ -508,6 +581,7 @@ smoke() {
     && fail "The GTUBE spam test message was accepted" || pass "Rspamd refuses the GTUBE spam test message"
 
   smoke_sending
+  smoke_routing
 
   stop_server
   expect_rcpt hello@smoke.posthouse.test "$tmp/ok.eml" 4 \

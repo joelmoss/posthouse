@@ -18,6 +18,9 @@ The code is
 `crates/server/src/socketmap.rs`, and Postfix's side is in
 `edge/postfix/main.cf`.
 
+The outbound Postfix asks the server a question of its own, about where mail to
+each recipient goes ([Mail to our own Domains](sending-mail.md#mail-to-our-own-domains)).
+
 **The rules.**
 
 - Mail is taken for Domains that are Verified or later. An Unverified

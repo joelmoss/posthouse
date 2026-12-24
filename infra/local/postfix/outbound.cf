@@ -10,3 +10,7 @@ smtp_helo_name = mx.posthouse.test
 # (infra/local/compose.yml), and nothing else may.
 inet_interfaces = all
 mynetworks = 10.213.25.10/32
+
+# It asks the server which Domains are Receiving through the gate too. Its DNS
+# doesn't know the gate's name.
+posthouse_socketmap = inet:10.213.25.10:7025

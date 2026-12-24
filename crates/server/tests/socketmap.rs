@@ -201,6 +201,47 @@ async fn keys_that_arent_addresses_are_never_found(db: PgPool) {
     assert_eq!(postfix.ask("unknown joel@example.com").await, "NOTFOUND ");
 }
 
+/// The outbound Postfix asks this of each recipient, to know whether mail to
+/// them comes back to us or goes to their MX.
+#[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
+async fn only_a_receiving_domains_mail_comes_back_to_us(db: PgPool) {
+    domain_with_address(&db, "joel@receiving.example", "receiving").await;
+    for stage in ["unverified", "verified", "sending_ready"] {
+        let address = format!("joel@{}.example", stage.replace('_', "-"));
+        domain_with_address(&db, &address, stage).await;
+    }
+    let mut postfix = Postfix::connect(db).await;
+
+    // Whatever is before the @, an Address or not: the inbound Postfix says
+    // whether there is one.
+    for local_part in ["joel", "Joel+news", "nobody", "+news", "\"a@b\""] {
+        assert_eq!(
+            postfix
+                .ask(&format!("receiving {local_part}@Receiving.example"))
+                .await,
+            "OK receiving.example",
+            "{local_part}"
+        );
+    }
+    for key in [
+        "joel@unverified.example",
+        "joel@verified.example",
+        "joel@sending-ready.example",
+        "joel@unknown.example",
+        "joel@mail.receiving.example",
+        // Postfix asks these too, for a recipient it had no answer for.
+        ".receiving.example",
+        "receiving.example",
+        "*",
+    ] {
+        assert_eq!(
+            postfix.ask(&format!("receiving {key}")).await,
+            "NOTFOUND ",
+            "{key}"
+        );
+    }
+}
+
 /// A refusal would bounce real mail, so when the database can't answer,
 /// Postfix is told to try again later.
 #[sqlx::test(migrator = "posthouse_server::db::MIGRATOR")]
@@ -213,6 +254,7 @@ async fn a_lookup_that_fails_asks_postfix_to_try_again_later(db: PgPool) {
         "domain example.com",
         "mailbox ann@example.com",
         "recipient ann@example.com",
+        "receiving ann@example.com",
     ] {
         assert!(postfix.ask(request).await.starts_with("TEMP "), "{request}");
     }

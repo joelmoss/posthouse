@@ -1,5 +1,7 @@
-//! The recipient check: Postfix asks, through its socketmap table, whether
-//! each recipient's Domain and Address exist (docs/receiving-mail.md).
+//! What the two Postfix instances ask about recipients, through their
+//! socketmap tables. The inbound one asks whether each recipient's Domain and
+//! Address exist (docs/receiving-mail.md), and the outbound one whether each
+//! one's mail comes back to us (docs/sending-mail.md).
 //!
 //! A request is a netstring holding a map name and a key, such as
 //! `11:domain a.b,`, and the reply is a netstring holding a status and its
@@ -127,6 +129,7 @@ async fn lookup(db: &PgPool, request: &str) -> Reply {
             "domain" => domain(db, &key).await,
             "mailbox" => mailbox(db, &key).await,
             "recipient" => recipient(db, &key).await,
+            "receiving" => receiving(db, &key).await,
             _ => Ok(Reply::NotFound),
         }
     };
@@ -210,5 +213,26 @@ async fn recipient(db: &PgPool, key: &str) -> sqlx::Result<Reply> {
     Ok(match known(db, &recipient).await? {
         Known::NoSuchAddress => Reply::Found("550 5.1.1 No such address".to_owned()),
         Known::Address | Known::NotTaken => Reply::NotFound,
+    })
+}
+
+/// The outbound Postfix's question: whether this recipient's Domain is
+/// Receiving, so its mail comes to us. Only the Domain counts, since at any
+/// other the Address of the same name here gets no mail yet.
+async fn receiving(db: &PgPool, key: &str) -> sqlx::Result<Reply> {
+    // Postfix goes on to ask of the domain alone, and the names above it.
+    let Some((_, domain)) = key.rsplit_once('@') else {
+        return Ok(Reply::NotFound);
+    };
+    let receiving = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM domains WHERE name = $1 AND stage = 'receiving') AS "receiving!""#,
+        domain
+    )
+    .fetch_one(db)
+    .await?;
+    Ok(if receiving {
+        Reply::Found(domain.to_owned())
+    } else {
+        Reply::NotFound
     })
 }

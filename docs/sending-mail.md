@@ -8,8 +8,6 @@ Postfix sends it on. It ends with how to try it locally.
 This is the first path through sending. It isn't on production yet, and some
 of it is still to come:
 
-- Mail to our own Receiving Domains follows their MX, like any other
-  ([#126](https://github.com/joelmoss/posthouse/issues/126)).
 - Sending isn't turned off after a restore
   ([#128](https://github.com/joelmoss/posthouse/issues/128)).
 
@@ -260,8 +258,9 @@ anyone. This one takes mail for anyone, but only from the server:
 
 - It listens on loopback, on port 2526, and turns away any other client as it
   connects. The `sendmail` command can't queue mail in it either.
-- It sends each recipient's mail to their Domain's MX, over IPv4 only, and uses
-  TLS whenever the other server offers it.
+- It sends each recipient's mail to their Domain's MX, unless that Domain is
+  [Receiving](#mail-to-our-own-domains). It sends over IPv4 only, and uses TLS
+  whenever the other server offers it.
 - **It has two names.** `myhostname` is its own, and differs from the inbound
   one's. `smtp_helo_name` is the name it greets other servers with, which must
   match the sending IP's reverse DNS. Postfix refuses a server that greets it
@@ -274,6 +273,37 @@ had, so a sender can't write another Delivery's ID.
 
 Once it has a message, it tries for as long as its queue allows, which is 5
 days.
+
+### Mail to our own Domains
+
+A Domain can be here, with its Addresses, before its mail is. Until it is
+Receiving, its mail still goes to its old provider.
+
+| The recipient's Domain | Where the mail goes |
+| --- | --- |
+| Receiving | Our own port 25. The inbound Postfix takes it as it does anyone's: Rspamd scans it, and an Address that doesn't exist is refused. |
+| Unverified, Verified or Sending-ready | Its MX, whether or not we have the Address. |
+| Not ours | Its MX. |
+
+The outbound Postfix asks the server which it is, through a socketmap as the
+inbound one does ([Who mail is taken for](receiving-mail.md#who-mail-is-taken-for)),
+but with a lookup of its own, `receiving`. The inbound one's lookups won't do:
+they take mail for any Verified Domain. The server says only whether the Domain
+is Receiving. Where such mail goes is Postfix's own setting
+(`edge/postfix-outbound/main.cf`).
+
+- **When the server can't say, the mail waits.** Postfix defers it, and tries
+  again as it does any other, for up to 5 days. It never guesses. Its log says
+  `status=deferred (address resolver failure)`. Postfix also asks about each
+  recipient as the server names them, and a failure then leaves the Delivery
+  waiting.
+- **It asks each time it tries,** so mail that waits in its queue while its
+  Domain changes stage goes where that Domain's mail goes by then. It keeps an
+  answer for at most 30 seconds.
+- **Mail can't go round in a loop.** The inbound Postfix gives what it takes to
+  the server, or refuses it. It never gives it to the outbound one.
+- **It finds the inbound one by name,** the one they share, and so comes to it
+  from our public address. Rspamd checks no SPF or DKIM for mail from loopback.
 
 ### Its log
 
@@ -306,7 +336,8 @@ The local stack has two more parts for this:
 - `outbound`, the outbound Postfix, on `127.0.0.1:2526`.
 - `stand-in`, which plays another provider's mail server. It takes mail for any
   recipient at any domain and files a copy for each, but refuses one whose name
-  starts with `refused`.
+  starts with `refused`, and asks for one that starts with `later` to be tried
+  again later.
 
 With the stack up (`bin/dev up`) and the server running (`bin/dev serve`), you
 need a Domain that is Sending-ready. `bin/dev sender` makes one,
@@ -358,9 +389,10 @@ reach another machine. Two things see to it (`infra/local/compose.yml`):
   network, which Docker makes `internal`: nothing on it has a route to any other
   machine. The `gate` (`infra/local/gate/haproxy.cfg`) is the one way between it
   and the Mac, and passes on four connections only: mail to each Postfix, and
-  the inbound one's lookups and deliveries to the server. The outbound Postfix
+  their lookups and the inbound one's deliveries to the server. The outbound Postfix
   takes mail only from the gate's address.
 - **Every domain's MX is the stand-in.** The outbound Postfix asks only the
-  stack's own DNS, which gives that answer for any name.
+  stack's own DNS, which gives that answer for any name. Mail to a Domain that
+  is Receiving goes to the stack's inbound Postfix instead.
 
 `bin/dev smoke` checks the first before it sends any mail.

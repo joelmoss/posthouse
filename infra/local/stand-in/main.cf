@@ -1,6 +1,6 @@
 # The stand-in for another provider's mail server (docs/sending-mail.md). It
 # takes mail for any recipient at any domain, but one whose name starts with
-# "refused", and files a copy for each in /var/mail/arrived, which
+# "refused" or, for now, "later", and files a copy for each in /var/mail/arrived, which
 # bin/dev arrived shows. Its headers say how the message came: Return-Path is
 # the sender on the envelope, X-Original-To the recipient, and Received the
 # server's greeting and whether it used TLS.
@@ -16,9 +16,9 @@ local_recipient_maps =
 mynetworks = 127.0.0.0/8
 smtpd_relay_restrictions = reject_unauth_destination
 # It refuses one kind of recipient, as a server does an address it doesn't
-# have, and says the address back in its reply.
+# have, and says the address back in its reply. Another it asks to try later.
 smtpd_recipient_restrictions =
-    check_recipient_access regexp:{ {/^refused/ 550 5.1.1 No such mailbox} }
+    check_recipient_access regexp:{ {/^refused/ 550 5.1.1 No such mailbox}, {/^later/ 450 4.2.0 Try later} }
 virtual_mailbox_domains = static:any
 virtual_mailbox_maps = static:arrived/
 virtual_mailbox_base = /var/mail

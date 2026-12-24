@@ -40,7 +40,9 @@ services:
     volumes:
       - ../../edge/postfix:/edge/postfix:ro
       - ./postfix/local.cf:/local/local.cf:ro
-    networks: [mail]
+    networks:
+      # The outbound Postfix's DNS gives this address for mx.posthouse.test.
+      mail: { ipv4_address: 10.213.25.26 }
     healthcheck: &postfix-health
       test: ["CMD-SHELL", "kill -0 \"$$(cat /var/spool/postfix/pid/master.pid)\""]
       interval: 30s

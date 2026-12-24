@@ -51,6 +51,13 @@ class Kept(unittest.TestCase):
             "smtp[324]: 4jtsmw4D7PzBYjv: to=<[address]>, relay=none, delay=30, "
             "delays=0/0/30/0, dsn=4.4.1, status=deferred (connect to " + MX + ": Connection timed out)",
         )
+        # The server couldn't say whether the Domain is Receiving.
+        self.check(
+            "error[356]: 4jtsmw4D7PzBYjv: to=<ann@example.org>, relay=none, delay=16, "
+            "delays=0.6/15/0/0, dsn=4.3.0, status=deferred (address resolver failure)",
+            "error[356]: 4jtsmw4D7PzBYjv: to=<[address]>, relay=none, delay=16, "
+            "delays=0.6/15/0/0, dsn=4.3.0, status=deferred (address resolver failure)",
+        )
 
     def test_the_rest_of_a_messages_way(self):
         for line in [
