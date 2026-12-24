@@ -363,8 +363,8 @@ impl Ingest {
 }
 
 /// Adds a message the Mailbox doesn't have yet: its Message, in this Thread or
-/// the one it joins by [`thread`], under its Label, at the write's version. The raw message is in object
-/// storage already.
+/// the one it joins by [`thread`], under its Label, at the write's version. The
+/// raw message is in object storage already.
 pub(crate) async fn file(
     write: &mut MailboxWrite,
     parsed: &ParsedMessage,
