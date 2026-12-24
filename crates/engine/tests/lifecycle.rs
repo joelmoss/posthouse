@@ -1126,6 +1126,66 @@ async fn a_revoke_heard_as_the_loop_ends_the_sign_in_keeps_the_store_the_loop_ke
     assert_eq!(kept_subjects(&h.data_dir(), view), ["Raw"]);
 }
 
+/// A Device told to sign in again as the person signs out: the loop has ended, and waits for the
+/// live connection to close.
+async fn told_to_sign_in_again_while_signing_out() -> Harness {
+    let server = FakeServer::new();
+    server.accept_live();
+    server.add_mailbox();
+    let h = harness(server);
+    h.engine.start();
+    h.recorder.idle(1).await;
+    h.server.delay_live_close(Duration::from_secs(1));
+    h.server.restore_without_tokens();
+    h.engine.sync_now();
+    settle().await;
+    assert_eq!(h.server.live_closes(), 1);
+    assert!(h.recorder.signed_out().is_empty());
+    h
+}
+
+/// The sign-out failed, so nothing the person asked for happened, but the sign-in is over all the
+/// same.
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_that_gets_no_answer_still_ends_a_sign_in_the_server_ended() {
+    let h = told_to_sign_in_again_while_signing_out().await;
+    h.server.fail_next(to("/auth/sign-out"), no_route());
+
+    let answer = h.engine.sign_out().await;
+
+    assert_eq!(answer, Err(EngineError::SignedOut));
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignInAgain]);
+    assert_eq!(h.engine.store().err(), Some(EngineError::SignedOut));
+    assert!(h.data_dir().join("store.sqlite").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_given_up_still_ends_a_sign_in_the_server_ended() {
+    let h = told_to_sign_in_again_while_signing_out().await;
+    // Given up once the loop has said why it ended, before the request.
+    {
+        let mut signing_out = std::pin::pin!(h.engine.sign_out());
+        assert!(futures::poll!(&mut signing_out).is_pending());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    settle().await;
+
+    assert!(h.server.requests_to("/auth/sign-out").is_empty());
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignInAgain]);
+    assert!(h.data_dir().join("store.sqlite").exists());
+}
+
+/// Answered, it does what the person asked, whatever the server said first.
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_answered_deletes_the_store_the_server_would_have_kept() {
+    let h = told_to_sign_in_again_while_signing_out().await;
+
+    assert_eq!(h.engine.sign_out().await, Ok(()));
+
+    assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignedOut]);
+    assert!(!h.data_dir().exists());
+}
+
 /// A read that fails for a moment says nothing of whose the store is.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]

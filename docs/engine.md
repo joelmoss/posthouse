@@ -380,7 +380,9 @@ and calls `signed_out`. The app deletes the tokens.
   sign-in may open a new engine there. `start()` does
   nothing, and `sign_out()` fails with `SignedOut`.
 - If the person has already asked to sign out, a `sign-in-again` still deletes
-  the data directory.
+  the data directory, unless the sign-out gets no answer. Then the
+  `sign-in-again` takes effect after all: the data is kept, `signed_out` says
+  `SignInAgain`, and `sign_out()` fails with `SignedOut`.
 - Sign-out deletes the store's files even while the app holds a store
   handle, so the app must drop its handles on `signed_out`.
 

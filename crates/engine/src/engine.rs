@@ -305,6 +305,7 @@ impl Engine {
             signed_out: AtomicBool::new(false),
             cleanup: Mutex::new(None),
             signing_out: AtomicBool::new(false),
+            told_signing_out: Mutex::new(None),
             finishing: Mutex::new(()),
             run: Mutex::new(None),
         });
@@ -381,7 +382,9 @@ impl Engine {
     /// Stops the loop, signs the Device out on the server, then deletes the
     /// data directory and calls `signed_out`. With no answer, or a busy
     /// server, it fails with `Offline`, keeps everything and starts the loop
-    /// again, so the person can try again. Any other answer signs out here.
+    /// again, so the person can try again. If the server ended the sign-in
+    /// meanwhile, that takes effect instead, and it fails with `SignedOut`.
+    /// Any other answer signs out here.
     /// If the data directory won't delete, it fails and keeps the cleanup
     /// for the next call.
     pub async fn sign_out(&self) -> Result<(), EngineError> {
@@ -411,9 +414,16 @@ impl Engine {
         // The request and what follows it run as one task, so a caller that
         // stops waiting can't leave the server signed out and the data kept.
         let task = async move {
-            let core = &signing_out.core;
+            let core = Arc::clone(&signing_out.core);
             match core.session.sign_out().await {
-                Err(Failure::Offline(_) | Failure::Busy { .. }) => Err(EngineError::Offline),
+                Err(Failure::Offline(_) | Failure::Busy { .. }) => {
+                    // Acts on what the server said meanwhile, if it did.
+                    drop(signing_out);
+                    if core.signed_out.load(Ordering::SeqCst) {
+                        return Err(EngineError::SignedOut);
+                    }
+                    Err(EngineError::Offline)
+                }
                 // Any answer: the Device is signed out, or never will be by
                 // this app.
                 answer => {
@@ -497,9 +507,9 @@ impl Drop for Engine {
     }
 }
 
-/// A `sign_out()` on its way. When it ends, the loop starts again if it was
-/// running; once signed out here, or once the `Engine` is dropped, it
-/// doesn't.
+/// A `sign_out()` on its way. When it ends without signing out, a reason the server gave meanwhile
+/// ends the sign-in after all. With none, the loop starts again if it was running; once signed out
+/// here, or once the `Engine` is dropped, it doesn't.
 struct SigningOut {
     core: Arc<Core>,
     was_running: bool,
@@ -507,9 +517,21 @@ struct SigningOut {
 
 impl Drop for SigningOut {
     fn drop(&mut self) {
-        self.core.signing_out.store(false, Ordering::SeqCst);
-        if self.was_running {
-            self.core.start();
+        let core = &self.core;
+        let told = {
+            let mut told = lock(&core.told_signing_out);
+            core.signing_out.store(false, Ordering::SeqCst);
+            told.take()
+        };
+        match told {
+            Some(reason) if !core.signed_out_here() => {
+                // This is the app's thread if it gave the sign-out up early.
+                tracing::dispatcher::with_default(&core.dispatch, || {
+                    core.signed_out_by_server(reason);
+                });
+            }
+            _ if self.was_running => core.start(),
+            _ => {}
         }
     }
 }
@@ -628,6 +650,9 @@ struct Core {
     cleanup: Mutex<Option<SignedOutReason>>,
     /// A `sign_out()` is on its way.
     signing_out: AtomicBool,
+    /// Why the server ended the sign-in while a `sign_out()` was on its way, for when that fails.
+    /// `signing_out` is cleared with this held, so no reason falls between the two.
+    told_signing_out: Mutex<Option<SignedOutReason>>,
     /// Held while `finish_sign_out` runs, which the loop and a download
     /// may both call.
     finishing: Mutex<()>,
@@ -1013,11 +1038,19 @@ impl Core {
     /// directory won't delete, the status says `Failing`, and `sign_out()`
     /// tries again.
     fn signed_out_by_server(&self, reason: SignedOutReason) {
-        // During `sign_out()`, the refusal is the sign-out's own.
-        let signing_out = self.signing_out.load(Ordering::SeqCst);
+        let signing_out = {
+            let mut told = lock(&self.told_signing_out);
+            let signing_out = self.signing_out.load(Ordering::SeqCst);
+            if signing_out && reason == SignedOutReason::SignInAgain {
+                // The person asked for the store to go, which `sign_out()` sees to. If it fails, it
+                // acts on this.
+                *told = Some(reason);
+                return;
+            }
+            signing_out
+        };
         let reason = match reason {
-            // The person asked for the store to go: `sign_out()` sees to it.
-            SignedOutReason::SignInAgain if signing_out => return,
+            // During `sign_out()`, the refusal is the sign-out's own.
             _ if signing_out => SignedOutReason::SignedOut,
             reason => {
                 tracing::warn!(?reason, "the server ended the sign-in; signing out");
