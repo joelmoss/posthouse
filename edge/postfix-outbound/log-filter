@@ -20,6 +20,7 @@
 use strict;
 use warnings;
 use Errno qw(EINTR);
+use Socket;
 
 my $ID   = qr/[0-9A-Za-z]{6,20}/;
 my $HOST = qr/[A-Za-z0-9._-]+\[[0-9A-Fa-f.:]+\](?::\d+)?/;
@@ -114,6 +115,18 @@ sub filtered {
     return $start . said($text);
 }
 
+# Where systemd, if it runs this, waits to hear that Postfix is up. Taken out of
+# the environment, since Postfix has no use for it.
+my $systemd = delete $ENV{NOTIFY_SOCKET};
+
+# Tells systemd, once.
+sub ready {
+    my $path = $systemd =~ s/^@/\0/r;
+    $systemd = undef;
+    socket my $socket, AF_UNIX, SOCK_DGRAM, 0 or die "couldn't make a socket: $!\n";
+    send $socket, 'READY=1', 0, pack_sockaddr_un($path) or die "couldn't tell systemd: $!\n";
+}
+
 # Reads lines from $in until it ends, writing each once it is filtered.
 sub pass_on {
     my ($in) = @_;
@@ -132,6 +145,7 @@ sub pass_on {
         # No line of Postfix's is this long.
         ($held, $skipping) = ('', 1) if length $held > 1_000_000;
         $out .= "[a line was removed]\n" if !$read && ($skipping || length $held);
+        my $up = $systemd && $out =~ m{postfix/master\[\d+\]: daemon started };
         while (length $out) {
             my $wrote = syswrite STDOUT, $out;
             if (!defined $wrote) {
@@ -140,6 +154,7 @@ sub pass_on {
             }
             substr $out, 0, $wrote, '';
         }
+        ready() if $up;
         return if !$read;
     }
 }

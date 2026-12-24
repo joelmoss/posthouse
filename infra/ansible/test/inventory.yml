@@ -16,6 +16,8 @@ posthouse:
     posthouse_secrets_project: test-project
     posthouse_service_user: posthouse
     posthouse_server_binary: /usr/local/lib/posthouse/posthouse-server
+    posthouse_outbound_service: posthouse-postfix-outbound.service
+    posthouse_outbound_config: /etc/postfix-outbound
     database_backup: true
     # A folder in the container, for a bucket.
     database_backup_repo_type: posix

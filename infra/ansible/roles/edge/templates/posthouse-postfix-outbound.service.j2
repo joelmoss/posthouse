@@ -10,12 +10,17 @@ StartLimitIntervalSec=1min
 StartLimitBurst=5
 
 [Service]
+# The filter tells systemd once Postfix is up, so a reload never finds it still
+# starting, and a start that fails is known to have.
+Type=notify
 Environment=MAIL_CONFIG={{ edge_outbound_config }}
 # The filter is the main process, and all Postfix writes goes down its pipe. If
 # it dies, systemd kills Postfix too: nothing runs with its log unfiltered.
+# Debian leaves this file when someone tries `postfix start` by hand. It would have
+# the next start run Postfix in the background, away from the filter.
+ExecStartPre=rm -f {{ edge_outbound_queue }}/debian-systemd-start
 ExecStart={{ edge_outbound_log_filter }} postfix start-fg
-# What it prints is in the log too, so it needn't pass the filter by.
-ExecReload=/bin/sh -c 'postfix reload >/dev/null 2>&1'
+ExecReload=/bin/bash -o pipefail -c 'postfix reload 2>&1 | {{ edge_outbound_log_filter }}'
 SyslogIdentifier=postfix-outbound
 # Told to stop, the filter stops Postfix and passes on the rest of its log.
 KillMode=mixed

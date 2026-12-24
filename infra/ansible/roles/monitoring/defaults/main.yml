@@ -14,7 +14,7 @@ monitoring_clean_up_minutes_limit: 120
 # backup timer is added where backups are on.
 monitoring_units:
   - postfix.service
-  - posthouse-postfix-outbound.service
+  - "{{ posthouse_outbound_service }}"
   - rspamd.service
   - unbound.service
   - caddy.service
@@ -24,6 +24,9 @@ monitoring_units:
 
 # The backup and change-log limits apply only where backups are on.
 monitoring_backups: "{{ database_backup | default(false) }}"
+
+# Where the outbound Postfix's settings are, which say where its queue is.
+monitoring_outbound_config: "{{ posthouse_outbound_config }}"
 
 # Until the server's first deploy puts its build here, the script does
 # nothing.

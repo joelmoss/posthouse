@@ -7,6 +7,11 @@ posthouse_service_user: posthouse
 # beside it as posthouse-server.previous. The backend role's service runs it.
 posthouse_server_binary: /usr/local/lib/posthouse/posthouse-server
 
+# The outbound Postfix's service and settings folder. The edge role sets it up,
+# and the watch script reads its queue.
+posthouse_outbound_service: posthouse-postfix-outbound.service
+posthouse_outbound_config: /etc/postfix-outbound
+
 # The admin pages (docs/adr/0029): the Unix socket the server serves them on,
 # in a folder systemd makes for it, and the port Tailscale serves them on, on
 # the tailnet only. Not 443, where Caddy serves the website.
