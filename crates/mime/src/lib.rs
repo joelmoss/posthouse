@@ -35,6 +35,11 @@ pub struct ParsedMessage {
     /// Only a message on its way out has any: whoever sends it takes the
     /// header out first ([`strip_headers`]).
     pub bcc: Vec<Person>,
+    /// Which of its `To`, `Cc` and `Bcc` headers name somebody with no
+    /// address, such as `ann` in `To: ann, bob@example.org`. They are left
+    /// out of the lists above, which is all that can be done with a message
+    /// received, but one being sent would go to fewer people than it says.
+    pub without_address: Vec<&'static str>,
     pub reply_to: Vec<Person>,
     /// Its `Subject` header, decoded; `""` if missing.
     pub subject: String,
@@ -122,6 +127,14 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
         to: root.all_to().flat_map(people).collect(),
         cc: root.all_cc().flat_map(people).collect(),
         bcc: root.all_bcc().flat_map(people).collect(),
+        without_address: [
+            ("To", root.all_to().any(misses_an_address)),
+            ("Cc", root.all_cc().any(misses_an_address)),
+            ("Bcc", root.all_bcc().any(misses_an_address)),
+        ]
+        .into_iter()
+        .filter_map(|(header, misses)| misses.then_some(header))
+        .collect(),
         reply_to: root.reply_to().map(people).unwrap_or_default(),
         message_id: root.message_id().filter(|id| !id.is_empty()).map(bracketed),
         in_reply_to: message_ids(root.in_reply_to()),
@@ -327,7 +340,7 @@ fn utc_rfc3339(date: DateTime) -> Option<String> {
 fn people(list: mail_parser::AddressList<'_>) -> Vec<Person> {
     list.mailboxes()
         .filter_map(|mailbox| {
-            let address = mailbox.address().filter(|address| !address.is_empty())?;
+            let address = address(&mailbox)?;
             Some(Person {
                 name: mailbox
                     .name()
@@ -338,6 +351,15 @@ fn people(list: mail_parser::AddressList<'_>) -> Vec<Person> {
             })
         })
         .collect()
+}
+
+/// Whether anyone in the list has no address. An empty group has nobody.
+fn misses_an_address(list: mail_parser::AddressList<'_>) -> bool {
+    list.mailboxes().any(|mailbox| address(&mailbox).is_none())
+}
+
+fn address<'m>(mailbox: &mail_parser::Mailbox<'m>) -> Option<&'m str> {
+    mailbox.address().filter(|address| !address.is_empty())
 }
 
 fn message_ids(list: Option<mail_parser::TextList<'_>>) -> Vec<String> {

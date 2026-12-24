@@ -35,6 +35,10 @@ const LATE: Duration = Duration::from_secs(60 * 60);
 const SHORTEST_WAIT: Duration = Duration::from_secs(60);
 const LONGEST_WAIT: Duration = Duration::from_secs(30 * 60);
 
+/// The most recipients a message may have. Postfix takes no more in one
+/// transaction (its `smtpd_recipient_limit`), however often it is asked.
+pub const MAX_RECIPIENTS: usize = 1000;
+
 /// The header that starts every message sent, holding `<Delivery ID>:<which
 /// handover>`. Postfix logs it, and a bounce gives it back.
 pub const ID_HEADER: &str = "X-Posthouse-Delivery";
@@ -47,6 +51,11 @@ pub enum Refused {
     /// Its From header must name one Address, the one it is sent from.
     From,
     NoRecipients,
+    /// These headers, of its To, Cc and Bcc, name somebody with no address,
+    /// who wouldn't be sent it.
+    WithoutAddress(Vec<&'static str>),
+    /// It has this many recipients, more than [`MAX_RECIPIENTS`].
+    TooManyRecipients(usize),
     /// This many of its recipients have an address mail can't be sent to.
     BadRecipients(usize),
     /// The From Address delivers into no Mailbox.
@@ -66,6 +75,15 @@ impl fmt::Display for Refused {
                 "the message's From must name one person, at the Address it is sent from",
             ),
             Self::NoRecipients => f.write_str("the message names nobody in To, Cc or Bcc"),
+            Self::WithoutAddress(headers) => write!(
+                f,
+                "somebody has no address in the message's {}",
+                headers.join(" and ")
+            ),
+            Self::TooManyRecipients(count) => write!(
+                f,
+                "the message has {count} recipients, and may have at most {MAX_RECIPIENTS}"
+            ),
             Self::BadRecipients(count) => write!(
                 f,
                 "mail can't be sent to {count} of the addresses in To, Cc and Bcc"
@@ -182,8 +200,12 @@ pub async fn send(
     Ok(delivery_id)
 }
 
-/// Everyone in the message's To, Cc and Bcc, each once whatever its case.
+/// Everyone in the message's To, Cc and Bcc, each once whatever its case. It
+/// is refused if anyone there couldn't be sent it, rather than sent to the rest.
 fn recipients(parsed: &posthouse_mime::ParsedMessage) -> Result<Vec<String>, Refused> {
+    if !parsed.without_address.is_empty() {
+        return Err(Refused::WithoutAddress(parsed.without_address.clone()));
+    }
     let mut seen = HashSet::new();
     let recipients: Vec<String> = parsed
         .to
@@ -196,6 +218,7 @@ fn recipients(parsed: &posthouse_mime::ParsedMessage) -> Result<Vec<String>, Ref
     let bad = recipients.iter().filter(|a| !sendable(a)).count();
     match (recipients.len(), bad) {
         (0, _) => Err(Refused::NoRecipients),
+        (count, _) if count > MAX_RECIPIENTS => Err(Refused::TooManyRecipients(count)),
         (_, 0) => Ok(recipients),
         (_, bad) => Err(Refused::BadRecipients(bad)),
     }
