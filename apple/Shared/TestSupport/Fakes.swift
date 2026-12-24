@@ -47,7 +47,10 @@ public final class FakeAuth: Auth, @unchecked Sendable {
     public static let userID = UUID()
     /// What `keptStore` answers.
     public var kept: Result<KeptStore, EngineError> = .success(.usable(userId: userID))
-    public private(set) var signedOut: [TokenPair] = []
+    /// The session signs out off the main actor, while a test polls this from it.
+    public var signedOut: [TokenPair] { lock.withLock { _signedOut } }
+    private let lock = NSLock()
+    private var _signedOut: [TokenPair] = []
 
     public init() {
         super.init(noHandle: NoHandle())
@@ -62,7 +65,7 @@ public final class FakeAuth: Auth, @unchecked Sendable {
     }
 
     public override func signOut(tokens: TokenPair) async throws {
-        signedOut.append(tokens)
+        lock.withLock { _signedOut.append(tokens) }
     }
 }
 

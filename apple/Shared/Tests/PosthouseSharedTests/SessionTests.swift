@@ -176,6 +176,8 @@ import PosthouseTestSupport
     #expect(engines.opened == nil)
     #expect(try keychain.read() == nil)
     #expect(FileManager.default.fileExists(atPath: store.path))
+    // Signing out runs in a task of its own, so any is given time to run.
+    try await Task.sleep(for: .milliseconds(100))
     #expect(auth.signedOut.isEmpty)
 
     var storeWhenOpened = true
