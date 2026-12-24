@@ -34,6 +34,8 @@ import Testing
     engine.threadMessages[thread] = [older, newest]
     let reader = Reader(session: session)
     reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    // Requests run off the main actor, so two at once could come in either order.
+    await waitUntil { engine.bodyRequests.count == 1 }
 
     reader.toggle(older.id)
 
@@ -220,5 +222,89 @@ import Testing
     reader.open(mailboxID: engine.mailbox.id, threadID: UUID())
     reader.open(mailboxID: engine.mailbox.id, threadID: thread)
     reader.onScreen = [message.id]
+    await waitUntil { time.begun == 2 }
+}
+
+/// Its body is loading, or below the fold.
+@MainActor
+@Test func aMessageMarkedUnreadBeforeItsBodyShowsStaysUnread() async throws {
+    for readAsItOpens in [true, false] {
+        let (session, engine, events) = try aSignedInSession()
+        let thread = UUID()
+        let older = aMessage(threadID: thread, receivedAt: .now - 3600)
+        let newest = aMessage(threadID: thread, flags: readAsItOpens ? [.read] : [])
+        engine.threadMessages[thread] = [older, newest]
+        let time = ReadingTime()
+        let reader = Reader(session: session, readingTime: time.wait)
+        reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+        reader.toggle(older.id)
+        for flags in readAsItOpens ? [[]] : [[Flag.read], []] {
+            engine.threadMessages[thread]?[1].flags = flags
+            events.yield(.viewsChanged([]))
+            await waitUntil { reader.messages[1].flags == flags }
+        }
+
+        // A wait for the newest would begin, though cancelled, before the older's.
+        reader.onScreen = [newest.id]
+        reader.onScreen = [older.id]
+        await waitUntil { time.begun >= 1 }
+        time.end()
+        await waitUntil { !engine.flagChanges.isEmpty }
+        await session.actions.finish()
+
+        #expect(time.begun == 1)
+        #expect(engine.flagChanges == [.init([older.id], .read, true)])
+    }
+}
+
+@MainActor
+@Test func anAutomaticMarkThatFailsIsQuietAndTriedAgainOnceBackOnScreen() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let message = aMessage()
+    engine.threadMessages[message.threadId] = [message]
+    engine.failNextFlag = true
+    var failures = 0
+    session.actions.onFailure = { failures += 1 }
+    let time = ReadingTime()
+    let reader = Reader(session: session, readingTime: time.wait)
+    reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
+    reader.onScreen = [message.id]
+    await waitUntil { time.begun == 1 }
+    time.end()
+    await waitUntil { !engine.failNextFlag }
+    await session.actions.finish()
+    // The reader hears that it failed next.
+    for _ in 0..<10 { await Task.yield() }
+    #expect(failures == 0)
+    #expect(engine.flagChanges.isEmpty)
+
+    reader.onScreen = []
+    reader.onScreen = [message.id]
+    await waitUntil { time.begun == 2 }
+    time.end()
+
+    await waitUntil { !engine.flagChanges.isEmpty }
+    #expect(engine.flagChanges == [.init([message.id], .read, true)])
+}
+
+@MainActor
+@Test func readingStopsWhileSigningOutAndStartsAgainIfItFails() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let message = aMessage()
+    engine.threadMessages[message.threadId] = [message]
+    let time = ReadingTime()
+    let reader = Reader(session: session, readingTime: time.wait)
+    reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
+    reader.onScreen = [message.id]
+    await waitUntil { time.begun == 1 }
+    let asking = ReadingTime()
+    engine.onSignOut = { try? await asking.wait() }
+    engine.signOutError = .Offline
+
+    let signOut = Task { try await session.signOut(warnedOf: 0) }
+    await waitUntil { time.cancelled == 1 && asking.begun == 1 }
+    asking.end()
+    _ = try? await signOut.value
+
     await waitUntil { time.begun == 2 }
 }

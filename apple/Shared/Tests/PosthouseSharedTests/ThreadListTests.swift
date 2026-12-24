@@ -276,3 +276,34 @@ func withNoMailboxTheListGetsMailOnlyWhileItCan(status: SyncStatus, gettingMail:
 
     #expect(list.view == travelView)
 }
+
+/// Sync writes between the reload that found the selected Thread and the read of its row.
+@MainActor
+@Test func theSelectedRowIsNeverAnotherThreads() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    func row() -> Row {
+        Row(
+            threadId: UUID(), sortedAt: .now, receivedAt: .now, subject: "Hello", snippet: "",
+            people: [], messageCount: 1, unread: true, starred: false)
+    }
+    let selected = row()
+    engine.inboxRows = [selected]
+    let list = ThreadList(session: session)
+    list.select(index: 0)
+    #expect(list.selectedRow == selected)
+    var reloads = 0
+    list.onReload = {
+        reloads += 1
+        if reloads == 1 { engine.inboxRows = [row(), selected] }
+    }
+
+    events.yield(.viewsChanged([engine.inbox]))
+    await waitUntil { reloads == 1 }
+    #expect(list.selectedThreadID == selected.threadId)
+    #expect(list.selectedRow == nil)
+
+    // The change that moved it brings another reload.
+    events.yield(.viewsChanged([engine.inbox]))
+    await waitUntil { reloads == 2 }
+    #expect(list.selectedRow == selected)
+}

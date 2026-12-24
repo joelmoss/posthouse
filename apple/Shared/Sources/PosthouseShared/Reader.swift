@@ -47,10 +47,11 @@ public final class Reader {
     private let session: Session
     /// Waits for as long as a body must be on screen. Tests end it when they like.
     private let readingTime: @Sendable () async throws -> Void
-    /// The unread Messages on screen, each waiting to become Read.
+    /// The unread Messages on screen, each waiting to become Read, or whose wait is over. One that
+    /// couldn't be marked waits again once it has left the screen and come back.
     private var reading: [Uuid: Task<Void, Never>] = [:]
-    /// Messages that have been Read since they were opened. If one is unread now, someone marked
-    /// it so, and it stays that way.
+    /// Messages that have been Read since they were opened, on screen or not. If one is unread now,
+    /// someone marked it so, and it stays that way.
     private var beenRead: Set<Uuid> = []
     private var open: Set<Uuid> = []
     private var bodies: [Uuid: BodyState] = [:]
@@ -148,6 +149,7 @@ public final class Reader {
     private func openMessage(_ messageID: Uuid) {
         open.insert(messageID)
         beenRead.remove(messageID)
+        noteRead()
         if bodies[messageID] == nil || bodies[messageID] == .failed(.offline) {
             bodies[messageID] = .loading
             loadBody(messageID)
@@ -191,14 +193,18 @@ public final class Reader {
 
     // MARK: - Marking as Read
 
-    /// Starts the wait for each unread Message whose body has come on screen, and ends it for each
-    /// that has left, or has been Read.
-    private func watchReading() {
-        for message in messages where message.flags.contains(.read) && onScreen.contains(message.id)
-        {
+    /// Notes which open Messages are Read.
+    private func noteRead() {
+        for message in messages where message.flags.contains(.read) && open.contains(message.id) {
             beenRead.insert(message.id)
         }
-        let waiting = onScreen.subtracting(beenRead)
+    }
+
+    /// Starts the wait for each unread Message whose body has come on screen, and ends it for each
+    /// that has left, or has been Read. All end while signing out, and start again if that fails.
+    private func watchReading() {
+        noteRead()
+        let waiting = session.takesChanges ? onScreen.subtracting(beenRead) : []
         for (id, wait) in reading where !waiting.contains(id) {
             wait.cancel()
             reading[id] = nil
@@ -207,9 +213,9 @@ public final class Reader {
         for id in waiting where reading[id] == nil {
             reading[id] = Task { [weak self, readingTime] in
                 guard (try? await readingTime()) != nil, !Task.isCancelled, let self else { return }
-                self.reading[id] = nil
-                self.beenRead.insert(id)
-                self.session.actions.markRead(mailboxID: mailboxID, messageID: id)
+                let kept = await self.session.actions.markRead(
+                    mailboxID: mailboxID, messageID: id)
+                if kept, !Task.isCancelled { self.beenRead.insert(id) }
             }
         }
     }
@@ -220,6 +226,7 @@ public final class Reader {
         withObservationTracking {
             _ = session.viewsChange
             _ = session.status
+            _ = session.isSigningOut
         } onChange: { [weak self] in
             Task { @MainActor in self?.sessionChanged() }
         }
@@ -228,6 +235,7 @@ public final class Reader {
     private func sessionChanged() {
         defer { observe() }
         threadChanged()
+        watchReading()
         // Back online: bodies that couldn't download try again.
         if case .idle = session.status {
             for id in open where bodies[id] == .failed(.offline) {
@@ -245,7 +253,6 @@ public final class Reader {
         let before = Set(messages.map(\.id))
         let after = Set(read.map(\.id))
         messages = read
-        watchReading()
         for gone in before.subtracting(after) {
             open.remove(gone)
             bodies[gone] = nil

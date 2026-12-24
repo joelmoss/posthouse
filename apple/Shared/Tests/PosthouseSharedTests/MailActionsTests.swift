@@ -199,3 +199,91 @@ private func dropped(
     engine.unsent = .failure(.SignedOut)
     #expect(session.unsentActions == 0)
 }
+
+@MainActor
+@Test func aDismissedChangeStaysGoneThoughAnotherIsGivenUpBeforeTheStoreForgetsIt() async throws {
+    let engines = FakeEngines()
+    let (session, engine, events) = try aSignedInSession(engines: engines)
+    let forgetting = ReadingTime()
+    engine.onForget = { try? await forgetting.wait() }
+    engine.dropped = [dropped(1)]
+    events.yield(.actionsDropped)
+    await waitUntil { session.droppedActions.count == 1 }
+    session.dismissDroppedActions()
+    await waitUntil { forgetting.begun == 1 }
+
+    engine.dropped = [dropped(1), dropped(2)]
+    events.yield(.actionsDropped)
+    await waitUntil { !session.droppedActions.isEmpty }
+
+    #expect(session.droppedActions == [dropped(2)])
+    forgetting.end()
+}
+
+@MainActor
+@Test func whatWasDismissedInOneStoreHidesNothingInTheNext() async throws {
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
+    let engines = FakeEngines()
+    engines.onMake = { $0.dropped = [dropped(5)] }
+    let session = aSession(keychain: keychain, engines: engines)
+    try await session.signIn(with: aPair())
+    session.dismissDroppedActions()
+    engines.opened?.events.yield(.signedOut(.signedOut))
+    await waitUntil { session.engine == nil }
+
+    engines.onMake = { $0.dropped = [dropped(1)] }
+    try await session.signIn(with: aPair())
+
+    #expect(session.droppedActions == [dropped(1)])
+}
+
+// MARK: - Signing out
+
+@MainActor
+@Test func noChangeIsTakenWhileSigningOutAndTheyAreAgainIfItFails() async throws {
+    let mail = try Mail()
+    await mail.mark(.starred)
+    let asking = ReadingTime()
+    mail.engine.onSignOut = { try? await asking.wait() }
+    mail.engine.signOutError = .Offline
+    let signOut = Task { try await mail.session.signOut(warnedOf: 0) }
+    await waitUntil { asking.begun == 1 }
+
+    await mail.mark(.read)
+    mail.undo.undo()
+    await mail.session.actions.finish()
+    #expect(mail.engine.flagChanges.count == 1)
+    #expect(!mail.session.takesChanges)
+
+    asking.end()
+    await #expect(throws: EngineError.Offline) { try await signOut.value }
+    await mail.mark(.read)
+    #expect(mail.engine.flagChanges.count == 2)
+}
+
+@MainActor
+@Test func aSignOutWithMoreToLoseThanAgreedAsksAgain() async throws {
+    let mail = try Mail()
+    mail.engine.unsent = .success(1)
+    // Taken, but not made yet, as the person agrees to lose nothing.
+    mail.session.actions.mark(
+        .starred, set: true, mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId,
+        undo: nil)
+
+    #expect(try await mail.session.signOut(warnedOf: 0) == false)
+
+    #expect(mail.engine.flagChanges.count == 1)
+    #expect(mail.engine.signOutCalls == 0)
+    #expect(mail.session.takesChanges)
+    #expect(try await mail.session.signOut(warnedOf: 1))
+    #expect(!mail.session.takesChanges)
+}
+
+@MainActor
+@Test func signingOutAsksAgainOnlyWhenThereIsMoreToLose() {
+    #expect(!Session.mustAskAgain(warnedOf: 2, now: 2))
+    #expect(Session.mustAskAgain(warnedOf: 0, now: 1))
+    #expect(Session.mustAskAgain(warnedOf: 0, now: nil))
+    #expect(!Session.mustAskAgain(warnedOf: nil, now: 3))
+    #expect(!Session.mustAskAgain(warnedOf: nil, now: nil))
+}

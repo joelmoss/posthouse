@@ -90,6 +90,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public private(set) var started = false
     public var signOutError: EngineError?
     public private(set) var signOutCalls = 0
+    /// Runs while the server is asked to sign out.
+    public var onSignOut: @Sendable () async -> Void = {}
 
     public init() {
         super.init(noHandle: NoHandle())
@@ -116,6 +118,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     public override func signOut() async throws {
         signOutCalls += 1
+        await onSignOut()
         if let signOutError { throw signOutError }
     }
 
@@ -237,7 +240,11 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         lock.withLock { dropped }
     }
 
+    /// Runs before the store forgets any.
+    public var onForget: @Sendable () async -> Void = {}
+
     public override func forgetDroppedActions(position: Int64) async throws {
+        await onForget()
         lock.withLock { dropped.removeAll { $0.position <= position } }
     }
 

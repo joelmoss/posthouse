@@ -650,7 +650,9 @@ supports macOS 26 and later.
 - **A change the outbox gave up** is explained below the Thread list until the
   person presses OK.
 - **Signing out with changes waiting** says how many would be lost, or that some may
-  be when the store can't say, and Return cancels.
+  be when the store can't say, and Return cancels. Once the person agrees, no more
+  changes are taken unless the sign-out fails, and any taken since the question was
+  put are asked about too.
 
 ### The Mac app in M1
 

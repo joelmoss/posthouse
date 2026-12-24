@@ -104,7 +104,7 @@ import PosthouseTestSupport
     let engine = try #require(engines.opened?.engine)
     engine.signOutError = .Offline
 
-    await #expect(throws: EngineError.Offline) { try await session.signOut() }
+    await #expect(throws: EngineError.Offline) { try await session.signOut(warnedOf: 0) }
 
     #expect(engine.signOutCalls == 1)
     #expect(session.state == .signedIn)
@@ -1086,7 +1086,7 @@ private func aKeptStore(
     #expect(session.engine == nil)
     // The menu's Sign Out is off then, and does nothing if it is called.
     #expect(!session.canSignOut)
-    try await session.signOut()
+    _ = try await session.signOut(warnedOf: 0)
 
     #expect(session.state == .needsUpdate)
     #expect(try Data(contentsOf: store) == before)

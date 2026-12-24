@@ -76,13 +76,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         true
     }
 
-    /// Keeps the changes just made, then stops the engine's loop and live
-    /// connection before quitting, so no request is cut off halfway.
+    /// Stops the engine's loop and live connection before quitting, so no
+    /// request is cut off halfway, then waits until every change is kept.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let engine = session.engine else { return .terminateNow }
         Task {
-            await session.actions.finish()
             await engine.stop()
+            await session.actions.finish()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -151,27 +151,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     private func askToSignOut() async {
-        var warnedOf: Int?
-        repeat {
+        var asking = true
+        while asking {
             guard let window = mainWindow?.window, session.canSignOut else { return }
             await session.actions.finish()
-            warnedOf = session.unsentActions
-            let answer = await SignOutAlert.make(unsent: warnedOf).beginSheetModal(for: window)
+            let unsent = session.unsentActions
+            let answer = await SignOutAlert.make(unsent: unsent).beginSheetModal(for: window)
             guard SignOutAlert.agreed(answer) else { return }
-            // One made while the question was up, as when a body became Read, is asked about too.
-            await session.actions.finish()
-        } while SignOutAlert.mustAskAgain(warnedOf: warnedOf, now: session.unsentActions)
-        await confirmSignOut()
+            // A change made while the question was up, as when a body became Read, is asked about.
+            asking = await !confirmSignOut(warnedOf: unsent)
+        }
     }
 
-    private func confirmSignOut() async {
+    /// Returns false when there is more to lose than the person agreed to.
+    private func confirmSignOut(warnedOf unsent: Int?) async -> Bool {
         do {
-            try await session.signOut()
+            return try await session.signOut(warnedOf: unsent)
         } catch EngineError.SignedOut {
             // Already signed out, as when the Device was revoked meanwhile:
             // the app is returning to sign-in on its own.
         } catch {
-            guard let window = mainWindow?.window else { return }
+            guard let window = mainWindow?.window else { return true }
             let alert = NSAlert()
             alert.messageText = "Posthouse couldn’t sign out"
             if case EngineError.Offline = error {
@@ -182,6 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
             await alert.beginSheetModal(for: window)
         }
+        return true
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
