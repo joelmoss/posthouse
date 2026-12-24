@@ -11,7 +11,11 @@ argument_specs:
       - Refuses to run without Sentry's DSN, so no server runs unwatched.
     options:
       monitoring_queue_limit:
-        description: The most messages Postfix's queue may hold.
+        description: The most messages the inbound Postfix's queue may hold.
+        type: int
+        default: 50
+      monitoring_outbound_queue_limit:
+        description: The most messages the outbound Postfix's queue may hold.
         type: int
         default: 50
       monitoring_disk_limit:
