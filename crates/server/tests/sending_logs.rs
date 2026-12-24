@@ -12,8 +12,21 @@ use posthouse_server::db::MIGRATOR;
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
 
-const MESSAGE: &str = "From: joel@example.com\r\nTo: ann@example.org\r\n\
-    Subject: Zebra\r\nMessage-ID: <giraffe@example.com>\r\n\r\nElephant\r\n";
+/// Each part holds a word of its own, which [`SECRETS`] lists.
+const MESSAGE: &str = "From: Badger <joel@example.com>\r\n\
+    To: Camel <ann@example.org>\r\n\
+    Cc: Donkey <ferret@example.net>\r\n\
+    Bcc: Gorilla <hamster@example.edu>\r\n\
+    Subject: Zebra\r\n\
+    Message-ID: <giraffe@example.com>\r\n\
+    \r\n\
+    Elephant\r\n";
+
+/// What no log may hold: anything of the message's, and anything like an address.
+const SECRETS: &[&str] = &[
+    "@", "example", "Badger", "joel", "Camel", "ann", "Donkey", "ferret", "Gorilla", "hamster",
+    "Zebra", "giraffe", "Elephant",
+];
 
 #[derive(Clone, Default)]
 struct Logs(Arc<Mutex<Vec<u8>>>);
@@ -30,7 +43,8 @@ impl std::io::Write for Logs {
 }
 
 impl Logs {
-    /// Catches what this thread logs while the guard lives.
+    /// Catches what this thread logs while the guard lives: as the server does, and our own
+    /// crates' debug logs, which someone looking into a fault would turn on.
     fn catch(&self) -> tracing::subscriber::DefaultGuard {
         let subscriber = tracing_subscriber::fmt()
             .with_writer({
@@ -38,6 +52,7 @@ impl Logs {
                 move || logs.clone()
             })
             .with_ansi(false)
+            .with_env_filter("info,posthouse=debug")
             .finish();
         tracing::subscriber::set_default(subscriber)
     }
@@ -78,6 +93,26 @@ async fn logs_hold_no_address_subject_or_content(db: PgPool) {
     joel.postfix.on_data(OnData::CloseAfter);
     joel.work().await;
 
+    // Held by a pause, then by its Domain, then tried again, late, and failed after 5 days.
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    joel.pause().await;
+    joel.work().await;
+    joel.allow().await;
+    joel.stage("verified").await;
+    joel.work_again().await;
+    joel.stage("sending_ready").await;
+    joel.postfix
+        .refuse(Some(("hamster@example.edu", "450 4.2.0")));
+    joel.waited(delivery, "2 hours").await;
+    joel.work_again().await;
+    joel.waited(delivery, "5 days").await;
+    joel.work_again().await;
+    assert_eq!(joel.state(delivery).await, "failed");
+    // One whose job is lost.
+    joel.send(MESSAGE).await.unwrap();
+    joel.sql("DELETE FROM jobs").await;
+    cleanup::run(&db).await.unwrap();
+
     let text = logs.text();
     for said in [
         "a Delivery is waiting",
@@ -85,11 +120,18 @@ async fn logs_hold_no_address_subject_or_content(db: PgPool) {
         "dead",
         "handed over",
         "uncertain",
+        "a Delivery is held delivery_id",
+        "a Delivery is held: its Domain isn't Sending-ready",
+        "a Delivery hasn't gone, and will be tried again",
+        "a Delivery hasn't gone after an hour",
+        "a Delivery failed: it couldn't go for 5 days",
+        "Deliveries had lost their jobs",
     ] {
         assert!(text.contains(said), "{said}: {text}");
     }
-    for secret in ["@", "example", "Zebra", "giraffe", "Elephant"] {
-        assert!(!text.contains(secret), "{secret}: {text}");
+    let text = text.to_lowercase();
+    for secret in SECRETS {
+        assert!(!text.contains(&secret.to_lowercase()), "{secret}: {text}");
     }
 }
 
