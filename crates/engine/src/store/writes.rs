@@ -435,7 +435,11 @@ impl<'a> Writes<'a> {
 
         self.note_thread_views(mailbox_id, thread_id)?;
         self.tx
-            .prepare_cached("DELETE FROM view_threads WHERE mailbox_id = ?1 AND thread_id = ?2")?
+            // Named, or SQLite looks through every Thread in the Mailbox.
+            .prepare_cached(
+                "DELETE FROM view_threads INDEXED BY view_threads_by_thread
+                 WHERE mailbox_id = ?1 AND thread_id = ?2",
+            )?
             .execute(params![mailbox_id, thread_id])?;
         let Some(newest) = parts.last() else {
             self.tx
@@ -481,12 +485,13 @@ impl<'a> Writes<'a> {
                 parts.iter().any(|part| !part.shown.read),
                 parts.iter().any(|part| part.shown.starred),
             ])?;
+        // A `CROSS JOIN` keeps the order written, or SQLite starts from every Label in the Mailbox.
         self.tx
             .prepare_cached(
                 "INSERT INTO view_threads (mailbox_id, label_id, thread_id, sorted_at)
                  SELECT l.mailbox_id, l.label_id, m.thread_id, max(m.received_at)
                  FROM messages m
-                 JOIN message_labels l ON l.mailbox_id = m.mailbox_id AND l.message_id = m.id
+                 CROSS JOIN message_labels l ON l.mailbox_id = m.mailbox_id AND l.message_id = m.id
                  WHERE m.mailbox_id = ?1 AND m.thread_id = ?2
                  GROUP BY l.label_id",
             )?

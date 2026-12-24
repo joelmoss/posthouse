@@ -74,10 +74,11 @@ pub(super) fn waiting_on_thread(
     mailbox_id: Uuid,
     thread_id: Uuid,
 ) -> Result<Vec<Change>> {
+    // A `CROSS JOIN` keeps the order written, or SQLite starts from everything waiting.
     conn.prepare_cached(
         "SELECT action FROM outbox WHERE position IN (
            SELECT o.position FROM messages m
-           JOIN outbox_messages o ON o.mailbox_id = m.mailbox_id AND o.message_id = m.id
+           CROSS JOIN outbox_messages o ON o.mailbox_id = m.mailbox_id AND o.message_id = m.id
            WHERE m.mailbox_id = ?1 AND m.thread_id = ?2)
          ORDER BY position",
     )?
