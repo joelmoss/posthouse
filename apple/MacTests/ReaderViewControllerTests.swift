@@ -204,3 +204,67 @@ func until(
     #expect(spoken[0].hasPrefix("Unread, Starred, Ada Lovelace"))
     #expect(spoken[1].hasPrefix("Ada Lovelace"))
 }
+
+// MARK: - The keyboard and what is on screen, through a change
+
+/// The reader in a window, with a Thread of two Messages, the newest open and its body shown.
+@MainActor
+private func aReaderInAWindow(newestBody: String = "<p>Hi</p>") async throws -> (
+    MainWindowController, Session, FakeEngine, [Message], AsyncStream<EngineEvent>.Continuation
+) {
+    let (session, engine, events) = try aSignedInSession()
+    let thread = UUID()
+    let messages = [aMessage(threadID: thread, receivedAt: .now - 3600), aMessage(threadID: thread)]
+    engine.threadMessages[thread] = messages
+    engine.bodies = [
+        messages[0].id: Body(html: "<p>Hi</p>", hasRemoteContent: false),
+        messages[1].id: Body(html: newestBody, hasRemoteContent: false),
+    ]
+    let controller = MainWindowController(session: session)
+    controller.window?.setContentSize(NSSize(width: 1100, height: 600))
+    controller.readerController.windowIsVisible = { _ in true }
+    controller.readerController.reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    try await until {
+        controller.readerController.messageViews.last?.webView?.contentHeight != nil
+    }
+    return (controller, session, engine, messages, events)
+}
+
+/// As when a Message becomes Read a second after its header is clicked, and when a reply comes.
+@MainActor
+@Test func theKeyboardStaysWhereItIsWhenTheThreadChanges() async throws {
+    let (controller, _, engine, messages, events) = try await aReaderInAWindow()
+    defer { controller.close() }
+    let window = try #require(controller.window)
+    let reader = controller.readerController
+    let thread = messages[0].threadId
+    let newest = try #require(reader.messageViews.last)
+    for holder in [newest.header, try #require(newest.webView)] as [NSView] {
+        #expect(window.makeFirstResponder(holder))
+        let before = window.firstResponder
+
+        let starred = reader.reader.messages[0].flags.contains(.starred)
+        engine.threadMessages[thread]?[0].flags = starred ? [] : [.starred]
+        events.yield(.viewsChanged([]))
+        try await until { reader.reader.messages[0].flags.contains(.starred) != starred }
+        #expect(window.firstResponder === before)
+
+        engine.threadMessages[thread]?.append(aMessage(threadID: thread))
+        let count = reader.messageViews.count
+        events.yield(.viewsChanged([]))
+        try await until { reader.messageViews.count == count + 1 }
+        #expect(window.firstResponder === before)
+        #expect(reader.messageViews.map(\.messageID) == reader.reader.messages.map(\.id))
+        #expect(reader.messageViews.allSatisfy { $0.window != nil })
+    }
+}
+
+@MainActor
+@Test func aBodyAsTallAsItsPlaceholderIsOnScreenOnceShown() async throws {
+    let body = "<style>body { margin: 0 }</style><div style='height: 72px'></div>"
+    let (controller, _, _, messages, _) = try await aReaderInAWindow(newestBody: body)
+    defer { controller.close() }
+    #expect(controller.readerController.messageViews.last?.webView?.contentHeight == 72)
+
+    try await until { controller.readerController.reader.onScreen == [messages[1].id] }
+}
