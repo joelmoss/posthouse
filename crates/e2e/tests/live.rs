@@ -16,7 +16,7 @@ use posthouse_engine::engine::{
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{Store, View};
 use posthouse_engine::sync::AppVersion;
-use posthouse_protocol::{NewDevice, Platform, TokenPair};
+use posthouse_protocol::{Flag, NewDevice, Platform, TokenPair};
 use posthouse_server::auth::password;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::http::router;
@@ -154,6 +154,59 @@ async fn a_restore_that_lost_the_tokens_keeps_the_store_for_the_next_sign_in(db:
     assert_ne!(store.synced_history(mailbox).unwrap(), before);
     assert_eq!(subjects(&store, mailbox), ["Lunch on Friday?"]);
     again.stop().await;
+}
+
+/// Each Device changes the Message, and hears of the other's change through a Nudge.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
+    let mailbox = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    let auth = Auth::new(&server.url, app()).unwrap();
+    server.deliver("Lunch on Friday?").await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut devices = Vec::new();
+    for name in ["mac", "phone"] {
+        let tokens = auth
+            .sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device())
+            .await
+            .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let config = EngineConfig {
+            data_dir: dir.path().join(name),
+            server_url: server.url.clone(),
+            app: app(),
+            signed_in: None,
+        };
+        let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
+        let engine = Engine::open(config, tokens, saves, observes, logs).unwrap();
+        engine.start();
+        recorder.wait_for(|| recorder.idle()).await;
+        devices.push((engine, recorder));
+    }
+    let message: Uuid = sqlx::query_scalar("SELECT id FROM messages")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let thread: Uuid = sqlx::query_scalar("SELECT thread_id FROM messages")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+    for ((engine, _), flag) in devices.iter().zip([Flag::Starred, Flag::Read]) {
+        let changed = engine.set_flag(mailbox, vec![message], flag, true).await;
+        assert_eq!(changed, Ok(vec![message]));
+    }
+
+    for (engine, recorder) in &devices {
+        let store = engine.store().unwrap();
+        let settled = || {
+            let shown = store.thread(mailbox, thread).unwrap().remove(0).flags;
+            shown == [Flag::Read, Flag::Starred] && store.mailboxes_waiting().unwrap().is_empty()
+        };
+        recorder.wait_for(settled).await;
+        engine.stop().await;
+        assert!(recorder.warnings.lock().unwrap().is_empty());
+    }
 }
 
 fn app() -> AppVersion {
