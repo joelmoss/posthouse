@@ -1,6 +1,6 @@
-//! Whether a Workspace may send (docs/sending-mail.md). It can't until an
-//! operator command allows it, and another pauses it again. Each takes a
-//! reason, which the audit trail keeps as the actor.
+//! Whether the server sends, and whether a Workspace may (docs/sending-mail.md).
+//! Neither does until an operator command says so. Each command takes a reason,
+//! which the audit trail keeps as the actor.
 
 use std::time::Duration;
 
@@ -8,7 +8,47 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::audit::{self, Actor};
-use crate::{deliver, jobs};
+use crate::{deliver, history, jobs};
+
+/// Whether sending is on in the history the database is in.
+pub async fn is_on(db: &PgPool) -> sqlx::Result<bool> {
+    sqlx::query_scalar!(r#"SELECT sending_is_on() AS "on!""#)
+        .fetch_one(db)
+        .await
+}
+
+/// Turns sending on in the history the database is in, for this reason, and
+/// brings every waiting Delivery forward to now. Their 5 days begin now too,
+/// since sending was off for as long as they have waited. Returns how many
+/// there are, or nothing if it was on already.
+pub async fn turn_on(db: &PgPool, reason: &str) -> sqlx::Result<Option<usize>> {
+    // If the database was just restored, this makes its older Deliveries
+    // uncertain first.
+    let history = history::current(&mut *db.acquire().await?, db).await?;
+    let mut tx = audit::begin(db, &Actor::Operator(reason.to_owned()).into()).await?;
+    let turned = sqlx::query!(
+        "INSERT INTO sending_histories (history_id) VALUES ($1) ON CONFLICT DO NOTHING",
+        history
+    )
+    .execute(&mut *tx)
+    .await?;
+    if turned.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let waiting =
+        sqlx::query_scalar!("SELECT id FROM deliveries WHERE state = 'waiting' ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?;
+    // Before the Deliveries are locked, as in `allow`.
+    for &delivery_id in &waiting {
+        jobs::queue_or_bring_forward(&mut tx, deliver::job(delivery_id, Duration::ZERO)).await?;
+    }
+    sqlx::query!("UPDATE deliveries SET trying_since = now() WHERE state = 'waiting'")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(waiting.len()))
+}
 
 /// The Workspace with this ID, or with this Domain, once its ownership is
 /// proven: until then, several can have the same one.

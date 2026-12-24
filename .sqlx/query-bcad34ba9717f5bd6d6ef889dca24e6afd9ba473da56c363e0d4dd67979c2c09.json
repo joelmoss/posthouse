@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries\n         SET state = 'uncertain', state_changed_at = now(),\n             handovers = CASE state WHEN 'waiting' THEN handovers + 1 ELSE handovers END\n         WHERE state IN ('waiting', 'handing_over')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "bcad34ba9717f5bd6d6ef889dca24e6afd9ba473da56c363e0d4dd67979c2c09"
+}

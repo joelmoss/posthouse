@@ -17,10 +17,10 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 
-/// The `tracing` fields that may reach Sentry: IDs, job kinds, attempt
-/// counts, outcome codes, Domain names and the text of errors. A field's
-/// name means the same at every call site, so a generic name such as `to`
-/// or `details` stays off this list.
+/// The `tracing` fields that may reach Sentry: IDs, job kinds, counts of
+/// attempts and Deliveries, outcome codes, Domain names and the text of
+/// errors. A field's name means the same at every call site, so a generic
+/// name such as `to` or `details` stays off this list.
 pub const FIELDS: &[&str] = &[
     // IDs.
     "id",
@@ -36,6 +36,8 @@ pub const FIELDS: &[&str] = &[
     // Jobs.
     "kind",
     "attempts",
+    // How many Deliveries a restore made uncertain.
+    "uncertain",
     // Outcome codes.
     "outcome",
     "reason",

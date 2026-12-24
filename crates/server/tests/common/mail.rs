@@ -184,7 +184,8 @@ pub async fn history(db: &PgPool) -> Uuid {
 }
 
 /// Leaves the database as a restore from a backup does: the history it was in
-/// belongs to an earlier timeline than the one Postgres is now on.
+/// belongs to an earlier timeline than the one Postgres is now on. The server
+/// finds out when it next starts, or needs to know the history.
 pub async fn restore(db: &PgPool) {
     sqlx::query("UPDATE histories SET timeline = timeline - 1")
         .execute(db)

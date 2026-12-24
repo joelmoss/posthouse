@@ -36,6 +36,7 @@ fn an_error_arrives_redacted_with_only_allow_listed_fields() {
             target: "posthouse_server::ingest",
             %mailbox_id,
             kind = "domain-check",
+            uncertain = 3_u64,
             address = "unlisted-field",
             details = "unlisted-field",
             error = format!("refused joel@example.com\nDETAIL:  Key (name)=(joel) exists, {token}"),
@@ -48,6 +49,7 @@ fn an_error_arrives_redacted_with_only_allow_listed_fields() {
     };
     assert!(event.contains(&mailbox_id.to_string()), "{event}");
     assert!(event.contains("domain-check"), "{event}");
+    assert!(event.contains(r#""uncertain":3"#), "{event}");
     assert!(event.contains("couldn't deliver to [address]"), "{event}");
     assert!(event.contains("refused [address]"), "{event}");
     for kept_out in ["joel@example.com", "unlisted-field", "(joel)", &token] {

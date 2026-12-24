@@ -5,15 +5,12 @@ starts with who may send and the commands that decide it, then how a message
 becomes a Delivery, how a job hands that to the outbound Postfix, and how
 Postfix sends it on. It ends with how to try it locally.
 
-This is the first path through sending. It isn't on production yet, and some
-of it is still to come:
-
-- Sending isn't turned off after a restore
-  ([#128](https://github.com/joelmoss/posthouse/issues/128)).
+This is the first path through sending. It isn't on production yet.
 
 ## Who may send
 
-Anyone can sign up, so a Workspace can't send until Joel allows it. Two columns
+The server sends nothing until [sending is turned on](#turning-sending-on). Nor
+may every Workspace send. Anyone can sign up, so a Workspace can't send until Joel allows it. Two columns
 of `workspaces` hold this:
 
 - `sending_allowed` says whether it may send now. It starts false.
@@ -42,6 +39,7 @@ They are run with the server's own program and its settings:
 
 | Command | What it does |
 | --- | --- |
+| `posthouse-server turn-sending-on <reason>` | [Turns sending on](#turning-sending-on), and brings every waiting Delivery forward to now. |
 | `posthouse-server allow-sending <Workspace> <reason>` | Lets the Workspace send, and brings its waiting Deliveries forward to now. |
 | `posthouse-server pause-sending <Workspace> <reason>` | Refuses its new sends, and holds its waiting Deliveries until it is allowed again. |
 | `posthouse-server send-file <From Address> <file>` | Sends a message file. Lines that end in LF alone are given CRLF first. |
@@ -56,6 +54,59 @@ writes no entry.
 
 The code is in `crates/server/src/operator.rs` and
 `crates/server/src/sending.rs`.
+
+### Turning sending on
+
+**Sending is off on a new server, and after every restore.** A backup can list as
+waiting a Delivery that went after it was made, and sending that again would give
+its recipients a second copy. So the server sends only in the
+[History](../GLOSSARY.md#sync) an operator has turned sending on for. A restore
+begins a new one, which the server finds out by itself
+([ADR 0026](adr/0026-a-restore-begins-a-new-history.md)), so nobody has to
+remember to turn sending off, and a restore drill's server never sends.
+
+When a new History begins after a restore, in one transaction:
+
+- each Delivery that was waiting or being handed over becomes
+  [uncertain](#uncertain-deliveries). The handover in doubt is the one that would
+  have come next, since that is how Postfix's log names it if it went;
+- one alert tells Joel, with how many there are.
+
+Until sending is turned on, a message is still accepted, and its Delivery waits.
+Receiving mail and syncing carry on as normal. What marks a Delivery as handing
+over checks that sending is on, in the same statement, so nothing read earlier can
+be out of date.
+
+`turn-sending-on` adds a row to `sending_histories` for the current History. There
+is no command to turn it off again: `pause-sending` stops one Workspace.
+
+Promoting a standby, or moving to a new cluster, begins a new History too, so
+sending is off then as well.
+
+#### After a restore
+
+1. Bring the database back, and start the server. Mail arrives and Devices sync.
+   Don't turn sending on yet.
+2. Read the alert, "the database was restored". Its `uncertain` is how many
+   Deliveries to settle.
+3. Run `list-uncertain`, and settle each one, as
+   [Uncertain Deliveries](#uncertain-deliveries) says. After a restore, look in
+   Postfix's log for the Delivery's ID with any handover number, not only the one
+   listed, since it may have been tried several times after the backup. If the log
+   was lost with the server, nobody can know: close it as not sent, unless a second
+   copy does less harm than none.
+4. Run `turn-sending-on "restored on <date>"`. It says how many Deliveries were
+   waiting: those made since the restore, and any sent again in step 3.
+
+On a restore drill's server, stop after step 2.
+
+On the server, each command runs as its service does, with its settings:
+
+```sh
+sudo systemd-run --pipe --wait --collect --quiet \
+  -p User=posthouse -p EnvironmentFile=/etc/posthouse/server.env \
+  /usr/local/lib/posthouse/posthouse-server list-uncertain
+```
 
 ## From a message to a Delivery
 
@@ -103,8 +154,8 @@ hands it over in these steps:
    any is refused, nobody is sent the message.
 3. It **marks the Delivery** as handing over, and commits that. The mark is set
    only on a Delivery that is waiting and hasn't been marked since the job read
-   it, so two runs can't both set it. Nor is it set if the Workspace has been
-   paused by now, its Domain is no longer Sending-ready or Receiving, or the
+   it, so two runs can't both set it. Nor is it set if sending is off, or if the
+   Workspace has been paused by now, its Domain is no longer Sending-ready or Receiving, or the
    key the message is signed with is no longer the Domain's: the Delivery is
    held.
 4. Only then does it give Postfix the message, and record the answer.
@@ -194,9 +245,11 @@ as Postfix's own queue does. The waits begin at a minute, and each is as long as
 it has waited so far, up to 30 minutes. An alert tells Joel once it has been an
 hour. After 5 days it fails, with another.
 
-A Delivery is **held** in two cases. The job finishes and looks again every 5
+A Delivery is **held** in three cases. The job finishes and looks again every 5
 minutes, which uses up no tries:
 
+- **While sending is off.** That time doesn't count towards the 5 days: turning it
+  on begins them for every waiting Delivery.
 - **While its Workspace may not send.** That time doesn't count towards the 5
   days, whether or not a worker ran meanwhile. Allowing the Workspace again
   moves `trying_since` later by as long as the pause held it, counted from
@@ -340,7 +393,8 @@ The local stack has two more parts for this:
   again later.
 
 With the stack up (`bin/dev up`) and the server running (`bin/dev serve`), you
-need a Domain that is Sending-ready. `bin/dev sender` makes one,
+need sending on and a Domain that is Sending-ready. `bin/dev sender` turns it on,
+since it is off here too until someone does, and makes a Domain,
 `smoke-sending.posthouse.test`, with the Address `hello@`. The local DNS has no
 records for it, so the server's hourly Checks drop it to Verified after two or
 three hours. Run `bin/dev sender` again to make it Sending-ready again, which

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries SET trying_since = now() WHERE state = 'waiting'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3b43aa9e11443ede86766ddbc842e305e532ff0f8dd4e24373cc2d2460da5def"
+}

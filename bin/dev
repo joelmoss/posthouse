@@ -13,8 +13,8 @@
 #   bin/dev status   show what is running
 #   bin/dev logs     follow the logs (add a service name to narrow them)
 #   bin/dev mail     list the latest Messages stored, with their Labels
-#   bin/dev sender   make smoke-sending.posthouse.test, a Domain to send from, or
-#                    make it Sending-ready again
+#   bin/dev sender   turn sending on, and make smoke-sending.posthouse.test, a
+#                    Domain to send from, or make it Sending-ready again
 #   bin/dev operator run an operator command, such as
 #                    bin/dev operator allow-sending example.test "trying it out"
 #   bin/dev arrived  show the latest message the stand-in for another provider
@@ -386,8 +386,20 @@ smoke_sending() {
     *) fail "Sending was refused for another reason: $said" ;;
   esac
   said=$(operator allow-sending "$domain" "bin/dev smoke") || fail "Couldn't allow sending: $said"
+  # As it is on a new server, and after a restore.
+  sql "BEGIN; SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
+       DELETE FROM sending_histories; COMMIT" >/dev/null
   said=$(operator send-file "$from" "$tmp/sent.eml") || fail "Couldn't send a message file: $said"
   sent=$(delivery_id "$said")
+  # Its job runs within a second or so, and then not for 5 minutes.
+  until [ "$(sql "SELECT run_at > now() + interval '1 minute' FROM jobs WHERE key = 'deliver:$sent'")" = t ]; do
+    [ $tries -lt 20 ] || fail "The Delivery wasn't held while sending is off"
+    tries=$((tries + 1)); sleep 0.5
+  done
+  tries=0
+  [ "$(sql "SELECT state FROM deliveries WHERE id = '$sent'")" = waiting ] \
+    && pass "Nothing is sent until sending is turned on" || fail "A message was sent while sending is off"
+  said=$(operator turn-sending-on "bin/dev smoke") || fail "Couldn't turn sending on: $said"
 
   await_arrived "$subject" 3 || fail "The message file didn't arrive for its three recipients"
   record=$(dkim_record "$domain")
@@ -674,7 +686,10 @@ case "${1:-}" in
   status) "${compose[@]}" ps ;;
   logs) shift; "${compose[@]}" logs --follow "$@" ;;
   mail) mail ;;
-  sender) smoke_domains && echo "smoke-sending.posthouse.test is Sending-ready, with the Address hello@." ;;
+  sender)
+    smoke_domains
+    run_operator turn-sending-on "bin/dev sender"
+    echo "smoke-sending.posthouse.test is Sending-ready, with the Address hello@." ;;
   operator) shift; run_operator "$@" ;;
   arrived) arrived "${2:-1}" ;;
   down) "${compose[@]}" down ;;

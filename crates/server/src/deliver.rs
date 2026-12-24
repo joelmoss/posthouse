@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::address::BaseAddress;
 use crate::audit::{self, Actor};
 use crate::dkim::signing::{SIGNING, Signer};
+use crate::history;
 use crate::ingest::{self, Filed};
 use crate::jobs::{self, Job, Kinds, NewJob};
 use crate::mailbox::MailboxWrite;
@@ -157,6 +158,9 @@ pub async fn send(
         return Err(Refused::NotAllowed);
     }
 
+    // If the database was just restored, this makes its older Deliveries
+    // uncertain, before there is a new one among them.
+    history::current(&mut *db.acquire().await?, db).await?;
     let raw = Bytes::from(raw);
     let key = storage
         .key_for_delivery(db, actor, from.workspace_id)
@@ -322,7 +326,7 @@ async fn deliver(
     let Some(row) = sqlx::query!(
         r#"SELECT d.workspace_id, d.raw_hash, d.sender, d.recipients, d.state, d.handovers,
                   extract(epoch FROM now() - d.trying_since)::float8 AS "waited!",
-                  w.sending_allowed,
+                  sending_is_on() AS "sending_on!", w.sending_allowed,
                   EXISTS (
                       SELECT 1 FROM domains
                       WHERE workspace_id = d.workspace_id
@@ -347,6 +351,12 @@ async fn deliver(
         _ => return Ok(()),
     }
 
+    if !row.sending_on {
+        // `sending::turn_on` begins its 5 days.
+        tracing::debug!(%delivery_id, "a Delivery is held: sending is off");
+        jobs::queue(conn, self::job(delivery_id, LOOK_AGAIN)).await?;
+        return Ok(());
+    }
     if !row.sending_allowed {
         // `sending::allow` takes the time it was held off its 5 days.
         tracing::debug!(%delivery_id, "a Delivery is held");
@@ -538,7 +548,9 @@ async fn stored(
 /// Marks a waiting Delivery as being handed over, for the `handover`th time.
 /// Nothing is marked if it isn't waiting any more, if another run has marked
 /// it since this one read it, or if its Workspace was paused, or its Domain
-/// dropped back or lost the key the message is signed with, meanwhile.
+/// dropped back or lost the key the message is signed with, meanwhile. Nor is
+/// anything marked unless sending is on in the history the database is in, so
+/// nothing goes from one that was restored.
 async fn mark(
     db: &PgPool,
     delivery_id: Uuid,
@@ -549,6 +561,7 @@ async fn mark(
         "UPDATE deliveries d
          SET state = 'handing_over', state_changed_at = now(), handovers = $2
          WHERE id = $1 AND state = 'waiting' AND handovers = $2 - 1
+           AND sending_is_on()
            AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id AND w.sending_allowed)
            AND EXISTS (
                SELECT 1 FROM domains
@@ -628,6 +641,23 @@ async fn uncertain(db: &PgPool, delivery_id: Uuid, handover: i32) -> Result<(), 
         tracing::error!(%delivery_id, handover, "{UNCERTAIN}");
     }
     Ok(())
+}
+
+/// Makes every Delivery that hasn't gone uncertain, as a new history begins:
+/// each may have gone after the backup was made. Returns how many there were.
+///
+/// For one that was waiting, the handover in doubt is the one that would have
+/// come next, so it has the name Postfix's log may know it by.
+pub(crate) async fn doubt_all(conn: &mut PgConnection) -> sqlx::Result<u64> {
+    let doubted = sqlx::query!(
+        "UPDATE deliveries
+         SET state = 'uncertain', state_changed_at = now(),
+             handovers = CASE state WHEN 'waiting' THEN handovers + 1 ELSE handovers END
+         WHERE state IN ('waiting', 'handing_over')"
+    )
+    .execute(conn)
+    .await?;
+    Ok(doubted.rows_affected())
 }
 
 /// Fails a Delivery that has been tried for as long as it may be, and tells

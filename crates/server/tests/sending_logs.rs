@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::mail::{history, restore};
 use common::postfix::OnData;
 use common::sender::Sender;
 use posthouse_server::cleanup;
@@ -68,7 +69,10 @@ impl Logs {
         self.0.lock().unwrap().clear();
         text.lines()
             .filter(|line| line.contains(" ERROR "))
-            .filter(|line| line.contains("posthouse_server::deliver"))
+            .filter(|line| {
+                line.contains("posthouse_server::deliver")
+                    || line.contains("posthouse_server::history")
+            })
             .map(str::to_owned)
             .collect()
     }
@@ -112,6 +116,11 @@ async fn logs_hold_no_address_subject_or_content(db: PgPool) {
     joel.send(MESSAGE).await.unwrap();
     joel.sql("DELETE FROM jobs").await;
     cleanup::run(&db).await.unwrap();
+    // One held after a restore.
+    restore(&db).await;
+    joel.send(MESSAGE).await.unwrap();
+    joel.sql("DELETE FROM jobs WHERE run_at > now()").await;
+    while joel.work().await.is_some() {}
 
     let text = logs.text();
     for said in [
@@ -121,6 +130,8 @@ async fn logs_hold_no_address_subject_or_content(db: PgPool) {
         "handed over",
         "uncertain",
         "a Delivery is held delivery_id",
+        "a Delivery is held: sending is off",
+        "the database was restored",
         "a Delivery is held: its Domain isn't Sending-ready",
         "a Delivery hasn't gone, and will be tried again",
         "a Delivery hasn't gone after an hour",
@@ -228,4 +239,30 @@ async fn joel_is_told_of_each_uncertain_failed_or_jobless_delivery(db: PgPool) {
     let alerts = logs.alerts();
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert!(alerts[0].contains("lost their jobs"), "{alerts:?}");
+}
+
+/// Not one for each Delivery, nor one each time the server starts.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn joel_is_told_once_of_a_restore_and_how_many_deliveries_are_uncertain(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    for _ in 0..3 {
+        joel.send(MESSAGE).await.unwrap();
+    }
+    let logs = Logs::default();
+    let _logging = logs.catch();
+
+    restore(&db).await;
+    history(&db).await;
+    history(&db).await;
+    joel.send(MESSAGE).await.unwrap();
+    joel.make_due().await;
+    while joel.work().await.is_some() {}
+
+    let alerts = logs.alerts();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(
+        alerts[0].contains("the database was restored"),
+        "{alerts:?}"
+    );
+    assert!(alerts[0].contains("uncertain=3"), "{alerts:?}");
 }
