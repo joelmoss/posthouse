@@ -170,6 +170,37 @@ async fn joel_is_told_once_after_an_hour_and_when_it_fails(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn joel_is_told_once_of_one_held_an_hour_by_its_domain(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    joel.stage("verified").await;
+    let logs = Logs::default();
+    let _logging = logs.catch();
+
+    joel.waited(delivery, "50 minutes").await;
+    joel.work().await;
+    assert_eq!(logs.alerts(), Vec::<String>::new());
+
+    joel.waited(delivery, "10 minutes").await;
+    joel.work_again().await;
+    let alerts = logs.alerts();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(
+        alerts[0].contains("hasn't gone after an hour"),
+        "{alerts:?}"
+    );
+    assert!(
+        alerts[0].contains("its Domain isn't Sending-ready"),
+        "{alerts:?}"
+    );
+    assert!(alerts[0].contains(&delivery.to_string()), "{alerts:?}");
+
+    joel.work_again().await;
+    assert_eq!(logs.alerts(), Vec::<String>::new());
+    assert_eq!(joel.state(delivery).await, "waiting");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn joel_is_told_of_each_uncertain_failed_or_jobless_delivery(db: PgPool) {
     let joel = Sender::allowed(&db).await;
     let logs = Logs::default();

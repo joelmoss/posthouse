@@ -365,14 +365,7 @@ pub(crate) async fn file(
     delivered_to: &[String],
 ) -> Result<Uuid, jobs::Error> {
     let mailbox_id = write.mailbox_id();
-    let label_id = sqlx::query_scalar!(
-        "SELECT id FROM labels WHERE mailbox_id = $1 AND role = $2",
-        mailbox_id,
-        filed.role()
-    )
-    .fetch_optional(&mut **write)
-    .await?
-    .ok_or_else(|| format!("Mailbox {mailbox_id} has no {} label", filed.role()))?;
+    let label_id = label(write, filed).await?;
     let references = references(parsed);
     let thread_id = thread(write, parsed, filed, &references).await?;
     let mut delivered_to = delivered_to.to_vec();
@@ -429,6 +422,53 @@ pub(crate) async fn file(
     .execute(&mut **write)
     .await?;
     Ok(message_id)
+}
+
+/// Puts a Message the Mailbox has already under Sent and makes it Read,
+/// keeping its other Labels. One that is both already takes no new version, so
+/// no Device fetches it again.
+pub(crate) async fn file_under_sent(
+    write: &mut MailboxWrite,
+    message_id: Uuid,
+) -> Result<(), jobs::Error> {
+    let label_id = label(write, Filed::Sent).await?;
+    let mailbox_id = write.mailbox_id();
+    let version = write.version();
+    let added = sqlx::query!(
+        "INSERT INTO message_labels (mailbox_id, message_id, label_id) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING",
+        mailbox_id,
+        message_id,
+        label_id
+    )
+    .execute(&mut **write)
+    .await?
+    .rows_affected()
+        > 0;
+    sqlx::query!(
+        "UPDATE messages SET read = true, version = $3
+         WHERE mailbox_id = $1 AND id = $2 AND ($4 OR NOT read)",
+        mailbox_id,
+        message_id,
+        version,
+        added
+    )
+    .execute(&mut **write)
+    .await?;
+    Ok(())
+}
+
+/// The Mailbox's Label that a message filed this way goes under.
+async fn label(write: &mut MailboxWrite, filed: Filed) -> Result<Uuid, jobs::Error> {
+    let mailbox_id = write.mailbox_id();
+    sqlx::query_scalar!(
+        "SELECT id FROM labels WHERE mailbox_id = $1 AND role = $2",
+        mailbox_id,
+        filed.role()
+    )
+    .fetch_optional(&mut **write)
+    .await?
+    .ok_or_else(|| format!("Mailbox {mailbox_id} has no {} label", filed.role()).into())
 }
 
 /// The most `References` IDs followed: the nearest ancestors.

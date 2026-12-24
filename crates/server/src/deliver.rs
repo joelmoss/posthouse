@@ -163,7 +163,8 @@ pub async fn send(
     let mut write = MailboxWrite::begin(db, from.mailbox_id, actor)
         .await?
         .ok_or(Refused::NoSuchAddress)?;
-    // The same file sent again is the same Message, with another Delivery.
+    // A file the Mailbox has already, sent before or received, is the same
+    // Message, with another Delivery.
     let there = sqlx::query_scalar!(
         "SELECT id FROM messages WHERE mailbox_id = $1 AND raw_hash = $2",
         from.mailbox_id,
@@ -172,7 +173,10 @@ pub async fn send(
     .fetch_optional(&mut *write)
     .await?;
     let message_id = match there {
-        Some(id) => id,
+        Some(id) => {
+            ingest::file_under_sent(&mut write, id).await?;
+            id
+        }
         None => ingest::file(&mut write, &parsed, &hash, raw.len(), Filed::Sent, &[]).await?,
     };
     let delivery_id = sqlx::query_scalar!(
@@ -346,6 +350,11 @@ async fn deliver(
     }
     if !row.sending_ready {
         tracing::debug!(%delivery_id, "a Delivery is held: its Domain isn't Sending-ready");
+        // This hold counts towards its 5 days, so Joel hears while he can
+        // still put the Domain right.
+        if waited >= LATE {
+            late(db, delivery_id, &"its Domain isn't Sending-ready".into()).await?;
+        }
         jobs::queue(conn, self::job(delivery_id, LOOK_AGAIN)).await?;
         return Ok(());
     }

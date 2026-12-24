@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::mail::delete_message;
+use common::mail::{add_label, delete_message, label};
 use common::sender::{MESSAGE, Sender};
 use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
@@ -84,6 +84,50 @@ async fn the_same_file_sent_twice_is_one_message_and_two_deliveries(db: PgPool) 
             .await
             .unwrap();
     assert_eq!(counts, (1, 2));
+}
+
+/// Such as a copy of one's own message, saved from the Inbox and sent again.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_file_already_received_goes_under_sent_and_is_read(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    joel.send(MESSAGE).await.unwrap();
+    let message: Uuid = sqlx::query_scalar("SELECT id FROM messages")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    // As it would be had it been received.
+    joel.sql("DELETE FROM message_labels").await;
+    joel.sql("UPDATE messages SET read = false").await;
+    let inbox = label(&db, joel.mailbox, "Inbox", Some("inbox")).await;
+    add_label(&db, joel.mailbox, message, inbox).await;
+    let filed = async || -> (bool, i64, Vec<String>) {
+        sqlx::query_as(
+            "SELECT m.read, m.version, array_agg(l.role ORDER BY l.role)
+             FROM messages m
+             JOIN message_labels ml ON ml.mailbox_id = m.mailbox_id AND ml.message_id = m.id
+             JOIN labels l ON l.mailbox_id = ml.mailbox_id AND l.id = ml.label_id
+             GROUP BY m.mailbox_id, m.id",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let received = filed().await;
+    assert_eq!(
+        (received.0, &received.2[..]),
+        (false, &["inbox".into()][..])
+    );
+
+    joel.send(MESSAGE).await.unwrap();
+
+    let sent = filed().await;
+    assert!(sent.0);
+    assert!(sent.1 > received.1, "Devices fetch the change");
+    assert_eq!(sent.2, ["inbox", "sent"]);
+
+    // Nothing changes the next time, so no Device has it to fetch.
+    joel.send(MESSAGE).await.unwrap();
+    assert_eq!(filed().await, sent);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
