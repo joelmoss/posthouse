@@ -15,7 +15,8 @@ enum Example {
     Is(&'static str),
     /// Apple's envelope around a shared type, which is at this JSON pointer.
     Holds(&'static str, &'static str),
-    /// A type that isn't built yet, and why. No shared type may read it.
+    /// A type that isn't built yet, and why. No shared type may read it and know any field of it
+    /// but `id`.
     NotBuilt(&'static str),
 }
 use Example::{Holds, Is, NotBuilt};
@@ -52,17 +53,17 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("10. Errors and busy servers", Is("Problem")),
 ];
 
-type RoundTrip = fn(&Value) -> Result<(), String>;
+type Rewrite = fn(&Value) -> Result<Value, String>;
 
 macro_rules! types {
     ($($name:ident),* $(,)?) => {
-        &[$((stringify!($name), round_trip::<$name> as RoundTrip)),*]
+        &[$((stringify!($name), rewrite::<$name> as Rewrite)),*]
     };
 }
 
 /// Every shared type, so an example listed as not built is tried against all of them.
 /// `every_shared_type_is_listed` keeps it whole.
-const TYPES: &[(&str, RoundTrip)] = types![
+const TYPES: &[(&str, Rewrite)] = types![
     Assertion,
     Attachment,
     Changes,
@@ -91,11 +92,20 @@ const TYPES: &[(&str, RoundTrip)] = types![
     WorkspaceSummary,
 ];
 
-/// Reads the example as a `T` and writes it back. A field either side doesn't know is lost or
-/// added on the way, so it comes out different.
-fn round_trip<T: Serialize + DeserializeOwned>(example: &Value) -> Result<(), String> {
+/// Reads the example as a `T` and writes it back.
+fn rewrite<T: Serialize + DeserializeOwned>(example: &Value) -> Result<Value, String> {
     let read: T = serde_json::from_value(example.clone()).map_err(|e| e.to_string())?;
-    let written = serde_json::to_value(&read).map_err(|e| e.to_string())?;
+    serde_json::to_value(&read).map_err(|e| e.to_string())
+}
+
+/// Whether the type reads the example and writes the same back. A field either side doesn't know
+/// is lost or added on the way, so it comes out different.
+fn reads_as(name: &str, example: &Value) -> Result<(), String> {
+    let (_, rewrite) = TYPES
+        .iter()
+        .find(|(listed, _)| *listed == name)
+        .unwrap_or_else(|| panic!("{name} isn't in TYPES"));
+    let written = rewrite(example)?;
     if written == *example {
         Ok(())
     } else {
@@ -103,12 +113,21 @@ fn round_trip<T: Serialize + DeserializeOwned>(example: &Value) -> Result<(), St
     }
 }
 
-fn reads_as(name: &str, example: &Value) -> Result<(), String> {
-    let (_, round_trip) = TYPES
-        .iter()
-        .find(|(listed, _)| *listed == name)
-        .unwrap_or_else(|| panic!("{name} isn't in TYPES"));
-    round_trip(example)
+/// The example's own fields that a type reading it knows: those it writes back. None if it can't
+/// read it.
+///
+/// `id` doesn't count. Almost every object has one, so a type such as `UserSummary`, which needs
+/// nothing else, reads them all by accident. Any other field says the type is for this example,
+/// even if it loses the rest, which is the drift to find.
+fn fields_known(rewrite: Rewrite, example: &Value) -> Vec<&str> {
+    let (Some(fields), Ok(written)) = (example.as_object(), rewrite(example)) else {
+        return vec![];
+    };
+    fields
+        .keys()
+        .map(String::as_str)
+        .filter(|field| *field != "id" && written.get(field).is_some())
+        .collect()
 }
 
 struct Found {
@@ -186,11 +205,13 @@ fn every_example_in_the_spec_reads_into_its_type_and_back() {
                 }
             }
             NotBuilt(reason) => {
-                for (name, round_trip) in TYPES {
-                    if round_trip(&found.json).is_ok() {
+                for (name, rewrite) in TYPES {
+                    let known = fields_known(*rewrite, &found.json);
+                    if !known.is_empty() {
                         wrong.push(format!(
-                            "{at}: listed as not built ({reason}), but {name} reads it now; list \
-                             it as Is(\"{name}\")"
+                            "{at}: listed as not built ({reason}), but {name} reads its {} now; \
+                             list it as Is(\"{name}\")",
+                            known.join(", ")
                         ));
                     }
                 }
@@ -198,6 +219,31 @@ fn every_example_in_the_spec_reads_into_its_type_and_back() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A type for an example listed as not built is noticed even if it loses a field, and one that
+/// reads only its `id` isn't taken for it.
+#[test]
+fn a_type_that_loses_a_field_is_still_noticed() {
+    #[derive(Serialize, serde::Deserialize)]
+    struct Forgetful {
+        id: String,
+        status: String,
+        version: i64,
+    }
+    let result = serde_json::json!({
+        "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d33",
+        "status": "applied",
+        "version": 1046,
+        "saved_as": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d14"
+    });
+
+    assert_eq!(
+        fields_known(rewrite::<Forgetful>, &result),
+        ["status", "version"]
+    );
+    assert!(rewrite::<UserSummary>(&result).is_ok());
+    assert!(fields_known(rewrite::<UserSummary>, &result).is_empty());
 }
 
 /// Without this, a type built for an example listed as not built could go unnoticed.
