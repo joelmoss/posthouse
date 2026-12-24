@@ -3,10 +3,15 @@
 //!
 //!     posthouse-server migrate   bring the database up to date, then exit
 //!     posthouse-server serve     serve HTTP until stopped
+//!     posthouse-server missing-raw
+//!                                print the name of each stored message that
+//!                                a Message needs and the object storage
+//!                                lacks, then exit (docs/deleted-mail.md)
 //!
 //! and the operator's commands, which `operator` lists.
 //!
-//! Both read `DATABASE_URL`. `migrate` refuses a database holding a
+//! All read `DATABASE_URL`. `missing-raw` reads the same settings as `serve`.
+//! `migrate` refuses a database holding a
 //! migration it doesn't have, unless `POSTHOUSE_IGNORE_MISSING_MIGRATIONS`
 //! is `yes`, which only the local stack sets (docs/adr/0020). `serve` also reads `POSTHOUSE_AUDIT_DATABASE_URL`
 //! for the audit trail's own role, and listens on `POSTHOUSE_LISTEN`
@@ -33,19 +38,23 @@ use posthouse_server::ingest::Ingest;
 use posthouse_server::lmtp::Lmtp;
 use posthouse_server::outbound::Outbound;
 use posthouse_server::state::{AppState, Settings};
+use posthouse_server::storage::Storage;
+use posthouse_server::storage::blobs::S3;
 use posthouse_server::{
     audit, cleanup, db, deliver, history, http, jobs, live, operator, report, socketmap,
 };
 use std::error::Error;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
 use tokio::sync::watch;
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::{EnvFilter, FilterExt, filter_fn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-const USAGE: &str = "usage: posthouse-server migrate | serve";
+const USAGE: &str = "usage: posthouse-server migrate | serve | missing-raw";
 
 fn main() -> ExitCode {
     // Empty counts as unset, so a template can leave it blank.
@@ -84,6 +93,7 @@ fn main() -> ExitCode {
         match command.map(String::as_str) {
             Some("migrate") => Some(migrate().await),
             Some("serve") => Some(serve().await),
+            Some("missing-raw") => Some(missing_raw().await),
             _ => None,
         }
     });
@@ -134,6 +144,25 @@ async fn migrate() -> Result<(), Box<dyn Error>> {
     let db = db::connect().await?;
     db::migrate(&db, ignore_missing).await?;
     println!("Database is up to date.");
+    Ok(())
+}
+
+/// Prints object names, one a line, and nothing else on standard output, so
+/// posthouse-ops' `bin/mail-bucket recover` can read them.
+async fn missing_raw() -> Result<(), Box<dyn Error>> {
+    let settings = Settings::from_env()?;
+    let storage = Storage {
+        blobs: Arc::new(S3::new(&settings.s3)?),
+        master_key: settings.master_key,
+    };
+    let missing = storage
+        .missing(&db::connect().await?)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut out = std::io::stdout().lock();
+    for name in missing {
+        writeln!(out, "{name}")?;
+    }
     Ok(())
 }
 
