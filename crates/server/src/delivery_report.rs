@@ -9,6 +9,14 @@
 //! Either is filed in the same transaction as its row in `delivery_reports`,
 //! so it is made once, wherever a run stops. Neither is ever answered: it is
 //! put straight in the Mailbox, and is no Delivery itself.
+//!
+//! That transaction isn't the job's own, though other jobs write in theirs
+//! (docs/adr/0017). Every write to a Mailbox goes through a [`MailboxWrite`],
+//! which begins its own, and both kinds are filed by the same code, though
+//! Postfix's have no job. So a report stays when the job that filed it then
+//! fails. That is safe because the row stays with it: the next run finds the
+//! row, and files nothing. The two can't wait for each other either, since the
+//! job's own transaction locks nothing but the job.
 
 use bytes::Bytes;
 use serde_json::json;
