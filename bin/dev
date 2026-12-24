@@ -399,10 +399,12 @@ smoke_sending() {
   tries=0
   [ "$(sql "SELECT state FROM deliveries WHERE id = '$sent'")" = waiting ] \
     && pass "Nothing is sent until sending is turned on" || fail "A message was sent while sending is off"
+  # Without its key it would be tried again only a minute later.
+  record=$(dkim_record "$domain")
+  [ -n "$record" ] || fail "The server didn't make $domain's DKIM key"
   said=$(operator turn-sending-on "bin/dev smoke") || fail "Couldn't turn sending on: $said"
 
   await_arrived "$subject" 3 || fail "The message file didn't arrive for its three recipients"
-  record=$(dkim_record "$domain")
   expect_signed "$domain" "$record" "It is signed as its From Domain" "$tmp"/arrived-{1,2,3}
   [ "$(sed -n 's/^X-Original-To: //p' "$tmp"/arrived-* | sort | tr '\n' ' ')" \
     = "marker-bcc@example.net marker-cc@provider.test marker-to@example.org " ] \
