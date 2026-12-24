@@ -6,6 +6,7 @@ pub mod live;
 pub mod mail;
 pub mod passkey;
 pub mod postfix;
+pub mod reports;
 pub mod sender;
 pub mod web;
 

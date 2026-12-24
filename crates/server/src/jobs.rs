@@ -418,7 +418,7 @@ async fn bring_forward(
     Ok(RunAgain::BroughtForward)
 }
 
-/// Every kind of job the server runs but `deliver`, which `serve` adds: the
+/// Every kind of job the server runs but `deliver` and `report-failure`, which `serve` adds: the
 /// domain checks (docs/build-plan.md, step 6), and removing a deleted
 /// Workspace's stored mail (step 7).
 pub fn every_kind(checks: &Checks, storage: &Storage) -> Kinds {

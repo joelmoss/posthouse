@@ -118,16 +118,20 @@ impl Outbound {
     /// Connects, and names the sender and every recipient of a message.
     /// Postfix is asked for the message only if it accepts them all, so if
     /// it refuses one, nobody is sent it.
+    ///
+    /// Any report Postfix writes about the message gives `envelope_id` back
+    /// (RFC 3461). It may hold only printable ASCII, with no `+` or `=`.
     pub async fn open(
         &self,
         sender: &str,
         recipients: &[String],
+        envelope_id: &str,
         message: &[u8],
     ) -> Result<Accepted, Error> {
         within(
             STEP,
             "naming the recipients",
-            self.name(sender, recipients, message),
+            self.name(sender, recipients, envelope_id, message),
         )
         .await
     }
@@ -136,6 +140,7 @@ impl Outbound {
         &self,
         sender: &str,
         recipients: &[String],
+        envelope_id: &str,
         message: &[u8],
     ) -> Result<Accepted, Error> {
         let stream = TcpStream::connect(&*self.address)
@@ -150,7 +155,10 @@ impl Outbound {
         connection
             .ask("the greeting", "EHLO posthouse", 250)
             .await?;
-        let mut mail = format!("MAIL FROM:<{sender}> SIZE={}", message.len());
+        let mut mail = format!(
+            "MAIL FROM:<{sender}> SIZE={} ENVID={envelope_id}",
+            message.len()
+        );
         if !message.is_ascii() {
             mail.push_str(" BODY=8BITMIME");
         }
@@ -299,7 +307,7 @@ fn refused(what: &'static str, code: u16, text: &str) -> Error {
 }
 
 /// Whether a word is an enhanced status code, such as `5.1.1`.
-fn is_status(word: &str) -> bool {
+pub(crate) fn is_status(word: &str) -> bool {
     let mut parts = 0;
     for part in word.split('.') {
         if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {

@@ -635,11 +635,19 @@ async fn a_dead_deliver_job_cannot_be_run_again(db: PgPool) {
         assert_eq!(joel.state(delivery).await, state);
         // The clean-up has nothing to do for either.
         deliver::queue_missing(&db).await.unwrap();
-        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE dead_at IS NULL")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(pending, 0);
+        let pending: Vec<String> =
+            sqlx::query_scalar("SELECT kind FROM jobs WHERE dead_at IS NULL")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        // Only telling the sender that it failed.
+        let told = if state == "failed" {
+            vec!["report-failure"]
+        } else {
+            vec![]
+        };
+        assert_eq!(pending, told);
+        joel.work().await;
 
         let page = dead_deliver_page(&db, id, state).await;
         assert!(!page.contains("clean-up"), "{page}");

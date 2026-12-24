@@ -325,7 +325,16 @@ impl Ingest {
                 .ok_or("the copy to merge with went while merging")?;
             return Ok(Some(Done::Merged(id)));
         }
-        let message_id = file(&mut write, parsed, &hash, raw.len(), filed, delivered_to).await?;
+        let message_id = file(
+            &mut write,
+            parsed,
+            &hash,
+            raw.len(),
+            filed,
+            delivered_to,
+            None,
+        )
+        .await?;
         write.commit().await?;
         Ok(Some(Done::New(message_id)))
     }
@@ -353,8 +362,8 @@ impl Ingest {
     }
 }
 
-/// Adds a message the Mailbox doesn't have yet: its Message, in its Thread,
-/// under its Label, at the write's version. The raw message is in object
+/// Adds a message the Mailbox doesn't have yet: its Message, in this Thread or
+/// the one it joins by [`thread`], under its Label, at the write's version. The raw message is in object
 /// storage already.
 pub(crate) async fn file(
     write: &mut MailboxWrite,
@@ -363,11 +372,15 @@ pub(crate) async fn file(
     size: usize,
     filed: Filed,
     delivered_to: &[String],
+    thread_id: Option<Uuid>,
 ) -> Result<Uuid, jobs::Error> {
     let mailbox_id = write.mailbox_id();
     let label_id = label(write, filed).await?;
     let references = references(parsed);
-    let thread_id = thread(write, parsed, filed, &references).await?;
+    let thread_id = match thread_id {
+        Some(id) => id,
+        None => thread(write, parsed, filed, &references).await?,
+    };
     let mut delivered_to = delivered_to.to_vec();
     delivered_to.sort();
     delivered_to.dedup();
@@ -547,14 +560,7 @@ async fn thread(
         .await?
     };
     let Some((&earliest, later)) = linked.split_first() else {
-        return sqlx::query_scalar!(
-            "INSERT INTO threads (mailbox_id, subject_key, junk) VALUES ($1, $2, $3) RETURNING id",
-            mailbox_id,
-            parsed.subject_key,
-            filed == Filed::Junk
-        )
-        .fetch_one(&mut **write)
-        .await;
+        return start_thread(write, parsed, filed).await;
     };
     if !later.is_empty() {
         sqlx::query!(
@@ -576,6 +582,23 @@ async fn thread(
         .await?;
     }
     Ok(earliest)
+}
+
+/// Starts a Thread for a new Message.
+pub(crate) async fn start_thread(
+    write: &mut MailboxWrite,
+    parsed: &ParsedMessage,
+    filed: Filed,
+) -> sqlx::Result<Uuid> {
+    let mailbox_id = write.mailbox_id();
+    sqlx::query_scalar!(
+        "INSERT INTO threads (mailbox_id, subject_key, junk) VALUES ($1, $2, $3) RETURNING id",
+        mailbox_id,
+        parsed.subject_key,
+        filed == Filed::Junk
+    )
+    .fetch_one(&mut **write)
+    .await
 }
 
 /// The `Date` header for Postgres: only a time it can hold, with a year from

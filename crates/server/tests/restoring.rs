@@ -127,7 +127,6 @@ async fn a_restore_just_before_the_mark_holds_it(db: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn mail_arrives_and_devices_sync_while_sending_is_off(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    common::mail::label(&db, joel.mailbox, "Inbox", Some("inbox")).await;
     let (app, user, token) = signed_in_user(&db).await;
     common::mail::member(&db, joel.workspace, user).await;
     common::mail::give_access(&db, joel.workspace, joel.mailbox, user).await;

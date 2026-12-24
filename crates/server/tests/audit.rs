@@ -62,6 +62,8 @@ const EXEMPT: &[(&str, &str)] = &[
         "routine work changes it constantly; an operator's own action records itself \
          (docs/adr/0028)",
     ),
+    ("delivery_reports", "mail: which reports a Delivery has had"),
+    ("failed_recipients", "mail: which recipients a report names"),
     (
         "jobs",
         "routine work changes it constantly; an operator's own action records itself \

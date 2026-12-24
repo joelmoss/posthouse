@@ -2,7 +2,11 @@
 //! docs/receiving-mail.md). Each message goes to the ingest worker, and
 //! Postfix gets one reply for each recipient after its data.
 //!
-//! It listens on loopback, or Docker's bridge locally, with no
+//! The outbound Postfix's reports that it gave up on a message come to a second
+//! listener ([`Lmtp::for_reports`], docs/sending-mail.md), which speaks the
+//! same protocol, and which no mail from outside is ever sent to.
+//!
+//! Each listens on loopback, or Docker's bridge locally, with no
 //! authentication: only Postfix may reach it.
 
 use std::sync::Arc;
@@ -14,6 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
+use crate::delivery_report::Reports;
 use crate::ingest::Ingest;
 
 /// Postfix's `message_size_limit`, in bytes (edge/postfix/main.cf).
@@ -35,15 +40,31 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 
 /// The listener, and the limits it keeps.
 pub struct Lmtp {
-    ingest: Ingest,
+    takes: Takes,
     max_size: usize,
     deliveries: Arc<Semaphore>,
 }
 
+/// What a listener's messages are, and what they are given to.
+enum Takes {
+    Mail(Ingest),
+    Reports(Reports),
+}
+
 impl Lmtp {
+    /// A listener for mail, which the inbound Postfix has accepted.
     pub fn new(ingest: Ingest) -> Self {
+        Self::taking(Takes::Mail(ingest))
+    }
+
+    /// A listener for the outbound Postfix's own reports, and nothing else.
+    pub fn for_reports(reports: Reports) -> Self {
+        Self::taking(Takes::Reports(reports))
+    }
+
+    fn taking(takes: Takes) -> Self {
         Self {
-            ingest,
+            takes,
             max_size: MAX_SIZE,
             deliveries: Arc::new(Semaphore::new(MAX_DELIVERIES)),
         }
@@ -162,9 +183,14 @@ impl Lmtp {
                 if !session.greeted || session.mail {
                     return Step::Reply("503 5.5.1 Bad sequence of commands".into());
                 }
-                let Some((_, params)) = keyword(argument, "FROM:").and_then(path) else {
+                let Some((sender, params)) = keyword(argument, "FROM:").and_then(path) else {
                     return Step::Reply("501 5.5.4 Syntax: MAIL FROM:<address>".into());
                 };
+                // A report's envelope has no sender, so that nothing answers it.
+                if matches!(self.takes, Takes::Reports(_)) && !sender.is_empty() {
+                    tracing::warn!("refused mail that isn't a report, sent to where reports go");
+                    return Step::Reply("550 5.7.1 Only reports are taken here".into());
+                }
                 let size = params.split_whitespace().find_map(|param| {
                     let (name, value) = param.split_once('=')?;
                     name.eq_ignore_ascii_case("SIZE")
@@ -215,13 +241,15 @@ impl Lmtp {
                         tracing::warn!("refused a message over the size limit");
                         vec!["552 5.3.4 Message too big".to_owned(); recipients.len()]
                     }
-                    Data::Message(raw) => self
-                        .ingest
-                        .deliver(raw, &recipients)
-                        .await
-                        .into_iter()
-                        .map(|outcome| outcome.reply().to_owned())
-                        .collect(),
+                    Data::Message(raw) => match &self.takes {
+                        Takes::Mail(ingest) => ingest.deliver(raw, &recipients).await,
+                        // It goes to the Mailbox of the Delivery it names,
+                        // whoever it is addressed to.
+                        Takes::Reports(reports) => vec![reports.take(raw).await; recipients.len()],
+                    }
+                    .into_iter()
+                    .map(|outcome| outcome.reply().to_owned())
+                    .collect(),
                 };
                 let text: String = replies.iter().map(|r| format!("{r}\r\n")).collect();
                 if write.write_all(text.as_bytes()).await.is_err() {
