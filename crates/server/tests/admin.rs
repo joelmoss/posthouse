@@ -563,7 +563,7 @@ async fn assert_refused(joel: &Sender, id: Uuid) {
 
 /// What a dead `deliver` job's page says, by the state its Delivery is in now. Each is on the page
 /// for that state only.
-const ADVICE: [(&str, &str); 6] = [
+const ADVICE: [(&str, &str); 7] = [
     ("waiting", "Its Delivery is still waiting"),
     (
         "handing_over",
@@ -572,6 +572,10 @@ const ADVICE: [(&str, &str); 6] = [
     ("handed_over", "Postfix has the message"),
     ("uncertain", "Postfix may or may not have the message"),
     ("failed", "Its Delivery failed, and was not sent"),
+    (
+        "failed after a handover",
+        "Postfix may have the message all the same",
+    ),
     ("gone", "Its Delivery is gone"),
 ];
 
@@ -674,7 +678,12 @@ async fn a_dead_deliver_job_says_what_its_delivery_is_now(db: PgPool) {
             .execute(&db)
             .await
             .unwrap();
-        let page = dead_deliver_page(&db, dead, state).await;
+        // Joel may have closed it as not sent with no log to check.
+        let advice = match state {
+            "failed" => "failed after a handover",
+            _ => state,
+        };
+        let page = dead_deliver_page(&db, dead, advice).await;
         assert!(page.contains(&format!("{delivery}:3")), "{page}");
     }
     joel.sql("DELETE FROM deliveries").await;
@@ -697,6 +706,8 @@ async fn a_dead_deliver_job_with_an_unsettled_delivery_points_to_the_new_one(db:
             .unwrap();
         let page = dead_deliver_page(&db, dead, state).await;
         assert!(page.contains("clean-up will queue a new job"), "{page}");
+        let done = page.contains("There is nothing to do here");
+        assert_eq!(done, state == "waiting", "{page}");
         assert_refused(&joel, dead).await;
 
         deliver::queue_missing(&db).await.unwrap();

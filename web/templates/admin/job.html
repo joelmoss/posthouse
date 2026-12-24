@@ -31,17 +31,24 @@
   {% match delivery.state.as_deref() %}
   {% when Some("waiting") | Some("handing_over") %}
   <p>{% if delivery.state.as_deref() == Some("waiting") %}Its Delivery is still waiting.{% else %}Its Delivery is marked as being handed over, but nobody has recorded how that went.{% endif %}
-  {% if let Some(twin) = twin %}<a href="/jobs/{{ twin.id }}">Another job for it</a> is {% if twin.due %}due already{% else %}waiting, due {{ twin.run_at }}{% endif %}, and will deal with it.{% else %}The hourly clean-up will queue a new job for it.{% endif %} There is nothing to do here.</p>
+  {% if let Some(twin) = twin %}<a href="/jobs/{{ twin.id }}">Another job for it</a> is {% if twin.due %}due already{% else %}waiting, due {{ twin.run_at }}{% endif %}, and will deal with it.{% else %}The hourly clean-up will queue a new job for it.{% endif %} {% if delivery.state.as_deref() == Some("waiting") %}There is nothing to do here.{% else %}That job sends nothing: it makes the Delivery uncertain, unless Postfix's answer comes first. Look here again after it has run.{% endif %}</p>
   {% when Some("uncertain") %}
   <p>Running it again would send nothing. Its Delivery is uncertain: Postfix may or may not have the message. <code>posthouse-server list-uncertain</code>, run on the server, lists it by the name above.</p>
   <p>Check Postfix's log before you resend it, or the message could be sent twice. The steps are in <code>docs/sending-mail.md</code>, under “Uncertain Deliveries”.</p>
   {% when Some("failed") %}
+  {% if delivery.never_handed_over() %}
   <p>Running it again would send nothing. Its Delivery failed, and was not sent. It won't be tried again, so the message has to be sent afresh.</p>
+  {% else %}
+  <p>Running it again would send nothing. Its Delivery is closed as failed, and won't be tried again. But it was once being handed over, so Postfix may have the message all the same.</p>
+  <p>Before you send the message afresh, look for the Delivery's ID, with any number after it, in Postfix's log and the server's errors, or the message could be sent twice.</p>
+  {% endif %}
   {% when Some("handed_over") %}
   <p>Running it again would send nothing. Its Delivery is handed over: Postfix has the message. There is nothing to do here.</p>
   {% when _ %}
   <p>Running it again would send nothing. Its Delivery is gone, since its Mailbox was deleted. There is nothing to do here.</p>
   {% endmatch %}
+  {% else %}
+  <p>Running it again would send nothing, since it names no Delivery.</p>
   {% endif %}
 </section>
 {% else if job.dead_at.is_some() %}
