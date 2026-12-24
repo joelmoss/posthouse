@@ -87,7 +87,8 @@ The job deletes its own row first, so a finished job leaves no row behind.
 Its writes to audited tables are recorded under the actor
 `job: <kind> <id>`.
 
-A job that fails rolls back all its writes. Its attempt and error are then
+A job that fails rolls back all its writes, but for those that `deliver` and
+`report-failure` [make elsewhere](#writes-outside-the-jobs-transaction). Its attempt and error are then
 recorded, and it runs again after 1 minute, then 2, 4, 8, 16 and 32 minutes,
 then 1 hour. After 8 failed attempts it is dead: it never runs again, it is
 logged as an error, and the hourly clean-up deletes it 30 days later.
@@ -97,6 +98,20 @@ panics, or one that carries on after a database error aborted its
 transaction.
 
 On shutdown, each worker finishes the job it is running and stops.
+
+### Writes outside the job's transaction
+
+Two kinds write in transactions of their own, which stay when the job then fails:
+
+- **`deliver`** records its Delivery's state, so that a crash can't hide that
+  Postfix may have the message
+  ([sending mail](sending-mail.md#handing-it-to-postfix)).
+- **`report-failure`** files its report. Every write to a Mailbox is a transaction
+  of its own, which takes the Mailbox's next version, and the same code files
+  Postfix's reports, which have no job. The report and its row in
+  `delivery_reports` are written together, so if the job fails after that, its next
+  run finds the row and files nothing. If it fails before, neither is there, and the
+  next run files it.
 
 ## The kinds of job
 

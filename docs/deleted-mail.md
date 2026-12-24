@@ -51,6 +51,8 @@ Counted from when the server deletes it:
 | What the database held about it: addresses, subject, snippet, attachment names and the message's hash | The database's backups, encrypted | Up to about 32 days |
 | A deleted Workspace's key, itself encrypted under the master key | The database's backups, encrypted | Up to about 32 days |
 | For a message sent from Posthouse, its Delivery: the sender, every recipient, Bcc included, and the message's hash | The live database | As long as its Mailbox exists, then in backups for up to about 32 days |
+| For each report from our own Postfix that it gave up on a message: each recipient's address, and why (`failed_recipients`) | The live database | As long as its Delivery, so as long as its Mailbox exists, then in backups for up to about 32 days |
+| For each report we put in the sender's Inbox: its hash and when it came, with no address (`delivery_reports`) | The live database | The same |
 | The deletion marker, which holds only IDs | The database | 30 days, then in backups for up to about 32 more |
 | A Device's own copy | That Device | Until it next syncs |
 
@@ -64,6 +66,13 @@ or Workspace. Its draft's ID must stay for
 but nothing yet removes the Delivery, or its addresses, after that. The privacy
 policy must say so, or a clean-up must be built first
 ([ADR 0032](adr/0032-what-outlasts-a-deletion-and-what-a-restore-undoes.md)).
+
+**So does what a report said.** Deleting the message, or the
+[report](sending-mail.md#telling-the-sender) itself, leaves both of the rows above.
+They go only with the Delivery. A report is a Message of its own too, with the
+recipients' addresses in it, and Postfix's holds the headers of the message it is
+about, and often its text. Deleting that message doesn't delete the report, which
+lasts until it is deleted itself.
 
 **Why 32 days.** pgBackRest keeps 14 days of nightly backups. The last one
 holding a deleted row can be a day old when the next is taken, and goes only

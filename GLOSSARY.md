@@ -144,9 +144,11 @@ never a Delivery, though an Address delivers into a Mailbox.
 _Avoid_: Send (that is the Action), dispatch
 
 **Report**:
-A Message we put in the sender's Inbox when a Delivery fails, saying who didn't
-get the message. It is in the Thread of the message it is about. One that another
-server sends, or that someone forges, is ordinary mail.
+A Message we put in the sender's Inbox when a Delivery fails, or when our own mail
+server gives up on some of the recipients of one it was handed, saying who didn't
+get the message. It is in the Thread of the message it is about, or starts one if
+that has been deleted. One that another server sends, or that someone forges, is
+ordinary mail.
 _Avoid_: Bounce (for ours), notification, failure notice
 
 **Suppressed address**:
