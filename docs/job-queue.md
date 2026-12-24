@@ -19,8 +19,8 @@ Each job has a page with its payload and last error. A job being run right now
 is still listed as waiting or failing.
 
 To give a dead job another go, unless it is
-[a `deliver` job](#a-dead-deliver-job), first fix what made it fail, then give a reason
-on its page and press "Run again". It is due at once, with all its tries
+[a `deliver` job](#a-dead-deliver-job), first fix what made it fail, then give a
+reason on its page and press "Run again". It is due at once, with all its tries
 again. The audit trail records who did it and why.
 
 Four kinds queue a fresh job with the same key as they die, due a day later:
@@ -37,7 +37,8 @@ Nothing is changed, and the page says so, when the job with the same key:
 - is still running after 5 seconds, or finishes or is queued in that time. Look
   at the page again in a few minutes.
 
-Two people pressing the button at once change one job, once.
+If two people press the button at once, the first changes one job, once. The
+second is told that someone else is running it again, and changes nothing.
 
 A key, payload and last error are shown only for the kinds of job listed in
 `crates/server/src/admin/jobs.rs`, which never read mail. For any other kind
@@ -47,27 +48,28 @@ to that list only once its key, payload and every error it can give, a panic
 included, are known to hold no subject, content or recipient of a message.
 
 `deliver` is not on the list. Its key and payload hold only a Delivery's random
-ID, and the errors it returns only codes and IDs. But it runs the mail parser
-over the raw message, to take its `Bcc` out, and a panic there could quote a
-header.
+ID, which its page shows, and the errors it returns only codes and IDs. But it
+runs the mail parser over the raw message, to take its `Bcc` out, and a panic
+there could quote a header.
 
 ### A dead `deliver` job
 
 A dead `deliver` job can't be run again. Its page has no "Run again", and the
-server refuses the request, changes nothing and writes no audit entry. Running
-it would send nothing, since the job touches only a Delivery that is waiting,
-and this one stopped waiting by the time its job died:
+server refuses the request, changes nothing and writes no audit entry. As the
+job died, its Delivery was settled as failed or uncertain, and the job does
+nothing for one in either state.
 
-- **It failed** if it was waiting. It was not sent.
-- **It is uncertain** if it was being handed over. Postfix may or may not have
-  the message. `posthouse-server list-uncertain` lists it. Check Postfix's log
-  before you resend it, or the message could be sent twice. The steps are in
-  [sending mail](sending-mail.md#uncertain-deliveries).
-- **It is handed over** if Postfix had already said it took the message.
+The page names the Delivery by its ID and handover, as `list-uncertain` and
+Postfix's log do. One that was never handed over has only its ID. The page says
+what state the Delivery is in now, and what to do:
 
-If that couldn't be recorded, the Delivery is still waiting or being handed
-over, and the hourly clean-up queues a new job for it. The dead job's page then
-links to the new one, which does the work.
+| The Delivery is | What to do |
+| --- | --- |
+| Uncertain | Postfix may or may not have the message. Check Postfix's log before you resend it, or the message could be sent twice. The steps are in [sending mail](sending-mail.md#uncertain-deliveries). |
+| Failed | It was not sent, and won't be tried again. The message has to be sent afresh. |
+| Handed over | Nothing. Postfix has the message. |
+| Waiting, or being handed over | Nothing. The job's death couldn't settle it, or it has been resent since. The page links to its new job. If there is none yet, the hourly clean-up queues one. |
+| Gone | Nothing. It was deleted with its Mailbox. |
 
 The kinds that can't be run again are listed in `crates/server/src/jobs.rs`.
 

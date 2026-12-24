@@ -14,6 +14,7 @@
   <div class="field-row"><dt>Queued</dt><dd>{{ job.created_at }}</dd></div>
   <div class="field-row"><dt>Failed tries</dt><dd>{{ job.tries() }}</dd></div>
   <div class="field-row"><dt>ID</dt><dd><code>{{ job.id }}</code></dd></div>
+  {% if let Some(delivery) = delivery %}<div class="field-row"><dt>Delivery</dt><dd><code>{{ delivery.name() }}</code></dd></div>{% endif %}
   {% if job.no_mail() %}
   {% if let Some(key) = job.key %}<div class="field-row"><dt>Key</dt><dd><code>{{ key }}</code></dd></div>{% endif %}
   <div class="field-row"><dt>Payload</dt><dd><pre>{{ payload }}</pre></dd></div>
@@ -26,19 +27,22 @@
 {# Only `deliver` jobs, so this is about Deliveries. #}
 <section class="again" aria-labelledby="again-title">
   <h2 id="again-title">This job can't be run again</h2>
-  {% if let Some(twin) = twin %}
-  <p>Running it again would send nothing. <a href="/jobs/{{ twin.id }}">Another job for the same Delivery</a> is {% if twin.due %}due already{% else %}waiting, due {{ twin.run_at }}{% endif %}, and will deal with it.</p>
-  <p>If the Delivery is uncertain after that, Postfix may or may not have the message.</p>
-  {% else %}
-  <p>Running it again would send nothing. What became of its Delivery depends on how far it had got when this job died:</p>
-  <ul>
-    <li>If it was waiting, it failed, and was not sent.</li>
-    <li>If it was being handed over, it is uncertain: Postfix may or may not have the message.</li>
-    <li>If Postfix had already said it took the message, it is handed over.</li>
-  </ul>
-  <p>If that couldn't be recorded, the hourly clean-up queues a new job for the Delivery.</p>
+  {% if let Some(delivery) = delivery %}
+  {% match delivery.state.as_deref() %}
+  {% when Some("waiting") | Some("handing_over") %}
+  <p>{% if delivery.state.as_deref() == Some("waiting") %}Its Delivery is still waiting.{% else %}Its Delivery is marked as being handed over, but nobody has recorded how that went.{% endif %}
+  {% if let Some(twin) = twin %}<a href="/jobs/{{ twin.id }}">Another job for it</a> is {% if twin.due %}due already{% else %}waiting, due {{ twin.run_at }}{% endif %}, and will deal with it.{% else %}The hourly clean-up will queue a new job for it.{% endif %} There is nothing to do here.</p>
+  {% when Some("uncertain") %}
+  <p>Running it again would send nothing. Its Delivery is uncertain: Postfix may or may not have the message. <code>posthouse-server list-uncertain</code>, run on the server, lists it by the name above.</p>
+  <p>Check Postfix's log before you resend it, or the message could be sent twice. The steps are in <code>docs/sending-mail.md</code>, under “Uncertain Deliveries”.</p>
+  {% when Some("failed") %}
+  <p>Running it again would send nothing. Its Delivery failed, and was not sent. It won't be tried again, so the message has to be sent afresh.</p>
+  {% when Some("handed_over") %}
+  <p>Running it again would send nothing. Its Delivery is handed over: Postfix has the message. There is nothing to do here.</p>
+  {% when _ %}
+  <p>Running it again would send nothing. Its Delivery is gone, since its Mailbox was deleted. There is nothing to do here.</p>
+  {% endmatch %}
   {% endif %}
-  <p>To see which Deliveries are uncertain, and since when, run <code>posthouse-server list-uncertain</code> on the server. Check Postfix's log before you resend one, or the message could be sent twice. The steps are in <code>docs/sending-mail.md</code>, under “Uncertain Deliveries”.</p>
 </section>
 {% else if job.dead_at.is_some() %}
 <section class="again" aria-labelledby="again-title">

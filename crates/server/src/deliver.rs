@@ -7,7 +7,7 @@ use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -271,10 +271,52 @@ pub(crate) fn job(delivery_id: Uuid, after: Duration) -> NewJob {
 
 /// The Delivery a `deliver` job is for, from its payload.
 fn delivery_of(job: &Job) -> Result<Uuid, jobs::Error> {
-    job.payload["delivery_id"]
-        .as_str()
-        .and_then(|id| id.parse().ok())
-        .ok_or_else(|| format!("no delivery_id in {}", job.payload).into())
+    delivery_id(&job.payload).ok_or_else(|| format!("no delivery_id in {}", job.payload).into())
+}
+
+fn delivery_id(payload: &Value) -> Option<Uuid> {
+    payload["delivery_id"].as_str()?.parse().ok()
+}
+
+/// The Delivery a job is for, as it is now. It holds nothing from mail.
+pub(crate) struct Subject {
+    id: Uuid,
+    handovers: i32,
+    /// Nothing once the Delivery is gone, with its Mailbox.
+    pub(crate) state: Option<String>,
+}
+
+impl Subject {
+    /// Its ID and its latest handover, as `list-uncertain` and Postfix's log name it. Only its ID,
+    /// if it was never handed over.
+    pub(crate) fn name(&self) -> String {
+        match self.handovers {
+            0 => self.id.to_string(),
+            handover => format!("{}:{handover}", self.id),
+        }
+    }
+}
+
+/// The Delivery a `deliver` job with this payload is for.
+pub(crate) async fn subject(
+    conn: &mut PgConnection,
+    payload: &Value,
+) -> sqlx::Result<Option<Subject>> {
+    let Some(id) = delivery_id(payload) else {
+        return Ok(None);
+    };
+    let now = sqlx::query!("SELECT state, handovers FROM deliveries WHERE id = $1", id)
+        .fetch_optional(conn)
+        .await?;
+    let (state, handovers) = match now {
+        Some(now) => (Some(now.state), now.handovers),
+        None => (None, 0),
+    };
+    Ok(Some(Subject {
+        id,
+        handovers,
+        state,
+    }))
 }
 
 /// The parts of the mail edge a Delivery goes through.

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT kind, key, attempts, to_jsonb(dead_at) AS \"dead_at!\", to_jsonb(run_at) AS \"run_at!\"\n           FROM jobs\n           WHERE id = $1 AND dead_at IS NOT NULL\n           FOR UPDATE",
+  "query": "SELECT kind, key, attempts, to_jsonb(dead_at) AS \"dead_at!\", to_jsonb(run_at) AS \"run_at!\"\n           FROM jobs\n           WHERE id = $1 AND dead_at IS NOT NULL\n           FOR UPDATE NOWAIT",
   "describe": {
     "columns": [
       {
@@ -62,5 +62,5 @@
       null
     ]
   },
-  "hash": "0fdbc128c737cad71a9eefc334aa91bb244dcc60c9ccd5f4b739f3e0ef7e19e7"
+  "hash": "b91abc2ecfae9871ba2b195b19b4b37e44fbd7c2e522e2045d2d7a194a938cb0"
 }

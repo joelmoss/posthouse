@@ -256,8 +256,9 @@ pub async fn delete_dead(db: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// The kinds whose dead jobs are never run again, since that would do nothing: a `deliver` job works
-/// only on a Delivery that is waiting, and its death leaves the Delivery failed or uncertain.
+/// The kinds whose dead jobs are never run again. As a `deliver` job dies, its Delivery is settled
+/// as failed or uncertain, and the job does nothing for one in either state. If settling it failed,
+/// the clean-up queues a new job (`deliver::queue_missing`).
 const NEVER_RUN_AGAIN: &[&str] = &[crate::deliver::DELIVER_JOB];
 
 /// Whether a dead job of this kind can be run again.
@@ -274,12 +275,14 @@ pub enum RunAgain {
     BroughtForward,
     /// No dead job has this ID. Someone else may have run it again first.
     NotDead,
-    /// Its kind is one that running again does nothing for ([`can_run_again`]). Nothing was changed.
-    NoUse,
+    /// Its kind is never run again ([`can_run_again`]). Nothing was changed.
+    NotThisKind,
+    /// Someone else is running this job again at this moment. Nothing was changed.
+    SomeoneElse,
     /// Another job with its key is due already. Nothing was changed.
     AlreadyDue,
-    /// A job with its key is running, someone else is running this one again and didn't finish in
-    /// time, or a job with its key finished or was queued while this waited. Nothing was changed.
+    /// A job with its key is running, or one finished or was queued while this waited. Nothing was
+    /// changed.
     Busy,
 }
 
@@ -292,17 +295,23 @@ pub enum RunAgain {
 ///
 /// The change is recorded in the audit trail as `acting` says, against the job that is now due,
 /// since the jobs table itself isn't audited. The dead job's row is locked first, so of two calls at
-/// once only one changes anything.
+/// once only one changes anything. The other doesn't wait for it: by the time it could go on, the
+/// work may be done, and the next run queued, which it would then bring forward.
 pub async fn run_again(db: &PgPool, id: Uuid, acting: &Acting<'_>) -> sqlx::Result<RunAgain> {
     match try_run_again(db, id, acting).await {
         // Another job took the key after this looked for one.
         Err(sqlx::Error::Database(error)) if error.is_unique_violation() => Ok(RunAgain::Busy),
-        // lock_not_available
-        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
-            Ok(RunAgain::Busy)
-        }
+        Err(error) if is_locked(&error) => Ok(RunAgain::Busy),
         done => done,
     }
+}
+
+/// Whether a statement failed because another transaction holds a lock it needs.
+fn is_locked(error: &sqlx::Error) -> bool {
+    // lock_not_available
+    error
+        .as_database_error()
+        .is_some_and(|error| error.code().as_deref() == Some("55P03"))
 }
 
 async fn try_run_again(db: &PgPool, id: Uuid, acting: &Acting<'_>) -> sqlx::Result<RunAgain> {
@@ -315,16 +324,19 @@ async fn try_run_again(db: &PgPool, id: Uuid, acting: &Acting<'_>) -> sqlx::Resu
         r#"SELECT kind, key, attempts, to_jsonb(dead_at) AS "dead_at!", to_jsonb(run_at) AS "run_at!"
            FROM jobs
            WHERE id = $1 AND dead_at IS NOT NULL
-           FOR UPDATE"#,
+           FOR UPDATE NOWAIT"#,
         id
     )
     .fetch_optional(&mut *tx)
-    .await?;
-    let Some(dead) = dead else {
-        return Ok(RunAgain::NotDead);
+    .await;
+    let dead = match dead {
+        Ok(Some(dead)) => dead,
+        Ok(None) => return Ok(RunAgain::NotDead),
+        Err(error) if is_locked(&error) => return Ok(RunAgain::SomeoneElse),
+        Err(error) => return Err(error),
     };
     if !can_run_again(&dead.kind) {
-        return Ok(RunAgain::NoUse);
+        return Ok(RunAgain::NotThisKind);
     }
     let twin = sqlx::query_scalar!(
         "SELECT id FROM jobs WHERE key = $1 AND dead_at IS NULL",
@@ -368,8 +380,8 @@ async fn bring_forward(
     id: Uuid,
     acting: &Acting<'_>,
 ) -> sqlx::Result<RunAgain> {
-    // By the clock, not now(), which is when this transaction began: another call may have brought
-    // the job forward to a later time than that while this one waited for it.
+    // By the clock, not now(), which is when this transaction began: other work may have brought
+    // the job forward to a later time than that while this waited for it.
     let waiting = sqlx::query!(
         r#"SELECT kind, to_jsonb(run_at) AS "run_at!", run_at <= clock_timestamp() AS "due!"
            FROM jobs
