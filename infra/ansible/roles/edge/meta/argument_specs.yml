@@ -13,10 +13,16 @@ argument_specs:
         renews it, and reloads Postfix.
       - Installs Postfix from Debian, with edge/postfix/ and production's
         settings, for inbound mail only.
+      - Installs the outbound Postfix beside it, with edge/postfix-outbound/, as a
+        service of its own on loopback, its log filtered. It doesn't turn
+        sending on.
       - Only the real server may use the real mail name.
     options:
       edge_mail_name:
         description: Mail's name, from posthouse_mail_name, or the server's host name.
+        type: str
+      edge_outbound_name:
+        description: The outbound Postfix's own name, which must differ from mail's name.
         type: str
       edge_site_name:
         description: The website's name, from posthouse_site_name.

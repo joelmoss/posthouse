@@ -9,6 +9,11 @@
 edge_mail_name: >-
   {{ posthouse_mail_name | default(inventory_hostname) | lower | regex_replace('\\.$', '') }}
 
+# The outbound Postfix's own name, which must not be mail's name: the inbound
+# one refuses a server that greets it with its own. It shows in the Received
+# header of mail we send, and nothing looks it up.
+edge_outbound_name: out.{{ edge_mail_name }}
+
 # The website's name (the backend role's posthouse_site_name). When mail's
 # name differs, Caddy serves mail's name too, only to get its certificate,
 # and redirects it to the website.

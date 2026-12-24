@@ -1,0 +1,112 @@
+---
+# The outbound Postfix, which sends the server's mail (docs/sending-mail.md).
+# It has settings, a queue and a service of its own, and shares only the
+# package with the inbound one, so either can stop, restart or break without
+# the other. It comes last in the role: receiving mail never waits for it.
+#
+# Nothing here turns sending on. That is an operator's command, on the server.
+- name: Check the outbound Postfix's name
+  ansible.builtin.assert:
+    that: edge_outbound_name != edge_mail_name
+    fail_msg: >-
+      The outbound Postfix's own name can't be mail's name, {{ edge_mail_name }}:
+      the inbound one would refuse its mail as looping back.
+    quiet: true
+
+# Whether this is its first run here, which a preview can't finish.
+- name: Look for the outbound Postfix's service
+  ansible.builtin.stat:
+    path: /etc/systemd/system/{{ edge_outbound_service }}
+  register: edge_outbound_installed
+
+- name: Make its folders
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.owner }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ edge_outbound_config }}", owner: root, mode: "0755"}
+    - {path: "{{ edge_outbound_queue }}", owner: root, mode: "0755"}
+    - {path: "{{ edge_outbound_data }}", owner: postfix, mode: "0700"}
+  loop_control:
+    label: "{{ item.path }}"
+
+# Debian's service for a second instance would start this one with nothing
+# filtering its log. `postfix start`, by hand, goes to it.
+- name: Keep Debian's own service off it
+  ansible.builtin.file:
+    src: /dev/null
+    dest: /etc/systemd/system/postfix@outbound.service
+    state: link
+  notify: Reload systemd
+
+- name: Set its main settings
+  ansible.builtin.template:
+    src: outbound-main.cf.j2
+    dest: "{{ edge_outbound_config }}/main.cf"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload the outbound Postfix
+
+- name: Set its services
+  ansible.builtin.copy:
+    src: "{{ edge_shared_base }}/postfix-outbound/master.cf"
+    dest: "{{ edge_outbound_config }}/master.cf"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload the outbound Postfix
+
+- name: Install the filter its log goes through
+  ansible.builtin.copy:
+    src: "{{ edge_shared_base }}/postfix-outbound/log-filter"
+    dest: "{{ edge_outbound_log_filter }}"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart the outbound Postfix
+
+- name: Install its service
+  ansible.builtin.template:
+    src: posthouse-postfix-outbound.service.j2
+    dest: /etc/systemd/system/{{ edge_outbound_service }}
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart the outbound Postfix
+
+- name: Install the script that restarts it once Postfix's package is upgraded
+  ansible.builtin.template:
+    src: posthouse-postfix-outbound-upgraded.j2
+    dest: /usr/local/sbin/posthouse-postfix-outbound-upgraded
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Have apt run it after every install
+  ansible.builtin.copy:
+    content: |
+      // Managed by Ansible, from infra/ansible/roles/edge
+      DPkg::Post-Invoke { "/usr/local/sbin/posthouse-postfix-outbound-upgraded"; };
+    dest: /etc/apt/apt.conf.d/56posthouse-postfix-outbound
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Check its settings
+  ansible.builtin.command: postfix -c {{ edge_outbound_config }} check
+  changed_when: false
+
+# In a preview of its first run there is no service to start yet.
+- name: Run the outbound Postfix
+  ansible.builtin.systemd_service:
+    name: "{{ edge_outbound_service }}"
+    state: started
+    enabled: true
+    daemon_reload: "{{ not edge_outbound_installed.stat.exists }}"
+  when: edge_outbound_installed.stat.exists or not ansible_check_mode

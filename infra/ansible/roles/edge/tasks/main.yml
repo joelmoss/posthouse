@@ -85,3 +85,6 @@
 
 - name: Set up Postfix
   ansible.builtin.import_tasks: postfix.yml
+
+- name: Set up the outbound Postfix
+  ansible.builtin.import_tasks: outbound.yml

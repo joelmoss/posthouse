@@ -1,0 +1,56 @@
+# {{ ansible_managed }}
+# Not Debian's postfix@.service: that one restarts whenever the inbound instance
+# does, and runs Postfix with its log going wherever Postfix sends it.
+[Unit]
+Description=The outbound Postfix, which sends the server's mail (docs/sending-mail.md)
+After=network.target nss-lookup.target
+# One that fails is started again 5 seconds later. After 5 starts in a minute it
+# stays stopped, and the watch script says so.
+StartLimitIntervalSec=1min
+StartLimitBurst=5
+
+[Service]
+Environment=MAIL_CONFIG={{ edge_outbound_config }}
+# The filter is the main process, and all Postfix writes goes down its pipe. If
+# it dies, systemd kills Postfix too: nothing runs with its log unfiltered.
+ExecStart={{ edge_outbound_log_filter }} postfix start-fg
+# What it prints is in the log too, so it needn't pass the filter by.
+ExecReload=/bin/sh -c 'postfix reload >/dev/null 2>&1'
+SyslogIdentifier=postfix-outbound
+# Told to stop, the filter stops Postfix and passes on the rest of its log.
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# Whatever goes wrong with Postfix's own settings, it can't reach the system log
+# except through the filter.
+InaccessiblePaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout
+
+# Root, since Postfix's master is, to run its other processes as its own user.
+# It writes only its queue and its data folder. It never runs a user's
+# programs, as the inbound one's package allows for.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_KILL
+ProtectSystem=strict
+ReadWritePaths={{ edge_outbound_queue }} {{ edge_outbound_data }}
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# IPv4 only (edge/postfix-outbound/main.cf).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -27,6 +27,21 @@
     name: postfix
     state: reloaded
 
+# Deliveries under way carry on through a reload, which a restart would cut
+# short. Neither one touches the inbound Postfix. A preview of its first run has
+# no service for them.
+- name: Reload the outbound Postfix
+  ansible.builtin.systemd_service:
+    name: "{{ edge_outbound_service }}"
+    state: reloaded
+  when: edge_outbound_installed.stat.exists or not ansible_check_mode
+
+- name: Restart the outbound Postfix
+  ansible.builtin.systemd_service:
+    name: "{{ edge_outbound_service }}"
+    state: restarted
+  when: edge_outbound_installed.stat.exists or not ansible_check_mode
+
 # Only a server that is already running: Ansible never starts it (the backend
 # role). systemd_service has no try-restart.
 - name: Restart the server if it's running
