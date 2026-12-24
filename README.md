@@ -70,7 +70,8 @@ from one macOS to the next, so:
 
 - The pictures are recorded on macOS 27, the `snapshotMacOS` in
   `ThreadRowViewTests.swift`.
-- CI runs an older macOS and skips them. Every other test still runs there.
+- CI runs on macOS 27 too, so it compares them. If its runner's macOS changes, it
+  skips them, and every other test still runs there.
 - On any other macOS, outside CI, the snapshot test fails and says what to
   do, so an upgrade can't quietly stop it.
 - `bin/test-mac-vm` runs the view tests in a throwaway [Tart](https://tart.run)
