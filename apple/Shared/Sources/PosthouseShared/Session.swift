@@ -156,9 +156,19 @@ public final class Session {
     /// deleted before that, whatever fails.
     ///
     /// Throws, and stays signed out, when the server can't say who signed in,
-    /// or when the Keychain won't keep the pair:
+    /// or when the Keychain won't let an older pair go or keep the new one:
     /// without it the next launch couldn't sign in.
     public func signIn(with tokens: TokenPair) async throws {
+        // The engine tells the store this sign-in's History. An older pair left in the Keychain is
+        // from before it: if the new pair then weren't kept, the next launch would use the old one,
+        // be told its Device was revoked, and delete the store.
+        do {
+            try keychain.delete()
+        } catch {
+            report(.error, String(describing: error))
+            abandon(tokens)
+            throw error
+        }
         let kept: KeptStore
         do {
             kept = try await makeAuth().keptStore(

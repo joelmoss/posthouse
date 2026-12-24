@@ -372,6 +372,56 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     #expect(try Data(contentsOf: store) == Data("kept".utf8))
 }
 
+/// A pair an earlier sign-out couldn't delete is from before this sign-in. Once the store has this
+/// sign-in's History, a launch with that pair would be told its Device was revoked, and delete it.
+@MainActor
+@Test func anOldPairThatWontDeleteFailsTheSignInBeforeItLooksAtTheMail() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    let items = FakeSecItems()
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: items)
+    try keychain.save(aPair(refresh: "secret-refresh-old"))
+    let engines = FakeEngines()
+    let reports = Reports()
+    let auth = FakeAuth()
+    let session = aSession(
+        keychain: keychain, engines: engines, reports: reports, dataDirectory: dataDirectory,
+        auth: auth)
+
+    items.fail("delete", with: errSecInteractionNotAllowed)
+    await #expect(throws: TokenKeychainError.self) { try await session.signIn(with: aPair()) }
+    await waitUntil { auth.signedOut == [aPair()] }
+
+    #expect(auth.checks == 0)
+    #expect(engines.opened == nil)
+    #expect(session.state == .signedOut(nil))
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+    #expect(reports.entries.count == 1)
+    #expect(reports.entries.first?.hasPrefix("error Keychain delete failed") == true)
+}
+
+@MainActor
+@Test func aSignInWhosePairWontSaveLeavesNoOldPairForTheNextLaunch() async throws {
+    let (dataDirectory, store) = try aKeptStore()
+    defer { try? FileManager.default.removeItem(at: dataDirectory) }
+    let items = FakeSecItems()
+    let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: items)
+    try keychain.save(aPair(refresh: "secret-refresh-old"))
+    items.fail("update", with: errSecInteractionNotAllowed)
+    items.fail("add", with: errSecInteractionNotAllowed)
+    let session = aSession(
+        keychain: keychain, engines: FakeEngines(), dataDirectory: dataDirectory)
+    await #expect(throws: TokenKeychainError.self) { try await session.signIn(with: aPair()) }
+
+    let engines = FakeEngines()
+    let next = aSession(keychain: keychain, engines: engines, dataDirectory: dataDirectory)
+    next.restore()
+
+    #expect(next.state == .signedOut(nil))
+    #expect(engines.opened == nil)
+    #expect(try Data(contentsOf: store) == Data("kept".utf8))
+}
+
 /// Offline, nobody can say whose the kept mail is, so it stays shut.
 @MainActor
 @Test func aSignInThatCantCheckWhoseMailIsKeptFails() async throws {

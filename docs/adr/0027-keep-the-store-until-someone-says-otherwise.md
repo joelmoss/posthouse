@@ -46,6 +46,9 @@ one that won't open is still deleted and synced again. #157 ends that.
 - To tell a revoked token from one a restore lost, the server compares Histories.
   So a store records its User and the server's History at sign-in, before the app
   keeps the tokens.
+- A token from before a restore, beside a store that names the History after it,
+  would look revoked. So a sign-in removes any older tokens before anything else,
+  and fails if they won't go.
 - Mail can stay on a device where nobody is signed in, until the same User signs
   in again or someone agrees to delete it. The store isn't encrypted beyond what
   the device does for every file.

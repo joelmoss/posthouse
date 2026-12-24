@@ -60,8 +60,13 @@ public final class FakeAuth: Auth, @unchecked Sendable {
         fatalError("a fake has no handle")
     }
 
+    /// How many times `keptStore` was asked.
+    public var checks: Int { lock.withLock { _checks } }
+    private var _checks = 0
+
     public override func keptStore(dataDir: String, tokens: TokenPair) async throws -> KeptStore {
-        try kept.get()
+        lock.withLock { _checks += 1 }
+        return try kept.get()
     }
 
     public override func signOut(tokens: TokenPair) async throws {
