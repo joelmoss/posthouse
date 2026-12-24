@@ -485,8 +485,9 @@ smoke_sending() {
   expect_report "$refused" "refused-marker@example.org 5.1.1 550" \
     "When another server refuses a recipient, the sender is told, in the message's Thread"
   tries=0
+  # Under a queue ID if it had taken the other recipient first, or NOQUEUE.
   until "${compose[@]}" logs --no-log-prefix stand-in > "$tmp/stand-in.log" 2>&1 \
-    && grep -q 'NOQUEUE: reject: RCPT from .*: 550 5.1.1' "$tmp/stand-in.log"; do
+    && grep -q ': reject: RCPT from .*: 550 5.1.1' "$tmp/stand-in.log"; do
     [ $tries -lt 20 ] || fail "The stand-in's log doesn't show the refused recipient"
     tries=$((tries + 1)); sleep 0.5
   done
