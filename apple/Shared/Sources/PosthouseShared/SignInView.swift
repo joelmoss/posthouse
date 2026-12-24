@@ -110,7 +110,10 @@ public struct SignInView: View {
             presenting: session.keptMail
         ) { _ in
             Button("Delete and Sign In", role: .destructive) { deleteKeptMail() }
+            // Return's button, so a second Return on the password, just as this appears, deletes
+            // nothing.
             Button("Cancel", role: .cancel) { session.cancelSignIn() }
+                .keyboardShortcut(.defaultAction)
         } message: { kept in
             Text(kept.text)
         }
