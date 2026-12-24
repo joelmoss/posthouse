@@ -267,16 +267,10 @@ impl Engine {
         std::fs::create_dir_all(&config.data_dir).map_err(EngineError::bug)?;
         // The store first: if it is a newer engine's, so is the directory.
         let path = config.data_dir.join(STORE_FILE);
-        let store = match config.signed_in {
-            Some(signed_in) => open_confirmed(&path, signed_in)?,
-            None => Store::open_on_trial(&path)?,
-        };
-        std::fs::create_dir_all(config.data_dir.join(BODIES_DIR)).map_err(EngineError::bug)?;
+        let (store, last) = open_store(&path, &config)?;
         let api = Api::new(seams.transport, &config.app);
         let dropped = Arc::new(AtomicBool::new(false));
-        let history = store.last_me()?.map(|last| last.history);
-        // Nothing after this can fail.
-        store.accept()?;
+        let history = last.map(|last| last.history);
         let session = Arc::new(Session::new(api, tokens, history, token_store));
         let dispatch = log::dispatch(logger, seams.log_level);
         let bodies = Arc::new(Bodies::new(
@@ -478,30 +472,41 @@ impl Engine {
     }
 }
 
-/// Opens the store if it is this User's or empty, and tells it who signed in.
-/// `Auth::kept_store` said so earlier, but the file may have changed or stopped
-/// reading since. The store is still on trial.
-fn open_confirmed(path: &Path, signed_in: LastMe) -> Result<Store, EngineError> {
+/// Opens the store, and says what it last heard of the Device. At a sign-in it opens only if it is
+/// this User's or empty, and records who signed in: `Auth::kept_store` said so earlier, but the file
+/// may have changed or stopped reading since. Nothing that opening the engine does after this can
+/// fail, so a store that won't do is left as it was.
+fn open_store(path: &Path, config: &EngineConfig) -> Result<(Store, Option<LastMe>), EngineError> {
     // A path that can't be looked at may hold one.
     let existed = path.try_exists().unwrap_or(true);
-    let opened = Store::open_on_trial(path).and_then(|store| {
-        let last = store.last_me()?;
-        let own = last.is_some_and(|last| last.user_id == signed_in.user_id)
-            || store.mailboxes()?.is_empty();
-        if own {
+    let mut confirmed = config.signed_in.is_none();
+    let opened = Store::open_checked(path, |w| -> Result<_, EngineError> {
+        if let Some(signed_in) = config.signed_in {
+            let last = w.last_me()?;
+            let own = last.is_some_and(|last| last.user_id == signed_in.user_id)
+                || w.mailboxes()?.is_empty();
+            if !own {
+                return Err(EngineError::StoreNotConfirmed);
+            }
             // Each Mailbox keeps the History it was synced in, so one from before a restore still
             // resyncs.
-            store.write(move |w| w.set_last_me(signed_in))?;
+            w.set_last_me(signed_in)?;
         }
-        Ok((store, own))
+        confirmed = true;
+        let last = w.last_me()?;
+        make_bodies_dir(&config.data_dir)?;
+        Ok(last)
     });
-    match opened {
-        Ok((store, true)) => Ok(store),
-        Ok((_, false)) => Err(EngineError::StoreNotConfirmed),
-        Err(error @ store::Error::TooNew { .. }) => Err(error.into()),
-        Err(_) if existed => Err(EngineError::StoreNotConfirmed),
-        Err(error) => Err(error.into()),
-    }
+    opened.map_err(|error| match error {
+        EngineError::StoreTooNew => error,
+        _ if existed && !confirmed => EngineError::StoreNotConfirmed,
+        error => error,
+    })
+}
+
+/// Makes the folder the bodies go in, if it isn't there.
+pub(crate) fn make_bodies_dir(data_dir: &Path) -> Result<(), EngineError> {
+    std::fs::create_dir_all(data_dir.join(BODIES_DIR)).map_err(EngineError::bug)
 }
 
 impl Drop for Engine {

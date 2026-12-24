@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use posthouse_protocol::{LabelRole, Person};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
 pub use bodies::BodySource;
@@ -38,9 +38,6 @@ const MIGRATIONS: &[&str] = &[
 const READERS: usize = 4;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How many pages the WAL grows to before SQLite checkpoints it: its own default.
-const AUTO_CHECKPOINT: i64 = 1000;
 
 /// Why a store call failed. What it says is logged and reported, so it never quotes SQLite, whose
 /// messages can hold the store's path, nor a value from the store, which could be mail.
@@ -142,68 +139,77 @@ impl Store {
     /// migrations an older engine's store lacks. A newer engine's store
     /// fails with [`Error::TooNew`], and every file stays as it was.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
-        Store::open_at(path.as_ref(), MIGRATIONS)
-    }
-
-    /// `open`, for a caller that can still fail. Until it calls [`Store::accept`], a WAL that was
-    /// there, or that a migration made, never goes into the database file, which may be damaged.
-    /// The next open that works checks it in.
-    pub(crate) fn open_on_trial(path: &Path) -> Result<Store> {
-        Store::open_trial_at(path, MIGRATIONS)
+        Store::open_checked(path.as_ref(), |_| Ok(())).map(|(store, ())| store)
     }
 
     /// `open`, for an engine that knows these migrations.
+    #[cfg(test)]
     fn open_at(path: &Path, migrations: &[&str]) -> Result<Store> {
-        let store = Store::open_trial_at(path, migrations)?;
-        store.accept()?;
-        Ok(store)
+        Store::open_checked_at(path, migrations, |_| Ok(())).map(|(store, ())| store)
     }
 
-    /// `open_on_trial`, for an engine that knows these migrations.
-    fn open_trial_at(path: &Path, migrations: &[&str]) -> Result<Store> {
-        // Before the store is opened for writing, which alone changes its
-        // files: closing it again would check its WAL in and delete it.
-        check_version(version_on_disk(path)?, migrations)?;
-        let mut conn = open_writer(path, has_wal(path)?)?;
-        if migrate(&mut conn, migrations)? {
-            // Now there is a WAL, if there wasn't.
-            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        }
+    /// `open`, for a caller with more that can fail. `check` runs once the store is migrated, in the
+    /// migrations' transaction, and may write. If it fails, or anything else does, none of it is
+    /// committed, so an older engine can still open the store.
+    pub(crate) fn open_checked<T, E: From<Error>>(
+        path: &Path,
+        check: impl FnOnce(&Writes<'_>) -> Result<T, E>,
+    ) -> Result<(Store, T), E> {
+        Store::open_checked_at(path, MIGRATIONS, check)
+    }
 
+    /// `open_checked`, for an engine that knows these migrations.
+    fn open_checked_at<T, E: From<Error>>(
+        path: &Path,
+        migrations: &[&str],
+        check: impl FnOnce(&Writes<'_>) -> Result<T, E>,
+    ) -> Result<(Store, T), E> {
+        let mut conn = open_writer(path, migrations)?;
+        // Everything that can fail comes before the commit.
         let readers = Readers::open(path)?;
+        let (hand_over, handed) = mpsc::channel::<Connection>();
         let (writer, jobs) = mpsc::channel::<Job>();
         let writer_thread = std::thread::Builder::new()
             .name("posthouse-store-writer".into())
             .spawn(move || {
+                // None comes if the open fails.
+                let Ok(mut conn) = handed.recv() else { return };
                 for job in jobs {
                     job(&mut conn);
                 }
-            })?;
+            })
+            .map_err(Error::from)?;
 
-        Ok(Store {
+        let tx = migrate(&mut conn, migrations)?;
+        let checked = check(&Writes::new(&tx))?;
+        tx.commit().map_err(Error::from)?;
+
+        // The store is this engine's now, so nothing below may fail the open. All that is lost if
+        // these don't work is some speed, and a smaller WAL.
+        let _ = conn.pragma_update(None, "cache_spill", true);
+        let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+        // The thread waits for it, so this can't fail either.
+        let _ = hand_over.send(conn);
+
+        let store = Store {
             writer: Some(writer),
             writer_id: writer_thread.thread().id(),
             writer_thread: Some(writer_thread),
             readers,
-        })
+        };
+        Ok((store, checked))
     }
 
-    /// Ends the trial [`Store::open_on_trial`] began: SQLite checkpoints the WAL as it grows, and as
-    /// the store closes.
-    pub(crate) fn accept(&self) -> Result<()> {
-        let (reply, answer) = mpsc::sync_channel(1);
-        let job: Job = Box::new(move |conn| {
-            let accepted = conn
-                .pragma_update(None, "wal_autocheckpoint", AUTO_CHECKPOINT)
-                .and_then(|()| {
-                    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
-                });
-            let _ = reply.send(accepted);
-        });
-        let writer = self.writer.as_ref().ok_or(Error::WriterStopped)?;
-        writer.send(job).map_err(|_| Error::WriterStopped)?;
-        answer.recv().map_err(|_| Error::WriterStopped)??;
-        Ok(())
+    /// Reads the store as this engine would find it, and leaves it as it was: an older engine's is
+    /// migrated only for `read`.
+    pub(crate) fn inspect<T>(
+        path: &Path,
+        read: impl FnOnce(&Writes<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = open_writer(path, MIGRATIONS)?;
+        let tx = migrate(&mut conn, MIGRATIONS)?;
+        // Dropping the transaction rolls it back.
+        read(&Writes::new(&tx))
     }
 
     /// Runs `f` on the writer thread, inside one transaction, and waits for
@@ -268,9 +274,13 @@ impl Drop for Store {
     }
 }
 
-/// A connection that writes, and never checkpoints the WAL by itself. With `keep_wal`, closing it
-/// leaves the WAL alone too.
-fn open_writer(path: &Path, keep_wal: bool) -> Result<Connection> {
+/// A connection that writes, to a store no newer than `migrations`. Until it commits, it changes
+/// neither the database file nor the WAL, and closing it leaves a WAL that was there alone.
+fn open_writer(path: &Path, migrations: &[&str]) -> Result<Connection> {
+    // Before the store is opened for writing, which alone changes its files: closing it again would
+    // check its WAL in and delete it.
+    check_version(version_on_disk(path)?, migrations)?;
+    let keep_wal = has_wal(path)?;
     let conn = Connection::open(path)?;
     // Before any pragma, so that one waits for another opener too.
     conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -280,15 +290,16 @@ fn open_writer(path: &Path, keep_wal: bool) -> Result<Connection> {
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(Error::NotWal(mode));
     }
-    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    // Or a transaction too big for the cache goes into the WAL before it commits.
+    conn.pragma_update(None, "cache_spill", false)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
 }
 
-/// Runs the migrations the store hasn't run, sets its `user_version`, and says whether there were
-/// any. It reads the version and migrates inside one `IMMEDIATE` transaction, so a second opener of
-/// a new file waits, then sees the version reached.
-fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<bool> {
+/// Runs the migrations the store hasn't run, and sets its `user_version`, in the transaction it
+/// returns, for the caller to commit. It is `IMMEDIATE` and reads the version too, so a second
+/// opener of a new file waits, then sees the version reached.
+fn migrate<'c>(conn: &'c mut Connection, migrations: &[&str]) -> Result<Transaction<'c>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let done: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     // Again, since a newer engine may have opened the store meanwhile.
@@ -302,8 +313,7 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<bool> {
     if done < known {
         tx.pragma_update(None, "user_version", known)?;
     }
-    tx.commit()?;
-    Ok(done < known)
+    Ok(tx)
 }
 
 /// Fails if a store at version `found` is a newer engine's.
@@ -626,6 +636,81 @@ mod tests {
             assert_eq!(store.synced_version(MAILBOX).unwrap(), Some(7));
             assert_eq!(store.synced_history(MAILBOX).unwrap(), None);
             assert_eq!(store.last_me().unwrap(), None);
+        }
+    }
+
+    /// Opens the store as an engine that knows these migrations does, reading who it belongs to.
+    fn open_for_its_owner(path: &Path, migrations: &[&str]) -> Result<Option<LastMe>> {
+        Store::open_checked_at(path, migrations, |w| w.last_me()).map(|(_, last)| last)
+    }
+
+    /// The store opens and migrates, then who it belongs to can't be read, or the commit fails. The
+    /// first migration is bigger than SQLite's cache, which would otherwise write some of it to the
+    /// WAL before the commit.
+    #[test]
+    fn a_store_whose_owner_cant_be_read_is_left_unmigrated() {
+        let later = "CREATE TABLE later (what BLOB);
+            INSERT INTO later SELECT zeroblob(100000) FROM (VALUES (1), (2), (3), (4), (5), (6)),
+              (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10));";
+        let known: Vec<&str> = MIGRATIONS.iter().copied().chain([later]).collect();
+        // SQLite checks a deferred reference as it commits.
+        let wont_commit = "CREATE TABLE later (id BLOB REFERENCES messages (id)
+              DEFERRABLE INITIALLY DEFERRED);
+            CREATE UNIQUE INDEX later_messages ON messages (id);
+            INSERT INTO later VALUES (x'00');";
+        let wont_commit: Vec<&str> = MIGRATIONS.iter().copied().chain([wont_commit]).collect();
+        for wal_left in [true, false] {
+            let running = tempfile::tempdir().unwrap();
+            let path = running.path().join("store.sqlite");
+            let store = Store::open(&path).unwrap();
+            store
+                .write(|w| {
+                    w.put_mailbox(&MailboxSummary {
+                        id: MAILBOX,
+                        workspace_id: Uuid::from_u128(0xa4),
+                        primary_address: None,
+                        version: 1,
+                    })?;
+                    w.apply_message(MAILBOX, &message())?;
+                    w.tx.execute("INSERT INTO last_me VALUES (1, x'00', x'00')", [])?;
+                    Ok(())
+                })
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let copy = dir.path().join("store.sqlite");
+            if wal_left {
+                let wal = "store.sqlite-wal";
+                std::fs::copy(path.with_file_name(wal), copy.with_file_name(wal)).unwrap();
+            } else {
+                drop(store);
+            }
+            std::fs::copy(&path, &copy).unwrap();
+            // SQLite works the `-shm` out again from the WAL.
+            let contents = || {
+                let mut files = files(&dir);
+                files.remove(&OsString::from("store.sqlite-shm"));
+                files
+            };
+            let before = contents();
+
+            let failed = open_for_its_owner(&copy, &known);
+
+            assert!(matches!(failed, Err(Error::Sqlite(_))), "{failed:?}");
+            assert!(contents() == before, "a file changed: {:?}", names(&dir));
+            let failed = Store::open_at(&copy, &wont_commit).map(drop);
+            assert!(matches!(failed, Err(Error::Sqlite(_))), "{failed:?}");
+            assert!(contents() == before, "a file changed: {:?}", names(&dir));
+            let store = Store::open(&copy).unwrap();
+            assert_eq!(store.thread(MAILBOX, THREAD).unwrap(), [message()]);
+            store
+                .write(|w| Ok(w.tx.execute("DELETE FROM last_me", [])?))
+                .unwrap();
+            drop(store);
+
+            assert_eq!(open_for_its_owner(&copy, &known).unwrap(), None);
+            assert_eq!(version_on_disk(&copy).unwrap(), known.len() as i64);
+            let store = Store::open_at(&copy, &known).unwrap();
+            assert_eq!(store.thread(MAILBOX, THREAD).unwrap(), [message()]);
         }
     }
 }

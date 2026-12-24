@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use posthouse_protocol::{
-    Assertion, NewDevice, PasskeyOptions, PasskeySignIn, PasswordSignIn, TokenPair,
+    Assertion, MailboxSummary, NewDevice, PasskeyOptions, PasskeySignIn, PasswordSignIn, TokenPair,
 };
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-use crate::engine::{EngineError, STORE_FILE, runtime, time_after};
+use crate::engine::{EngineError, STORE_FILE, make_bodies_dir, runtime, time_after};
 use crate::store::{self, LastMe, Store};
 use crate::sync::AppVersion;
 use crate::sync::client::{Api, Failure};
@@ -138,13 +138,12 @@ impl Auth {
         tokens: &TokenPair,
     ) -> Result<KeptStore, EngineError> {
         let path = data_dir.join(STORE_FILE);
+        let store_path = path.clone();
         let read = move || -> store::Result<_> {
             if !path.try_exists()? {
                 return Ok(None);
             }
-            let store = Store::open_on_trial(&path)?;
-            let (last, mailboxes) = (store.last_me()?, store.mailboxes()?);
-            Ok(Some((store, last, mailboxes)))
+            Store::inspect(&path, |w| Ok((w.last_me()?, w.mailboxes()?))).map(Some)
         };
         let read = self.handle.spawn_blocking(read).await;
         let kept = read.map_err(|_| EngineError::bug("reading the store panicked"))?;
@@ -159,7 +158,7 @@ impl Auth {
             user_id: me.user.id,
             history: me.history,
         };
-        let (store, last, mailboxes) = match kept {
+        let (last, mailboxes) = match kept {
             Ok(Some(kept)) => kept,
             Ok(None) => return Ok(KeptStore::Usable { signed_in }),
             Err(_) => return Ok(KeptStore::Unreadable { signed_in }),
@@ -179,11 +178,26 @@ impl Auth {
             // From before stores said whose they are. It is this User's only
             // if they can open every Mailbox in it, and now it says so.
             None => {
-                let listed = |id| me.mailboxes.iter().any(|m| m.id == id);
-                if !mailboxes.iter().all(|kept| listed(kept.id)) {
+                let listed = move |kept: &[MailboxSummary]| {
+                    kept.iter()
+                        .all(|kept| me.mailboxes.iter().any(|m| m.id == kept.id))
+                };
+                if !listed(&mailboxes) {
                     return Ok(KeptStore::Unreadable { signed_in });
                 }
-                let claim = move || store.write(move |w| w.set_last_me(signed_in));
+                // The claim is the first thing to commit to the store, its migrations too. So the
+                // folder that opening the engine also needs comes first.
+                make_bodies_dir(data_dir)?;
+                let claim = move || {
+                    Store::open_checked(&store_path, |w| {
+                        // It may have changed since it was read.
+                        if w.last_me()?.is_some() || !listed(&w.mailboxes()?) {
+                            return Err(EngineError::StoreNotConfirmed);
+                        }
+                        Ok(w.set_last_me(signed_in)?)
+                    })
+                    .map(drop)
+                };
                 match self.handle.spawn_blocking(claim).await {
                     Ok(Ok(())) => Ok(KeptStore::Usable { signed_in }),
                     _ => Ok(KeptStore::Unreadable { signed_in }),
