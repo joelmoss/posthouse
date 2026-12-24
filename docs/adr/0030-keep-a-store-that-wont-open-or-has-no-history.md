@@ -25,7 +25,12 @@ the store may hold Actions and drafts that exist nowhere else.
   newer engine turns out to have used is kept, and the app says to update.
 - A store the person was told is kept is never deleted at a later launch. A delete
   moves the store aside first. If the store then won't delete, or the app quits
-  before it does, the app puts it back, then or at a later launch.
+  before it does, the app puts it back, then or at a later launch or sign-in.
+- A store that was moved aside may be someone else's. A launch puts back only one
+  that was beside its own tokens. A sign-in puts back any, and the engine then
+  opens it only for its own User.
+- A store whose database has gone, and whose changes are still in SQLite's `-wal`
+  file, is a store that won't open. SQLite would delete those changes.
 
 ## A Device told `device-revoked` whose store has no History
 
@@ -54,4 +59,6 @@ either, and guessing wrong could lose drafts.
 - A store that never opens again stays on the Mac until the person agrees to
   delete it.
 - If the app quits after the person agreed to a delete and before the store went,
-  the mail is back at the next launch, and they are asked again.
+  the mail is back at the next launch or sign-in, and they are asked again.
+- A store moved aside stays there for as long as another store is in its place, or
+  nobody signs in. Nothing in the app shows it.
