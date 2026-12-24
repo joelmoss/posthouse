@@ -503,6 +503,20 @@ smoke_routing() {
   grep -q "without Rspamd's verdict" "$tmp/server.log" \
     && fail "Mail to a Receiving Domain arrived without Rspamd's verdict" || pass "Rspamd scanned what came back in"
 
+  # In production, that mail comes from the machine the inbound Postfix is on, and
+  # Postfix adds headers to its own machine's. Here the outbound one is another
+  # machine, so this comes from the inbound one's own container and address.
+  subject="bare $(uuidgen)"
+  "${compose[@]}" exec -T postfix python3 - "$from" "hello@$receiving" "$subject" <<'PY' || fail "Postfix refused mail from its own address"
+import smtplib, socket, sys
+sender, recipient, subject = sys.argv[1:]
+with smtplib.SMTP(socket.gethostbyname(socket.gethostname()), 25) as smtp:
+    smtp.sendmail(sender, recipient, f"From: {sender}\r\nSubject: {subject}\r\n\r\nHello\r\n")
+PY
+  expect_filed "$subject" "inbox hello@$receiving" "Mail from the inbound Postfix's own address arrives"
+  [ "$(sql "SELECT date IS NULL AND message_id_header IS NULL FROM messages WHERE subject = '$subject'")" = t ] \
+    && pass "It adds no Date or Message-ID, which would break a signature" || fail "Postfix added a header to it"
+
   # Its Domain changes stage while it waits in Postfix's queue, and for a time
   # the server can't be asked.
   sql "BEGIN; SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
