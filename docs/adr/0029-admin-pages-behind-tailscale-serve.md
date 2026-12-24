@@ -1,4 +1,4 @@
-# 0028. Admin pages on a Unix socket, behind `tailscale serve`
+# 0029. Admin pages on a Unix socket, behind `tailscale serve`
 
 Accepted, 2026-12-22.
 

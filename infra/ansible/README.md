@@ -74,7 +74,7 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
    itself, since unattended-upgrades installs only Debian's security fixes.
    It also serves the admin pages on the tailnet, at
    `https://mx1.<posthouse_tailnet_domain>:8443`, with `tailscale serve`
-   ([ADR 0028](../../docs/adr/0028-admin-pages-behind-tailscale-serve.md)).
+   ([ADR 0029](../../docs/adr/0029-admin-pages-behind-tailscale-serve.md)).
    The tailnet must have HTTPS certificates turned on, on the DNS page of
    Tailscale's admin console, and its access rules must let the people allowed
    reach the server on port 8443.

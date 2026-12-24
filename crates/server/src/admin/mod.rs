@@ -1,5 +1,5 @@
 //! The admin pages: the audit trail and the job queue, for Posthouse's staff
-//! (docs/adr/0028).
+//! (docs/adr/0029).
 //!
 //! They are served on a Unix socket of their own, never on a port, so nothing
 //! outside this machine can reach them, and neither can the public website.

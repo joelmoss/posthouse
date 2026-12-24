@@ -1,5 +1,5 @@
 ---
-# The admin pages (docs/adr/0028). tailscaled answers on the tailnet with a
+# The admin pages (docs/adr/0029). tailscaled answers on the tailnet with a
 # certificate of its own, and passes each request to the server's Unix socket
 # with the name of the Tailscale user it is from. The server needn't be
 # running, or even shipped: until it is, tailscaled answers 502.

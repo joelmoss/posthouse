@@ -9,7 +9,7 @@ did to a Delivery or a job. It is read on the admin pages. The table is made in
 
 Open `https://<the server's tailnet name>:8443/audit` from a device signed in
 to Tailscale as someone allowed in
-([ADR 0028](adr/0028-admin-pages-behind-tailscale-serve.md)). With `bin/dev
+([ADR 0029](adr/0029-admin-pages-behind-tailscale-serve.md)). With `bin/dev
 serve` running, `bin/dev admin` serves the same pages at
 http://localhost:8091.
 

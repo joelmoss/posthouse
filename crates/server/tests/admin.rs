@@ -1,4 +1,4 @@
-//! The admin pages (docs/adr/0028): who is let in, the audit trail's filters,
+//! The admin pages (docs/adr/0029): who is let in, the audit trail's filters,
 //! the job queue, and running a dead job again.
 
 mod common;
