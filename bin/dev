@@ -484,9 +484,12 @@ smoke_sending() {
     && pass "Postfix's log finds a Delivery by its ID" || fail "The outbound Postfix's log doesn't show the Delivery's ID"
   expect_report "$refused" "refused-marker@example.org 5.1.1 550" \
     "When another server refuses a recipient, the sender is told, in the message's Thread"
-  "${compose[@]}" logs --no-log-prefix stand-in > "$tmp/stand-in.log" 2>&1
-  grep -q 'NOQUEUE: reject: RCPT from .*: 550 5.1.1' "$tmp/stand-in.log" \
-    || fail "The stand-in's log doesn't show the refused recipient"
+  tries=0
+  until "${compose[@]}" logs --no-log-prefix stand-in > "$tmp/stand-in.log" 2>&1 \
+    && grep -q 'NOQUEUE: reject: RCPT from .*: 550 5.1.1' "$tmp/stand-in.log"; do
+    [ $tries -lt 20 ] || fail "The stand-in's log doesn't show the refused recipient"
+    tries=$((tries + 1)); sleep 0.5
+  done
   for log in server outbound stand-in rspamd; do
     # Only a count: the lines hold what mustn't be shown.
     ! grep -qiE "marker|$run" "$tmp/$log.log" \
