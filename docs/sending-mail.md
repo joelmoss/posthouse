@@ -98,10 +98,11 @@ sending is off then as well.
 3. Run `list-uncertain`, and settle each one, as
    [Uncertain Deliveries](#uncertain-deliveries) says. After a restore, look in
    Postfix's log for the Delivery's ID with any handover number, not only the one
-   listed, since it may have been tried several times after the backup. If the log
-   was lost with the server, nobody can know: close it as not sent, unless a second
-   copy does less harm than none. The sender is then told that, as far as we can
-   tell, it didn't arrive.
+   listed, since it may have been tried several times after the backup. A resend
+   uses those numbers again, so later the log can have two messages with one name:
+   if either was taken, it has gone. If the log was lost with the server, nobody
+   can know: close it as not sent, unless a second copy does less harm than none.
+   The sender is then told that, as far as we can tell, it didn't arrive.
 4. Run `turn-sending-on "restored on <date>"`. It says how many Deliveries were
    waiting: those made since the restore, and any sent again in step 3.
 
@@ -192,13 +193,21 @@ too. When it becomes uncertain, only Joel is.
 goes on talking to Postfix while another run takes the job. The second makes the
 Delivery uncertain. The first's answer may still come:
 
-- That Postfix took the message is certain, so the Delivery becomes handed over,
-  even if it was uncertain, or was put back to waiting to be resent.
-- That Postfix refused it changes nothing. Only Joel puts an uncertain Delivery
-  back to waiting.
-- An answer counts only for its own handover, so it never undoes a later one.
-- If Joel had closed it as not sent, or sent it again, an error tells him that
-  the first had gone after all.
+- **That Postfix took the message is certain,** so the Delivery becomes handed over,
+  even if it was uncertain, or was put back to waiting to be resent. Postfix's
+  [report](#telling-the-sender) that it gave up is the same proof.
+- **It counts whichever handover it is for,** even if a later one was refused for
+  now. Every handover gives Postfix the same message for the same people, so any of
+  them is proof that it has gone and mustn't go again. The number says only which
+  try Postfix took.
+- **A refusal, or an answer that never comes, counts only for its own handover,** and
+  never undoes another. One that comes once the Delivery is uncertain changes
+  nothing: only Joel puts that back to waiting.
+- **A failed Delivery stays failed,** as one closed as not sent is. An error tells Joel
+  that Postfix took it after all.
+- **If Postfix takes two handovers, two copies go.** Nothing can stop that once Joel
+  has resent it and Postfix has taken it again. An error tells him that it may have
+  gone twice, unless a restore gave both handovers the same number.
 
 **A dead job that couldn't settle its Delivery.** The job queue lets a job die
 even when what its death should leave can't be written. The hourly clean-up
@@ -313,9 +322,10 @@ has been resent and is uncertain again. Resending starts its 5 days again.
 The ID is in the message each recipient gets, and in a bounce, which gives the
 message's headers back.
 
-If Postfix [reports](#telling-the-sender) that it gave up on an uncertain
-Delivery's message, it must have had it, so the Delivery becomes handed over by
-itself.
+If Postfix [reports](#telling-the-sender) that it gave up on a Delivery's message,
+it must have had it. So one that is uncertain, or waiting to be resent, becomes
+handed over by itself, whichever handover the report names. After a restore, that
+can be one the database doesn't know.
 
 ### The client and the log
 

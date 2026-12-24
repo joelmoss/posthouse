@@ -7,7 +7,7 @@ mod common;
 
 use common::mail::{history, restore};
 use common::postfix::OnData;
-use common::reports::{Listening, report_on};
+use common::reports::{Listening, bounce, report_on};
 use common::sender::Sender;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
@@ -292,4 +292,52 @@ async fn joel_is_told_once_of_a_restore_and_how_many_deliveries_are_uncertain(db
         "{alerts:?}"
     );
     assert!(alerts[0].contains("uncertain=3"), "{alerts:?}");
+}
+
+/// Each says only what is so.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn joel_is_told_when_postfix_had_one_that_failed_or_went_again(db: PgPool) {
+    const FAILED: &str = "on record as failed";
+    const TWICE: &str = "may have gone twice";
+    let joel = Sender::allowed(&db).await;
+    let postfix = Listening::start(&joel).await;
+    let logs = Logs::default();
+    let _logging = logs.catch();
+    let cases = [
+        // Its state, the handover it is at, the one Postfix reports on, and what Joel is told.
+        ("failed", 1, 1, Some(FAILED)),
+        ("failed", 1, 2, Some(FAILED)),
+        ("handed_over", 1, 1, None),
+        ("handed_over", 2, 1, Some(TWICE)),
+        ("handed_over", 1, 2, Some(TWICE)),
+        ("handing_over", 2, 1, Some(TWICE)),
+        ("uncertain", 2, 1, Some(TWICE)),
+        ("uncertain", 1, 2, None),
+        ("waiting", 2, 1, None),
+        ("waiting", 1, 2, None),
+    ];
+    for (state, at, reported, told) in cases {
+        let delivery = joel.send(MESSAGE).await.unwrap();
+        sqlx::query("UPDATE deliveries SET state = $2, handovers = $3 WHERE id = $1")
+            .bind(delivery)
+            .bind(state)
+            .bind(at)
+            .execute(&db)
+            .await
+            .unwrap();
+        let id = format!("{delivery}:{reported}");
+
+        postfix.bring(&bounce(&id, &id, &[])).await;
+
+        let alerts = logs.alerts();
+        assert_eq!(
+            alerts.len(),
+            usize::from(told.is_some()),
+            "{state} {at} {reported}: {alerts:?}"
+        );
+        assert!(
+            alerts.iter().all(|alert| alert.contains(told.unwrap())),
+            "{alerts:?}"
+        );
+    }
 }

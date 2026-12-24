@@ -544,10 +544,11 @@ async fn hand_over(
         }
         Err(error) => {
             if !unmark(db, delivery_id, handover).await? {
-                // Another run found the mark meanwhile, and Joel settles it.
+                // Another run found the mark meanwhile, and Joel settles it, or
+                // Postfix's report of another handover has.
                 tracing::warn!(
                     %delivery_id, handover, %error,
-                    "a Delivery that another run found handing over wasn't taken"
+                    "a Delivery wasn't taken, and its state had changed meanwhile"
                 );
                 return Ok(Tried::Settled);
             }
@@ -659,34 +660,62 @@ async fn unmark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<b
     Ok(unmarked.rows_affected() > 0)
 }
 
-/// Records that Postfix took the message. It is certain, however late it
-/// comes, whether from Postfix's answer or from its report that it then gave
-/// up, so it also settles a Delivery another run has made uncertain, and
-/// one put back to waiting since, which must not go again.
+/// Records that Postfix took the message at this handover, as its answer says,
+/// or its report that it then gave up. Either is certain, however late it comes.
+///
+/// So it settles a Delivery that another run has made uncertain, or that was
+/// put back to waiting, whichever handover the Delivery is at by now. The number
+/// says only which try Postfix took. Each try gives it the same message for the
+/// same people, so any of them is proof that it has gone and mustn't go again:
+///
+/// - An earlier one: its answer was lost, Joel resent it, and Postfix refused
+///   that for now. Left waiting, it would go to everyone twice.
+/// - A later one: the database was restored from a backup made before it. A
+///   resend then uses again the numbers of tries the backup doesn't know, and
+///   which of the two Postfix means makes no difference here.
+///
+/// The higher number is kept, so none is given out again. Nothing can be done
+/// once Postfix has taken two handovers: two copies go.
 pub(crate) async fn handed_over(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<()> {
-    let recorded = sqlx::query!(
-        "UPDATE deliveries SET state = 'handed_over', state_changed_at = now()
-         WHERE id = $1 AND handovers = $2 AND state IN ('waiting', 'handing_over', 'uncertain')",
+    let settled = sqlx::query!(
+        "UPDATE deliveries d
+         SET state = 'handed_over', state_changed_at = now(), handovers = greatest(d.handovers, $2)
+         FROM (SELECT id, state, handovers FROM deliveries WHERE id = $1 FOR UPDATE) was
+         WHERE d.id = was.id AND was.state IN ('waiting', 'handing_over', 'uncertain')
+         RETURNING was.state, was.handovers",
         delivery_id,
         handover
     )
-    .execute(db)
+    .fetch_optional(db)
     .await?;
-    if recorded.rows_affected() == 0 {
-        let as_said = sqlx::query_scalar!(
-            r#"SELECT handovers = $2 AND state = 'handed_over' AS "as_said!"
-               FROM deliveries WHERE id = $1"#,
-            delivery_id,
-            handover
-        )
-        .fetch_optional(db)
-        .await?;
-        if as_said == Some(false) {
-            tracing::error!(
-                %delivery_id, handover,
-                "Postfix took a Delivery that was settled as not sent, or sent again, meanwhile"
-            );
+    let twice = match settled {
+        // A later handover was begun, and Postfix may have taken that too.
+        Some(was) => was.state != "waiting" && was.handovers > handover,
+        None => {
+            let now = sqlx::query!(
+                "SELECT state, handovers FROM deliveries WHERE id = $1",
+                delivery_id
+            )
+            .fetch_optional(db)
+            .await?;
+            match now {
+                Some(now) if now.state == "failed" => {
+                    tracing::error!(
+                        %delivery_id, handover,
+                        "Postfix took a Delivery that is on record as failed"
+                    );
+                    false
+                }
+                Some(now) => now.handovers != handover,
+                None => false,
+            }
         }
+    };
+    if twice {
+        tracing::error!(
+            %delivery_id, handover,
+            "Postfix took a Delivery at another handover than the latest on record, so it may have gone twice"
+        );
     }
     Ok(())
 }

@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries d\n         SET state = 'handed_over', state_changed_at = now(), handovers = greatest(d.handovers, $2)\n         FROM (SELECT id, state, handovers FROM deliveries WHERE id = $1 FOR UPDATE) was\n         WHERE d.id = was.id AND was.state IN ('waiting', 'handing_over', 'uncertain')\n         RETURNING was.state, was.handovers",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "handovers",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "handovers"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b9fbc17ac3452bab573cbb03ad952a1dbad60bb91824f54d84b4cd292fd90774"
+}
