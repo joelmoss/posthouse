@@ -11,6 +11,7 @@ use common::mail::*;
 use common::*;
 use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
+use posthouse_server::ingest::{Ingest, Outcome};
 use posthouse_server::master_key::LOCAL_MASTER_KEY;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
@@ -171,6 +172,133 @@ async fn copying_needs_both_the_mailbox_and_the_message(db: PgPool) {
         let error = copy(&db, &[(given, Uuid::nil())]).await.unwrap_err();
         assert!(error.to_string().contains(missing), "{error}");
     }
+}
+
+/// A Mailbox that takes mail for joel@example.com, with its Inbox and Junk.
+async fn receiving(db: &PgPool) -> Uuid {
+    let workspace = workspace(db, "Moss household").await;
+    let mailbox = mailbox(db, workspace).await;
+    primary_address(db, workspace, mailbox, "joel@example.com").await;
+    sqlx::query("UPDATE domains SET stage = 'verified', dbl_clean_at = now()")
+        .execute(&mut setup(db).await)
+        .await
+        .unwrap();
+    label(db, mailbox, "Inbox", Some("inbox")).await;
+    label(db, mailbox, "Junk", Some("junk")).await;
+    mailbox
+}
+
+/// Delivers a message with this Message-ID that refers to these, as Postfix
+/// would, and returns its Message's ID.
+async fn arrives(db: &PgPool, id: &str, subject: &str, references: &[&str], junk: bool) -> Uuid {
+    let action = if junk { "add header" } else { "no action" };
+    let raw = format!(
+        "Received: from mail.example.org (mail.example.org [192.0.2.1])\r\n\
+         \tby mx.posthouse.test (Postfix) with ESMTP id 17B40C6D19\r\n\
+         \tfor <joel@example.com>; Fri, 04 Dec 2026 19:26:09 +0000 (UTC)\r\n\
+         From: ada@example.org\r\nTo: joel@example.com\r\nSubject: {subject}\r\n\
+         Message-ID: {id}\r\nReferences: {}\r\n\
+         X-Rspamd-Action: {action}\r\n\
+         X-Spamd-Result: default: False [0.40 / 15.00];\r\n\r\n{id}\r\n",
+        references.join(" ")
+    );
+    let outcomes = Ingest::new(db.clone(), StandIns::default().storage())
+        .deliver(raw.into(), &["joel@example.com".to_owned()])
+        .await;
+    assert_eq!(outcomes, [Outcome::Delivered]);
+    sqlx::query_scalar("SELECT id FROM messages WHERE message_id_header = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// The Thread and version of the Message with this Message-ID.
+async fn threaded(db: &PgPool, id: &str) -> (Uuid, i64) {
+    sqlx::query_as("SELECT thread_id, version FROM messages WHERE message_id_header = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_joins_a_reply_that_arrived_while_it_was_gone(db: PgPool) {
+    let mailbox = receiving(&db).await;
+    let lunch = arrives(&db, "<lunch@x>", "Lunch", &[], false).await;
+    let copied = copied(&db, mailbox, lunch).await;
+    delete_message(&db, mailbox, lunch).await;
+    arrives(&db, "<reply@x>", "Re: Lunch", &["<lunch@x>"], false).await;
+    let reply = threaded(&db, "<reply@x>").await;
+
+    paste(&db, &copied).await.unwrap();
+
+    let back = threaded(&db, "<lunch@x>").await;
+    assert_eq!(back, (reply.0, version(&db, mailbox).await));
+    assert_eq!(threaded(&db, "<reply@x>").await, reply, "the reply stays");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_merges_the_threads_it_links_into_the_earliest(db: PgPool) {
+    let mailbox = receiving(&db).await;
+    let parent = arrives(&db, "<parent@x>", "Lunch", &[], false).await;
+    let lunch = arrives(&db, "<lunch@x>", "Re: Lunch", &["<parent@x>"], false).await;
+    let copied = copied(&db, mailbox, lunch).await;
+    delete_message(&db, mailbox, lunch).await;
+    delete_message(&db, mailbox, parent).await;
+    // Two replies to it, neither of which names the other, and two that link to
+    // it but aren't its conversation: another subject, and Junk.
+    arrives(&db, "<one@x>", "Re: Lunch", &["<lunch@x>"], false).await;
+    arrives(&db, "<two@x>", "Re: Lunch", &["<lunch@x>"], false).await;
+    arrives(&db, "<other@x>", "Dinner", &["<lunch@x>"], false).await;
+    arrives(&db, "<junk@x>", "Re: Lunch", &["<lunch@x>"], true).await;
+    let one = threaded(&db, "<one@x>").await;
+    let two = threaded(&db, "<two@x>").await;
+    let other = threaded(&db, "<other@x>").await;
+    let junk = threaded(&db, "<junk@x>").await;
+    assert_ne!(one.0, two.0);
+
+    paste(&db, &copied).await.unwrap();
+
+    let written = (one.0, version(&db, mailbox).await);
+    assert_eq!(threaded(&db, "<lunch@x>").await, written);
+    assert_eq!(threaded(&db, "<two@x>").await, written, "moved, and synced");
+    assert_eq!(threaded(&db, "<one@x>").await, one);
+    assert_eq!(threaded(&db, "<other@x>").await, other);
+    assert_eq!(threaded(&db, "<junk@x>").await, junk);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE id = $1")
+        .bind(two.0)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the merged Thread goes");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn junk_comes_back_to_a_thread_of_its_own(db: PgPool) {
+    let mailbox = receiving(&db).await;
+    arrives(&db, "<lunch@x>", "Lunch", &[], false).await;
+    let spam = arrives(&db, "<spam@x>", "Re: Lunch", &["<lunch@x>"], true).await;
+    let lunch = threaded(&db, "<lunch@x>").await;
+    let old = threaded(&db, "<spam@x>").await.0;
+    let copied = copied(&db, mailbox, spam).await;
+    delete_message(&db, mailbox, spam).await;
+    sqlx::query("DELETE FROM threads WHERE id = $1")
+        .bind(old)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    paste(&db, &copied).await.unwrap();
+
+    assert_eq!(threaded(&db, "<spam@x>").await.0, old);
+    assert_eq!(threaded(&db, "<lunch@x>").await, lunch);
+    let junk: bool = sqlx::query_scalar("SELECT junk FROM threads WHERE id = $1")
+        .bind(old)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(junk, "nothing later joins it");
 }
 
 /// The command itself, against an object storage that holds nothing.
