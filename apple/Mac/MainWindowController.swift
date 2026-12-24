@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import PosthouseShared
 
 /// The signed-in window: the sidebar, the Thread list and the reader, in an
@@ -12,6 +13,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     let listController: ThreadListViewController
     let readerController: ReaderViewController
     private let session: Session
+    /// Up now, saying that a change couldn't be kept.
+    private(set) var failure: NSAlert?
+    /// Shows an alert on the window until it is closed. Tests, whose windows never show, only note
+    /// it.
+    var present: (NSAlert, NSWindow, _ closed: @escaping () -> Void) -> Void = {
+        alert, window, closed in
+        alert.beginSheetModal(for: window) { _ in closed() }
+    }
 
     init(session: Session) {
         self.session = session
@@ -42,7 +51,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
         split.splitViewItems = [sidebar, list, reader]
 
-        let window = NSWindow(contentViewController: split)
+        let window = MailWindow(contentViewController: split)
+        window.takesChanges = { [weak session] in session?.takesChanges ?? false }
         window.styleMask = [
             .titled, .closable, .miniaturizable, .resizable, .fullSizeContentView,
         ]
@@ -77,6 +87,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         listController.onChange = { [weak self] in self?.showMarks() }
         readerController.onChange = { [weak self] in self?.showMarks() }
         session.actions.onFailure = { [weak self] in self?.sayChangeFailed() }
+        watchSignOut()
         showMarks()
     }
 
@@ -92,9 +103,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     private var target: (mailboxID: Uuid, threadID: Uuid, shows: (MarkedFlag) -> Bool)? {
         let reader = readerController.reader
         let inReader = (window?.firstResponder as? NSView)?.isDescendant(of: readerController.view)
-        if inReader != true, let mailboxID = listController.list.view?.mailboxId,
-            let row = listController.list.selectedRow
-        {
+        let list = listController.list
+        if inReader != true, list.selectedThreadID != nil {
+            // None for the moment while a sync moves its row, rather than another Thread.
+            guard let mailboxID = list.view?.mailboxId, let row = list.selectedRow else {
+                return nil
+            }
             return (mailboxID, row.threadId, row.shows)
         }
         guard let shown = reader.shown, !reader.messages.isEmpty else { return nil }
@@ -103,7 +117,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     /// Sets or clears the Flag, or switches it when `set` is nil.
     private func mark(_ flag: MarkedFlag, set: Bool?) {
-        guard let target else {
+        guard session.takesChanges, let target else {
             NSSound.beep()
             return
         }
@@ -143,7 +157,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         let set = target.map { !$0.shows(flag) } ?? true
         menuItem.title = flag.title(set: set)
         menuItem.tag = set ? Self.setTag : Self.clearTag
-        return target != nil
+        return session.takesChanges && target != nil
     }
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
@@ -158,7 +172,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
                 systemSymbolName: flag.symbol(set: set), accessibilityDescription: title)
         }
         item.tag = set ? Self.setTag : Self.clearTag
-        return target != nil
+        return session.takesChanges && target != nil
     }
 
     /// The toolbar follows the Thread as it changes, not only once the person does something.
@@ -166,12 +180,26 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         window?.toolbar?.validateVisibleItems()
     }
 
+    /// The commands go while signing out, and come back if that fails.
+    private func watchSignOut() {
+        withObservationTracking {
+            _ = session.isSigningOut
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.watchSignOut()
+                self?.showMarks()
+            }
+        }
+    }
+
+    /// Once for however many changes fail before it is closed.
     private func sayChangeFailed() {
-        guard let window else { return }
+        guard let window, failure == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Posthouse couldn’t save that change"
         alert.informativeText = "Nothing has changed. Try again."
-        alert.beginSheetModal(for: window)
+        failure = alert
+        present(alert, window) { [weak self] in self?.failure = nil }
     }
 
     // MARK: - Toolbar
@@ -200,6 +228,18 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         item.action = action
         item.isEnabled = validateToolbarItem(item)
         return item
+    }
+}
+
+/// The main window. It has nothing to undo or redo while no change is taken.
+@MainActor
+final class MailWindow: NSWindow {
+    var takesChanges: () -> Bool = { true }
+
+    override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        let undoes = [Selector(("undo:")), Selector(("redo:"))].contains(menuItem.action)
+        guard !undoes || takesChanges() else { return false }
+        return super.validateMenuItem(menuItem)
     }
 }
 

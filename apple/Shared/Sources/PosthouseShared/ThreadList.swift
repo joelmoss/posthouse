@@ -57,9 +57,13 @@ public final class ThreadList {
         return offset < rows.count ? rows[offset] : nil
     }
 
-    /// The selected Thread's row.
+    /// The selected Thread's row, or nil if a sync has moved it since the last reload. The change
+    /// that moved it brings another.
     public var selectedRow: Row? {
-        selectedIndex.flatMap(row(at:))
+        guard let row = selectedIndex.flatMap(row(at:)), row.threadId == selectedThreadID else {
+            return nil
+        }
+        return row
     }
 
     /// Selects the Thread at `index`, or nothing.

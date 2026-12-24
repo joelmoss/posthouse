@@ -109,20 +109,19 @@ private func aRow() -> Row {
 
 /// A window whose list has two Threads of one unread Message each, the first selected.
 @MainActor
-private func aWindowWithMail() throws -> (MainWindowController, Session, FakeEngine, [Message]) {
+private func aWindowWithMail() throws -> (
+    MainWindowController, Session, FakeEngine, [Message], AsyncStream<EngineEvent>.Continuation
+) {
     let (session, engine, events) = try aSignedInSession()
     let messages = [aMessage(), aMessage()]
     for message in messages { engine.threadMessages[message.threadId] = [message] }
     showRows(of: messages, in: engine)
     session.actions.onFailure = { Issue.record("a change failed") }
-    windowEvents = events
     let controller = MainWindowController(session: session)
     controller.listController.tableView.selectRowIndexes([0], byExtendingSelection: false)
     controller.window?.makeFirstResponder(controller.listController.tableView)
-    return (controller, session, engine, messages)
+    return (controller, session, engine, messages, events)
 }
-
-@MainActor private var windowEvents: AsyncStream<EngineEvent>.Continuation?
 
 /// Gives each Message's Thread the row the store would work out.
 @MainActor
@@ -138,7 +137,7 @@ private func showRows(of messages: [Message], in engine: FakeEngine) {
 
 @MainActor
 @Test func keysMarkTheThreadInTheListAndInTheReader() async throws {
-    let (controller, session, engine, messages) = try aWindowWithMail()
+    let (controller, session, engine, messages, _) = try aWindowWithMail()
     defer { controller.close() }
     let table = controller.listController.tableView
     let reader = controller.readerController
@@ -161,7 +160,7 @@ private func showRows(of messages: [Message], in engine: FakeEngine) {
 
 @MainActor
 @Test func movingThroughTheListOpensAndMarksNothing() async throws {
-    let (controller, session, engine, _) = try aWindowWithMail()
+    let (controller, session, engine, _, _) = try aWindowWithMail()
     defer { controller.close() }
     controller.readerController.windowIsVisible = { _ in true }
     let table = controller.listController.tableView
@@ -179,7 +178,7 @@ private func showRows(of messages: [Message], in engine: FakeEngine) {
 
 @MainActor
 @Test func theMenuAndToolbarOfferWhatTheThreadLacksAndDoIt() async throws {
-    let (controller, session, engine, messages) = try aWindowWithMail()
+    let (controller, session, engine, messages, events) = try aWindowWithMail()
     defer { controller.close() }
     let toolbar = try #require(controller.window?.toolbar)
     let item = try #require(toolbar.items.first { $0.itemIdentifier == .markStarred })
@@ -194,7 +193,7 @@ private func showRows(of messages: [Message], in engine: FakeEngine) {
     await session.actions.finish()
     #expect(engine.threadMessages[messages[0].threadId]?[0].flags == [.read, .starred])
     showRows(of: messages, in: engine)
-    windowEvents?.yield(.viewsChanged([engine.inbox]))
+    events.yield(.viewsChanged([engine.inbox]))
 
     // The toolbar follows without the person doing anything.
     try await until { item.label == "Remove Star" }
@@ -209,6 +208,59 @@ private func showRows(of messages: [Message], in engine: FakeEngine) {
     controller.listController.tableView.deselectAll(nil)
     #expect(!controller.validateMenuItem(menuItem))
     #expect(!controller.validateToolbarItem(item))
+}
+
+@MainActor
+@Test func changesThatFailTogetherShowOneAlert() async throws {
+    let (controller, session, engine, _, _) = try aWindowWithMail()
+    defer { controller.close() }
+    var shown: [() -> Void] = []
+    controller.present = { _, _, closed in shown.append(closed) }
+
+    for _ in 0..<2 {
+        engine.failNextFlag = true
+        controller.markStarred(nil)
+        await session.actions.finish()
+    }
+    #expect(shown.count == 1)
+
+    shown[0]()
+    engine.failNextFlag = true
+    controller.markStarred(nil)
+    await session.actions.finish()
+    #expect(shown.count == 2)
+}
+
+@MainActor
+@Test func nothingCanBeMarkedOrUndoneWhileSigningOut() async throws {
+    let (controller, session, engine, _, _) = try aWindowWithMail()
+    defer { controller.close() }
+    let window = try #require(controller.window)
+    let item = try #require(
+        window.toolbar?.items.first { $0.itemIdentifier == .markStarred })
+    let read = NSMenuItem(
+        title: "", action: #selector(MainWindowController.markRead(_:)), keyEquivalent: "")
+    let undo = NSMenuItem(title: "", action: Selector(("undo:")), keyEquivalent: "")
+    controller.markStarred(nil)
+    await session.actions.finish()
+    #expect(window.validateMenuItem(undo))
+    #expect(item.isEnabled)
+    let asking = ReadingTime()
+    engine.onSignOut = { try? await asking.wait() }
+    engine.signOutError = .Offline
+
+    let signOut = Task { try await session.signOut(warnedOf: 0) }
+    try await until { asking.begun == 1 && !item.isEnabled }
+    #expect(!controller.validateMenuItem(read))
+    #expect(!window.validateMenuItem(undo))
+    controller.listController.tableView.keyDown(with: try key("s", code: 1))
+    await session.actions.finish()
+    #expect(engine.flagChanges.count == 1)
+
+    asking.end()
+    _ = try? await signOut.value
+    try await until { item.isEnabled }
+    #expect(controller.validateMenuItem(read))
 }
 
 // MARK: - Signing out
@@ -235,13 +287,4 @@ private func showRows(of messages: [Message], in engine: FakeEngine) {
     #expect(plain.buttons.map(\.title) == ["Sign Out", "Cancel"])
     let plainAnswers = plain.buttons.map { NSApplication.ModalResponse(rawValue: $0.tag) }
     #expect(plainAnswers.map(SignOutAlert.agreed) == [true, false])
-}
-
-@MainActor
-@Test func signingOutAsksAgainOnlyWhenThereIsMoreToLose() {
-    #expect(!SignOutAlert.mustAskAgain(warnedOf: 2, now: 2))
-    #expect(SignOutAlert.mustAskAgain(warnedOf: 0, now: 1))
-    #expect(SignOutAlert.mustAskAgain(warnedOf: 0, now: nil))
-    #expect(!SignOutAlert.mustAskAgain(warnedOf: nil, now: 3))
-    #expect(!SignOutAlert.mustAskAgain(warnedOf: nil, now: nil))
 }

@@ -33,7 +33,8 @@ enum SignOutAlert {
         }
         alert.alertStyle = .warning
         alert.informativeText =
-            "\(loss), and sign out once this Mac is online and up to date.\n\nThe mail Posthouse keeps on this Mac is deleted too. "
+            "\(loss), and sign out once this Mac is online and up to date.\n\n"
+            + "The mail Posthouse keeps on this Mac is deleted too. "
             + "Your mail stays on the server, and signing in again downloads it."
         // Return's button, so pressing it by habit loses nothing.
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
@@ -46,14 +47,6 @@ enum SignOutAlert {
     /// Whether the answer was to sign out, whichever place its button had.
     static func agreed(_ response: NSApplication.ModalResponse) -> Bool {
         response.rawValue == signOut
-    }
-
-    /// Whether there is more to lose now than the person was warned of. One told that nobody can
-    /// tell has been warned of anything.
-    static func mustAskAgain(warnedOf: Int?, now: Int?) -> Bool {
-        guard let warnedOf else { return false }
-        guard let now else { return true }
-        return now > warnedOf
     }
 
     /// A button's tag is what the alert answers with.

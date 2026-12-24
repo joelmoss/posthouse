@@ -77,7 +77,10 @@ public final class Session {
     public private(set) var engine: Engine?
     /// The changes the engine gave up that the person hasn't been told of, oldest first.
     public private(set) var droppedActions: [DroppedAction] = []
-    /// A sign-out is on its way, so another can't start.
+    /// The last of them the person has dismissed, which the store may not have forgotten yet.
+    @ObservationIgnored private var dismissedUpTo: Int64 = 0
+    /// A sign-out is on its way, so another can't start, and no change is taken, since it could be
+    /// deleted without a warning.
     public private(set) var isSigningOut = false
     /// Someone has signed in where mail is kept that isn't known to be
     /// theirs. Set until `deleteKeptMailAndSignIn()` or `cancelSignIn()`
@@ -390,6 +393,7 @@ public final class Session {
     /// The person has read why each change was given up.
     public func dismissDroppedActions() {
         guard let engine, let last = droppedActions.last else { return }
+        dismissedUpTo = last.position
         droppedActions = []
         Task {
             do {
@@ -404,7 +408,7 @@ public final class Session {
 
     private func readDroppedActions(from engine: Engine) {
         do {
-            droppedActions = try engine.droppedActions()
+            droppedActions = try engine.droppedActions().filter { $0.position > dismissedUpTo }
         } catch {
             report(.error, "couldn't read the changes given up: \(error)")
         }
@@ -413,22 +417,48 @@ public final class Session {
     /// Whether there is a sign-in to end, and no sign-out on its way.
     public var canSignOut: Bool { engine != nil && !isSigningOut }
 
+    /// Whether a change to mail would be kept.
+    public var takesChanges: Bool { engine != nil && !isSigningOut }
+
     /// Signs this Device out. The engine deletes its data, then its
     /// `signedOut` event returns the app to sign-in and deletes the tokens.
     /// Throws `Offline` when the server can't be reached, keeping everything,
     /// so the person can try again.
-    public func signOut() async throws {
-        guard let engine, canSignOut else { return }
+    ///
+    /// `warnedOf` is how many unsent changes the person agreed to lose, or nil
+    /// if they were told that nobody could tell. With more to lose now, it
+    /// does nothing and returns false: ask again.
+    public func signOut(warnedOf: Int?) async throws -> Bool {
+        guard let engine, canSignOut else { return true }
+        // From here on no change is taken, so the count is the last word.
         isSigningOut = true
-        defer { isSigningOut = false }
+        await actions.finish()
+        guard !Self.mustAskAgain(warnedOf: warnedOf, now: unsentActions) else {
+            isSigningOut = false
+            return false
+        }
         do {
             try await engine.signOut()
-        } catch let error as EngineError {
-            if case .Bug = error {
+            // Still signing out, until the engine's event says that it has.
+            return true
+        } catch EngineError.SignedOut {
+            // Signed out already, by the server. The same event says so.
+            throw EngineError.SignedOut
+        } catch {
+            isSigningOut = false
+            if case EngineError.Bug = error {
                 report(.error, "couldn't sign out: \(error)")
             }
             throw error
         }
+    }
+
+    /// Whether there is more to lose now than the person was warned of. One told that nobody can
+    /// tell has been warned of anything.
+    static func mustAskAgain(warnedOf: Int?, now: Int?) -> Bool {
+        guard let warnedOf else { return false }
+        guard let now else { return true }
+        return now > warnedOf
     }
 
     /// A web view for an open Message's body, while signed in.
@@ -580,6 +610,8 @@ public final class Session {
         self.engine = engine
         // Until the engine says otherwise: nothing has synced yet.
         status = .syncing
+        // Each store counts its own.
+        dismissedUpTo = 0
         readDroppedActions(from: engine)
         listen(to: events, from: engine)
         watchNetwork(for: engine)
@@ -664,6 +696,7 @@ public final class Session {
                 report(.error, String(describing: error))
             }
             engine = nil
+            isSigningOut = false
             droppedActions = []
             network?.cancel()
             network = nil
