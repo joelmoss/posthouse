@@ -67,7 +67,8 @@ a quiet database.
 **A deleted Workspace.** The server can't read its mail once its key is
 deleted. Until the hidden objects go, though, someone with the bucket, a
 backup, the backups' passphrase and the master key still could. So its mail is
-beyond everyone's reach only after the 15 days, not at once.
+beyond everyone's reach only after the 15 days, not at once
+([ADR 0031](adr/0031-deleted-mail-is-kept-15-days.md)).
 
 The [off-site backups](build-plan.md#off-site-backups) will add a time of their
 own, which must be added here when they are built.
