@@ -675,46 +675,55 @@ async fn unmark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<b
 ///   which of the two Postfix means makes no difference here.
 ///
 /// The higher number is kept, so none is given out again. Nothing can be done
-/// once Postfix has taken two handovers: two copies go.
+/// once Postfix has taken two handovers: two copies go, and Joel is told.
+///
+/// He is told of each handover once, as it is first known to be taken. Postfix
+/// can send several reports of one, and bring each again.
 pub(crate) async fn handed_over(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<()> {
-    let settled = sqlx::query!(
-        "UPDATE deliveries d
-         SET state = 'handed_over', state_changed_at = now(), handovers = greatest(d.handovers, $2)
-         FROM (SELECT id, state, handovers FROM deliveries WHERE id = $1 FOR UPDATE) was
-         WHERE d.id = was.id AND was.state IN ('waiting', 'handing_over', 'uncertain')
-         RETURNING was.state, was.handovers",
+    let news = sqlx::query!(
+        r#"UPDATE deliveries d
+         SET state = CASE WHEN was.unsettled THEN 'handed_over' ELSE d.state END,
+             state_changed_at = CASE WHEN was.unsettled THEN now() ELSE d.state_changed_at END,
+             handovers = greatest(d.handovers, $2),
+             taken_handovers = CASE WHEN was.known THEN d.taken_handovers
+                                    ELSE d.taken_handovers || $2 END
+         FROM (SELECT id, state, handovers, taken_handovers,
+                      state IN ('waiting', 'handing_over', 'uncertain') AS unsettled,
+                      $2 = ANY(taken_handovers) AS known
+               FROM deliveries WHERE id = $1 FOR NO KEY UPDATE) was
+         WHERE d.id = was.id AND (was.unsettled OR NOT was.known)
+         RETURNING was.state, was.handovers, was.taken_handovers, was.known AS "known!""#,
         delivery_id,
         handover
     )
     .fetch_optional(db)
     .await?;
-    let twice = match settled {
-        // A later handover was begun, and Postfix may have taken that too.
-        Some(was) => was.state != "waiting" && was.handovers > handover,
-        None => {
-            let now = sqlx::query!(
-                "SELECT state, handovers FROM deliveries WHERE id = $1",
-                delivery_id
-            )
-            .fetch_optional(db)
-            .await?;
-            match now {
-                Some(now) if now.state == "failed" => {
-                    tracing::error!(
-                        %delivery_id, handover,
-                        "Postfix took a Delivery that is on record as failed"
-                    );
-                    false
-                }
-                Some(now) => now.handovers != handover,
-                None => false,
-            }
-        }
+    // Settled and known already, or the Delivery is gone.
+    let Some(was) = news.filter(|was| !was.known) else {
+        return Ok(());
     };
-    if twice {
+    if was.state == "failed" {
         tracing::error!(
             %delivery_id, handover,
-            "Postfix took a Delivery at another handover than the latest on record, so it may have gone twice"
+            "Postfix took a Delivery that is on record as failed"
+        );
+        return Ok(());
+    }
+    // Whether Postfix took another, or may have. An earlier one that isn't known
+    // to be taken was refused, or Joel resent it as one that never went.
+    let another = !was.taken_handovers.is_empty()
+        || match was.state.as_str() {
+            // The latest was refused, or Joel put it back.
+            "waiting" => false,
+            "handing_over" => was.handovers != handover,
+            // Joel closed the latest as sent, or nobody knows. After a restore it
+            // can be lower than this one, and is then only a guess (`doubt_all`).
+            _ => was.handovers > handover,
+        };
+    if another {
+        tracing::error!(
+            %delivery_id, handover,
+            "Postfix took this handover of a Delivery, and took another or may have, so it may have gone twice"
         );
     }
     Ok(())
