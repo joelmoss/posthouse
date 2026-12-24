@@ -7,12 +7,19 @@
 # ==========================================================================
 2526      inet  n       -       n       -       -       smtpd
 cleanup   unix  n       -       n       -       0       cleanup
+# Takes only what the three services below write, the reports, and sends them to
+# the server (main.cf).
+report-cleanup unix n   -       n       -       0       cleanup
+  -o header_checks=$posthouse_report_checks
 qmgr      unix  n       -       n       300     1       qmgr
 tlsmgr    unix  -       -       n       1000?   1       tlsmgr
 rewrite   unix  -       -       n       -       -       trivial-rewrite
 bounce    unix  -       -       n       -       0       bounce
+  -o cleanup_service_name=report-cleanup
 defer     unix  -       -       n       -       0       bounce
+  -o cleanup_service_name=report-cleanup
 trace     unix  -       -       n       -       0       bounce
+  -o cleanup_service_name=report-cleanup
 verify    unix  -       -       n       -       1       verify
 flush     unix  n       -       n       1000?   0       flush
 proxymap  unix  -       -       n       -       -       proxymap
@@ -23,6 +30,7 @@ showq     unix  n       -       n       -       -       showq
 error     unix  -       -       n       -       -       error
 retry     unix  -       -       n       -       -       error
 discard   unix  -       -       n       -       -       discard
+lmtp      unix  -       -       n       -       -       lmtp
 anvil     unix  -       -       n       -       1       anvil
 scache    unix  -       -       n       -       1       scache
 postlog   unix-dgram n  -       n       -       1       postlogd
