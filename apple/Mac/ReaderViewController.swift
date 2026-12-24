@@ -53,6 +53,8 @@ final class ReaderViewController: NSViewController {
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 24, right: 0)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
+        add(makeHeading(), at: 0)
+
         documentView.translatesAutoresizingMaskIntoConstraints = false
         documentView.addSubview(stack)
         documentView.reader = reader
@@ -142,46 +144,21 @@ final class ReaderViewController: NSViewController {
 
     // MARK: - Showing the Thread
 
-    /// Builds a view for each Message, keeping those it already has, so an
-    /// open body isn't loaded again when new mail joins the Thread.
+    /// Builds a view for each Message, keeping those it already has where they are. An open body
+    /// isn't loaded again when new mail joins the Thread, and the keyboard stays in the header or
+    /// body that has it.
     private func reload() {
         let threadID = reader.shown?.threadID
         let newThread = threadID != shownThread
         shownThread = threadID
-        let kept =
-            newThread
-            ? [:]
-            : Dictionary(
-                messageViews.map { ($0.messageID, $0) }, uniquingKeysWith: { first, _ in first })
-
-        for view in stack.arrangedSubviews {
-            stack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
         nothingOpen.isHidden = !reader.messages.isEmpty
         scrollView.isHidden = reader.messages.isEmpty
-        guard !reader.messages.isEmpty else {
-            messageViews = []
-            noteOnScreen()
-            onChange()
-            return
-        }
-
         subject.stringValue = reader.subject ?? ""
-        let heading = NSView()
-        subject.translatesAutoresizingMaskIntoConstraints = false
-        heading.addSubview(subject)
-        NSLayoutConstraint.activate([
-            subject.topAnchor.constraint(equalTo: heading.topAnchor, constant: 18),
-            subject.bottomAnchor.constraint(equalTo: heading.bottomAnchor, constant: -10),
-            subject.leadingAnchor.constraint(equalTo: heading.leadingAnchor, constant: 20),
-            subject.trailingAnchor.constraint(equalTo: heading.trailingAnchor, constant: -20),
-        ])
-        add(heading)
 
+        let before = Dictionary(uniqueKeysWithValues: messageViews.map { ($0.messageID, $0) })
         messageViews = reader.messages.map { message in
             let view =
-                kept[message.id]
+                before[message.id]
                 ?? MessageView(
                     message: message, reader: reader,
                     makeWebView: { [weak self] in
@@ -191,7 +168,15 @@ final class ReaderViewController: NSViewController {
             view.update()
             return view
         }
-        for view in messageViews { add(view) }
+        let kept = Set(messageViews.map(\.messageID))
+        for (id, view) in before where !kept.contains(id) {
+            view.removeFromSuperview()
+        }
+        for (index, view) in messageViews.enumerated() {
+            // The heading is first.
+            let place = index + 1
+            if stack.arrangedSubviews.dropFirst(place).first !== view { add(view, at: place) }
+        }
         linkKeyViews()
         if newThread {
             let clip = scrollView.contentView
@@ -202,9 +187,23 @@ final class ReaderViewController: NSViewController {
         onChange()
     }
 
-    private func add(_ view: NSView) {
+    /// The subject, above the first Message.
+    private func makeHeading() -> NSView {
+        let heading = NSView()
+        subject.translatesAutoresizingMaskIntoConstraints = false
+        heading.addSubview(subject)
+        NSLayoutConstraint.activate([
+            subject.topAnchor.constraint(equalTo: heading.topAnchor, constant: 18),
+            subject.bottomAnchor.constraint(equalTo: heading.bottomAnchor, constant: -10),
+            subject.leadingAnchor.constraint(equalTo: heading.leadingAnchor, constant: 20),
+            subject.trailingAnchor.constraint(equalTo: heading.trailingAnchor, constant: -20),
+        ])
+        return heading
+    }
+
+    private func add(_ view: NSView, at index: Int) {
         view.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(view)
+        stack.insertArrangedSubview(view, at: index)
         view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
@@ -564,10 +563,12 @@ final class MessageHeaderView: NSView {
         NSLayoutConstraint.activate(open ? openConstraints : closedConstraints)
         canToggle = !open || canClose
         let marks = [text.unread ? "Unread" : nil, text.starred ? "Starred" : nil]
-        let about =
-            open
-            ? [text.sender, text.to.map { "to \($0)" }, text.date]
-            : [text.sender, text.shortDate, snippet]
+        let about: [String?]
+        if open {
+            about = [text.sender, text.to.map { "to \($0)" }, text.date]
+        } else {
+            about = [text.sender, text.shortDate, snippet]
+        }
         setAccessibilityLabel((marks + about).compactMap(\.self).joined(separator: ", "))
         setAccessibilityHelp(canToggle ? (open ? "Closes the message" : "Opens the message") : nil)
     }
