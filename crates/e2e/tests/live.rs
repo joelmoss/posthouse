@@ -26,7 +26,7 @@ use posthouse_server::master_key::MasterKey;
 use posthouse_server::state::{AppState, Settings};
 use posthouse_server::storage::Storage;
 use posthouse_server::storage::blobs::Memory;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
@@ -123,12 +123,16 @@ async fn a_restore_that_lost_the_tokens_keeps_the_store_for_the_next_sign_in(db:
 
     // What the restored database lacks: the Device, and its history.
     let conn = &mut setup(&db).await;
+    // At once, as a restore is: losing the Device closes its live connection, and a refresh before
+    // the new History would be told the Device was revoked.
+    let mut restore = conn.begin().await.unwrap();
     for change in [
         "DELETE FROM devices",
         "UPDATE histories SET timeline = timeline - 1",
     ] {
-        sqlx::query(change).execute(&mut *conn).await.unwrap();
+        sqlx::query(change).execute(&mut *restore).await.unwrap();
     }
+    restore.commit().await.unwrap();
     engine.sync_now();
     let told = || {
         let warnings = recorder.warnings.lock().unwrap();
