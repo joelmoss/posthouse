@@ -52,6 +52,9 @@ ID, which its page shows, and the errors it returns only codes and IDs. But it
 runs the mail parser over the raw message, to take its `Bcc` out, and a panic
 there could quote a header.
 
+`report-failure` isn't either. Its key and payload hold only the same ID, but it
+reads the message's subject and recipients, and a database error could quote them.
+
 ### A dead `deliver` job
 
 A dead `deliver` job can't be run again. Its page has no "Run again", and the
@@ -104,6 +107,7 @@ On shutdown, each worker finishes the job it is running and stops.
 | `domain-check` | Checks a Domain's records ([the records page and its Checks](domain-checks.md#the-records-page-and-its-checks)), and queues its own next run: hourly for 7 days after the Domain was added or changed stage, then daily. It stops for a Domain another Workspace has verified, or the blocklist lists. Once dead, it queues a fresh one a day later. | `domain-check:<domain id>` |
 | `dkim-publish` | Makes a Domain's two DKIM keys if it has none, publishes them, stores them encrypted, and brings its `domain-check` forward to now ([DKIM keys](domain-checks.md#dkim-keys)). Queued when the Domain becomes Verified, and by the hourly clean-up for one left without keys. A failed try rolls back, and the next makes new keys. For a Domain gone, it removes both records. Once dead, it queues a fresh one a day later. | `dkim-publish:<domain id>` |
 | `deliver` | Hands a Delivery to the outbound Postfix, once ([sending mail](sending-mail.md#handing-it-to-postfix)). While it is held, or can't go for a reason that may pass, the job finishes and queues its own next run, so only a permanent refusal or a fault of ours uses up a try. Once dead, a Delivery still waiting becomes failed, and one being handed over uncertain. The hourly clean-up queues one for any Delivery left without. | `deliver:<delivery id>` |
+| `report-failure` | Tells the sender that a Delivery failed before Postfix had it, once ([sending mail](sending-mail.md#telling-the-sender)). Queued as the Delivery fails, in the same transaction. | `report-failure:<delivery id>` |
 | `dkim-unpublish` | Removes a deleted DKIM key's published record. Queued by a trigger on `dkim_keys`, so a Domain deleted by hand is caught too. Once dead, it queues a fresh one a day later. | `dkim-unpublish:<record name>` |
 | `raw-delete` | Removes a deleted Workspace's raw messages from object storage, a batch at a time, and queues its own next run while any are left. Queued by a trigger on `workspaces`, so one deleted by hand is caught too. It removes nothing for a Workspace that still exists. Once dead, it queues a fresh one a day later. | `raw-delete:<workspace id>` |
 

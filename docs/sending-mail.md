@@ -3,7 +3,8 @@
 How a message leaves Posthouse (build plan, Milestone 2, step 1). This page
 starts with who may send and the commands that decide it, then how a message
 becomes a Delivery, how a job hands that to the outbound Postfix, and how
-Postfix sends it on. It ends with how to try it locally.
+Postfix sends it on. Then comes how [the sender is told](#telling-the-sender)
+when a Delivery fails. It ends with how to try it locally.
 
 This is the first path through sending. It isn't on production yet.
 
@@ -50,7 +51,7 @@ They are run with the server's own program and its settings:
 | `posthouse-server send-file <From Address> <file>` | Sends a message file. Lines that end in LF alone are given CRLF first. |
 | `posthouse-server list-uncertain` | Lists the [uncertain Deliveries](#uncertain-deliveries), with no addresses. |
 | `posthouse-server resend-delivery <Delivery>:<handover> <reason>` | Sends an uncertain one again. |
-| `posthouse-server close-delivery <Delivery>:<handover> sent\|not-sent <reason>` | Closes an uncertain one, as handed over or as failed. |
+| `posthouse-server close-delivery <Delivery>:<handover> sent\|not-sent <reason>` | Closes an uncertain one, as handed over or as failed. If as failed, [its sender is told](#telling-the-sender). |
 
 A Workspace is named by its ID, or by one of its Domains that is past
 Unverified. The reason is kept in the [audit trail](audit-trail.md), as the
@@ -99,7 +100,8 @@ sending is off then as well.
    Postfix's log for the Delivery's ID with any handover number, not only the one
    listed, since it may have been tried several times after the backup. If the log
    was lost with the server, nobody can know: close it as not sent, unless a second
-   copy does less harm than none.
+   copy does less harm than none. The sender is then told that, as far as we can
+   tell, it didn't arrive.
 4. Run `turn-sending-on "restored on <date>"`. It says how many Deliveries were
    waiting: those made since the restore, and any sent again in step 3.
 
@@ -183,7 +185,8 @@ the mark stays after a crash.
 | The job dies, after 8 tries | Failed if it was waiting, uncertain if it was being handed over. Any other state stays. | Is dead |
 
 Each time a Delivery becomes uncertain or fails, an error is logged, which
-reaches Joel through Sentry.
+reaches Joel through Sentry. When it fails, [its sender is told](#telling-the-sender)
+too. When it becomes uncertain, only Joel is.
 
 **A late answer.** A run whose database connection drops doesn't know it, and
 goes on talking to Postfix while another run takes the job. The second makes the
@@ -299,9 +302,9 @@ handover is in doubt:
    ```
 2. Look for the lines with that queue ID. **`(queue active)` means Postfix took
    it:** close it as sent. `removed (canceled)`, or neither, or no line with the
-   name at all, means it didn't: resend it, or close it as not sent. The header
-   line alone proves nothing, since Postfix logs it before it has the whole
-   message.
+   name at all, means it didn't: resend it, or close it as not sent, which
+   [tells its sender](#telling-the-sender). The header line alone proves nothing,
+   since Postfix logs it before it has the whole message.
 
 A command settles only the handover it names, and only while that one is
 uncertain. So two people who settle the same one can't send it twice, even if it
@@ -309,6 +312,10 @@ has been resent and is uncertain again. Resending starts its 5 days again.
 
 The ID is in the message each recipient gets, and in a bounce, which gives the
 message's headers back.
+
+If Postfix [reports](#telling-the-sender) that it gave up on an uncertain
+Delivery's message, it must have had it, so the Delivery becomes handed over by
+itself.
 
 ### The client and the log
 
@@ -325,6 +332,80 @@ finds it in Postfix's own log. The server never logs addresses, subjects or
 anything a message says. Postfix's replies repeat addresses, so an error keeps
 only their codes, such as `550 5.1.1`. Postfix's own log is
 [filtered](#its-log) to match.
+
+## Telling the sender
+
+When a message can't be delivered, its sender finds a report in their Inbox, in
+the Thread of that message. If the message has been deleted, the report starts a
+Thread. It is an unread Message like any other. The code is in
+`crates/server/src/delivery_report.rs`. There are two kinds:
+
+- **Postfix's own.** Once Postfix has a message, it reports each recipient it
+  gives up on: at once if another server refuses it for good, or after 5 days of
+  trying. Recipients can fail at different times, so one Delivery can have
+  several reports. Each names only the recipients that failed.
+- **The server's.** A Delivery that [fails](#handing-it-to-postfix) went to
+  nobody, so its report names every recipient. The `report-failure` job writes
+  it, and is queued in the same transaction that fails the Delivery. Closing an
+  uncertain Delivery as not sent queues it too, and closing it as sent doesn't.
+
+**What the server's report claims** depends on whether Postfix was ever handed the
+message. If it wasn't, the report says "Your message wasn't sent". If it was, the
+Delivery may have been closed as not sent with no log to check, or Postfix's
+answer may have come too late. So the report says "As far as we can tell, your
+message didn't reach" them, and that we can't be certain.
+
+### How Postfix's reports come
+
+They come to the server on a listener of their own, `POSTHOUSE_REPORTS_LISTEN`,
+which is `127.0.0.1:2425` unless set. So they arrive whatever stage the Domain is
+at, even while its other mail goes to its old provider
+([ADR 0034](adr/0034-reports-come-by-a-path-of-their-own.md)).
+
+- **Only Postfix's own reports are sent there.** In the outbound instance, the
+  services that write reports use a `cleanup` service of their own, which sends
+  what it is given to the server (`edge/postfix-outbound/`). What the server hands
+  over goes through another, so no message can go that way, whatever is in it.
+- **Mail from outside can't get there.** It arrives through the inbound Postfix,
+  which gives all it takes to the listener for mail. A copy of a report sent to
+  port 25 is ordinary mail. It changes nothing about the Delivery, and starts a
+  Thread of its own.
+- **The listener refuses mail whose envelope has a sender.** A report never has
+  one.
+- **A report is about the Delivery whose ID Postfix was given with the envelope**
+  (`ENVID`, RFC 3461). Postfix gives it back among its own fields about the
+  message. The ID in the message's headers isn't used, nor is anything another
+  server said.
+
+The listener believes whoever connects to it, as the ones for mail and lookups do,
+so only Postfix may reach it.
+
+### Once, and never answered
+
+- **Each report is made once.** `delivery_reports` has a row for each, written in
+  the same transaction as its Message. A job that runs again, or a report that
+  Postfix brings again, finds the row and does nothing, even if the Message has
+  been deleted since.
+- **If a report can't be filed,** Postfix keeps it and tries again for 5 days. The
+  server's own job is tried 8 times. If it dies, Joel is told, as of any dead job,
+  and it can be [run again](job-queue.md#the-admin-page).
+- **No report is about a report.** The server's own is put in the Mailbox, and
+  never sent. Postfix's has no sender on its envelope, so if it can't be brought,
+  Postfix drops it.
+- **A report whose Delivery is gone** is dropped, with a warning in the log. Its
+  Mailbox was deleted, or the database was restored from a backup made before the
+  Delivery.
+- **One that names no Delivery** is refused for now, and Joel is told. That would
+  be a fault of ours, and Postfix keeps the report while it is put right.
+
+### What is kept of it
+
+`failed_recipients` has a row for each recipient that a report of Postfix's names.
+It has the enhanced status code, such as `5.1.1` for an address that doesn't exist,
+and the code of the other server's reply, such as `550`, if there was one.
+Suppressed addresses will be made from it. Only a report that came by the path
+above writes to it. The server's own reports don't, since they say nothing about
+whether an address exists. The rows go with their Delivery.
 
 ## The outbound Postfix
 
@@ -451,6 +532,9 @@ the first `Received` the name it was greeted with and whether it used TLS.
 `bin/dev mail` shows the Message in Sent, and `bin/dev logs outbound` Postfix's
 side.
 
+To see a report, send to `refused@example.org`, which the stand-in refuses.
+`bin/dev mail` shows the report in the sender's Inbox.
+
 To see a Delivery held, send with `bin/dev serve` stopped, run
 `bin/dev operator pause-sending`, and start the server. Nothing arrives until
 you allow the Workspace to send again.
@@ -465,8 +549,9 @@ reach another machine. Two things see to it (`infra/local/compose.yml`):
 - **There is no way out.** All three Postfix containers are only on the `mail`
   network, which Docker makes `internal`: nothing on it has a route to any other
   machine. The `gate` (`infra/local/gate/haproxy.cfg`) is the one way between it
-  and the Mac, and passes on four connections only: mail to each Postfix, and
-  their lookups and the inbound one's deliveries to the server. The outbound Postfix
+  and the Mac, and passes on five connections only: mail to each Postfix, and
+  their lookups, the inbound one's deliveries and the outbound one's reports to the
+  server. The outbound Postfix
   takes mail only from the gate's address.
 - **Every domain's MX is the stand-in.** The outbound Postfix asks only the
   stack's own DNS, which gives that answer for any name. Mail to a Domain that
