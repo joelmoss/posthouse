@@ -20,12 +20,14 @@ public struct MailWontOpenView: View {
         ) {
             Text(session.mailProblem.text)
                 .fixedSize(horizontal: false, vertical: true)
+            // It says that the mail is still there, which stops being so during a delete.
             Text(session.mailProblem.whatIsLeft)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .opacity(session.mailRepair == .deleting ? 0 : 1)
+                .accessibilityHidden(session.mailRepair == .deleting)
             buttons
                 .controlSize(.large)
-                .disabled(session.mailRepair != nil)
                 .padding(.top, 18)
             // Always there, so the window keeps its size.
             Text(line ?? " ")
@@ -54,20 +56,24 @@ public struct MailWontOpenView: View {
 
     private var buttons: some View {
         VStack(spacing: 10) {
-            Button {
-                Task { await session.openMailAgain() }
-            } label: {
-                label("Try Again", working: session.mailRepair == .tryingAgain)
-            }
-            .buttonStyle(.borderedProminent)
-            .keyboardShortcut(.defaultAction)
-            if session.mailProblem != .wontStartAfresh {
+            Group {
                 Button {
-                    askingToDelete = true
+                    Task { await session.openMailAgain() }
                 } label: {
-                    label("Delete and Sync Again…", working: session.mailRepair == .deleting)
+                    label("Try Again", working: session.mailRepair == .tryingAgain)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                if session.mailProblem.canDelete {
+                    Button {
+                        askingToDelete = true
+                    } label: {
+                        label("Delete and Sync Again…", working: session.mailRepair == .deleting)
+                    }
                 }
             }
+            .disabled(session.mailRepair != nil)
+            // Always on: quitting part-way through a delete is safe.
             if let quit {
                 Button(action: quit) { label("Quit Posthouse", working: false) }
             }
@@ -98,6 +104,14 @@ public struct MailWontOpenView: View {
 }
 
 extension MailProblem {
+    /// Whether there is mail where the engine looks for it.
+    fileprivate var canDelete: Bool {
+        switch self {
+        case .wontOpen, .wontDelete: return true
+        case .wontPutBack, .wontStartAfresh: return false
+        }
+    }
+
     var text: String {
         switch self {
         case .wontOpen:
@@ -106,6 +120,9 @@ extension MailProblem {
         case .wontDelete:
             return "The mail kept on this \(Posthouse.device) couldn’t be opened, "
                 + "and it couldn’t be deleted."
+        case .wontPutBack:
+            return "The mail kept on this \(Posthouse.device) couldn’t be deleted, "
+                + "and Posthouse couldn’t put it back where it was."
         case .wontStartAfresh:
             return "The mail kept on this \(Posthouse.device) was deleted, "
                 + "but Posthouse couldn’t start afresh."
@@ -116,6 +133,9 @@ extension MailProblem {
         switch self {
         case .wontOpen, .wontDelete:
             return "Nothing has been deleted."
+        case .wontPutBack:
+            return "The mail is still on this \(Posthouse.device). To put it back, try again, "
+                + "or quit and open Posthouse again."
         case .wontStartAfresh:
             return "Mail on the server is safe. Once Posthouse opens, it downloads it again."
         }
@@ -126,6 +146,7 @@ extension MailProblem {
         switch self {
         case .wontOpen: return "It still won’t open."
         case .wontDelete: return "It wouldn’t delete."
+        case .wontPutBack: return "It couldn’t be put back."
         case .wontStartAfresh: return "Posthouse couldn’t start afresh."
         }
     }
