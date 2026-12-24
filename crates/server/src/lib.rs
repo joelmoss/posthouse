@@ -26,6 +26,7 @@ pub mod outbound;
 pub mod problem;
 pub mod raw;
 pub mod report;
+pub mod rspamd;
 pub mod sending;
 pub mod sign_up;
 pub mod socketmap;

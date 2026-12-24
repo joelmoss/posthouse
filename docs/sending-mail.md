@@ -8,8 +8,6 @@ Postfix sends it on. It ends with how to try it locally.
 This is the first path through sending. It isn't on production yet, and some
 of it is still to come:
 
-- Messages aren't signed with DKIM yet
-  ([#125](https://github.com/joelmoss/posthouse/issues/125)).
 - Mail to our own Receiving Domains follows their MX, like any other
   ([#126](https://github.com/joelmoss/posthouse/issues/126)).
 - Sending isn't turned off after a restore
@@ -99,17 +97,20 @@ hands it over in these steps:
 
 1. It reads the stored message, and takes out every `Bcc` header (and
    `Resent-Bcc`). The parser that read the recipients says where each header
-   starts and ends, so one that is badly laid out goes too. It adds a header on top with the Delivery's ID and which
-   handover this is, such as `X-Posthouse-Delivery: 5b0c…e6:1`.
+   starts and ends, so one that is badly laid out goes too. It adds a header
+   on top with the Delivery's ID and which handover this is, such as
+   `X-Posthouse-Delivery: 5b0c…e6:1`, and [signs](#signing) the result.
 2. It connects to the outbound Postfix at `POSTHOUSE_OUTBOUND`, which is
    `127.0.0.1:2526` unless set, and names the sender and every recipient. If
    any is refused, nobody is sent the message.
 3. It **marks the Delivery** as handing over, and commits that. The mark is set
    only on a Delivery that is waiting and hasn't been marked since the job read
    it, so two runs can't both set it. Nor is it set if the Workspace has been
-   paused by now, or its Domain is no longer Sending-ready or Receiving: the
-   Delivery is held.
+   paused by now, its Domain is no longer Sending-ready or Receiving, or the
+   key the message is signed with is no longer the Domain's: the Delivery is
+   held.
 4. Only then does it give Postfix the message, and record the answer.
+5. Once Postfix has it, it has Rspamd [score](#scoring) it.
 
 **The state is written on a second connection,** never in the job's own
 transaction, which rolls back if the job fails
@@ -119,6 +120,7 @@ the mark stays after a crash.
 | What happens | The Delivery | The job |
 | --- | --- | --- |
 | Postfix takes it | Handed over | Finishes |
+| Its Domain has no published DKIM key, or the key can't be read | Waiting | Finishes, and queues its next run. No try is used up. |
 | Postfix or object storage can't be reached, Postfix refuses for now (4xx), or the connection fails before the whole message is given | Waiting | Finishes, and queues its next run. No try is used up. |
 | Postfix refuses for good (5xx) | Waiting | Fails, which uses up a try |
 | The whole message was given, and no answer came | Uncertain | Finishes |
@@ -145,6 +147,47 @@ Delivery uncertain. The first's answer may still come:
 even when what its death should leave can't be written. The hourly clean-up
 queues a new job for any Delivery that is waiting or handing over with none, and
 logs an error.
+
+### Signing
+
+Each message is signed with DKIM by the Domain of its From Address, with the
+Domain's `ph1` key ([DKIM keys](domain-checks.md#dkim-keys)), so it passes DMARC
+where it arrives. The server does it, in `crates/server/src/dkim/signing.rs`,
+with the `mail-auth` crate. The key is decrypted there, for each message.
+
+**What is signed** is the message exactly as Postfix is given it, after its
+`Bcc` header is out and its `X-Posthouse-Delivery` header in. The signature
+covers the body and the headers a reader sees or a thread is made from. Each is
+named once more than the message has it, so nobody can add a second `Subject`
+and have the signature still hold. It isn't in the message as stored.
+
+**It must arrive as it was signed.** So the outbound Postfix is told to change
+nothing: not to encode 8-bit text again, break long lines, or cut short a long
+header (`edge/postfix-outbound/main.cf`). It would still change a CR that isn't
+part of a line ending, so the server makes each one a space before it signs. A
+line among the headers that isn't a header, which only a broken message file
+has, makes Postfix end the headers there, and its signature doesn't hold.
+
+**No key, no mail.** A key is stored only once it is published. While a Domain
+has none, or has one that can't be read, its mail waits and is tried again. It
+never goes unsigned, and Joel is told after an hour, as for any other delay. A
+key replaced or removed while Postfix is being asked holds the Delivery too. One
+removed after that is too late to stop: mail already in Postfix's queue, for up
+to 5 days, is signed with the old key, whose record should outlive it.
+
+### Scoring
+
+Rspamd scores what is sent, and only that. The server gives it a copy over HTTP,
+at `POSTHOUSE_RSPAMD`, which is `127.0.0.1:11333` unless set, after Postfix has
+taken the message. So Rspamd can't change it or refuse it, whatever its settings
+say, and if it is down or slow, mail goes all the same
+(`crates/server/src/rspamd.rs`).
+
+Rspamd's own log has the score and what it is made of, under the name the
+Delivery has in Postfix's log, and the server's log has the score and what Rspamd
+would have done. Rspamd isn't told the sender or the recipients on the envelope,
+since it would log them. It isn't told of Domains' keys either, and its own
+signing is off.
 
 ### How long it is tried for
 

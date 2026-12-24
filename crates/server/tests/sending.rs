@@ -35,7 +35,8 @@ async fn a_message_goes_to_everyone_without_its_bcc_header(db: PgPool) {
     );
     let without_bcc = MESSAGE.replace("Bcc: cat@example.net\r\n", "");
     let id_header = format!("X-Posthouse-Delivery: {delivery}:1\r\n");
-    assert_eq!(handed[0].message, id_header + &without_bcc);
+    let (_, unsigned) = common::sender::take_out_signature(&handed[0].message);
+    assert_eq!(unsigned, id_header + &without_bcc);
     assert_eq!(joel.state(delivery).await, "handed_over");
     assert_eq!(joel.work().await, None);
 }

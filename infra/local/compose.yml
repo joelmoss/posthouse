@@ -26,7 +26,7 @@ services:
       - ./rspamd/override.d:/etc/rspamd/override.d:ro
     # It looks names up on the internet to score mail, but sends none.
     networks: [default, mail]
-    ports: ["127.0.0.1:11334:11334"]
+    ports: ["127.0.0.1:11333:11333", "127.0.0.1:11334:11334"]
     healthcheck:
       test: ["CMD", "rspamadm", "control", "stat"]
       interval: 30s
@@ -68,6 +68,7 @@ services:
     entrypoint: ["sh", "/stand-in/entrypoint.sh"]
     volumes:
       - ./stand-in/entrypoint.sh:/stand-in/entrypoint.sh:ro
+      - ./stand-in/verify-dkim:/stand-in/verify-dkim:ro
       - ./stand-in/main.cf:/edge/postfix/main.cf:ro
       - ../../edge/postfix/master.cf:/edge/postfix/master.cf:ro
       - ../../edge/postfix-outbound/log-filter:/edge/postfix/log-filter:ro

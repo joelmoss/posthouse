@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Check the DKIM signature of each message file named, as the server of
+whoever it was sent to would, with a verifier that shares no code with the
+server (dkimpy).
+
+    DKIM_NAME=ph1._domainkey.example.com DKIM_RECORD='v=DKIM1; …' verify-dkim <file>…
+
+The key comes from those two, not from DNS: the local stack publishes none.
+A signature by any other domain or selector finds no key. For each file it
+prints "pass" only if its one signature holds and names the domain of its From
+header, as DMARC asks."""
+
+import os
+import sys
+from email import message_from_bytes, policy
+from email.utils import parseaddr
+
+import dkim
+
+
+def key(name, timeout=5):
+    # dkimpy asks for the name with a dot at its end.
+    if name.decode().rstrip(".") == os.environ["DKIM_NAME"]:
+        return os.environ["DKIM_RECORD"].encode()
+    return None
+
+
+def verdict(raw):
+    message = message_from_bytes(raw, policy=policy.compat32)
+    if len(message.get_all("DKIM-Signature", [])) != 1:
+        return "it doesn't have one signature"
+    checked = dkim.DKIM(raw)
+    try:
+        holds = checked.verify(dnsfunc=key)
+    except dkim.DKIMException as error:
+        return str(error)
+    if not holds:
+        return "the signature doesn't hold"
+    domain = parseaddr(str(message["From"]))[1].rpartition("@")[2]
+    if checked.domain.decode() != domain:
+        return "it is signed by another domain than its From"
+    return "pass"
+
+
+for path in sys.argv[1:]:
+    with open(path, "rb") as file:
+        print(verdict(file.read()))

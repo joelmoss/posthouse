@@ -42,8 +42,15 @@ smtp_tls_security_level = may
 smtp_tls_CApath = /etc/ssl/certs
 smtp_tls_loglevel = 1
 
-# The server's headers go out as it wrote them.
+# What the server hands over is signed (DKIM), so it must arrive byte for
+# byte. By default Postfix would rewrite its headers, encode 8-bit text again
+# for a server that doesn't say it takes it, which nearly all do all the same,
+# break lines longer than 998 characters, and cut short a header over 100 KB,
+# such as a To with a thousand names.
 local_header_rewrite_clients =
+disable_mime_output_conversion = yes
+smtp_line_length_limit = 0
+header_size_limit = 1048576
 
 # As the inbound instance's.
 message_size_limit = 52428800

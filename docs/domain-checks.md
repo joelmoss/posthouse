@@ -250,7 +250,8 @@ ORDER BY checked_at DESC NULLS LAST;
 
 Each Domain gets two 2048-bit RSA keys when it becomes Verified: `ph1`
 signs, and `ph2` is the next key, already published for the first rotation.
-How Rspamd reads them is decided in M2.
+The server signs with it itself ([Signing](sending-mail.md#signing)), so no
+private key is ever given to Rspamd, or written to a file or a log.
 
 - **Made by a job.** The Check that makes a Domain Verified queues a
   `dkim-publish` job, so making keys never holds up a request. The job makes
@@ -276,8 +277,8 @@ How Rspamd reads them is decided in M2.
   hand in SQL: a trigger on `dkim_keys` queues a `dkim-unpublish` job for
   its record. One that dies is queued again a day later.
 - Keys are made with the pure-Rust `rsa` crate. Its known timing weakness
-  (RUSTSEC-2023-0071) is in decrypting and signing, which Rspamd does, not
-  this server.
+  (RUSTSEC-2023-0071) is in decrypting and signing, which it isn't used for:
+  the server signs with AWS-LC, through the `mail-auth` crate.
 
 ### A Domain's keys
 

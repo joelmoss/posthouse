@@ -200,6 +200,16 @@ pub fn with_crlf(raw: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Makes a space of every CR in a raw message that no LF follows, which mail
+/// may not hold. Of those before a line ending, only the last is part of it.
+pub fn blank_stray_crs(raw: &mut [u8]) {
+    for i in 0..raw.len() {
+        if raw[i] == b'\r' && raw.get(i + 1) != Some(&b'\n') {
+            raw[i] = b' ';
+        }
+    }
+}
+
 /// What a message shows as its body, and the parts its HTML can refer to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MessageBody {

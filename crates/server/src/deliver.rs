@@ -13,10 +13,12 @@ use uuid::Uuid;
 
 use crate::address::BaseAddress;
 use crate::audit::{self, Actor};
+use crate::dkim::signing::{SIGNING, Signer};
 use crate::ingest::{self, Filed};
 use crate::jobs::{self, Job, Kinds, NewJob};
 use crate::mailbox::MailboxWrite;
 use crate::outbound::{self, Outbound};
+use crate::rspamd::Rspamd;
 use crate::storage::{BlobError, Hash, Storage};
 
 /// The job that hands a Delivery to the outbound Postfix.
@@ -261,14 +263,21 @@ fn delivery_of(job: &Job) -> Result<Uuid, jobs::Error> {
         .ok_or_else(|| format!("no delivery_id in {}", job.payload).into())
 }
 
+/// The parts of the mail edge a Delivery goes through.
+#[derive(Clone, Debug)]
+pub struct Edge {
+    pub outbound: Outbound,
+    pub rspamd: Rspamd,
+}
+
 /// The `deliver` job, added to `kinds`. A Delivery's state is written through
 /// `db`, outside the job's own transaction, which rolls back if it fails.
-pub fn kinds(kinds: Kinds, db: &PgPool, storage: &Storage, outbound: &Outbound) -> Kinds {
-    let (db, storage, outbound) = (db.clone(), storage.clone(), outbound.clone());
+pub fn kinds(kinds: Kinds, db: &PgPool, storage: &Storage, edge: &Edge) -> Kinds {
+    let (db, storage, edge) = (db.clone(), storage.clone(), edge.clone());
     kinds
         .add(DELIVER_JOB, move |conn, job| {
-            let (db, storage, outbound) = (db.clone(), storage.clone(), outbound.clone());
-            Box::pin(async move { deliver(conn, job, &db, &storage, &outbound).await })
+            let (db, storage, edge) = (db.clone(), storage.clone(), edge.clone());
+            Box::pin(async move { deliver(conn, job, &db, &storage, &edge).await })
         })
         .on_death(DELIVER_JOB, |conn, job, _error| Box::pin(died(conn, job)))
 }
@@ -305,7 +314,7 @@ async fn deliver(
     job: &Job,
     db: &PgPool,
     storage: &Storage,
-    outbound: &Outbound,
+    edge: &Edge,
 ) -> Result<(), jobs::Error> {
     let delivery_id = delivery_of(job)?;
     // Read without locking the row: its state is written on another
@@ -367,7 +376,7 @@ async fn deliver(
         recipients: row.recipients,
         handovers: row.handovers,
     };
-    let next = match hand_over(conn, &delivery, db, storage, outbound).await? {
+    let next = match hand_over(conn, &delivery, db, storage, edge).await? {
         Tried::Settled => return Ok(()),
         Tried::Changed => LOOK_AGAIN,
         Tried::NotYet(error) => {
@@ -396,22 +405,34 @@ async fn hand_over(
     delivery: &Waiting,
     db: &PgPool,
     storage: &Storage,
-    outbound: &Outbound,
+    edge: &Edge,
 ) -> Result<Tried, jobs::Error> {
     let delivery_id = delivery.id;
     let handover = delivery.handovers + 1;
-    let mut message = match stored(conn, delivery, storage).await {
+    let message = match stored(conn, delivery, storage).await {
         Ok(message) => message,
         // Object storage out of reach is like Postfix out of reach.
         Err(error) if error.is::<BlobError>() => return Ok(Tried::NotYet(error)),
         Err(error) => return Err(error),
     };
-    posthouse_mime::strip_headers(&mut message, &["Bcc", "Resent-Bcc", ID_HEADER]);
-    // Postfix logs it (edge/postfix-outbound/main.cf).
-    let id_header = format!("{ID_HEADER}: {delivery_id}:{handover}\r\n");
-    message.splice(0..0, id_header.into_bytes());
+    let (_, domain) = delivery.sender.rsplit_once('@').unwrap_or_default();
+    let domain = domain.to_lowercase();
+    let signer = Signer::of(conn, &storage.master_key, delivery.workspace_id, &domain);
+    // It never goes unsigned. A key may yet be made, or come to be readable.
+    let signer = match signer.await {
+        Ok(Some(signer)) => signer,
+        Ok(None) => return Ok(Tried::NotYet("its Domain has no published DKIM key".into())),
+        Err(error) => {
+            return Ok(Tried::NotYet(
+                format!("its Domain's DKIM key can't be used: {error}").into(),
+            ));
+        }
+    };
+    let name = format!("{delivery_id}:{handover}");
+    let message = Bytes::from(as_sent(message, &name, &signer)?);
 
-    let accepted = match outbound
+    let accepted = match edge
+        .outbound
         .open(&delivery.sender, &delivery.recipients, &message)
         .await
     {
@@ -419,7 +440,7 @@ async fn hand_over(
         Err(error) if error.is_permanent() => return Err(error.into()),
         Err(error) => return Ok(Tried::NotYet(error.into())),
     };
-    if !mark(db, delivery_id, handover).await? {
+    if !mark(db, delivery_id, handover, &signer.public_key).await? {
         return Ok(Tried::Changed);
     }
     match accepted.give(&message).await {
@@ -436,6 +457,7 @@ async fn hand_over(
                 recipients = delivery.recipients.len(),
                 "handed over a Delivery"
             );
+            score(&edge.rspamd, delivery_id, &name, message).await;
             Ok(Tried::Settled)
         }
         Err(error @ outbound::Error::Lost(_)) => {
@@ -460,6 +482,41 @@ async fn hand_over(
     }
 }
 
+/// The message as Postfix is given it, and as it must arrive: with no `Bcc`,
+/// with the name of this handover on top, and signed.
+///
+/// Postfix makes a space of a CR that isn't part of a line ending, and drops
+/// one before a line ending. Either would break the signature, so each is made
+/// a space here first. A signature takes no notice of a space that ends a line.
+fn as_sent(mut message: Vec<u8>, name: &str, signer: &Signer) -> Result<Vec<u8>, jobs::Error> {
+    posthouse_mime::strip_headers(&mut message, &["Bcc", "Resent-Bcc", ID_HEADER]);
+    posthouse_mime::blank_stray_crs(&mut message);
+    if !message.ends_with(b"\r\n") {
+        message.extend(b"\r\n");
+    }
+    // Postfix logs it (edge/postfix-outbound/main.cf).
+    let id_header = format!("{ID_HEADER}: {name}\r\n").into_bytes();
+    let signed_from = id_header.len();
+    message.splice(0..0, id_header);
+    let signature = signer.sign(&message)?;
+    message.splice(signed_from..signed_from, signature.into_bytes());
+    Ok(message)
+}
+
+/// Has Rspamd score a message Postfix has taken. It only informs, so a
+/// failure changes nothing.
+async fn score(rspamd: &Rspamd, delivery_id: Uuid, name: &str, message: Bytes) {
+    match rspamd.score(name, message).await {
+        Ok(verdict) => tracing::info!(
+            %delivery_id,
+            score = verdict.score,
+            action = verdict.action,
+            "Rspamd scored a Delivery"
+        ),
+        Err(error) => tracing::warn!(%delivery_id, %error, "Rspamd couldn't score a Delivery"),
+    }
+}
+
 /// The Delivery's raw message, from storage.
 async fn stored(
     conn: &mut PgConnection,
@@ -480,9 +537,14 @@ async fn stored(
 
 /// Marks a waiting Delivery as being handed over, for the `handover`th time.
 /// Nothing is marked if it isn't waiting any more, if another run has marked
-/// it since this one read it, or if its Workspace was paused or its Domain
-/// dropped back meanwhile.
-async fn mark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<bool> {
+/// it since this one read it, or if its Workspace was paused, or its Domain
+/// dropped back or lost the key the message is signed with, meanwhile.
+async fn mark(
+    db: &PgPool,
+    delivery_id: Uuid,
+    handover: i32,
+    public_key: &str,
+) -> sqlx::Result<bool> {
     let marked = sqlx::query!(
         "UPDATE deliveries d
          SET state = 'handing_over', state_changed_at = now(), handovers = $2
@@ -490,11 +552,15 @@ async fn mark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<boo
            AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id AND w.sending_allowed)
            AND EXISTS (
                SELECT 1 FROM domains
-               WHERE workspace_id = d.workspace_id
+               JOIN dkim_keys k ON k.domain_id = domains.id
+               WHERE domains.workspace_id = d.workspace_id
                  AND name = lower(split_part(d.sender, '@', 2))
-                 AND stage IN ('sending_ready', 'receiving'))",
+                 AND stage IN ('sending_ready', 'receiving')
+                 AND k.selector = $3 AND k.public_key = $4)",
         delivery_id,
-        handover
+        handover,
+        SIGNING,
+        public_key
     )
     .execute(db)
     .await?;
