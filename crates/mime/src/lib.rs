@@ -4,6 +4,7 @@
 //! follows are in docs/receiving-mail.md.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 
 use mail_parser::{DateTime, Encoding, MessageParser, MessagePart, MessageRef, PartKind};
 pub use posthouse_protocol::{Attachment, Person};
@@ -135,43 +136,33 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
 
 /// Takes every header with one of these names out of a raw message, in any
 /// case. Nothing else changes.
+///
+/// What a header is, and where it ends, is the parser's word alone, as it is
+/// for [`parse`]. A second opinion here could leave in a `Bcc` that `parse`
+/// read a recipient from, however oddly it was laid out.
 pub fn strip_headers(raw: &mut Vec<u8>, names: &[&str]) {
-    let mut line_start = 0;
-    // Where the header being read started, if it is to go.
-    let mut going = None;
-    loop {
-        let line_end = raw[line_start..]
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(raw.len(), |end| line_start + end + 1);
-        let line = &raw[line_start..line_end];
-        // A line that starts with a space goes on with the header before it.
-        if matches!(line, [b' ' | b'\t', ..]) {
-            line_start = line_end;
-            continue;
-        }
-        let headers_end = matches!(line, b"" | b"\n" | b"\r\n");
-        let name = line
-            .split(|&byte| byte == b':')
-            .next()
-            .unwrap_or_default()
-            .trim_ascii_end();
-        let goes = names
-            .iter()
-            .any(|gone| name.eq_ignore_ascii_case(gone.as_bytes()));
-        let mut next = line_end;
-        if let Some(start) = going.take() {
-            raw.drain(start..line_start);
-            next -= line_start - start;
-            line_start = start;
-        }
-        if headers_end {
-            return;
-        }
-        if goes {
-            going = Some(line_start);
-        }
-        line_start = next;
+    let Some(message) = MessageParser::new().parse_headers(raw) else {
+        return;
+    };
+    let going: Vec<Range<usize>> = message
+        .root()
+        .headers()
+        .iter()
+        .filter(|header| {
+            names
+                .iter()
+                .any(|name| header.raw_name().eq_ignore_ascii_case(name))
+        })
+        .map(|header| {
+            // With whatever the parser passed over at the start of its line.
+            // Left behind, a space would join the next header to the last.
+            let field = header.offset_field() as usize;
+            let line = raw[..field].iter().rposition(|&byte| byte == b'\n');
+            line.map_or(0, |end| end + 1)..header.offset_end() as usize
+        })
+        .collect();
+    for header in going.into_iter().rev() {
+        raw.drain(header);
     }
 }
 

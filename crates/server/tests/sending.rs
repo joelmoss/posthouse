@@ -272,6 +272,39 @@ async fn a_delivery_outlives_its_message(db: PgPool) {
     assert_eq!(kept, message);
 }
 
+/// Everyone read from a Bcc is sent the message, so none of those headers may be in it, however it
+/// is laid out. Nor may another Delivery's ID.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_badly_laid_out_header_is_taken_out_too(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let rest = "To: ann@example.org\r\n\r\nHello\r\n";
+    let forged = format!("X-Posthouse-Delivery: {}:1", Uuid::nil());
+    for (count, start) in [
+        " Bcc: cat@example.net\r\nFrom: joel@example.com\r\n".to_owned(),
+        "From: joel@example.com\r\nno colon\r\n Bcc: cat@example.net\r\n".to_owned(),
+        "From: joel@example.com\r\n\x0cBcc: cat@example.net\r\n".to_owned(),
+        "From: joel@example.com\r\n\rBcc: dan@example.net,\r\n\tcat@example.net\r\n".to_owned(),
+        format!("From: joel@example.com\r\n\x0c{forged}\r\nBcc: cat@example.net\r\n"),
+        format!(" {forged}\r\nFrom: joel@example.com\r\nBcc: cat@example.net\r\n"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        joel.send(&format!("{start}{rest}")).await.unwrap();
+        joel.work().await;
+
+        let handed = &joel.postfix.handed()[count];
+        assert!(
+            handed.recipients.contains(&"cat@example.net".to_owned()),
+            "{start:?}"
+        );
+        let message = &handed.message;
+        for hidden in ["example.net", "Bcc", &Uuid::nil().to_string()] {
+            assert!(!message.contains(hidden), "{start:?} became {message:?}");
+        }
+    }
+}
+
 /// A message can't pass itself off as another Delivery.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_id_header_in_the_message_itself_is_taken_out(db: PgPool) {
