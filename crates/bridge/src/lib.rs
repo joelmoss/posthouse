@@ -4,9 +4,9 @@
 //! **Async.** UniFFI polls a Rust future from Swift's side, on no tokio
 //! runtime. Every async call here goes straight to an engine call that
 //! already runs where tokio is: `body`, `part`, `set_flag`,
-//! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work onto the engine's own runtime and await its
-//! `JoinHandle`, which any executor can poll, and `stop` only sets a flag and
-//! awaits a channel. So the bridge needs neither UniFFI's tokio feature nor
+//! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
+//! onto the engine's own runtime and await its `JoinHandle`, which any executor
+//! can poll, and `stop` only sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio feature nor
 //! a runtime of its own, and it must never call tokio itself.
 
 mod callbacks;

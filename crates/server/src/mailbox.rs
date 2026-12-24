@@ -10,11 +10,11 @@ use uuid::Uuid;
 /// everything it changes.
 ///
 /// Every write to a Mailbox goes through one, or through a [`HeldMailbox`].
-/// Beginning it takes the Mailbox's
-/// next version and locks the Mailbox's row until it commits or is dropped, so
-/// versions are used in the order their writes commit: a Device that has seen
-/// version 6 can never later be missing a change made at 5. A write has exactly
-/// one version, since everything one transaction changes shares one.
+/// Beginning it takes the Mailbox's next version and locks the Mailbox's row
+/// until it commits or is dropped, so versions are used in the order their
+/// writes commit: a Device that has seen version 6 can never later be missing a
+/// change made at 5. A write has exactly one version, since everything one
+/// transaction changes shares one.
 ///
 /// Statements run on it as a connection (`.execute(&mut *write)`). Dropping it
 /// without committing undoes everything, the version included.
