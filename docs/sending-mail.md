@@ -305,7 +305,8 @@ handover is in doubt:
 ```
 
 1. Look for that name in the outbound Postfix's log (locally,
-   `bin/dev logs outbound`). Postfix logs it with its own queue ID as it reads
+   `bin/dev logs outbound`; in production,
+   `sudo journalctl -u posthouse-postfix-outbound`). Postfix logs it with its own queue ID as it reads
    the message:
 
    ```
@@ -490,8 +491,13 @@ that sets only its names is filtered too.
 - **It takes each line apart** and writes only the parts it knows, so a kind of
   line it doesn't know shows as `[removed]`. A warning keeps its reason only if
   that is one the system gives, such as `Permission denied`.
-- **It is the main process** of its container, and must be of its service in
-  production. If it dies, Postfix stops too, rather than run unlogged.
+- **It is the main process** of its container, and of its service in production,
+  `posthouse-postfix-outbound`. If it dies, Postfix stops too, rather than run
+  unlogged. In production systemd then starts both again, and gives up if that
+  keeps failing. The service can't reach the system log except through the filter.
+
+In production, `sudo journalctl -u posthouse-postfix-outbound` shows it, under the
+same limits on size and age as the inbound one's.
 
 The stand-in's log is filtered in the same way. The inbound Postfix's isn't: it
 names senders and recipients, as decided in M1.

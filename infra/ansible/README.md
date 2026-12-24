@@ -160,9 +160,9 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      socket only its own user can use, not on `localhost:2019`, where the
      server could reach it.
 7. **`edge`**: the mail edge, Postfix and Rspamd, on top of the shared base
-   in `edge/` at the top of this repository (`edge/README.md`). Inbound mail
-   only: there are no submission ports, and nothing is sent, not even a
-   bounce, until the sending track.
+   in `edge/` at the top of this repository (`edge/README.md`). There are two
+   Postfix instances, one for mail coming in and one for mail going out. The
+   inbound one has no submission ports, and sends nothing, not even a bounce.
    - Unbound, from Debian, is the server's resolver, for Rspamd and the
      server alike: Spamhaus refuses queries through public resolvers
      (`docs/domain-checks.md`). It listens on `127.0.0.1` only, and its query
@@ -216,6 +216,23 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      its key into `/etc/postfix/tls/mail.pem`, which only root can read, and
      reloads Postfix. `posthouse-postfix-tls.timer` does the same every
      hour, in case the path unit missed it.
+   - The outbound Postfix (`docs/sending-mail.md`) is a service of its own,
+     `posthouse-postfix-outbound`, with its settings in `/etc/postfix-outbound`
+     and its queue in `/var/spool/postfix-outbound`. The two share only Debian's
+     package: either can stop or restart without the other. Its settings are
+     `edge/postfix-outbound/` with production's on top. It listens on
+     `127.0.0.1:2526` only, greets other servers with mail's name, and has a
+     name of its own, `out.` before mail's (`edge_outbound_name`).
+   - Its log goes through `log-filter`, the service's main process, to the
+     journal, under the same cap and time limit as the rest. If the filter dies,
+     systemd kills Postfix with it, and starts both again. After 5 starts in a
+     minute it stays stopped. Mail waits in its queue meanwhile.
+   - Debian's package restarts only the inbound one when it is upgraded, so apt
+     runs `posthouse-postfix-outbound-upgraded` after every install, which
+     restarts the outbound one if its files were replaced. Debian's own
+     `postfix@outbound` service is masked, since it wouldn't filter the log.
+   - Nothing here turns sending on: an operator's command does
+     (`docs/sending-mail.md`, "Turning sending on").
 8. **`monitoring`**: the watch script (`docs/build-plan.md`, "Monitoring").
    - `posthouse-watch.timer` runs `/usr/local/sbin/posthouse-watch` every 5
      minutes, on the clock. While every limit holds, it checks in to Sentry's
@@ -223,11 +240,11 @@ one with the same name joins as `mx1-1`, which Ansible won't find.
      check-in (every 5 minutes, a 1-minute margin, an alert after one miss)
      and the server's name as its environment, so a throwaway is tracked
      apart from the real server.
-   - Its limits, each a role variable: no more than 50 messages in Postfix's
-     queue; the disk no more than 80% full; the last full backup under 26
+   - Its limits, each a role variable: no more than 50 messages in the
+     inbound Postfix's queue, and in the outbound one's; the disk no more than 80% full; the last full backup under 26
      hours old and the change log's copy under 15 minutes behind, where
      backups are on; the job queue's heartbeat under 7 minutes old and the
-     clean-up's under 2 hours; no failed unit, and Postfix, Rspamd, Unbound,
+     clean-up's under 2 hours; no failed unit, and each Postfix, Rspamd, Unbound,
      Caddy, the server, Postgres, the certificate copy and, where backups
      are on, the backup timer all running. A limit it can't read, Postgres
      included, counts as broken.
@@ -402,6 +419,18 @@ stops the server and is removed; that a deploy migrates as `posthouse_admin` and
 as `posthouse`; that `--rollback` switches to the previous build; and that
 a build which fails `/health` is switched back on its own and dropped.
 
+`test/verify-outbound.yml` checks the outbound Postfix, once it has been taken
+off the server and added back, with a preview first, to a running inbound one:
+- its two names, its listener on loopback alone, and that each instance stops
+  and restarts without the other;
+- mail to a stand-in for another provider (`test/stand-in-provider`), inside the
+  container, which records how it was greeted, over what, and refuses some of it.
+  Its names end in `.test`, so none of it can leave the container;
+- that nothing from a message or a reply reaches the journal, and its service
+  can't reach the journal past the filter;
+- its queue after a restart, Postfix stopping when the filter dies or won't
+  start, and its restart when the package is installed again.
+
 Then `test/verify-monitoring.yml` runs the watch script against a stand-in
 for Sentry (`test/stand-in-sentry`), which records what it is sent. With
 every limit holding, it checks in alone, with the monitor's settings and the
@@ -411,6 +440,9 @@ checks in again once the limit is mended; a pending reboot sends one warning
 and still checks in. It breaks a heartbeat, a unit and the reboot for real,
 and the queue, the disk and the backup limits by lowering them in a copy of
 the script.
+
+Last, the container restarts, and both Postfix instances must be running, with
+the message left in the outbound queue still there.
 
 CI runs the same script.
 
@@ -469,3 +501,106 @@ steps) and confirm:
   through Unbound and answer; Rspamd's controller doesn't answer on
   `localhost:11334`; and `/etc/resolv.conf` still names only `127.0.0.1`
   after a reboot (posthouse-ops' runbook, step 9).
+
+### Checking the outbound Postfix on production
+
+It is tried on the real server, before anyone uses it. Nothing here sends mail,
+and sending stays off. First, on the Mac, preview it. Only the outbound Postfix and
+the watch script should change:
+
+```sh
+bin/provision --check --diff
+```
+
+Then set it up:
+
+```sh
+bin/provision
+```
+
+Run it again. It must end with `changed=0`:
+
+```sh
+bin/provision
+```
+
+The rest is on the server, over SSH, but for the one check that says otherwise.
+Both instances run, and start at boot. It must say `active` twice, then `enabled`
+twice:
+
+```sh
+systemctl is-active postfix posthouse-postfix-outbound
+systemctl is-enabled postfix posthouse-postfix-outbound
+```
+
+It listens on loopback only. There must be one line, with `127.0.0.1:2526`:
+
+```sh
+sudo ss -Hltnp 'sport = :2526'
+```
+
+On the Mac, it can't be reached from outside. This must time out or be refused:
+
+```sh
+nc -vz -w 5 mx1.posthousemail.net 2526
+```
+
+The names. The first line is its own, and must differ from the third, the inbound
+one's. The second is the one it greets with, and must be the same as the last, the
+reverse DNS of the IP it sends from:
+
+```sh
+postconf -c /etc/postfix-outbound -h myhostname smtp_helo_name
+postconf -h myhostname
+dig +short -x "$(ip -4 route get 1.1.1.1 | grep -oP 'src \K\S+')"
+```
+
+Its log is there, and holds no address. The count must be `0`:
+
+```sh
+sudo journalctl -u posthouse-postfix-outbound -n 20 --no-pager
+sudo journalctl -u posthouse-postfix-outbound -o cat --no-pager | grep -c @
+```
+
+Its queue is empty, and sending has never been turned on. The second must print
+`0`:
+
+```sh
+sudo postqueue -c /etc/postfix-outbound -p
+sudo -u postgres psql -d posthouse -Atc 'SELECT count(*) FROM sending_histories'
+```
+
+The watch script tells Sentry when it stops, and the inbound one carries on. An
+issue, "unit not running: posthouse-postfix-outbound.service", must appear, and an
+email with it. `systemctl` must say `active`. Sentry's cron monitor may alert too,
+if this runs as a check-in is due:
+
+```sh
+sudo systemctl stop posthouse-postfix-outbound
+systemctl is-active postfix
+sudo systemctl start posthouse-watch
+sudo systemctl start posthouse-postfix-outbound
+```
+
+A security update leaves it running, on the new build. It must say `active` twice,
+and the two process numbers must differ:
+
+```sh
+sudo cat /var/spool/postfix-outbound/pid/master.pid
+sudo apt-get install --reinstall --yes postfix
+sudo cat /var/spool/postfix-outbound/pid/master.pid
+systemctl is-active postfix posthouse-postfix-outbound
+```
+
+A reboot does too. Do it at a quiet moment:
+
+```sh
+sudo systemctl reboot
+```
+
+Once it is back, it must say `active` twice, and list no failed unit:
+
+```sh
+systemctl is-active postfix posthouse-postfix-outbound
+systemctl --failed
+```

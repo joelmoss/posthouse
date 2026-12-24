@@ -588,7 +588,8 @@ anywhere, because it has no public mail IPs.
     and the server's name as its environment, so a throwaway's check-ins are
     tracked apart from the real server's. The script skips its check-in when
     one of its limits is broken, each a variable in the role:
-    - the mail queue holds more than 50 messages;
+    - the inbound Postfix's queue holds more than 50 messages, or the outbound
+      one's does, each a limit of its own;
     - the disk is more than 80% full;
     - the last full backup is more than 26 hours old, or the change log's
       copy is more than 15 minutes behind (only where backups are on);
@@ -599,7 +600,7 @@ anywhere, because it has no public mail IPs.
       minutes, so 7 minutes allows for that job, the minute between beats,
       and a margin;
     - a systemd unit has failed, or one that must run isn't running:
-      Postfix, Rspamd, Unbound, Caddy, the server, Postgres, the certificate
+      each Postfix, Rspamd, Unbound, Caddy, the server, Postgres, the certificate
       copy and, where backups are on, the backup timer. A stopped Rspamd or Unbound makes Postfix
       turn mail away with a temporary error, which neither the queue nor
       the port 25 check would notice. A deploy that lands on a run skips
