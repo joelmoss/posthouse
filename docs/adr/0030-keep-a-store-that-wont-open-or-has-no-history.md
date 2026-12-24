@@ -16,7 +16,8 @@ It is kept, whatever the reason, and so are the tokens. The cause may pass, and
 the store may hold Actions and drafts that exist nowhere else.
 
 - Its files stay as they were, even if the store opens and the rest of the engine
-  then doesn't.
+  then doesn't. An older engine's store isn't migrated until everything that can
+  fail has worked, so that engine can still open it.
 - The app says that it can't open the mail, and offers to try again, to delete it
   and sync again, or to quit.
 - Deleting it says what would be lost, and asks first. The app then tries to open

@@ -133,9 +133,14 @@ that fails or a file that can't be read, is left as it was too, with any `-wal`
 beside it ([ADR 0030](adr/0030-keep-a-store-that-wont-open-or-has-no-history.md)).
 SQLite may only make a new `-shm`, which it works out from the `-wal`. The same
 goes when the store opens and the rest of the engine doesn't, such as when
-`bodies/` can't be made. Until the whole engine has opened, SQLite checkpoints
-nothing, so if an older store was migrated first, the migration is only in the
-`-wal`. The next open that works checks the `-wal` in.
+`bodies/` can't be made, or when a sign-in finds that the store is someone
+else's. The migrations, reading whose store it is, recording who signed in and
+making `bodies/` all happen before the migrations' transaction commits, and it is
+rolled back if any of them fails. So an engine that knows only the older version can
+still open the store. `Auth::kept_store` rolls back too, after it has read whose
+store it is. It commits only when a store from before `last_me` turns out to be
+this User's, and it makes `bodies/` before that.
+
 What an `Error` says is logged and reported, so it gives SQLite's code and never
 SQLite's message, which can hold the store's path, or a value from the store.
 
