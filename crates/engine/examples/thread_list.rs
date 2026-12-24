@@ -138,12 +138,15 @@ fn main() {
     for waiting in [1_000, 10_000] {
         let before = store.unsent_actions().unwrap();
         for n in before..waiting {
-            // Spread through the list, so the first rows are under some of them.
-            let message = Uuid::from_u128(0x1000_0000 + u128::from(n * 9));
+            // Every ninth Message from the newest, so the first rows are under some.
+            let message = Uuid::from_u128(0x1000_0000 + u128::from(MESSAGES - 1 - n * 9));
             queue(&store, mailbox_id, message, Flag::Starred, true);
         }
         assert_eq!(store.unsent_actions().unwrap(), waiting);
-        println!("With {waiting} Actions waiting       median   slowest");
+        let first = store.rows(view, 0, 100).unwrap();
+        let under = first.iter().filter(|row| row.starred).count();
+        assert!(under > 0);
+        println!("With {waiting} Actions waiting, on {under} of the first 100 rows");
         read(&store, view);
         time("queue", |n| {
             let message = Uuid::from_u128(0x1000_0000 + u128::from(MESSAGES - 1));
