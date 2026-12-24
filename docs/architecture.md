@@ -632,6 +632,26 @@ supports macOS 26 and later.
 - **Accessibility.** It comes from the native controls. A VoiceOver
   read-through by a person is still pending.
 
+### Read and Starred
+
+- **Read.** A Message becomes Read once its body has been on screen for one
+  second: its web view shows, at least a line of it is in view, and the window can
+  be seen. A closed Message has no body, so it stays unread, and `j` and `k` only
+  move the selection. A Message marked as unread while it is open stays unread
+  until it is opened again.
+- **Keys:** `u` marks as read or unread and `s` stars, in the Thread list and the
+  reader. The Message menu (`⇧⌘U` and `⇧⌘L`, as in Mail) and the toolbar do the same.
+- **Which Thread:** the reader's while the keyboard is there, otherwise the one
+  selected in the list.
+- **Which Messages:** marking a Thread as read, or taking its star off, is for all
+  of its Messages. Marking it as unread, or starring it, is for the newest.
+- **Undo** makes the opposite change to the Messages that changed. A Message that
+  became Read by itself has nothing to undo.
+- **A change the outbox gave up** is explained below the Thread list until the
+  person presses OK.
+- **Signing out with changes waiting** says how many would be lost, and Return
+  cancels.
+
 ### The Mac app in M1
 
 M1's app reads mail and changes nothing on the server: Actions and composing
