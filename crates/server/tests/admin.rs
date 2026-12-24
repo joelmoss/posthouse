@@ -14,6 +14,7 @@ use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, DELIVER_JOB, Settle};
 use posthouse_server::jobs::{self, Kinds, NewJob, Ran, RunAgain};
+use posthouse_server::sending;
 use posthouse_server::state::{AppState, Settings as ServerSettings};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -385,6 +386,29 @@ async fn who_let_a_workspace_send_or_paused_it_is_shown_with_when(db: PgPool) {
         .chain(times.iter().map(String::as_str))
         .chain(["sending_allowed"])
     {
+        assert!(page.text.contains(shown), "{shown}: {}", page.text);
+    }
+    assert!(!page.text.contains("not shown"), "{}", page.text);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn turning_sending_on_is_shown_with_when_and_for_which_history(db: PgPool) {
+    sending::turn_on(&db, "settled what the backup had")
+        .await
+        .unwrap();
+    let (history, at): (Uuid, String) =
+        sqlx::query_as("SELECT history_id, to_jsonb(turned_on_at) #>> '{}' FROM sending_histories")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+
+    let page = open(&db, "/audit?table=sending_histories").await;
+
+    for shown in [
+        "operator: settled what the backup had",
+        &history.to_string(),
+        &at,
+    ] {
         assert!(page.text.contains(shown), "{shown}: {}", page.text);
     }
     assert!(!page.text.contains("not shown"), "{}", page.text);
