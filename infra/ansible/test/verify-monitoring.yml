@@ -122,7 +122,11 @@
       ansible.builtin.include_tasks: watch-case.yml
       loop:
         - limit: queue
-          break: sed -i 's/queued > 50 /queued > -1 /' /usr/local/sbin/posthouse-watch
+          break: sed -i '/(postqueue -j/,/^fi/ s/queued > 50 /queued > -1 /' /usr/local/sbin/posthouse-watch
+          mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+        # test/verify-outbound.yml left one message in the outbound queue.
+        - limit: outbound-queue
+          break: sed -i 's/queued > 50 /queued > 0 /' /usr/local/sbin/posthouse-watch
           mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
         - limit: disk
           break: sed -i 's/used > 80 /used > -1 /' /usr/local/sbin/posthouse-watch
@@ -136,6 +140,9 @@
         # A limit it can't read is broken, not passed.
         - limit: queue
           break: sed -i 's/queue=$(postqueue -j/queue=$(false/' /usr/local/sbin/posthouse-watch
+          mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+        - limit: outbound-queue
+          break: sed -i 's/queue=$(postqueue -c/queue=$(false/' /usr/local/sbin/posthouse-watch
           mend: cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
         - limit: postgres
           break: sed -i 's/FROM heartbeats/FROM no_such_table/' /usr/local/sbin/posthouse-watch
@@ -162,6 +169,12 @@
         - limit: stopped-units:rspamd.service
           break: systemctl stop rspamd
           mend: systemctl start rspamd
+        - limit: stopped-units:posthouse-postfix-outbound.service
+          break: systemctl stop posthouse-postfix-outbound
+          mend: systemctl start posthouse-postfix-outbound
+        - limit: stopped-units:postfix.service
+          break: systemctl stop postfix
+          mend: systemctl start postfix
         - limit: reboot
           level: warning
           checks_in: true

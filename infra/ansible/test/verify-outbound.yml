@@ -1,0 +1,331 @@
+---
+# test/run's checks of the outbound Postfix in its container. Its mail goes to a
+# stand-in for another provider (test/stand-in-provider), in a network
+# namespace inside the container, under names in .test, which never leave it.
+#
+# The message put in its queue at the end stays there, for the checks of the
+# watch script and of the restart after them.
+- name: Check the outbound Postfix
+  hosts: posthouse
+  become: true
+  gather_facts: false
+  vars:
+    verify_unit: posthouse-postfix-outbound.service
+    verify_config: /etc/postfix-outbound
+    # Each instance's main process, which changes if it restarts.
+    verify_pids: systemctl show --property=MainPID --value
+  tasks:
+    # Its settings.
+    - name: Read each instance's settings
+      ansible.builtin.command: postconf -c {{ item }}
+      register: verify_settings
+      changed_when: false
+      loop: [/etc/postfix, "{{ verify_config }}"]
+      loop_control:
+        label: "{{ item }}"
+
+    - name: It greets with mail's name, and its own differs from the inbound one's
+      ansible.builtin.assert:
+        that:
+          - "'myhostname = mx-test.localhost' in verify_inbound"
+          - "'myhostname = out.mx-test.localhost' in verify_outbound"
+          - "'smtp_helo_name = mx-test.localhost' in verify_outbound"
+      vars:
+        verify_inbound: "{{ verify_settings.results[0].stdout_lines }}"
+        verify_outbound: "{{ verify_settings.results[1].stdout_lines }}"
+
+    - name: It sends over IPv4 only, uses TLS when offered, and shares no folder
+      ansible.builtin.assert:
+        that:
+          - "'inet_protocols = ipv4' in verify_outbound"
+          - "'smtp_tls_security_level = may' in verify_outbound"
+          - "'maillog_file = /dev/stdout' in verify_outbound"
+          - "'queue_directory = /var/spool/postfix-outbound' in verify_outbound"
+          - "'data_directory = /var/lib/postfix-outbound' in verify_outbound"
+          - verify_settings.results[1].stderr == ''
+        fail_msg: "{{ verify_settings.results[1].stderr }}"
+      vars:
+        verify_outbound: "{{ verify_settings.results[1].stdout_lines }}"
+
+    # Its listener.
+    - name: Read what the outbound Postfix's processes listen on
+      ansible.builtin.shell: |
+        set -o pipefail
+        ss -Hltnp | grep -F "pid=$(tr -d ' ' </var/spool/postfix-outbound/pid/master.pid)," | awk '{print $4}'
+      args:
+        executable: /bin/bash
+      register: verify_listeners
+      changed_when: false
+
+    - name: It is loopback alone, where the server looks for it
+      ansible.builtin.assert:
+        that: verify_listeners.stdout_lines == ['127.0.0.1:2526']
+        fail_msg: "{{ verify_listeners.stdout_lines }}"
+
+    # Each instance without the other.
+    - name: Read both services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+      register: verify_services
+      loop: [postfix.service, "{{ verify_unit }}"]
+
+    - name: Both run, and start at boot
+      ansible.builtin.assert:
+        that:
+          - verify_services.results | map(attribute='status.ActiveState') | unique == ['active']
+          - verify_services.results | map(attribute='status.UnitFileState') | unique == ['enabled']
+
+    - name: Restart the inbound one
+      ansible.builtin.shell: |
+        before=$({{ verify_pids }} {{ verify_unit }})
+        systemctl restart postfix.service
+        test "$before" = "$({{ verify_pids }} {{ verify_unit }})"
+      changed_when: true
+
+    - name: Stop the outbound one, take mail without it, and start it again
+      ansible.builtin.shell: |
+        set -e
+        before=$({{ verify_pids }} postfix.service; cat /var/spool/postfix/pid/master.pid)
+        systemctl stop {{ verify_unit }}
+        # The limit on starts would count those of earlier runs.
+        systemctl reset-failed {{ verify_unit }} || true
+        python3 -c 'import smtplib; print(smtplib.SMTP("127.0.0.1", 25, timeout=30).ehlo("verify.localhost")[0])'
+        systemctl start {{ verify_unit }}
+        test "$before" = "$({{ verify_pids }} postfix.service; cat /var/spool/postfix/pid/master.pid)"
+      register: verify_without
+      changed_when: true
+      failed_when: verify_without.rc != 0 or verify_without.stdout != '250'
+
+    - name: Try Debian's own service for it, which wouldn't filter its log
+      ansible.builtin.command: systemctl start postfix@outbound.service  # noqa: command-instead-of-module
+      register: verify_debian_service
+      changed_when: false
+      failed_when: "'masked' not in verify_debian_service.stderr"
+
+    # A message to the stand-in.
+    - name: Install the stand-in for another provider
+      ansible.builtin.copy:
+        src: stand-in-provider
+        dest: /usr/local/bin/stand-in-provider
+        mode: "0755"
+
+    - name: Give it a network and names inside the container
+      ansible.builtin.shell: |
+        set -e
+        ip netns add provider
+        ip link add to-provider type veth peer name eth0 netns provider
+        ip address add 198.51.100.1/30 dev to-provider
+        ip link set to-provider up
+        ip -n provider address add 198.51.100.2/30 dev eth0
+        ip -n provider link set eth0 up
+        for domain in provider.test sender.test; do
+          unbound-control local_data "$domain. MX 10 mx.provider.test."
+        done
+        unbound-control local_data "mx.provider.test. A 198.51.100.2"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=mx.provider.test \
+          -keyout /var/tmp/stand-in-provider.pem -out /var/tmp/stand-in-provider.crt
+        cat /var/tmp/stand-in-provider.crt >>/var/tmp/stand-in-provider.pem
+        systemd-run --unit=stand-in-provider --property=NetworkNamespacePath=/run/netns/provider \
+          /usr/local/bin/stand-in-provider smtp
+        systemd-run --unit=stand-in-socketmap /usr/local/bin/stand-in-provider socketmap
+      changed_when: true
+
+    - name: Wait for both to listen
+      ansible.builtin.wait_for:
+        host: "{{ item.host }}"
+        port: "{{ item.port }}"
+        timeout: 30
+      loop:
+        - {host: 198.51.100.2, port: 25}
+        - {host: 127.0.0.1, port: 7025}
+
+    - name: Send a message to a recipient it takes and one it refuses
+      ansible.builtin.command: /usr/local/bin/stand-in-provider send
+      register: verify_sent
+      changed_when: true
+
+    - name: Wait for the refusal and the message
+      ansible.builtin.command: grep sender /var/tmp/stand-in-provider.log
+      register: verify_arrived
+      changed_when: false
+      retries: 30
+      delay: 1
+      until: verify_arrived.stdout_lines | default([]) | length >= 2
+
+    - name: Each came over IPv4 and TLS, greeted with mail's name
+      ansible.builtin.assert:
+        that:
+          - verify_records | map(attribute='greeted') | unique == ['mx-test.localhost']
+          - verify_records | map(attribute='from_ip') | unique == ['198.51.100.1']
+          - verify_records | map(attribute='tls') | unique == [true]
+        fail_msg: "{{ verify_records | to_json }}"
+      vars:
+        verify_records: "{{ verify_arrived.stdout_lines | map('from_json') | list }}"
+
+    - name: Read its journal until it has the refusal and the end of the message
+      ansible.builtin.shell: |
+        set -o pipefail
+        journalctl --sync
+        journalctl -u {{ verify_unit }} --no-pager -o cat | grep ': {{ verify_sent.stdout }}: '
+      args:
+        executable: /bin/bash
+      register: verify_journal
+      changed_when: false
+      retries: 30
+      delay: 1
+      until: verify_journal.stdout is search('removed$')
+
+    - name: The Delivery, its queue ID and each outcome can be found in it
+      ansible.builtin.assert:
+        that:
+          - verify_journal.stdout is search('X-Posthouse-Delivery. 5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:1')
+          - verify_journal.stdout is search('to=<\\[address\\]>, relay=mx.provider.test\\[198.51.100.2\\]:25, .*status=sent \\(250 2.0.0')
+          - verify_journal.stdout is search('to=<\\[address\\]>, .*status=bounced \\(host mx.provider.test\\[198.51.100.2\\] said. 550 5.1.1')
+        fail_msg: "{{ verify_journal.stdout_lines }}"
+
+    - name: Try to reach the journal from inside its service, past the filter
+      ansible.builtin.shell: |
+        set -eo pipefail
+        nsenter --mount --target "$({{ verify_pids }} {{ verify_unit }})" logger past-the-filte''r || true
+        logger outside-the-filte''r
+        journalctl --sync
+        journalctl --no-pager -o cat -t root | grep -E '^(past|outside)-the-filter$'
+      args:
+        executable: /bin/bash
+      register: verify_past_filter
+      changed_when: false
+      failed_when: verify_past_filter.stdout_lines != ['outside-the-filter']
+
+    # Its queue, and the filter's end.
+    # Held once it has been deferred, so no later try can end it while other
+    # checks run.
+    - name: Send one that is deferred, and hold it
+      ansible.builtin.shell: |
+        set -eo pipefail
+        id=$(/usr/local/bin/stand-in-provider send later)
+        timeout 30 sh -c "until postqueue -c {{ verify_config }} -j | grep '\"$id\"' | grep -q '\"deferred\"'; do sleep 0.2; done"
+        postsuper -c {{ verify_config }} -h "$id" >/dev/null 2>&1
+        echo "$id"
+      args:
+        executable: /bin/bash
+      register: verify_waiting
+      changed_when: true
+
+    - name: Restart it
+      ansible.builtin.systemd_service:
+        name: "{{ verify_unit }}"
+        state: restarted
+
+    - name: The message is still in its queue, and not in the inbound one's
+      ansible.builtin.shell: |
+        set -o pipefail
+        postqueue -c {{ verify_config }} -j | grep -c '"{{ verify_waiting.stdout }}"'
+        postqueue -j | wc -l
+      args:
+        executable: /bin/bash
+      register: verify_queues
+      changed_when: false
+      failed_when: verify_queues.stdout_lines != ['1', '0']
+
+    - name: Kill the filter, and wait for Postfix to be gone with it
+      ansible.builtin.shell: |
+        set -e
+        master=$(tr -d ' ' </var/spool/postfix-outbound/pid/master.pid)
+        kill -9 "$({{ verify_pids }} {{ verify_unit }})"
+        timeout 30 tail --pid="$master" -f /dev/null
+      changed_when: true
+
+    - name: Wait for it to be started again
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 2526
+        timeout: 60
+
+    - name: Break the filter, and restart it
+      ansible.builtin.shell: |
+        cp /usr/local/sbin/posthouse-postfix-log-filter /var/tmp/log-filter
+        printf '#!/bin/sh\nexit 1\n' >/usr/local/sbin/posthouse-postfix-log-filter
+        systemctl reset-failed {{ verify_unit }}
+        systemctl restart {{ verify_unit }}
+      changed_when: true
+
+    - name: Wait for it to stay stopped
+      ansible.builtin.command: systemctl is-failed {{ verify_unit }}  # noqa: command-instead-of-module
+      register: verify_failed
+      changed_when: false
+      retries: 60
+      delay: 1
+      until: verify_failed.rc == 0
+
+    - name: Nothing of it runs, and the inbound one does
+      ansible.builtin.shell: |
+        set -o pipefail
+        ! ss -Hltn 'sport = :2526' | grep . &&
+        ! pgrep -F /var/spool/postfix-outbound/pid/master.pid &&
+        systemctl is-active postfix.service
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Mend the filter, and start it
+      ansible.builtin.shell: |
+        cp /var/tmp/log-filter /usr/local/sbin/posthouse-postfix-log-filter
+        systemctl reset-failed {{ verify_unit }}
+        systemctl start {{ verify_unit }}
+      changed_when: true
+
+    - name: Wait for it to listen
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 2526
+        timeout: 30
+
+    # What a security update does: new files, and Debian's restart of the
+    # inbound one alone.
+    - name: Install Postfix's package again
+      ansible.builtin.shell: |
+        set -eo pipefail
+        before=$(cat /var/spool/postfix-outbound/pid/master.pid)
+        apt-get install --reinstall --yes postfix >/dev/null
+        timeout 30 sh -c 'until python3 -c "import smtplib; smtplib.SMTP(\"127.0.0.1\", 2526)" 2>/dev/null; do sleep 0.2; done'
+        after=$(cat /var/spool/postfix-outbound/pid/master.pid)
+        test "$before" != "$after"
+        for unit in postfix.service {{ verify_unit }}; do systemctl is-active "$unit"; done
+        # Neither master still runs a file that has been replaced.
+        ! readlink /proc/$after/exe /proc/$(cat /var/spool/postfix/pid/master.pid)/exe | grep deleted
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: The waiting message is still there
+      ansible.builtin.shell: |
+        set -o pipefail
+        postqueue -c {{ verify_config }} -j | grep -c '"{{ verify_waiting.stdout }}"'
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    # Last, so it covers every line the checks above made: a message sent,
+    # refused, deferred and bounced, a filter that died, and restarts. The
+    # markers are in the sender, the recipients, the Message-ID, the subject, the
+    # body and the replies. It reads every field of the whole journal, not only
+    # this service's.
+    - name: Wait for its queue to hold nothing it is still trying
+      ansible.builtin.command: postqueue -c {{ verify_config }} -j
+      register: verify_settled
+      changed_when: false
+      retries: 30
+      delay: 1
+      until: verify_settled.stdout is not search('"(active|incoming)"')
+
+    - name: Look for the messages' markers in the journal and in log files
+      ansible.builtin.shell: |
+        set -o pipefail
+        grep -q m4rke[r]- /var/tmp/stand-in-provider.log || exit 2
+        journalctl --sync
+        { journalctl --no-pager --all --output=json; grep -rah m4rke[r]- /var/log --exclude-dir=journal; } | grep -c m4rke[r]-
+      args:
+        executable: /bin/bash
+      register: verify_markers
+      changed_when: false
+      failed_when: verify_markers.stdout != '0'
