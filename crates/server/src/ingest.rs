@@ -507,6 +507,9 @@ fn id_hash(id: &str) -> Vec<u8> {
 /// of those that refer to it, which arrived before it. When it links more
 /// than one, the later Threads' Messages move into the earliest, at the new
 /// version. With none, it starts a Thread.
+///
+/// `infra/recovery/paste-message.sql` follows the same rule for a Message
+/// brought back by hand (docs/adr/0032): change both.
 async fn thread(
     write: &mut MailboxWrite,
     parsed: &ParsedMessage,
