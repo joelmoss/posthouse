@@ -6,9 +6,10 @@
 //!
 //! A Workspace's key is 256 random bits, made the first time it receives
 //! mail and kept in Postgres, encrypted under the master key. Deleting a
-//! Workspace deletes its key first, which makes its mail unreadable at
-//! once; a trigger on the Workspace then queues the `raw-delete` job, which
-//! removes its objects.
+//! Workspace deletes its key first, so the server can't read its mail from
+//! then on; a trigger on the Workspace then queues the `raw-delete` job,
+//! which removes its objects. In production a removed object is only hidden
+//! for its first 15 days (docs/deleted-mail.md).
 
 pub mod blobs;
 pub mod sealed;
@@ -19,6 +20,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -282,6 +284,51 @@ impl Storage {
             key: key.object_key(hash),
             layout,
         }))
+    }
+
+    /// The names of the objects that Messages need and the object storage
+    /// doesn't have, for bringing them back after a restore or a mistake
+    /// (docs/deleted-mail.md).
+    ///
+    /// Each Workspace's Messages are read before its objects are listed. A
+    /// delivery stores its object before its Message, so mail arriving
+    /// meanwhile is never taken for missing.
+    pub async fn missing(&self, db: &PgPool) -> Result<Vec<String>, jobs::Error> {
+        let workspaces = sqlx::query_scalar!("SELECT id FROM workspaces ORDER BY id")
+            .fetch_all(db)
+            .await?;
+        let mut missing = Vec::new();
+        for workspace_id in workspaces {
+            let hashes = sqlx::query_scalar!(
+                "SELECT DISTINCT m.raw_hash FROM messages m
+                 JOIN mailboxes b ON b.id = m.mailbox_id
+                 WHERE b.workspace_id = $1",
+                workspace_id
+            )
+            .fetch_all(db)
+            .await?;
+            if hashes.is_empty() {
+                continue;
+            }
+            let key = self
+                .key(&mut *db.acquire().await?, workspace_id)
+                .await?
+                .ok_or_else(|| format!("Workspace {workspace_id} has Messages but no key"))?;
+            let stored: HashSet<String> = self
+                .blobs
+                .list(&prefix(workspace_id), usize::MAX)
+                .await?
+                .into_iter()
+                .collect();
+            for hash in hashes {
+                let hash = hash.try_into().map_err(|_| "a hash isn't 32 bytes")?;
+                let name = key.object_name(&hash);
+                if !stored.contains(&name) {
+                    missing.push(name);
+                }
+            }
+        }
+        Ok(missing)
     }
 
     /// The bytes in `range` of a stored message, decrypting only the chunks

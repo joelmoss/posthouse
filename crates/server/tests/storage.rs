@@ -700,3 +700,38 @@ async fn a_message_that_wont_decrypt_answers_500_before_sending_any_of_it(db: Pg
     assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(got.headers.get("cache-control").is_none());
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn only_the_stored_messages_a_message_names_and_storage_lacks_are_missing(db: PgPool) {
+    use posthouse_server::storage::Blobs;
+
+    let stand_ins = StandIns::default();
+    let storage = stand_ins.storage();
+    let mut lost = Vec::new();
+    for name in ["Moss household", "Another"] {
+        let workspace = workspace(&db, name).await;
+        // Two Mailboxes hold the message that goes, which is stored once.
+        let mailboxes = [mailbox(&db, workspace).await, mailbox(&db, workspace).await];
+        let gone = deliver(&db, &stand_ins, workspace, mailboxes[0], b"One").await;
+        deliver(&db, &stand_ins, workspace, mailboxes[1], b"One").await;
+        deliver(&db, &stand_ins, workspace, mailboxes[0], b"Two").await;
+        let mut conn = db.acquire().await.unwrap();
+        let key = storage.key(&mut conn, workspace).await.unwrap().unwrap();
+        // Stored, but named by no Message.
+        storage
+            .store(&db, &key, Bytes::from_static(b"Three"))
+            .await
+            .unwrap();
+        lost.push(key.object_name(&gone));
+    }
+    assert!(storage.missing(&db).await.unwrap().is_empty());
+
+    for name in &lost {
+        stand_ins.blobs.delete(name).await.unwrap();
+    }
+
+    let mut missing = storage.missing(&db).await.unwrap();
+    missing.sort();
+    lost.sort();
+    assert_eq!(missing, lost);
+}
