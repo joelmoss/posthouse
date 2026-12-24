@@ -13,6 +13,8 @@
 #   bin/dev status   show what is running
 #   bin/dev logs     follow the logs (add a service name to narrow them)
 #   bin/dev mail     list the latest Messages stored, with their Labels
+#   bin/dev sender   make smoke-sending.posthouse.test, a Domain to send from, or
+#                    make it Sending-ready again
 #   bin/dev operator run an operator command, such as
 #                    bin/dev operator allow-sending example.test "trying it out"
 #   bin/dev arrived  show the latest message the stand-in for another provider
@@ -152,8 +154,9 @@ answers() { # host, port
 
 # The Domains smoke sends to, one Verified, with the Address hello@ and its
 # Required addresses, and one Unverified, with hello@, and the one it sends
-# from, Sending-ready, with hello@ and marker-from@. Each Mailbox has its system Labels. Made
-# once and kept; Labels are added to a Mailbox made before they were.
+# from, Sending-ready, with hello@ and marker-from@. Each Mailbox has its
+# system Labels. Made once and kept; Labels are added to a Mailbox made before
+# they were, and the one it sends from is made Sending-ready again each time.
 smoke_domains() {
   "${compose[@]}" exec -T postgres psql -q -v ON_ERROR_STOP=1 -U posthouse -d posthouse_dev >/dev/null <<'SQL'
 BEGIN;
@@ -193,7 +196,13 @@ SELECT a.workspace_id, a.domain_id, a.mailbox_id, 'marker-from'
 FROM addresses a JOIN domains d ON d.id = a.domain_id
 WHERE d.name = 'smoke-sending.posthouse.test' AND a.is_primary
 ON CONFLICT DO NOTHING;
--- Its Required addresses, as a Check that verified it would have made.
+-- The local DNS has no records for it, so after three background Checks the
+-- server drops it to Verified. The count goes too, or the next Check could.
+UPDATE domains
+SET stage = 'sending_ready', stage_changed_at = now(), failures_in_a_row = 0,
+    dropped_from = NULL, dropped_at = NULL
+WHERE name = 'smoke-sending.posthouse.test' AND stage <> 'unverified';
+-- Smoke's Verified Domain's Required addresses, as a Check that verified it would have made.
 SELECT create_required_addresses(id) FROM domains WHERE name = 'smoke.posthouse.test';
 COMMIT;
 SQL
@@ -220,7 +229,8 @@ start_server() {
   server_settings
   env "${server_env[@]}" "$server_bin" migrate >/dev/null
   smoke_domains
-  env "${server_env[@]}" POSTHOUSE_LISTEN=127.0.0.1:8090 "$server_bin" serve >"$tmp/server.log" 2>&1 &
+  # Its log is read, so it has no colour codes, whatever the terminal shows.
+  env "${server_env[@]}" NO_COLOR=1 POSTHOUSE_LISTEN=127.0.0.1:8090 "$server_bin" serve >"$tmp/server.log" 2>&1 &
   server_pid=$!
   local tries=0
   until answers "$host" "$socketmap_port" && answers "$host" "$lmtp_port"; do
@@ -283,11 +293,23 @@ await_arrived() { # text, count
   done
 }
 
+# The Delivery's ID, from what send-file said.
+delivery_id() { # what it said
+  sed -n 's/^Delivery \([0-9a-f-]*\) is waiting.*/\1/p' <<<"$1"
+}
+
+# The ID Postfix queued a Delivery under, from the log of smoke's own server.
+# Nothing until it is handed over. A Delivery an earlier run left waiting may
+# go too, so each is found by its own ID.
+queue_id() { # Delivery's ID
+  sed -n "s/.*handed over a Delivery delivery_id=$1 queue_id=\"\([0-9A-Za-z]*\)\".*/\1/p" "$tmp/server.log"
+}
+
 # Sends a message file, from the server through the outbound Postfix to the
 # stand-in for another provider (docs/sending-mail.md). Needs smoke's server.
 smoke_sending() {
-  local domain=smoke-sending.posthouse.test subject said reply
-  local from=marker-from@$domain run log queue_id delivery tries=0
+  local domain=smoke-sending.posthouse.test subject said reply sent refused
+  local from=marker-from@$domain run log queue_id tries=0
   # Each part of the message holds a marker of its own, which no log may.
   run=$(uuidgen)
   subject="marker-subject $run"
@@ -313,6 +335,7 @@ smoke_sending() {
   esac
   said=$(operator allow-sending "$domain" "bin/dev smoke") || fail "Couldn't allow sending: $said"
   said=$(operator send-file "$from" "$tmp/sent.eml") || fail "Couldn't send a message file: $said"
+  sent=$(delivery_id "$said")
 
   await_arrived "$subject" 3 || fail "The message file didn't arrive for its three recipients"
   [ "$(sed -n 's/^X-Original-To: //p' "$tmp"/arrived-* | sort | tr '\n' ' ')" \
@@ -330,24 +353,22 @@ smoke_sending() {
   sed -e 's/^To: .*/To: refused-marker@example.org/' -e '/^Cc: /d' -e '/^Bcc: /d' -e "s/ $run/ refused $run/" \
     -e 's/<marker-id/<marker-id-refused/' "$tmp/sent.eml" > "$tmp/refused.eml"
   said=$(operator send-file "$from" "$tmp/refused.eml") || fail "Couldn't send a message to be refused: $said"
+  refused=$(delivery_id "$said")
   until "${compose[@]}" logs --no-log-prefix outbound > "$tmp/outbound.log" 2>&1 \
-    && [ "$(sed -n 's/.*handed over a Delivery.*queue_id="\([0-9A-Za-z]*\)".*/\1/p' "$tmp/server.log" | wc -l)" -eq 2 ] \
-    && queue_id=$(sed -n 's/.*handed over a Delivery.*queue_id="\([0-9A-Za-z]*\)".*/\1/p' "$tmp/server.log" | tail -n 1) \
+    && queue_id=$(queue_id "$refused") && [ -n "$queue_id" ] \
     && grep -q ": $queue_id: .*status=bounced (host .* said: 550 5.1.1" "$tmp/outbound.log"; do
     [ $tries -lt 20 ] || fail "The outbound Postfix's log doesn't show the refused recipient"
     tries=$((tries + 1)); sleep 0.5
   done
-  queue_id=$(sed -n 's/.*handed over a Delivery.*queue_id="\([0-9A-Za-z]*\)".*/\1/p' "$tmp/server.log" | head -n 1)
-  [ "$(grep -c ": $queue_id: to=<.*status=sent (250 2.0.0" "$tmp/outbound.log")" = 3 ] \
+  queue_id=$(queue_id "$sent")
+  [ -n "$queue_id" ] && [ "$(grep -c ": $queue_id: to=<.*status=sent (250 2.0.0" "$tmp/outbound.log")" = 3 ] \
     && pass "Postfix's log says what became of each recipient, by its queue ID" \
     || fail "The outbound Postfix's log doesn't show the three recipients by queue ID"
-  delivery=$(sed -n 's/.*handed over a Delivery.*delivery_id=\([0-9a-f-]*\).*/\1/p' "$tmp/server.log" | head -n 1)
-  [ -n "$delivery" ] && grep -q ": $queue_id: info: header X-Posthouse-Delivery: $delivery:1\$" "$tmp/outbound.log" \
+  grep -q ": $queue_id: info: header X-Posthouse-Delivery: $sent:1\$" "$tmp/outbound.log" \
     && pass "Postfix's log finds a Delivery by its ID" || fail "The outbound Postfix's log doesn't show the Delivery's ID"
   # The report the outbound Postfix sends the sender, which goes to the
   # stand-in as any mail does.
-  delivery=$(sed -n 's/.*handed over a Delivery.*delivery_id=\([0-9a-f-]*\).*/\1/p' "$tmp/server.log" | tail -n 1)
-  await_arrived "^X-Posthouse-Delivery: $delivery:1" 1 && grep -q '^Return-Path: <>' "$tmp/arrived-1" \
+  await_arrived "^X-Posthouse-Delivery: $refused:1" 1 && grep -q '^Return-Path: <>' "$tmp/arrived-1" \
     && pass "A bounce gives the Delivery's ID back" || fail "No bounce holds the Delivery's ID"
   "${compose[@]}" logs --no-log-prefix stand-in > "$tmp/stand-in.log" 2>&1
   grep -q 'NOQUEUE: reject: RCPT from .*: 550 5.1.1' "$tmp/stand-in.log" \
@@ -517,9 +538,10 @@ case "${1:-}" in
   status) "${compose[@]}" ps ;;
   logs) shift; "${compose[@]}" logs --follow "$@" ;;
   mail) mail ;;
+  sender) smoke_domains && echo "smoke-sending.posthouse.test is Sending-ready, with the Address hello@." ;;
   operator) shift; run_operator "$@" ;;
   arrived) arrived "${2:-1}" ;;
   down) "${compose[@]}" down ;;
   reset) "${compose[@]}" down --volumes ;;
-  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
