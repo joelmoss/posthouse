@@ -11,6 +11,7 @@ pub mod checks;
 pub mod cleanup;
 pub mod db;
 pub mod deliver;
+pub mod delivery_report;
 pub mod dkim;
 pub mod heartbeat;
 pub mod history;

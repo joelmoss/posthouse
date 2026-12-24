@@ -20,7 +20,9 @@
 //! recipient lookups on `POSTHOUSE_SOCKETMAP_LISTEN` (default
 //! `127.0.0.1:7025`), and takes the mail Postfix delivers over LMTP on
 //! `POSTHOUSE_LMTP_LISTEN` (default `127.0.0.1:2424`), both of which only
-//! Postfix may reach. It hands what it sends to the outbound Postfix at
+//! Postfix may reach. The outbound Postfix's reports that it gave up on a
+//! message come on `POSTHOUSE_REPORTS_LISTEN` (default `127.0.0.1:2425`),
+//! which only it may reach. It hands what it sends to the outbound Postfix at
 //! `POSTHOUSE_OUTBOUND` (default `127.0.0.1:2526`), and has it scored by
 //! Rspamd's scanning worker at `POSTHOUSE_RSPAMD` (default
 //! `127.0.0.1:11333`). Its domain checks need
@@ -38,6 +40,7 @@
 //! deploy runs `migrate` first (docs/adr/0011).
 
 use posthouse_server::deliver::Edge;
+use posthouse_server::delivery_report::Reports;
 use posthouse_server::ingest::Ingest;
 use posthouse_server::lmtp::Lmtp;
 use posthouse_server::outbound::Outbound;
@@ -205,10 +208,19 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         .map_err(|error| {
             format!("couldn't listen for Postfix's deliveries on {lmtp_address}: {error}")
         })?;
+    let reports_address =
+        std::env::var("POSTHOUSE_REPORTS_LISTEN").unwrap_or_else(|_| "127.0.0.1:2425".into());
+    let reports_listener = tokio::net::TcpListener::bind(&reports_address)
+        .await
+        .map_err(|error| {
+            format!(
+                "couldn't listen for the outbound Postfix's reports on {reports_address}: {error}"
+            )
+        })?;
     let address = std::env::var("POSTHOUSE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
     tracing::info!(
-        "listening on {address}, and for Postfix on {socketmap_address} (lookups) and {lmtp_address} (LMTP)"
+        "listening on {address}, and for Postfix on {socketmap_address} (lookups), {lmtp_address} (mail) and {reports_address} (reports)"
     );
     let lookups = tokio::spawn(socketmap::serve(
         socketmap_listener,
@@ -218,6 +230,10 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let deliveries = tokio::spawn(
         Lmtp::new(Ingest::new(state.db.clone(), state.storage.clone()))
             .serve(lmtp_listener, stopping.clone()),
+    );
+    let reports = tokio::spawn(
+        Lmtp::for_reports(Reports::new(state.db.clone(), state.storage.clone()))
+            .serve(reports_listener, stopping.clone()),
     );
     let nudges = live::listen(state.db.clone(), state.live.clone(), stopping.clone())
         .await
@@ -237,6 +253,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     while workers.join_next().await.is_some() {}
     let _ = lookups.await;
     let _ = deliveries.await;
+    let _ = reports.await;
     let _ = nudges.await;
     if let Some(admin) = admin {
         let _ = admin.await;

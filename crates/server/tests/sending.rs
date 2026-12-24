@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::mail::{add_label, delete_message, label};
+use common::mail::{add_label, delete_message};
 use common::sender::{MESSAGE, Sender};
 use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
@@ -99,8 +99,7 @@ async fn a_file_already_received_goes_under_sent_and_is_read(db: PgPool) {
     // As it would be had it been received.
     joel.sql("DELETE FROM message_labels").await;
     joel.sql("UPDATE messages SET read = false").await;
-    let inbox = label(&db, joel.mailbox, "Inbox", Some("inbox")).await;
-    add_label(&db, joel.mailbox, message, inbox).await;
+    add_label(&db, joel.mailbox, message, joel.inbox).await;
     let filed = async || -> (bool, i64, Vec<String>) {
         sqlx::query_as(
             "SELECT m.read, m.version, array_agg(l.role ORDER BY l.role)

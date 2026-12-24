@@ -7,6 +7,7 @@ mod common;
 
 use common::mail::{history, restore};
 use common::postfix::OnData;
+use common::reports::{Listening, report_on};
 use common::sender::Sender;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
@@ -90,6 +91,8 @@ async fn logs_hold_no_address_subject_or_content(db: PgPool) {
     joel.work().await;
     joel.last_attempt().await;
     joel.work().await;
+    // Its sender is told.
+    joel.work().await;
     joel.postfix.refuse(None);
     joel.send(MESSAGE).await.unwrap();
     joel.work().await;
@@ -122,6 +125,24 @@ async fn logs_hold_no_address_subject_or_content(db: PgPool) {
     joel.sql("DELETE FROM jobs WHERE run_at > now()").await;
     while joel.work().await.is_some() {}
 
+    // Postfix's reports: one filed, one of a Delivery that is gone, one that names a recipient it
+    // doesn't have, and one that can't be read.
+    let postfix = Listening::start(&joel).await;
+    let said = "smtp; 550 5.1.1 <ann@example.org>: Zebra";
+    for id in [delivery, uuid::Uuid::new_v4()] {
+        postfix
+            .bring(&report_on(id, &[("ann@example.org", "5.1.1", said)]))
+            .await;
+    }
+    postfix
+        .bring(&report_on(
+            delivery,
+            &[("badger@example.org", "5.1.1", said)],
+        ))
+        .await;
+    postfix.bring(MESSAGE).await;
+    postfix.bring_from("joel@example.com", MESSAGE).await;
+
     let text = logs.text();
     for said in [
         "a Delivery is waiting",
@@ -129,6 +150,12 @@ async fn logs_hold_no_address_subject_or_content(db: PgPool) {
         "dead",
         "handed over",
         "uncertain",
+        "from_postfix=false",
+        "from_postfix=true",
+        "a report is about a Delivery that is gone",
+        "a report names a recipient that its Delivery doesn't have",
+        "a report from the outbound Postfix names no Delivery",
+        "refused mail that isn't a report",
         "a Delivery is held delivery_id",
         "a Delivery is held: sending is off",
         "the database was restored",

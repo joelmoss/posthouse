@@ -1,0 +1,114 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.workspace_id, d.mailbox_id, d.message_id, d.sender, d.recipients, d.handovers,\n                  to_char(d.created_at AT TIME ZONE 'UTC',\n                          'FMDD FMMonth YYYY \"at\" HH24:MI \"UTC\"') AS \"sent!\",\n                  to_char(d.state_changed_at AT TIME ZONE 'UTC',\n                          'Dy, DD Mon YYYY HH24:MI:SS \"+0000\"') AS \"failed!\",\n                  m.subject AS \"subject?\"\n           FROM deliveries d\n           LEFT JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.id = d.message_id\n           WHERE d.id = $1 AND d.state = 'failed'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "mailbox_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "mailbox_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "message_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "sender",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "sender"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "recipients",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "recipients"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "handovers",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "handovers"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "sent!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "failed!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "subject?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "subject"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "5a3105a6867b74dd749fe219ba49f2f23727d08dc57e328ae0e26514a4f53760"
+}

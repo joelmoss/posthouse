@@ -429,6 +429,8 @@ async fn it_is_tried_for_5_days_then_fails(db: PgPool) {
     assert!(finished(&joel.work_again().await));
 
     assert_eq!(joel.state(delivery).await, "failed");
+    // Its sender is told.
+    assert!(finished(&joel.work().await.unwrap()));
     assert_eq!(joel.jobs().await, []);
     assert_eq!(joel.postfix.handed(), []);
 }
@@ -585,7 +587,9 @@ async fn settling_records_the_reason_and_no_address(db: PgPool) {
     ] {
         let delivery = joel.send(MESSAGE).await.unwrap();
         joel.postfix.on_data(OnData::CloseAfter);
-        joel.work().await;
+        while joel.state(delivery).await == "waiting" {
+            joel.work().await;
+        }
 
         assert!(joel.settle(delivery, 1, how).await);
 

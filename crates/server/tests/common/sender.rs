@@ -43,6 +43,7 @@ pub struct Sender {
     pub rspamd: Rspamd,
     pub workspace: Uuid,
     pub mailbox: Uuid,
+    pub inbox: Uuid,
 }
 
 impl Sender {
@@ -58,6 +59,7 @@ impl Sender {
         let mailbox = mailbox(db, workspace).await;
         primary_address(db, workspace, mailbox, FROM).await;
         label(db, mailbox, "Sent", Some("sent")).await;
+        let inbox = label(db, mailbox, "Inbox", Some("inbox")).await;
         let sender = Self {
             db: db.clone(),
             stand_ins: StandIns::default(),
@@ -66,6 +68,7 @@ impl Sender {
             rspamd: Rspamd::at("127.0.0.1:1").unwrap(),
             workspace,
             mailbox,
+            inbox,
         };
         sender.publish_key(&KEY).await;
         sender.stage("sending_ready").await;

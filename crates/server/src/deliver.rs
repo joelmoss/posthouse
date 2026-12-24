@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::address::BaseAddress;
 use crate::audit::{self, Actor};
+use crate::delivery_report;
 use crate::dkim::signing::{SIGNING, Signer};
 use crate::history;
 use crate::ingest::{self, Filed};
@@ -193,7 +194,10 @@ pub async fn send(
             ingest::file_under_sent(&mut write, id).await?;
             id
         }
-        None => ingest::file(&mut write, &parsed, &hash, raw.len(), Filed::Sent, &[]).await?,
+        None => {
+            let size = raw.len();
+            ingest::file(&mut write, &parsed, &hash, size, Filed::Sent, &[], None).await?
+        }
     };
     let delivery_id = sqlx::query_scalar!(
         "INSERT INTO deliveries (workspace_id, mailbox_id, message_id, raw_hash, sender, recipients)
@@ -269,8 +273,8 @@ pub(crate) fn job(delivery_id: Uuid, after: Duration) -> NewJob {
         .after(after)
 }
 
-/// The Delivery a `deliver` job is for, from its payload.
-fn delivery_of(job: &Job) -> Result<Uuid, jobs::Error> {
+/// The Delivery a `deliver` or `report-failure` job is for, from its payload.
+pub(crate) fn delivery_of(job: &Job) -> Result<Uuid, jobs::Error> {
     delivery_id(&job.payload).ok_or_else(|| format!("no delivery_id in {}", job.payload).into())
 }
 
@@ -331,11 +335,17 @@ pub struct Edge {
     pub rspamd: Rspamd,
 }
 
-/// The `deliver` job, added to `kinds`. A Delivery's state is written through
-/// `db`, outside the job's own transaction, which rolls back if it fails.
+/// The `deliver` job, and the one that tells the sender when a Delivery fails,
+/// added to `kinds`. A Delivery's state is written through `db`, outside the
+/// job's own transaction, which rolls back if it fails.
 pub fn kinds(kinds: Kinds, db: &PgPool, storage: &Storage, edge: &Edge) -> Kinds {
     let (db, storage, edge) = (db.clone(), storage.clone(), edge.clone());
+    let (reports_db, reports_storage) = (db.clone(), storage.clone());
     kinds
+        .add(delivery_report::REPORT_JOB, move |conn, job| {
+            let (db, storage) = (reports_db.clone(), reports_storage.clone());
+            Box::pin(async move { delivery_report::run(conn, job, &db, &storage).await })
+        })
         .add(DELIVER_JOB, move |conn, job| {
             let (db, storage, edge) = (db.clone(), storage.clone(), edge.clone());
             Box::pin(async move { deliver(conn, job, &db, &storage, &edge).await })
@@ -500,7 +510,7 @@ async fn hand_over(
 
     let accepted = match edge
         .outbound
-        .open(&delivery.sender, &delivery.recipients, &message)
+        .open(&delivery.sender, &delivery.recipients, &name, &message)
         .await
     {
         Ok(accepted) => accepted,
@@ -650,9 +660,10 @@ async fn unmark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<b
 }
 
 /// Records that Postfix took the message. It is certain, however late it
-/// comes, so it also settles a Delivery another run has made uncertain, and
+/// comes, whether from Postfix's answer or from its report that it then gave
+/// up, so it also settles a Delivery another run has made uncertain, and
 /// one put back to waiting since, which must not go again.
-async fn handed_over(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<()> {
+pub(crate) async fn handed_over(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<()> {
     let recorded = sqlx::query!(
         "UPDATE deliveries SET state = 'handed_over', state_changed_at = now()
          WHERE id = $1 AND handovers = $2 AND state IN ('waiting', 'handing_over', 'uncertain')",
@@ -715,16 +726,19 @@ pub(crate) async fn doubt_all(conn: &mut PgConnection) -> sqlx::Result<u64> {
 }
 
 /// Fails a Delivery that has been tried for as long as it may be, and tells
-/// Joel.
+/// Joel, and its sender.
 async fn give_up(db: &PgPool, delivery_id: Uuid) -> Result<(), jobs::Error> {
+    let mut tx = db.begin().await?;
     let changed = sqlx::query!(
         "UPDATE deliveries SET state = 'failed', state_changed_at = now()
          WHERE id = $1 AND state = 'waiting'",
         delivery_id
     )
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     if changed.rows_affected() > 0 {
+        jobs::queue(&mut tx, delivery_report::job(delivery_id)).await?;
+        tx.commit().await?;
         tracing::error!(%delivery_id, "a Delivery failed: it couldn't go for 5 days");
     }
     Ok(())
@@ -748,7 +762,8 @@ async fn late(db: &PgPool, delivery_id: Uuid, error: &jobs::Error) -> sqlx::Resu
 
 /// What a dead `deliver` job leaves. A job can die because only its own last
 /// commit failed, so what happens depends on the Delivery's state: one still
-/// waiting fails, and one being handed over is uncertain. Any other stays.
+/// waiting fails, and its sender is told, and one being handed over is
+/// uncertain. Any other stays.
 async fn died(conn: &mut PgConnection, job: &Job) -> Result<(), jobs::Error> {
     let delivery_id = delivery_of(job)?;
     let settled = sqlx::query!(
@@ -759,10 +774,11 @@ async fn died(conn: &mut PgConnection, job: &Job) -> Result<(), jobs::Error> {
          RETURNING state, handovers",
         delivery_id
     )
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
     match settled {
         Some(now) if now.state == "failed" => {
+            jobs::queue(conn, delivery_report::job(delivery_id)).await?;
             tracing::error!(%delivery_id, "a Delivery failed: its job is dead");
         }
         Some(now) => {
@@ -830,7 +846,7 @@ pub enum Settle {
     Resend,
     /// It went.
     Sent,
-    /// It never went, and won't.
+    /// It never went, and won't: its sender is told.
     NotSent,
 }
 
@@ -871,6 +887,9 @@ pub async fn settle(
     let Some(workspace_id) = settled else {
         return Ok(false);
     };
+    if how == Settle::NotSent {
+        jobs::queue(&mut tx, delivery_report::job(delivery_id)).await?;
+    }
     // Deliveries have no audit trigger, since routine work changes them
     // constantly (docs/adr/0028). This names only the states.
     audit::record_change(
