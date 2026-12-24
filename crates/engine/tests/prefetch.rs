@@ -25,13 +25,17 @@ use uuid::Uuid;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// What the engine logs once a download has ended, and only the next pass fetches the body again.
+const NEXT_PASS: &str = "prefetch tries a body again next pass";
+
 /// A message with a mailing list's footer after its `multipart/alternative`.
 const LIST_FOOTER: &[u8] = include_bytes!("../../mime/tests/samples/list-footer.eml");
 
-/// The observer, token store and logger, keeping the statuses heard.
+/// The observer, token store and logger, keeping the statuses heard and what was logged.
 #[derive(Default)]
 struct Recorder {
     statuses: Mutex<Vec<SyncStatus>>,
+    logs: Mutex<Vec<String>>,
     changed: Notify,
 }
 
@@ -42,6 +46,23 @@ impl Recorder {
             let changed = self.changed.notified();
             let idle = |s: &&SyncStatus| **s == SyncStatus::Idle;
             if self.statuses.lock().unwrap().iter().filter(idle).count() >= n {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Waits until the engine has logged something that starts with `start`.
+    async fn logged(&self, start: &str) {
+        loop {
+            let changed = self.changed.notified();
+            if self
+                .logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with(start))
+            {
                 return;
             }
             changed.await;
@@ -65,7 +86,10 @@ impl TokenStore for Recorder {
 }
 
 impl Logger for Recorder {
-    fn log(&self, _level: LogLevel, _message: String) {}
+    fn log(&self, _level: LogLevel, message: String) {
+        self.logs.lock().unwrap().push(message);
+        self.changed.notify_waiters();
+    }
 }
 
 struct Harness {
@@ -134,7 +158,7 @@ fn harness() -> Harness {
         runtime: tokio::runtime::Handle::current(),
         jitter: Arc::new(|| 0.0),
         clock: clock.seam(),
-        log_level: LogLevel::Warn,
+        log_level: LogLevel::Debug,
     };
     let engine = Engine::open_with(
         config,
@@ -229,7 +253,8 @@ async fn a_partial_file_the_server_cant_resume_is_fetched_whole_on_the_next_pass
     );
 
     h.start().await;
-    until("the resume is refused", || h.downloads(&message).len() == 1).await;
+    // Asked for isn't enough: a pass skips a body whose download hasn't ended.
+    h.recorder.logged(NEXT_PASS).await;
     h.engine.sync_now();
     h.recorder.idle(2).await;
     until("the body is cached", || h.has_file(&message)).await;
@@ -367,7 +392,7 @@ async fn a_resume_onto_a_damaged_partial_file_is_fetched_whole_on_the_next_pass(
     .unwrap();
 
     h.start().await;
-    until("the resume is tried", || h.downloads(&message).len() == 1).await;
+    h.recorder.logged(NEXT_PASS).await;
     h.engine.sync_now();
     h.recorder.idle(2).await;
     until("the body is cached", || h.has_file(&message)).await;
