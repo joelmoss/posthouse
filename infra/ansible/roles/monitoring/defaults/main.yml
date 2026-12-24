@@ -2,6 +2,7 @@
 # The watch script's limits (docs/build-plan.md, "Monitoring"). Past one, it
 # skips its check-in, and Sentry alerts.
 monitoring_queue_limit: 50
+monitoring_outbound_queue_limit: 50
 monitoring_disk_limit: 80
 monitoring_backup_hours_limit: 26
 monitoring_change_log_minutes_limit: 15
@@ -13,6 +14,7 @@ monitoring_clean_up_minutes_limit: 120
 # backup timer is added where backups are on.
 monitoring_units:
   - postfix.service
+  - posthouse-postfix-outbound.service
   - rspamd.service
   - unbound.service
   - caddy.service

@@ -54,6 +54,13 @@ elif queued=$(grep -c . <<<"$queue"); (( queued > {{ monitoring_queue_limit }} )
   fail queue "mail queue: $queued messages (limit {{ monitoring_queue_limit }})"
 fi
 
+# The outbound Postfix's queue is a limit of its own: mail we couldn't send yet.
+if ! queue=$(postqueue -c /etc/postfix-outbound -j 2>/dev/null); then
+  fail outbound-queue "outbound mail queue: can't read it"
+elif queued=$(grep -c . <<<"$queue"); (( queued > {{ monitoring_outbound_queue_limit }} )); then
+  fail outbound-queue "outbound mail queue: $queued messages (limit {{ monitoring_outbound_queue_limit }})"
+fi
+
 used=$(df --output=pcent / 2>/dev/null | tail -n 1 | tr -dc '0-9')
 if [[ -z $used ]]; then
   fail disk "disk: can't read it"
