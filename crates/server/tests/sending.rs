@@ -139,6 +139,24 @@ async fn allowing_and_pausing_are_audited_and_the_first_time_is_kept(db: PgPool)
     assert_eq!(entries, [allowed.clone(), paused, allowed]);
 }
 
+/// When it began is what `allow` counts from, so a second pause mustn't move it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn pausing_a_paused_workspace_changes_nothing(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    assert!(joel.pause().await);
+    joel.paused_for("30 days").await;
+
+    assert!(!joel.pause().await);
+
+    let days: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM now() - sending_paused_at)::float8 / 86400 FROM workspaces",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!((29.9..30.1).contains(&days), "{days}");
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_workspace_is_found_by_its_id_or_a_proven_domain(db: PgPool) {
     let joel = Sender::new(&db).await;
