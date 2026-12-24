@@ -790,8 +790,9 @@ reading:
   it names, keeps the new pair, then starts the engine. If the kept store is
   another User's, or can't be read, or stops reading before the engine opens,
   it sets `keptMail` and waits, with the pair in memory only. `SignInView` then
-  asks. `deleteKeptMailAndSignIn()` deletes that store and goes on.
-  `cancelSignIn()` keeps it, and signs the new Device out on the server.
+  asks. `deleteKeptMailAndSignIn()` deletes that store and goes on. If the sign-in
+  then fails, sign-in no longer says that the mail is kept. `cancelSignIn()`
+  keeps the store, and signs the new Device out on the server.
   Signing in again checks the store again. If the server can't be reached to
   say who signed in, or the engine won't open for another reason, the sign-in
   fails. A sign-in never deletes a store without asking.
