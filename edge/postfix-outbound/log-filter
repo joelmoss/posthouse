@@ -164,12 +164,19 @@ sub start {
 }
 
 # Told to stop, it stops Postfix, then goes on until the log ends. What the
-# stop command itself says isn't needed: Postfix logs that it is stopping.
+# stop command itself says isn't needed: Postfix logs that it is stopping. The
+# command fails while Postfix is still starting, so it is run until it works, or
+# Postfix has gone.
 open my $nowhere, '>', '/dev/null' or die "couldn't open /dev/null: $!\n";
-my $stopping = 0;
-$SIG{$_} = sub { start($nowhere, 'postfix', 'stop') if !$stopping++ } for qw(TERM INT QUIT);
+my ($postfix, $stopping, $stopped) = (undef, 0, 0);
+sub stop_postfix {
+    return if !$postfix || $stopped++;
+    start($nowhere, 'sh', '-c', 'until postfix stop || ! kill -0 "$1"; do sleep 0.2; done', 'sh', $postfix);
+}
+$SIG{$_} = sub { $stopping = 1; stop_postfix() } for qw(TERM INT QUIT);
 
-my $postfix = start($to_log, @ARGV);
+$postfix = start($to_log, @ARGV);
+stop_postfix() if $stopping;
 # Only Postfix holds the pipe's far end now, so the log ends when it does.
 close $to_log;
 pass_on($log);
