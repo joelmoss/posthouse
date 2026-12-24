@@ -448,13 +448,19 @@ async fn stored(
 
 /// Marks a waiting Delivery as being handed over, for the `handover`th time.
 /// Nothing is marked if it isn't waiting any more, if another run has marked
-/// it since this one read it, or if its Workspace was paused.
+/// it since this one read it, or if its Workspace was paused or its Domain
+/// dropped back meanwhile.
 async fn mark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<bool> {
     let marked = sqlx::query!(
         "UPDATE deliveries d
          SET state = 'handing_over', state_changed_at = now(), handovers = $2
          WHERE id = $1 AND state = 'waiting' AND handovers = $2 - 1
-           AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id AND w.sending_allowed)",
+           AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id AND w.sending_allowed)
+           AND EXISTS (
+               SELECT 1 FROM domains
+               WHERE workspace_id = d.workspace_id
+                 AND name = lower(split_part(d.sender, '@', 2))
+                 AND stage IN ('sending_ready', 'receiving'))",
         delivery_id,
         handover
     )

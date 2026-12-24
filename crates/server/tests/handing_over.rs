@@ -522,6 +522,29 @@ async fn a_pause_just_before_the_mark_holds_it(db: PgPool) {
     assert_eq!(joel.jobs().await, [(0, None, false)]);
 }
 
+/// So does its Domain dropping back a stage.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_domain_that_drops_just_before_the_mark_holds_it(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    joel.postfix.on_data(OnData::Wait);
+    let run = joel.start();
+    joel.postfix.until_asked(1).await;
+    joel.stage("verified").await;
+    joel.postfix.go_on();
+
+    assert!(finished(&run.await.unwrap().unwrap()));
+
+    assert_eq!(joel.state(delivery).await, "waiting");
+    assert_eq!(joel.postfix.handed(), []);
+    assert_eq!(joel.jobs().await, [(0, None, false)]);
+
+    joel.stage("receiving").await;
+    joel.postfix.on_data(OnData::Take);
+    joel.work_again().await;
+    assert_eq!(joel.state(delivery).await, "handed_over");
+}
+
 // Settling an uncertain Delivery.
 
 /// A Delivery that is uncertain, and its sender.
