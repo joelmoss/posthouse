@@ -91,7 +91,7 @@ async fn started(server: FakeServer) -> Harness {
             version: "1.4.0".into(),
             build: "212".into(),
         },
-        user_id: None,
+        signed_in: None,
     };
     let clock = WallClock::new();
     let seams = Seams {
@@ -941,7 +941,7 @@ async fn a_live_connect_at_trace_level_logs_no_tokens() {
                 version: "1.4.0".into(),
                 build: "212".into(),
             },
-            user_id: None,
+            signed_in: None,
         },
         FakeServer::new().sign_in(),
         recorder.clone(),

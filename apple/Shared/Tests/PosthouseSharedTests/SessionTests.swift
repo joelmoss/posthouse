@@ -49,7 +49,7 @@ import PosthouseTestSupport
 
     #expect(savedWhenStarted == aPair())
     // The engine checks the store is this User's as it opens.
-    #expect(engines.opened?.config.userId == FakeAuth.userID)
+    #expect(engines.opened?.config.signedIn == FakeAuth.signedIn)
     #expect(engines.opened?.engine.started == true)
     #expect(session.state == .signedIn)
 }
@@ -164,7 +164,7 @@ import PosthouseTestSupport
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     let engines = FakeEngines()
     let auth = FakeAuth()
-    auth.kept = .success(.someoneElses(userId: FakeAuth.userID, addresses: ["ada@example.org"]))
+    auth.kept = .success(.someoneElses(signedIn: FakeAuth.signedIn, addresses: ["ada@example.org"]))
     let session = aSession(
         keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
 
@@ -198,7 +198,7 @@ import PosthouseTestSupport
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     let engines = FakeEngines()
     let auth = FakeAuth()
-    auth.kept = .success(.someoneElses(userId: FakeAuth.userID, addresses: []))
+    auth.kept = .success(.someoneElses(signedIn: FakeAuth.signedIn, addresses: []))
     let session = aSession(
         keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
     try await session.signIn(with: aPair())
@@ -228,7 +228,7 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     let engines = FakeEngines()
     let auth = FakeAuth()
-    auth.kept = .success(.unreadable(userId: FakeAuth.userID))
+    auth.kept = .success(.unreadable(signedIn: FakeAuth.signedIn))
     let session = aSession(
         keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
 
@@ -242,10 +242,10 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     #expect(session.state == .signedOut(nil))
 
     if sameUser {
-        auth.kept = .success(.usable(userId: FakeAuth.userID))
+        auth.kept = .success(.usable(signedIn: FakeAuth.signedIn))
     } else {
         auth.kept = .success(
-            .someoneElses(userId: FakeAuth.userID, addresses: ["ada@example.org"]))
+            .someoneElses(signedIn: FakeAuth.signedIn, addresses: ["ada@example.org"]))
     }
     try await session.signIn(with: aPair())
 
@@ -262,7 +262,7 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     let keychain = TokenKeychain(accessGroup: "TEAMID.group", items: FakeSecItems())
     let engines = FakeEngines()
     let auth = FakeAuth()
-    auth.kept = .success(.unreadable(userId: FakeAuth.userID))
+    auth.kept = .success(.unreadable(signedIn: FakeAuth.signedIn))
     let session = aSession(
         keychain: keychain, engines: engines, dataDirectory: dataDirectory, auth: auth)
     try await session.signIn(with: aPair())
@@ -272,7 +272,7 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     #expect(session.state == .signedIn)
     #expect(session.keptMail == nil)
     #expect(!FileManager.default.fileExists(atPath: store.path))
-    #expect(engines.opened?.config.userId == FakeAuth.userID)
+    #expect(engines.opened?.config.signedIn == FakeAuth.signedIn)
     #expect(try keychain.read() == aPair())
 }
 
@@ -290,7 +290,7 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     try await session.signIn(with: aPair())
     try #require(engines.opened?.events).yield(.signedOut(.signInAgain))
     await waitUntil { session.state != .signedIn }
-    auth.kept = .success(.unreadable(userId: FakeAuth.userID))
+    auth.kept = .success(.unreadable(signedIn: FakeAuth.signedIn))
     try await session.signIn(with: aPair())
     #expect(session.state == .signedOut(.signInAgain))
 
@@ -318,7 +318,7 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
     try await session.signIn(with: aPair())
     try #require(engines.opened?.events).yield(.signedOut(.signInAgain))
     await waitUntil { session.state != .signedIn }
-    auth.kept = .success(.unreadable(userId: FakeAuth.userID))
+    auth.kept = .success(.unreadable(signedIn: FakeAuth.signedIn))
     try await session.signIn(with: aPair())
 
     try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dataDirectory.path)
@@ -413,7 +413,7 @@ func aStoreThatFailsToReadHoldsTheSignInUntilItReads(sameUser: Bool) async throw
             config: EngineConfig(
                 dataDir: dataDirectory.path, serverUrl: "https://posthouse.invalid",
                 app: AppVersion(platform: .mac, version: "0.1.0", build: "1"),
-                userId: UUID()),
+                signedIn: SignedIn(userId: UUID(), history: UUID())),
             tokens: aPair(), saveTokens: { _ in }, log: { _, _ in })
     }
 
@@ -469,7 +469,7 @@ private func makeStoreFromANewerVersion(in dataDirectory: URL) throws {
             config: EngineConfig(
                 dataDir: dataDirectory.path, serverUrl: "https://posthouse.invalid",
                 app: AppVersion(platform: .mac, version: "0.1.0", build: "1"),
-                userId: nil),
+                signedIn: nil),
             tokens: aPair(), saveTokens: { _ in }, log: { _, _ in })
     }
     let file = try FileHandle(forUpdating: dataDirectory.appending(path: "store.sqlite"))

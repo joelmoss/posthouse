@@ -23,7 +23,7 @@ func everyExportedName(
     _: Auth, _: Engine, _: AppVersion, _: Assertion, _: Attachment, _: Body,
     _: EngineConfig, _: MailLabel, _: MailView, _: Mailbox, _: Message,
     _: NewDevice, _: Part, _: PasskeyOptions, _: Person, _: Row, _: TokenPair,
-    _: Flag, _: KeptStore, _: LabelRole, _: LogLevel, _: Platform, _: SignedOutReason,
+    _: Flag, _: KeptStore, _: LabelRole, _: LogLevel, _: Platform, _: SignedIn, _: SignedOutReason,
     _: SyncStatus, _: EngineError, _: TokenSaveError, _: any EngineLogger,
     _: any Observer, _: any TokenStore
 ) {}

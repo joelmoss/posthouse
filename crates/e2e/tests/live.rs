@@ -59,7 +59,7 @@ async fn a_message_sent_to_a_local_address_reaches_the_store_through_a_nudge(db:
         data_dir: dir.path().join("engine"),
         server_url: server.url.clone(),
         app,
-        user_id: None,
+        signed_in: None,
     };
     let engine = Engine::open(
         config,
@@ -104,13 +104,13 @@ async fn a_restore_that_lost_the_tokens_keeps_the_store_for_the_next_sign_in(db:
     let sign_in = || auth.sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device());
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("engine");
-    let open = |tokens, user_id| {
+    let open = |tokens, signed_in| {
         let recorder = Arc::new(Recorder::default());
         let config = EngineConfig {
             data_dir: data_dir.clone(),
             server_url: server.url.clone(),
             app: app(),
-            user_id,
+            signed_in,
         };
         let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
         let engine = Engine::open(config, tokens, saves, observes, logs).unwrap();
@@ -142,10 +142,10 @@ async fn a_restore_that_lost_the_tokens_keeps_the_store_for_the_next_sign_in(db:
 
     let tokens = sign_in().await.unwrap();
     let kept = auth.kept_store(&data_dir, &tokens).await;
-    let Ok(KeptStore::Usable { user_id }) = kept else {
+    let Ok(KeptStore::Usable { signed_in }) = kept else {
         panic!("{kept:?}")
     };
-    let (again, recorder) = open(tokens, Some(user_id));
+    let (again, recorder) = open(tokens, Some(signed_in));
     let store = again.store().unwrap();
     assert_eq!(subjects(&store, mailbox), ["Lunch on Friday?"]);
     let before = store.synced_history(mailbox).unwrap();

@@ -43,10 +43,10 @@ public final class FakeEngines: @unchecked Sendable {
 
 /// An `Auth` that says whose mail is kept, and records who it signs out.
 public final class FakeAuth: Auth, @unchecked Sendable {
-    /// The User every sign-in is for.
-    public static let userID = UUID()
+    /// The User every sign-in is for, and the server's History.
+    public static let signedIn = SignedIn(userId: UUID(), history: UUID())
     /// What `keptStore` answers.
-    public var kept: Result<KeptStore, EngineError> = .success(.usable(userId: userID))
+    public var kept: Result<KeptStore, EngineError> = .success(.usable(signedIn: signedIn))
     /// The session signs out off the main actor, while a test polls this from it.
     public var signedOut: [TokenPair] { lock.withLock { _signedOut } }
     private let lock = NSLock()
