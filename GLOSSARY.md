@@ -163,8 +163,9 @@ from it until the switch-over ends.
 
 **Audit trail**:
 The record of who created, changed or removed a Workspace's people and setup,
-and of sign-ins and sign-outs, kept for security and support for a limited
-time. It never covers mail.
+of sign-ins and sign-outs, and of what Posthouse's staff did to a Delivery or a
+Job, kept for security and support for a limited time. It never holds anything
+a Message says, or who it is to.
 _Avoid_: Audit log, activity log, change log (that is a Mailbox's history for
 sync)
 

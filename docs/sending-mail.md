@@ -81,7 +81,9 @@ A Delivery is a row of `deliveries`:
 | `trying_since` | Its 5 days of trying ([How long it is tried for](#how-long-it-is-tried-for)). |
 | `late_alerted_at` | When Joel was told it hadn't gone after an hour. |
 
-A Delivery goes with its Mailbox. It isn't audited, since it is mail.
+A Delivery goes with its Mailbox. Its changes aren't audited, since there are so
+many, but settling an uncertain one is
+([ADR 0028](adr/0028-operators-actions-audited-by-code.md)).
 
 ## Handing it to Postfix
 

@@ -689,8 +689,8 @@ pub async fn settle(
     let Some(workspace_id) = settled else {
         return Ok(false);
     };
-    // Deliveries have no audit trigger, since they are mail. This names only
-    // the states.
+    // Deliveries have no audit trigger, since routine work changes them
+    // constantly (docs/adr/0028). This names only the states.
     sqlx::query!(
         "INSERT INTO audit_entries (actor, workspace_id, table_name, row_id, action, before, after)
          VALUES ($1, $2, 'deliveries', $3, 'update', $4, $5)",

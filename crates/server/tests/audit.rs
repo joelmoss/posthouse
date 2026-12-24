@@ -55,11 +55,13 @@ const EXEMPT: &[(&str, &str)] = &[
     ("deletion_markers", "mail: they are the record of deletions"),
     (
         "deliveries",
-        "mail: it holds recipients; settling one by hand records an entry itself",
+        "routine work changes it constantly; an operator's own action records itself \
+         (docs/adr/0028)",
     ),
     (
         "jobs",
-        "short-lived: work waiting to run; what a job changes is audited as it",
+        "routine work changes it constantly; an operator's own action records itself \
+         (docs/adr/0028), and what a job changes is audited as it",
     ),
 ];
 
