@@ -506,6 +506,30 @@ async fn after_a_restore_actions_with_a_result_go_again_first_under_the_same_ids
     }
 }
 
+/// Nothing else waits, so there is nothing to send until the restore is heard of. No `/v1/me`
+/// follows to have the Mailbox looked at again.
+#[tokio::test(start_paused = true)]
+async fn a_restore_heard_of_by_changes_alone_sends_an_action_with_a_result_again() {
+    let d = Device::new().await;
+    d.server.fail_next(to("/changes"), offline());
+    let failures = d.recorder.failures();
+    d.set(Flag::Starred, true).await;
+    d.recorder.until(|| d.recorder.failures() > failures).await;
+    d.server.restore();
+    d.server.edit(d.mailbox, |mailbox| {
+        mailbox.acted.clear();
+        mailbox.messages[0].flags.clear();
+        mailbox.messages[0].version = 2;
+        mailbox.summary.version = 2;
+    });
+
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+
+    assert_eq!(d.on_server(), [Flag::Starred]);
+    assert_eq!(d.shown(), [Flag::Starred]);
+    assert!(d.outbox_is_empty());
+}
+
 /// The Device last pulled before the restore, and its batch arrives after it. The second Action
 /// alone would leave the star the first one sets.
 #[tokio::test(start_paused = true)]
@@ -678,10 +702,8 @@ async fn a_long_outbox_goes_in_batches_the_server_takes_in_order() {
     d.server.set_offline(true);
     d.recorder.failure_after(|| d.engine.sync_now()).await;
     let store = d.store();
-    let mailbox = d.mailbox;
-    store
-        .write(move |w| w.set_flag(mailbox, &many, Flag::Starred, true, 1_800_000_000))
-        .unwrap();
+    let many = d.engine.set_flag(d.mailbox, many, Flag::Starred, true);
+    assert_eq!(many.await.unwrap().len(), 1500);
     for n in 0..120 {
         d.set(Flag::Read, n % 2 == 0).await;
     }

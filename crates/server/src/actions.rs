@@ -13,8 +13,8 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use posthouse_protocol::{
-    Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Flag, MAX_ACTION_MESSAGES,
-    MAX_ACTIONS,
+    ACTION_DAYS, Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Flag,
+    MAX_ACTION_MESSAGES, MAX_ACTIONS,
 };
 use sqlx::PgPool;
 use sqlx::types::Json as Jsonb;
@@ -27,10 +27,6 @@ use crate::mailbox::HeldMailbox;
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 use crate::sync;
-
-/// How long results are kept: as long as a refresh token lasts without use,
-/// so no outbox still waiting is older.
-const RESULT_DAYS: i32 = 90;
 
 /// Applies a batch, in order. When one fails for a reason of the server's own,
 /// the ones before it stay applied, and the Device sends the batch again.
@@ -173,11 +169,11 @@ async fn change_flags(
     Ok(())
 }
 
-/// Forgets results older than an outbox can be.
+/// Forgets results older than any Action an outbox can still send.
 pub async fn forget_old(db: &PgPool) -> sqlx::Result<()> {
     sqlx::query!(
         "DELETE FROM action_results WHERE created_at < now() - make_interval(days => $1)",
-        RESULT_DAYS
+        i32::from(ACTION_DAYS)
     )
     .execute(db)
     .await?;
