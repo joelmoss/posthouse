@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM histories WHERE id <> $1) AS \"restored!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "restored!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fd4fc7f60de06f70b69657a323e1c1de0f96aaa01c775a2ff6953c9801b21172"
+}

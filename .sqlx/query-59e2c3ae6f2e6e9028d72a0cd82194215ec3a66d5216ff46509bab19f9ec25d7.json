@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries d\n         SET state = 'handing_over', state_changed_at = now(), handovers = $2\n         WHERE id = $1 AND state = 'waiting' AND handovers = $2 - 1\n           AND sending_is_on()\n           AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id AND w.sending_allowed)\n           AND EXISTS (\n               SELECT 1 FROM domains\n               JOIN dkim_keys k ON k.domain_id = domains.id\n               WHERE domains.workspace_id = d.workspace_id\n                 AND name = lower(split_part(d.sender, '@', 2))\n                 AND stage IN ('sending_ready', 'receiving')\n                 AND k.selector = $3 AND k.public_key = $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "59e2c3ae6f2e6e9028d72a0cd82194215ec3a66d5216ff46509bab19f9ec25d7"
+}

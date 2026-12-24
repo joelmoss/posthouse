@@ -48,6 +48,12 @@ pub struct Sender {
 impl Sender {
     /// One that hasn't been allowed to send.
     pub async fn new(db: &PgPool) -> Self {
+        sending::turn_on(db, "tests").await.unwrap();
+        Self::on_a_new_server(db).await
+    }
+
+    /// One on a server whose sending has never been turned on.
+    pub async fn on_a_new_server(db: &PgPool) -> Self {
         let workspace = workspace(db, "Moss household").await;
         let mailbox = mailbox(db, workspace).await;
         primary_address(db, workspace, mailbox, FROM).await;

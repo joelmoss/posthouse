@@ -13,7 +13,8 @@ use crate::deliver::Settle;
 use crate::state::Settings;
 use crate::{db, deliver, sending};
 
-pub const USAGE: &str = "       posthouse-server allow-sending <workspace ID or Domain> <reason>
+pub const USAGE: &str = "       posthouse-server turn-sending-on <reason>
+       posthouse-server allow-sending <workspace ID or Domain> <reason>
        posthouse-server pause-sending <workspace ID or Domain> <reason>
        posthouse-server send-file <From Address> <message file>
        posthouse-server list-uncertain
@@ -26,6 +27,9 @@ pub async fn run(args: &[String]) -> Option<ExitCode> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // The reason may be given as one argument or as several words.
     let done = match args[..] {
+        ["turn-sending-on", ref reason @ ..] if !reason.is_empty() => {
+            turn_sending_on(&reason.join(" ")).await
+        }
         ["allow-sending", workspace, ref reason @ ..] if !reason.is_empty() => {
             allow_sending(workspace, &reason.join(" ")).await
         }
@@ -55,6 +59,16 @@ pub async fn run(args: &[String]) -> Option<ExitCode> {
             ExitCode::FAILURE
         }
     })
+}
+
+async fn turn_sending_on(reason: &str) -> Result<String, Box<dyn Error>> {
+    let reason = one_line(reason)?;
+    Ok(
+        match sending::turn_on(&db::connect().await?, &reason).await? {
+            Some(waiting) => format!("Sending is on. Deliveries that were waiting: {waiting}."),
+            None => "Sending is on already, so nothing changed.".into(),
+        },
+    )
 }
 
 async fn allow_sending(workspace: &str, reason: &str) -> Result<String, Box<dyn Error>> {

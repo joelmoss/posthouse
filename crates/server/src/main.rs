@@ -45,7 +45,7 @@ use posthouse_server::state::{AppState, Settings};
 use posthouse_server::storage::Storage;
 use posthouse_server::storage::blobs::S3;
 use posthouse_server::{
-    audit, cleanup, db, deliver, history, http, jobs, live, operator, report, socketmap,
+    audit, cleanup, db, deliver, history, http, jobs, live, operator, report, sending, socketmap,
 };
 use std::error::Error;
 use std::io::Write;
@@ -166,6 +166,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         .map_err(|error| format!("couldn't keep the audit trail's months: {error}"))?;
     // So the log says at once when the database has been restored.
     history::current(&mut *db.acquire().await?, &db).await?;
+    if !sending::is_on(&db).await? {
+        tracing::info!("sending is off: posthouse-server turn-sending-on turns it on");
+    }
     let mut state = AppState::new(db, Settings::from_env()?).map_err(|error| error.to_string())?;
     state.audit_db = audit_db;
     tokio::spawn(cleanup::every_hour(state.clone()));

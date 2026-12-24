@@ -9,9 +9,15 @@
 //! Nobody has to say that a restore happened. Postgres begins a new timeline
 //! at the end of every recovery, so a database whose timeline has no row in
 //! `histories` has just been restored, and gets a new, random history.
+//!
+//! Sending is off in a new history until it is turned on, and any Delivery the
+//! backup had yet to send becomes uncertain, since it may have gone since the
+//! backup was made (docs/sending-mail.md).
 
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+
+use crate::deliver;
 
 /// The history the database is in, beginning one if it has just been
 /// restored. `conn` may be in a read-only transaction: a new history is
@@ -33,20 +39,39 @@ async fn find(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
 }
 
 /// Begins a history for the database's timeline. When several requests are
-/// first to find it has none, they all get the one that was written.
+/// first to find it has none, they all get the one that was written, and only
+/// once the Deliveries from before it are uncertain.
 async fn begin(db: &PgPool) -> sqlx::Result<Uuid> {
-    let mut conn = db.acquire().await?;
+    let mut tx = db.begin().await?;
     let begun = sqlx::query_scalar!(
         "INSERT INTO histories (system_identifier, timeline)
          SELECT system_identifier, timeline FROM database_timeline()
          ON CONFLICT DO NOTHING
          RETURNING id"
     )
-    .fetch_optional(&mut *conn)
+    .fetch_optional(&mut *tx)
     .await?;
-    if let Some(history) = begun {
-        tracing::info!(%history, "a new history begins: the database is new or was restored");
-        return Ok(history);
+    let Some(history) = begun else {
+        return find(&mut tx).await?.ok_or(sqlx::Error::RowNotFound);
+    };
+    let restored = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM histories WHERE id <> $1) AS "restored!""#,
+        history
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let uncertain = deliver::doubt_all(&mut tx).await?;
+    tx.commit().await?;
+    if restored {
+        // An error, since Sentry emails Joel about nothing less.
+        tracing::error!(
+            %history,
+            uncertain,
+            "the database was restored: sending is off until it is turned on, and Deliveries that \
+             hadn't gone by the backup are uncertain"
+        );
+    } else {
+        tracing::info!(%history, "the database is new: sending is off until it is turned on");
     }
-    find(&mut conn).await?.ok_or(sqlx::Error::RowNotFound)
+    Ok(history)
 }
