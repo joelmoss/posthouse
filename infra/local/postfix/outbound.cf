@@ -5,7 +5,6 @@
 # greets other servers with that shared name, as in production.
 myhostname = out.posthouse.test
 smtp_helo_name = mx.posthouse.test
-maillog_file = /dev/stdout
 
 # The server reaches it through the gate, at this fixed address
 # (infra/local/compose.yml), and nothing else may.
