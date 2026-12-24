@@ -56,11 +56,13 @@ smtp_tls_loglevel = 1
 # byte. By default Postfix would rewrite its headers, encode 8-bit text again
 # for a server that doesn't say it takes it, which nearly all do all the same,
 # break lines longer than 998 characters, and cut short a header over 100 KB,
-# such as a To with a thousand names.
+# such as a To with a thousand names. And it would read the message's parts, and
+# take out a space before a colon in their headers or an attached message's.
 local_header_rewrite_clients =
 disable_mime_output_conversion = yes
 smtp_line_length_limit = 0
 header_size_limit = 1048576
+disable_mime_input_processing = yes
 
 # As the inbound instance's.
 message_size_limit = 52428800
@@ -82,7 +84,5 @@ notify_classes =
 # Each message starts with its Delivery's ID, which goes in the log beside
 # Postfix's own queue ID, so a Delivery can be looked up here
 # (docs/sending-mail.md). Only the message's own header counts, never one in a
-# message attached to it.
+# message attached to it, whose headers are never read (above).
 header_checks = regexp:{ {/^X-Posthouse-Delivery:/ INFO} }
-mime_header_checks =
-nested_header_checks =
