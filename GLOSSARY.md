@@ -143,6 +143,12 @@ waiting, handing over, handed over, uncertain or failed. Mail coming in is
 never a Delivery, though an Address delivers into a Mailbox.
 _Avoid_: Send (that is the Action), dispatch
 
+**Report**:
+A Message we put in the sender's Inbox when a Delivery fails, saying who didn't
+get the message. It is in the Thread of the message it is about. One that another
+server sends, or that someone forges, is ordinary mail.
+_Avoid_: Bounce (for ours), notification, failure notice
+
 **Suppressed address**:
 An email address a Workspace can't send to, because our own mail server
 reported that it doesn't exist.
