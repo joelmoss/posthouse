@@ -139,7 +139,13 @@ making `bodies/` all happen before the migrations' transaction commits, and it i
 rolled back if any of them fails. So an engine that knows only the older version can
 still open the store. `Auth::kept_store` rolls back too, after it has read whose
 store it is. It commits only when a store from before `last_me` turns out to be
-this User's, and it makes `bodies/` before that.
+this User's, and it makes `bodies/` before that. It looks at the store again as it
+commits, since another copy of the app may have used it while the server answered.
+If a newer engine has, the sign-in fails with `StoreTooNew`.
+
+If `store.sqlite` is missing or empty and its `-wal` has changes in it, SQLite
+would make a new database and delete the `-wal` without a word. So the store
+doesn't open, and nothing is changed.
 
 What an `Error` says is logged and reported, so it gives SQLite's code and never
 SQLite's message, which can hold the store's path, or a value from the store.
@@ -810,20 +816,24 @@ first, then a Sign-in address and password. `Session` does the rest but
 reading:
 
 - **Launch.** `restore()` reads the pair and opens and starts the engine,
-  or leaves the app signed out. First it puts back any store that a delete moved
-  aside and didn't delete. With no pair, any store there is kept for the
-  next sign-in
+  or leaves the app signed out. With a pair, it first puts back a store that a
+  delete moved aside from beside that pair, and didn't delete. With no pair, it
+  puts nothing back, and any store there is kept for the next sign-in
   ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)).
-- **Sign-in.** `signIn(with:)` removes any older pair from the Keychain, asks
-  `keptStore`, opens the engine for the User it names, keeps the new pair, then
-  starts the engine. If the older pair won't go, the sign-in fails before the
-  store is looked at. If the kept store is
-  another User's, or can't be read, or stops reading before the engine opens,
+- **Sign-in.** `signIn(with:)` removes any older pair from the Keychain, puts back
+  any store that a delete moved aside and didn't delete, asks `keptStore`, opens
+  the engine for the User it names, keeps the new pair, then starts the engine. If
+  the older pair won't go, the sign-in fails before the store is looked at. If the
+  kept store is another User's, or can't be read, or stops reading before the engine opens,
   it sets `keptMail` and waits, with the pair in memory only. `SignInView` then
   asks, with Cancel as the button Return presses.
-  `deleteKeptMailAndSignIn()` deletes that store and goes on. If the sign-in
-  then fails, sign-in no longer says that the mail is kept. `cancelSignIn()`
-  keeps the store, and signs the new Device out on the server.
+  `deleteKeptMailAndSignIn()` tries to open the store once more. If it opens for
+  this User, the app uses it, and if a newer version has used it, the app says to
+  update. If another copy of the app has moved it aside, it is put back and the
+  sign-in fails, so that signing in again asks. None of these deletes anything.
+  Otherwise it deletes that store and goes on. If the sign-in then fails, sign-in
+  no longer says that the mail is kept. `cancelSignIn()` keeps the store,
+  and signs the new Device out on the server.
   Signing in again checks the store again. If the server can't be reached to
   say who signed in, or the engine won't open for another reason, the sign-in
   fails. A sign-in never deletes a store without asking.
@@ -839,19 +849,26 @@ reading:
   away from the main actor, since a locked store is waited for and a large folder
   takes a while. The person can quit meanwhile. `mailRepair` says which is under
   way, `mailProblem` what went wrong last, and `lastFailedTry` when. The first
-  failure is reported as an error, with no path in it, and later ones as warnings.
-  A delete that fails is an error, and so is a new store that won't open after one.
+  failure is reported as an error, with no path in it, and a later one to open the
+  same store as a warning. A delete that fails is an error, and so is a new store
+  that won't open after one, and each time that a store won't go back. Once a
+  delete has worked, that try and later ones put nothing back.
 - **Deleting the data directory**, here or in a sign-in, waits for the launch's
   clean-up. It then renames the directory to end in `.deleting-` and an ID, which
-  no other delete uses. Then it deletes the store, then the rest. If the store
-  won't go, everything is put back.
+  no other delete uses. The name also has the Device's ID when its tokens were
+  beside the store, and `wal-` when the store was only a `-wal`. Then it deletes the
+  store, then the rest. If the store won't go, everything is put back. If there is
+  no directory to delete, and a store has been moved aside, it fails.
 - **A renamed directory with a store in it** was never deleted, because the app
   quit first, or the store wouldn't go and nor would the directory go back. No
-  launch deletes it. The next launch, try or sign-in puts it back before it opens
-  the engine. If it won't go back, `mailProblem` is `wontPutBack` or the sign-in
-  fails, and no new store is made in its place. If there is another store in its
-  place already, it is left where it is. With no store in it, it is only what a
-  delete left, and each launch tries to clear it.
+  launch deletes it. A sign-in puts back any, since the engine then opens it only
+  for its own User. A launch or a try doesn't ask the server whose a store is, so
+  it puts back only one named after its own Device. If it won't go back,
+  `mailProblem` is `wontPutBack` or the sign-in fails, and no new store is made in
+  its place. If there is another store in its place already, it is left where it
+  is. If the folder can't be listed, that is reported as an error, and the app goes
+  on, unless this run moved a store aside. With no store in it, it is only what a
+  delete left, even if a `-wal` is left, and each launch tries to clear it.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
 - **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`
