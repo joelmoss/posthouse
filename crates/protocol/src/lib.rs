@@ -281,6 +281,11 @@ pub const MAX_ACTIONS: usize = 100;
 /// The most Messages one Action names (section 9).
 pub const MAX_ACTION_MESSAGES: usize = 1000;
 
+/// How many days the server remembers an Action's result, and the longest the
+/// engine keeps one to send (section 9). Were the engine's longer, an Action
+/// sent again could be applied twice.
+pub const ACTION_DAYS: u16 = 90;
+
 /// `POST /v1/mailboxes/{id}/actions`: a batch from the outbox, in order
 /// (section 9).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

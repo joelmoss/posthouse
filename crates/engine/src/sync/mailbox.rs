@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use posthouse_protocol::Changes;
+use posthouse_protocol::{ACTION_DAYS, Changes};
 use uuid::Uuid;
 
 use super::client::{Failure, Session};
@@ -86,9 +86,8 @@ fn store_failure(error: store::Error) -> Failure {
 /// expired already.
 const MORE_FIRST_SYNCS: u32 = 1;
 
-/// How long an Action may wait to be sent: as long as the server remembers
-/// one, so none is ever applied twice (sync spec, section 9).
-const LONGEST_WAIT: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// How long an Action may wait to be sent.
+const LONGEST_WAIT: Duration = Duration::from_secs(ACTION_DAYS as u64 * 24 * 60 * 60);
 
 /// Sends the Mailbox's outbox, then brings the store up to date, which is
 /// when the Actions applied leave the outbox.
@@ -125,8 +124,9 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
             pull(cx, mailbox_id).await?;
             pulled = true;
         }
-        // Again, since a Resync into another history has the results from before it to send for.
-        if !sent {
+        // Again, since a Resync into another history forgot the results from before it, and those
+        // Actions wait to be sent.
+        if !sent && last_history(cx).await? == history {
             return Ok(());
         }
     }
@@ -145,7 +145,7 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
     let too_old = unix_seconds((cx.clock)() - LONGEST_WAIT);
     let oldest = read(&cx.store, move |s| s.oldest_unsent(mailbox_id)).await?;
     if oldest.is_some_and(|queued| queued < too_old) {
-        tracing::warn!(%mailbox_id, "Actions waited over 90 days; dropped");
+        tracing::warn!(%mailbox_id, "Actions waited too long; dropped");
         cx.write(move |w| w.drop_old_actions(mailbox_id, too_old))
             .await?;
         cx.observer.actions_dropped();
