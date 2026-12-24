@@ -45,6 +45,17 @@ posthouse_socketmap = inet:127.0.0.1:7025
 transport_maps =
     pipemap:{socketmap:$posthouse_socketmap:receiving, static:{smtp:[$smtp_helo_name]:25}}
 
+# The reports it writes when it gives up on a message go to the server, on a
+# listener of their own, wherever their Domain's mail goes. This check sends on
+# whatever passes it (`FILTER`), and only the services in master.cf that write
+# reports use it, so nothing the server or anyone else sends can go that way.
+# Every report has a From. `internal_mail_filter_classes` has reports checked at
+# all. Where the server listens is set per environment.
+posthouse_reports = inet:127.0.0.1:2425
+posthouse_report_checks = regexp:{ {/^From:/ FILTER lmtp:$posthouse_reports} }
+internal_mail_filter_classes = bounce
+lmtp_destination_concurrency_limit = 4
+
 # IPv4 only, so reputation builds on one address, and TLS whenever the other
 # server offers it.
 inet_protocols = ipv4
