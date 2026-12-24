@@ -71,7 +71,9 @@ Sending a message (`send` in `crates/server/src/deliver.rs`) does this:
    keeps its `Bcc` header, so the sender can see who they sent it to.
 3. In one transaction, it adds the Message to the Mailbox under Sent, already
    Read and in its Thread, adds the Delivery, and queues its `deliver` job. The
-   same file sent twice is one Message with two Deliveries.
+   same file sent twice is one Message with two Deliveries. A file the Mailbox
+   had already received is put under Sent and made Read too, and keeps its other
+   Labels.
 
 A Delivery is a row of `deliveries`:
 
@@ -159,7 +161,7 @@ minutes, which uses up no tries:
   moves `trying_since` later by as long as the pause held it, counted from
   `sending_paused_at`.
 - **While its Domain isn't Sending-ready or later.** That time does count, so
-  old mail doesn't go out weeks later.
+  old mail doesn't go out weeks later, and Joel is told after an hour as above.
 
 ### Uncertain Deliveries
 
