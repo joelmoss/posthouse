@@ -324,7 +324,9 @@ Since each message has its own key, sealing is the same every time, and a
 message already stored isn't written again.
 
 **Deleting a Workspace** deletes its key first, in the same transaction, so
-its mail can't be read from then on. Deleting the Workspace queues the
+the server can't read its mail from then on. The key stays in the database's
+backups for a while, and the deleted objects stay hidden in the bucket for 15
+days ([deleted mail](deleted-mail.md)). Deleting the Workspace queues the
 `raw-delete` job, which removes its objects 100 at a time, queueing itself
 again until none are left. A job that dies tries again a day later. The job
 is queued by the Workspace's deletion, not its key's, so a key deleted by
