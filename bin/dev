@@ -358,6 +358,20 @@ hard_message() { # From Address, subject
     'XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X' "" "the end"
 }
 
+# A message whose parts, and whose attached message, have headers with spaces
+# before the colon, over 5,000 bytes of them, and a long header of its own, but
+# shorter than Postfix cuts. Postfix would take out the spaces if it read the parts.
+multipart_message() { # From Address, To address, subject
+  local spaces n
+  spaces=$(printf '%900s' "")
+  printf '%s\n' "From: $1" "To: $2" "Subject: $3" "MIME-Version: 1.0" \
+    "References: $(printf '<%040d@example.org> ' $(seq 1000))" \
+    'Content-Type: multipart/mixed; boundary="part"' "" "--part" "Content-Type : text/plain" "" "marker-body" "--part"
+  for n in 1 2 3 4 5 6; do printf '%s\n' "X-Part-$n$spaces: $n"; done
+  printf '%s\n' "Content-Type : application/pdf" "Content-Disposition	: attachment; filename=a.pdf" "" "%PDF" \
+    "--part" "Content-Type: message/rfc822" "" "From : ann@example.org" "Subject : Attached" "" "Hi" "--part--"
+}
+
 # Sends a message file, from the server through the outbound Postfix to the
 # stand-in for another provider (docs/sending-mail.md). Needs smoke's server.
 smoke_sending() {
@@ -432,6 +446,10 @@ smoke_sending() {
   expect_signed "$domain" "$record" "A signature holds over doubled line endings" "$tmp/arrived-1"
   cmp -s <(sed '1,/^$/d' "$tmp/hard.eml" | tr '\r' ' ') <(sed '1,/^$/d' "$tmp/arrived-1") \
     && pass "They arrive as single ones" || fail "The text with doubled line endings was changed"
+  multipart_message "$from" "marker-to@example.org" "marker-parts $run" > "$tmp/parts.eml"
+  said=$(operator send-file "$from" "$tmp/parts.eml") || fail "Couldn't send a message in parts: $said"
+  await_arrived "marker-parts $run" 1 || fail "The message in parts didn't arrive"
+  expect_signed "$domain" "$record" "A signature holds over odd headers in a message's parts" "$tmp/arrived-1"
   until "${compose[@]}" logs --no-log-prefix rspamd > "$tmp/rspamd.log" 2>&1 \
     && grep -q "qid: <$scored:1>, (default: .*GTUBE" "$tmp/rspamd.log"; do
     [ $tries -lt 20 ] || fail "Rspamd's log doesn't have the message's score"
@@ -512,6 +530,16 @@ smoke_routing() {
     || fail "Mail to our own Domains went to the wrong place"
   grep -q "without Rspamd's verdict" "$tmp/server.log" \
     && fail "Mail to a Receiving Domain arrived without Rspamd's verdict" || pass "Rspamd scanned what came back in"
+
+  # The inbound Postfix leaves the parts alone too. What it adds, with the
+  # signature, is far shorter than what it would take out.
+  subject="parts $(uuidgen)"
+  multipart_message "$from" "hello@$receiving" "$subject" > "$tmp/parts.eml"
+  said=$(operator send-file "$from" "$tmp/parts.eml") || fail "Couldn't send a message in parts: $said"
+  expect_filed "$subject" "inbox hello@$receiving" "A message in parts arrives between our own Domains"
+  [ "$(sql "SELECT min(size) > $(sed $'s/$/\r/' "$tmp/parts.eml" | wc -c) FROM messages
+            WHERE subject = '$subject' AND cardinality(delivered_to) > 0")" = t ] \
+    && pass "Neither Postfix takes anything out of its parts" || fail "Postfix took something out of its parts"
 
   # In production, that mail comes from the machine the inbound Postfix is on, and
   # Postfix adds headers to its own machine's. Here the outbound one is another

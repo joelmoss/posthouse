@@ -22,6 +22,16 @@ relayhost =
 # and its signature, which says it has none, would no longer hold.
 local_header_rewrite_clients =
 
+# Nor are the headers of a message's parts, or of messages attached to it,
+# touched. Reading them would take out a space before a colon, in the body that a
+# signature covers. This turns off only what isn't used here: checks of those
+# headers, and noticing 8-bit text in a part, which the server takes anyway.
+# Rspamd reads the parts for itself.
+disable_mime_input_processing = yes
+
+# header_size_limit isn't raised as the outbound instance's is, since it would
+# change nothing: with a milter, Postfix cuts any header over 60,000 bytes.
+
 # Limits.
 message_size_limit = 52428800
 mailbox_size_limit = 0

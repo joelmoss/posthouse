@@ -216,11 +216,20 @@ named once more than the message has it, so nobody can add a second `Subject`
 and have the signature still hold. It isn't in the message as stored.
 
 **It must arrive as it was signed.** So the outbound Postfix is told to change
-nothing: not to encode 8-bit text again, break long lines, or cut short a long
-header (`edge/postfix-outbound/main.cf`). The inbound one adds no header that is
-missing either, since mail to our own Domains comes through it already signed.
+nothing: not to encode 8-bit text again, break long lines, cut short a long
+header, or put right the headers of the message's parts and of messages attached
+to it (`edge/postfix-outbound/main.cf`). Mail to our own Domains comes through the
+inbound one already signed, so it leaves those headers alone too, and adds none
+that are missing.
 
-Postfix would still put right what isn't laid out as mail must be. So the server
+**One limit is left.** Where Postfix has a milter, as the inbound one has Rspamd,
+it cuts any header over 60,000 bytes, whatever its settings say. So a message
+between our own Domains with one, such as a To with a thousand names, arrives with
+it cut, and its signature doesn't hold. It still passes DMARC by SPF. Other
+providers that run Postfix with a milter do the same.
+
+Postfix would still put right a message's own headers and line endings if they
+aren't laid out as mail must be. So the server
 does that first, to what it sends and never to what it stores (`lay_out` in
 `crates/mime/src/lib.rs`):
 
