@@ -39,8 +39,6 @@ file's header is enough.
 - Queries aren't checked at compile time; the store's tests run every one.
 - Each write runs inside one transaction on the writer thread, so a page of
   changes and the version it reaches are stored together.
-- Migrations must keep what the store holds, since the outbox has Actions the
-  server hasn't seen. For the same reason, a store at a `user_version` the
-  engine doesn't know is left as it is, and the app says to update. (Until M2
-  such a store was wiped and synced again, as it held nothing the server
-  lacked.)
+- Until M2, a store at a `user_version` the engine doesn't know is wiped and
+  synced again: it holds nothing the server lacks. Once the outbox holds
+  Actions the server hasn't seen, migrations must keep them.
