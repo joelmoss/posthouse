@@ -109,6 +109,8 @@ public final class Session {
     /// The launch clearing what earlier deletes left. A delete waits for it, so the two never work
     /// on the same files.
     @ObservationIgnored private var cleanUp: Task<Void, Never>?
+    /// Where a delete left mail that would neither go nor go back.
+    @ObservationIgnored private var movedAside: URL?
     /// Deletes a store's file. Tests make it fail.
     @ObservationIgnored var removeStore = DataDirectory.removeStore
     /// Watches the network while the engine runs.
@@ -193,7 +195,7 @@ public final class Session {
         }
         let kept: KeptStore
         do {
-            try putMailBack()
+            try putMailBack(device: nil)
             kept = try await makeAuth().keptStore(
                 dataDir: settings.dataDirectory.path, tokens: tokens)
         } catch {
@@ -227,10 +229,31 @@ public final class Session {
 
     /// Deletes the kept mail, as the person agreed to, then finishes the
     /// sign-in it held up. Throws, keeping that mail, when it won't delete.
+    ///
+    /// It tries to open the mail once more first, as `deleteMailAndSyncAgain` does. A newer version
+    /// may have used it since the person was asked, and then nothing is deleted.
     public func deleteKeptMailAndSignIn() async throws {
         guard let signIn = releaseHeldSignIn() else { return }
         do {
-            try await deleteDataDirectory()
+            await cleanUp?.value
+            // Another copy of the app moved it. What is back may not be what the person was asked
+            // about, so signing in again asks.
+            if try putMailBack(device: nil) { throw DataDirectory.MovedAside() }
+            var opened: (Engine, AsyncStream<EngineEvent>)?
+            do {
+                opened = try await openAway(config(for: signIn.signedIn), signIn.tokens)
+            } catch EngineError.StoreTooNew {
+                abandon(signIn.tokens)
+                needUpdate()
+                return
+            } catch {
+                report(.warn, "still couldn't open the mail kept here for a sign-in: \(error)")
+            }
+            if let opened {
+                try keep(opened, signIn.tokens)
+                return
+            }
+            try await deleteDataDirectory(device: nil)
             // The notice may have said the mail was kept. It is gone now, whatever comes next.
             state = .signedOut(nil)
             try openAndKeep(signIn)
@@ -248,15 +271,20 @@ public final class Session {
     }
 
     /// Deletes the data directory away from the main actor, once the launch's clean-up is done.
-    private func deleteDataDirectory() async throws {
+    private func deleteDataDirectory(device: UUID?) async throws {
         await cleanUp?.value
         let directory = settings.dataDirectory
         do {
             try await Task.detached { [removeStore, report] in
-                try DataDirectory.delete(directory, removeStore: removeStore, report: report)
+                try DataDirectory.delete(
+                    directory, device: device, removeStore: removeStore, report: report)
             }.value
         } catch let error as DataDirectory.NotPutBack {
+            movedAside = error.aside
             report(.error, "couldn't delete the mail kept here, nor put it back: \(error.code)")
+            throw error
+        } catch let error as DataDirectory.MovedAside {
+            report(.warn, "another copy of the app moved the mail kept here, so it is left")
             throw error
         } catch {
             report(.error, "couldn't delete the mail kept here: \((error as NSError).code)")
@@ -264,12 +292,20 @@ public final class Session {
         }
     }
 
-    /// Puts back mail that a delete moved aside and couldn't delete. Before that nothing may open
-    /// the engine, which would make a new store in its place.
-    private func putMailBack() throws(DataDirectory.NotPutBack) {
+    /// Puts back mail that a delete moved aside and couldn't delete, and says whether there was any.
+    /// Before that nothing may open the engine, which would make a new store in its place.
+    ///
+    /// `device` is whose tokens will open it without the server saying whose it is. Only mail that
+    /// was beside them goes back. With `nil`, for a sign-in, any does.
+    @discardableResult
+    private func putMailBack(device: UUID?) throws(DataDirectory.NotPutBack) -> Bool {
         do {
-            try DataDirectory.putBack(settings.dataDirectory)
+            let isBack = try DataDirectory.putBack(
+                settings.dataDirectory, device: device, known: movedAside, report: report)
+            movedAside = nil
+            return isBack
         } catch {
+            movedAside = error.aside
             report(.error, "couldn't put the mail kept here back: \(error.code)")
             throw error
         }
@@ -310,8 +346,15 @@ public final class Session {
             report(.error, "couldn't open the engine for a sign-in: \(error)")
             throw error
         }
+        try keep(opened, signIn.tokens)
+    }
+
+    /// Keeps the pair of a sign-in whose engine has opened, then starts the engine.
+    private func keep(
+        _ opened: (Engine, AsyncStream<EngineEvent>), _ tokens: TokenPair
+    ) throws {
         do {
-            try keychain.save(signIn.tokens)
+            try keychain.save(tokens)
         } catch {
             report(.error, String(describing: error))
             throw error
@@ -388,7 +431,7 @@ public final class Session {
     /// what the server doesn't.
     private func openAtLaunch(with tokens: TokenPair) {
         do {
-            try putMailBack()
+            try putMailBack(device: tokens.deviceId)
             run(try openEngine(config(for: nil), tokens, saveTokens, report))
         } catch EngineError.StoreTooNew {
             needUpdate()
@@ -410,6 +453,7 @@ public final class Session {
         let what = afresh ? "a new store" : "the mail kept here"
         await repair(.tryingAgain) {
             do {
+                if !afresh { try self.putMailBack(device: tokens.deviceId) }
                 try await self.openAgain(with: tokens)
                 return nil
             } catch is DataDirectory.NotPutBack {
@@ -430,6 +474,7 @@ public final class Session {
         guard let tokens = unopened, mailRepair == nil else { return }
         await repair(.deleting) {
             do {
+                try self.putMailBack(device: tokens.deviceId)
                 try await self.openAgain(with: tokens)
                 return nil
             } catch is DataDirectory.NotPutBack {
@@ -438,10 +483,11 @@ public final class Session {
                 self.report(.warn, "still couldn't open the mail kept here: \(error)")
             }
             do {
-                try await self.deleteDataDirectory()
+                try await self.deleteDataDirectory(device: tokens.deviceId)
             } catch {
                 return error is DataDirectory.NotPutBack ? .wontPutBack : .wontDelete
             }
+            // Nothing goes back in its place, here or in a later try: that would be other mail.
             do {
                 try await self.openAgain(with: tokens)
                 return nil
@@ -467,16 +513,19 @@ public final class Session {
         mailRepair = nil
     }
 
-    /// Opens the engine away from the main actor, since a locked store is
-    /// waited for. Throws if it won't open. A newer version's store asks for an update instead.
-    private func openAgain(with tokens: TokenPair) async throws {
-        try putMailBack()
-        let config = config(for: nil)
-        let opened = await Task.detached { [openEngine, saveTokens, report] in
-            Result { try openEngine(config, tokens, saveTokens, report) }
+    /// Opens the engine away from the main actor, since a locked store is waited for.
+    private func openAway(
+        _ config: EngineConfig, _ tokens: TokenPair
+    ) async throws -> (Engine, AsyncStream<EngineEvent>) {
+        try await Task.detached { [openEngine, saveTokens, report] in
+            try openEngine(config, tokens, saveTokens, report)
         }.value
+    }
+
+    /// Throws if the engine won't open. A newer version's store asks for an update instead.
+    private func openAgain(with tokens: TokenPair) async throws {
         do {
-            run(try opened.get())
+            run(try await openAway(config(for: nil), tokens))
         } catch EngineError.StoreTooNew {
             needUpdate()
         }
