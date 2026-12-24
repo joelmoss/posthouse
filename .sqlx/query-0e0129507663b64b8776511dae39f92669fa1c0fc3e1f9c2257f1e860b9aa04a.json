@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id,\n                          to_char(run_at AT TIME ZONE 'UTC', 'FMDD Mon YYYY, HH24:MI:SS') AS \"run_at!\"\n                   FROM jobs WHERE key = $1 AND dead_at IS NULL",
+  "query": "SELECT id,\n                          to_char(run_at AT TIME ZONE 'UTC', 'FMDD Mon YYYY, HH24:MI:SS') AS \"run_at!\",\n                          run_at <= now() AS \"due!\"\n                   FROM jobs WHERE key = $1 AND dead_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -19,6 +19,12 @@
         "name": "run_at!",
         "type_info": "Text",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "due!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -28,8 +34,9 @@
     },
     "nullable": [
       false,
+      null,
       null
     ]
   },
-  "hash": "85430f69c23b051e739c7d6b925731c374836a330a57c2000148a0ef5e961dfd"
+  "hash": "0e0129507663b64b8776511dae39f92669fa1c0fc3e1f9c2257f1e860b9aa04a"
 }

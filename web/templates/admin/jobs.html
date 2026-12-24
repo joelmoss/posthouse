@@ -4,7 +4,7 @@
 {% block content %}
 <h1>Job queue</h1>
 <p class="lede">Work the server does in the background. A job that fails is tried again, and is dead after its last try. Times are in UTC.</p>
-{% if queued %}<p class="notice good" role="status">The job is due now. A worker will take it within a few seconds.</p>{% endif %}
+{% if let Some(due) = due %}<p class="notice good" role="status">{% if *due == MadeDue::Dead %}The job is due now.{% else %}The waiting job with the same key is due now, and the dead one stays here.{% endif %} A worker will take it within a few seconds.</p>{% endif %}
 <nav class="shows" aria-label="Which jobs to show">
   {% for tab in tabs %}<a href="/jobs?show={{ tab.show.as_str() }}"{% if tab.show == show %} aria-current="page"{% endif %}>{{ tab.name }} <span class="count">{{ tab.count }}</span></a>
   {% endfor %}

@@ -20,10 +20,23 @@ is still listed as waiting or failing.
 
 To give a dead job another go, first fix what made it fail, then give a reason
 on its page and press "Run again". It is due at once, with all its tries
-again. The audit trail records who did it and why. If a pending job with the
-same key exists, the page links to it instead, since that job will do the same
-work: a dead `domain-check`, for example, has already queued a fresh one. Two
-people pressing the button at once run the job once.
+again. The audit trail records who did it and why.
+
+Four kinds queue a fresh job with the same key as they die, due a day later:
+`domain-check`, `dkim-publish`, `dkim-unpublish` and `raw-delete`. While a job
+with the same key is waiting, "Run again" makes that one due now, instead of
+the dead one, since two pending jobs can't have the same key. The page says so
+first, and links to it. Only its time changes: any failed tries it has still
+count. The audit trail names the waiting job, with its old and new time. The
+dead job stays as it was, since it is the only record of why it failed.
+
+Nothing is changed, and the page says so, when the job with the same key:
+
+- is due already;
+- is still running after 5 seconds, or finishes or is queued in that time. Look
+  at the page again in a few minutes.
+
+Two people pressing the button at once change one job, once.
 
 A key, payload and last error are shown only for the kinds of job listed in
 `crates/server/src/admin/jobs.rs`, which never read mail. For any other kind

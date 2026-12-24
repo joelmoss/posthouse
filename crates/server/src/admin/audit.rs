@@ -147,7 +147,7 @@ const SHOWN: &[(&str, &[&str])] = &[
         ],
     ),
     // Written when a dead job is run again (`jobs::run_again`).
-    ("jobs", &["kind", "attempts", "dead_at"]),
+    ("jobs", &["kind", "attempts", "dead_at", "run_at"]),
 ];
 
 /// The columns shown for a table, or nothing for one that isn't on the list.

@@ -103,15 +103,25 @@ struct JobsPage {
     jobs: Vec<Job>,
     page: u32,
     more: bool,
-    /// A job was just run again.
-    queued: bool,
+    /// The job that running a dead one again just made due.
+    due: Option<MadeDue>,
+}
+
+/// Which job running a dead one again made due.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MadeDue {
+    /// The dead job itself.
+    Dead,
+    /// The one waiting with its key.
+    Waiting,
 }
 
 #[derive(Deserialize)]
 pub struct ListQuery {
     show: Option<Show>,
     page: Option<u32>,
-    queued: Option<String>,
+    due: Option<MadeDue>,
 }
 
 pub async fn list(
@@ -166,7 +176,7 @@ pub async fn list(
         jobs,
         page,
         more,
-        queued: query.queued.is_some(),
+        due: query.due,
     }))
 }
 
@@ -174,6 +184,8 @@ pub async fn list(
 struct Twin {
     id: Uuid,
     run_at: String,
+    /// Whether it is due already, and so may be running.
+    due: bool,
 }
 
 #[derive(Template)]
@@ -182,7 +194,7 @@ struct JobPage {
     job: Job,
     /// Its payload, laid out.
     payload: String,
-    /// The pending job that will do a dead one's work.
+    /// The pending job that will do a dead one's work, and is brought forward in its place.
     twin: Option<Twin>,
     reason: String,
     /// What is wrong with the reason.
@@ -219,7 +231,8 @@ async fn load(conn: &mut PgConnection, id: &str) -> Result<JobPage, PageError> {
             sqlx::query_as!(
                 Twin,
                 r#"SELECT id,
-                          to_char(run_at AT TIME ZONE 'UTC', 'FMDD Mon YYYY, HH24:MI:SS') AS "run_at!"
+                          to_char(run_at AT TIME ZONE 'UTC', 'FMDD Mon YYYY, HH24:MI:SS') AS "run_at!",
+                          run_at <= now() AS "due!"
                    FROM jobs WHERE key = $1 AND dead_at IS NULL"#,
                 job.key
             )
@@ -282,15 +295,18 @@ pub async fn run_again(
     let job_id: Uuid = id.parse().map_err(|_| gone())?;
     let refused = match jobs::run_again(&state.db, job_id, &operator.acting(reason)).await? {
         // Not the job's own page: it may finish, and be gone, at any moment.
-        RunAgain::Queued => return Ok(Redirect::to("/jobs?queued=1").into_response()),
+        RunAgain::Queued => return Ok(Redirect::to("/jobs?due=dead").into_response()),
+        RunAgain::BroughtForward => {
+            return Ok(Redirect::to("/jobs?due=waiting").into_response());
+        }
         RunAgain::NotDead => {
             "This job isn't dead any more, so nothing was changed. Someone may have run it again a moment ago."
         }
-        RunAgain::KeyPending => {
-            "Another job with the same key is waiting already, and will do the same work, so nothing was changed."
+        RunAgain::AlreadyDue => {
+            "Another job with the same key is due already, so nothing was changed. It will do the same work."
         }
         RunAgain::Busy => {
-            "A job with the same key is running at the moment, so nothing was changed. Try again in a few minutes."
+            "A job with the same key is running, or was queued or finished a moment ago, so nothing was changed. Look again in a few minutes."
         }
     };
     with_problem(&state.db, &id, StatusCode::CONFLICT, |page| {

@@ -78,7 +78,12 @@ clean-up once it expired, or deleted with its User when a sign-up replaces
 them or the clean-up removes an unverified one.
 
 Running a dead job again, on the admin pages, is recorded as an `update` of
-the `jobs` table with the job's kind. No other change to that table is.
+the `jobs` table. The entry names the job that is now due: the dead one, or the
+one waiting with its key ([the job queue](job-queue.md#the-admin-page)). It
+holds the job's kind, and its old and new time. The `jobs` table has no audit
+trigger, so the server's code writes this entry
+([ADR 0028](adr/0028-operators-actions-audited-by-code.md)). No other change to
+that table is recorded.
 
 A failed sign-in is recorded only against a real User: a wrong password for
 their sign-in address, or a passkey of theirs that didn't verify. An attempt
