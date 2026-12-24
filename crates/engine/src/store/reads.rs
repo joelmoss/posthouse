@@ -1,9 +1,12 @@
 //! What the apps read, on the reader pool.
 
-use posthouse_protocol::{Flag, Label, MailboxSummary, Message};
+use std::collections::HashMap;
+
+use posthouse_protocol::{Label, MailboxSummary, Message};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
+use super::outbox::{Shown, lay_over, waiting_on_thread};
 use super::{LastMe, Result, Row, Store, View, Writes, role_from_name};
 
 fn last_me(conn: &Connection) -> Result<Option<LastMe>> {
@@ -148,7 +151,7 @@ impl Store {
             let rows = conn
                 .prepare_cached(
                     "SELECT v.thread_id, v.sorted_at, t.received_at, t.subject, t.snippet,
-                       t.people, t.message_count, t.unread
+                       t.people, t.message_count, t.unread, t.starred
                      FROM view_threads v
                      JOIN threads t ON t.mailbox_id = v.mailbox_id AND t.id = v.thread_id
                      WHERE v.mailbox_id = ?1 AND v.label_id = ?2
@@ -168,6 +171,7 @@ impl Store {
                                 people: Vec::new(),
                                 message_count: row.get(6)?,
                                 unread: row.get(7)?,
+                                starred: row.get(8)?,
                             },
                             row.get::<_, String>(5)?,
                         ))
@@ -183,9 +187,11 @@ impl Store {
         })
     }
 
-    /// The Thread's Messages, oldest first.
+    /// The Thread's Messages, oldest first, with the outbox laid over them.
     pub fn thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>> {
         self.readers.read(|conn| {
+            // One snapshot, so an Action never leaves the outbox between the two reads.
+            let conn = conn.unchecked_transaction()?;
             let mut labels = conn.prepare_cached(
                 "SELECT label_id FROM message_labels WHERE mailbox_id = ?1 AND message_id = ?2
                  ORDER BY position",
@@ -199,20 +205,14 @@ impl Store {
             )?;
             let mut rows = messages.query(params![mailbox_id, thread_id])?;
             let mut thread = Vec::new();
+            let mut shown = Vec::new();
             while let Some(row) = rows.next()? {
                 let id: Uuid = row.get(0)?;
-                let flags = [
-                    ("read", Flag::Read),
-                    ("starred", Flag::Starred),
-                    ("answered", Flag::Answered),
-                ]
-                .into_iter()
-                .filter_map(|(column, flag)| match row.get::<_, bool>(column) {
-                    Ok(true) => Some(Ok(flag)),
-                    Ok(false) => None,
-                    Err(e) => Some(Err(e)),
-                })
-                .collect::<rusqlite::Result<_>>()?;
+                shown.push(Shown {
+                    read: row.get(15)?,
+                    starred: row.get(16)?,
+                    answered: row.get(17)?,
+                });
                 thread.push(Message {
                     id,
                     thread_id: row.get(1)?,
@@ -232,8 +232,17 @@ impl Store {
                     labels: labels
                         .query_map(params![mailbox_id, id], |row| row.get(0))?
                         .collect::<rusqlite::Result<_>>()?,
-                    flags,
+                    flags: Vec::new(),
                 });
+            }
+            let waiting = waiting_on_thread(&conn, mailbox_id, thread_id)?;
+            if !waiting.is_empty() {
+                let ids = thread.iter().map(|message| message.id);
+                let mut shown: HashMap<_, _> = ids.zip(&mut shown).collect();
+                lay_over(&waiting, &mut shown);
+            }
+            for (message, shown) in thread.iter_mut().zip(shown) {
+                message.flags = shown.flags();
             }
             Ok(thread)
         })

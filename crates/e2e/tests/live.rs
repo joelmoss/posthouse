@@ -234,6 +234,7 @@ impl Observer for Recorder {
         *self.idle.lock().unwrap() = status == SyncStatus::Idle;
         self.changed.notify_waiters();
     }
+    fn actions_dropped(&self) {}
     fn signed_out(&self, reason: SignedOutReason) {
         let heard = format!("signed out: {reason:?}");
         self.warnings.lock().unwrap().push(heard);

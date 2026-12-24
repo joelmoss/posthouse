@@ -13,9 +13,10 @@ use posthouse_engine::sync::transport::{
     TransportError,
 };
 use posthouse_protocol::{
-    Changes, Deleted, DeletedKind, Flag, Label, LabelRole, Labels, MailboxSummary, Me, Message,
-    Messages, Nudge, PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions, Refresh,
-    TokenPair, UserSummary, WorkspaceSummary,
+    Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Changes, Deleted,
+    DeletedKind, Flag, Label, LabelRole, Labels, MailboxSummary, Me, Message, Messages, Nudge,
+    PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions, Refresh, TokenPair,
+    UserSummary, WorkspaceSummary,
 };
 use serde::Serialize;
 use tokio::sync::{Barrier, Notify, mpsc, oneshot};
@@ -106,6 +107,8 @@ pub struct FakeMailbox {
     pub deleted: Vec<Deleted>,
     /// Changes since a version below this have expired.
     pub oldest: i64,
+    /// The Actions applied or rejected, in order, with their results.
+    pub acted: Vec<(Action, ActionResult)>,
 }
 
 impl FakeMailbox {
@@ -151,6 +154,8 @@ struct State {
     cuts: Vec<Cut>,
     /// Every request goes unanswered.
     offline: bool,
+    lose_results: bool,
+    reject: Option<&'static str>,
     live: LiveState,
 }
 
@@ -204,6 +209,8 @@ impl FakeServer {
                 raws: BTreeMap::new(),
                 cuts: Vec::new(),
                 offline: false,
+                lose_results: false,
+                reject: None,
                 live: LiveState::default(),
             })),
             events: Arc::new(Mutex::new(Vec::new())),
@@ -262,6 +269,7 @@ impl FakeServer {
             messages: Vec::new(),
             deleted: Vec::new(),
             oldest: 0,
+            acted: Vec::new(),
         };
         for (name, role) in [("Inbox", LabelRole::Inbox), ("Sent", LabelRole::Sent)] {
             mailbox.labels.push(Label {
@@ -431,6 +439,30 @@ impl FakeServer {
     /// takes its versions back.
     pub fn edit(&self, mailbox: Uuid, f: impl FnOnce(&mut FakeMailbox)) {
         f(self.state().mailboxes.get_mut(&mailbox).unwrap());
+    }
+
+    /// The Actions the server applied or rejected, in order.
+    pub fn acted(&self, mailbox: Uuid) -> Vec<Action> {
+        let state = self.state();
+        let acted = state.mailboxes[&mailbox].acted.iter();
+        acted.map(|(action, _)| action.clone()).collect()
+    }
+
+    /// The Message's Flags, as the server has them.
+    pub fn flags(&self, mailbox: Uuid, id: Uuid) -> Vec<Flag> {
+        let state = self.state();
+        let mut messages = state.mailboxes[&mailbox].messages.iter();
+        messages.find(|m| m.id == id).unwrap().flags.clone()
+    }
+
+    /// The next Actions sent are applied, but their answer is lost.
+    pub fn lose_next_results(&self) {
+        self.state().lose_results = true;
+    }
+
+    /// The next Action the Device sends is rejected.
+    pub fn reject_next(&self, name: &'static str) {
+        self.state().reject = Some(name);
     }
 
     pub fn version(&self, mailbox: Uuid) -> i64 {
@@ -750,6 +782,9 @@ impl Transport for FakeServer {
                 return state.scripted.remove(i).answer;
             }
             let answer = answer(&mut state, &request, bearer.as_deref());
+            if to("/actions")(&request) && std::mem::take(&mut state.lose_results) {
+                return Err(TransportError("the answer was lost".into()));
+            }
             drop(state);
             if request.path == "/v1/auth/refresh" && answer.status == 200 {
                 let pair: TokenPair = serde_json::from_slice(&answer.body).unwrap();
@@ -936,6 +971,21 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                 .map(|m| m.summary.clone())
                 .collect(),
         }),
+        (Method::Post, ["v1", "mailboxes", id, "actions"]) => {
+            let mailbox = id.parse::<Uuid>().ok();
+            let Some(mailbox) = mailbox.and_then(|id| state.mailboxes.get_mut(&id)) else {
+                return problem(404, "not-found", None);
+            };
+            let Actions { actions } = serde_json::from_slice(body).unwrap();
+            assert!(actions.len() <= 100, "too many Actions in one batch");
+            assert!(body.len() <= 64 * 1024, "too large a batch");
+            let reject = &mut state.reject;
+            let results = actions
+                .iter()
+                .map(|action| act(mailbox, action, reject.take()))
+                .collect();
+            json(&ActionResults { results })
+        }
         (Method::Get, ["v1", "mailboxes", id, what]) => {
             let page_size = state.page_size;
             let Some(mailbox) = id
@@ -981,6 +1031,48 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
         }
         _ => problem(404, "not-found", None),
     }
+}
+
+/// Applies an Action once, as the server does.
+fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> ActionResult {
+    let id = action.id;
+    if let Some((_, original)) = mailbox.acted.iter().find(|(seen, _)| seen.id == id) {
+        let original = Box::new(original.clone());
+        return ActionResult {
+            id,
+            outcome: ActionOutcome::Duplicate { original },
+        };
+    }
+    if let Some(name) = reject {
+        let result = ActionResult {
+            id,
+            outcome: ActionOutcome::Rejected {
+                problem: serde_json::from_slice(&problem(422, name, None).body).unwrap(),
+            },
+        };
+        mailbox.acted.push((action.clone(), result.clone()));
+        return result;
+    }
+    let Change::ChangeFlags {
+        message_ids,
+        add,
+        remove,
+    } = &action.change;
+    let version = mailbox.bump();
+    for message in &mut mailbox.messages {
+        if message_ids.contains(&message.id) {
+            message.flags.retain(|flag| !add.contains(flag));
+            message.flags.extend(add);
+            message.flags.retain(|flag| !remove.contains(flag));
+            message.version = version;
+        }
+    }
+    let result = ActionResult {
+        id,
+        outcome: ActionOutcome::Applied { version },
+    };
+    mailbox.acted.push((action.clone(), result.clone()));
+    result
 }
 
 /// A raw message, whole or from the byte a `Range` asks for, as the

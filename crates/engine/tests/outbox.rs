@@ -1,0 +1,600 @@
+//! The outbox: Actions shown at once, sent once, and laid over whatever the
+//! server's state becomes (docs/engine.md, "The outbox").
+
+mod support;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use posthouse_engine::engine::{
+    Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
+};
+use posthouse_engine::log::{LogLevel, Logger};
+use posthouse_engine::store::{DropReason, LastMe, Row, Store, View};
+use posthouse_engine::sync::AppVersion;
+use posthouse_engine::sync::transport::TransportError;
+use posthouse_protocol::{Action, Change, Flag, LabelRole, Message, Platform, TokenPair};
+use support::{FakeServer, WallClock, problem, to};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Heard {
+    Views(Vec<View>),
+    Status(SyncStatus),
+    Dropped,
+    SignedOut(SignedOutReason),
+}
+
+#[derive(Default)]
+struct Recorder {
+    heard: Mutex<Vec<Heard>>,
+    changed: Notify,
+}
+
+impl Recorder {
+    fn hear(&self, heard: Heard) {
+        self.heard.lock().unwrap().push(heard);
+        self.changed.notify_waiters();
+    }
+
+    fn count(&self, matches: impl Fn(&Heard) -> bool) -> usize {
+        self.heard
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|h| matches(h))
+            .count()
+    }
+
+    /// Waits until `done` holds, checked each time the engine reports something, for at most a day
+    /// on the paused clock.
+    async fn until(&self, done: impl Fn() -> bool) {
+        let wait = async {
+            loop {
+                let changed = self.changed.notified();
+                if done() {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(86_400), wait).await;
+        assert!(waited.is_ok(), "heard {:?}", self.heard.lock().unwrap());
+    }
+
+    fn idles(&self) -> usize {
+        self.count(|h| *h == Heard::Status(SyncStatus::Idle))
+    }
+
+    fn failures(&self) -> usize {
+        self.count(|h| {
+            use SyncStatus::{Failing, Offline};
+            matches!(h, Heard::Status(Offline { .. } | Failing { .. }))
+        })
+    }
+
+    /// Waits for the next time the engine goes idle, once `act` is done.
+    async fn idle_after(&self, act: impl FnOnce()) {
+        let before = self.idles();
+        act();
+        self.until(|| self.idles() > before).await;
+    }
+
+    /// Waits for the next pass that fails, once `act` is done.
+    async fn failure_after(&self, act: impl FnOnce()) {
+        let before = self.failures();
+        act();
+        self.until(|| self.failures() > before).await;
+    }
+}
+
+impl Observer for Recorder {
+    fn views_changed(&self, views: Vec<View>) {
+        self.hear(Heard::Views(views));
+    }
+    fn status(&self, status: SyncStatus) {
+        self.hear(Heard::Status(status));
+    }
+    fn actions_dropped(&self) {
+        self.hear(Heard::Dropped);
+    }
+    fn signed_out(&self, reason: SignedOutReason) {
+        self.hear(Heard::SignedOut(reason));
+    }
+}
+
+impl TokenStore for Recorder {
+    fn save(&self, _tokens: TokenPair) -> Result<(), TokenSaveError> {
+        Ok(())
+    }
+}
+
+impl Logger for Recorder {
+    fn log(&self, _level: LogLevel, _message: String) {}
+}
+
+/// A Device with one Mailbox, whose Inbox holds one unread Message.
+struct Device {
+    server: FakeServer,
+    engine: Engine,
+    recorder: Arc<Recorder>,
+    clock: WallClock,
+    dir: TempDir,
+    mailbox: Uuid,
+    message: Message,
+}
+
+fn open(
+    server: &FakeServer,
+    dir: &Path,
+    clock: &WallClock,
+    signed_in: Option<LastMe>,
+) -> (Engine, Arc<Recorder>) {
+    let recorder = Arc::new(Recorder::default());
+    let config = EngineConfig {
+        data_dir: dir.join("engine"),
+        server_url: "https://posthouse.test".into(),
+        app: AppVersion {
+            platform: Platform::Mac,
+            version: "1.4.0".into(),
+            build: "212".into(),
+        },
+        signed_in,
+    };
+    let seams = Seams {
+        transport: Arc::new(server.clone()),
+        runtime: tokio::runtime::Handle::current(),
+        jitter: Arc::new(|| 0.0),
+        clock: clock.seam(),
+        log_level: LogLevel::Warn,
+    };
+    let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
+    let engine = Engine::open_with(config, server.sign_in(), saves, observes, logs, seams).unwrap();
+    (engine, recorder)
+}
+
+impl Device {
+    /// Signed in, and synced.
+    async fn new() -> Device {
+        let server = FakeServer::new();
+        let mailbox = server.add_mailbox();
+        let inbox = server.label(mailbox, LabelRole::Inbox);
+        let message = server.deliver(mailbox, "Lunch", "ada@example.org", &[inbox]);
+        let dir = tempfile::tempdir().unwrap();
+        let clock = WallClock::new();
+        let (engine, recorder) = open(&server, dir.path(), &clock, None);
+        let device = Device {
+            server,
+            engine,
+            recorder,
+            clock,
+            dir,
+            mailbox,
+            message,
+        };
+        device.recorder.idle_after(|| device.engine.start()).await;
+        device
+    }
+
+    /// Quits the app and opens it again.
+    async fn relaunch(&mut self) {
+        self.engine.stop().await;
+        self.open_again(None);
+    }
+
+    fn open_again(&mut self, signed_in: Option<LastMe>) {
+        let elsewhere = tempfile::tempdir().unwrap();
+        // The old engine goes first, as the old app does.
+        self.engine = open(&self.server, elsewhere.path(), &self.clock, None).0;
+        (self.engine, self.recorder) = open(&self.server, self.dir.path(), &self.clock, signed_in);
+    }
+
+    fn store(&self) -> Arc<Store> {
+        self.engine.store().unwrap()
+    }
+
+    async fn set(&self, flag: Flag, set: bool) -> Vec<Uuid> {
+        let ids = vec![self.message.id];
+        self.engine
+            .set_flag(self.mailbox, ids, flag, set)
+            .await
+            .unwrap()
+    }
+
+    /// The Flags the reader shows on the Message.
+    fn shown(&self) -> Vec<Flag> {
+        let store = self.store();
+        let thread = store.thread(self.mailbox, self.message.thread_id).unwrap();
+        thread[0].flags.clone()
+    }
+
+    /// Its Thread's row in the Inbox.
+    fn row(&self) -> Row {
+        let label_id = self.server.label(self.mailbox, LabelRole::Inbox);
+        let mailbox_id = self.mailbox;
+        let view = View {
+            mailbox_id,
+            label_id,
+        };
+        self.store().rows(view, 0, 1).unwrap().remove(0)
+    }
+
+    /// The Flags the server has on it.
+    fn on_server(&self) -> Vec<Flag> {
+        self.server.flags(self.mailbox, self.message.id)
+    }
+
+    fn batches(&self) -> usize {
+        self.server.requests_to("/actions").len()
+    }
+
+    /// Whether every Action has left the outbox.
+    fn outbox_is_empty(&self) -> bool {
+        self.store().mailboxes_waiting().unwrap().is_empty()
+    }
+}
+
+fn offline() -> Result<posthouse_engine::sync::transport::Response, TransportError> {
+    Err(TransportError("offline".into()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_shows_at_once_and_reaches_the_server_once() {
+    let d = Device::new().await;
+    assert!(d.row().unread);
+    let (arrived, release) = d.server.gate(to("/actions"));
+
+    let idles = d.recorder.idles();
+    assert_eq!(d.set(Flag::Read, true).await, [d.message.id]);
+
+    // Before the server has answered.
+    arrived.await.unwrap();
+    assert_eq!(d.shown(), [Flag::Read]);
+    assert!(!d.row().unread);
+    assert_eq!(d.on_server(), []);
+    release.send(()).unwrap();
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+    assert_eq!(d.on_server(), [Flag::Read]);
+    assert_eq!(d.shown(), [Flag::Read]);
+    assert!(d.outbox_is_empty());
+    assert_eq!(d.batches(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_that_already_shows_queues_nothing() {
+    let d = Device::new().await;
+    d.server.set_offline(true);
+    d.set(Flag::Starred, true).await;
+
+    assert!(d.set(Flag::Starred, true).await.is_empty());
+    assert!(d.set(Flag::Read, false).await.is_empty());
+
+    assert_eq!(d.store().unsent_actions().unwrap(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_made_offline_survive_quitting_and_reach_the_server_in_order() {
+    let mut d = Device::new().await;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    d.set(Flag::Starred, true).await;
+    d.set(Flag::Read, true).await;
+    d.set(Flag::Starred, false).await;
+    assert_eq!(d.shown(), [Flag::Read]);
+
+    d.relaunch().await;
+
+    assert_eq!(d.shown(), [Flag::Read]);
+    assert!(!d.row().unread);
+    assert_eq!(d.store().unsent_actions().unwrap(), 3);
+    d.recorder.failure_after(|| d.engine.start()).await;
+    d.server.set_offline(false);
+    d.recorder.idle_after(|| d.engine.network_changed()).await;
+    assert_eq!(d.on_server(), [Flag::Read]);
+    assert_eq!(d.shown(), [Flag::Read]);
+    assert_eq!(d.server.acted(d.mailbox).len(), 3);
+    assert!(d.outbox_is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_whose_answer_was_lost_is_sent_again_under_the_same_ids() {
+    let d = Device::new().await;
+    d.server.lose_next_results();
+    let idles = d.recorder.idles();
+
+    d.set(Flag::Starred, true).await;
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+
+    assert_eq!(d.batches(), 2);
+    assert_eq!(d.server.acted(d.mailbox).len(), 1, "applied once");
+    assert_eq!(d.shown(), [Flag::Starred]);
+    assert!(d.outbox_is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_action_stays_until_its_version_has_synced() {
+    let d = Device::new().await;
+    d.server.fail_next(to("/changes"), offline());
+
+    let failures = d.recorder.failures();
+    d.set(Flag::Starred, true).await;
+    d.recorder.until(|| d.recorder.failures() > failures).await;
+
+    assert_eq!(d.on_server(), [Flag::Starred]);
+    assert_eq!(d.shown(), [Flag::Starred]);
+    assert!(!d.outbox_is_empty());
+    assert_eq!(d.store().unsent_actions().unwrap(), 0);
+    let idles = d.recorder.idles();
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+    assert!(d.outbox_is_empty());
+    assert_eq!(d.batches(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_from_two_devices_merge() {
+    let d = Device::new().await;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    d.set(Flag::Starred, true).await;
+    // On another Device.
+    d.server.mark_read(d.mailbox, d.message.id);
+
+    d.server.set_offline(false);
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+
+    for flags in [d.shown(), d.on_server()] {
+        assert!(flags.contains(&Flag::Read) && flags.contains(&Flag::Starred));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_actions_effect_goes_and_the_reason_is_kept_until_told() {
+    let mut d = Device::new().await;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    d.set(Flag::Starred, true).await;
+    d.set(Flag::Read, true).await;
+    d.server.reject_next("too-large");
+
+    d.server.set_offline(false);
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+
+    // Only the first was rejected.
+    assert_eq!(d.shown(), [Flag::Read]);
+    assert!(!d.row().starred);
+    assert!(d.outbox_is_empty());
+    assert_eq!(d.recorder.count(|h| *h == Heard::Dropped), 1);
+    d.relaunch().await;
+    let dropped = d.store().dropped_actions().unwrap();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].subject.as_deref(), Some("Lunch"));
+    let Change::ChangeFlags { add, .. } = &dropped[0].change;
+    assert_eq!(*add, [Flag::Starred]);
+    let DropReason::Rejected(why) = &dropped[0].reason else {
+        panic!("{dropped:?}")
+    };
+    assert_eq!(why.name(), Some("too-large"));
+
+    let told = dropped[0].position;
+    d.engine.forget_dropped_actions(told).await.unwrap();
+
+    assert_eq!(d.store().dropped_actions().unwrap(), []);
+}
+
+/// The Actions can't be sent, so what shows afterwards is the outbox laid over the new state.
+#[tokio::test(start_paused = true)]
+async fn a_resync_keeps_the_outbox_and_lays_it_over_the_new_state() {
+    for restored in [false, true] {
+        let d = Device::new().await;
+        d.server.set_offline(true);
+        d.recorder.failure_after(|| d.engine.sync_now()).await;
+        d.set(Flag::Starred, true).await;
+        if restored {
+            d.server.restore();
+        }
+        d.server.mark_read(d.mailbox, d.message.id);
+        d.server.expire_changes(d.mailbox);
+        d.server.set_offline(false);
+        d.server
+            .fail_next(to("/actions"), Ok(problem(500, "broken", None)));
+
+        d.recorder.failure_after(|| d.engine.sync_now()).await;
+
+        assert_eq!(d.server.requests_to("/labels").len(), 2, "it resynced");
+        assert_eq!(d.on_server(), [Flag::Read]);
+        assert_eq!(d.shown(), [Flag::Read, Flag::Starred]);
+        assert!(d.row().starred);
+        assert_eq!(d.store().unsent_actions().unwrap(), 1);
+        let idles = d.recorder.idles();
+        d.recorder.until(|| d.recorder.idles() > idles).await;
+        assert_eq!(d.on_server(), [Flag::Read, Flag::Starred]);
+        assert!(d.outbox_is_empty());
+    }
+}
+
+/// The restored server doesn't know the Device's tokens, so the person signs in again.
+#[tokio::test(start_paused = true)]
+async fn actions_wait_through_signing_in_again_after_a_restore() {
+    let mut d = Device::new().await;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    d.set(Flag::Starred, true).await;
+    d.server.restore_without_tokens();
+    d.server.set_offline(false);
+    d.engine.sync_now();
+    let signed_out = |heard: &Heard| *heard == Heard::SignedOut(SignedOutReason::SignInAgain);
+    d.recorder.until(|| d.recorder.count(signed_out) == 1).await;
+
+    let (user_id, history) = (d.server.user(), d.server.history());
+    d.open_again(Some(LastMe { user_id, history }));
+    assert_eq!(d.shown(), [Flag::Starred]);
+    d.recorder.idle_after(|| d.engine.start()).await;
+
+    assert_eq!(d.on_server(), [Flag::Starred]);
+    assert_eq!(d.shown(), [Flag::Starred]);
+    assert!(d.outbox_is_empty());
+}
+
+/// The restore lost what the first Action did, and the person has changed their mind since. The
+/// Device hears of the restore from `/v1/me`, or only when it asks for changes.
+#[tokio::test(start_paused = true)]
+async fn after_a_restore_actions_with_a_result_go_again_first_under_the_same_ids() {
+    for from_me in [true, false] {
+        let d = Device::new().await;
+        d.server.fail_next(to("/changes"), offline());
+        let failures = d.recorder.failures();
+        d.set(Flag::Starred, true).await;
+        d.recorder.until(|| d.recorder.failures() > failures).await;
+        let before = d.server.acted(d.mailbox);
+        assert_eq!(before.len(), 1);
+        d.server.set_offline(true);
+        d.recorder.failure_after(|| d.engine.sync_now()).await;
+        d.set(Flag::Starred, false).await;
+
+        d.server.restore();
+        d.server.edit(d.mailbox, |mailbox| {
+            mailbox.acted.clear();
+            mailbox.messages[0].flags.clear();
+            mailbox.messages[0].version = 2;
+            mailbox.summary.version = 2;
+        });
+        d.server.set_offline(false);
+        let sync = || match from_me {
+            true => d.engine.refresh_mailboxes(),
+            false => d.engine.sync_now(),
+        };
+        d.recorder.idle_after(sync).await;
+
+        let after: Vec<Action> = d.server.acted(d.mailbox);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], before[0]);
+        assert_eq!(d.on_server(), []);
+        assert_eq!(d.shown(), []);
+        assert!(d.outbox_is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_action_doesnt_cut_short_the_servers_retry_after() {
+    let d = Device::new().await;
+    d.server
+        .fail_next(to("/changes"), Ok(problem(503, "unavailable", Some(30))));
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    let failed = tokio::time::Instant::now();
+    let idles = d.recorder.idles();
+
+    d.set(Flag::Starred, true).await;
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+
+    let sent = d.server.requests_to("/actions")[0].at;
+    assert_eq!(sent - failed, Duration::from_secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn mail_still_arrives_while_the_server_cant_take_an_action() {
+    let d = Device::new().await;
+    d.server
+        .fail_next(to("/actions"), Ok(problem(400, "bad-request", None)));
+    let inbox = d.server.label(d.mailbox, LabelRole::Inbox);
+    let new = d
+        .server
+        .deliver(d.mailbox, "Dinner", "ada@example.org", &[inbox]);
+    let failures = d.recorder.failures();
+
+    d.set(Flag::Starred, true).await;
+    d.recorder.until(|| d.recorder.failures() > failures).await;
+
+    let arrived = d.store().thread(d.mailbox, new.thread_id).unwrap();
+    assert_eq!(arrived.len(), 1);
+    assert_eq!(d.shown(), [Flag::Starred]);
+    assert_eq!(d.store().unsent_actions().unwrap(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn actions_wait_90_days_and_are_then_dropped_and_told() {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let d = Device::new().await;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    d.set(Flag::Starred, true).await;
+    d.clock.sleep_through(2 * DAY);
+    d.set(Flag::Read, true).await;
+    d.clock.sleep_through(89 * DAY);
+
+    d.server.set_offline(false);
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+
+    assert_eq!(d.on_server(), [Flag::Read]);
+    assert_eq!(d.shown(), [Flag::Read]);
+    assert_eq!(d.recorder.count(|h| *h == Heard::Dropped), 1);
+    let dropped = d.store().dropped_actions().unwrap();
+    let reasons: Vec<_> = dropped.iter().map(|d| &d.reason).collect();
+    assert_eq!(reasons, [&DropReason::TooOld]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mailbox_that_goes_drops_its_actions_and_says_so() {
+    let d = Device::new().await;
+    d.server.add_mailbox();
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    d.set(Flag::Starred, true).await;
+    d.server.remove_mailbox(d.mailbox);
+
+    d.server.set_offline(false);
+    d.recorder.idle_after(|| d.engine.refresh_mailboxes()).await;
+
+    assert!(d.outbox_is_empty());
+    assert_eq!(d.recorder.count(|h| *h == Heard::Dropped), 1);
+    let dropped = d.store().dropped_actions().unwrap();
+    assert_eq!(dropped[0].reason, DropReason::MailboxGone);
+    assert_eq!(dropped[0].subject.as_deref(), Some("Lunch"));
+
+    // A store with no Mailboxes may become another User's, who isn't told.
+    let (user_id, history) = (Uuid::now_v7(), d.server.history());
+    let store = d.store();
+    let last = LastMe { user_id, history };
+    store.write(move |w| w.set_last_me(last)).unwrap();
+    assert_eq!(store.dropped_actions().unwrap(), []);
+}
+
+/// The fake server refuses a batch over the limits.
+#[tokio::test(start_paused = true)]
+async fn a_long_outbox_goes_in_batches_the_server_takes_in_order() {
+    let d = Device::new().await;
+    let many: Vec<Uuid> = (0..1500)
+        .map(|_| {
+            d.server
+                .deliver(d.mailbox, "Many", "ada@example.org", &[])
+                .id
+        })
+        .collect();
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    let store = d.store();
+    let mailbox = d.mailbox;
+    store
+        .write(move |w| w.set_flag(mailbox, &many, Flag::Starred, true, 1_800_000_000))
+        .unwrap();
+    for n in 0..120 {
+        d.set(Flag::Read, n % 2 == 0).await;
+    }
+    let waiting = store.unsent_actions().unwrap();
+    assert_eq!(waiting, 122, "1,000 Messages to an Action");
+
+    d.server.set_offline(false);
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+
+    let acted = d.server.acted(d.mailbox);
+    assert_eq!(acted.len(), 122);
+    let read = |action: &Action| match &action.change {
+        Change::ChangeFlags { add, .. } => add.contains(&Flag::Read),
+    };
+    let order: Vec<bool> = acted[2..].iter().map(read).collect();
+    assert_eq!(order, (0..120).map(|n| n % 2 == 0).collect::<Vec<_>>());
+    assert!(d.outbox_is_empty());
+}

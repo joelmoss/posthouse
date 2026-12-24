@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime};
 
 use posthouse_protocol::{
-    Changes, Labels, Me, Messages, PasskeyOptions, PasskeySignIn, PasswordSignIn, Platform,
-    Problem, Refresh, TokenPair,
+    Action, ActionResults, Actions, Changes, Labels, Me, Messages, PasskeyOptions, PasskeySignIn,
+    PasswordSignIn, Platform, Problem, Refresh, TokenPair,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -602,6 +602,17 @@ impl Session {
         query.extend(cursor.map(|c| ("cursor".into(), c)));
         self.get(format!("/v1/mailboxes/{mailbox_id}/changes"), query)
             .await
+    }
+
+    /// Sends a batch from the Mailbox's outbox.
+    pub(crate) async fn act(
+        &self,
+        mailbox_id: Uuid,
+        actions: Vec<Action>,
+    ) -> Result<ActionResults, Failure> {
+        let path = format!("/v1/mailboxes/{mailbox_id}/actions");
+        let request = self.api.post(&path, &Actions { actions })?;
+        read(&self.send(request).await?)
     }
 
     /// The raw message with this hash, from byte `from` on. Past byte 0 it

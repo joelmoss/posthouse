@@ -1,14 +1,15 @@
-//! Syncing one Mailbox: first sync, changes and Resync (sync spec, sections
-//! 4 and 5).
+//! Syncing one Mailbox: its outbox, first sync, changes and Resync (sync
+//! spec, sections 4, 5 and 9).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use posthouse_protocol::Changes;
 use uuid::Uuid;
 
 use super::client::{Failure, Session};
-use crate::engine::Observer;
+use crate::engine::{Clock, Observer, unix_seconds};
 use crate::store::{self, Store, View, Writes};
 
 /// What one Mailbox's sync needs.
@@ -18,6 +19,8 @@ pub(crate) struct Context {
     pub(crate) observer: Arc<dyn Observer>,
     /// Set by `stop()`, and checked between pages.
     pub(crate) stopping: Arc<AtomicBool>,
+    /// The wall clock, which the age of an outbox is read against.
+    pub(crate) clock: Clock,
 }
 
 impl Context {
@@ -31,29 +34,30 @@ impl Context {
 
     /// Runs a write on a blocking thread, and tells the observer which
     /// Views it changed.
-    async fn write<F>(&self, f: F) -> Result<(), Failure>
+    pub(crate) async fn write<R, F>(&self, f: F) -> Result<R, Failure>
     where
-        F: FnOnce(&Writes<'_>) -> store::Result<()> + Send + 'static,
+        F: FnOnce(&Writes<'_>) -> store::Result<R> + Send + 'static,
+        R: Send + 'static,
     {
-        let views = write(&self.store, f).await?;
+        let (value, views) = write(&self.store, f).await?;
         if !views.is_empty() {
             self.observer.views_changed(views);
         }
-        Ok(())
+        Ok(value)
     }
 }
 
-/// Runs a write on a blocking thread, and returns the Views it changed.
-pub(crate) async fn write<F>(store: &Arc<Store>, f: F) -> Result<Vec<View>, Failure>
+/// Runs a write on a blocking thread, and also returns the Views it changed.
+pub(crate) async fn write<R, F>(store: &Arc<Store>, f: F) -> Result<(R, Vec<View>), Failure>
 where
-    F: FnOnce(&Writes<'_>) -> store::Result<()> + Send + 'static,
+    F: FnOnce(&Writes<'_>) -> store::Result<R> + Send + 'static,
+    R: Send + 'static,
 {
     let store = Arc::clone(store);
-    let ((), views) = tokio::task::spawn_blocking(move || store.write_views(f))
+    tokio::task::spawn_blocking(move || store.write_views(f))
         .await
         .map_err(|_| Failure::Bug("the store's write panicked".into()))?
-        .map_err(store_failure)?;
-    Ok(views)
+        .map_err(store_failure)
 }
 
 /// Runs a read on a blocking thread.
@@ -82,10 +86,84 @@ fn store_failure(error: store::Error) -> Failure {
 /// expired already.
 const MORE_FIRST_SYNCS: u32 = 1;
 
-/// Brings the Mailbox up to date: a first sync if it has never finished
-/// one, changes otherwise, and a Resync if the changes have expired or the
-/// store doesn't know which history its version belongs to.
+/// How long an Action may wait to be sent: as long as the server remembers
+/// one, so none is ever applied twice (sync spec, section 9).
+const LONGEST_WAIT: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+/// Sends the Mailbox's outbox, then brings the store up to date, which is
+/// when the Actions applied leave the outbox.
 pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
+    let waiting = read(&cx.store, move |s| s.waiting(mailbox_id)).await?;
+    // A restore may have undone an Action that has a result. This finds out, so that it is sent
+    // again before the Actions taken after it.
+    let mut pulled = waiting.has_results;
+    if pulled {
+        pull(cx, mailbox_id).await?;
+    }
+    loop {
+        let sent = match send(cx, mailbox_id).await {
+            // The server can't take this batch. That mustn't stop mail arriving.
+            Err(failure @ (Failure::Bug(_) | Failure::Busy { status: 500, .. })) => {
+                pull(cx, mailbox_id).await?;
+                return Err(failure);
+            }
+            sent => sent?,
+        };
+        if sent || !pulled {
+            pull(cx, mailbox_id).await?;
+            pulled = true;
+        }
+        // Again, since a Resync into another history has the results from before it to send for.
+        if !sent {
+            return Ok(());
+        }
+    }
+}
+
+/// Sends what the Mailbox's outbox holds, a batch at a time, each once the
+/// one before has its results. Returns whether anything was sent.
+async fn send(cx: &Context, mailbox_id: Uuid) -> Result<bool, Failure> {
+    let too_old = unix_seconds((cx.clock)() - LONGEST_WAIT);
+    let (waiting, last_me) = read(&cx.store, move |s| {
+        Ok((s.waiting(mailbox_id)?, s.last_me()?))
+    })
+    .await?;
+    // The history the results belong to, as far as the store knows. If the server was restored
+    // before it answered, they are forgotten once the store hears of that.
+    let history = last_me.map(|last| last.history);
+    if waiting.oldest_unsent.is_some_and(|queued| queued < too_old) {
+        tracing::warn!(%mailbox_id, "Actions waited over 90 days; dropped");
+        cx.write(move |w| w.drop_old_actions(mailbox_id, too_old))
+            .await?;
+        cx.observer.actions_dropped();
+    }
+    let mut sent = false;
+    loop {
+        cx.check_stop()?;
+        let batch = read(&cx.store, move |s| s.next_batch(mailbox_id)).await?;
+        if batch.is_empty() {
+            return Ok(sent);
+        }
+        let ids: Vec<Uuid> = batch.iter().map(|action| action.id).collect();
+        let results = cx.session.act(mailbox_id, batch).await?.results;
+        if !results.iter().map(|result| &result.id).eq(&ids) {
+            return Err(Failure::Bug("results for other Actions than sent".into()));
+        }
+        sent = true;
+        let rejected = cx
+            .write(move |w| w.record_results(mailbox_id, history, &results))
+            .await?;
+        if rejected {
+            tracing::warn!(%mailbox_id, "the server rejected an Action");
+            cx.observer.actions_dropped();
+        }
+    }
+}
+
+/// Brings the store's copy of the Mailbox up to date: a first sync if it has
+/// never finished one, changes otherwise, and a Resync if the changes have
+/// expired or the store doesn't know which history its version belongs to.
+async fn pull(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let synced = read(&cx.store, move |s| {
         Ok((s.synced_version(mailbox_id)?, s.synced_history(mailbox_id)?))
     })
@@ -120,7 +198,7 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
 /// The server's copy replaces the store's whatever its version: rows held
 /// from a first sync that stopped, or from before a server restore, can't
 /// be trusted. The last page also removes whatever the listing didn't
-/// return.
+/// return. The outbox is kept, and lies over the new state.
 async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let labels = cx.session.labels(mailbox_id).await?;
     let (version, history) = (labels.version, labels.history);
@@ -150,6 +228,8 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
                 w.remove_absent(mailbox_id, &labels, &messages)?;
                 w.set_synced_version(mailbox_id, version)?;
                 w.set_synced_history(mailbox_id, history)?;
+                w.set_last_history(history)?;
+                w.settle_outbox(mailbox_id)?;
             }
             Ok(())
         })
@@ -186,6 +266,7 @@ async fn changes(cx: &Context, mailbox_id: Uuid, since: i64, history: Uuid) -> R
             }
             if let Some(version) = page.version {
                 w.set_synced_version(mailbox_id, version)?;
+                w.settle_outbox(mailbox_id)?;
             }
             Ok(())
         })
