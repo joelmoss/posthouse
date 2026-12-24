@@ -141,6 +141,7 @@ A Delivery is a row of `deliveries`:
 | `state`, `state_changed_at` | `waiting`, `handing_over`, `handed_over`, `uncertain` or `failed`, and since when. |
 | `handovers` | How many times it has been marked as handing over. |
 | `trying_since` | Its 5 days of trying ([How long it is tried for](#how-long-it-is-tried-for)). |
+| `taken_handovers` | Which of them Postfix is known to have taken, by its answer or its report. |
 | `late_alerted_at` | When Joel was told it hadn't gone after an hour. |
 
 A Delivery goes with its Mailbox. Its changes aren't audited, since there are so
@@ -207,7 +208,8 @@ Delivery uncertain. The first's answer may still come:
   that Postfix took it after all.
 - **If Postfix takes two handovers, two copies go.** Nothing can stop that once Joel
   has resent it and Postfix has taken it again. An error tells him that it may have
-  gone twice, unless a restore gave both handovers the same number.
+  gone twice, unless a restore gave both handovers the same number. He is told once
+  for each handover, as it is first known to be taken, however many reports come.
 
 **A dead job that couldn't settle its Delivery.** The job queue lets a job die
 even when what its death should leave can't be written. The hourly clean-up
@@ -354,8 +356,8 @@ Thread. It is an unread Message like any other. The code is in
   gives up on: at once if another server refuses it for good, or after 5 days of
   trying. Recipients can fail at different times, so one Delivery can have
   several reports. Each names only the recipients that failed.
-- **The server's.** A Delivery that [fails](#handing-it-to-postfix) went to
-  nobody, so its report names every recipient. The `report-failure` job writes
+- **The server's.** A Delivery is [handed over](#handing-it-to-postfix) for every
+  recipient or for none, so when it fails, its report names them all. The `report-failure` job writes
   it, and is queued in the same transaction that fails the Delivery. Closing an
   uncertain Delivery as not sent queues it too, and closing it as sent doesn't.
 

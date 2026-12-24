@@ -1,0 +1,60 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries d\n         SET state = CASE WHEN was.unsettled THEN 'handed_over' ELSE d.state END,\n             state_changed_at = CASE WHEN was.unsettled THEN now() ELSE d.state_changed_at END,\n             handovers = greatest(d.handovers, $2),\n             taken_handovers = CASE WHEN was.known THEN d.taken_handovers\n                                    ELSE d.taken_handovers || $2 END\n         FROM (SELECT id, state, handovers, taken_handovers,\n                      state IN ('waiting', 'handing_over', 'uncertain') AS unsettled,\n                      $2 = ANY(taken_handovers) AS known\n               FROM deliveries WHERE id = $1 FOR NO KEY UPDATE) was\n         WHERE d.id = was.id AND (was.unsettled OR NOT was.known)\n         RETURNING was.state, was.handovers, was.taken_handovers, was.known AS \"known!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "handovers",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "handovers"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "taken_handovers",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "taken_handovers"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "known!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "bf3fd06e11d0648abe3cd5f44e16effaee8bf3cb26c4b725c2aa174d06d5641b"
+}

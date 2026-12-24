@@ -18,7 +18,7 @@ pub const NO_SUCH: &str = "smtp; 550 5.1.1 <ann@example.org>: Recipient\r\n    a
 
 /// A report as Postfix writes it, with this envelope ID, about a message with
 /// this header, which any recipient has seen.
-pub fn bounce(envelope_id: &str, header: &str, failed: &[Failed<'_>]) -> String {
+pub fn postfix_report(envelope_id: &str, header: &str, failed: &[Failed<'_>]) -> String {
     let groups: String = failed
         .iter()
         .map(|(address, status, said)| {
@@ -86,7 +86,7 @@ pub fn bounce(envelope_id: &str, header: &str, failed: &[Failed<'_>]) -> String 
 /// handover.
 pub fn report_on(delivery: Uuid, failed: &[Failed<'_>]) -> String {
     let id = format!("{delivery}:1");
-    bounce(&id, &id, failed)
+    postfix_report(&id, &id, failed)
 }
 
 /// Where the server takes reports.

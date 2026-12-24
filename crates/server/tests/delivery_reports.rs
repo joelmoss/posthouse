@@ -6,7 +6,7 @@ mod common;
 use bytes::Bytes;
 use common::mail::{delete_message, restore};
 use common::postfix::OnData;
-use common::reports::{Failed, Listening, NO_SUCH, bounce, report_on};
+use common::reports::{Failed, Listening, NO_SUCH, postfix_report, report_on};
 use common::sender::{FROM, MESSAGE, Sender};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::Settle;
@@ -272,7 +272,7 @@ async fn a_report_is_tied_only_to_the_delivery_postfix_was_told_of(db: PgPool) {
          Final-Recipient: rfc822; bob@example.org"
     );
 
-    let report = bounce(
+    let report = postfix_report(
         &format!("{delivery}:1"),
         &format!("{other}:1"),
         &[("ann@example.org", "5.1.1", &said)],
@@ -295,7 +295,7 @@ async fn postfix_keeps_a_report_that_names_no_delivery(db: PgPool) {
 
     let id = format!("{delivery}:1");
     let answer = postfix
-        .bring(&bounce("something-else", &id, &[ANN_IS_UNKNOWN]))
+        .bring(&postfix_report("something-else", &id, &[ANN_IS_UNKNOWN]))
         .await;
 
     assert!(answer.starts_with("451 "), "{answer}");
@@ -332,7 +332,7 @@ async fn a_report_settles_a_delivery_that_is_uncertain(db: PgPool) {
 /// Postfix's report that it gave up on Ann at this handover.
 fn report_at(delivery: Uuid, handover: i32) -> String {
     let id = format!("{delivery}:{handover}");
-    bounce(&id, &id, &[ANN_IS_UNKNOWN])
+    postfix_report(&id, &id, &[ANN_IS_UNKNOWN])
 }
 
 async fn handovers(joel: &Sender, delivery: Uuid) -> i32 {

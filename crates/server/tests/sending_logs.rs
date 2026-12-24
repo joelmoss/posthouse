@@ -6,13 +6,15 @@
 mod common;
 
 use common::mail::{history, restore};
-use common::postfix::OnData;
-use common::reports::{Listening, bounce, report_on};
+use common::postfix::{OnData, TAKEN};
+use common::reports::{Listening, postfix_report, report_on};
 use common::sender::Sender;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
+use posthouse_server::deliver::Settle;
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 /// Each part holds a word of its own, which [`SECRETS`] lists.
 const MESSAGE: &str = "From: Badger <joel@example.com>\r\n\
@@ -129,7 +131,7 @@ async fn logs_hold_no_address_subject_or_content(db: PgPool) {
     // doesn't have, and one that can't be read.
     let postfix = Listening::start(&joel).await;
     let said = "smtp; 550 5.1.1 <ann@example.org>: Zebra";
-    for id in [delivery, uuid::Uuid::new_v4()] {
+    for id in [delivery, Uuid::new_v4()] {
         postfix
             .bring(&report_on(id, &[("ann@example.org", "5.1.1", said)]))
             .await;
@@ -294,11 +296,12 @@ async fn joel_is_told_once_of_a_restore_and_how_many_deliveries_are_uncertain(db
     assert!(alerts[0].contains("uncertain=3"), "{alerts:?}");
 }
 
-/// Each says only what is so.
+const FAILED: &str = "on record as failed";
+const TWICE: &str = "may have gone twice";
+
+/// Each says only what is so. Nothing here is known to be taken yet.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn joel_is_told_when_postfix_had_one_that_failed_or_went_again(db: PgPool) {
-    const FAILED: &str = "on record as failed";
-    const TWICE: &str = "may have gone twice";
     let joel = Sender::allowed(&db).await;
     let postfix = Listening::start(&joel).await;
     let logs = Logs::default();
@@ -309,8 +312,10 @@ async fn joel_is_told_when_postfix_had_one_that_failed_or_went_again(db: PgPool)
         ("failed", 1, 2, Some(FAILED)),
         ("handed_over", 1, 1, None),
         ("handed_over", 2, 1, Some(TWICE)),
-        ("handed_over", 1, 2, Some(TWICE)),
+        ("handed_over", 1, 2, None),
+        ("handing_over", 1, 1, None),
         ("handing_over", 2, 1, Some(TWICE)),
+        ("handing_over", 2, 3, Some(TWICE)),
         ("uncertain", 2, 1, Some(TWICE)),
         ("uncertain", 1, 2, None),
         ("waiting", 2, 1, None),
@@ -327,7 +332,7 @@ async fn joel_is_told_when_postfix_had_one_that_failed_or_went_again(db: PgPool)
             .unwrap();
         let id = format!("{delivery}:{reported}");
 
-        postfix.bring(&bounce(&id, &id, &[])).await;
+        postfix.bring(&postfix_report(&id, &id, &[])).await;
 
         let alerts = logs.alerts();
         assert_eq!(
@@ -340,4 +345,101 @@ async fn joel_is_told_when_postfix_had_one_that_failed_or_went_again(db: PgPool)
             "{alerts:?}"
         );
     }
+}
+
+/// Postfix's report that it gave up on this recipient at this handover.
+fn gave_up(delivery: Uuid, handover: i32, address: &str) -> String {
+    let id = format!("{delivery}:{handover}");
+    postfix_report(&id, &id, &[(address, "5.1.1", "smtp; 550 5.1.1 No")])
+}
+
+/// A Delivery whose first handover's answer was lost, which Joel has resent.
+async fn resent(joel: &Sender) -> Uuid {
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    joel.postfix.on_data(OnData::CloseAfter);
+    joel.work().await;
+    assert!(joel.settle(delivery, 1, Settle::Resend).await);
+    delivery
+}
+
+/// Postfix took the first, and refused the second for now, so one copy went.
+/// It gives up on two people at different times, and brings one report twice.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn joel_isnt_told_of_two_copies_when_one_handover_is_reported_again(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let postfix = Listening::start(&joel).await;
+    let logs = Logs::default();
+    let _logging = logs.catch();
+    let delivery = resent(&joel).await;
+    joel.postfix.on_data(OnData::Reply("451 4.3.0 Later"));
+    joel.work_again().await;
+    assert_eq!(joel.state(delivery).await, "waiting");
+    logs.alerts();
+
+    let ann = gave_up(delivery, 1, "ann@example.org");
+    let ferret = gave_up(delivery, 1, "ferret@example.net");
+    for report in [&ann, &ferret, &ferret] {
+        assert_eq!(postfix.bring(report).await, "250 2.0.0 Delivered");
+        assert_eq!(logs.alerts(), Vec::<String>::new());
+    }
+    assert_eq!(joel.state(delivery).await, "handed_over");
+}
+
+/// Postfix takes both, and the report of the first comes while it is given the
+/// second.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn joel_is_told_once_of_each_handover_that_makes_two_copies(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let postfix = Listening::start(&joel).await;
+    let logs = Logs::default();
+    let _logging = logs.catch();
+    let delivery = resent(&joel).await;
+    joel.postfix.on_data(OnData::Hold(TAKEN));
+    let second = joel.start();
+    joel.postfix.until_handed(2).await;
+    logs.alerts();
+    let ann = gave_up(delivery, 1, "ann@example.org");
+
+    postfix.bring(&ann).await;
+    let alerts = logs.alerts();
+    assert!(alerts.len() == 1 && alerts[0].contains(TWICE), "{alerts:?}");
+    joel.postfix.go_on();
+    second.await.unwrap();
+    // It may have; now it has.
+    let alerts = logs.alerts();
+    assert!(alerts.len() == 1 && alerts[0].contains(TWICE), "{alerts:?}");
+
+    let ferret = gave_up(delivery, 1, "ferret@example.net");
+    let of_the_second = gave_up(delivery, 2, "ann@example.org");
+    for report in [&ann, &ferret, &of_the_second, &of_the_second] {
+        postfix.bring(report).await;
+        assert_eq!(logs.alerts(), Vec::<String>::new());
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn joel_is_told_once_that_postfix_had_one_he_closed_as_not_sent(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let postfix = Listening::start(&joel).await;
+    let logs = Logs::default();
+    let _logging = logs.catch();
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    joel.postfix.on_data(OnData::CloseAfter);
+    joel.work().await;
+    assert!(joel.settle(delivery, 1, Settle::NotSent).await);
+    logs.alerts();
+    let ann = gave_up(delivery, 1, "ann@example.org");
+    let ferret = gave_up(delivery, 1, "ferret@example.net");
+
+    postfix.bring(&ann).await;
+    let alerts = logs.alerts();
+    assert!(
+        alerts.len() == 1 && alerts[0].contains(FAILED),
+        "{alerts:?}"
+    );
+    for report in [&ann, &ferret] {
+        postfix.bring(report).await;
+        assert_eq!(logs.alerts(), Vec::<String>::new());
+    }
+    assert_eq!(joel.state(delivery).await, "failed");
 }
