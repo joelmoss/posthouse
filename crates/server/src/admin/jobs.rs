@@ -29,6 +29,11 @@ const REASON_LENGTH: usize = 200;
 /// what the job was reading, such as a mail server's answer naming a
 /// recipient, or a panic naming the text it was in. Add a kind here only once
 /// that has been checked.
+///
+/// `deliver` isn't here. Its key and payload hold only a Delivery's random ID,
+/// and the errors it returns only codes and IDs. But it runs the mail parser
+/// over the raw message, to take its Bcc out, and what a panic there says is
+/// out of our hands: it could quote a header, such as the Bcc itself.
 const NO_MAIL: &[&str] = &[
     checks::checker::JOB,
     checks::dbl::JOB,

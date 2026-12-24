@@ -45,6 +45,16 @@ reading, such as a mail server's answer that names a recipient. Add a new kind
 to that list only once its key, payload and every error it can give, a panic
 included, are known to hold no subject, content or recipient of a message.
 
+`deliver` is not on the list. Its key and payload hold only a Delivery's random
+ID, and the errors it returns only codes and IDs. But it runs the mail parser
+over the raw message, to take its `Bcc` out, and a panic there could quote a
+header.
+
+Running a dead `deliver` job again sends nothing by itself: its Delivery became
+failed or uncertain when the job died, and the job touches only one that is
+waiting. Settle an uncertain one as in
+[sending mail](sending-mail.md#uncertain-deliveries).
+
 ## How it works
 
 Four workers in the server look for due jobs every second. A worker claims
