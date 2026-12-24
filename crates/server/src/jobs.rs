@@ -10,7 +10,7 @@
 
 use futures_util::FutureExt;
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
@@ -261,23 +261,31 @@ pub async fn delete_dead(db: &PgPool) -> sqlx::Result<()> {
 pub enum RunAgain {
     /// The job is due now, with all its tries again.
     Queued,
+    /// Another job with its key was waiting to do the same work, and that one is due now.
+    BroughtForward,
     /// No dead job has this ID. Someone else may have run it again first.
     NotDead,
-    /// Another job with its key is pending, and will do the same work.
-    KeyPending,
-    /// A job with its key is running, or someone else is running this one
-    /// again, and didn't finish in time. Nothing was changed.
+    /// Another job with its key is due already. Nothing was changed.
+    AlreadyDue,
+    /// A job with its key is running, someone else is running this one again and didn't finish in
+    /// time, or a job with its key finished or was queued while this waited. Nothing was changed.
     Busy,
 }
 
-/// Gives a dead job another go, due now, and records that in the audit trail
-/// as `acting` says, since the jobs table itself isn't audited. The dead
-/// job's row is locked first, so of two calls at once only one runs it.
+/// Gives a dead job another go, due now. When another job with its key is pending, such as the
+/// fresh one a `domain-check` queues as it dies, that one is brought forward to now instead, since
+/// two pending jobs can't have one key.
+///
+/// The dead job is then left as it was. It is the only record of why it failed, and the pending job
+/// does its work, so nothing about it has changed.
+///
+/// The change is recorded in the audit trail as `acting` says, against the job that is now due,
+/// since the jobs table itself isn't audited. The dead job's row is locked first, so of two calls at
+/// once only one changes anything.
 pub async fn run_again(db: &PgPool, id: Uuid, acting: &Acting<'_>) -> sqlx::Result<RunAgain> {
     match try_run_again(db, id, acting).await {
-        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
-            Ok(RunAgain::KeyPending)
-        }
+        // Another job took the key after this looked for one.
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => Ok(RunAgain::Busy),
         // lock_not_available
         Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
             Ok(RunAgain::Busy)
@@ -293,7 +301,8 @@ async fn try_run_again(db: &PgPool, id: Uuid, acting: &Acting<'_>) -> sqlx::Resu
         .execute(&mut *tx)
         .await?;
     let dead = sqlx::query!(
-        r#"SELECT kind, attempts, to_jsonb(dead_at) AS "dead_at!" FROM jobs
+        r#"SELECT kind, key, attempts, to_jsonb(dead_at) AS "dead_at!", to_jsonb(run_at) AS "run_at!"
+           FROM jobs
            WHERE id = $1 AND dead_at IS NOT NULL
            FOR UPDATE"#,
         id
@@ -303,11 +312,21 @@ async fn try_run_again(db: &PgPool, id: Uuid, acting: &Acting<'_>) -> sqlx::Resu
     let Some(dead) = dead else {
         return Ok(RunAgain::NotDead);
     };
-    sqlx::query!(
-        "UPDATE jobs SET dead_at = NULL, attempts = 0, run_at = now() WHERE id = $1",
+    let twin = sqlx::query_scalar!(
+        "SELECT id FROM jobs WHERE key = $1 AND dead_at IS NULL",
+        dead.key
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(twin) = twin {
+        return bring_forward(tx, twin, acting).await;
+    }
+    let run_at = sqlx::query_scalar!(
+        r#"UPDATE jobs SET dead_at = NULL, attempts = 0, run_at = now() WHERE id = $1
+           RETURNING to_jsonb(run_at) AS "run_at!""#,
         id
     )
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     // With its kind, since the job's row goes once it finishes.
     audit::record_change(
@@ -315,12 +334,60 @@ async fn try_run_again(db: &PgPool, id: Uuid, acting: &Acting<'_>) -> sqlx::Resu
         acting,
         "jobs",
         &id.to_string(),
-        json!({ "kind": dead.kind, "attempts": dead.attempts, "dead_at": dead.dead_at }),
-        json!({ "kind": dead.kind, "attempts": 0, "dead_at": null }),
+        json!({
+            "kind": dead.kind,
+            "attempts": dead.attempts,
+            "dead_at": dead.dead_at,
+            "run_at": dead.run_at,
+        }),
+        json!({ "kind": dead.kind, "attempts": 0, "dead_at": null, "run_at": run_at }),
     )
     .await?;
     tx.commit().await?;
     Ok(RunAgain::Queued)
+}
+
+/// Makes a pending job due now, unless it is already, and commits.
+async fn bring_forward(
+    mut tx: Transaction<'_, Postgres>,
+    id: Uuid,
+    acting: &Acting<'_>,
+) -> sqlx::Result<RunAgain> {
+    // By the clock, not now(), which is when this transaction began: another call may have brought
+    // the job forward to a later time than that while this one waited for it.
+    let waiting = sqlx::query!(
+        r#"SELECT kind, to_jsonb(run_at) AS "run_at!", run_at <= clock_timestamp() AS "due!"
+           FROM jobs
+           WHERE id = $1 AND dead_at IS NULL
+           FOR UPDATE"#,
+        id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(waiting) = waiting else {
+        // It was running, and has finished or died since.
+        return Ok(RunAgain::Busy);
+    };
+    if waiting.due {
+        return Ok(RunAgain::AlreadyDue);
+    }
+    let run_at = sqlx::query_scalar!(
+        r#"UPDATE jobs SET run_at = now() WHERE id = $1 RETURNING to_jsonb(run_at) AS "run_at!""#,
+        id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    audit::record_change(
+        &mut tx,
+        acting,
+        "jobs",
+        &id.to_string(),
+        json!({ "kind": waiting.kind, "run_at": waiting.run_at }),
+        json!({ "kind": waiting.kind, "run_at": run_at }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(RunAgain::BroughtForward)
 }
 
 /// Every kind of job the server runs but `deliver`, which `serve` adds: the

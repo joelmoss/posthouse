@@ -25,10 +25,14 @@
 {% if job.dead_at.is_some() %}
 <section class="again" aria-labelledby="again-title">
   <h2 id="again-title">Run it again</h2>
+  {% if let Some(twin) = twin && twin.due %}
+  <p><a href="/jobs/{{ twin.id }}">Another job with the same key</a> is due already, and will do the same work. It runs as soon as a worker is free, if it isn't running now.</p>
+  {% else %}
   {% if let Some(twin) = twin %}
-  <p>There's no need. <a href="/jobs/{{ twin.id }}">Another job with the same key</a> is waiting, due {{ twin.run_at }}, and will do the same work.</p>
+  <p>Fix what made it fail first. <a href="/jobs/{{ twin.id }}">Another job with the same key</a> is waiting to do the same work, due {{ twin.run_at }}. Running this again makes that one due now. This one stays dead, to show why it failed.</p>
   {% else %}
   <p>Fix what made it fail first. It is then due at once, with all its tries again.</p>
+  {% endif %}
   <form method="post" action="/jobs/{{ job.id }}/run-again">
     <div class="field{% if error.is_some() %} invalid{% endif %}">
       <label for="reason">Reason</label>

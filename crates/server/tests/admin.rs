@@ -14,7 +14,7 @@ use posthouse_server::db::MIGRATOR;
 use posthouse_server::jobs::{self, Kinds, NewJob, Ran, RunAgain};
 use posthouse_server::state::{AppState, Settings as ServerSettings};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -65,12 +65,15 @@ async fn run_again(db: &PgPool, id: Uuid, reason: &str) -> Page {
     run_again_from(db, id, reason, Some(ORIGIN)).await
 }
 
+/// A job, due now, or one that has died. A real death leaves the job's next run an hour away, as its
+/// last failure set it.
 async fn job(db: &PgPool, kind: &str, key: Option<&str>, attempts: i32, dead: bool) -> Uuid {
     sqlx::query_scalar(
-        "INSERT INTO jobs (kind, key, payload, attempts, last_error, dead_at)
+        "INSERT INTO jobs (kind, key, payload, attempts, last_error, dead_at, run_at)
          VALUES ($1, $2, '{\"to\": \"payload@example.net\"}', $3,
                  CASE WHEN $3 > 0 THEN 'the error of ' || $1 END,
-                 CASE WHEN $4 THEN now() END)
+                 CASE WHEN $4 THEN now() END,
+                 CASE WHEN $4 THEN now() + interval '1 hour' ELSE now() END)
          RETURNING id",
     )
     .bind(kind)
@@ -80,6 +83,31 @@ async fn job(db: &PgPool, kind: &str, key: Option<&str>, attempts: i32, dead: bo
     .fetch_one(db)
     .await
     .unwrap()
+}
+
+/// A job's whole row.
+async fn row(db: &PgPool, id: Uuid) -> Value {
+    sqlx::query_scalar("SELECT to_jsonb(j) FROM jobs j WHERE id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+async fn is_due(db: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT run_at <= now() FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// The audit trail's entries about jobs.
+async fn job_entries(db: &PgPool) -> Vec<Value> {
+    sqlx::query_scalar("SELECT to_jsonb(e) FROM audit_entries e WHERE table_name = 'jobs'")
+        .fetch_all(db)
+        .await
+        .unwrap()
 }
 
 async fn is_dead(db: &PgPool, id: Uuid) -> bool {
@@ -373,6 +401,7 @@ async fn a_job_that_may_read_mail_shows_no_key_payload_or_error(db: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_dead_job_is_run_again_by_the_operator_with_a_reason(db: PgPool) {
     let id = job(&db, "rdap-age", None, 8, true).await;
+    let dead = row(&db, id).await;
 
     for reason in ["", "  ", "two\nlines", &"x".repeat(201)] {
         let page = run_again(&db, id, reason).await;
@@ -383,11 +412,7 @@ async fn a_dead_job_is_run_again_by_the_operator_with_a_reason(db: PgPool) {
     let page = run_again(&db, id, "the registry is back").await;
     assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.text);
 
-    let entries: Vec<Value> =
-        sqlx::query_scalar("SELECT to_jsonb(e) FROM audit_entries e WHERE table_name = 'jobs'")
-            .fetch_all(&db)
-            .await
-            .unwrap();
+    let entries = job_entries(&db).await;
     assert_eq!(entries.len(), 1, "{entries:#?}");
     let entry = &entries[0];
     assert_eq!(
@@ -396,10 +421,20 @@ async fn a_dead_job_is_run_again_by_the_operator_with_a_reason(db: PgPool) {
     );
     assert_eq!(entry["row_id"], json!(id));
     assert_eq!(entry["ip"], "100.64.0.7");
-    assert_eq!(
-        entry["after"],
-        json!({ "kind": "rdap-age", "attempts": 0, "dead_at": null })
-    );
+    let again = row(&db, id).await;
+    assert_eq!(again["attempts"], 0, "it doesn't have all its tries again");
+    for (side, job) in [("before", &dead), ("after", &again)] {
+        assert_eq!(
+            entry[side],
+            json!({
+                "kind": "rdap-age",
+                "attempts": job["attempts"],
+                "dead_at": job["dead_at"],
+                "run_at": job["run_at"],
+            }),
+            "{side}"
+        );
+    }
 
     // A worker takes it straight away.
     let kinds = Kinds::default().add("rdap-age", |_, _| Box::pin(async { Ok(()) }));
@@ -426,45 +461,239 @@ async fn a_dead_job_run_again_twice_at_once_runs_once(db: PgPool) {
     let mut outcomes = [first.unwrap(), second.unwrap()];
     outcomes.sort_by_key(|outcome| *outcome != RunAgain::Queued);
     assert_eq!(outcomes, [RunAgain::Queued, RunAgain::NotDead]);
-    let recorded: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_entries WHERE table_name = 'jobs'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    assert_eq!(recorded, 1);
+    assert_eq!(job_entries(&db).await.len(), 1);
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Queues a pending job with this key, due after `wait`.
+async fn pending(db: &PgPool, key: &str, wait: Duration) -> Uuid {
+    let mut conn = db.acquire().await.unwrap();
+    jobs::queue(&mut conn, NewJob::new("domain-check").key(key).after(wait))
+        .await
+        .unwrap()
+        .expect("queued")
+}
+
+// As a `domain-check` leaves things: once dead, it has queued a fresh one a day later.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn running_a_dead_job_again_brings_the_waiting_one_with_its_key_forward(db: PgPool) {
+    let id = job(&db, "domain-check", Some("domain-check:1"), 8, true).await;
+    let waiting = pending(&db, "domain-check:1", DAY).await;
+    let other = pending(&db, "domain-check:2", DAY).await;
+    sqlx::query("UPDATE jobs SET attempts = 2 WHERE id = $1")
+        .bind(waiting)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (dead, before) = (row(&db, id).await, row(&db, waiting).await);
+
+    let page = open(&db, &format!("/jobs/{id}")).await;
+    for shown in [
+        &format!("/jobs/{waiting}"),
+        "makes that one due now",
+        "Run again</button>",
+    ] {
+        assert!(page.text.contains(shown), "{shown}: {}", page.text);
+    }
+    let page = run_again(&db, id, "the nameservers are back").await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.text);
+    let next = open(&db, page.headers[header::LOCATION].to_str().unwrap()).await;
+    assert!(
+        next.text
+            .contains("The waiting job with the same key is due now"),
+        "{}",
+        next.text
+    );
+
+    assert!(is_due(&db, waiting).await);
+    assert!(!is_due(&db, other).await);
+    // Only its time changed, and the dead job is still there to show why it failed.
+    let after = row(&db, waiting).await;
+    let mut expected = before.clone();
+    expected["run_at"] = after["run_at"].clone();
+    assert_eq!(after, expected);
+    assert_eq!(row(&db, id).await, dead);
+
+    let entries = job_entries(&db).await;
+    assert_eq!(entries.len(), 1, "{entries:#?}");
+    let entry = &entries[0];
+    assert_eq!(
+        entry["actor"],
+        format!("operator: {OPERATOR}: the nameservers are back")
+    );
+    assert_eq!(entry["row_id"], json!(waiting));
+    assert_eq!(
+        entry["before"],
+        json!({ "kind": "domain-check", "run_at": before["run_at"] })
+    );
+    assert_eq!(
+        entry["after"],
+        json!({ "kind": "domain-check", "run_at": after["run_at"] })
+    );
+    // The audit page shows both times.
+    let trail = open(&db, "/audit?table=jobs").await;
+    for time in [&before["run_at"], &after["run_at"]] {
+        assert!(
+            trail.text.contains(time.as_str().unwrap()),
+            "{}",
+            trail.text
+        );
+    }
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_dead_job_is_not_run_again_while_its_key_is_pending(db: PgPool) {
-    let id = job(&db, "rdap-age", Some("rdap-age:1"), 8, true).await;
-    let mut conn = db.acquire().await.unwrap();
-    let pending = jobs::queue(&mut conn, NewJob::new("rdap-age").key("rdap-age:1"))
-        .await
-        .unwrap()
-        .expect("queued");
+async fn a_waiting_job_that_is_due_already_is_left_alone(db: PgPool) {
+    let id = job(&db, "domain-check", Some("domain-check:1"), 8, true).await;
+    let waiting = pending(&db, "domain-check:1", Duration::ZERO).await;
+    let before = (row(&db, id).await, row(&db, waiting).await);
 
-    let before = open(&db, &format!("/jobs/{id}")).await;
-    assert!(
-        before.text.contains(&format!("/jobs/{pending}")),
-        "{}",
-        before.text
-    );
+    let page = open(&db, &format!("/jobs/{id}")).await;
+    assert!(page.text.contains("is due already"), "{}", page.text);
+    assert!(!page.text.contains("<form"), "{}", page.text);
     let page = run_again(&db, id, "testing").await;
-    assert_eq!(page.status, StatusCode::CONFLICT, "{}", page.text);
-    assert!(is_dead(&db, id).await);
+    assert_eq!(page.status, StatusCode::CONFLICT);
+    assert!(
+        page.text.contains("is due already, so nothing was changed"),
+        "{}",
+        page.text
+    );
 
-    // While the pending one runs, whether its key will be free isn't known.
-    let mut running = db.begin().await.unwrap();
+    assert_eq!((row(&db, id).await, row(&db, waiting).await), before);
+    assert!(job_entries(&db).await.is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_waiting_job_brought_forward_twice_at_once_moves_once(db: PgPool) {
+    let id = job(&db, "domain-check", Some("domain-check:1"), 8, true).await;
+    pending(&db, "domain-check:1", DAY).await;
+    let acting = by_hand().into();
+
+    let (first, second) = tokio::join!(
+        jobs::run_again(&db, id, &acting),
+        jobs::run_again(&db, id, &acting)
+    );
+
+    let mut outcomes = [first.unwrap(), second.unwrap()];
+    outcomes.sort_by_key(|outcome| *outcome != RunAgain::BroughtForward);
+    assert_eq!(outcomes, [RunAgain::BroughtForward, RunAgain::AlreadyDue]);
+    assert_eq!(job_entries(&db).await.len(), 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_running_job_with_the_same_key_is_left_alone(db: PgPool) {
+    let id = job(&db, "domain-check", Some("domain-check:1"), 8, true).await;
+    let running = pending(&db, "domain-check:1", Duration::ZERO).await;
+    // As a worker does first.
+    let mut worker = db.begin().await.unwrap();
     sqlx::query("DELETE FROM jobs WHERE id = $1")
-        .bind(pending)
-        .execute(&mut *running)
+        .bind(running)
+        .execute(&mut *worker)
         .await
         .unwrap();
+
+    let page = run_again(&db, id, "testing").await;
+    assert_eq!(page.status, StatusCode::CONFLICT);
+    assert!(
+        page.text.contains("A job with the same key is running"),
+        "{}",
+        page.text
+    );
     let outcome = jobs::run_again(&db, id, &by_hand().into()).await.unwrap();
     assert_eq!(outcome, RunAgain::Busy);
-    running.commit().await.unwrap();
+    assert!(job_entries(&db).await.is_empty());
+
+    // Once it has finished, with nothing waiting, the dead one itself runs.
+    worker.commit().await.unwrap();
     let outcome = jobs::run_again(&db, id, &by_hand().into()).await.unwrap();
     assert_eq!(outcome, RunAgain::Queued);
+}
+
+/// Waits until something in this test's database waits for a lock.
+async fn until_waiting(db: &PgPool) {
+    let waiting = "SELECT EXISTS (SELECT FROM pg_stat_activity
+                                  WHERE datname = current_database() AND wait_event_type = 'Lock')";
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !sqlx::query_scalar::<_, bool>(waiting)
+            .fetch_one(db)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nothing waited");
+}
+
+/// Runs a dead job again while `other` holds its locks, and commits `other` once that waits.
+async fn run_again_during(db: &PgPool, id: Uuid, other: Transaction<'_, Postgres>) -> RunAgain {
+    let acting = by_hand().into();
+    let (outcome, ()) = tokio::join!(jobs::run_again(db, id, &acting), async {
+        until_waiting(db).await;
+        other.commit().await.unwrap();
+    });
+    outcome.unwrap()
+}
+
+// Such as a second press, whose transaction began before the first press set the time.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_brought_forward_while_this_waited_is_not_moved_again(db: PgPool) {
+    let id = job(&db, "domain-check", Some("domain-check:1"), 8, true).await;
+    let waiting = pending(&db, "domain-check:1", DAY).await;
+    let mut first = db.begin().await.unwrap();
+    sqlx::query("SELECT FROM jobs WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    let acting = by_hand().into();
+
+    let (outcome, ()) = tokio::join!(jobs::run_again(&db, id, &acting), async {
+        until_waiting(&db).await;
+        sqlx::query("UPDATE jobs SET run_at = clock_timestamp() WHERE id = $1")
+            .bind(waiting)
+            .execute(&mut *first)
+            .await
+            .unwrap();
+        first.commit().await.unwrap();
+    });
+
+    assert_eq!(outcome.unwrap(), RunAgain::AlreadyDue);
+    assert!(job_entries(&db).await.is_empty());
+}
+
+// A `domain-check` queues its next run as it finishes. The work has just been done, so that one
+// keeps its time.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_whose_twin_finishes_while_this_waits_changes_nothing(db: PgPool) {
+    let id = job(&db, "domain-check", Some("domain-check:1"), 8, true).await;
+    let running = pending(&db, "domain-check:1", Duration::ZERO).await;
+    let mut worker = db.begin().await.unwrap();
+    sqlx::query("DELETE FROM jobs WHERE id = $1")
+        .bind(running)
+        .execute(&mut *worker)
+        .await
+        .unwrap();
+    let next = NewJob::new("domain-check").key("domain-check:1").after(DAY);
+    let next = jobs::queue(&mut worker, next).await.unwrap().unwrap();
+
+    assert_eq!(run_again_during(&db, id, worker).await, RunAgain::Busy);
+    assert!(is_dead(&db, id).await);
+    assert!(!is_due(&db, next).await);
+    assert!(job_entries(&db).await.is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_job_queued_with_the_same_key_while_this_waits_leaves_one_pending(db: PgPool) {
+    let id = job(&db, "domain-check", Some("domain-check:1"), 8, true).await;
+    let mut other = db.begin().await.unwrap();
+    let new = NewJob::new("domain-check").key("domain-check:1").after(DAY);
+    jobs::queue(&mut other, new).await.unwrap().unwrap();
+
+    assert_eq!(run_again_during(&db, id, other).await, RunAgain::Busy);
+    assert!(is_dead(&db, id).await);
+    assert!(job_entries(&db).await.is_empty());
 }
 
 #[test]

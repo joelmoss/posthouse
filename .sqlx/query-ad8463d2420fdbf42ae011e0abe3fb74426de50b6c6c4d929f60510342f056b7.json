@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET dead_at = NULL, attempts = 0, run_at = now() WHERE id = $1\n           RETURNING to_jsonb(run_at) AS \"run_at!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_at!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ad8463d2420fdbf42ae011e0abe3fb74426de50b6c6c4d929f60510342f056b7"
+}

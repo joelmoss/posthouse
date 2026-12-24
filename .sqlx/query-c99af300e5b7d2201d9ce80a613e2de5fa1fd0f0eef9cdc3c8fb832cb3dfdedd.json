@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT kind, attempts, to_jsonb(dead_at) AS \"dead_at!\" FROM jobs\n           WHERE id = $1 AND dead_at IS NOT NULL\n           FOR UPDATE",
+  "query": "SELECT kind, to_jsonb(run_at) AS \"run_at!\", run_at <= clock_timestamp() AS \"due!\"\n           FROM jobs\n           WHERE id = $1 AND dead_at IS NULL\n           FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -16,19 +16,14 @@
       },
       {
         "ordinal": 1,
-        "name": "attempts",
-        "type_info": "Int4",
-        "origin": {
-          "Table": {
-            "table": "jobs",
-            "name": "attempts"
-          }
-        }
+        "name": "run_at!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
       },
       {
         "ordinal": 2,
-        "name": "dead_at!",
-        "type_info": "Jsonb",
+        "name": "due!",
+        "type_info": "Bool",
         "origin": "Expression"
       }
     ],
@@ -39,9 +34,9 @@
     },
     "nullable": [
       false,
-      false,
+      null,
       null
     ]
   },
-  "hash": "a2a07166dd4451e58b82e1d8dbf719187fa3cc66e44425b4c2841855007e2a72"
+  "hash": "c99af300e5b7d2201d9ce80a613e2de5fa1fd0f0eef9cdc3c8fb832cb3dfdedd"
 }

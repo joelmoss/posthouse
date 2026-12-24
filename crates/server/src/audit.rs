@@ -5,7 +5,8 @@
 //! the code does is name who is acting, with [`act`], at the start of every
 //! transaction that writes to an audited table; the trigger refuses a write
 //! without one. Events that aren't row changes, such as a sign-in, are
-//! written here with [`record`].
+//! written here with [`record`], and an operator's action on a job with
+//! [`record_change`].
 //!
 //! Entries are kept 12 months (docs/adr/0016). [`keep_months`] adds and drops
 //! their month partitions, as the one role allowed to.
@@ -248,7 +249,8 @@ pub async fn record(
 }
 
 /// Records a change to a row of a table with no audit trigger, as `acting`
-/// says: the columns that changed, before and after.
+/// says: the columns that changed, before and after. For an operator's action
+/// on a job, which the code records itself (docs/adr/0028).
 pub async fn record_change(
     conn: &mut PgConnection,
     acting: &Acting<'_>,
