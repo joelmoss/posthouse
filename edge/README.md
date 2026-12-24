@@ -1,7 +1,8 @@
 # Mail edge
 
 Postfix (SMTP) and Rspamd (spam scoring, SPF, DKIM, DMARC), in front of the
-Posthouse server.
+Posthouse server. Rspamd checks what comes in through Postfix. What goes out, the
+server signs, and gives Rspamd a copy to score.
 
 There are two Postfix instances. `postfix/` takes mail from the internet
 ([docs/receiving-mail.md](../docs/receiving-mail.md)), and `postfix-outbound/`

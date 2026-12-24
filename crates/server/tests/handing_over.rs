@@ -8,7 +8,7 @@ use common::postfix::{OnData, TAKEN};
 use common::sender::{MESSAGE, Sender};
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
-use posthouse_server::deliver::{self, Settle};
+use posthouse_server::deliver::{self, Edge, Settle};
 use posthouse_server::jobs::Ran;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -225,7 +225,10 @@ async fn a_temporary_refusal_or_no_postfix_uses_up_no_try(db: PgPool) {
     assert_eq!(joel.jobs().await, [(0, None, false)]);
 
     // Nothing listens at port 1.
-    let nowhere = posthouse_server::outbound::Outbound::at("127.0.0.1:1");
+    let nowhere = Edge {
+        outbound: posthouse_server::outbound::Outbound::at("127.0.0.1:1"),
+        ..joel.edge()
+    };
     let kinds = deliver::kinds(Default::default(), &db, &joel.stand_ins.storage(), &nowhere);
     joel.make_due().await;
     let ran = posthouse_server::jobs::run_next(&db, &kinds).await.unwrap();

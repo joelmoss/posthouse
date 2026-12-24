@@ -12,7 +12,7 @@ use common::*;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::dkim;
 use posthouse_server::jobs;
-use rsa::pkcs8::EncodePublicKey;
+use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
 use sqlx::{Connection, PgPool};
 use uuid::Uuid;
 
@@ -126,10 +126,13 @@ async fn a_domain_becoming_verified_gets_two_published_keys_and_is_checked_strai
     for (selector, public_key, _) in &keys {
         // The private key decrypts under the master key, and is the other
         // half of the key published.
-        let private = dkim::private_key(&db, &master, id, selector)
+        let mut conn = db.acquire().await.unwrap();
+        let key = dkim::private_key(&mut conn, &master, id, selector)
             .await
             .unwrap()
             .expect("a private key");
+        assert_eq!(key.public_key, *public_key);
+        let private = rsa::PrivateKey::from_pkcs8_der(&key.pkcs8).unwrap();
         let der = private.to_public_key().to_public_key_der().unwrap();
         assert_eq!(*public_key, STANDARD.encode(der.as_bytes()));
         assert_eq!(

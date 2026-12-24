@@ -4,8 +4,8 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use posthouse_mime::{
-    Attachment, BodyText, ParsedMessage, Person, TransferEncoding, body, decode_part, decode_span,
-    parse, strip_headers, subject_key, with_crlf,
+    Attachment, BodyText, ParsedMessage, Person, TransferEncoding, blank_stray_crs, body,
+    decode_part, decode_span, parse, strip_headers, subject_key, with_crlf,
 };
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
@@ -926,4 +926,13 @@ fn bare_line_feeds_become_crlf() {
         with_crlf(b"\nA: 1\r\nB: 2\n\nHi\n".to_vec()),
         b"\r\nA: 1\r\nB: 2\r\n\r\nHi\r\n"
     );
+}
+
+#[test]
+fn a_cr_that_ends_no_line_becomes_a_space() {
+    let mut raw = b"\rA: 1\r2\r\n\r\nHi\r\r\nBye\r".to_vec();
+
+    blank_stray_crs(&mut raw);
+
+    assert_eq!(raw, b" A: 1 2\r\n\r\nHi \r\nBye ");
 }

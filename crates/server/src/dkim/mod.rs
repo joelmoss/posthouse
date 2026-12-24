@@ -10,16 +10,17 @@
 //! customer's CNAMEs at `<selector>._domainkey.<domain>` point there.
 //!
 //! Keys are made with the pure-Rust `rsa` crate. Its known timing weakness
-//! (RUSTSEC-2023-0071) is in decrypting and signing, which Rspamd does, not
-//! this server.
+//! (RUSTSEC-2023-0071) is in decrypting and signing, which it isn't used
+//! for: [`signing`] signs with AWS-LC.
 
 pub mod cloudflare;
+pub mod signing;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::future::BoxFuture;
 use rsa::PrivateKey;
-use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
+use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use std::fmt;
@@ -183,32 +184,66 @@ async fn remove_both(dkim: &Dkim, domain_id: Uuid) -> Result<(), jobs::Error> {
     Ok(())
 }
 
-/// One key, made and encrypted.
-struct Made {
+/// A Domain's key, encrypted.
+pub struct Sealed {
+    domain_id: Uuid,
     selector: &'static str,
     public_key: String,
     private_key: Vec<u8>,
     nonce: [u8; 12],
+    master_key_version: i32,
+}
+
+impl Sealed {
+    pub fn new(
+        master: &MasterKey,
+        domain_id: Uuid,
+        selector: &'static str,
+        key: &PrivateKey,
+    ) -> Result<Self, jobs::Error> {
+        let public = key.to_public_key().to_public_key_der()?;
+        let (private_key, nonce) =
+            master.seal(key.to_pkcs8_der()?.as_bytes(), &bound(domain_id, selector));
+        Ok(Self {
+            domain_id,
+            selector,
+            public_key: STANDARD.encode(public.as_bytes()),
+            private_key,
+            nonce,
+            master_key_version: master.version(),
+        })
+    }
+
+    /// Stores it, which must come after it is published. Returns whether its
+    /// Domain was still there to have it.
+    pub async fn store(&self, conn: &mut PgConnection) -> sqlx::Result<bool> {
+        let stored = sqlx::query!(
+            "INSERT INTO dkim_keys
+                 (workspace_id, domain_id, selector, public_key, private_key, nonce, master_key_version)
+             SELECT workspace_id, id, $2, $3, $4, $5, $6 FROM domains WHERE id = $1",
+            self.domain_id,
+            self.selector,
+            self.public_key,
+            self.private_key,
+            &self.nonce[..],
+            self.master_key_version
+        )
+        .execute(conn)
+        .await?;
+        Ok(stored.rows_affected() > 0)
+    }
 }
 
 /// Makes a 2048-bit key for each selector, off the async threads: it takes
 /// a while.
-async fn make(master: &MasterKey, domain_id: Uuid) -> Result<Vec<Made>, jobs::Error> {
+async fn make(master: &MasterKey, domain_id: Uuid) -> Result<Vec<Sealed>, jobs::Error> {
     let master = master.clone();
     tokio::task::spawn_blocking(move || {
         SELECTORS
             .into_iter()
             .map(|selector| {
                 let key = PrivateKey::new(&mut getrandom::SysRng, KEY_BITS)?;
-                let public = key.to_public_key().to_public_key_der()?;
-                let private = key.to_pkcs8_der()?;
-                let (sealed, nonce) = master.seal(private.as_bytes(), &bound(domain_id, selector));
-                Ok(Made {
-                    selector,
-                    public_key: STANDARD.encode(public.as_bytes()),
-                    private_key: sealed,
-                    nonce,
-                })
+                Sealed::new(&master, domain_id, selector, &key)
             })
             .collect::<Result<Vec<_>, jobs::Error>>()
     })
@@ -251,20 +286,7 @@ async fn publish(conn: &mut PgConnection, job: &Job, dkim: &Dkim) -> Result<(), 
             .await?;
     }
     for key in &made {
-        let stored = sqlx::query!(
-            "INSERT INTO dkim_keys
-                 (workspace_id, domain_id, selector, public_key, private_key, nonce, master_key_version)
-             SELECT workspace_id, id, $2, $3, $4, $5, $6 FROM domains WHERE id = $1",
-            domain_id,
-            key.selector,
-            key.public_key,
-            key.private_key,
-            &key.nonce[..],
-            dkim.master_key.version()
-        )
-        .execute(&mut *conn)
-        .await?;
-        if stored.rows_affected() == 0 {
+        if !key.store(conn).await? {
             // Deleted while its keys were made.
             return remove_both(dkim, domain_id).await;
         }
@@ -313,21 +335,28 @@ async fn unpublish(job: &Job, dkim: &Dkim) -> Result<(), jobs::Error> {
     Ok(())
 }
 
-/// The Domain's private key for `selector`, decrypted, or nothing if it has
-/// none.
+/// A Domain's key, decrypted. It has no `Debug`, so it can't be logged.
+pub struct Key {
+    /// As its DKIM record has it, in base64.
+    pub public_key: String,
+    /// The private key, as PKCS#8 DER.
+    pub pkcs8: Vec<u8>,
+}
+
+/// The Domain's key for `selector`, decrypted, or nothing if it has none.
 pub async fn private_key(
-    db: &PgPool,
+    conn: &mut PgConnection,
     master: &MasterKey,
     domain_id: Uuid,
     selector: &str,
-) -> Result<Option<PrivateKey>, jobs::Error> {
+) -> Result<Option<Key>, jobs::Error> {
     let Some(row) = sqlx::query!(
-        "SELECT private_key, nonce, master_key_version FROM dkim_keys
+        "SELECT public_key, private_key, nonce, master_key_version FROM dkim_keys
          WHERE domain_id = $1 AND selector = $2",
         domain_id,
         selector
     )
-    .fetch_optional(db)
+    .fetch_optional(conn)
     .await?
     else {
         return Ok(None);
@@ -340,6 +369,9 @@ pub async fn private_key(
         )
         .into());
     }
-    let der = master.open(&row.private_key, &row.nonce, &bound(domain_id, selector))?;
-    Ok(Some(PrivateKey::from_pkcs8_der(&der)?))
+    let pkcs8 = master.open(&row.private_key, &row.nonce, &bound(domain_id, selector))?;
+    Ok(Some(Key {
+        public_key: row.public_key,
+        pkcs8,
+    }))
 }

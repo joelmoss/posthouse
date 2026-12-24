@@ -5,10 +5,13 @@ use super::mail::{label, mailbox, primary_address, workspace};
 use super::postfix::Postfix;
 use super::setup;
 use posthouse_server::audit::Actor;
-use posthouse_server::deliver::{self, Refused, Settle};
+use posthouse_server::deliver::{self, Edge, Refused, Settle};
+use posthouse_server::dkim::{KEY_BITS, MasterKey, Sealed, signing::SIGNING};
 use posthouse_server::jobs::{self, Kinds, Ran};
+use posthouse_server::rspamd::Rspamd;
 use posthouse_server::sending;
 use sqlx::PgPool;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -26,12 +29,18 @@ pub const MESSAGE: &str = "From: Joel <joel@example.com>\r\n\
     Hello\r\n\
     .. and goodbye\r\n";
 
+/// The key every sender's Domain signs with. Making one takes a while.
+static KEY: LazyLock<rsa::PrivateKey> =
+    LazyLock::new(|| rsa::PrivateKey::new(&mut getrandom::SysRng, KEY_BITS).unwrap());
+
 /// A Workspace with a Mailbox that joel@example.com delivers into, at a
-/// Sending-ready Domain, and the outbound Postfix's stand-in.
+/// Sending-ready Domain with a published key, and the outbound Postfix's
+/// stand-in. Nothing plays Rspamd unless a test does.
 pub struct Sender {
     pub db: PgPool,
     pub stand_ins: StandIns,
     pub postfix: Postfix,
+    pub rspamd: Rspamd,
     pub workspace: Uuid,
     pub mailbox: Uuid,
 }
@@ -47,9 +56,12 @@ impl Sender {
             db: db.clone(),
             stand_ins: StandIns::default(),
             postfix: Postfix::start().await,
+            // Nothing listens at port 1.
+            rspamd: Rspamd::at("127.0.0.1:1").unwrap(),
             workspace,
             mailbox,
         };
+        sender.publish_key(&KEY).await;
         sender.stage("sending_ready").await;
         sender
     }
@@ -105,8 +117,39 @@ impl Sender {
             Kinds::default(),
             &self.db,
             &self.stand_ins.storage(),
-            &self.postfix.outbound,
+            &self.edge(),
         )
+    }
+
+    pub fn edge(&self) -> Edge {
+        Edge {
+            outbound: self.postfix.outbound.clone(),
+            rspamd: self.rspamd.clone(),
+        }
+    }
+
+    /// Gives its Domain this key to sign with, as if it had been published,
+    /// in place of any it had.
+    pub async fn publish_key(&self, key: &rsa::PrivateKey) {
+        self.remove_key().await;
+        let domain = sqlx::query_scalar("SELECT id FROM domains WHERE workspace_id = $1")
+            .bind(self.workspace)
+            .fetch_one(&self.db)
+            .await
+            .unwrap();
+        let key = Sealed::new(&MasterKey::local(), domain, SIGNING, key).unwrap();
+        assert!(key.store(&mut setup(&self.db).await).await.unwrap());
+    }
+
+    pub async fn remove_key(&self) {
+        let mut conn = setup(&self.db).await;
+        // The removal of its record, which no test here runs, isn't queued.
+        for sql in [
+            "SET session_replication_role = replica",
+            "DELETE FROM dkim_keys",
+        ] {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
     }
 
     pub async fn state(&self, delivery: Uuid) -> String {
@@ -199,4 +242,19 @@ impl Sender {
     pub async fn sql(&self, sql: &'static str) {
         sqlx::raw_sql(sql).execute(&self.db).await.unwrap();
     }
+}
+
+/// The value of the message's one `DKIM-Signature` header, unfolded, and the
+/// message without it.
+pub fn take_out_signature(message: &str) -> (String, String) {
+    let (before, rest) = message
+        .split_once("DKIM-Signature:")
+        .expect("it has a signature");
+    let end = rest
+        .match_indices("\r\n")
+        .map(|(i, line_ending)| i + line_ending.len())
+        .find(|&end| !rest[end..].starts_with([' ', '\t']))
+        .unwrap();
+    let value = rest[..end].split_whitespace().collect();
+    (value, before.to_owned() + &rest[end..])
 }

@@ -49,7 +49,7 @@ Local stack is up:
   Postgres  postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev
   SMTP      127.0.0.1:2525  (takes mail for the Addresses bin/dev serve knows; bin/send-mail sends some)
   Sending   127.0.0.1:2526  (for the server alone; bin/dev arrived shows what was sent)
-  Rspamd    http://127.0.0.1:11334
+  Rspamd    http://127.0.0.1:11334  (and 127.0.0.1:11333, where the server has what it sends scored)
   S3        $s3_endpoint  (key posthouse, secret posthouse-local-only)
   DNS       127.0.0.1:5354  (a fake blocklist at dbl.posthouse.test, and test domains' records)
 INFO
@@ -202,6 +202,13 @@ UPDATE domains
 SET stage = 'sending_ready', stage_changed_at = now(), failures_in_a_row = 0,
     dropped_from = NULL, dropped_at = NULL
 WHERE name = 'smoke-sending.posthouse.test' AND stage <> 'unverified';
+-- Its keys to sign with, as a Check that verified it would have queued.
+INSERT INTO jobs (kind, payload, key)
+SELECT 'dkim-publish', jsonb_build_object('domain_id', d.id), 'dkim-publish:' || d.id
+FROM domains d
+WHERE d.name = 'smoke-sending.posthouse.test'
+  AND NOT EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id)
+ON CONFLICT (key) WHERE dead_at IS NULL DO NOTHING;
 -- Smoke's Verified Domain's Required addresses, as a Check that verified it would have made.
 SELECT create_required_addresses(id) FROM domains WHERE name = 'smoke.posthouse.test';
 COMMIT;
@@ -305,11 +312,49 @@ queue_id() { # Delivery's ID
   sed -n "s/.*handed over a Delivery delivery_id=$1 queue_id=\"\([0-9A-Za-z]*\)\".*/\1/p" "$tmp/server.log"
 }
 
+# The key a Domain signs with, as its DKIM record would have it. Waits up to 30
+# seconds for the server to make it.
+dkim_record() { # Domain
+  local key="" tries=0
+  until [ -n "$key" ] || [ $tries -ge 60 ]; do
+    key=$(sql "SELECT 'v=DKIM1; k=rsa; p=' || k.public_key FROM dkim_keys k JOIN domains d ON d.id = k.domain_id
+               WHERE d.name = '$1' AND k.selector = 'ph1'" || true)
+    [ -n "$key" ] || { tries=$((tries + 1)); sleep 0.5; }
+  done
+  echo "$key"
+}
+
+# Fails unless each message arrived with a signature that holds, by its From
+# Domain. The stand-in checks them, with a program that isn't the server's.
+expect_signed() { # Domain, record, what it shows, message files
+  local file verdict
+  for file in "${@:4}"; do
+    verdict=$("${compose[@]}" exec -T -e DKIM_NAME="ph1._domainkey.$1" -e DKIM_RECORD="$2" stand-in \
+      /stand-in/verify-dkim /dev/stdin <"$file") || fail "$3: the check of its signature broke"
+    [ "$verdict" = pass ] || fail "$3: $verdict"
+  done
+  pass "$3"
+}
+
+# A message that Postfix or Rspamd would change or refuse if it could, to one
+# recipient: 8-bit text, in its Subject too, a line and a header longer than
+# mail allows, a CR on its own, and the spam test Rspamd always refuses.
+hard_message() { # From Address, subject
+  local references
+  references=$(printf '<%040d@example.org> ' $(seq 2500))
+  printf '%s\n' "From: Zoë marker-name <$1>" "To: marker-to@example.org" "Subject: $2 café" \
+    "References: $references" "Message-ID: <marker-id.$(uuidgen)@example.org>" "MIME-Version: 1.0" \
+    "Date: $(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "Content-Type: text/plain; charset=utf-8" \
+    "Content-Transfer-Encoding: 8bit" "" "marker-body: naïve, 日本語  " ".a dot first" \
+    "$(printf 'long %.0s' $(seq 1000))" "a CR"$'\r'"on its own" \
+    'XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X' "" "the end"
+}
+
 # Sends a message file, from the server through the outbound Postfix to the
 # stand-in for another provider (docs/sending-mail.md). Needs smoke's server.
 smoke_sending() {
   local domain=smoke-sending.posthouse.test subject said reply sent refused
-  local from=marker-from@$domain run log queue_id tries=0
+  local from=marker-from@$domain run log queue_id tries=0 record scored
   # Each part of the message holds a marker of its own, which no log may.
   run=$(uuidgen)
   subject="marker-subject $run"
@@ -338,6 +383,8 @@ smoke_sending() {
   sent=$(delivery_id "$said")
 
   await_arrived "$subject" 3 || fail "The message file didn't arrive for its three recipients"
+  record=$(dkim_record "$domain")
+  expect_signed "$domain" "$record" "It is signed as its From Domain" "$tmp"/arrived-{1,2,3}
   [ "$(sed -n 's/^X-Original-To: //p' "$tmp"/arrived-* | sort | tr '\n' ' ')" \
     = "marker-bcc@example.net marker-cc@provider.test marker-to@example.org " ] \
     && pass "A message file reaches everyone in its To, Cc and Bcc" || fail "It went to the wrong recipients"
@@ -349,9 +396,24 @@ smoke_sending() {
   [ "$(grep -l 'using TLSv1' "$tmp"/arrived-* | wc -l | tr -d ' ')" = 3 ] \
     && pass "It went over TLS, which the other server offers" || fail "It went without TLS"
 
+  hard_message "$from" "marker-hard $run" > "$tmp/hard.eml"
+  said=$(operator send-file "$from" "$tmp/hard.eml") || fail "Couldn't send a hard message: $said"
+  scored=$(delivery_id "$said")
+  await_arrived "marker-hard $run" 1 || fail "The hard message didn't arrive"
+  expect_signed "$domain" "$record" "A signature holds over 8-bit text and lines of any length" "$tmp/arrived-1"
+  cmp -s <(sed '1,/^$/d' "$tmp/hard.eml" | tr '\r' ' ') <(sed '1,/^$/d' "$tmp/arrived-1") \
+    && pass "Its text arrives as it was sent, spam test and all" || fail "The hard message's text was changed"
+  until "${compose[@]}" logs --no-log-prefix rspamd > "$tmp/rspamd.log" 2>&1 \
+    && grep -q "qid: <$scored:1>, (default: .*GTUBE" "$tmp/rspamd.log"; do
+    [ $tries -lt 20 ] || fail "Rspamd's log doesn't have the message's score"
+    tries=$((tries + 1)); sleep 0.5
+  done
+  pass "Rspamd logs its score, by its Delivery's ID"
+
   # A recipient the other server refuses, saying the address back.
   sed -e 's/^To: .*/To: refused-marker@example.org/' -e '/^Cc: /d' -e '/^Bcc: /d' -e "s/ $run/ refused $run/" \
     -e 's/<marker-id/<marker-id-refused/' "$tmp/sent.eml" > "$tmp/refused.eml"
+  tries=0
   said=$(operator send-file "$from" "$tmp/refused.eml") || fail "Couldn't send a message to be refused: $said"
   refused=$(delivery_id "$said")
   until "${compose[@]}" logs --no-log-prefix outbound > "$tmp/outbound.log" 2>&1 \
@@ -373,7 +435,7 @@ smoke_sending() {
   "${compose[@]}" logs --no-log-prefix stand-in > "$tmp/stand-in.log" 2>&1
   grep -q 'NOQUEUE: reject: RCPT from .*: 550 5.1.1' "$tmp/stand-in.log" \
     || fail "The stand-in's log doesn't show the refused recipient"
-  for log in server outbound stand-in; do
+  for log in server outbound stand-in rspamd; do
     # Only a count: the lines hold what mustn't be shown.
     ! grep -qiE "marker|$run" "$tmp/$log.log" \
       || fail "The $log log holds an address, or part of a message, in $(grep -ciE "marker|$run" "$tmp/$log.log") lines"
