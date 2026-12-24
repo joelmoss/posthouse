@@ -506,6 +506,79 @@ async fn after_a_restore_actions_with_a_result_go_again_first_under_the_same_ids
     }
 }
 
+/// The Device last pulled before the restore, and its batch arrives after it. The second Action
+/// alone would leave the star the first one sets.
+#[tokio::test(start_paused = true)]
+async fn a_restore_between_a_pull_and_a_send_keeps_the_order_actions_were_taken_in() {
+    let d = Device::new().await;
+    d.server.fail_next(to("/changes"), offline());
+    let failures = d.recorder.failures();
+    d.set(Flag::Starred, true).await;
+    d.recorder.until(|| d.recorder.failures() > failures).await;
+    let first = d.server.acted(d.mailbox).remove(0);
+    let (arrived, release) = d.server.gate(to("/actions"));
+    let idles = d.recorder.idles();
+    d.set(Flag::Starred, false).await;
+    d.engine.sync_now();
+    arrived.await.unwrap();
+
+    d.server.restore();
+    d.server.edit(d.mailbox, |mailbox| {
+        mailbox.acted.clear();
+        mailbox.messages[0].flags.clear();
+        mailbox.messages[0].version = 2;
+        mailbox.summary.version = 2;
+    });
+    release.send(()).unwrap();
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+
+    let acted = d.server.acted(d.mailbox);
+    assert_eq!(acted.len(), 2);
+    assert_eq!(acted[0], first);
+    assert_eq!(d.on_server(), []);
+    assert_eq!(d.shown(), []);
+    assert!(d.outbox_is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_refused_with_no_restore_waits_rather_than_going_again_at_once() {
+    let d = Device::new().await;
+    d.server
+        .fail_next(to("/actions"), Ok(problem(410, "changes-expired", None)));
+    let (failures, idles) = (d.recorder.failures(), d.recorder.idles());
+
+    d.set(Flag::Starred, true).await;
+    d.recorder.until(|| d.recorder.failures() > failures).await;
+
+    assert_eq!(d.batches(), 1);
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+    let sent = d.server.requests_to("/actions");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].at - sent[0].at, Duration::from_secs(1));
+    assert_eq!(d.on_server(), [Flag::Starred]);
+}
+
+/// As in a store from an older engine.
+#[tokio::test(start_paused = true)]
+async fn a_device_that_knows_no_history_sends_nothing_until_it_hears_of_one() {
+    let mut d = Device::new().await;
+    d.engine.stop().await;
+    let path = d.dir.path().join("engine/store.sqlite");
+    let conn = rusqlite::Connection::open(path).unwrap();
+    assert_eq!(conn.execute("DELETE FROM last_me", []).unwrap(), 1);
+    drop(conn);
+    d.relaunch().await;
+    d.set(Flag::Starred, true).await;
+    d.server.fail_next(to("/v1/me"), offline());
+
+    d.recorder.failure_after(|| d.engine.start()).await;
+    assert_eq!(d.batches(), 0);
+    let idles = d.recorder.idles();
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+
+    assert_eq!(d.on_server(), [Flag::Starred]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_action_doesnt_cut_short_the_servers_retry_after() {
     let d = Device::new().await;

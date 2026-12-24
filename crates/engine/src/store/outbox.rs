@@ -257,7 +257,7 @@ impl Writes<'_> {
     pub fn record_results(
         &self,
         mailbox_id: Uuid,
-        history: Option<Uuid>,
+        history: Uuid,
         results: &[ActionResult],
     ) -> Result<bool> {
         let mut rejected = false;
@@ -383,33 +383,18 @@ impl Writes<'_> {
     }
 }
 
-/// What waits in one Mailbox's outbox.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Waiting {
-    /// When the oldest Action with no result was queued, in seconds since
-    /// 1970.
-    pub oldest_unsent: Option<i64>,
-    /// Whether any Action has a result whose version hasn't synced.
-    pub has_results: bool,
-}
-
 impl Store {
-    /// What waits in the Mailbox's outbox.
-    pub fn waiting(&self, mailbox_id: Uuid) -> Result<Waiting> {
+    /// When the oldest of the Mailbox's Actions with no result was queued, in
+    /// seconds since 1970.
+    pub fn oldest_unsent(&self, mailbox_id: Uuid) -> Result<Option<i64>> {
         self.readers.read(|conn| {
-            let waiting = conn
+            let oldest = conn
                 .prepare_cached(
-                    "SELECT min(queued_at) FILTER (WHERE result_version IS NULL),
-                       count(result_version) > 0
-                     FROM outbox WHERE mailbox_id = ?1",
+                    "SELECT min(queued_at) FROM outbox
+                     WHERE mailbox_id = ?1 AND result_version IS NULL",
                 )?
-                .query_row([mailbox_id], |row| {
-                    Ok(Waiting {
-                        oldest_unsent: row.get(0)?,
-                        has_results: row.get(1)?,
-                    })
-                })?;
-            Ok(waiting)
+                .query_row([mailbox_id], |row| row.get(0))?;
+            Ok(oldest)
         })
     }
 

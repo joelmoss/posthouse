@@ -372,14 +372,18 @@ public final class Session {
         state = .needsUpdate
     }
 
-    /// How many changes haven't reached the server, which signing out would lose.
-    public var unsentActions: Int {
+    /// How many changes haven't reached the server, which signing out would lose, or nil if the
+    /// store couldn't say.
+    public var unsentActions: Int? {
         guard let engine else { return 0 }
         do {
             return Int(try engine.unsentActions())
+        } catch EngineError.SignedOut {
+            // The store has gone, so there is nothing left to lose.
+            return 0
         } catch {
             report(.error, "couldn't count the changes waiting: \(error)")
-            return 0
+            return nil
         }
     }
 

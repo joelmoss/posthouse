@@ -191,10 +191,11 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
 - **A Resync** keeps the outbox.
 - **After a restore,** the results from another History are forgotten in the write
   that records the new one, whether `/v1/me` or a first sync brought it, and
-  those Actions go again under the same IDs. A Mailbox with a result still to sync
-  pulls before it sends, so a restore it hasn't heard of is found before any later
-  Action goes. If the server is restored between that pull and the send, a later
-  Action can still go first.
+  those Actions go again under the same IDs, in the order they were taken. Each
+  batch names the History in `last_me`, and the server refuses one that names
+  another, with `410 changes-expired`. So no later Action goes ahead of them: the
+  refusal brings a Resync, which records the new History, and the outbox is sent
+  again. A store with no `last_me` sends nothing until `/v1/me` has filled it in.
 - **Given up.** An Action the server rejects, one that has waited over 90 days, and
   one for a Mailbox the User can't open any more move to `dropped_actions`, and
   their effect goes. The observer hears `actions_dropped`. The app says which and

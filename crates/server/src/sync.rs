@@ -429,9 +429,7 @@ pub async fn changes(
     if let Some(history) = query.history
         && history != history::current(&mut tx, &state.db).await?
     {
-        return Err(Problem::changes_expired(
-            "The server was restored from a backup since the Device synced; resync it.".into(),
-        ));
+        return Err(Problem::restored());
     }
     // Checked on every page: deletion markers cleaned out while the Device
     // pages through would be missed.

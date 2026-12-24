@@ -976,7 +976,10 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
             let Some(mailbox) = mailbox.and_then(|id| state.mailboxes.get_mut(&id)) else {
                 return problem(404, "not-found", None);
             };
-            let Actions { actions } = serde_json::from_slice(body).unwrap();
+            let Actions { history, actions } = serde_json::from_slice(body).unwrap();
+            if history != state.history {
+                return problem(410, "changes-expired", None);
+            }
             assert!(actions.len() <= 100, "too many Actions in one batch");
             assert!(body.len() <= 64 * 1024, "too large a batch");
             let reject = &mut state.reject;

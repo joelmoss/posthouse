@@ -151,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     private func askToSignOut() async {
-        var warnedOf = 0
+        var warnedOf: Int?
         repeat {
             guard let window = mainWindow?.window, session.canSignOut else { return }
             await session.actions.finish()
@@ -160,7 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard SignOutAlert.agreed(answer) else { return }
             // One made while the question was up, as when a body became Read, is asked about too.
             await session.actions.finish()
-        } while session.unsentActions > warnedOf
+        } while SignOutAlert.mustAskAgain(warnedOf: warnedOf, now: session.unsentActions)
         await confirmSignOut()
     }
 

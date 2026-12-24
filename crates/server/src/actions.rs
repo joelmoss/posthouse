@@ -5,6 +5,10 @@
 //! Actions apply in one order whichever Devices send them. Its result is
 //! written in the same transaction. One sent again finds that result, and is
 //! never applied twice, however its first answer was lost.
+//!
+//! A batch names the history the Device believes the server is in. After a
+//! restore that is another one, and nothing in the batch is applied: Actions
+//! taken before these may have been lost, and must be sent again first.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -18,6 +22,7 @@ use uuid::Uuid;
 
 use crate::audit::Actor;
 use crate::auth::guard::SignedIn;
+use crate::history;
 use crate::mailbox::HeldMailbox;
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
@@ -33,10 +38,15 @@ pub async fn apply_all(
     State(state): State<AppState>,
     signed_in: SignedIn,
     Path(mailbox_id): Path<String>,
-    ApiJson(Actions { actions }): ApiJson<Actions>,
+    ApiJson(Actions { history, actions }): ApiJson<Actions>,
 ) -> Result<Json<ActionResults>, Problem> {
     let mut conn = state.db.acquire().await?;
     let mailbox = sync::open(&mut conn, &signed_in, &mailbox_id).await?;
+    // Here as well as with each Action: this begins the history of a database just restored, which
+    // must not happen while a Mailbox is held.
+    if history != history::current(&mut conn, &state.db).await? {
+        return Err(Problem::restored());
+    }
     drop(conn);
     if actions.len() > MAX_ACTIONS {
         return Err(Problem::bad_request());
@@ -44,7 +54,7 @@ pub async fn apply_all(
     let actor = Actor::device(signed_in.user_id, signed_in.device_id);
     let mut results = Vec::with_capacity(actions.len());
     for action in &actions {
-        results.push(apply(&state.db, mailbox.id, &actor, action).await?);
+        results.push(apply(&state.db, mailbox.id, history, &actor, action).await?);
     }
     Ok(Json(ActionResults { results }))
 }
@@ -52,12 +62,17 @@ pub async fn apply_all(
 async fn apply(
     db: &PgPool,
     mailbox_id: Uuid,
+    history: Uuid,
     actor: &Actor,
     action: &Action,
 ) -> Result<ActionResult, Problem> {
     let mut held = HeldMailbox::begin(db, mailbox_id, actor)
         .await?
         .ok_or_else(Problem::not_found)?;
+    // The database may have been restored since the batch began.
+    if history::find(&mut held).await? != Some(history) {
+        return Err(Problem::restored());
+    }
     let id = action.id;
     let seen = sqlx::query_scalar!(
         r#"SELECT result AS "result: Jsonb<ActionResult>" FROM action_results

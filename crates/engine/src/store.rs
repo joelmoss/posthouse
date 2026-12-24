@@ -24,7 +24,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use uuid::Uuid;
 
 pub use bodies::BodySource;
-pub use outbox::{DropReason, DroppedAction, Waiting};
+pub use outbox::{DropReason, DroppedAction};
 pub use writes::Writes;
 
 /// The migrations, in order. A store's `user_version` is how many of them it

@@ -225,8 +225,23 @@ private func showRows(of messages: [Message], in engine: FakeEngine) {
     #expect(
         SignOutAlert.make(unsent: 1).messageText == "A change you made hasn’t reached the server")
 
+    let unknown = SignOutAlert.make(unsent: nil)
+    #expect(unknown.messageText == "Changes you made may not have reached the server")
+    #expect(unknown.informativeText.rangeOfCharacter(from: .decimalDigits) == nil)
+    #expect(unknown.buttons.map(\.title) == ["Cancel", "Sign Out Anyway"])
+    #expect(unknown.buttons.map(\.keyEquivalent) == ["\r", ""])
+
     let plain = SignOutAlert.make(unsent: 0)
     #expect(plain.buttons.map(\.title) == ["Sign Out", "Cancel"])
     let plainAnswers = plain.buttons.map { NSApplication.ModalResponse(rawValue: $0.tag) }
     #expect(plainAnswers.map(SignOutAlert.agreed) == [true, false])
+}
+
+@MainActor
+@Test func signingOutAsksAgainOnlyWhenThereIsMoreToLose() {
+    #expect(!SignOutAlert.mustAskAgain(warnedOf: 2, now: 2))
+    #expect(SignOutAlert.mustAskAgain(warnedOf: 0, now: 1))
+    #expect(SignOutAlert.mustAskAgain(warnedOf: 0, now: nil))
+    #expect(!SignOutAlert.mustAskAgain(warnedOf: nil, now: 3))
+    #expect(!SignOutAlert.mustAskAgain(warnedOf: nil, now: nil))
 }

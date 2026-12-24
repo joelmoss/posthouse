@@ -29,7 +29,9 @@ pub async fn current(conn: &mut PgConnection, db: &PgPool) -> sqlx::Result<Uuid>
     }
 }
 
-async fn find(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
+/// The history the database is in, or `None` if it has just been restored and
+/// has yet to begin one.
+pub(crate) async fn find(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar!(
         "SELECT h.id FROM histories h JOIN database_timeline() t
          ON h.system_identifier = t.system_identifier AND h.timeline = t.timeline"

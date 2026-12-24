@@ -13,11 +13,23 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// Sends a batch, naming the history the server is in.
 async fn act(app: &Router, token: &str, mailbox: Uuid, actions: &[Value]) -> Response {
+    let history = &get_signed_in(app, "/v1/me", token).await.body["history"];
+    act_in(
+        app,
+        token,
+        mailbox,
+        json!({ "history": history, "actions": actions }),
+    )
+    .await
+}
+
+async fn act_in(app: &Router, token: &str, mailbox: Uuid, batch: Value) -> Response {
     let request = request("POST", &format!("/v1/mailboxes/{mailbox}/actions"))
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
-        .body(Body::from(json!({ "actions": actions }).to_string()))
+        .body(Body::from(batch.to_string()))
         .unwrap();
     send(app, request).await
 }
@@ -46,6 +58,20 @@ async fn synced(app: &Router, token: &str, mailbox: Uuid, message: Uuid) -> (Val
         message["flags"].clone(),
         message["version"].as_i64().unwrap(),
     )
+}
+
+/// Waits until this many requests are waiting for a lock.
+async fn until_blocked(db: &PgPool, requests: i64) {
+    let waiting = "SELECT count(*) FROM pg_stat_activity
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while sqlx::query_scalar::<_, i64>(waiting)
+        .fetch_one(db)
+        .await
+        .unwrap()
+        < requests
+    {
+        tokio::task::yield_now().await;
+    }
 }
 
 async fn one_message(db: &PgPool, mailbox: Uuid) -> Uuid {
@@ -120,16 +146,7 @@ async fn the_same_batch_sent_twice_at_once_applies_once(db: PgPool) {
         )
     };
     let release = async {
-        let waiting = "SELECT count(*) FROM pg_stat_activity
-                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
-        while sqlx::query_scalar::<_, i64>(waiting)
-            .fetch_one(&db)
-            .await
-            .unwrap()
-            < 2
-        {
-            tokio::task::yield_now().await;
-        }
+        until_blocked(&db, 2).await;
         drop(held);
     };
 
@@ -260,6 +277,56 @@ async fn a_batch_the_spec_doesnt_allow_is_a_bad_request_and_changes_nothing(db: 
         assert_eq!(response.status, StatusCode::BAD_REQUEST);
         assert_eq!(response.problem(), "bad-request");
     }
+    assert_eq!(version(&db, mailbox).await, 1);
+}
+
+/// Actions taken before these may have been lost, so none goes ahead of them.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_batch_from_before_a_restore_is_refused_whole_and_leaves_nothing(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+    let before = history(&db).await;
+    let actions = [
+        change_flags(&[message], &["starred"], &[]),
+        change_flags(&[message], &["read"], &[]),
+    ];
+    let batch = |history: Uuid| json!({ "history": history, "actions": actions });
+
+    restore(&db).await;
+    let refused = act_in(&app, &token, mailbox, batch(before)).await;
+
+    assert_eq!(refused.status, StatusCode::GONE);
+    assert_eq!(refused.problem(), "changes-expired");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM action_results")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+    assert_eq!(synced(&app, &token, mailbox, message).await, (json!([]), 1));
+    // Under the same IDs, once the Device names the new history.
+    let taken = act_in(&app, &token, mailbox, batch(history(&db).await)).await;
+    assert_eq!(taken.body["results"][1]["status"], "applied");
+    // One that names none is no batch at all.
+    let unnamed = act_in(&app, &token, mailbox, json!({ "actions": actions })).await;
+    assert_eq!(unnamed.problem(), "bad-request");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_restore_while_a_batch_waits_for_the_mailbox_refuses_it_too(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+    let star = [change_flags(&[message], &["starred"], &[])];
+    let held = begin(&db, mailbox).await;
+
+    let (refused, ()) = tokio::join!(act(&app, &token, mailbox, &star), async {
+        until_blocked(&db, 1).await;
+        restore(&db).await;
+        drop(held);
+    });
+
+    assert_eq!(refused.problem(), "changes-expired");
     assert_eq!(version(&db, mailbox).await, 1);
 }
 

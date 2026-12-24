@@ -104,6 +104,13 @@ impl Problem {
         }
     }
 
+    /// The Device names another history than the server's.
+    pub fn restored() -> Self {
+        Self::changes_expired(
+            "The server was restored from a backup since the Device synced; resync it.".into(),
+        )
+    }
+
     pub const fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not-found", "Not found")
     }

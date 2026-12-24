@@ -93,15 +93,27 @@ const LONGEST_WAIT: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 /// Sends the Mailbox's outbox, then brings the store up to date, which is
 /// when the Actions applied leave the outbox.
 pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
-    let waiting = read(&cx.store, move |s| s.waiting(mailbox_id)).await?;
-    // A restore may have undone an Action that has a result. This finds out, so that it is sent
-    // again before the Actions taken after it.
-    let mut pulled = waiting.has_results;
-    if pulled {
-        pull(cx, mailbox_id).await?;
-    }
+    let mut pulled = false;
     loop {
-        let sent = match send(cx, mailbox_id).await {
+        // An older engine's store may not name one yet. Its Actions wait until `/v1/me` does.
+        let history = last_history(cx).await?;
+        let sent = match history {
+            Some(history) => send(cx, mailbox_id, history).await,
+            None => Ok(false),
+        };
+        let sent = match sent {
+            // The server was restored, and took none of the batch. The Resync this brings forgets
+            // the results from before, so those Actions go again too, in the order they were taken.
+            Err(Failure::ChangesExpired) => {
+                tracing::warn!(%mailbox_id, "the server was restored; Actions wait for a resync");
+                pull(cx, mailbox_id).await?;
+                pulled = true;
+                if last_history(cx).await? == history {
+                    // It was no news after all, and the batch would only be refused again.
+                    return Err(Failure::ChangesExpired);
+                }
+                continue;
+            }
             // The server can't take this batch. That mustn't stop mail arriving.
             Err(failure @ (Failure::Bug(_) | Failure::Busy { status: 500, .. })) => {
                 pull(cx, mailbox_id).await?;
@@ -120,18 +132,19 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
     }
 }
 
+/// The history the server was in when the store last heard.
+async fn last_history(cx: &Context) -> Result<Option<Uuid>, Failure> {
+    let last_me = read(&cx.store, |s| s.last_me()).await?;
+    Ok(last_me.map(|last| last.history))
+}
+
 /// Sends what the Mailbox's outbox holds, a batch at a time, each once the
-/// one before has its results. Returns whether anything was sent.
-async fn send(cx: &Context, mailbox_id: Uuid) -> Result<bool, Failure> {
+/// one before has its results. The server takes them only while it is in
+/// `history`. Returns whether anything was sent.
+async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Failure> {
     let too_old = unix_seconds((cx.clock)() - LONGEST_WAIT);
-    let (waiting, last_me) = read(&cx.store, move |s| {
-        Ok((s.waiting(mailbox_id)?, s.last_me()?))
-    })
-    .await?;
-    // The history the results belong to, as far as the store knows. If the server was restored
-    // before it answered, they are forgotten once the store hears of that.
-    let history = last_me.map(|last| last.history);
-    if waiting.oldest_unsent.is_some_and(|queued| queued < too_old) {
+    let oldest = read(&cx.store, move |s| s.oldest_unsent(mailbox_id)).await?;
+    if oldest.is_some_and(|queued| queued < too_old) {
         tracing::warn!(%mailbox_id, "Actions waited over 90 days; dropped");
         cx.write(move |w| w.drop_old_actions(mailbox_id, too_old))
             .await?;
@@ -145,7 +158,7 @@ async fn send(cx: &Context, mailbox_id: Uuid) -> Result<bool, Failure> {
             return Ok(sent);
         }
         let ids: Vec<Uuid> = batch.iter().map(|action| action.id).collect();
-        let results = cx.session.act(mailbox_id, batch).await?.results;
+        let results = cx.session.act(mailbox_id, history, batch).await?.results;
         if !results.iter().map(|result| &result.id).eq(&ids) {
             return Err(Failure::Bug("results for other Actions than sent".into()));
         }
