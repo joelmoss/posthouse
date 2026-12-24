@@ -836,7 +836,7 @@ Outlook blocks us, we want to know early.
    - **Versioning on the mail bucket,** before that clean-up job is deployed.
      A deleted object is then hidden, and removed for good 15 days after its
      deletion. It undoes a deletion made by a bug or by mistake, and lets a
-     restored database find messages deleted since its backup. It doesn't
+     database restored to an earlier point find the messages it names. It doesn't
      guard against a stolen key, which could erase the hidden versions too. A
      test deletes an object and brings it back. [Deleted mail](deleted-mail.md)
      says how long it lasts, backups included, and how it comes back.

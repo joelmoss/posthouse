@@ -747,7 +747,8 @@ the network. The design keeps both away from users' data.
 - **Data handling:**
   - users can export a Mailbox as mbox, and delete their User or a Workspace;
   - deleted mail is hidden in object storage for 15 days before it goes, and
-    what the database held about it stays in backups for up to about 32 days
+    what the database held about it stays in backups for up to about 32 days. A
+    sent message's Delivery, with its recipients, stays as long as its Mailbox
     ([deleted mail](deleted-mail.md));
   - logs, metrics and error reports never contain message content;
   - an audit trail records every change to a Workspace's people and setup,
