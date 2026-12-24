@@ -97,10 +97,24 @@
       failed_when: verify_without.rc != 0 or verify_without.stdout != '250'
 
     - name: Try Debian's own service for it, which wouldn't filter its log
-      ansible.builtin.command: systemctl start postfix@outbound.service  # noqa: command-instead-of-module
+      ansible.builtin.systemd_service:
+        name: postfix@outbound.service
+        state: started
       register: verify_debian_service
-      changed_when: false
-      failed_when: "'masked' not in verify_debian_service.stderr"
+      failed_when: "'masked' not in verify_debian_service.msg | default('')"
+
+    # Debian's script asks for that service, leaves a file behind, and fails.
+    - name: Try to start it by hand, and then start its service
+      ansible.builtin.shell: |
+        set -e
+        systemctl stop {{ verify_unit }}
+        if env -u INVOCATION_ID postfix -c {{ verify_config }} start; then exit 2; fi
+        test -e /var/spool/postfix-outbound/debian-systemd-start
+        systemctl start {{ verify_unit }}
+        systemctl is-active {{ verify_unit }}
+        test "$(systemctl show --property=NRestarts --value {{ verify_unit }})" = 0
+        systemctl reset-failed {{ verify_unit }}
+      changed_when: true
 
     # A message to the stand-in.
     - name: Install the stand-in for another provider
@@ -186,7 +200,7 @@
     - name: Try to reach the journal from inside its service, past the filter
       ansible.builtin.shell: |
         set -eo pipefail
-        nsenter --mount --target "$({{ verify_pids }} {{ verify_unit }})" logger past-the-filte''r || true
+        nsenter --mount --target "$({{ verify_pids }} {{ verify_unit }})" sh -c "logger past-the-filte''r || true"
         logger outside-the-filte''r
         journalctl --sync
         journalctl --no-pager -o cat -t root | grep -E '^(past|outside)-the-filter$'
@@ -211,10 +225,13 @@
       register: verify_waiting
       changed_when: true
 
-    - name: Restart it
-      ansible.builtin.systemd_service:
-        name: "{{ verify_unit }}"
-        state: restarted
+    # A reload fails unless Postfix is up, so a start mustn't end before it is.
+    - name: Restart it, and reload it at once
+      ansible.builtin.shell: |
+        set -e
+        systemctl restart {{ verify_unit }}
+        systemctl reload {{ verify_unit }}
+      changed_when: true
 
     - name: The message is still in its queue, and not in the inbound one's
       ansible.builtin.shell: |
@@ -246,22 +263,24 @@
         cp /usr/local/sbin/posthouse-postfix-log-filter /var/tmp/log-filter
         printf '#!/bin/sh\nexit 1\n' >/usr/local/sbin/posthouse-postfix-log-filter
         systemctl reset-failed {{ verify_unit }}
-        systemctl restart {{ verify_unit }}
+        ! systemctl restart {{ verify_unit }}
       changed_when: true
 
     - name: Wait for it to stay stopped
-      ansible.builtin.command: systemctl is-failed {{ verify_unit }}  # noqa: command-instead-of-module
+      ansible.builtin.systemd_service:
+        name: "{{ verify_unit }}"
       register: verify_failed
-      changed_when: false
       retries: 60
       delay: 1
-      until: verify_failed.rc == 0
+      until: verify_failed.status.ActiveState == 'failed'
 
     - name: Nothing of it runs, and the inbound one does
       ansible.builtin.shell: |
         set -o pipefail
+        master=$(tr -d ' ' </var/spool/postfix-outbound/pid/master.pid)
+        test -n "$master" &&
         ! ss -Hltn 'sport = :2526' | grep . &&
-        ! pgrep -F /var/spool/postfix-outbound/pid/master.pid &&
+        ! kill -0 "$master" &&
         systemctl is-active postfix.service
       args:
         executable: /bin/bash
@@ -281,18 +300,24 @@
         timeout: 30
 
     # What a security update does: new files, and Debian's restart of the
-    # inbound one alone.
+    # inbound one alone, which the container's image otherwise forbids.
     - name: Install Postfix's package again
       ansible.builtin.shell: |
         set -eo pipefail
-        before=$(cat /var/spool/postfix-outbound/pid/master.pid)
+        mv /usr/sbin/policy-rc.d /var/tmp/
+        trap 'mv /var/tmp/policy-rc.d /usr/sbin/' EXIT
+        before=$(tr -d ' ' </var/spool/postfix-outbound/pid/master.pid)
         apt-get install --reinstall --yes postfix >/dev/null
         timeout 30 sh -c 'until python3 -c "import smtplib; smtplib.SMTP(\"127.0.0.1\", 2526)" 2>/dev/null; do sleep 0.2; done'
-        after=$(cat /var/spool/postfix-outbound/pid/master.pid)
+        after=$(tr -d ' ' </var/spool/postfix-outbound/pid/master.pid)
+        inbound=$(tr -d ' ' </var/spool/postfix/pid/master.pid)
         test "$before" != "$after"
         for unit in postfix.service {{ verify_unit }}; do systemctl is-active "$unit"; done
         # Neither master still runs a file that has been replaced.
-        ! readlink /proc/$after/exe /proc/$(cat /var/spool/postfix/pid/master.pid)/exe | grep deleted
+        for master in "$after" "$inbound"; do
+          build=$(readlink "/proc/$master/exe")
+          test "$build" = /usr/lib/postfix/sbin/master
+        done
       args:
         executable: /bin/bash
       changed_when: true
