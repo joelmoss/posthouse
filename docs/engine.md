@@ -927,8 +927,10 @@ reading:
   on, unless this run moved a store aside. With no store in it, it is only what a
   delete left, even if a `-wal` is left, and each launch tries to clear it.
 - **Actions.** `actions` is a `MailActions`, which every change goes through. It
-  makes them one at a time, in order, offers each to undo, and has VoiceOver say
-  what it did. Before quitting, wait for its `finish()`. `droppedActions` are the
+  makes them one at a time, in order, offers each one the person asked for to
+  undo, and has VoiceOver say what it did. A Message that became Read by itself
+  has nothing to undo. It takes none while signing out. Before quitting, stop the
+  engine, then wait for its `finish()`. `droppedActions` are the
   changes given up, which `DroppedActionsView` explains.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.

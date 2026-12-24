@@ -3,8 +3,8 @@ import PosthouseShared
 
 /// One Thread in the list: its people, Message count and date on the first
 /// line, then the subject, with a star if any Message is Starred, then the
-/// snippet in grey. An unread Thread is bold, with a blue dot. Laid out by hand, since every row is the same
-/// height.
+/// snippet in grey. An unread Thread is bold, with a blue dot. Laid out by
+/// hand, since every row is the same height.
 @MainActor
 final class ThreadRowView: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("ThreadRow")
