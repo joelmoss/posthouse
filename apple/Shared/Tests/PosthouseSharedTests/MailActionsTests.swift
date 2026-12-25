@@ -178,6 +178,9 @@ private struct Archivable {
     #expect(mail.undo.redoActionName == "Archive")
 
     mail.undo.redo()
+    // On its way out again, though the store has yet to hear.
+    #expect(thread.labels == before)
+    #expect(!thread.canArchive)
     await mail.session.actions.finish()
     #expect(thread.labels == archived)
     #expect(mail.said.lines == ["Archived", "Moved back to Inbox", "Archived"])

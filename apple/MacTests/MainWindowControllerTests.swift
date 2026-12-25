@@ -490,21 +490,20 @@ private final class ArchivingWindow {
 
 @MainActor
 @Test func archivingAThreadTheReaderDoesntShowOpensNothing() async throws {
-    let window = try ArchivingWindow()
-    defer { window.controller.close() }
-    let pane = window.controller.readerController
-    window.select(0)
-    window.table.keyDown(with: try key("e", code: 14))
-    #expect(pane.reader.shown == nil)
-    try await window.settle()
+    for another in [false, true] {
+        let window = try ArchivingWindow()
+        defer { window.controller.close() }
+        window.select(0)
+        if another { window.controller.listController.openSelected() }
+        window.select(1)
 
-    window.controller.listController.openSelected()
-    window.select(1)
-    window.table.keyDown(with: try key("e", code: 14))
+        window.table.keyDown(with: try key("e", code: 14))
 
-    #expect(pane.reader.shown?.threadID == window.threads[1])
-    #expect(window.list.selectedThreadID == window.threads[1])
-    try await window.settle()
+        let shown = window.controller.readerController.reader.shown?.threadID
+        #expect(shown == (another ? window.threads[0] : nil))
+        #expect(window.list.selectedThreadID == window.threads[2])
+        try await window.settle()
+    }
 }
 
 @MainActor

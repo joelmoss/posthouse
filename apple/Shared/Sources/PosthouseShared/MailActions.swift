@@ -125,7 +125,7 @@ public final class MailActions {
                 mailboxID: mailboxID,
                 what: .labels(
                     [LabelChange(messageIds: inInbox, add: [archive], remove: [inbox])],
-                    archives: true))
+                    threadID: threadID, archives: true))
             let changed = try await actions.make(change, engine: engine, quietly: false)
             if let undo, !changed.isEmpty {
                 actions.offer(toUndo: changed, called: "Archive", in: undo)
@@ -155,8 +155,8 @@ public final class MailActions {
     private struct Change {
         enum What {
             case flag(MarkedFlag, set: Bool, messageIDs: [Uuid])
-            /// Archiving, or putting back what it changed.
-            case labels([LabelChange], archives: Bool)
+            /// Archiving the Thread, or putting back what that changed.
+            case labels([LabelChange], threadID: Uuid, archives: Bool)
         }
         var mailboxID: Uuid
         var what: What
@@ -164,15 +164,21 @@ public final class MailActions {
         var isEmpty: Bool {
             switch what {
             case .flag(_, _, let messageIDs): messageIDs.isEmpty
-            case .labels(let changes, _): changes.isEmpty
+            case .labels(let changes, _, _): changes.isEmpty
             }
+        }
+
+        /// The Thread it archives, if it does.
+        var archiving: Uuid? {
+            if case .labels(_, let threadID, archives: true) = what { return threadID }
+            return nil
         }
 
         /// What VoiceOver says once it has been made.
         var outcome: String {
             switch what {
             case .flag(let flag, let set, _): flag.outcome(set: set)
-            case .labels(_, let archives): archives ? "Archived" : "Moved back to Inbox"
+            case .labels(_, _, let archives): archives ? "Archived" : "Moved back to Inbox"
             }
         }
 
@@ -181,11 +187,11 @@ public final class MailActions {
             switch what {
             case .flag(let flag, let set, let messageIDs):
                 opposite.what = .flag(flag, set: !set, messageIDs: messageIDs)
-            case .labels(let changes, let archives):
+            case .labels(let changes, let threadID, let archives):
                 opposite.what = .labels(
                     changes.map {
                         LabelChange(messageIds: $0.messageIds, add: $0.remove, remove: $0.add)
-                    }, archives: !archives)
+                    }, threadID: threadID, archives: !archives)
             }
             return opposite
         }
@@ -238,10 +244,10 @@ public final class MailActions {
             let changedIDs = try await engine.setFlag(
                 mailboxId: change.mailboxID, messageIds: messageIDs, flag: flag.flag, set: set)
             changed.what = .flag(flag, set: set, messageIDs: changedIDs)
-        case .labels(let changes, let archives):
+        case .labels(let changes, let threadID, let archives):
             let done = try await engine.changeLabels(
                 mailboxId: change.mailboxID, changes: changes)
-            changed.what = .labels(done, archives: archives)
+            changed.what = .labels(done, threadID: threadID, archives: archives)
         }
         if !changed.isEmpty { announce(change.outcome, quietly) }
         return changed
@@ -254,7 +260,7 @@ public final class MailActions {
             let opposite = change.opposite
             // At once, while the undo is under way, so that it is kept as the redo.
             if let undo { actions.offer(toUndo: opposite, called: name, in: undo) }
-            actions.enqueue(byPerson: true) { actions, engine in
+            actions.enqueue(byPerson: true, archiving: opposite.archiving) { actions, engine in
                 _ = try await actions.make(opposite, engine: engine, quietly: false)
             }
         }
