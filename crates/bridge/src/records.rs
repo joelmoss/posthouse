@@ -14,6 +14,7 @@ use posthouse_engine::auth as engine_auth;
 use posthouse_engine::bodies as engine_bodies;
 use posthouse_engine::engine as eng;
 use posthouse_engine::log as engine_log;
+use posthouse_engine::lost_changes as engine_lost;
 use posthouse_engine::store as engine_store;
 use posthouse_protocol as protocol;
 use uuid::Uuid;
@@ -649,9 +650,9 @@ impl From<eng::SyncStatus> for SyncStatus {
 pub enum SignedOutReason {
     /// `sign_out()` was called.
     SignedOut,
-    /// The server revoked the Device, or its refresh token expired. `lost` is
-    /// how many unsent Actions went with the store, or `None` if some may
-    /// have: they couldn't be counted.
+    /// The server revoked the Device, or its refresh token expired. `lost` is how many unsent
+    /// Actions went with the store, or `None` if some may have: they couldn't be counted. It is in
+    /// `lost_changes` too, unless it is 0.
     DeviceRevoked { lost: Option<u32> },
     /// The server was restored from a backup and no longer knows the tokens,
     /// or they are for someone other than the store's User. The store is
@@ -666,6 +667,19 @@ impl From<eng::SignedOutReason> for SignedOutReason {
             eng::SignedOutReason::DeviceRevoked { lost } => SignedOutReason::DeviceRevoked { lost },
             eng::SignedOutReason::SignInAgain => SignedOutReason::SignInAgain,
         }
+    }
+}
+
+/// How many unsent Actions went with a store that was deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LostChanges {
+    /// `None` if they couldn't be counted, so some may have been lost.
+    pub count: Option<u32>,
+}
+
+impl From<engine_lost::LostChanges> for LostChanges {
+    fn from(lost: engine_lost::LostChanges) -> LostChanges {
+        LostChanges { count: lost.count }
     }
 }
 

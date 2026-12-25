@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::transport::{LiveAnswer, LiveSocket, Method, Request, Response, Streamed, Transport};
-use crate::engine::{LONGEST_RETRY, SignedOutReason, TokenStore};
+use crate::engine::{Ending, LONGEST_RETRY, TokenStore};
 
 /// How long before its access token expires a pair is refreshed.
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
@@ -98,10 +98,10 @@ pub(crate) enum Failure {
 
 impl Failure {
     /// Why this ends the sign-in, if it does.
-    pub(crate) fn signs_out(&self) -> Option<SignedOutReason> {
+    pub(crate) fn signs_out(&self) -> Option<Ending> {
         match self {
-            Failure::Revoked => Some(SignedOutReason::DeviceRevoked { lost: None }),
-            Failure::SignInAgain => Some(SignedOutReason::SignInAgain),
+            Failure::Revoked => Some(Ending::Revoked),
+            Failure::SignInAgain => Some(Ending::SignInAgain),
             _ => None,
         }
     }

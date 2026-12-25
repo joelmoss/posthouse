@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
+use crate::lost_changes::{self, LostChanges};
 use crate::store::{self, LastMe, Store, View};
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
@@ -98,13 +99,24 @@ pub enum SyncStatus {
 pub enum SignedOutReason {
     /// `sign_out()` was called.
     SignedOut,
-    /// The server revoked the Device, or its refresh token expired. `lost` is
-    /// how many unsent Actions went with the store, or `None` if some may
-    /// have: they couldn't be counted.
+    /// The server revoked the Device, or its refresh token expired. `lost` is how many unsent
+    /// Actions went with the store, or `None` if some may have: they couldn't be counted. It is in
+    /// `lost_changes` too, unless it is 0.
     DeviceRevoked { lost: Option<u32> },
     /// The server was restored from a backup and no longer knows the tokens,
     /// or they are for someone other than the store's User. The store is
     /// kept, since it may hold what the server doesn't.
+    SignInAgain,
+}
+
+/// Why a sign-in ends, before anything has been counted or deleted for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// `SignedOutReason::SignedOut`.
+    SignedOut,
+    /// `SignedOutReason::DeviceRevoked`.
+    Revoked,
+    /// `SignedOutReason::SignInAgain`.
     SignInAgain,
 }
 
@@ -351,9 +363,13 @@ impl Engine {
 
     /// Stops the sync loop between pages, and closes the live connection,
     /// and returns once both have. The run stays registered until it exits,
-    /// so a second `stop()` waits too.
+    /// so a second `stop()` waits too. So does one while the data directory
+    /// is being deleted, or an app that is quitting would cut that short.
     pub async fn stop(&self) {
         self.core.stop().await;
+        let core = Arc::clone(&self.core);
+        let finishing = move || drop(lock(&core.finishing));
+        let _ = self.core.handle.spawn_blocking(finishing).await;
     }
 
     /// Syncs every Mailbox now, cutting short any wait, including one the
@@ -413,7 +429,7 @@ impl Engine {
             let core = Arc::clone(core);
             return self
                 .core
-                .on_runtime(async move { core.finish_sign_out(SignedOutReason::SignedOut) })
+                .on_runtime(async move { core.finish_sign_out(Ending::SignedOut) })
                 .await;
         }
         if core.signing_out.swap(true, Ordering::SeqCst) {
@@ -445,7 +461,7 @@ impl Engine {
                     if let Err(failure) = answer {
                         tracing::warn!(?failure, "sign-out refused; signing out here");
                     }
-                    core.finish_sign_out(SignedOutReason::SignedOut)
+                    core.finish_sign_out(Ending::SignedOut)
                 }
             }
         };
@@ -762,7 +778,7 @@ struct Core {
     signing_out: AtomicBool,
     /// Why the server ended the sign-in while a `sign_out()` was on its way, for when that fails.
     /// `signing_out` is cleared with this held, so no reason falls between the two.
-    told_signing_out: Mutex<Option<SignedOutReason>>,
+    told_signing_out: Mutex<Option<Ending>>,
     /// Held while `finish_sign_out` runs, which the loop and a download
     /// may both call.
     finishing: Mutex<()>,
@@ -890,7 +906,7 @@ impl Core {
     /// Runs passes until the run stops. Returns why the server ended the
     /// sign-in, if it did; the caller signs out once the live connection has
     /// closed.
-    async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) -> Option<SignedOutReason> {
+    async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) -> Option<Ending> {
         lock(&self.wanted).me = true;
         // The live connection's first open asks for `/v1/me` too, so a
         // start fetches it once. Without a live connection, or with a slow
@@ -1145,38 +1161,38 @@ impl Core {
 
     /// A download found the server ended the sign-in: stops the loop, then
     /// signs out as the loop does.
-    async fn signed_out_by_download(&self, reason: SignedOutReason) {
+    async fn signed_out_by_download(&self, ending: Ending) {
         if self.dropped.load(Ordering::SeqCst) || self.signed_out.load(Ordering::SeqCst) {
             return;
         }
         self.stop().await;
-        self.signed_out_by_server(reason);
+        self.signed_out_by_server(ending);
     }
 
     /// Signs out after a `device-revoked` or `sign-in-again`. If the data
     /// directory won't delete, the status says `Failing`, and `sign_out()`
     /// tries again.
-    fn signed_out_by_server(&self, reason: SignedOutReason) {
+    fn signed_out_by_server(&self, ending: Ending) {
         let signing_out = {
             let mut told = lock(&self.told_signing_out);
             let signing_out = self.signing_out.load(Ordering::SeqCst);
-            if signing_out && reason == SignedOutReason::SignInAgain {
+            if signing_out && ending == Ending::SignInAgain {
                 // The person asked for the store to go, which `sign_out()` sees to. If it fails, it
                 // acts on this.
-                *told = Some(reason);
+                *told = Some(ending);
                 return;
             }
             signing_out
         };
-        let reason = match reason {
+        let ending = match ending {
             // During `sign_out()`, the refusal is the sign-out's own.
-            _ if signing_out => SignedOutReason::SignedOut,
-            reason => {
-                tracing::warn!(?reason, "the server ended the sign-in; signing out");
-                reason
+            _ if signing_out => Ending::SignedOut,
+            ending => {
+                tracing::warn!(reason = ?ending, "the server ended the sign-in; signing out");
+                ending
             }
         };
-        if let Err(error) = self.finish_sign_out(reason) {
+        if let Err(error) = self.finish_sign_out(ending) {
             self.observer.status(SyncStatus::Failing {
                 reason: error.to_string(),
             });
@@ -1192,25 +1208,19 @@ impl Core {
     /// a token pair, even if the app still holds it: a new engine may use the
     /// directory as soon as the app hears. A dropped engine's loop does
     /// nothing here, for the same reason.
-    fn finish_sign_out(&self, reason: SignedOutReason) -> Result<(), EngineError> {
+    fn finish_sign_out(&self, ending: Ending) -> Result<(), EngineError> {
         let _finishing = lock(&self.finishing);
         if self.dropped.load(Ordering::SeqCst) || self.signed_out.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let mut reason = *lock(&self.cleanup).get_or_insert(reason);
         self.bodies.halt();
+        self.session.stop_saving();
+        let tried = *lock(&self.cleanup);
+        let reason = tried.unwrap_or_else(|| self.close_store(ending));
+        *lock(&self.cleanup) = Some(reason);
         if let Some(run) = lock(&self.run).as_ref() {
             run.stop.set();
         }
-        self.session.stop_saving();
-        // The store closes before its files go, so a later try finds none, and
-        // gives the first one's count.
-        let store = lock(&self.store).take();
-        if let (Some(store), SignedOutReason::DeviceRevoked { lost }) = (&store, &mut reason) {
-            *lost = self.count_unsent(store);
-            *lock(&self.cleanup) = Some(reason);
-        }
-        drop(store);
         if reason != SignedOutReason::SignInAgain {
             self.delete_data_dir()?;
         }
@@ -1221,9 +1231,45 @@ impl Core {
         Ok(())
     }
 
-    /// How many unsent Actions deleting the store loses, or `None` if that
-    /// can't be told. It never waits for a write: an Action still on its way in
-    /// may or may not be there.
+    /// Closes the store, before its files go, and says why, with what goes with it. A loss is on
+    /// the disk before this returns, so the app can quit part-way through the delete. If it can't
+    /// be written, the delete goes on.
+    fn close_store(&self, ending: Ending) -> SignedOutReason {
+        let store = lock(&self.store).take();
+        let count = || store.as_deref().and_then(|store| self.count_unsent(store));
+        match ending {
+            // The app has asked the person.
+            Ending::SignedOut => SignedOutReason::SignedOut,
+            Ending::Revoked => {
+                let here = LostChanges { count: count() };
+                // An earlier try got as far as this, and the app quit before the person signed in
+                // again. What it left of the store may be a new one, with nothing in it.
+                let lost = match lost_changes::read(&self.data_dir) {
+                    Some(earlier) => earlier.or_more(here),
+                    None => here,
+                };
+                if lost.count != Some(0)
+                    && let Err(error) = lost_changes::keep(&self.data_dir, lost)
+                {
+                    tracing::warn!(error = ?error.kind(), "couldn't keep the lost count");
+                }
+                SignedOutReason::DeviceRevoked { lost: lost.count }
+            }
+            Ending::SignInAgain => {
+                // Nothing deleted this store after all, so what was to go with it is still in it.
+                if lost_changes::read(&self.data_dir).is_some()
+                    && count().is_some_and(|unsent| unsent > 0)
+                    && let Err(error) = lost_changes::forget(&self.data_dir)
+                {
+                    tracing::warn!(error = ?error.kind(), "couldn't forget the lost count");
+                }
+                SignedOutReason::SignInAgain
+            }
+        }
+    }
+
+    /// How many unsent Actions deleting the store loses, or `None` if that can't be told. It never
+    /// waits for a write: an Action still on its way in may or may not be there.
     fn count_unsent(&self, store: &Store) -> Option<u32> {
         if self.queueing.load(Ordering::SeqCst) > 0 {
             return None;
@@ -1283,7 +1329,7 @@ struct Wanted {
     /// Sync these Mailboxes, which Nudges said are behind.
     mailboxes: BTreeSet<Uuid>,
     /// The live connection heard the server ended the sign-in: sign out.
-    signed_out: Option<SignedOutReason>,
+    signed_out: Option<Ending>,
 }
 
 impl Wanted {

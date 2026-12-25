@@ -655,8 +655,9 @@ supports macOS 26 and later.
   put are asked about too.
 - **A sign-in that ends with changes waiting,** because the Device was revoked or not
   used for 90 days, still deletes the store. The sign-in screen says how many
-  changes were lost, or that some may have been, until the next sign-in, even if the
-  app is quit first. Only that number is kept. VoiceOver reads it as the screen
+  changes may not have reached the server, or that some may not have, and that any
+  that didn't are lost. It says so until the next sign-in, even if the app quits
+  part-way through the delete. Only that number is kept. VoiceOver reads it as the screen
   opens.
 
 ### The Mac app in M1

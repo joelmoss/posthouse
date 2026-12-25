@@ -20,7 +20,7 @@ use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
-use crate::engine::{Clock, EngineError, Jitter, SignedOutReason, time_after};
+use crate::engine::{Clock, Ending, EngineError, Jitter, time_after};
 use crate::sanitise::{self, Options};
 use crate::store::{BodySource, Store};
 use crate::sync::client::{Failure, Session};
@@ -83,7 +83,7 @@ type Download = Shared<BoxFuture<'static, Result<(), Failure>>>;
 
 /// What runs when a download finds the server ended the sign-in: the
 /// engine's sign-out.
-pub(crate) type OnSignedOut = Box<dyn Fn(SignedOutReason) -> BoxFuture<'static, ()> + Send + Sync>;
+pub(crate) type OnSignedOut = Box<dyn Fn(Ending) -> BoxFuture<'static, ()> + Send + Sync>;
 
 pub(crate) struct Bodies {
     /// `<data_dir>/bodies`.

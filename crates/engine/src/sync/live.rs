@@ -14,7 +14,7 @@ use super::backoff;
 use super::client::{Failure, Session};
 use super::mailbox;
 use super::transport::{LiveEvent, LiveSocket};
-use crate::engine::{Clock, Jitter, LONGEST_RETRY, SignedOutReason, sleep_by_wall_clock};
+use crate::engine::{Clock, Ending, Jitter, LONGEST_RETRY, sleep_by_wall_clock};
 use crate::store::Store;
 
 /// How long the engine waits to hear anything, a ping included, before it
@@ -39,7 +39,7 @@ pub(crate) enum Wake {
     Mailbox(Uuid),
     /// The server ended the sign-in, for this reason: sign out, with no
     /// request.
-    SignedOut(SignedOutReason),
+    SignedOut(Ending),
 }
 
 /// What the live connection needs from the loop it wakes.

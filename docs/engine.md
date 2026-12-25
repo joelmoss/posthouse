@@ -459,8 +459,18 @@ and calls `signed_out`. The app deletes the tokens.
   for "some may have", if the count fails, or if an Action was still on its way
   into the outbox: the engine doesn't wait to see whether it got there. Neither
   stops the delete. If the directory won't delete, the next `sign_out()` gives the
-  first try's count, since the store has closed. If the app quits before then, the
-  next launch counts again whatever is left of the store.
+  first try's count, since the store has closed. The count includes Actions that the
+  server applied but whose answer never came, so it is the most that can be lost.
+- **The count is on the disk before the delete begins,** unless it is 0, in
+  `<data directory>.lost-changes`, beside the directory. `lost_changes.rs` owns the
+  file, which holds a number, or `some`, and nothing about the mail. If it can't be
+  written, the engine logs that and deletes all the same. A person's own
+  `sign_out()` writes none. If the app quits before the delete ends, the next launch
+  may count the same store again, or a new one with nothing in it. So the larger
+  count stands, the two are never added, and `some` stays `some`. If that launch
+  ends in `SignInAgain` with Actions still in the store, nothing was lost after all,
+  and the file goes.
+- `stop()` waits for a delete that has begun, so quitting doesn't cut it short.
 - Once the request is sent, it and what follows run as one task. If the
   app stops waiting on `sign_out()`, the sign-out still finishes: the data
   directory goes and `signed_out` is called, or with no answer the loop
@@ -876,16 +886,18 @@ for await event in events {
 }
 ```
 
-On `signedOut(.deviceRevoked(lost:))` the sign-in screen says how many changes were
-lost, or that some may have been. `Session` adds what the engine can't know:
+Once a sign-in has ended, the sign-in screen says how many changes may not have
+reached the server, and that any that didn't are lost. `Session` reads the count
+from the [engine's file](#signing-out), through `lostChanges(dataDir:)`, whatever
+reason `signedOut` gave: a launch with the tokens of a sign-in that had already
+ended is told only to sign in again. It adds what the engine can't know:
 
 - A change the person made that was refused because the sign-in had just ended
   makes the count unknown.
 - If the server ended the sign-in while the person was signing out, it says nothing
-  of a loss they had been warned of.
-- It keeps the count in a file beside the data directory, `<host>.lost-changes`, so
-  that a launch before the next sign-in says it again. The file holds a number, or
-  `some`, and nothing about the mail. The next sign-in deletes it.
+  of a loss they had been warned of, and forgets it.
+- Each launch says it again until someone signs in and the Keychain has kept their
+  tokens. Only then is the count forgotten.
 
 `SignInView` in `PosthouseShared` does step 1 for both apps: a passkey
 first, then a Sign-in address and password. `Session` does the rest but
