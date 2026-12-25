@@ -51,11 +51,13 @@ private struct Device {
     let session = try await device.revoked(lost: 3)
     #expect(session.state == .signedOut(.deviceRevoked(lost: 3)))
 
+    // None says that they are lost for certain: the server may have had them, and not said so.
     let what = [0, 1, 3, nil].map { SignedOutNotice.deviceRevoked(lost: $0).text }
     #expect(!what[0].contains("change"))
-    #expect(what[1].contains("A change you made here hadn’t reached the server, and is lost."))
-    #expect(what[2].contains("3 changes you made here hadn’t reached the server, and are lost."))
-    #expect(what[3].contains("Some changes you made here may not have reached the server"))
+    let mayNot = "made on this Mac may not have reached the server."
+    #expect(what[1].contains("A change \(mayNot) If it didn’t, it is lost."))
+    #expect(what[2].contains("3 changes \(mayNot) Any that didn’t are lost."))
+    #expect(what[3].contains("Some changes \(mayNot) Any that didn’t are lost."))
 }
 
 @MainActor
