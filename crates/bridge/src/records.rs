@@ -649,8 +649,10 @@ impl From<eng::SyncStatus> for SyncStatus {
 pub enum SignedOutReason {
     /// `sign_out()` was called.
     SignedOut,
-    /// The server revoked the Device, or its refresh token expired.
-    DeviceRevoked,
+    /// The server revoked the Device, or its refresh token expired. `lost` is
+    /// how many unsent Actions went with the store, or `None` if some may
+    /// have: they couldn't be counted.
+    DeviceRevoked { lost: Option<u32> },
     /// The server was restored from a backup and no longer knows the tokens,
     /// or they are for someone other than the store's User. The store is
     /// kept, since it may hold what the server doesn't.
@@ -661,7 +663,7 @@ impl From<eng::SignedOutReason> for SignedOutReason {
     fn from(reason: eng::SignedOutReason) -> SignedOutReason {
         match reason {
             eng::SignedOutReason::SignedOut => SignedOutReason::SignedOut,
-            eng::SignedOutReason::DeviceRevoked => SignedOutReason::DeviceRevoked,
+            eng::SignedOutReason::DeviceRevoked { lost } => SignedOutReason::DeviceRevoked { lost },
             eng::SignedOutReason::SignInAgain => SignedOutReason::SignInAgain,
         }
     }

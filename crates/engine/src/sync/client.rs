@@ -100,7 +100,7 @@ impl Failure {
     /// Why this ends the sign-in, if it does.
     pub(crate) fn signs_out(&self) -> Option<SignedOutReason> {
         match self {
-            Failure::Revoked => Some(SignedOutReason::DeviceRevoked),
+            Failure::Revoked => Some(SignedOutReason::DeviceRevoked { lost: None }),
             Failure::SignInAgain => Some(SignedOutReason::SignInAgain),
             _ => None,
         }

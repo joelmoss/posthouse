@@ -822,9 +822,15 @@ POST /v1/mailboxes/{mailbox_id}/actions
   was dropped.
 - **A Device that hasn't connected for 90 days** usually has no outbox left to
   drop. Its refresh token has expired, so the server answers `device-revoked`, and
-  the engine [deletes the store](#10-errors-and-busy-servers), outbox included,
-  without saying which Actions went. Only a store kept through that, such as after
-  a [restore](#after-a-restore), still has old Actions to drop and tell of.
+  the engine [deletes the store](#10-errors-and-busy-servers), outbox included. Only
+  a store kept through that, such as after a [restore](#after-a-restore), still has
+  old Actions to drop and tell of.
+- **A `device-revoked` that deletes the store**, for whatever reason the Device was
+  revoked, loses the Actions the server hasn't answered. The engine counts them
+  before it deletes the store, and the sign-in screen says how many were lost, but
+  not which. If they can't be counted, it says that some may have been, and the
+  store is deleted all the same. Someone who signs out is warned before, and isn't
+  told again.
 
 ### The Actions
 

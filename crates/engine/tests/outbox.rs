@@ -722,3 +722,114 @@ async fn a_long_outbox_goes_in_batches_the_server_takes_in_order() {
     assert_eq!(order, (0..120).map(|n| n % 2 == 0).collect::<Vec<_>>());
     assert!(d.outbox_is_empty());
 }
+
+// The end of a sign-in
+
+impl Recorder {
+    async fn signed_out(&self) -> SignedOutReason {
+        let ended = || {
+            let heard = self.heard.lock().unwrap();
+            heard.iter().find_map(|heard| match heard {
+                Heard::SignedOut(reason) => Some(*reason),
+                _ => None,
+            })
+        };
+        self.until(|| ended().is_some()).await;
+        ended().unwrap()
+    }
+}
+
+/// Offline, with two changes the server hasn't heard of.
+async fn a_device_with_two_unsent_actions() -> Device {
+    let d = Device::new().await;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    d.set(Flag::Starred, true).await;
+    d.set(Flag::Read, true).await;
+    d
+}
+
+fn revoke(d: &Device) {
+    d.server.revoke();
+    d.server.set_offline(false);
+    d.engine.sync_now();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoked_device_says_how_many_actions_its_store_took_with_it() {
+    let d = a_device_with_two_unsent_actions().await;
+
+    revoke(&d);
+
+    let revoked = SignedOutReason::DeviceRevoked { lost: Some(2) };
+    assert_eq!(d.recorder.signed_out().await, revoked);
+    assert!(!d.dir.path().join("engine").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_cant_be_counted_is_deleted_all_the_same() {
+    let d = a_device_with_two_unsent_actions().await;
+    let path = d.dir.path().join("engine/store.sqlite");
+    let other = rusqlite::Connection::open(path).unwrap();
+    other
+        .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE outbox")
+        .unwrap();
+    drop(other);
+
+    revoke(&d);
+
+    let revoked = SignedOutReason::DeviceRevoked { lost: None };
+    assert_eq!(d.recorder.signed_out().await, revoked);
+    assert!(!d.dir.path().join("engine").exists());
+}
+
+/// Its write waits behind another, so it is in the outbox neither before the count nor after it.
+/// The deletion waits for neither.
+#[tokio::test(start_paused = true)]
+async fn an_action_on_its_way_in_as_the_device_is_revoked_may_have_been_lost() {
+    let d = Device::new().await;
+    let (begun, has_begun) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let store = d.store();
+    let writing = std::thread::spawn(move || {
+        let _ = store.write(move |_| {
+            begun.send(()).unwrap();
+            let _ = released.recv();
+            Ok(())
+        });
+    });
+    has_begun.recv().unwrap();
+    let ids = vec![d.message.id];
+    let mut change = Box::pin(d.engine.set_flag(d.mailbox, ids, Flag::Starred, true));
+    // Its task runs up to the write while this one waits its turn.
+    assert!(futures::poll!(&mut change).is_pending());
+    tokio::task::yield_now().await;
+
+    revoke(&d);
+
+    let revoked = SignedOutReason::DeviceRevoked { lost: None };
+    assert_eq!(d.recorder.signed_out().await, revoked);
+    assert!(!d.dir.path().join("engine").exists());
+    release.send(()).unwrap();
+    let _ = change.await;
+    writing.join().unwrap();
+}
+
+/// The store has closed by the second try, so it can't be counted again.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_deletion_tried_again_gives_the_first_trys_count() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = a_device_with_two_unsent_actions().await;
+    let mode = |m| std::fs::set_permissions(d.dir.path(), std::fs::Permissions::from_mode(m));
+    mode(0o555).unwrap();
+    d.recorder.failure_after(|| revoke(&d)).await;
+    mode(0o755).unwrap();
+
+    assert_eq!(d.engine.sign_out().await, Ok(()));
+
+    let revoked = SignedOutReason::DeviceRevoked { lost: Some(2) };
+    assert_eq!(d.recorder.signed_out().await, revoked);
+    assert!(!d.dir.path().join("engine").exists());
+}

@@ -653,6 +653,11 @@ supports macOS 26 and later.
   be when the store can't say, and Return cancels. Once the person agrees, no more
   changes are taken unless the sign-out fails, and any taken since the question was
   put are asked about too.
+- **A sign-in that ends with changes waiting,** because the Device was revoked or not
+  used for 90 days, still deletes the store. The sign-in screen says how many
+  changes were lost, or that some may have been, until the next sign-in, even if the
+  app is quit first. Only that number is kept. VoiceOver reads it as the screen
+  opens.
 
 ### The Mac app in M1
 

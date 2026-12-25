@@ -701,7 +701,11 @@ async fn device_revoked_deletes_the_data_directory_and_calls_signed_out() {
     h.server.revoke();
     h.engine.sync_now();
     h.recorder
-        .wait_for(|heard| heard.contains(&Heard::SignedOut(SignedOutReason::DeviceRevoked)))
+        .wait_for(|heard| {
+            heard.contains(&Heard::SignedOut(SignedOutReason::DeviceRevoked {
+                lost: Some(0),
+            }))
+        })
         .await;
 
     assert!(!h.data_dir().exists());
