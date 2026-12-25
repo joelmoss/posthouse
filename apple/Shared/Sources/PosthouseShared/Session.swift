@@ -128,8 +128,6 @@ public final class Session {
     /// The interfaces the network last used, or nil while it is down. A
     /// set, since the same interfaces in a new order aren't a new network.
     @ObservationIgnored private var networkInterfaces: Set<String>?
-    /// How many changes the last sign-in lost, for a launch before the next.
-    @ObservationIgnored private let lostChanges: LostChanges
     /// The sign-in ended before a change the person made could join the outbox, so the engine's
     /// count hasn't got it.
     @ObservationIgnored private var missedChange = false
@@ -151,7 +149,6 @@ public final class Session {
         }
     ) {
         self.settings = settings
-        self.lostChanges = LostChanges(beside: settings.dataDirectory)
         self.keychain = keychain
         self.report = report
         self.wakes = wakes
@@ -184,7 +181,7 @@ public final class Session {
             return
         }
         guard let tokens else {
-            state = .signedOut(readLostChanges())
+            state = .signedOut(keptLoss.map { .deviceRevoked(lost: $0.count.map(Int.init)) })
             return
         }
         openAtLaunch(with: tokens)
@@ -375,6 +372,9 @@ public final class Session {
             report(.error, String(describing: error))
             throw error
         }
+        // Only now has someone signed in again. A launch hasn't, though it may open the engine with
+        // the tokens of a sign-in that has ended.
+        keepLoss(nil)
         run(opened)
     }
 
@@ -622,11 +622,6 @@ public final class Session {
         // Each store counts its own.
         dismissedUpTo = 0
         missedChange = false
-        do {
-            try lostChanges.forget()
-        } catch {
-            report(.error, "couldn't forget how many changes were lost: \((error as NSError).code)")
-        }
         readDroppedActions(from: engine)
         listen(to: events, from: engine)
         watchNetwork(for: engine)
@@ -724,18 +719,29 @@ public final class Session {
 
     // MARK: - Changes lost with a sign-in
 
-    /// What to say of the sign-in's end. It keeps any loss for the next launch too, before the
-    /// tokens go.
+    /// What to say of the sign-in's end. Whatever the engine's reason, a loss nobody has been told
+    /// of is said, such as one an earlier launch didn't get to.
     private func notice(for reason: SignedOutReason) -> SignedOutNotice? {
+        let kept = keptLoss
+        var loss = kept
+        if case .deviceRevoked(let lost) = reason {
+            // The engine kept this too, if it could.
+            if loss == nil, lost != 0 { loss = LostChanges(count: lost) }
+            if missedChange { loss = LostChanges(count: nil) }
+        }
+        // The person was signing out, and knew of these.
+        if isSigningOut, let known = loss,
+            !Self.mustAskAgain(warnedOf: agreedToLose, now: known.count.map(Int.init))
+        {
+            loss = nil
+        }
+        if loss != kept { keepLoss(loss) }
+
+        if let loss { return .deviceRevoked(lost: loss.count.map(Int.init)) }
         switch reason {
         case .signedOut: return nil
+        case .deviceRevoked: return .deviceRevoked(lost: 0)
         case .signInAgain: return .signInAgain
-        case .deviceRevoked(let count):
-            var lost = missedChange ? nil : count.map(Int.init)
-            // The server ended the sign-in as the person signed out, and they knew of these.
-            if isSigningOut, !Self.mustAskAgain(warnedOf: agreedToLose, now: lost) { lost = 0 }
-            if lost != 0 { keepLostChanges(lost) }
-            return .deviceRevoked(lost: lost)
         }
     }
 
@@ -743,25 +749,27 @@ public final class Session {
     func changeMissed() {
         missedChange = true
         if case .signedOut(.deviceRevoked) = state {
-            keepLostChanges(nil)
+            keepLoss(LostChanges(count: nil))
             state = .signedOut(.deviceRevoked(lost: nil))
         }
     }
 
-    private func keepLostChanges(_ lost: Int?) {
-        do {
-            try lostChanges.keep(lost)
-        } catch {
-            report(.error, "couldn't keep how many changes were lost: \((error as NSError).code)")
-        }
+    /// What was lost since the last sign-in, which the engine keeps beside the data directory.
+    private var keptLoss: LostChanges? {
+        PosthouseEngine.lostChanges(dataDir: settings.dataDirectory.path)
     }
 
-    private func readLostChanges() -> SignedOutNotice? {
+    /// Keeps it for the next launch, or forgets it when it is nil.
+    private func keepLoss(_ loss: LostChanges?) {
+        let directory = settings.dataDirectory.path
         do {
-            return try lostChanges.read()
+            if let loss {
+                try keepLostChanges(dataDir: directory, lost: loss)
+            } else {
+                try forgetLostChanges(dataDir: directory)
+            }
         } catch {
-            report(.error, "couldn't read how many changes were lost: \((error as NSError).code)")
-            return nil
+            report(.error, "couldn't keep how many changes were lost: \(error)")
         }
     }
 }
@@ -803,7 +811,7 @@ public enum MailRepair: Equatable, Sendable {
 /// Why the app is back at sign-in, for what it says there.
 public enum SignedOutNotice: Equatable, Sendable {
     /// The website revoked this Device, or its sign-in ran out. `lost` is how many changes made
-    /// here went before they reached the server, or nil if some may have.
+    /// here went with the store before the server said that it had them, or nil if some may have.
     case deviceRevoked(lost: Int?)
     /// The server no longer knows this sign-in, as after a restore from a
     /// backup. The mail kept here is still there.

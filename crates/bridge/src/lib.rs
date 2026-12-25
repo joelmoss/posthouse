@@ -12,10 +12,12 @@
 mod callbacks;
 mod records;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use posthouse_engine::auth as engine_auth;
 use posthouse_engine::engine as eng;
+use posthouse_engine::lost_changes as engine_lost;
 use posthouse_engine::store::Store;
 use uuid::Uuid;
 
@@ -23,6 +25,33 @@ pub use callbacks::{EngineLogger, Observer, TokenSaveError, TokenStore};
 pub use records::*;
 
 uniffi::setup_scaffolding!();
+
+/// What went with a store in `data_dir` since the last sign-in, or `None` if
+/// nothing did. The engine keeps it as it deletes the store.
+#[uniffi::export]
+pub fn lost_changes(data_dir: String) -> Option<LostChanges> {
+    engine_lost::read(Path::new(&data_dir)).map(Into::into)
+}
+
+/// Keeps what the app knows was lost, in place of what is kept.
+#[uniffi::export]
+pub fn keep_lost_changes(data_dir: String, lost: LostChanges) -> Result<(), EngineError> {
+    let LostChanges { count } = lost;
+    engine_lost::keep(Path::new(&data_dir), engine_lost::LostChanges { count }).map_err(io_bug)
+}
+
+/// Forgets what was lost: someone has signed in again, or knew already.
+#[uniffi::export]
+pub fn forget_lost_changes(data_dir: String) -> Result<(), EngineError> {
+    engine_lost::forget(Path::new(&data_dir)).map_err(io_bug)
+}
+
+/// An I/O error without its path.
+fn io_bug(error: std::io::Error) -> EngineError {
+    EngineError::Bug {
+        reason: format!("{:?}", error.kind()),
+    }
+}
 
 /// Signs in, before there is an engine. Keeps nothing on disk.
 #[derive(uniffi::Object)]

@@ -826,11 +826,13 @@ POST /v1/mailboxes/{mailbox_id}/actions
   a store kept through that, such as after a [restore](#after-a-restore), still has
   old Actions to drop and tell of.
 - **A `device-revoked` that deletes the store**, for whatever reason the Device was
-  revoked, loses the Actions the server hasn't answered. The engine counts them
-  before it deletes the store, and the sign-in screen says how many were lost, but
-  not which. If they can't be counted, it says that some may have been, and the
-  store is deleted all the same. Someone who signs out is warned before, and isn't
-  told again.
+  revoked, loses the Actions the server hasn't answered, except any it applied
+  without the Device hearing so. The engine counts them, and keeps the number
+  outside the store, before it deletes the store. Until the next sign-in, the
+  sign-in screen says how many may not have reached the server, but not which. If
+  they can't be counted, it says that some may not have. If counting or keeping the
+  number fails, the store is deleted all the same. Someone who signs out is warned
+  before, and isn't told again.
 
 ### The Actions
 

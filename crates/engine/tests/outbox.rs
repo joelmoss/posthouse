@@ -11,6 +11,7 @@ use posthouse_engine::engine::{
     Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
+use posthouse_engine::lost_changes::{self, LostChanges};
 use posthouse_engine::store::{DropReason, LastMe, Row, Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::TransportError;
@@ -739,6 +740,13 @@ impl Recorder {
     }
 }
 
+impl Device {
+    /// What the next launch would find was lost.
+    fn lost(&self) -> Option<LostChanges> {
+        lost_changes::read(&self.dir.path().join("engine"))
+    }
+}
+
 /// Offline, with two changes the server hasn't heard of.
 async fn a_device_with_two_unsent_actions() -> Device {
     let d = Device::new().await;
@@ -832,4 +840,76 @@ async fn a_deletion_tried_again_gives_the_first_trys_count() {
     let revoked = SignedOutReason::DeviceRevoked { lost: Some(2) };
     assert_eq!(d.recorder.signed_out().await, revoked);
     assert!(!d.dir.path().join("engine").exists());
+}
+
+/// The app quit before it deleted the tokens. The new store has no History to name, so the server
+/// can't say that the Device was revoked.
+#[tokio::test(start_paused = true)]
+async fn a_launch_with_the_tokens_of_a_revoked_device_still_knows_what_was_lost() {
+    let mut d = a_device_with_two_unsent_actions().await;
+    revoke(&d);
+    d.recorder.signed_out().await;
+
+    d.open_again(None);
+    d.server.revoke();
+    d.engine.start();
+
+    assert_eq!(d.recorder.signed_out().await, SignedOutReason::SignInAgain);
+    assert_eq!(d.lost(), Some(LostChanges { count: Some(2) }));
+}
+
+/// The app quit between keeping the count and deleting the store.
+#[tokio::test(start_paused = true)]
+async fn a_store_counted_again_isnt_added_to_the_first_count() {
+    for (kept, lost) in [(Some(2), Some(2)), (Some(1), Some(2)), (None, None)] {
+        let d = a_device_with_two_unsent_actions().await;
+        let dir = d.dir.path().join("engine");
+        lost_changes::keep(&dir, LostChanges { count: kept }).unwrap();
+
+        revoke(&d);
+
+        let revoked = SignedOutReason::DeviceRevoked { lost };
+        assert_eq!(d.recorder.signed_out().await, revoked);
+        assert_eq!(d.lost(), Some(LostChanges { count: lost }));
+    }
+}
+
+/// The same, and then the server was restored, so the store is kept for the next sign-in.
+#[tokio::test(start_paused = true)]
+async fn actions_kept_after_all_arent_said_to_be_lost() {
+    let d = a_device_with_two_unsent_actions().await;
+    let two = LostChanges { count: Some(2) };
+    lost_changes::keep(&d.dir.path().join("engine"), two).unwrap();
+    d.server.restore_without_tokens();
+    d.server.set_offline(false);
+    d.engine.sync_now();
+
+    assert_eq!(d.recorder.signed_out().await, SignedOutReason::SignInAgain);
+    assert_eq!(d.lost(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loss_that_cant_be_kept_stops_nothing() {
+    let d = a_device_with_two_unsent_actions().await;
+    // Where it is written first.
+    std::fs::create_dir(d.dir.path().join("engine.lost-changes.new")).unwrap();
+
+    revoke(&d);
+
+    let revoked = SignedOutReason::DeviceRevoked { lost: Some(2) };
+    assert_eq!(d.recorder.signed_out().await, revoked);
+    assert!(!d.dir.path().join("engine").exists());
+    assert_eq!(d.lost(), None);
+}
+
+/// The app warned them first.
+#[tokio::test(start_paused = true)]
+async fn someone_signing_out_leaves_no_count() {
+    let d = a_device_with_two_unsent_actions().await;
+    d.server.set_offline(false);
+
+    assert_eq!(d.engine.sign_out().await, Ok(()));
+
+    assert_eq!(d.recorder.signed_out().await, SignedOutReason::SignedOut);
+    assert_eq!(d.lost(), None);
 }

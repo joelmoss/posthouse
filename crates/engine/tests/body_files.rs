@@ -13,10 +13,11 @@ use posthouse_engine::engine::{
     TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
+use posthouse_engine::lost_changes::{self, LostChanges};
 use posthouse_engine::store::{Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::Response;
-use posthouse_protocol::{LabelRole, Message, Platform, TokenPair};
+use posthouse_protocol::{Flag, LabelRole, Message, Platform, TokenPair};
 use support::{FakeServer, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -24,6 +25,8 @@ use uuid::Uuid;
 
 /// Too old for prefetch: only `body()` downloads these.
 const OLD: Duration = Duration::from_secs(40 * 24 * 60 * 60);
+
+type OnLog = Box<dyn Fn(&str) + Send>;
 
 /// The observer, token store and logger, keeping what it heard.
 #[derive(Default)]
@@ -34,6 +37,8 @@ struct Recorder {
     store: Mutex<Weak<Store>>,
     /// Handles on the store still open when `signed_out` was called.
     open_at_sign_out: Mutex<Option<usize>>,
+    /// Runs with each line logged.
+    on_log: Mutex<Option<OnLog>>,
     changed: Notify,
 }
 
@@ -78,7 +83,11 @@ impl TokenStore for Recorder {
 }
 
 impl Logger for Recorder {
-    fn log(&self, _level: LogLevel, _message: String) {}
+    fn log(&self, _level: LogLevel, message: String) {
+        if let Some(on_log) = &*self.on_log.lock().unwrap() {
+            on_log(&message);
+        }
+    }
 }
 
 struct Harness {
@@ -230,6 +239,57 @@ async fn a_revoke_seen_by_a_download_signs_out_with_the_loop_idle() {
     // Closed before its files went.
     assert_eq!(*h.recorder.open_at_sign_out.lock().unwrap(), Some(0));
     assert!(matches!(h.engine.store(), Err(EngineError::SignedOut)));
+}
+
+/// The app quits part-way through the delete. The loss is on the disk by then, and quitting waits
+/// for the delete to end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_during_a_delete_a_download_began_keeps_what_was_lost() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = harness();
+    let message = h.deliver("Hello");
+    h.start().await;
+    // So that the download is the one to hear of the revoke.
+    h.engine.stop().await;
+    let star = h
+        .engine
+        .set_flag(h.mailbox, vec![message.id], Flag::Starred, true);
+    star.await.unwrap();
+    // Some of the directory won't go, and saying so holds the delete up.
+    let stuck = h.data_dir().join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("file"), "").unwrap();
+    let mode = |m| std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(m));
+    mode(0o555).unwrap();
+    let (deleting, is_deleting) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *h.recorder.on_log.lock().unwrap() = Some(Box::new(move |line| {
+        if line.contains("couldn't delete the data directory") {
+            deleting.send(()).unwrap();
+            let _ = released.recv();
+        }
+    }));
+    h.server.revoke();
+
+    let body = h.engine.body(message.id, false);
+    let quit = async {
+        tokio::task::spawn_blocking(move || is_deleting.recv().unwrap())
+            .await
+            .unwrap();
+        let kept = lost_changes::read(&h.data_dir());
+        let mut stop = Box::pin(h.engine.stop());
+        let waits = futures::poll!(&mut stop).is_pending();
+        release.send(()).unwrap();
+        stop.await;
+        (kept, waits)
+    };
+    let (_, (kept, waits)) = tokio::join!(body, quit);
+    mode(0o755).unwrap();
+
+    assert_eq!(kept, Some(LostChanges { count: Some(1) }));
+    assert!(waits);
 }
 
 #[tokio::test(start_paused = true)]
