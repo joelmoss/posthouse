@@ -136,6 +136,9 @@ public final class Session {
     @ObservationIgnored private var startedWithLoss = false
     /// How many changes the person agreed to lose by signing out, or nil if nobody could tell.
     @ObservationIgnored private var agreedToLose: Int? = 0
+    /// The sign-in ended as the person was signing out, and they had agreed to lose changes that
+    /// nobody could count, so one that finishes later is no news.
+    @ObservationIgnored private var agreedToLoseAny = false
     /// Where the Mac says it woke from sleep.
     @ObservationIgnored private let wakes: NotificationCenter
     /// Listens on `wakes` while the engine runs.
@@ -739,6 +742,7 @@ public final class Session {
             if loss == nil, lost != 0 { loss = LostChanges(count: lost) }
             if missedChange { loss = LostChanges(count: nil) }
         }
+        agreedToLoseAny = isSigningOut && agreedToLose == nil
         // The person was signing out, and knew of these.
         if isSigningOut, let known = loss,
             !Self.mustAskAgain(warnedOf: agreedToLose, now: known.count.map(Int.init))
@@ -758,7 +762,7 @@ public final class Session {
     /// A change the person made was refused because the sign-in has ended.
     func changeMissed() {
         missedChange = true
-        if case .signedOut(.deviceRevoked) = state {
+        if case .signedOut(.deviceRevoked) = state, !agreedToLoseAny {
             keepLoss(LostChanges(count: nil))
             state = .signedOut(.deviceRevoked(lost: nil))
         }
