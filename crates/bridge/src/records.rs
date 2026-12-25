@@ -305,6 +305,7 @@ impl From<protocol::MailboxSummary> for Mailbox {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LabelRole {
     Inbox,
+    Archive,
     Sent,
     Drafts,
     Junk,
@@ -315,6 +316,7 @@ impl From<protocol::LabelRole> for LabelRole {
     fn from(role: protocol::LabelRole) -> LabelRole {
         match role {
             protocol::LabelRole::Inbox => LabelRole::Inbox,
+            protocol::LabelRole::Archive => LabelRole::Archive,
             protocol::LabelRole::Sent => LabelRole::Sent,
             protocol::LabelRole::Drafts => LabelRole::Drafts,
             protocol::LabelRole::Junk => LabelRole::Junk,
@@ -456,6 +458,34 @@ impl From<Flag> for protocol::Flag {
     }
 }
 
+/// Labels, by ID, to add to and remove from some Messages.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LabelChange {
+    pub message_ids: Vec<Uuid>,
+    pub add: Vec<Uuid>,
+    pub remove: Vec<Uuid>,
+}
+
+impl From<engine_store::LabelChange> for LabelChange {
+    fn from(change: engine_store::LabelChange) -> LabelChange {
+        LabelChange {
+            message_ids: change.message_ids,
+            add: change.add,
+            remove: change.remove,
+        }
+    }
+}
+
+impl From<LabelChange> for engine_store::LabelChange {
+    fn from(change: LabelChange) -> Self {
+        Self {
+            message_ids: change.message_ids,
+            add: change.add,
+            remove: change.remove,
+        }
+    }
+}
+
 /// An Action the outbox gave up, whose effect has gone.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DroppedAction {
@@ -464,6 +494,9 @@ pub struct DroppedAction {
     /// The Flags it set and cleared, and on how many Messages.
     pub add: Vec<Flag>,
     pub remove: Vec<Flag>,
+    /// The Labels it added and removed, but for any that had gone.
+    pub add_labels: Vec<MailLabel>,
+    pub remove_labels: Vec<MailLabel>,
     pub message_count: u32,
     /// The subject of the first of them, if the store held it.
     pub subject: Option<String>,
@@ -472,15 +505,41 @@ pub struct DroppedAction {
 
 impl From<engine_store::DroppedAction> for DroppedAction {
     fn from(dropped: engine_store::DroppedAction) -> DroppedAction {
-        let protocol::Change::ChangeFlags {
-            message_ids,
-            add,
-            remove,
-        } = dropped.change;
+        let (mut add, mut remove) = (Vec::new(), Vec::new());
+        let (mut add_labels, mut remove_labels) = (Vec::new(), Vec::new());
+        let message_ids = match dropped.change {
+            protocol::Change::ChangeFlags {
+                message_ids,
+                add: set,
+                remove: cleared,
+            } => {
+                add = set.into_iter().map(Into::into).collect();
+                remove = cleared.into_iter().map(Into::into).collect();
+                message_ids
+            }
+            protocol::Change::ChangeLabels {
+                message_ids,
+                remove: taken_off,
+                ..
+            } => {
+                for label in dropped.labels {
+                    let removed = taken_off.contains(&label.id);
+                    let list = if removed {
+                        &mut remove_labels
+                    } else {
+                        &mut add_labels
+                    };
+                    list.push(label.into());
+                }
+                message_ids
+            }
+        };
         DroppedAction {
             position: dropped.position,
-            add: add.into_iter().map(Into::into).collect(),
-            remove: remove.into_iter().map(Into::into).collect(),
+            add,
+            remove,
+            add_labels,
+            remove_labels,
             message_count: u32::try_from(message_ids.len()).unwrap_or(u32::MAX),
             subject: dropped.subject,
             reason: dropped.reason.into(),

@@ -125,8 +125,9 @@ pub fn check_password(password: &str) -> Result<(), &'static str> {
 }
 
 /// The labels every Mailbox has (docs/specs/sync-protocol.md, section 3).
-const SYSTEM_LABELS: [(&str, &str); 5] = [
+const SYSTEM_LABELS: [(&str, &str); 6] = [
     ("Inbox", "inbox"),
+    ("Archive", "archive"),
     ("Sent", "sent"),
     ("Drafts", "drafts"),
     ("Junk", "junk"),

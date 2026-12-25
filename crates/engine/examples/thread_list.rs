@@ -4,11 +4,12 @@
 //!
 //! Each figure is the median and the slowest of 200 runs. The Mailbox has 40,000 Threads, some of
 //! one Message and some of several, all in one View. `queue` is what one key press waits for: the
-//! Action joining the outbox and its Thread's row being worked out again.
+//! Action joining the outbox and its Thread's row being worked out again. So is `archive`, which
+//! moves the Thread between Views too.
 
 use std::time::{Duration, Instant};
 
-use posthouse_engine::store::{Store, View};
+use posthouse_engine::store::{LabelChange, Store, View};
 use posthouse_protocol::{Flag, Label, LabelRole, MailboxSummary, Message, Person};
 use uuid::Uuid;
 
@@ -66,6 +67,18 @@ fn queue(store: &Store, mailbox_id: Uuid, message: Uuid, flag: Flag, set: bool) 
     assert_eq!(changed.unwrap(), [message]);
 }
 
+/// Moves the Message from one Label to the other, as archiving it or undoing that does.
+fn relabel(store: &Store, mailbox_id: Uuid, message: Uuid, from: Uuid, to: Uuid) {
+    let change = LabelChange {
+        message_ids: vec![message],
+        add: vec![to],
+        remove: vec![from],
+    };
+    let changes = [change.clone()];
+    let done = store.write(move |w| w.change_labels(mailbox_id, &changes, 0));
+    assert_eq!(done.unwrap(), [change]);
+}
+
 fn read(store: &Store, view: View) {
     let count = store.row_count(view).unwrap();
     assert_eq!(count, THREADS);
@@ -100,6 +113,7 @@ fn main() {
         mailbox_id,
         label_id,
     } = view;
+    let archive = Uuid::from_u128(3);
     store
         .write(move |w| {
             w.put_mailbox(&MailboxSummary {
@@ -151,6 +165,16 @@ fn main() {
         time("queue", |n| {
             let message = Uuid::from_u128(0x1000_0000 + u128::from(MESSAGES - 1));
             queue(&store, mailbox_id, message, Flag::Read, n % 2 == 1);
+        });
+        time("archive, or undo it", |n| {
+            // Under none of the Actions above.
+            let message = Uuid::from_u128(0x1000_0000 + u128::from(MESSAGES - 2));
+            let (from, to) = if n % 2 == 0 {
+                (label_id, archive)
+            } else {
+                (archive, label_id)
+            };
+            relabel(&store, mailbox_id, message, from, to);
         });
     }
 

@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
-use crate::store::{self, LastMe, Store, View};
+use crate::store::{self, LabelChange, LastMe, Store, View, Writes};
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
 use crate::sync::mailbox::{self, Context};
@@ -486,6 +486,33 @@ impl Engine {
         flag: Flag,
         set: bool,
     ) -> Result<Vec<Uuid>, EngineError> {
+        self.queue(mailbox_id, move |w, now| {
+            w.set_flag(mailbox_id, &message_ids, flag, set, now)
+        })
+        .await
+    }
+
+    /// Makes each change to those of its Messages that it alters, and returns what that did to
+    /// them, whose opposite is an undo. All of it is in the outbox before this returns, as for
+    /// [`Engine::set_flag`].
+    pub async fn change_labels(
+        &self,
+        mailbox_id: Uuid,
+        changes: Vec<LabelChange>,
+    ) -> Result<Vec<LabelChange>, EngineError> {
+        self.queue(mailbox_id, move |w, now| {
+            w.change_labels(mailbox_id, &changes, now)
+        })
+        .await
+    }
+
+    /// Runs a write that queues Actions, given the time in seconds since 1970, and returns what it
+    /// changed. If that is anything, the app hears which Views to read again, and the outbox goes.
+    async fn queue<T: Send + 'static>(
+        &self,
+        mailbox_id: Uuid,
+        actions: impl FnOnce(&Writes<'_>, i64) -> store::Result<Vec<T>> + Send + 'static,
+    ) -> Result<Vec<T>, EngineError> {
         let core = Arc::clone(&self.core);
         self.core
             .on_runtime(async move {
@@ -494,7 +521,7 @@ impl Engine {
                 let write = move || {
                     // Until the write is over, though nobody waits for it any more.
                     let _queueing = queueing;
-                    store.write_views(move |w| w.set_flag(mailbox_id, &message_ids, flag, set, now))
+                    store.write_views(move |w| actions(w, now))
                 };
                 let (changed, views) = tokio::task::spawn_blocking(write)
                     .await

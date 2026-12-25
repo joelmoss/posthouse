@@ -3,11 +3,39 @@
 use std::collections::HashMap;
 
 use posthouse_protocol::{Label, MailboxSummary, Message};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Statement, params};
 use uuid::Uuid;
 
 use super::outbox::{Shown, lay_over, waiting_on_thread};
 use super::{LastMe, Result, Row, Store, View, Writes, role_from_name};
+
+/// A row of `id, version, name, role` from `labels`.
+pub(super) fn label_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Label> {
+    let role: Option<String> = row.get(3)?;
+    Ok(Label {
+        id: row.get(0)?,
+        version: row.get(1)?,
+        name: row.get(2)?,
+        role: role.as_deref().and_then(role_from_name),
+    })
+}
+
+/// What [`labels_of`] runs, prepared once however many Messages it is for.
+pub(super) const LABELS_OF: &str =
+    "SELECT label_id FROM message_labels WHERE mailbox_id = ?1 AND message_id = ?2
+     ORDER BY position";
+
+/// The IDs of the Labels the server has on the Message, in the order it sent
+/// them.
+pub(super) fn labels_of(
+    labels: &mut Statement<'_>,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+) -> rusqlite::Result<Vec<Uuid>> {
+    labels
+        .query_map(params![mailbox_id, message_id], |row| row.get(0))?
+        .collect()
+}
 
 fn last_me(conn: &Connection) -> Result<Option<LastMe>> {
     let last = conn
@@ -97,15 +125,22 @@ impl Store {
                     "SELECT id, version, name, role FROM labels WHERE mailbox_id = ?1
                      ORDER BY name COLLATE NOCASE, id",
                 )?
-                .query_map([mailbox_id], |row| {
-                    let role: Option<String> = row.get(3)?;
-                    Ok(Label {
-                        id: row.get(0)?,
-                        version: row.get(1)?,
-                        name: row.get(2)?,
-                        role: role.as_deref().and_then(role_from_name),
-                    })
-                })?
+                .query_map([mailbox_id], label_from)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(labels)
+        })
+    }
+
+    /// The IDs of the Thread's Labels, which are its Messages', with the outbox
+    /// laid over them.
+    pub fn thread_labels(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Uuid>> {
+        self.readers.read(|conn| {
+            let labels = conn
+                .prepare_cached(
+                    "SELECT label_id FROM view_threads INDEXED BY view_threads_by_thread
+                     WHERE mailbox_id = ?1 AND thread_id = ?2",
+                )?
+                .query_map(params![mailbox_id, thread_id], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(labels)
         })
@@ -192,10 +227,7 @@ impl Store {
         self.readers.read(|conn| {
             // One snapshot, so an Action never leaves the outbox between the two reads.
             let conn = conn.unchecked_transaction()?;
-            let mut labels = conn.prepare_cached(
-                "SELECT label_id FROM message_labels WHERE mailbox_id = ?1 AND message_id = ?2
-                 ORDER BY position",
-            )?;
+            let mut labels = conn.prepare_cached(LABELS_OF)?;
             let mut messages = conn.prepare_cached(
                 r#"SELECT id, thread_id, version, raw, size, received_at, date, "from", "to",
                      cc, reply_to, subject, message_id, snippet, attachments, read, starred,
@@ -212,6 +244,7 @@ impl Store {
                     read: row.get(15)?,
                     starred: row.get(16)?,
                     answered: row.get(17)?,
+                    labels: labels_of(&mut labels, mailbox_id, id)?,
                 });
                 thread.push(Message {
                     id,
@@ -229,9 +262,7 @@ impl Store {
                     message_id: row.get(12)?,
                     snippet: row.get(13)?,
                     attachments: serde_json::from_str(&row.get::<_, String>(14)?)?,
-                    labels: labels
-                        .query_map(params![mailbox_id, id], |row| row.get(0))?
-                        .collect::<rusqlite::Result<_>>()?,
+                    labels: Vec::new(),
                     flags: Vec::new(),
                 });
             }
@@ -241,7 +272,8 @@ impl Store {
                 let mut shown: HashMap<_, _> = ids.zip(&mut shown).collect();
                 lay_over(&waiting, &mut shown);
             }
-            for (message, shown) in thread.iter_mut().zip(shown) {
+            for (message, mut shown) in thread.iter_mut().zip(shown) {
+                message.labels = std::mem::take(&mut shown.labels);
                 message.flags = shown.flags();
             }
             Ok(thread)

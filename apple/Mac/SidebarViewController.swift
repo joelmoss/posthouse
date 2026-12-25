@@ -276,6 +276,7 @@ final class LabelCell: NSTableCellView {
     private static func symbol(for role: LabelRole?) -> String {
         switch role {
         case .inbox: "tray"
+        case .archive: "archivebox"
         case .sent: "paperplane"
         case .drafts: "doc"
         case .junk: "xmark.bin"

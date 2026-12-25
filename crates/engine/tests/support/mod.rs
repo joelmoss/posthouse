@@ -255,7 +255,7 @@ impl FakeServer {
         self.state().history
     }
 
-    /// A new Mailbox with an Inbox and a Sent label.
+    /// A new Mailbox with an Inbox, an Archive and a Sent label.
     pub fn add_mailbox(&self) -> Uuid {
         let id = Uuid::now_v7();
         let mut mailbox = FakeMailbox {
@@ -271,7 +271,11 @@ impl FakeServer {
             oldest: 0,
             acted: Vec::new(),
         };
-        for (name, role) in [("Inbox", LabelRole::Inbox), ("Sent", LabelRole::Sent)] {
+        for (name, role) in [
+            ("Inbox", LabelRole::Inbox),
+            ("Archive", LabelRole::Archive),
+            ("Sent", LabelRole::Sent),
+        ] {
             mailbox.labels.push(Label {
                 id: Uuid::now_v7(),
                 version: 1,
@@ -453,6 +457,13 @@ impl FakeServer {
         let state = self.state();
         let mut messages = state.mailboxes[&mailbox].messages.iter();
         messages.find(|m| m.id == id).unwrap().flags.clone()
+    }
+
+    /// The Message's Labels, as the server has them.
+    pub fn labels(&self, mailbox: Uuid, id: Uuid) -> Vec<Uuid> {
+        let state = self.state();
+        let mut messages = state.mailboxes[&mailbox].messages.iter();
+        messages.find(|m| m.id == id).unwrap().labels.clone()
     }
 
     /// The next Actions sent are applied, but their answer is lost.
@@ -1056,17 +1067,24 @@ fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> Acti
         mailbox.acted.push((action.clone(), result.clone()));
         return result;
     }
-    let Change::ChangeFlags {
-        message_ids,
-        add,
-        remove,
-    } = &action.change;
+    fn change<T: Copy + PartialEq>(held: &mut Vec<T>, add: &[T], remove: &[T]) {
+        held.retain(|one| !add.contains(one));
+        held.extend(add);
+        held.retain(|one| !remove.contains(one));
+    }
     let version = mailbox.bump();
+    let (Change::ChangeFlags { message_ids, .. } | Change::ChangeLabels { message_ids, .. }) =
+        &action.change;
     for message in &mut mailbox.messages {
         if message_ids.contains(&message.id) {
-            message.flags.retain(|flag| !add.contains(flag));
-            message.flags.extend(add);
-            message.flags.retain(|flag| !remove.contains(flag));
+            match &action.change {
+                Change::ChangeFlags { add, remove, .. } => {
+                    change(&mut message.flags, add, remove);
+                }
+                Change::ChangeLabels { add, remove, .. } => {
+                    change(&mut message.labels, add, remove);
+                }
+            }
             message.version = version;
         }
     }

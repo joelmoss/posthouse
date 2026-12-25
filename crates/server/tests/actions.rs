@@ -48,12 +48,24 @@ fn change_flags(messages: &[Uuid], add: &[&str], remove: &[&str]) -> Value {
     })
 }
 
-/// The Message's Flags and version, as a Device syncs them.
-async fn synced(app: &Router, token: &str, mailbox: Uuid, message: Uuid) -> (Value, i64) {
+fn change_labels(messages: &[Uuid], add: &[Uuid], remove: &[Uuid]) -> Value {
+    json!({
+        "id": Uuid::now_v7(), "type": "change_labels",
+        "message_ids": messages, "add": add, "remove": remove
+    })
+}
+
+/// The Message, as a Device syncs it.
+async fn synced_message(app: &Router, token: &str, mailbox: Uuid, message: Uuid) -> Value {
     let path = format!("/v1/mailboxes/{mailbox}/changes?since=0");
     let page = get_signed_in(app, &path, token).await.body;
-    let found = page["messages"].as_array().unwrap().iter();
-    let message = found.clone().find(|m| m["id"] == json!(message)).unwrap();
+    let mut found = page["messages"].as_array().unwrap().iter();
+    found.find(|m| m["id"] == json!(message)).unwrap().clone()
+}
+
+/// The Message's Flags and version, as a Device syncs them.
+async fn synced(app: &Router, token: &str, mailbox: Uuid, message: Uuid) -> (Value, i64) {
+    let message = synced_message(app, token, mailbox, message).await;
     (
         message["flags"].clone(),
         message["version"].as_i64().unwrap(),
@@ -360,4 +372,101 @@ async fn results_are_kept_for_90_days_rejections_included(db: PgPool) {
     .await
     .unwrap();
     assert_eq!(kept, ["applied", "rejected"]);
+}
+
+/// The Message's Labels and version, as a Device syncs them.
+async fn labelled(app: &Router, token: &str, mailbox: Uuid, message: Uuid) -> (Vec<Uuid>, i64) {
+    let message = synced_message(app, token, mailbox, message).await;
+    let mut labels: Vec<Uuid> = serde_json::from_value(message["labels"].clone()).unwrap();
+    labels.sort_unstable();
+    (labels, message["version"].as_i64().unwrap())
+}
+
+fn sorted(mut labels: Vec<Uuid>) -> Vec<Uuid> {
+    labels.sort_unstable();
+    labels
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn archiving_swaps_inbox_for_archive_and_the_opposite_puts_it_back(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let inbox = label(&db, mailbox, "Inbox", Some("inbox")).await;
+    let archive = label(&db, mailbox, "Archive", Some("archive")).await;
+    let work = label(&db, mailbox, "Work", None).await;
+    let at = "2026-12-01T08:00:00Z";
+    let named = message(&db, mailbox, "Lunch", at, &[inbox, work]).await;
+    let other = message(&db, mailbox, "Dinner", at, &[inbox]).await;
+    let before = version(&db, mailbox).await;
+
+    let archived = change_labels(&[named], &[archive], &[inbox]);
+    let first = results(&app, &token, mailbox, &[archived]).await;
+
+    assert_eq!(first[0]["status"], "applied");
+    assert_eq!(first[0]["version"], before + 1);
+    assert_eq!(
+        labelled(&app, &token, mailbox, named).await,
+        (sorted(vec![archive, work]), before + 1)
+    );
+    assert_eq!(
+        labelled(&app, &token, mailbox, other).await,
+        (vec![inbox], before)
+    );
+
+    let undone = change_labels(&[named], &[inbox], &[archive]);
+    results(&app, &token, mailbox, &[undone]).await;
+
+    assert_eq!(
+        labelled(&app, &token, mailbox, named).await,
+        (sorted(vec![inbox, work]), before + 2)
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn labels_that_change_nothing_or_have_gone_are_passed_over(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let inbox = label(&db, mailbox, "Inbox", Some("inbox")).await;
+    let archive = label(&db, mailbox, "Archive", Some("archive")).await;
+    let ada = user(&db, "ada@example.net", None).await;
+    let foreign = own_mailbox(&db, ada).await;
+    let theirs = label(&db, foreign, "Archive", Some("archive")).await;
+    let gone = Uuid::now_v7();
+    let archived = message(&db, mailbox, "Lunch", "2026-12-01T08:00:00Z", &[archive]).await;
+    let before = version(&db, mailbox).await;
+    let batch = [
+        change_labels(&[archived, gone], &[archive], &[inbox]),
+        change_labels(&[archived], &[gone, theirs], &[gone]),
+        // In both lists, it ends up removed.
+        change_labels(&[archived], &[inbox], &[inbox]),
+    ];
+
+    let unchanged = results(&app, &token, mailbox, &batch).await;
+
+    for result in unchanged.as_array().unwrap() {
+        assert_eq!(result["status"], "applied");
+        assert_eq!(result["version"], before);
+    }
+    assert_eq!(version(&db, mailbox).await, before);
+
+    // The rest of a change is made all the same.
+    let batch = [change_labels(&[archived], &[theirs, inbox], &[archive])];
+    results(&app, &token, mailbox, &batch).await;
+    let (labels, _) = labelled(&app, &token, mailbox, archived).await;
+    assert_eq!(labels, [inbox]);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_change_of_labels_names_no_more_messages_than_a_change_of_flags(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let inbox = label(&db, mailbox, "Inbox", Some("inbox")).await;
+    let message = one_message(&db, mailbox).await;
+    let batch = [change_labels(&vec![message; 1001], &[inbox], &[])];
+
+    let rejected = results(&app, &token, mailbox, &batch).await;
+
+    assert_eq!(rejected[0]["status"], "rejected");
+    let (labels, _) = labelled(&app, &token, mailbox, message).await;
+    assert!(labels.is_empty());
 }

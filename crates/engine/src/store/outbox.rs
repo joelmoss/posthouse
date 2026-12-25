@@ -10,11 +10,13 @@
 use std::collections::HashMap;
 
 use posthouse_protocol::{
-    Action, ActionOutcome, ActionResult, Change, Flag, MAX_ACTION_MESSAGES, MAX_ACTIONS, Problem,
+    Action, ActionOutcome, ActionResult, Change, Flag, Label, MAX_ACTION_MESSAGES, MAX_ACTIONS,
+    Problem,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
+use super::reads::{LABELS_OF, label_from, labels_of};
 use super::{Error, Result, Store, Writes};
 
 /// The most bytes of Actions sent in one batch: the server takes 64 KiB, and
@@ -22,11 +24,13 @@ use super::{Error, Result, Store, Writes};
 const BATCH_BYTES: usize = 60 * 1024;
 
 /// What a Message shows of what Actions change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Shown {
     pub(super) read: bool,
     pub(super) starred: bool,
     pub(super) answered: bool,
+    /// The IDs of its Labels.
+    pub(super) labels: Vec<Uuid>,
 }
 
 impl Shown {
@@ -41,6 +45,14 @@ impl Shown {
     /// Applies the change, as the server will.
     fn replay(&mut self, change: &Change) {
         match change {
+            Change::ChangeLabels { add, remove, .. } => {
+                for label in add {
+                    if !self.labels.contains(label) {
+                        self.labels.push(*label);
+                    }
+                }
+                self.labels.retain(|label| !remove.contains(label));
+            }
             Change::ChangeFlags { add, remove, .. } => {
                 for flag in add {
                     *self.flag(*flag) = true;
@@ -64,8 +76,18 @@ impl Shown {
 /// The Messages a change is made to.
 fn messages_of(change: &Change) -> &[Uuid] {
     match change {
-        Change::ChangeFlags { message_ids, .. } => message_ids,
+        Change::ChangeLabels { message_ids, .. } | Change::ChangeFlags { message_ids, .. } => {
+            message_ids
+        }
     }
+}
+
+/// Labels, by ID, to add to and remove from some Messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelChange {
+    pub message_ids: Vec<Uuid>,
+    pub add: Vec<Uuid>,
+    pub remove: Vec<Uuid>,
 }
 
 /// The changes waiting on any of the Thread's Messages, in order.
@@ -106,6 +128,8 @@ pub struct DroppedAction {
     /// Which one, for [`Writes::forget_dropped`].
     pub position: i64,
     pub change: Change,
+    /// The Labels it names that the store held.
+    pub labels: Vec<Label>,
     /// The subject of the first Message it names, if the store held it.
     pub subject: Option<String>,
     pub reason: DropReason,
@@ -175,6 +199,60 @@ impl Writes<'_> {
         Ok(changing)
     }
 
+    /// Makes each change, by queueing Actions, to those of its Messages that it alters. Returns
+    /// what that did to them, so the opposite puts each one's Labels back as they were: a Label a
+    /// Message carried already isn't among those it gained. `now` is in seconds since 1970.
+    pub fn change_labels(
+        &self,
+        mailbox_id: Uuid,
+        changes: &[LabelChange],
+        now: i64,
+    ) -> Result<Vec<LabelChange>> {
+        self.require_mailbox(mailbox_id)?;
+        let mut done = Vec::new();
+        for change in changes {
+            let mut altering = Vec::new();
+            // One for each set of Labels that came and went.
+            let mut altered: Vec<LabelChange> = Vec::new();
+            for &message_id in &change.message_ids {
+                let Some(Shown { labels, .. }) = self.shown(mailbox_id, message_id)? else {
+                    continue;
+                };
+                let gained =
+                    |label: &Uuid| !labels.contains(label) && !change.remove.contains(label);
+                let add: Vec<_> = change.add.iter().copied().filter(gained).collect();
+                let lost = |label: &Uuid| labels.contains(label);
+                let remove: Vec<_> = change.remove.iter().copied().filter(lost).collect();
+                if add.is_empty() && remove.is_empty() {
+                    continue;
+                }
+                altering.push(message_id);
+                match altered
+                    .iter_mut()
+                    .find(|a| a.add == add && a.remove == remove)
+                {
+                    Some(alike) => alike.message_ids.push(message_id),
+                    None => altered.push(LabelChange {
+                        message_ids: vec![message_id],
+                        add,
+                        remove,
+                    }),
+                }
+            }
+            // The whole change goes to the server, which may know of others to these Messages.
+            for message_ids in altering.chunks(MAX_ACTION_MESSAGES) {
+                let change = Change::ChangeLabels {
+                    message_ids: message_ids.to_vec(),
+                    add: change.add.clone(),
+                    remove: change.remove.clone(),
+                };
+                self.queue(mailbox_id, change, now)?;
+            }
+            done.append(&mut altered);
+        }
+        Ok(done)
+    }
+
     /// Puts an Action at the end of the outbox, under a new ID.
     fn queue(&self, mailbox_id: Uuid, change: Change, now: i64) -> Result<()> {
         let action = Action {
@@ -214,12 +292,15 @@ impl Writes<'_> {
                     read: row.get(0)?,
                     starred: row.get(1)?,
                     answered: row.get(2)?,
+                    labels: Vec::new(),
                 })
             })
             .optional()?;
         let Some(mut shown) = held else {
             return Ok(None);
         };
+        let mut labels = self.tx.prepare_cached(LABELS_OF)?;
+        shown.labels = labels_of(&mut labels, mailbox_id, message_id)?;
         let mut waiting = self.tx.prepare_cached(
             "SELECT o.action FROM outbox_messages m JOIN outbox o ON o.position = m.position
              WHERE m.mailbox_id = ?1 AND m.message_id = ?2 ORDER BY m.position",
@@ -354,6 +435,12 @@ impl Writes<'_> {
         };
         for (position, mailbox_id, action) in &dropped {
             let change = serde_json::from_str::<Action>(action)?.change;
+            let labels = match &change {
+                Change::ChangeLabels { add, remove, .. } => {
+                    self.held_labels(*mailbox_id, add.iter().chain(remove))?
+                }
+                Change::ChangeFlags { .. } => Vec::new(),
+            };
             let subject: Option<String> = self
                 .tx
                 .prepare_cached("SELECT subject FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
@@ -363,15 +450,39 @@ impl Writes<'_> {
                 .optional()?;
             self.tx
                 .prepare_cached(
-                    "INSERT INTO dropped_actions (action, subject, reason, problem)
-                     VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO dropped_actions (action, labels, subject, reason, problem)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?
-                .execute(params![action, subject, reason.name(), problem])?;
+                .execute(params![
+                    action,
+                    serde_json::to_string(&labels)?,
+                    subject,
+                    reason.name(),
+                    problem
+                ])?;
             self.tx
                 .prepare_cached("DELETE FROM outbox WHERE position = ?1")?
                 .execute([position])?;
         }
         Ok(!dropped.is_empty())
+    }
+
+    /// Those of these Labels the store holds.
+    fn held_labels<'i>(
+        &self,
+        mailbox_id: Uuid,
+        ids: impl Iterator<Item = &'i Uuid>,
+    ) -> Result<Vec<Label>> {
+        let mut held = self.tx.prepare_cached(
+            "SELECT id, version, name, role FROM labels WHERE mailbox_id = ?1 AND id = ?2",
+        )?;
+        ids.filter_map(|id| {
+            held.query_row(params![mailbox_id, id], label_from)
+                .optional()
+                .transpose()
+        })
+        .map(|label| Ok(label?))
+        .collect()
     }
 
     /// Forgets the dropped Actions up to `position`: the person has been told.
@@ -446,7 +557,7 @@ impl Store {
     pub fn dropped_actions(&self) -> Result<Vec<DroppedAction>> {
         self.readers.read(|conn| {
             conn.prepare_cached(
-                "SELECT position, action, subject, reason, problem FROM dropped_actions
+                "SELECT position, action, subject, reason, problem, labels FROM dropped_actions
                  ORDER BY position",
             )?
             .query_map([], |row| {
@@ -456,13 +567,15 @@ impl Store {
                     row.get(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })?
             .map(|row| {
-                let (position, action, subject, reason, problem) = row?;
+                let (position, action, subject, reason, problem, labels) = row?;
                 Ok(DroppedAction {
                     position,
                     change: serde_json::from_str::<Action>(&action)?.change,
+                    labels: serde_json::from_str(&labels)?,
                     subject,
                     reason: match (reason.as_str(), problem) {
                         ("rejected", Some(problem)) => {

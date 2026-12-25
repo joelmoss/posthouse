@@ -14,9 +14,9 @@ use posthouse_engine::engine::{
     Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::{Store, View};
+use posthouse_engine::store::{LabelChange, Store, View};
 use posthouse_engine::sync::AppVersion;
-use posthouse_protocol::{Flag, NewDevice, Platform, TokenPair};
+use posthouse_protocol::{Flag, LabelRole, NewDevice, Platform, TokenPair};
 use posthouse_server::auth::password;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::http::router;
@@ -209,6 +209,72 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
     }
 }
 
+/// The server threads the reply with the archived Message and files it in Inbox.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_reply_to_an_archived_thread_shows_it_in_inbox_and_archive(db: PgPool) {
+    let mailbox = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    let auth = Auth::new(&server.url, app()).unwrap();
+    server.deliver("Lunch on Friday?").await;
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = auth
+        .sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device())
+        .await
+        .unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let config = EngineConfig {
+        data_dir: dir.path().join("engine"),
+        server_url: server.url.clone(),
+        app: app(),
+        signed_in: None,
+    };
+    let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
+    let engine = Engine::open(config, tokens, saves, observes, logs).unwrap();
+    engine.start();
+    recorder.wait_for(|| recorder.idle()).await;
+    let store = engine.store().unwrap();
+    let label = |role| {
+        let mut labels = store.labels(mailbox).unwrap().into_iter();
+        labels.find(|label| label.role == Some(role)).unwrap().id
+    };
+    let (inbox, archive) = (label(LabelRole::Inbox), label(LabelRole::Archive));
+    let (thread, message_id): (Uuid, String) =
+        sqlx::query_as("SELECT thread_id, message_id_header FROM messages")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let labels = || {
+        let thread = store.thread(mailbox, thread).unwrap();
+        thread.into_iter().map(|m| m.labels).collect::<Vec<_>>()
+    };
+    let settled = || store.mailboxes_waiting().unwrap().is_empty();
+    let change = LabelChange {
+        message_ids: vec![store.thread(mailbox, thread).unwrap()[0].id],
+        add: vec![archive],
+        remove: vec![inbox],
+    };
+
+    engine.change_labels(mailbox, vec![change]).await.unwrap();
+    recorder.wait_for(settled).await;
+    assert_eq!(labels(), [[archive]]);
+    server
+        .deliver_reply("Re: Lunch on Friday?", Some(&message_id))
+        .await;
+
+    recorder.wait_for(|| labels().len() == 2).await;
+    assert_eq!(labels(), [[archive], [inbox]]);
+    for label in [inbox, archive] {
+        assert!(
+            store
+                .thread_labels(mailbox, thread)
+                .unwrap()
+                .contains(&label)
+        );
+    }
+    engine.stop().await;
+    assert!(recorder.warnings.lock().unwrap().is_empty());
+}
+
 fn app() -> AppVersion {
     AppVersion {
         platform: Platform::Mac,
@@ -322,6 +388,12 @@ struct Server {
 impl Server {
     /// Delivers a message to [`ADDRESS`], as Postfix hands it over.
     async fn deliver(&self, subject: &str) {
+        self.deliver_reply(subject, None).await;
+    }
+
+    /// As [`Server::deliver`], in answer to the message with this Message-ID.
+    async fn deliver_reply(&self, subject: &str, to: Option<&str>) {
+        let in_reply_to = to.map_or(String::new(), |id| format!("In-Reply-To: {id}\r\n"));
         let raw = format!(
             "Received: from mail.example.org (mail.example.org [192.0.2.1])\r\n\
              \tby mx.posthouse.test (Postfix) with ESMTP id 17B40C6D19\r\n\
@@ -330,6 +402,7 @@ impl Server {
              To: {ADDRESS}\r\n\
              Subject: {subject}\r\n\
              Message-ID: <{}@example.org>\r\n\
+             {in_reply_to}\
              Date: Fri, 04 Dec 2026 09:00:00 +0000\r\n\
              X-Rspamd-Action: no action\r\n\
              X-Spamd-Result: default: False [0.40 / 15.00];\r\n\
@@ -432,7 +505,7 @@ async fn mailbox_at(db: &PgPool, address: &str) -> Uuid {
     .execute(&mut *conn)
     .await
     .unwrap();
-    for (name, role) in [("Inbox", "inbox"), ("Junk", "junk")] {
+    for (name, role) in [("Inbox", "inbox"), ("Archive", "archive"), ("Junk", "junk")] {
         // Each Label takes the Mailbox's next version, as a `MailboxWrite`
         // would give it.
         sqlx::query(

@@ -198,8 +198,8 @@ WITH bare AS (
 )
 INSERT INTO labels (mailbox_id, version, name, role)
 SELECT bare.id, bare.version, l.name, l.role FROM bare
-CROSS JOIN (VALUES ('Inbox', 'inbox'), ('Sent', 'sent'), ('Drafts', 'drafts'),
-                   ('Junk', 'junk'), ('Trash', 'trash')) AS l(name, role);
+CROSS JOIN (VALUES ('Inbox', 'inbox'), ('Archive', 'archive'), ('Sent', 'sent'),
+                   ('Drafts', 'drafts'), ('Junk', 'junk'), ('Trash', 'trash')) AS l(name, role);
 -- The Address smoke sends from, whose name is looked for in the logs, and one
 -- whose name the stand-in asks to try later.
 INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part)

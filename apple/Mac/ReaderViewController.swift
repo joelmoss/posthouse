@@ -230,11 +230,12 @@ final class ReaderViewController: NSViewController {
 }
 
 /// The reader's scrolling content. It takes the keyboard once a Thread is
-/// shown, so Space, the arrows and Page Up and Down scroll it, and `u` and
-/// `s` mark the Thread.
+/// shown, so Space, the arrows and Page Up and Down scroll it, `e` archives the
+/// Thread, and `u` and `s` mark it.
 @MainActor
-final class ReaderDocumentView: NSView, MarksMail {
+final class ReaderDocumentView: NSView, ChangesMail {
     var onMark: (MarkedFlag) -> Void = { _ in }
+    var onArchive: () -> Void = {}
     /// The reader whose Thread this shows, which says whether there is
     /// anything to focus.
     weak var reader: Reader?
@@ -251,7 +252,7 @@ final class ReaderDocumentView: NSView, MarksMail {
             .subtracting([.capsLock, .numericPad, .function])
         if event.charactersIgnoringModifiers == " " && modifiers.subtracting(.shift).isEmpty {
             scroll(byPages: modifiers.contains(.shift) ? -1 : 1)
-        } else if marked(with: event) {
+        } else if tookMailKey(event) {
             return
         } else {
             interpretKeyEvents([event])

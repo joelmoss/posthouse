@@ -2,8 +2,8 @@ import Foundation
 import Observation
 
 /// The sidebar's Mailboxes, each with its Labels in the order the sidebar
-/// lists them: the System labels Inbox, Sent, Drafts, Junk and Trash, then
-/// the rest A–Z.
+/// lists them: the System labels Inbox, Archive, Sent, Drafts, Junk and
+/// Trash, then the rest A–Z.
 ///
 /// The engine says nothing when only a Label changes, but a sync that
 /// changes one ends with a status, so each status and each change to a View
@@ -68,7 +68,9 @@ public final class Sidebar {
         }
     }
 
-    private static let systemOrder: [LabelRole] = [.inbox, .sent, .drafts, .junk, .trash]
+    private static let systemOrder: [LabelRole] = [
+        .inbox, .archive, .sent, .drafts, .junk, .trash,
+    ]
 
     /// System labels first, in their fixed order, then the rest by name as
     /// Finder sorts them.

@@ -71,6 +71,11 @@ extension DroppedAction {
             case (_, let subject?): subject.isEmpty ? "“No Subject”" : "“\(subject)”"
             default: "a message"
             }
+        let added = addLabels.map(\.role)
+        if added.contains(.archive) { return "archive \(mail)" }
+        if added.contains(.inbox) { return "move \(mail) back to the inbox" }
+        // Its Labels may have gone since, so it names none.
+        if add.isEmpty && remove.isEmpty { return "change the labels of \(mail)" }
         if add.contains(.starred) { return "star \(mail)" }
         if remove.contains(.starred) { return "remove the star from \(mail)" }
         return "mark \(mail) as \(add.contains(.read) ? "read" : "unread")"

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO message_labels (mailbox_id, message_id, label_id)\n         SELECT $1, message_id, label_id\n         FROM unnest($2::uuid[]) AS message_id CROSS JOIN unnest($3::uuid[]) AS label_id\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1fc1e3e0a542272f621c34bedbcd67a11dc4d8932c413eb510f96c37d3d4a382"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM message_labels\n         WHERE mailbox_id = $1 AND message_id = ANY($2) AND label_id = ANY($3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7a7153e3f5ec2934dd019c8a91d83011357a7fc65036417aa613e81be375ecbe"
+}

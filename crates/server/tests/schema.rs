@@ -30,6 +30,7 @@ enum Refused {
     ForeignKey,
     Unique,
     Check,
+    Restrict,
 }
 
 fn refusal(result: Result<impl std::fmt::Debug, sqlx::Error>) -> Refused {
@@ -41,6 +42,8 @@ fn refusal(result: Result<impl std::fmt::Debug, sqlx::Error>) -> Refused {
         Refused::Unique
     } else if error.is_check_violation() {
         Refused::Check
+    } else if error.code().as_deref() == Some("23001") {
+        Refused::Restrict
     } else {
         panic!("refused for another reason: {error}")
     }
@@ -527,9 +530,53 @@ async fn a_label_role_is_one_of_the_system_labels(db: PgPool) {
     let workspace = workspace(&db).await;
     let mailbox = mailbox(&db, workspace).await;
 
-    let result = try_label(&db, mailbox, Uuid::now_v7(), "Archive", Some("archive")).await;
+    let result = try_label(&db, mailbox, Uuid::now_v7(), "Snoozed", Some("snoozed")).await;
 
     assert_eq!(refusal(result), Refused::Check);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_system_label_cant_be_renamed_or_deleted_but_goes_with_its_mailbox(db: PgPool) {
+    let db = acting(db).await;
+    let workspace = workspace(&db).await;
+    let mailbox = mailbox(&db, workspace).await;
+    for role in ["inbox", "archive", "sent", "drafts", "junk", "trash"] {
+        let id = Uuid::now_v7();
+        try_label(&db, mailbox, id, role, Some(role)).await.unwrap();
+
+        for change in [
+            "UPDATE labels SET name = 'Old mail' WHERE id = $1",
+            "UPDATE labels SET role = NULL WHERE id = $1",
+            "DELETE FROM labels WHERE id = $1",
+        ] {
+            let result = sqlx::query(change).bind(id).execute(&db).await;
+            assert_eq!(refusal(result), Refused::Restrict, "{role}: {change}");
+        }
+        // As when the server gives it a new version.
+        sqlx::query("UPDATE labels SET version = 2 WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    let own = Uuid::now_v7();
+    try_label(&db, mailbox, own, "Receipts", None)
+        .await
+        .unwrap();
+    for change in [
+        "UPDATE labels SET name = 'Bills' WHERE id = $1",
+        "DELETE FROM labels WHERE id = $1",
+    ] {
+        sqlx::query(change).bind(own).execute(&db).await.unwrap();
+    }
+
+    sqlx::query("DELETE FROM mailboxes WHERE id = $1")
+        .bind(mailbox)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    assert_eq!(count(&db, "SELECT count(*) FROM labels").await, 0);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

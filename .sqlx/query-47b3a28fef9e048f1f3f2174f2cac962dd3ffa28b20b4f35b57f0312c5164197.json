@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.id FROM messages m\n           CROSS JOIN LATERAL (\n               SELECT coalesce(array_agg(label_id), '{}') AS ids FROM message_labels\n               WHERE mailbox_id = m.mailbox_id AND message_id = m.id\n           ) AS carried\n           WHERE m.mailbox_id = $1 AND m.id = ANY($2)\n             AND (carried.ids && $4 OR NOT carried.ids @> $3)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "47b3a28fef9e048f1f3f2174f2cac962dd3ffa28b20b4f35b57f0312c5164197"
+}

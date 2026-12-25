@@ -80,11 +80,41 @@ public final class MailActions {
             let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
             let set = set ?? !thread.shows(flag)
             let change = Change(
-                flag: flag, set: set, mailboxID: mailboxID,
-                messageIDs: flag.targets(in: thread, set: set))
+                mailboxID: mailboxID,
+                what: .flag(flag, set: set, messageIDs: flag.targets(in: thread, set: set)))
             let changed = try await actions.make(change, engine: engine, quietly: false)
-            if let undo, !changed.messageIDs.isEmpty {
+            if let undo, !changed.isEmpty {
                 actions.offer(toUndo: changed, called: flag.title(set: set), in: undo)
+            }
+        }
+    }
+
+    /// Whether the Thread can be archived: it is in the Inbox, and its Mailbox has an Archive. One
+    /// on a server from before there was an Archive has none.
+    public func canArchive(mailboxID: Uuid, threadID: Uuid) -> Bool {
+        guard let engine = session?.engine,
+            let (inbox, _) = try? engine.inboxAndArchive(of: mailboxID),
+            let labels = try? engine.threadLabels(mailboxId: mailboxID, threadId: threadID)
+        else { return false }
+        return labels.contains(inbox)
+    }
+
+    /// Archives a Thread: takes Inbox off the Messages that carry it, and adds Archive. Undoing it
+    /// puts back the Labels that each of them had.
+    public func archive(mailboxID: Uuid, threadID: Uuid, undo: UndoManager?) {
+        enqueue(byPerson: true) { actions, engine in
+            guard let (inbox, archive) = try engine.inboxAndArchive(of: mailboxID) else { return }
+            // Read once the changes before this one show.
+            let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
+            let inInbox = thread.filter { $0.labels.contains(inbox) }.map(\.id)
+            let change = Change(
+                mailboxID: mailboxID,
+                what: .labels(
+                    [LabelChange(messageIds: inInbox, add: [archive], remove: [inbox])],
+                    archives: true))
+            let changed = try await actions.make(change, engine: engine, quietly: false)
+            if let undo, !changed.isEmpty {
+                actions.offer(toUndo: changed, called: "Archive", in: undo)
             }
         }
     }
@@ -94,7 +124,7 @@ public final class MailActions {
     func markRead(mailboxID: Uuid, messageID: Uuid) async -> Bool {
         let kept = enqueue(byPerson: false) { actions, engine in
             let change = Change(
-                flag: .read, set: true, mailboxID: mailboxID, messageIDs: [messageID])
+                mailboxID: mailboxID, what: .flag(.read, set: true, messageIDs: [messageID]))
             _ = try await actions.make(change, engine: engine, quietly: true)
         }
         return await kept?.value ?? false
@@ -109,10 +139,42 @@ public final class MailActions {
     }
 
     private struct Change {
-        var flag: MarkedFlag
-        var set: Bool
+        enum What {
+            case flag(MarkedFlag, set: Bool, messageIDs: [Uuid])
+            /// Archiving, or putting back what it changed.
+            case labels([LabelChange], archives: Bool)
+        }
         var mailboxID: Uuid
-        var messageIDs: [Uuid]
+        var what: What
+
+        var isEmpty: Bool {
+            switch what {
+            case .flag(_, _, let messageIDs): messageIDs.isEmpty
+            case .labels(let changes, _): changes.isEmpty
+            }
+        }
+
+        /// What VoiceOver says once it has been made.
+        var outcome: String {
+            switch what {
+            case .flag(let flag, let set, _): flag.outcome(set: set)
+            case .labels(_, let archives): archives ? "Archived" : "Moved back to Inbox"
+            }
+        }
+
+        var opposite: Change {
+            var opposite = self
+            switch what {
+            case .flag(let flag, let set, let messageIDs):
+                opposite.what = .flag(flag, set: !set, messageIDs: messageIDs)
+            case .labels(let changes, let archives):
+                opposite.what = .labels(
+                    changes.map {
+                        LabelChange(messageIds: $0.messageIds, add: $0.remove, remove: $0.add)
+                    }, archives: !archives)
+            }
+            return opposite
+        }
     }
 
     /// Takes a change, to be made once those before it have been. Nil if none can be taken now.
@@ -148,12 +210,17 @@ public final class MailActions {
     /// Makes the change, and returns it with only the Messages it changed.
     private func make(_ change: Change, engine: Engine, quietly: Bool) async throws -> Change {
         var changed = change
-        changed.messageIDs = try await engine.setFlag(
-            mailboxId: change.mailboxID, messageIds: change.messageIDs, flag: change.flag.flag,
-            set: change.set)
-        if !changed.messageIDs.isEmpty {
-            announce(change.flag.outcome(set: change.set), quietly)
+        switch change.what {
+        case .flag(let flag, let set, let messageIDs):
+            let changedIDs = try await engine.setFlag(
+                mailboxId: change.mailboxID, messageIds: messageIDs, flag: flag.flag, set: set)
+            changed.what = .flag(flag, set: set, messageIDs: changedIDs)
+        case .labels(let changes, let archives):
+            let done = try await engine.changeLabels(
+                mailboxId: change.mailboxID, changes: changes)
+            changed.what = .labels(done, archives: archives)
         }
+        if !changed.isEmpty { announce(change.outcome, quietly) }
         return changed
     }
 
@@ -161,8 +228,7 @@ public final class MailActions {
     private func offer(toUndo change: Change, called name: String, in undo: UndoManager) {
         undo.registerUndo(withTarget: self) { [weak undo] actions in
             guard actions.session?.takesChanges == true else { return }
-            var opposite = change
-            opposite.set.toggle()
+            let opposite = change.opposite
             // At once, while the undo is under way, so that it is kept as the redo.
             if let undo { actions.offer(toUndo: opposite, called: name, in: undo) }
             actions.enqueue(byPerson: true) { actions, engine in
@@ -170,6 +236,17 @@ public final class MailActions {
             }
         }
         undo.setActionName(name)
+    }
+}
+
+extension Engine {
+    /// The IDs of the Mailbox's Inbox and Archive labels, once it has both.
+    fileprivate func inboxAndArchive(of mailboxID: Uuid) throws -> (inbox: Uuid, archive: Uuid)? {
+        let labels = try labels(mailboxId: mailboxID)
+        guard let inbox = labels.first(where: { $0.role == .inbox }),
+            let archive = labels.first(where: { $0.role == .archive })
+        else { return nil }
+        return (inbox.id, archive.id)
     }
 }
 

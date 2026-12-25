@@ -24,7 +24,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use uuid::Uuid;
 
 pub use bodies::BodySource;
-pub use outbox::{DropReason, DroppedAction};
+pub use outbox::{DropReason, DroppedAction, LabelChange};
 pub use writes::Writes;
 
 /// The migrations, in order. A store's `user_version` is how many of them it
@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0003_history.sql"),
     include_str!("store/migrations/0004_last_me.sql"),
     include_str!("store/migrations/0005_outbox.sql"),
+    include_str!("store/migrations/0006_dropped_labels.sql"),
 ];
 
 /// How many read-only connections the pool keeps.
@@ -405,6 +406,7 @@ fn wal_of(path: &Path) -> PathBuf {
 fn role_name(role: LabelRole) -> &'static str {
     match role {
         LabelRole::Inbox => "inbox",
+        LabelRole::Archive => "archive",
         LabelRole::Sent => "sent",
         LabelRole::Drafts => "drafts",
         LabelRole::Junk => "junk",
@@ -415,6 +417,7 @@ fn role_name(role: LabelRole) -> &'static str {
 fn role_from_name(name: &str) -> Option<LabelRole> {
     match name {
         "inbox" => Some(LabelRole::Inbox),
+        "archive" => Some(LabelRole::Archive),
         "sent" => Some(LabelRole::Sent),
         "drafts" => Some(LabelRole::Drafts),
         "junk" => Some(LabelRole::Junk),

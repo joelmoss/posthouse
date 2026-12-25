@@ -222,11 +222,12 @@ website and Mac app allow one Workspace, one Domain and one Mailbox.
 ## Threads and labels
 
 **Labels, not folders.** Mail is organised with labels only. Every Mailbox has
-the system labels Inbox, Sent, Drafts, Junk and Trash; users add their own.
-Labels sit on individual Messages, and a Thread shows the labels of all its
-Messages, so marking one reply as Junk doesn't move the whole conversation
-([ADR 0008](adr/0008-labels-on-messages.md)). M2 adds a sixth, Archive, and
-archiving replaces Inbox with it
+the system labels Inbox, Archive, Sent, Drafts, Junk and Trash, which nobody
+can rename or delete; users add their own. Labels sit on individual Messages,
+and a Thread shows the labels of all its Messages, so marking one reply as Junk
+doesn't move the whole conversation
+([ADR 0008](adr/0008-labels-on-messages.md)). Archiving a Thread replaces Inbox
+with Archive on the Messages that carry it
 ([ADR 0025](adr/0025-archive-is-a-system-label.md)).
 
 **Threads.** Within one Mailbox, Messages are grouped by their `References`
@@ -632,6 +633,22 @@ supports macOS 26 and later.
 - **Accessibility.** It comes from the native controls. A VoiceOver
   read-through by a person is still pending.
 
+### Archiving
+
+- **Keys:** `e` archives, in the Thread list and the reader. The Message menu
+  (`⌃⌘A`, as in Mail) and the toolbar do the same. Holding `e` down archives one
+  Thread, not the whole Inbox.
+- **Which Thread:** the one that marking acts on, below. Only a Thread with a
+  Message in Inbox can be archived. The commands are off for any other, and in a
+  Mailbox whose server hasn't given it an Archive yet.
+- **The selection** moves to the Thread below as soon as one is archived from the
+  Inbox, or to the one above from the last. After the only one, nothing is selected
+  and the list says "No Mail in Inbox". In another View the Thread stays, and so
+  does the selection. Moving on opens nothing, so nothing becomes Read, and the
+  reader keeps the Thread it shows.
+- **Undo** puts back the Labels each Message had. The selection stays where it is.
+- **A reply** arrives in Inbox, so its Thread shows in both Inbox and Archive.
+
 ### Read and Starred
 
 - **Read.** A Message becomes Read once its body has been on screen for one
@@ -688,8 +705,8 @@ arrive in M2.
   between panes, `⇧⌘N` syncs now (as Mail's Get All New Mail), leaving `⌘R`
   for Reply.
 - **The sidebar** heads each Mailbox with its primary address ("Mailbox"
-  without one), then lists its System labels in a fixed order (Inbox, Sent,
-  Drafts, Junk, Trash) and its Labels A–Z, with no counts.
+  without one), then lists its System labels in a fixed order (Inbox,
+  Archive, Sent, Drafts, Junk, Trash) and its Labels A–Z, with no counts.
 - **Empty Views** say "Getting your mail…" until first sync is done, then
   "No Mail in Junk" and so on.
 - **Live changes** keep the selection on the same Thread and hold the

@@ -466,6 +466,12 @@ iPhone keeps is decided in M4.)
          "role": "inbox"
        },
        {
+         "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d22",
+         "version": 1,
+         "name": "Archive",
+         "role": "archive"
+       },
+       {
          "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d21",
          "version": 1041,
          "name": "Work/Clients",
@@ -560,11 +566,19 @@ downloading a body. A draft is a Message carrying the Drafts label.
 | `id` | The Label's ID |
 | `version` | The version at which it last changed |
 | `name` | Its name, unique within the Mailbox (ignoring case) |
-| `role` | `inbox`, `sent`, `drafts`, `junk` or `trash` for a system label, and `archive` from M2; `null` for others |
+| `role` | `inbox`, `archive`, `sent`, `drafts`, `junk` or `trash` for a system label; `null` for others |
 
 - Messages refer to Labels by ID, so renaming a Label changes one object.
 - Apps find system labels by `role`, whatever their name or language. A
   system label can't be renamed or deleted.
+- `archive` is new in M2. An engine from before it can't read a page that has a
+  Label with that role, so its sync stops there, and goes on from the same
+  version once the app is updated. So the app is updated before the server adds
+  the Label. An engine that knows the role offers no archiving until its Mailbox
+  has the Label.
+- Each Mailbox made before then gains the Label at a new version, so its Devices
+  hear of it as of any change. A person's own Label called Archive becomes
+  "Archive 2", or the next number free, on the same Messages.
 - **Nesting** comes from `/` in the name: `Work/Clients` sits under `Work`.
   There is no parent field. Folders from imported providers arrive this way.
 - **Deleting a Label** removes it from every Message that carries it, in the
@@ -849,10 +863,26 @@ POST /v1/mailboxes/{mailbox_id}/actions
 
 A Flag or Label in both `add` and `remove` ends up removed.
 
-Archiving is a `change_labels` that removes Inbox and adds Archive, a System
-label that M2 adds with the `role` `archive`
-([ADR 0025](../adr/0025-archive-is-a-system-label.md)). Snooze and send-later
-arrive in M5.
+**Archiving** a Thread is a `change_labels` that removes Inbox and adds Archive,
+the System label with the `role` `archive`
+([ADR 0025](../adr/0025-archive-is-a-system-label.md)). It names only the
+Messages that carry Inbox, so a sent reply in the Thread isn't archived:
+
+```json
+{
+  "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d35",
+  "type": "change_labels",
+  "message_ids": ["0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d10"],
+  "add": ["0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d22"],
+  "remove": ["0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d20"]
+}
+```
+
+Undoing it is another `change_labels`, the opposite of what the first did to each
+Message on the Device. A Message that carried Archive already keeps it, so it
+needs an Action of its own.
+
+Snooze and send-later arrive in M5.
 
 **Junk changes Threads.** A Message that gains Junk moves to a Thread of its
 own, and one that loses it is threaded as if it had just arrived. The server
@@ -870,7 +900,8 @@ changes only the Labels, and gets the new `thread_id` with the changes.
   someone else already deleted. Saving a draft is the one exception (see
   [Drafts](#drafts)).
 - **New mail arrives with Inbox,** so its Thread shows in the inbox again,
-  whatever happened to the Thread's earlier Messages.
+  whatever happened to the Thread's earlier Messages. If they are archived, it
+  shows in both Inbox and Archive.
 - **Drafts:** if two Devices edit one draft, both copies are kept (see
   [Drafts](#drafts)).
 
