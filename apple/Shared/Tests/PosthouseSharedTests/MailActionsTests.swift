@@ -118,15 +118,107 @@ private struct Mail {
     #expect(mail.said.lines.isEmpty)
 }
 
+// MARK: - Archiving
+
+/// A Thread with a Message in Inbox and a Label of the person's, one they sent, and one that was in
+/// Inbox and Archive both.
+@MainActor
+private struct Archivable {
+    let mail: Mail
+    let archive = aLabel("Archive", .archive)
+    let sent = UUID()
+    let work = UUID()
+
+    init() throws {
+        mail = try Mail()
+        let (inbox, thread) = (mail.engine.inboxLabel.id, mail.newest.threadId)
+        mail.engine.moreLabels = [archive]
+        mail.engine.threadMessages[thread] = [
+            aMessage(threadID: thread, labels: [inbox, work]),
+            aMessage(threadID: thread, labels: [sent]),
+            aMessage(threadID: thread, labels: [archive.id, inbox]),
+        ]
+    }
+
+    /// Each Message's Labels, oldest first.
+    var labels: [Set<Uuid>] {
+        mail.engine.threadMessages[mail.newest.threadId]!.map { Set($0.labels) }
+    }
+
+    var canArchive: Bool {
+        mail.session.actions.canArchive(
+            mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId)
+    }
+
+    func archiveThread() async {
+        mail.session.actions.archive(
+            mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId, undo: mail.undo)
+        await mail.session.actions.finish()
+    }
+}
+
+@MainActor
+@Test func archivingTakesAThreadOutOfTheInboxAndUndoPutsItBackAsItWas() async throws {
+    let thread = try Archivable()
+    let mail = thread.mail
+    let before = thread.labels
+    let archived: [Set<Uuid>] = [
+        [thread.archive.id, thread.work], [thread.sent], [thread.archive.id],
+    ]
+    #expect(thread.canArchive)
+
+    await thread.archiveThread()
+    #expect(thread.labels == archived)
+    #expect(!thread.canArchive)
+    #expect(mail.undo.undoActionName == "Archive")
+
+    mail.undo.undo()
+    await mail.session.actions.finish()
+    #expect(thread.labels == before)
+    #expect(mail.undo.redoActionName == "Archive")
+
+    mail.undo.redo()
+    await mail.session.actions.finish()
+    #expect(thread.labels == archived)
+    #expect(mail.said.lines == ["Archived", "Moved back to Inbox", "Archived"])
+}
+
+@MainActor
+@Test func whatIsntInTheInboxCantBeArchived() async throws {
+    let thread = try Archivable()
+    let mail = thread.mail
+    await thread.archiveThread()
+    mail.undo.removeAllActions()
+
+    await thread.archiveThread()
+
+    #expect(!mail.undo.canUndo)
+    #expect(mail.said.lines == ["Archived"])
+}
+
+/// As on a server from before there was one.
+@MainActor
+@Test func nothingCanBeArchivedInAMailboxWithNoArchive() async throws {
+    let thread = try Archivable()
+    let before = thread.labels
+    thread.mail.engine.moreLabels = []
+
+    #expect(!thread.canArchive)
+    await thread.archiveThread()
+
+    #expect(thread.labels == before)
+}
+
 // MARK: - Changes given up
 
 private func dropped(
     _ position: Int64 = 1, add: [Flag] = [.starred], remove: [Flag] = [], count: UInt32 = 1,
-    subject: String? = "Lunch", reason: DropReason = .tooOld
+    subject: String? = "Lunch", reason: DropReason = .tooOld,
+    addLabels: [MailLabel] = [], removeLabels: [MailLabel] = []
 ) -> DroppedAction {
     DroppedAction(
-        position: position, add: add, remove: remove, messageCount: count, subject: subject,
-        reason: reason)
+        position: position, add: add, remove: remove, addLabels: addLabels,
+        removeLabels: removeLabels, messageCount: count, subject: subject, reason: reason)
 }
 
 @MainActor
@@ -148,6 +240,24 @@ private func dropped(
             "Posthouse couldn’t mark 12 messages as read. "
                 + "It waited over 90 days to reach the server.",
             "Posthouse couldn’t mark a message as unread. You can’t open its mailbox any more.",
+        ])
+}
+
+@MainActor
+@Test func aDroppedChangeOfLabelsSaysWhatItWouldHaveDone() {
+    let (inbox, archive) = (aLabel("Inbox", .inbox), aLabel("Archive", .archive))
+    let changes = [
+        dropped(add: [], addLabels: [archive], removeLabels: [inbox]),
+        dropped(add: [], count: 3, addLabels: [inbox], removeLabels: [archive]),
+        // They had gone from the store.
+        dropped(add: []),
+    ]
+    let why = "It waited over 90 days to reach the server."
+    #expect(
+        changes.map(\.explanation) == [
+            "Posthouse couldn’t archive “Lunch”. \(why)",
+            "Posthouse couldn’t move 3 messages back to the inbox. \(why)",
+            "Posthouse couldn’t change the labels of “Lunch”. \(why)",
         ])
 }
 

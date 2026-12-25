@@ -116,6 +116,7 @@ fn label_role(role: Option<&str>) -> Result<Option<LabelRole>, Problem> {
     Ok(match role {
         None => None,
         Some("inbox") => Some(LabelRole::Inbox),
+        Some("archive") => Some(LabelRole::Archive),
         Some("sent") => Some(LabelRole::Sent),
         Some("drafts") => Some(LabelRole::Drafts),
         Some("junk") => Some(LabelRole::Junk),

@@ -10,6 +10,7 @@ import PosthouseTestSupport
     engine.moreLabels = [
         aLabel("Receipts"), aLabel("Trash", .trash), aLabel("bills"), aLabel("Junk", .junk),
         aLabel("Travel"), aLabel("Sent", .sent), aLabel("Drafts", .drafts),
+        aLabel("Archive", .archive),
     ]
 
     let sidebar = Sidebar(session: session)
@@ -17,7 +18,7 @@ import PosthouseTestSupport
     #expect(sidebar.sections.map(\.title) == ["joel@example.com"])
     #expect(
         sidebar.sections[0].labels.map(\.name) == [
-            "Inbox", "Sent", "Drafts", "Junk", "Trash", "bills", "Receipts", "Travel",
+            "Inbox", "Archive", "Sent", "Drafts", "Junk", "Trash", "bills", "Receipts", "Travel",
         ])
 }
 

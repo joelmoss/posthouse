@@ -12,7 +12,7 @@ use posthouse_engine::engine::{
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::lost_changes::{self, LostChanges};
-use posthouse_engine::store::{DropReason, LastMe, Row, Store, View};
+use posthouse_engine::store::{DropReason, LabelChange, LastMe, Row, Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::TransportError;
 use posthouse_protocol::{Action, Change, Flag, LabelRole, Message, Platform, TokenPair};
@@ -372,8 +372,9 @@ async fn a_rejected_actions_effect_goes_and_the_reason_is_kept_until_told() {
     let dropped = d.store().dropped_actions().unwrap();
     assert_eq!(dropped.len(), 1);
     assert_eq!(dropped[0].subject.as_deref(), Some("Lunch"));
-    let Change::ChangeFlags { add, .. } = &dropped[0].change;
-    assert_eq!(*add, [Flag::Starred]);
+    assert!(
+        matches!(&dropped[0].change, Change::ChangeFlags { add, .. } if *add == [Flag::Starred])
+    );
     let DropReason::Rejected(why) = &dropped[0].reason else {
         panic!("{dropped:?}")
     };
@@ -718,6 +719,7 @@ async fn a_long_outbox_goes_in_batches_the_server_takes_in_order() {
     assert_eq!(acted.len(), 122);
     let read = |action: &Action| match &action.change {
         Change::ChangeFlags { add, .. } => add.contains(&Flag::Read),
+        change => panic!("{change:?}"),
     };
     let order: Vec<bool> = acted[2..].iter().map(read).collect();
     assert_eq!(order, (0..120).map(|n| n % 2 == 0).collect::<Vec<_>>());
@@ -912,4 +914,329 @@ async fn someone_signing_out_leaves_no_count() {
 
     assert_eq!(d.recorder.signed_out().await, SignedOutReason::SignedOut);
     assert_eq!(d.lost(), None);
+}
+
+// Archiving
+
+/// A Thread of a Device's, to archive: some of its Messages carry Inbox, and some never did.
+struct Mixed {
+    device: Device,
+    inbox: Uuid,
+    archive: Uuid,
+    /// Oldest first, as `labels` lists them.
+    messages: Vec<Message>,
+}
+
+impl Mixed {
+    async fn new() -> Mixed {
+        let device = Device::new().await;
+        let (server, mailbox) = (&device.server, device.mailbox);
+        let inbox = server.label(mailbox, LabelRole::Inbox);
+        let archive = server.label(mailbox, LabelRole::Archive);
+        let sent = server.label(mailbox, LabelRole::Sent);
+        let work = server.add_label(mailbox, "Work");
+        let thread = device.message.thread_id;
+        let mut messages = vec![device.message.clone()];
+        for labels in [&[inbox, work][..], &[sent], &[inbox, archive], &[]] {
+            messages.push(reply(&device, thread, labels));
+        }
+        device
+            .recorder
+            .idle_after(|| device.engine.sync_now())
+            .await;
+        Mixed {
+            device,
+            inbox,
+            archive,
+            messages,
+        }
+    }
+
+    async fn change(&self, changes: Vec<LabelChange>) -> Vec<LabelChange> {
+        let d = &self.device;
+        d.engine.change_labels(d.mailbox, changes).await.unwrap()
+    }
+
+    /// As the app does: only the Messages in Inbox.
+    async fn archive(&self) -> Vec<LabelChange> {
+        let in_inbox = self
+            .messages
+            .iter()
+            .filter(|m| m.labels.contains(&self.inbox));
+        self.change(vec![LabelChange {
+            message_ids: in_inbox.map(|m| m.id).collect(),
+            add: vec![self.archive],
+            remove: vec![self.inbox],
+        }])
+        .await
+    }
+
+    async fn undo(&self, done: Vec<LabelChange>) -> Vec<LabelChange> {
+        let opposite = |change: LabelChange| LabelChange {
+            message_ids: change.message_ids,
+            add: change.remove,
+            remove: change.add,
+        };
+        self.change(done.into_iter().map(opposite).collect()).await
+    }
+
+    /// Each Message's Labels as the reader shows them, then as the server has them.
+    fn labels(&self) -> [Vec<Vec<Uuid>>; 2] {
+        let d = &self.device;
+        let thread = d.store().thread(d.mailbox, d.message.thread_id).unwrap();
+        let on_server = |m: &Message| d.server.labels(d.mailbox, m.id);
+        [
+            thread.into_iter().map(|m| sorted(m.labels)).collect(),
+            self.messages.iter().map(on_server).map(sorted).collect(),
+        ]
+    }
+
+    fn before(&self) -> Vec<Vec<Uuid>> {
+        self.messages
+            .iter()
+            .map(|m| sorted(m.labels.clone()))
+            .collect()
+    }
+
+    fn archived(&self) -> Vec<Vec<Uuid>> {
+        let mut labels = self.before();
+        for labels in &mut labels {
+            if labels.contains(&self.inbox) {
+                labels.retain(|label| ![self.inbox, self.archive].contains(label));
+                labels.push(self.archive);
+                labels.sort_unstable();
+            }
+        }
+        labels
+    }
+
+    /// The Thread's row in the Label's View, if it is there.
+    fn row_in(&self, label_id: Uuid) -> Option<Row> {
+        let mailbox_id = self.device.mailbox;
+        let view = View {
+            mailbox_id,
+            label_id,
+        };
+        let store = self.device.store();
+        let rows = store.rows(view, 0, 100).unwrap();
+        assert_eq!(rows.len(), store.row_count(view).unwrap() as usize);
+        rows.into_iter().next()
+    }
+}
+
+fn sorted(mut labels: Vec<Uuid>) -> Vec<Uuid> {
+    labels.sort_unstable();
+    labels
+}
+
+/// New mail in the Thread.
+fn reply(d: &Device, thread: Uuid, labels: &[Uuid]) -> Message {
+    let mut message = d
+        .server
+        .deliver(d.mailbox, "Lunch", "bo@example.org", labels);
+    d.server
+        .change(d.mailbox, message.id, |m| m.thread_id = thread);
+    message.thread_id = thread;
+    message
+}
+
+#[tokio::test(start_paused = true)]
+async fn archiving_offline_moves_the_thread_between_views_at_once() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+
+    m.archive().await;
+
+    assert_eq!(m.labels(), [m.archived(), m.before()]);
+    assert_eq!(m.row_in(m.inbox), None);
+    // Sorted by the newest it archived, though later Messages aren't in Archive.
+    let row = m.row_in(m.archive).unwrap();
+    assert_eq!(row.sorted_at, m.messages[3].received_at);
+    assert_eq!(row.received_at, m.messages[4].received_at);
+    let labels = d.store().thread_labels(d.mailbox, d.message.thread_id);
+    let labels = labels.unwrap();
+    assert!(labels.contains(&m.archive) && !labels.contains(&m.inbox));
+    let mailbox_id = d.mailbox;
+    for label_id in [m.inbox, m.archive] {
+        let view = View {
+            mailbox_id,
+            label_id,
+        };
+        let named = |h: &Heard| matches!(h, Heard::Views(views) if views.contains(&view));
+        assert!(d.recorder.count(named) > 0);
+    }
+    // Again, it has nothing left to do.
+    assert_eq!(m.archive().await, []);
+    assert_eq!(d.store().unsent_actions().unwrap(), 1);
+
+    d.server.set_offline(false);
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    assert_eq!(m.labels(), [m.archived(), m.archived()]);
+    assert!(m.row_in(m.archive).is_some() && m.row_in(m.inbox).is_none());
+    assert!(d.outbox_is_empty());
+}
+
+/// Undone while the archive waits, once the server has it but the Device hasn't synced that, and
+/// once it has.
+#[tokio::test(start_paused = true)]
+async fn undoing_an_archive_puts_back_the_labels_each_message_had() {
+    for when in ["waiting", "sent", "synced"] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        let archived = match when {
+            "waiting" => {
+                d.server.set_offline(true);
+                d.recorder.failure_after(|| d.engine.sync_now()).await;
+                m.archive().await
+            }
+            "sent" => {
+                d.server.fail_next(to("/changes"), offline());
+                let failures = d.recorder.failures();
+                let archived = m.archive().await;
+                d.recorder.until(|| d.recorder.failures() > failures).await;
+                assert_eq!(m.labels()[1], m.archived());
+                assert!(!d.outbox_is_empty());
+                archived
+            }
+            _ => {
+                let idles = d.recorder.idles();
+                let archived = m.archive().await;
+                d.recorder.until(|| d.recorder.idles() > idles).await;
+                assert!(d.outbox_is_empty());
+                archived
+            }
+        };
+
+        let undone = m.undo(archived.clone()).await;
+
+        assert_eq!(m.labels()[0], m.before(), "{when}");
+        assert_eq!(
+            m.row_in(m.inbox).unwrap().sorted_at,
+            m.messages[3].received_at
+        );
+        d.server.set_offline(false);
+        d.recorder.idle_after(|| d.engine.sync_now()).await;
+        assert_eq!(m.labels(), [m.before(), m.before()], "{when}");
+        assert!(d.outbox_is_empty());
+
+        // And the undo's opposite archives it again.
+        m.undo(undone).await;
+        assert_eq!(m.labels()[0], m.archived(), "{when}");
+    }
+}
+
+/// The reply comes while the archive waits, or after it has synced.
+#[tokio::test(start_paused = true)]
+async fn a_reply_to_an_archived_thread_shows_it_in_inbox_and_archive() {
+    for waiting in [true, false] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        if waiting {
+            d.server.set_offline(true);
+            d.recorder.failure_after(|| d.engine.sync_now()).await;
+        }
+        let archived = m.archive().await;
+        d.server.set_offline(false);
+        let new = reply(d, d.message.thread_id, &[m.inbox]);
+        d.recorder.idle_after(|| d.engine.sync_now()).await;
+
+        assert_eq!(m.row_in(m.inbox).unwrap().sorted_at, new.received_at);
+        let row = m.row_in(m.archive).unwrap();
+        assert_eq!(row.sorted_at, m.messages[3].received_at);
+
+        // Undoing the archive leaves the reply alone.
+        m.undo(archived).await;
+        let mut before = m.before();
+        before.push(vec![m.inbox]);
+        assert_eq!(m.labels()[0], before);
+    }
+}
+
+/// The other Device's change syncs first, while the server can't take the archive.
+#[tokio::test(start_paused = true)]
+async fn archiving_keeps_a_label_another_device_added() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    m.archive().await;
+    let travel = d.server.add_label(d.mailbox, "Travel");
+    d.server
+        .change(d.mailbox, d.message.id, |m| m.labels.push(travel));
+
+    d.server.set_offline(false);
+    d.server
+        .fail_next(to("/actions"), Ok(problem(500, "broken", None)));
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+
+    let both = sorted(vec![m.archive, travel]);
+    let [shown, on_server] = m.labels();
+    assert_eq!(shown[0], both);
+    assert_eq!(on_server[0], sorted(vec![m.inbox, travel]));
+    let idles = d.recorder.idles();
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+    for labels in m.labels() {
+        assert_eq!(labels[0], both);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_archive_names_its_labels_though_the_mailbox_has_gone() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    d.server.add_mailbox();
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    m.archive().await;
+    d.server.remove_mailbox(d.mailbox);
+
+    d.server.set_offline(false);
+    d.recorder.idle_after(|| d.engine.refresh_mailboxes()).await;
+
+    let dropped = d.store().dropped_actions().unwrap();
+    let roles: Vec<_> = dropped[0].labels.iter().map(|label| label.role).collect();
+    assert_eq!(roles, [Some(LabelRole::Archive), Some(LabelRole::Inbox)]);
+}
+
+/// The fake server refuses an Action that names more than 1,000 Messages.
+#[tokio::test(start_paused = true)]
+async fn a_change_of_labels_to_many_messages_is_split() {
+    let d = Device::new().await;
+    let inbox = d.server.label(d.mailbox, LabelRole::Inbox);
+    let archive = d.server.label(d.mailbox, LabelRole::Archive);
+    let message_ids: Vec<Uuid> = (0..1500)
+        .map(|_| {
+            let message = d
+                .server
+                .deliver(d.mailbox, "Many", "ada@example.org", &[inbox]);
+            message.id
+        })
+        .collect();
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    let change = LabelChange {
+        message_ids: message_ids.clone(),
+        add: vec![archive],
+        remove: vec![inbox],
+    };
+    let idles = d.recorder.idles();
+
+    let done = d
+        .engine
+        .change_labels(d.mailbox, vec![change.clone()])
+        .await;
+
+    assert_eq!(done.unwrap(), [change]);
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+    let sizes: Vec<_> = d.server.acted(d.mailbox).iter().map(names).collect();
+    assert_eq!(sizes, [1000, 500]);
+    assert_eq!(d.server.labels(d.mailbox, message_ids[1499]), [archive]);
+}
+
+/// How many Messages the Action names.
+fn names(action: &Action) -> usize {
+    let (Change::ChangeFlags { message_ids, .. } | Change::ChangeLabels { message_ids, .. }) =
+        &action.change;
+    message_ids.len()
 }

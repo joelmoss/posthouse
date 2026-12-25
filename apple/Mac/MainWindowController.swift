@@ -81,8 +81,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         listController.tableView.nextKeyView = readerController.documentView
         readerController.nextKeyViewAfterReader = sidebarController.outlineView
 
-        for pane in [listController.tableView, readerController.documentView] as [any MarksMail] {
+        for pane in [listController.tableView, readerController.documentView] as [any ChangesMail] {
             pane.onMark = { [weak self] flag in self?.mark(flag, set: nil) }
+            pane.onArchive = { [weak self] in self?.archiveThread(nil) }
         }
         listController.onChange = { [weak self] in self?.showMarks() }
         readerController.onChange = { [weak self] in self?.showMarks() }
@@ -96,7 +97,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         fatalError("not from a nib")
     }
 
-    // MARK: - Marking mail
+    // MARK: - Archiving and marking mail
 
     /// The Thread the commands act on: the reader's while the keyboard is there, or the one
     /// selected in the list. With none selected, the reader's all the same.
@@ -113,6 +114,29 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         }
         guard let shown = reader.shown, !reader.messages.isEmpty else { return nil }
         return (shown.mailboxID, shown.threadID, reader.messages.shows)
+    }
+
+    /// Archives the Thread. The selection moves on if that takes it out of the Inbox on show, so
+    /// the next key acts on the next Thread. The reader keeps what it shows.
+    @objc func archiveThread(_ sender: Any?) {
+        guard canArchive, let target else {
+            NSSound.beep()
+            return
+        }
+        session.actions.archive(
+            mailboxID: target.mailboxID, threadID: target.threadID, undo: window?.undoManager)
+        let list = listController.list
+        if list.labelRole == .inbox, list.view?.mailboxId == target.mailboxID,
+            list.selectedThreadID == target.threadID
+        {
+            listController.selectNext()
+        }
+    }
+
+    private var canArchive: Bool {
+        guard session.takesChanges, let target else { return false }
+        return session.actions.canArchive(
+            mailboxID: target.mailboxID, threadID: target.threadID)
     }
 
     /// Sets or clears the Flag, or switches it when `set` is nil.
@@ -152,6 +176,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(archiveThread(_:)) { return canArchive }
         guard let flag = Self.flag(of: menuItem.action) else { return true }
         let target = target
         let set = target.map { !$0.shows(flag) } ?? true
@@ -161,6 +186,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     }
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        if item.action == #selector(archiveThread(_:)) { return canArchive }
         guard let flag = Self.flag(of: item.action) else { return true }
         let target = target
         let set = target.map { !$0.shows(flag) } ?? true
@@ -205,7 +231,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     // MARK: - Toolbar
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .markRead, .markStarred]
+        [
+            .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .archive, .markRead,
+            .markStarred,
+        ]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -218,6 +247,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     ) -> NSToolbarItem? {
         let action: Selector
         switch itemIdentifier {
+        case .archive: action = #selector(archiveThread(_:))
         case .markRead: action = #selector(markRead(_:))
         case .markStarred: action = #selector(markStarred(_:))
         default: return nil
@@ -226,6 +256,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         item.isBordered = true
         item.target = self
         item.action = action
+        if itemIdentifier == .archive {
+            item.label = "Archive"
+            item.toolTip = "Archive"
+            item.image = NSImage(
+                systemSymbolName: "archivebox", accessibilityDescription: "Archive")
+        }
         item.isEnabled = validateToolbarItem(item)
         return item
     }
@@ -243,20 +279,24 @@ final class MailWindow: NSWindow {
     }
 }
 
-/// A pane whose keys mark mail: `u` as read or unread, and `s` with a star.
+/// A pane whose keys change mail: `e` archives it, `u` marks it as read or unread, and `s` stars
+/// it.
 @MainActor
-protocol MarksMail: NSResponder {
+protocol ChangesMail: NSResponder {
     var onMark: (MarkedFlag) -> Void { get set }
+    var onArchive: () -> Void { get set }
 }
 
-extension MarksMail {
-    /// Marks mail if the key does that, and says whether it did.
-    func marked(with event: NSEvent) -> Bool {
+extension ChangesMail {
+    /// Changes mail if the key does that, and says whether it was such a key.
+    func tookMailKey(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             .subtracting([.capsLock, .numericPad, .function])
         guard modifiers.isEmpty else { return false }
         // Lowercased, since Caps Lock makes the s key "S".
         switch event.charactersIgnoringModifiers?.lowercased() {
+        // Held down, it would go on through the whole Inbox.
+        case "e": if !event.isARepeat { onArchive() }
         case "u": onMark(.read)
         case "s": onMark(.starred)
         default: return false
@@ -278,6 +318,7 @@ extension MarkedFlag {
 }
 
 extension NSToolbarItem.Identifier {
+    static let archive = Self("Archive")
     static let markRead = Self("MarkRead")
     static let markStarred = Self("MarkStarred")
 }

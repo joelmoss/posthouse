@@ -63,7 +63,7 @@ store.write(move |w| {
 | `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages |
 | `outbox` | The Actions taken here, in order, until each one's result has synced, with that result |
 | `outbox_messages` | The Messages each Action in the outbox names |
-| `dropped_actions` | The Actions given up, and why, until the person has been told |
+| `dropped_actions` | The Actions given up, with the Labels they named, and why, until the person has been told |
 
 Objects in a Mailbox are keyed by Mailbox and ID, as on the server
 ([ADR 0012](adr/0012-mailbox-scoped-keys.md)).
@@ -105,6 +105,8 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
 - `thread_index(view, thread_id)` says where a Thread is among those rows,
   or that the View doesn't hold it, so an app can find its selection again
   after a change without reading every row.
+- `thread_labels(mailbox, thread_id)` returns the Labels of a Thread's Messages,
+  read from its places in the Views, so an app can tell whether it is in the Inbox.
 - Each `Row` describes the whole Thread: the newest Message's `received_at`,
   subject and snippet, everyone in `from`, `to` and `cc` of any Message (each
   address once, oldest Message first), the Message count, `unread` if any
@@ -118,10 +120,11 @@ form, in UTC to the second.
 ### Speed
 
 `cargo run --release --package posthouse-engine --example thread_list` measures
-the Thread list at 100,000 Messages, with Actions waiting and without. Two of the
-queries that work out a Thread's row, and the one that finds what waits on it, say
-which table SQLite starts from. Left to itself, it starts from everything in the
-Mailbox.
+the Thread list at 100,000 Messages, with Actions waiting and without. It also times
+what a key press waits for, when it marks a Thread and when it archives one. The
+query that clears a Thread's old place in the Views, and the one that finds what
+waits on it, say where SQLite starts. Left to itself, it starts from everything in
+the Mailbox.
 
 ### Migrations
 
@@ -176,11 +179,19 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   `change_flags` for the Messages that don't already show the Flag so, and returns
   those, for an undo. Two calls apply in order only if the second waits for the
   first.
-- **Showing it.** `messages` is only ever the server's state. A write that changes
-  the outbox works out the rows of the Threads under it again, with the outbox
-  replayed over their Messages, so listing a View costs the same however many
-  Actions wait. `thread()` replays it as it reads. `Shown::replay` is the one
-  place that says what an Action does to a Message on the Device.
+- **Labels.** `Engine::change_labels(mailbox, changes)` queues a `change_labels` for
+  the Messages that each `LabelChange` alters, all in one write. It returns what
+  that did to them, with one `LabelChange` for each set of Labels that came and
+  went. Making the opposite of those is an undo, and gives each Message exactly the
+  Labels it had. A Message that was in Inbox and Archive both comes back to both,
+  since archiving it only took Inbox off. Archiving is the app's to ask for: it
+  names the Messages in Inbox, by the Labels' roles.
+- **Showing it.** `messages` is only ever the server's state. A write that
+  changes the outbox works out the rows of the Threads under it again, and
+  their places in the Views, with the outbox replayed over their Messages, so
+  listing a View costs the same however many Actions wait. `thread()` replays
+  it as it reads. `Shown::replay` is the one place that says what an Action
+  does to a Message on the Device.
 - **Sending.** A Mailbox's sync sends its outbox first, in order, a batch at a
   time, then pulls changes. An Action taken while the loop is idle wakes it. One
   taken while the loop waits after a failure doesn't cut that wait short. When the
@@ -201,6 +212,8 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   their effect goes. The observer hears `actions_dropped`. The app says which and
   why, then calls `forget_dropped_actions`. A store that becomes another User's
   forgets them.
+- **An older engine** can't read a `change_labels`, so the store's version went up
+  with it. An older app then says to update, and nothing waiting is lost.
 - **Deleting the store** loses what hasn't been sent. `unsent_actions()` says how
   many, so the app can warn before a sign-out. A `device-revoked` still deletes it
   ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)), and
@@ -960,7 +973,8 @@ reading:
   delete left, even if a `-wal` is left, and each launch tries to clear it.
 - **Actions.** `actions` is a `MailActions`, which every change goes through. It
   makes them one at a time, in order, offers each one the person asked for to
-  undo, and has VoiceOver say what it did. A Message that became Read by itself
+  undo, and has VoiceOver say what it did. `canArchive` says whether a Thread is in
+  the Inbox of a Mailbox that has an Archive. A Message that became Read by itself
   has nothing to undo. It takes none while signing out. Before quitting, stop the
   engine, then wait for its `finish()`. `droppedActions` are the
   changes given up, which `DroppedActionsView` explains.

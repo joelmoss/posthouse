@@ -3,7 +3,7 @@
 //!
 //! **Async.** UniFFI polls a Rust future from Swift's side, on no tokio
 //! runtime. Every async call here goes straight to an engine call that
-//! already runs where tokio is: `body`, `part`, `set_flag`,
+//! already runs where tokio is: `body`, `part`, `set_flag`, `change_labels`,
 //! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
 //! onto the engine's own runtime and await its `JoinHandle`, which any executor
 //! can poll, and `stop` only sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio feature nor
@@ -211,6 +211,15 @@ impl Engine {
         Ok(labels.into_iter().map(Into::into).collect())
     }
 
+    /// The IDs of the Thread's Labels, which are its Messages'.
+    pub fn thread_labels(
+        &self,
+        mailbox_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<Vec<Uuid>, EngineError> {
+        Ok(self.store()?.thread_labels(mailbox_id, thread_id)?)
+    }
+
     /// How many Threads the View holds.
     pub fn row_count(&self, view: MailView) -> Result<u32, EngineError> {
         Ok(self.store()?.row_count(view.into())?)
@@ -255,6 +264,19 @@ impl Engine {
             .inner
             .set_flag(mailbox_id, message_ids, flag.into(), set)
             .await?)
+    }
+
+    /// Makes each change to those of its Messages that it alters, and returns
+    /// what that did to them, whose opposite is an undo. It is kept, shown and
+    /// sent as `set_flag`'s is, all of it or none.
+    pub async fn change_labels(
+        &self,
+        mailbox_id: Uuid,
+        changes: Vec<LabelChange>,
+    ) -> Result<Vec<LabelChange>, EngineError> {
+        let changes = changes.into_iter().map(Into::into).collect();
+        let done = self.inner.change_labels(mailbox_id, changes).await?;
+        Ok(done.into_iter().map(Into::into).collect())
     }
 
     /// How many Actions the server hasn't answered: what signing out would

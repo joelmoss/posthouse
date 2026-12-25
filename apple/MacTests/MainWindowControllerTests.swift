@@ -263,6 +263,161 @@ private func showRows(of messages: [Message], in engine: FakeEngine) {
     #expect(controller.validateMenuItem(read))
 }
 
+// MARK: - Archiving
+
+/// A window on an Inbox of three Threads, with a Message in each, and an Archive.
+@MainActor
+private final class ArchivingWindow {
+    let controller: MainWindowController
+    let session: Session
+    let engine: FakeEngine
+    let events: AsyncStream<EngineEvent>.Continuation
+    let archive = MailLabel(id: UUID(), version: 1, name: "Archive", role: .archive)
+    let messages: [Message]
+    var table: ThreadTableView { controller.listController.tableView }
+    var list: ThreadList { controller.listController.list }
+    var threads: [Uuid] { messages.map(\.threadId) }
+    let menuItem = NSMenuItem(
+        title: "", action: #selector(MainWindowController.archiveThread(_:)), keyEquivalent: "")
+
+    init() throws {
+        (session, engine, events) = try aSignedInSession()
+        engine.moreLabels = [archive]
+        let inbox = engine.inboxLabel.id
+        messages = (0..<3).map { _ in aMessage(labels: [inbox]) }
+        for message in messages { engine.threadMessages[message.threadId] = [message] }
+        showRows(of: messages, in: engine)
+        controller = MainWindowController(session: session)
+        controller.window?.makeFirstResponder(controller.listController.tableView)
+    }
+
+    var toolbarItem: NSToolbarItem {
+        get throws {
+            let items = controller.window?.toolbar?.items
+            return try #require(items?.first { $0.itemIdentifier == .archive })
+        }
+    }
+
+    func select(_ row: Int) {
+        table.selectRowIndexes([row], byExtendingSelection: false)
+    }
+
+    /// Lets the changes be made, and the list hear of them.
+    func settle() async throws {
+        await session.actions.finish()
+        let left = messages.filter { message in
+            engine.threadMessages[message.threadId]![0].labels.contains(engine.inboxLabel.id)
+        }
+        showRows(of: left, in: engine)
+        events.yield(.viewsChanged([engine.inbox]))
+        try await until { self.list.count == left.count }
+    }
+
+    /// The Threads archived so far, in order.
+    var archived: [Uuid] {
+        engine.labelChanges.joined().flatMap(\.messageIds).map { id in
+            messages.first { $0.id == id }!.threadId
+        }
+    }
+}
+
+@MainActor
+@Test func archivingFromTheKeyboardMenuAndToolbarMovesToTheNextThread() async throws {
+    let window = try ArchivingWindow()
+    defer { window.controller.close() }
+    window.select(1)
+    #expect(try window.toolbarItem.isEnabled)
+    #expect(window.controller.validateMenuItem(window.menuItem))
+
+    window.table.keyDown(with: try key("e", code: 14))
+    // At once, so a second key acts on the next one.
+    #expect(window.list.selectedThreadID == window.threads[2])
+    try await window.settle()
+    #expect(window.table.selectedRow == 1)
+
+    // From the last, to the one above.
+    window.controller.archiveThread(window.menuItem)
+    #expect(window.list.selectedThreadID == window.threads[0])
+    try await window.settle()
+    #expect(window.table.selectedRow == 0)
+
+    // And from the only one, to none.
+    window.controller.archiveThread(try window.toolbarItem)
+    try await window.settle()
+    #expect(window.table.selectedRow == -1)
+    #expect(window.archived == [window.threads[1], window.threads[2], window.threads[0]])
+    #expect(!window.controller.validateMenuItem(window.menuItem))
+    #expect(try !window.toolbarItem.isEnabled)
+
+    let undo = try #require(window.controller.window?.undoManager)
+    #expect(undo.undoMenuItemTitle == "Undo Archive")
+    undo.undo()
+    try await window.settle()
+    #expect(window.list.row(at: 0)?.threadId == window.threads[0])
+}
+
+/// Held down, `e` would empty the Inbox.
+@MainActor
+@Test func holdingTheArchiveKeyArchivesOneThread() async throws {
+    let window = try ArchivingWindow()
+    defer { window.controller.close() }
+    window.select(0)
+
+    window.table.keyDown(with: try key("e", code: 14))
+    window.table.keyDown(with: try key("e", code: 14, isARepeat: true))
+    try await window.settle()
+
+    #expect(window.archived == [window.threads[0]])
+    #expect(window.list.selectedThreadID == window.threads[1])
+}
+
+@MainActor
+@Test func archivingFromTheReaderLeavesItOpenAndAnotherSelectionAlone() async throws {
+    let window = try ArchivingWindow()
+    defer { window.controller.close() }
+    window.select(0)
+    let reader = window.controller.readerController
+    reader.reader.open(mailboxID: window.engine.mailbox.id, threadID: window.threads[2])
+    window.controller.window?.makeFirstResponder(reader.documentView)
+
+    reader.documentView.keyDown(with: try key("e", code: 14))
+    try await window.settle()
+
+    #expect(window.archived == [window.threads[2]])
+    #expect(window.list.selectedThreadID == window.threads[0])
+    #expect(reader.reader.shown?.threadID == window.threads[2])
+    // The keyboard is still on what was archived.
+    try await until { !window.controller.validateMenuItem(window.menuItem) }
+}
+
+@MainActor
+@Test func theArchiveHasAnEmptyStateAndOffersNoArchiving() async throws {
+    let window = try ArchivingWindow()
+    defer { window.controller.close() }
+    let outline = window.controller.sidebarController.outlineView
+    let archive = MailView(mailboxId: window.engine.mailbox.id, labelId: window.archive.id)
+
+    // Below the Mailbox and its Inbox.
+    outline.selectRowIndexes([2], byExtendingSelection: false)
+    #expect(window.list.view == archive)
+    #expect(window.list.emptyText == "No Mail in Archive")
+
+    window.engine.threadMessages[window.threads[0]]?[0].labels = [window.archive.id]
+    window.engine.viewRows[archive] = window.engine.inboxRows.dropLast()
+    window.events.yield(.viewsChanged([archive]))
+    try await until { window.list.count == 2 }
+    window.select(0)
+    #expect(try !window.toolbarItem.isEnabled)
+
+    // A reply is in the Inbox too. Archiving it leaves the Thread here, and selected.
+    window.engine.threadMessages[window.threads[0]]?[0].labels.append(window.engine.inboxLabel.id)
+    #expect(window.controller.validateMenuItem(window.menuItem))
+    window.controller.archiveThread(nil)
+    await window.session.actions.finish()
+    #expect(window.archived == [window.threads[0]])
+    #expect(window.list.selectedThreadID == window.threads[0])
+}
+
 // MARK: - Signing out
 
 @MainActor

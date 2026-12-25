@@ -148,7 +148,8 @@ private func aRow() -> Row {
 
     engine.dropped = [
         DroppedAction(
-            position: 1, add: [.starred], remove: [], messageCount: 1, subject: "Lunch",
+            position: 1, add: [.starred], remove: [], addLabels: [], removeLabels: [],
+            messageCount: 1, subject: "Lunch",
             reason: .rejected(title: "Too many messages to change at once"))
     ]
     events.yield(.actionsDropped)

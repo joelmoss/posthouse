@@ -13,6 +13,8 @@ public final class ThreadList {
     public private(set) var view: MailView?
     /// The shown View's Label's name.
     public private(set) var labelName: String?
+    /// What the shown View's Label is, if it is a System label.
+    public private(set) var labelRole: LabelRole?
     /// The shown Mailbox's primary address, which rows leave out.
     public private(set) var primaryAddress: String?
     /// How many Threads the View holds.
@@ -209,6 +211,7 @@ public final class ThreadList {
         let mailbox = shown?.0 ?? mailboxes.first
         view = shown.map { MailView(mailboxId: $0.0.id, labelId: $0.1.id) }
         labelName = shown?.1.name
+        labelRole = shown?.1.role
         primaryAddress = mailbox?.primaryAddress
         if let mailbox {
             isGettingMail = engineRead { try $0.firstSyncDone(mailboxId: mailbox.id) } != true

@@ -639,7 +639,7 @@ async fn a_store_that_wont_open_at_launch_is_left_as_it_was_until_it_does() {
             NotADatabase | Corrupt => std::fs::write(&path, &whole).unwrap(),
             MigrationFails => {
                 let conn = rusqlite::Connection::open(&path).unwrap();
-                conn.pragma_update(None, "user_version", 5).unwrap();
+                conn.pragma_update(None, "user_version", 6).unwrap();
             }
             BodiesBlocked => std::fs::remove_file(data_dir.join("bodies")).unwrap(),
             OwnerUnreadable => {
@@ -804,7 +804,7 @@ async fn an_older_store_is_left_unmigrated_until_an_open_works() {
             drop(open(&server, data_dir.clone()));
             settle().await;
             assert!(!data_dir.join("store.sqlite-wal").exists());
-            assert_eq!(version_and_subjects(&path), (5, vec!["Lunch?".into()]));
+            assert_eq!(version_and_subjects(&path), (6, vec!["Lunch?".into()]));
         }
     }
     assert!(changed.is_empty(), "changed: {changed:?}");

@@ -240,6 +240,44 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         }
     }
 
+    /// The changes to Labels made, in order, each as `changeLabels` returned it.
+    public var labelChanges: [[LabelChange]] { lock.withLock { _labelChanges } }
+    private var _labelChanges: [[LabelChange]] = []
+
+    /// Changes `threadMessages` as `setFlag` does.
+    public override func changeLabels(
+        mailboxId: Uuid, changes: [LabelChange]
+    ) async throws -> [LabelChange] {
+        try lock.withLock {
+            if failNextFlag {
+                failNextFlag = false
+                throw EngineError.Bug(reason: "the disk is full")
+            }
+            var done: [LabelChange] = []
+            for change in changes {
+                for (thread, var messages) in _threadMessages {
+                    for index in messages.indices
+                    where change.messageIds.contains(messages[index].id) {
+                        let add = change.add.filter { !messages[index].labels.contains($0) }
+                        let remove = change.remove.filter(messages[index].labels.contains)
+                        if add.isEmpty && remove.isEmpty { continue }
+                        messages[index].labels.append(contentsOf: add)
+                        messages[index].labels.removeAll(where: remove.contains)
+                        done.append(
+                            LabelChange(messageIds: [messages[index].id], add: add, remove: remove))
+                    }
+                    _threadMessages[thread] = messages
+                }
+            }
+            _labelChanges.append(done)
+            return done
+        }
+    }
+
+    public override func threadLabels(mailboxId: Uuid, threadId: Uuid) throws -> [Uuid] {
+        Array(Set(try thread(mailboxId: mailboxId, threadId: threadId).flatMap(\.labels)))
+    }
+
     public override func unsentActions() throws -> UInt32 { try unsent.get() }
 
     public override func droppedActions() throws -> [DroppedAction] {
@@ -345,13 +383,14 @@ public func aMessage(
     receivedAt: Date = .now,
     from: Person = Person(name: "Ada Lovelace", address: "ada@example.org"),
     subject: String = "Hello",
+    labels: [Uuid] = [],
     flags: [Flag] = []
 ) -> Message {
     Message(
         id: UUID(), threadId: threadID, version: 1, size: 100, receivedAt: receivedAt,
         date: receivedAt, from: [from], to: [Person(name: nil, address: "joel@example.com")],
         cc: [], replyTo: [], subject: subject, messageId: nil, snippet: "Hi there",
-        attachments: [], labels: [], flags: flags)
+        attachments: [], labels: labels, flags: flags)
 }
 
 /// A Session signed in to a `FakeEngine`, with its tokens in an in-memory

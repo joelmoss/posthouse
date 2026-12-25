@@ -211,7 +211,10 @@ async fn a_resync_after_a_server_restore_keeps_the_servers_older_copies() {
     h.recorder.idle(3).await;
 
     assert_eq!(h.messages(mailbox), [("After the restore".into(), false)]);
-    assert_eq!(h.label_names(mailbox), ["Inbox", "Old work", "Sent"]);
+    assert_eq!(
+        h.label_names(mailbox),
+        ["Archive", "Inbox", "Old work", "Sent"]
+    );
     assert_eq!(h.store().synced_version(mailbox).unwrap(), Some(3));
 }
 

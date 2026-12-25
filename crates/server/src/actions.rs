@@ -109,18 +109,89 @@ async fn apply(
 /// Makes the change, or says why it can't be made. A rejection comes before
 /// anything is written, since its result is committed all the same.
 async fn change(held: &mut HeldMailbox, change: &Change) -> sqlx::Result<Result<(), Problem>> {
+    let (Change::ChangeLabels { message_ids, .. } | Change::ChangeFlags { message_ids, .. }) =
+        change;
+    if message_ids.len() > MAX_ACTION_MESSAGES {
+        return Ok(Err(Problem::too_many_messages()));
+    }
     match change {
-        Change::ChangeFlags {
-            message_ids,
-            add,
-            remove,
-        } => {
-            if message_ids.len() > MAX_ACTION_MESSAGES {
-                return Ok(Err(Problem::too_many_messages()));
-            }
-            change_flags(held, message_ids, add, remove).await.map(Ok)
+        Change::ChangeLabels { add, remove, .. } => {
+            change_labels(held, message_ids, add, remove).await?;
+        }
+        Change::ChangeFlags { add, remove, .. } => {
+            change_flags(held, message_ids, add, remove).await?;
         }
     }
+    Ok(Ok(()))
+}
+
+/// Adds and removes Labels. A Message or Label that is gone is passed over, and
+/// a Message that carries them so already is left alone. When that is all of
+/// them, the Mailbox keeps its version. A Message that gains or loses Junk
+/// stays in its Thread for now: moving it comes with marking mail as Junk.
+async fn change_labels(
+    held: &mut HeldMailbox,
+    message_ids: &[Uuid],
+    add: &[Uuid],
+    remove: &[Uuid],
+) -> sqlx::Result<()> {
+    let mailbox_id = held.mailbox_id();
+    let add = sqlx::query_scalar!(
+        "SELECT id FROM labels WHERE mailbox_id = $1 AND id = ANY($2) AND id <> ALL($3)",
+        mailbox_id,
+        add,
+        remove
+    )
+    .fetch_all(&mut **held)
+    .await?;
+    let changing = sqlx::query_scalar!(
+        r#"SELECT m.id FROM messages m
+           CROSS JOIN LATERAL (
+               SELECT coalesce(array_agg(label_id), '{}') AS ids FROM message_labels
+               WHERE mailbox_id = m.mailbox_id AND message_id = m.id
+           ) AS carried
+           WHERE m.mailbox_id = $1 AND m.id = ANY($2)
+             AND (carried.ids && $4 OR NOT carried.ids @> $3)"#,
+        mailbox_id,
+        message_ids,
+        &add,
+        remove
+    )
+    .fetch_all(&mut **held)
+    .await?;
+    if changing.is_empty() {
+        return Ok(());
+    }
+    let version = held.take_version().await?;
+    sqlx::query!(
+        "DELETE FROM message_labels
+         WHERE mailbox_id = $1 AND message_id = ANY($2) AND label_id = ANY($3)",
+        mailbox_id,
+        &changing,
+        remove
+    )
+    .execute(&mut **held)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO message_labels (mailbox_id, message_id, label_id)
+         SELECT $1, message_id, label_id
+         FROM unnest($2::uuid[]) AS message_id CROSS JOIN unnest($3::uuid[]) AS label_id
+         ON CONFLICT DO NOTHING",
+        mailbox_id,
+        &changing,
+        &add
+    )
+    .execute(&mut **held)
+    .await?;
+    sqlx::query!(
+        "UPDATE messages SET version = $3 WHERE mailbox_id = $1 AND id = ANY($2)",
+        mailbox_id,
+        &changing,
+        version
+    )
+    .execute(&mut **held)
+    .await?;
+    Ok(())
 }
 
 /// Sets and clears Flags. A Message that is gone, or has them so already, is

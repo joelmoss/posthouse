@@ -82,6 +82,7 @@ pub enum Flag {
 #[serde(rename_all = "lowercase")]
 pub enum LabelRole {
     Inbox,
+    Archive,
     Sent,
     Drafts,
     Junk,
@@ -310,6 +311,13 @@ pub struct Action {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
+    /// Adds and removes Labels, by ID, on each Message. A Label in both lists
+    /// is removed.
+    ChangeLabels {
+        message_ids: Vec<Uuid>,
+        add: Vec<Uuid>,
+        remove: Vec<Uuid>,
+    },
     /// Sets and clears Flags on each Message. A Flag in both lists is
     /// cleared.
     ChangeFlags {

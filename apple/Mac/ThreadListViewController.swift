@@ -231,6 +231,16 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         onOpen?(view.mailboxId, threadID)
     }
 
+    /// Moves the selection off a Thread that is about to leave the View: to the one below it, or
+    /// above it from the last. The only one stays selected until it has left.
+    func selectNext() {
+        let row = tableView.selectedRow
+        let next = row + 1 < tableView.numberOfRows ? row + 1 : row - 1
+        guard row >= 0, next >= 0 else { return }
+        tableView.selectRowIndexes([next], byExtendingSelection: false)
+        tableView.scrollRowToVisible(next)
+    }
+
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !isRestoring else { return }
         let row = tableView.selectedRow
@@ -254,10 +264,12 @@ struct ScrollAnchor {
 }
 
 /// The table, with `j` and `k` moving down and up as the arrow keys do,
-/// Return or Space opening the selected Thread, and `u` and `s` marking it.
+/// Return or Space opening the selected Thread, `e` archiving it, and `u` and
+/// `s` marking it.
 @MainActor
-final class ThreadTableView: NSTableView, MarksMail {
+final class ThreadTableView: NSTableView, ChangesMail {
     var onMark: (MarkedFlag) -> Void = { _ in }
+    var onArchive: () -> Void = {}
     var onOpen: () -> Void = {}
 
     override func keyDown(with event: NSEvent) {
@@ -269,7 +281,7 @@ final class ThreadTableView: NSTableView, MarksMail {
         case ("j", true): move(by: 1)
         case ("k", true): move(by: -1)
         case ("\r", true), ("\u{3}", true), (" ", true): onOpen()
-        case _ where marked(with: event): break
+        case _ where tookMailKey(event): break
         default: super.keyDown(with: event)
         }
     }

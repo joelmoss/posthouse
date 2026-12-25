@@ -2,13 +2,14 @@
 //! spec, section 4), and keeping the threads and views tables in step.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use posthouse_protocol::{Deleted, DeletedKind, Flag, Label, MailboxSummary, Message, Person};
 use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::outbox::{Shown, lay_over, waiting_on_thread};
+use super::reads::{LABELS_OF, labels_of};
 use super::{Error, LastMe, Result, View, role_name};
 
 /// The writes allowed inside one transaction of [`Store::write`].
@@ -422,11 +423,16 @@ impl<'a> Writes<'a> {
                         read: row.get(6)?,
                         starred: row.get(7)?,
                         answered: row.get(8)?,
+                        labels: Vec::new(),
                     },
                     id: row.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut labels = self.tx.prepare_cached(LABELS_OF)?;
+        for part in &mut parts {
+            part.shown.labels = labels_of(&mut labels, mailbox_id, part.id)?;
+        }
         let waiting = waiting_on_thread(self.tx, mailbox_id, thread_id)?;
         if !waiting.is_empty() {
             let mut shown: HashMap<_, _> = parts.iter_mut().map(|p| (p.id, &mut p.shown)).collect();
@@ -485,17 +491,18 @@ impl<'a> Writes<'a> {
                 parts.iter().any(|part| !part.shown.read),
                 parts.iter().any(|part| part.shown.starred),
             ])?;
-        // A `CROSS JOIN` keeps the order written, or SQLite starts from every Label in the Mailbox.
-        self.tx
-            .prepare_cached(
-                "INSERT INTO view_threads (mailbox_id, label_id, thread_id, sorted_at)
-                 SELECT l.mailbox_id, l.label_id, m.thread_id, max(m.received_at)
-                 FROM messages m
-                 CROSS JOIN message_labels l ON l.mailbox_id = m.mailbox_id AND l.message_id = m.id
-                 WHERE m.mailbox_id = ?1 AND m.thread_id = ?2
-                 GROUP BY l.label_id",
-            )?
-            .execute(params![mailbox_id, thread_id])?;
+        // Oldest first, so the newest Message carrying each Label is the one kept.
+        let newest_with: BTreeMap<&Uuid, &str> = parts
+            .iter()
+            .flat_map(|part| part.shown.labels.iter().map(|l| (l, &*part.received_at)))
+            .collect();
+        let mut list = self.tx.prepare_cached(
+            "INSERT INTO view_threads (mailbox_id, label_id, thread_id, sorted_at)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (label_id, sorted_at) in newest_with {
+            list.execute(params![mailbox_id, label_id, thread_id, sorted_at])?;
+        }
         self.note_thread_views(mailbox_id, thread_id)?;
         Ok(())
     }

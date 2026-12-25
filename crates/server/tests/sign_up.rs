@@ -53,8 +53,8 @@ async fn someone_who_signs_up_can_open_their_new_mailbox_from_the_app(db: PgPool
         .iter()
         .filter_map(|label| label["role"].as_str())
         .collect();
-    assert_eq!(roles.len(), 5, "{labels}");
-    for role in ["inbox", "sent", "drafts", "junk", "trash"] {
+    assert_eq!(roles.len(), 6, "{labels}");
+    for role in ["inbox", "archive", "sent", "drafts", "junk", "trash"] {
         assert!(roles.contains(&role), "no {role} label: {labels}");
     }
     assert_eq!(labels["version"], mailbox["version"]);
