@@ -229,6 +229,40 @@ func someoneWhoSignedOutIsToldOnlyOfWhatTheyWerentWarnedOf(
     #expect(device.launch().state == .signedOut(.deviceRevoked(lost: nil)))
 }
 
+/// The server ends the sign-in while a sign-out waits for a change to be kept.
+@MainActor
+@Test(arguments: [(nil, 0), (1, nil)] as [(Int?, Int?)])
+func aChangeThatFinishesAfterASignOutIsOnlyNewsToSomeoneWarnedOfFewer(
+    warnedOf: Int?, told: Int?
+) async throws {
+    let device = try Device()
+    defer { try? FileManager.default.removeItem(at: device.home) }
+    let session = device.launch()
+    try await session.signIn(with: aPair())
+    let (engine, events) = try #require(device.engines.opened.map { ($0.engine, $0.events) })
+    engine.signOutError = .SignedOut
+    let message = aMessage()
+    engine.threadMessages[message.threadId] = [message]
+    let keeping = ReadingTime()
+    engine.onFlag = { try? await keeping.wait() }
+    for flag in [MarkedFlag.starred, .read] {
+        session.actions.mark(
+            flag, set: true, mailboxID: engine.mailbox.id, threadID: message.threadId, undo: nil)
+    }
+    await waitUntil { keeping.begun == 1 }
+    let signOut = Task { try await session.signOut(warnedOf: warnedOf) }
+    await waitUntil { session.isSigningOut }
+    events.yield(.signedOut(.deviceRevoked(lost: 1)))
+    await waitUntil { session.engine == nil }
+    #expect(session.state == .signedOut(.deviceRevoked(lost: 0)))
+
+    keeping.end()
+    _ = try? await signOut.value
+
+    #expect(session.state == .signedOut(.deviceRevoked(lost: told)))
+    #expect(try device.files.isEmpty == (told == 0))
+}
+
 // MARK: - The screen
 
 @MainActor
