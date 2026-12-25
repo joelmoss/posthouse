@@ -201,7 +201,9 @@ impl Writes<'_> {
 
     /// Makes each change, by queueing Actions, to those of its Messages that it alters. Returns
     /// what that did to them, so the opposite puts each one's Labels back as they were: a Label a
-    /// Message carried already isn't among those it gained. `now` is in seconds since 1970.
+    /// Message carried already isn't among those it gained. An undo of several changes that touch
+    /// the same Messages must also reverse their order, since each was made over the one before it.
+    /// `now` is in seconds since 1970.
     pub fn change_labels(
         &self,
         mailbox_id: Uuid,

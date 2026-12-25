@@ -84,55 +84,40 @@ async fn domains_verified_before_required_addresses_get_them(db: PgPool) {
 /// The migration that gave Mailboxes the Archive label (docs/adr/0025).
 const ARCHIVE_LABEL: i64 = 20261225093235;
 
-/// The Devices of each hear of it as of any change, and mail a person labelled Archive themselves
-/// is still under their Label.
+/// The Devices of each hear of it as of any change. A Label a person named Archive becomes it, on
+/// the Messages they put it on.
 #[sqlx::test(migrations = false)]
-async fn mailboxes_made_before_archive_get_it_and_a_persons_own_is_renamed(db: PgPool) {
+async fn mailboxes_made_before_archive_get_it_and_a_persons_own_becomes_it(db: PgPool) {
     migrate_to_before(&db, ARCHIVE_LABEL).await;
     let (app, joel, token) = signed_in_user(&db).await;
     let plain = own_mailbox(&db, joel).await;
     let inbox = label(&db, plain, "Inbox", Some("inbox")).await;
     let named = own_mailbox(&db, joel).await;
     let own = label(&db, named, "ARCHIVE", None).await;
-    let taken = label(&db, named, "Archive 2", None).await;
+    label(&db, named, "Archive/2024", None).await;
     let theirs = message(&db, named, "Lunch", "2026-12-01T08:00:00Z", &[own]).await;
     let synced = [version(&db, plain).await, version(&db, named).await];
 
     db::MIGRATOR.run(&db).await.unwrap();
 
-    let changes = async |mailbox: Uuid, since: i64| {
+    // The one Label each Mailbox's Devices hear of. No Message needs sending again.
+    let new_label = async |mailbox: Uuid, since: i64| {
         let path = format!("/v1/mailboxes/{mailbox}/changes?since={since}");
         let page = get_signed_in(&app, &path, &token).await.body;
         assert_eq!(page["version"], since + 1, "{page}");
-        let mut labels: Vec<_> = page["labels"].as_array().unwrap().clone();
-        labels.sort_by_key(|label| label["name"].to_string());
-        (labels, page["messages"].clone())
+        assert_eq!(page["messages"], json!([]));
+        assert_eq!(page["labels"].as_array().unwrap().len(), 1, "{page}");
+        let label = page["labels"][0].clone();
+        assert_eq!(label["name"], "Archive");
+        assert_eq!(label["role"], "archive");
+        label["id"].clone()
     };
-    let (labels, _) = changes(plain, synced[0]).await;
-    assert_eq!(labels.len(), 1);
-    assert_eq!(labels[0]["name"], "Archive");
-    assert_eq!(labels[0]["role"], "archive");
-    assert_ne!(labels[0]["id"], json!(inbox));
-
-    let (labels, messages) = changes(named, synced[1]).await;
-    assert_eq!(labels.len(), 2);
-    assert_eq!(labels[0]["id"], json!(own));
-    assert_eq!(labels[0]["name"], "ARCHIVE 3");
-    assert_eq!(labels[0]["role"], json!(null));
-    assert_eq!(labels[1]["name"], "Archive");
-    assert_eq!(labels[1]["role"], "archive");
-    // The Message is as it was, so it needn't be sent again.
-    assert_eq!(messages, json!([]));
+    assert_ne!(new_label(plain, synced[0]).await, json!(inbox));
+    assert_eq!(new_label(named, synced[1]).await, json!(own));
     let carried: Vec<(Uuid, Uuid)> =
         sqlx::query_as("SELECT message_id, label_id FROM message_labels")
             .fetch_all(&db)
             .await
             .unwrap();
     assert_eq!(carried, [(theirs, own)]);
-    let kept: String = sqlx::query_scalar("SELECT name FROM labels WHERE id = $1")
-        .bind(taken)
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    assert_eq!(kept, "Archive 2");
 }

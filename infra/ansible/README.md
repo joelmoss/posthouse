@@ -369,6 +369,18 @@ makes the switch by hand, and a second one switches forward again.
 Migrations only go forward, and each build must work with the migrations
 of the one after it, so switching builds never touches the database.
 
+**The exception is `20261225093235_archive_label`**, which gives every Mailbox
+an Archive label. No build from before it can read that Label, and there is no
+way back once it has run. Nobody used production when it was written, so a bad
+deploy is fixed with a newer build, not with `--rollback`.
+
+If the deploy that runs it fails its `/health` check, or systemd can't restart
+the server, the previous build is still put back on its own. That leaves the old
+build on the migrated database. `/health` answers, and mail is still received and
+stored, but a first sync, and any sync that has yet to pass the new Label, gets a
+`500`. Those apps get no new mail until a newer build is deployed. No mail is
+lost.
+
 ## Checking it
 
 ```sh

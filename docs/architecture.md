@@ -636,17 +636,23 @@ supports macOS 26 and later.
 ### Archiving
 
 - **Keys:** `e` archives, in the Thread list and the reader. The Message menu
-  (`⌃⌘A`, as in Mail) and the toolbar do the same. Holding `e` down archives one
+  (`⌃⌘A`, as in Mail) and the toolbar do the same. Holding a key down archives one
   Thread, not the whole Inbox.
 - **Which Thread:** the one that marking acts on, below. Only a Thread with a
   Message in Inbox can be archived. The commands are off for any other, and in a
   Mailbox whose server hasn't given it an Archive yet.
-- **The selection** moves to the Thread below as soon as one is archived from the
-  Inbox, or to the one above from the last. After the only one, nothing is selected
-  and the list says "No Mail in Inbox". In another View the Thread stays, and so
-  does the selection. Moving on opens nothing, so nothing becomes Read, and the
-  reader keeps the Thread it shows.
-- **Undo** puts back the Labels each Message had. The selection stays where it is.
+- **The next Thread** is selected as soon as one is archived from the Inbox on show:
+  the one below it, or above it when there is none below. Threads still on their way
+  out are passed over. After the only one, nothing is selected and the list says "No
+  Mail in Inbox".
+- **The reader** opens that next Thread too if it showed the one archived, whichever
+  pane the key was pressed in, and it becomes Read by the usual rule. After the only
+  one, the reader is empty. The keyboard stays in its pane, except that an empty
+  reader gives it to the list. Archiving a Thread that the reader doesn't show opens
+  nothing.
+- **In another View** the Thread stays, and so do the selection and the reader.
+- **Undo** puts back the Labels each Message had. The selection and the reader stay
+  where they are.
 - **A reply** arrives in Inbox, so its Thread shows in both Inbox and Archive.
 
 ### Read and Starred
@@ -711,7 +717,7 @@ arrive in M2.
   "No Mail in Junk" and so on.
 - **Live changes** keep the selection on the same Thread and hold the
   scroll position. A Thread that leaves the View stays in the reader until
-  another is picked.
+  another is picked, unless it was [archived here](#archiving).
 - **Dark mode** applies everywhere but mail bodies, which keep a white page.
 - **Sync status** sits at the foot of the sidebar, never as an alert. A
   revoked Device returns to the sign-in screen with a line saying why.

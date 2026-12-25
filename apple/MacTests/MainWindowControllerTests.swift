@@ -356,15 +356,63 @@ private final class ArchivingWindow {
     #expect(window.list.row(at: 0)?.threadId == window.threads[0])
 }
 
-/// Held down, `e` would empty the Inbox.
+/// The rows stay until the changes are made and the list reloads.
 @MainActor
-@Test func holdingTheArchiveKeyArchivesOneThread() async throws {
+@Test func quickKeysArchiveEachThreadOnceUntilNoneIsLeft() async throws {
+    // From the middle, down and then up over the one leaving. From the bottom, up.
+    for (start, order) in [(1, [1, 2, 0]), (2, [2, 1, 0])] {
+        let window = try ArchivingWindow()
+        defer { window.controller.close() }
+        window.select(start)
+
+        for index in order {
+            #expect(window.list.selectedThreadID == window.threads[index])
+            window.table.keyDown(with: try key("e", code: 14))
+        }
+        // There is nothing left to act on.
+        #expect(!window.controller.validateMenuItem(window.menuItem))
+        try await window.settle()
+
+        #expect(window.archived == order.map { window.threads[$0] })
+        #expect(window.list.count == 0)
+        #expect(window.list.selectedThreadID == nil)
+    }
+}
+
+@MainActor
+@Test func aThreadWhoseArchiveFailedIsNextAgain() async throws {
+    let window = try ArchivingWindow()
+    defer { window.controller.close() }
+    window.controller.present = { _, _, _ in }
+    window.select(2)
+    window.engine.failNextFlag = true
+    window.table.keyDown(with: try key("e", code: 14))
+    #expect(window.list.selectedThreadID == window.threads[1])
+    await window.session.actions.finish()
+
+    window.table.keyDown(with: try key("e", code: 14))
+    #expect(window.list.selectedThreadID == window.threads[2])
+    try await window.settle()
+
+    #expect(window.archived == [window.threads[1]])
+    #expect(window.list.selectedThreadID == window.threads[2])
+}
+
+/// Held down, a key would empty the Inbox, whether it is `e` or the menu's.
+@MainActor
+@Test func holdingAnArchiveKeyArchivesOneThread() async throws {
     let window = try ArchivingWindow()
     defer { window.controller.close() }
     window.select(0)
+    let presses = [
+        try key("e", code: 14), try key("e", code: 14, isARepeat: true),
+        try key("a", code: 0, isARepeat: true),
+    ]
 
-    window.table.keyDown(with: try key("e", code: 14))
-    window.table.keyDown(with: try key("e", code: 14, isARepeat: true))
+    for press in presses {
+        window.controller.currentEvent = { press }
+        window.controller.archiveThread(window.menuItem)
+    }
     try await window.settle()
 
     #expect(window.archived == [window.threads[0]])
@@ -372,22 +420,91 @@ private final class ArchivingWindow {
 }
 
 @MainActor
-@Test func archivingFromTheReaderLeavesItOpenAndAnotherSelectionAlone() async throws {
+@Test func archivingTheThreadInTheReaderOpensTheNextAndKeepsTheKeyboard() async throws {
+    // From the middle to the one below, from the last to the one above, then to none.
+    for fromReader in [true, false] {
+        let window = try ArchivingWindow()
+        defer { window.controller.close() }
+        window.select(1)
+        window.controller.listController.openSelected()
+        let pane = window.controller.readerController
+        let keyboard: NSView = fromReader ? pane.documentView : window.table
+        window.controller.window?.makeFirstResponder(keyboard)
+
+        for next in [2, 0] {
+            keyboard.keyDown(with: try key("e", code: 14))
+            #expect(window.list.selectedThreadID == window.threads[next])
+            #expect(pane.reader.shown?.threadID == window.threads[next])
+            #expect(window.controller.window?.firstResponder === keyboard)
+        }
+        keyboard.keyDown(with: try key("e", code: 14))
+        #expect(pane.reader.shown == nil)
+        #expect(pane.scrollView.isHidden)
+        // An empty reader can't have it.
+        #expect(window.controller.window?.firstResponder === window.table)
+        try await window.settle()
+
+        #expect(window.archived == [1, 2, 0].map { window.threads[$0] })
+        #expect(window.list.selectedThreadID == nil)
+        #expect(window.list.emptyText == "No Mail in Inbox")
+    }
+}
+
+/// The keyboard may be in a header, which goes with its Thread.
+@MainActor
+@Test func theReaderKeepsTheKeyboardThoughWhatHadItHasGone() async throws {
     let window = try ArchivingWindow()
     defer { window.controller.close() }
+    let older = aMessage(threadID: window.threads[0], labels: [window.engine.inboxLabel.id])
+    window.engine.threadMessages[window.threads[0]]?.insert(older, at: 0)
     window.select(0)
-    let reader = window.controller.readerController
-    reader.reader.open(mailboxID: window.engine.mailbox.id, threadID: window.threads[2])
-    window.controller.window?.makeFirstResponder(reader.documentView)
+    window.controller.listController.openSelected()
+    let pane = window.controller.readerController
+    let header = try #require(pane.messageViews.first?.header)
+    #expect(window.controller.window?.makeFirstResponder(header) == true)
 
-    reader.documentView.keyDown(with: try key("e", code: 14))
+    window.controller.archiveThread(window.menuItem)
+
+    #expect(pane.reader.shown?.threadID == window.threads[1])
+    #expect(window.controller.window?.firstResponder === pane.documentView)
+}
+
+/// The selection had moved on from it.
+@MainActor
+@Test func archivingFromTheReaderMovesTheSelectionFromThatThread() async throws {
+    let window = try ArchivingWindow()
+    defer { window.controller.close() }
+    window.select(2)
+    window.controller.listController.openSelected()
+    window.select(0)
+    let pane = window.controller.readerController
+    window.controller.window?.makeFirstResponder(pane.documentView)
+
+    pane.documentView.keyDown(with: try key("e", code: 14))
+
+    #expect(window.list.selectedThreadID == window.threads[1])
+    #expect(pane.reader.shown?.threadID == window.threads[1])
+    try await window.settle()
+    #expect(window.archived == [window.threads[2]])
+}
+
+@MainActor
+@Test func archivingAThreadTheReaderDoesntShowOpensNothing() async throws {
+    let window = try ArchivingWindow()
+    defer { window.controller.close() }
+    let pane = window.controller.readerController
+    window.select(0)
+    window.table.keyDown(with: try key("e", code: 14))
+    #expect(pane.reader.shown == nil)
     try await window.settle()
 
-    #expect(window.archived == [window.threads[2]])
-    #expect(window.list.selectedThreadID == window.threads[0])
-    #expect(reader.reader.shown?.threadID == window.threads[2])
-    // The keyboard is still on what was archived.
-    try await until { !window.controller.validateMenuItem(window.menuItem) }
+    window.controller.listController.openSelected()
+    window.select(1)
+    window.table.keyDown(with: try key("e", code: 14))
+
+    #expect(pane.reader.shown?.threadID == window.threads[1])
+    #expect(window.list.selectedThreadID == window.threads[1])
+    try await window.settle()
 }
 
 @MainActor
@@ -407,15 +524,17 @@ private final class ArchivingWindow {
     window.events.yield(.viewsChanged([archive]))
     try await until { window.list.count == 2 }
     window.select(0)
+    window.controller.listController.openSelected()
     #expect(try !window.toolbarItem.isEnabled)
 
-    // A reply is in the Inbox too. Archiving it leaves the Thread here, and selected.
+    // A reply is in the Inbox too. Archiving it leaves the Thread here, selected and open.
     window.engine.threadMessages[window.threads[0]]?[0].labels.append(window.engine.inboxLabel.id)
     #expect(window.controller.validateMenuItem(window.menuItem))
     window.controller.archiveThread(nil)
     await window.session.actions.finish()
     #expect(window.archived == [window.threads[0]])
     #expect(window.list.selectedThreadID == window.threads[0])
+    #expect(window.controller.readerController.reader.shown?.threadID == window.threads[0])
 }
 
 // MARK: - Signing out

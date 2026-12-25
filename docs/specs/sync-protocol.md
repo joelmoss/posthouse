@@ -577,8 +577,10 @@ downloading a body. A draft is a Message carrying the Drafts label.
   the Label. An engine that knows the role offers no archiving until its Mailbox
   has the Label.
 - Each Mailbox made before then gains the Label at a new version, so its Devices
-  hear of it as of any change. A person's own Label called Archive becomes
-  "Archive 2", or the next number free, on the same Messages.
+  hear of it as of any change. A person's own Label called Archive, in any case,
+  becomes the system label: it keeps its ID and its Messages, and gains the
+  `role`. So a Device must take a Label's `role` changing as it takes its name
+  changing.
 - **Nesting** comes from `/` in the name: `Work/Clients` sits under `Work`.
   There is no parent field. Folders from imported providers arrive this way.
 - **Deleting a Label** removes it from every Message that carries it, in the
@@ -879,15 +881,17 @@ Messages that carry Inbox, so a sent reply in the Thread isn't archived:
 ```
 
 Undoing it is another `change_labels`, the opposite of what the first did to each
-Message on the Device. A Message that carried Archive already keeps it, so it
-needs an Action of its own.
+Message on the Device. If several touched the same Message, they are undone in the
+opposite order. A Message that carried Archive already keeps it, so it needs an
+Action of its own.
 
 Snooze and send-later arrive in M5.
 
 **Junk changes Threads.** A Message that gains Junk moves to a Thread of its
 own, and one that loses it is threaded as if it had just arrived. The server
 does this when it applies the `change_labels`. A Device replaying the Action
-changes only the Labels, and gets the new `thread_id` with the changes.
+changes only the Labels, and gets the new `thread_id` with the changes. This comes
+with marking mail as Junk: until then, the server changes only the Labels.
 
 ### Conflict rules
 

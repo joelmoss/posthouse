@@ -16,6 +16,11 @@
 #
 # Migrations only go forward, and each build works with the migrations of the
 # one after it, so switching builds never touches the database.
+#
+# One migration breaks that rule: 20261225093235_archive_label. The build
+# before it can't read the Archive label, so once it has run, neither rollback
+# nor switch_back brings a working server back: ship a newer build instead
+# (README.md, "Deploying").
 
 - name: Deploy posthouse-server
   hosts: posthouse

@@ -75,6 +75,16 @@ public final class ThreadList {
         selectedThreadID = selected?.threadId
     }
 
+    /// The row nearest a Thread's whose own Thread isn't `leaving`: the first below it, or else the
+    /// first above. Nil if there is none.
+    public func neighbour(of threadID: Uuid, leaving: (Uuid) -> Bool) -> Int? {
+        let selected = threadID == selectedThreadID ? selectedIndex : nil
+        guard let index = selected ?? index(of: threadID) else { return nil }
+        func stays(_ index: Int) -> Bool { row(at: index).map { !leaving($0.threadId) } ?? false }
+        let below = (index + 1)..<max(index + 1, count)
+        return below.first(where: stays) ?? (0..<min(index, count)).last(where: stays)
+    }
+
     /// Where the Thread is in the View, or nil once it has left it.
     public func index(of threadID: Uuid) -> Int? {
         guard let view else { return nil }

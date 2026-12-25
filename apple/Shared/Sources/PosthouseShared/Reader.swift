@@ -4,10 +4,10 @@ import Observation
 /// The Thread the reader shows: its Messages, oldest first, which of them
 /// are open, and each open one's body.
 ///
-/// A Thread is shown from when it is opened until another is, even after it
-/// leaves its View. Its Messages are read again whenever a View changes, so
-/// new mail in it appears. The newest Message is open; earlier ones open
-/// when clicked. A body is asked of the engine only once its Message opens.
+/// A Thread is shown from when it is opened until another is, or the reader is closed, even after it
+/// leaves its View. Its Messages are read again whenever a View changes, so new mail in it appears.
+/// The newest Message is open; earlier ones open when clicked. A body is asked of the engine only
+/// once its Message opens.
 @MainActor
 public final class Reader {
     /// A body, as far as the reader has it.
@@ -100,18 +100,32 @@ public final class Reader {
     public func open(mailboxID: Uuid, threadID: Uuid) {
         // A read that came back empty, as a busy store's can, reads again.
         if let shown, shown == (mailboxID, threadID), !messages.isEmpty { return }
+        forgetThread()
         shown = (mailboxID, threadID)
         primaryAddress = readPrimaryAddress(of: mailboxID)
-        open = []
-        bodies = [:]
-        remoteAllowed = []
-        requests = [:]
-        onScreen = []
         messages = read(mailboxID: mailboxID, threadID: threadID) ?? []
         if let newest = messages.last {
             openMessage(newest.id)
         }
         onReload?()
+    }
+
+    /// Shows no Thread, as before one is opened.
+    public func close() {
+        guard shown != nil else { return }
+        forgetThread()
+        onReload?()
+    }
+
+    private func forgetThread() {
+        shown = nil
+        primaryAddress = nil
+        messages = []
+        open = []
+        bodies = [:]
+        remoteAllowed = []
+        requests = [:]
+        onScreen = []
     }
 
     /// Opens a closed Message, or closes an open one. The only Message of a

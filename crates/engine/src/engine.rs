@@ -493,7 +493,8 @@ impl Engine {
     }
 
     /// Makes each change to those of its Messages that it alters, and returns what that did to
-    /// them, whose opposite is an undo. All of it is in the outbox before this returns, as for
+    /// them, whose opposite is an undo. An undo of several changes that touch the same Messages
+    /// must also reverse their order. All of it is in the outbox before this returns, as for
     /// [`Engine::set_flag`].
     pub async fn change_labels(
         &self,
