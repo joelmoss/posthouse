@@ -26,8 +26,8 @@ pub use records::*;
 
 uniffi::setup_scaffolding!();
 
-/// What went with a store in `data_dir` since the last sign-in, or `None` if
-/// nothing did. The engine keeps it as it deletes the store.
+/// What went with a store in `data_dir` since the last sign-in, or `None` if nothing did. The
+/// engine keeps it as it deletes the store.
 #[uniffi::export]
 pub fn lost_changes(data_dir: String) -> Option<LostChanges> {
     engine_lost::read(Path::new(&data_dir)).map(Into::into)
