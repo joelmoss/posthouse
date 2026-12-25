@@ -113,6 +113,25 @@ func aLossOutlivesALaunchWithTheEndedSignInsTokens(reason: SignedOutReason) asyn
     #expect(device.launch().state == .signedOut(.deviceRevoked(lost: 3)))
 }
 
+/// The app quit once the new sign-in's tokens were kept, but before the loss was forgotten.
+@MainActor
+@Test func aLossLeftFromBeforeThisSignInGoesOnceTheServerTakesItsTokens() async throws {
+    let device = try Device()
+    defer { try? FileManager.default.removeItem(at: device.home) }
+    _ = try await device.revoked(lost: 3)
+    try device.keychain.save(aPair())
+
+    let session = device.launch()
+    device.engines.opened?.events.yield(.status(.idle))
+    await waitUntil { session.status == .idle }
+    #expect(try device.files.isEmpty)
+
+    #expect(try await session.signOut(warnedOf: 0))
+    device.engines.opened?.events.yield(.signedOut(.signedOut))
+    await waitUntil { session.engine == nil }
+    #expect(session.state == .signedOut(nil))
+}
+
 /// The tokens weren't kept, so nobody has signed in.
 @MainActor
 @Test func aSignInThatFailsForgetsNoLoss() async throws {
