@@ -29,10 +29,11 @@ public struct SignInView: View {
             header
                 .padding(.bottom, 28)
 
-            if case .signedOut(let notice?) = session.state {
+            if let notice {
                 Label(notice.text, systemImage: "info.circle.fill")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    // All of it, however many lines that takes.
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
                     .background(.quaternary.opacity(0.6), in: .rect(cornerRadius: 8))
@@ -101,6 +102,10 @@ public struct SignInView: View {
         .padding(.horizontal, 48)
         .padding(.top, 36)
         .padding(.bottom, 20)
+        // It is above where the keyboard starts, so VoiceOver would pass it by.
+        .onChange(of: notice, initial: true) {
+            if let notice { VoiceOver.say(notice.text, quietly: true) }
+        }
         .animation(.default, value: message)
         .animation(.default, value: working)
         .alert(
@@ -117,6 +122,12 @@ public struct SignInView: View {
         } message: { kept in
             Text(kept.text)
         }
+    }
+
+    /// Why the last sign-in ended, if there is something to say.
+    private var notice: SignedOutNotice? {
+        guard case .signedOut(let notice) = session.state else { return nil }
+        return notice
     }
 
     private var header: some View {
@@ -293,11 +304,22 @@ extension KeptMail {
 }
 
 extension SignedOutNotice {
-    /// The line the sign-in screen shows.
+    /// What the sign-in screen says.
     public var text: String {
         switch self {
-        case .deviceRevoked:
-            return "This \(Posthouse.device) was signed out of Posthouse. "
+        case .deviceRevoked(let lost):
+            let loss: String
+            switch lost {
+            case 0: loss = ""
+            case 1: loss = "A change you made here hadn’t reached the server, and is lost. "
+            case let lost?:
+                loss = "\(lost.formatted()) changes you made here hadn’t reached the server, "
+                    + "and are lost. "
+            case nil:
+                loss = "Some changes you made here may not have reached the server, and may be "
+                    + "lost. "
+            }
+            return "This \(Posthouse.device) was signed out of Posthouse. \(loss)"
                 + "Sign in again to keep reading your mail."
         case .signInAgain:
             return "Posthouse needs you to sign in again. "

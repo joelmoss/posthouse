@@ -1160,7 +1160,10 @@ async fn device_revoked_with_a_data_directory_that_wont_delete_fails_until_sign_
     assert!(heard_before.is_empty());
     assert_eq!(answer, Ok(()));
     assert!(!h.data_dir().exists());
-    assert_eq!(h.recorder.signed_out(), [SignedOutReason::DeviceRevoked]);
+    assert_eq!(
+        h.recorder.signed_out(),
+        [SignedOutReason::DeviceRevoked { lost: Some(0) }]
+    );
     assert!(h.server.requests_to("/auth/sign-out").is_empty());
 }
 
@@ -1400,7 +1403,10 @@ async fn a_device_revoked_before_it_syncs_a_kept_store_deletes_it() {
         .await;
 
     assert_eq!(kept, Ok(KeptStore::Usable { signed_in }));
-    assert_eq!(recorder.signed_out(), [SignedOutReason::DeviceRevoked]);
+    assert_eq!(
+        recorder.signed_out(),
+        [SignedOutReason::DeviceRevoked { lost: Some(0) }]
+    );
     assert!(!h.data_dir().exists());
 }
 
@@ -1468,7 +1474,10 @@ async fn a_device_revoked_in_the_current_history_still_deletes_its_store() {
 
     let (user_id, history) = (h.server.user(), h.server.history());
     assert_eq!(last, Some(LastMe { user_id, history }));
-    assert_eq!(h.recorder.signed_out(), [SignedOutReason::DeviceRevoked]);
+    assert_eq!(
+        h.recorder.signed_out(),
+        [SignedOutReason::DeviceRevoked { lost: Some(0) }]
+    );
     assert!(!h.data_dir().exists());
 }
 

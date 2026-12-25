@@ -225,7 +225,7 @@ async fn a_revoke_seen_by_a_download_signs_out_with_the_loop_idle() {
     assert!(!h.data_dir().exists(), "the data directory is still there");
     assert_eq!(
         *h.recorder.signed_out.lock().unwrap(),
-        [SignedOutReason::DeviceRevoked]
+        [SignedOutReason::DeviceRevoked { lost: Some(0) }]
     );
     // Closed before its files went.
     assert_eq!(*h.recorder.open_at_sign_out.lock().unwrap(), Some(0));

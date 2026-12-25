@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -98,8 +98,10 @@ pub enum SyncStatus {
 pub enum SignedOutReason {
     /// `sign_out()` was called.
     SignedOut,
-    /// The server revoked the Device, or its refresh token expired.
-    DeviceRevoked,
+    /// The server revoked the Device, or its refresh token expired. `lost` is
+    /// how many unsent Actions went with the store, or `None` if some may
+    /// have: they couldn't be counted.
+    DeviceRevoked { lost: Option<u32> },
     /// The server was restored from a backup and no longer knows the tokens,
     /// or they are for someone other than the store's User. The store is
     /// kept, since it may hold what the server doesn't.
@@ -297,6 +299,7 @@ impl Engine {
             session,
             bodies,
             store: Mutex::new(Some(Arc::new(store))),
+            queueing: AtomicUsize::new(0),
             data_dir: config.data_dir,
             observer: Arc::new(Guarded {
                 inner: observer,
@@ -470,9 +473,11 @@ impl Engine {
         let core = Arc::clone(&self.core);
         self.core
             .on_runtime(async move {
-                let store = core.store().ok_or(EngineError::SignedOut)?;
+                let (store, queueing) = Queueing::begin(&core).ok_or(EngineError::SignedOut)?;
                 let now = unix_seconds((core.clock)());
                 let write = move || {
+                    // Until the write is over, though nobody waits for it any more.
+                    let _queueing = queueing;
                     store.write_views(move |w| w.set_flag(mailbox_id, &message_ids, flag, set, now))
                 };
                 let (changed, views) = tokio::task::spawn_blocking(write)
@@ -579,6 +584,26 @@ impl Drop for Engine {
         if let Some(run) = lock(&self.core.run).as_ref() {
             run.stop.set();
         }
+    }
+}
+
+/// An Action on its way into the outbox.
+struct Queueing(Arc<Core>);
+
+impl Queueing {
+    /// The store to queue it in, or `None` once that has closed.
+    fn begin(core: &Arc<Core>) -> Option<(Arc<Store>, Queueing)> {
+        let store = lock(&core.store);
+        let store = Arc::clone(store.as_ref()?);
+        // With `store` held, so that closing it comes before this or sees it.
+        core.queueing.fetch_add(1, Ordering::SeqCst);
+        Some((store, Queueing(Arc::clone(core))))
+    }
+}
+
+impl Drop for Queueing {
+    fn drop(&mut self) {
+        self.0.queueing.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -700,6 +725,8 @@ struct Core {
     bodies: Arc<Bodies>,
     /// `None` once signed out.
     store: Mutex<Option<Arc<Store>>>,
+    /// How many Actions are on their way into the store's outbox.
+    queueing: AtomicUsize,
     data_dir: PathBuf,
     /// The app's observer, silenced once the `Engine` is dropped.
     observer: Arc<dyn Observer>,
@@ -1170,14 +1197,20 @@ impl Core {
         if self.dropped.load(Ordering::SeqCst) || self.signed_out.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let reason = *lock(&self.cleanup).get_or_insert(reason);
+        let mut reason = *lock(&self.cleanup).get_or_insert(reason);
         self.bodies.halt();
         if let Some(run) = lock(&self.run).as_ref() {
             run.stop.set();
         }
         self.session.stop_saving();
-        // The store closes before its files go.
-        drop(lock(&self.store).take());
+        // The store closes before its files go, so a later try finds none, and
+        // gives the first one's count.
+        let store = lock(&self.store).take();
+        if let (Some(store), SignedOutReason::DeviceRevoked { lost }) = (&store, &mut reason) {
+            *lost = self.count_unsent(store);
+            *lock(&self.cleanup) = Some(reason);
+        }
+        drop(store);
         if reason != SignedOutReason::SignInAgain {
             self.delete_data_dir()?;
         }
@@ -1186,6 +1219,19 @@ impl Core {
             self.observer.signed_out(reason);
         }
         Ok(())
+    }
+
+    /// How many unsent Actions deleting the store loses, or `None` if that
+    /// can't be told. It never waits for a write: an Action still on its way in
+    /// may or may not be there.
+    fn count_unsent(&self, store: &Store) -> Option<u32> {
+        if self.queueing.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        store
+            .unsent_actions()
+            .inspect_err(|error| tracing::warn!(%error, "couldn't count the unsent Actions"))
+            .ok()
     }
 
     fn delete_data_dir(&self) -> Result<(), EngineError> {

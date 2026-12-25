@@ -87,10 +87,10 @@ import PosthouseTestSupport
     events.yield(.status(.syncing))
     await waitUntil { session.status == .syncing }
 
-    events.yield(.signedOut(.deviceRevoked))
+    events.yield(.signedOut(.deviceRevoked(lost: 0)))
     await waitUntil { session.state != .signedIn }
 
-    #expect(session.state == .signedOut(.deviceRevoked))
+    #expect(session.state == .signedOut(.deviceRevoked(lost: 0)))
     #expect(session.engine == nil)
     #expect(try keychain.read() == nil)
 }

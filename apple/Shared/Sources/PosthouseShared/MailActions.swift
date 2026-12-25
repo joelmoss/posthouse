@@ -45,6 +45,15 @@ public enum MarkedFlag: Sendable, Equatable {
     }
 }
 
+enum VoiceOver {
+    /// Says a line. A quiet one waits for what is being read.
+    static func say(_ line: String, quietly: Bool) {
+        var line = AttributedString(line)
+        line.accessibilitySpeechAnnouncementPriority = quietly ? .low : .high
+        AccessibilityNotification.Announcement(line).post()
+    }
+}
+
 /// What the person does to mail, handed to the engine one change at a time, in order. Each manual
 /// one can be undone, and VoiceOver says what each did.
 @MainActor
@@ -52,11 +61,7 @@ public final class MailActions {
     /// Called when a change the person asked for couldn't be kept, so it won't happen.
     public var onFailure: (() -> Void)?
     /// Says a line through VoiceOver. A quiet one waits for what is being read.
-    var announce: (_ line: String, _ quietly: Bool) -> Void = { line, quietly in
-        var line = AttributedString(line)
-        line.accessibilitySpeechAnnouncementPriority = quietly ? .low : .high
-        AccessibilityNotification.Announcement(line).post()
-    }
+    var announce: (_ line: String, _ quietly: Bool) -> Void = VoiceOver.say
 
     private weak var session: Session?
     /// The last change asked for, and whether it was kept. The next waits for it.
@@ -118,12 +123,18 @@ public final class MailActions {
         guard session?.takesChanges == true else { return nil }
         let task = Task { [last] in
             _ = await last?.value
-            guard let session, let engine = session.engine else { return false }
+            guard let session else { return false }
+            guard let engine = session.engine else {
+                if byPerson { session.changeMissed() }
+                return false
+            }
             do {
                 try await work(self, engine)
                 return true
-            } catch EngineError.SignedOut, EngineError.NotFound {
-                // Signed out, or the Mailbox has gone: so has what it was for.
+            } catch EngineError.SignedOut {
+                if byPerson { session.changeMissed() }
+            } catch EngineError.NotFound {
+                // The Mailbox has gone, and what it was for with it.
             } catch {
                 session.report(.error, "couldn't keep a change: \(error)")
                 if byPerson { onFailure?() }

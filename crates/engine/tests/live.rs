@@ -335,7 +335,10 @@ async fn close_4001_for_a_revoked_device_signs_out() {
 
     h.server.close_live(4001);
 
-    assert_eq!(h.signed_out().await, SignedOutReason::DeviceRevoked);
+    assert_eq!(
+        h.signed_out().await,
+        SignedOutReason::DeviceRevoked { lost: Some(0) }
+    );
     assert!(!h.server.live_is_open());
 }
 
@@ -865,7 +868,10 @@ async fn a_revoke_while_a_nudge_is_handled_closes_the_connection_then_signs_out(
     h.server.nudge_mailbox(mailbox);
     h.server.nudge_mailbox(mailbox);
 
-    assert_eq!(h.signed_out().await, SignedOutReason::DeviceRevoked);
+    assert_eq!(
+        h.signed_out().await,
+        SignedOutReason::DeviceRevoked { lost: Some(0) }
+    );
     assert_eq!(
         *h.recorder.live_open_at_sign_out.lock().unwrap(),
         Some(false)

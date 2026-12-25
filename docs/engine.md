@@ -203,7 +203,8 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   forgets them.
 - **Deleting the store** loses what hasn't been sent. `unsent_actions()` says how
   many, so the app can warn before a sign-out. A `device-revoked` still deletes it
-  ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)).
+  ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)), and
+  `signed_out` [says how many went](#signing-out).
 
 `crates/engine/tests/outbox.rs` tests this against `FakeServer`, and `crates/e2e`
 runs two Devices against the real server.
@@ -453,6 +454,13 @@ and calls `signed_out`. The app deletes the tokens.
   delete, `sign_out()` fails with `Bug`, and the next call tries the delete
   again without asking the server. After a `device-revoked`, the status
   says `Failing` and the app calls `sign_out()` to try again.
+- **`DeviceRevoked { lost }`** says how many unsent Actions went with the store. The
+  engine counts them as it closes the store, before the delete. `lost` is `None`,
+  for "some may have", if the count fails, or if an Action was still on its way
+  into the outbox: the engine doesn't wait to see whether it got there. Neither
+  stops the delete. If the directory won't delete, the next `sign_out()` gives the
+  first try's count, since the store has closed. If the app quits before then, the
+  next launch counts again whatever is left of the store.
 - Once the request is sent, it and what follows run as one task. If the
   app stops waiting on `sign_out()`, the sign-out still finishes: the data
   directory goes and `signed_out` is called, or with no answer the loop
@@ -867,6 +875,17 @@ for await event in events {
     if case .viewsChanged(let views) = event { reload(views) }
 }
 ```
+
+On `signedOut(.deviceRevoked(lost:))` the sign-in screen says how many changes were
+lost, or that some may have been. `Session` adds what the engine can't know:
+
+- A change the person made that was refused because the sign-in had just ended
+  makes the count unknown.
+- If the server ended the sign-in while the person was signing out, it says nothing
+  of a loss they had been warned of.
+- It keeps the count in a file beside the data directory, `<host>.lost-changes`, so
+  that a launch before the next sign-in says it again. The file holds a number, or
+  `some`, and nothing about the mail. The next sign-in deletes it.
 
 `SignInView` in `PosthouseShared` does step 1 for both apps: a passkey
 first, then a Sign-in address and password. `Session` does the rest but

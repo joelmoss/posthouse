@@ -202,6 +202,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     private var _flagChanges: [FlagChange] = []
     /// The next change can't be kept, as on a full disk.
     public var failNextFlag = false
+    /// The store has closed, as once the server has ended the sign-in.
+    public var flagsRefused = false
+    /// Runs before each change.
+    public var onFlag: @Sendable () async -> Void = {}
     public var unsent: Result<UInt32, EngineError> = .success(0)
     public var dropped: [DroppedAction] = []
 
@@ -209,7 +213,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public override func setFlag(
         mailboxId: Uuid, messageIds: [Uuid], flag: Flag, set: Bool
     ) async throws -> [Uuid] {
-        try lock.withLock {
+        await onFlag()
+        return try lock.withLock {
+            if flagsRefused { throw EngineError.SignedOut }
             if failNextFlag {
                 failNextFlag = false
                 throw EngineError.Bug(reason: "the disk is full")
