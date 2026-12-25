@@ -311,13 +311,13 @@ extension SignedOutNotice {
             let loss: String
             switch lost {
             case 0: loss = ""
-            case 1: loss = "A change you made here hadn’t reached the server, and is lost. "
-            case let lost?:
-                loss = "\(lost.formatted()) changes you made here hadn’t reached the server, "
-                    + "and are lost. "
-            case nil:
-                loss = "Some changes you made here may not have reached the server, and may be "
-                    + "lost. "
+            case 1:
+                loss = "A change made on this \(Posthouse.device) may not have reached the server. "
+                    + "If it didn’t, it is lost. "
+            default:
+                let changes = lost.map { $0.formatted() } ?? "Some"
+                loss = "\(changes) changes made on this \(Posthouse.device) may not have reached "
+                    + "the server. Any that didn’t are lost. "
             }
             return "This \(Posthouse.device) was signed out of Posthouse. \(loss)"
                 + "Sign in again to keep reading your mail."
