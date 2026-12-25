@@ -815,10 +815,12 @@ Outlook blocks us, we want to know early.
    - **Archive.** A sixth System label. Archiving a Thread takes Inbox off the
      Messages that carry it and adds Archive
      ([ADR 0025](adr/0025-archive-is-a-system-label.md)). A migration adds the
-     Label to every Mailbox. The app that knows it is installed before the
+     Label to every Mailbox, or makes a person's own Label called Archive into
+     it. The app that knows it is installed before the
      server is deployed, since an older engine can't read the new role. Nor can
      the server's build before it, so that build can't be put back once the
-     migration has run: the fix for a bad deploy is a newer build.
+     migration has run: the fix for a bad deploy is a newer build. That is
+     fine while nobody uses production.
    - **Junk.** Marking a Message as Junk moves it alone into a Thread of its
      own, as if it had arrived as Junk. Taking it out of Junk threads it as if
      it had just arrived, by ingest's rules. Both happen on the server, so the

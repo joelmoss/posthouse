@@ -66,6 +66,9 @@ public final class MailActions {
     private weak var session: Session?
     /// The last change asked for, and whether it was kept. The next waits for it.
     private var last: Task<Bool, Never>?
+    /// The Threads whose archive has been asked for and not yet made, nor failed. The store still
+    /// has them in the Inbox.
+    private var archiving: Set<Uuid> = []
 
     init(session: Session) {
         self.session = session
@@ -92,17 +95,28 @@ public final class MailActions {
     /// Whether the Thread can be archived: it is in the Inbox, and its Mailbox has an Archive. One
     /// on a server from before there was an Archive has none.
     public func canArchive(mailboxID: Uuid, threadID: Uuid) -> Bool {
-        guard let engine = session?.engine,
+        guard !archiving.contains(threadID), let engine = session?.engine,
             let (inbox, _) = try? engine.inboxAndArchive(of: mailboxID),
             let labels = try? engine.threadLabels(mailboxId: mailboxID, threadId: threadID)
         else { return false }
         return labels.contains(inbox)
     }
 
+    /// Whether the Thread is out of the Inbox, or about to be, though a list may show it there
+    /// until it reloads. One that can't be read counts as staying.
+    public func isLeavingInbox(mailboxID: Uuid, threadID: Uuid) -> Bool {
+        if archiving.contains(threadID) { return true }
+        guard let engine = session?.engine,
+            let (inbox, _) = try? engine.inboxAndArchive(of: mailboxID),
+            let labels = try? engine.threadLabels(mailboxId: mailboxID, threadId: threadID)
+        else { return false }
+        return !labels.contains(inbox)
+    }
+
     /// Archives a Thread: takes Inbox off the Messages that carry it, and adds Archive. Undoing it
     /// puts back the Labels that each of them had.
     public func archive(mailboxID: Uuid, threadID: Uuid, undo: UndoManager?) {
-        enqueue(byPerson: true) { actions, engine in
+        enqueue(byPerson: true, archiving: threadID) { actions, engine in
             guard let (inbox, archive) = try engine.inboxAndArchive(of: mailboxID) else { return }
             // Read once the changes before this one show.
             let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
@@ -178,19 +192,28 @@ public final class MailActions {
     }
 
     /// Takes a change, to be made once those before it have been. Nil if none can be taken now.
+    /// `threadID` is the Thread it archives, if it does.
     @discardableResult
     private func enqueue(
-        byPerson: Bool, _ work: @escaping @MainActor (MailActions, Engine) async throws -> Void
+        byPerson: Bool, archiving threadID: Uuid? = nil,
+        _ work: @escaping @MainActor (MailActions, Engine) async throws -> Void
     ) -> Task<Bool, Never>? {
         guard session?.takesChanges == true else { return nil }
+        if let threadID { archiving.insert(threadID) }
         let task = Task { [last] in
             _ = await last?.value
+            // Once the work is done, the store says where the Thread is.
+            @MainActor func settle() {
+                if let threadID { archiving.remove(threadID) }
+            }
             guard let session else { return false }
             guard let engine = session.engine else {
+                settle()
                 if byPerson { session.changeMissed() }
                 return false
             }
             do {
+                defer { settle() }
                 try await work(self, engine)
                 return true
             } catch EngineError.SignedOut {

@@ -231,14 +231,10 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         onOpen?(view.mailboxId, threadID)
     }
 
-    /// Moves the selection off a Thread that is about to leave the View: to the one below it, or
-    /// above it from the last. The only one stays selected until it has left.
-    func selectNext() {
-        let row = tableView.selectedRow
-        let next = row + 1 < tableView.numberOfRows ? row + 1 : row - 1
-        guard row >= 0, next >= 0 else { return }
-        tableView.selectRowIndexes([next], byExtendingSelection: false)
-        tableView.scrollRowToVisible(next)
+    /// Selects the Thread at `row`, and brings it into view.
+    func select(row: Int) {
+        tableView.selectRowIndexes([row], byExtendingSelection: false)
+        tableView.scrollRowToVisible(row)
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {

@@ -25,8 +25,7 @@ pub(super) const LABELS_OF: &str =
     "SELECT label_id FROM message_labels WHERE mailbox_id = ?1 AND message_id = ?2
      ORDER BY position";
 
-/// The IDs of the Labels the server has on the Message, in the order it sent
-/// them.
+/// The IDs of the Labels the server has on the Message, in the order it sent them.
 pub(super) fn labels_of(
     labels: &mut Statement<'_>,
     mailbox_id: Uuid,
@@ -131,8 +130,7 @@ impl Store {
         })
     }
 
-    /// The IDs of the Thread's Labels, which are its Messages', with the outbox
-    /// laid over them.
+    /// The IDs of the Thread's Labels, which are its Messages', with the outbox laid over them.
     pub fn thread_labels(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Uuid>> {
         self.readers.read(|conn| {
             let labels = conn

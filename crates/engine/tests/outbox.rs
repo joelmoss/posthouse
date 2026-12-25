@@ -1058,15 +1058,6 @@ async fn archiving_offline_moves_the_thread_between_views_at_once() {
     let labels = d.store().thread_labels(d.mailbox, d.message.thread_id);
     let labels = labels.unwrap();
     assert!(labels.contains(&m.archive) && !labels.contains(&m.inbox));
-    let mailbox_id = d.mailbox;
-    for label_id in [m.inbox, m.archive] {
-        let view = View {
-            mailbox_id,
-            label_id,
-        };
-        let named = |h: &Heard| matches!(h, Heard::Views(views) if views.contains(&view));
-        assert!(d.recorder.count(named) > 0);
-    }
     // Again, it has nothing left to do.
     assert_eq!(m.archive().await, []);
     assert_eq!(d.store().unsent_actions().unwrap(), 1);
@@ -1076,6 +1067,94 @@ async fn archiving_offline_moves_the_thread_between_views_at_once() {
     assert_eq!(m.labels(), [m.archived(), m.archived()]);
     assert!(m.row_in(m.archive).is_some() && m.row_in(m.inbox).is_none());
     assert!(d.outbox_is_empty());
+}
+
+/// It wasn't in Archive before, unlike the one above.
+#[tokio::test(start_paused = true)]
+async fn archiving_brings_a_thread_into_the_archive_and_tells_both_views() {
+    let d = Device::new().await;
+    let mailbox_id = d.mailbox;
+    let [inbox, archive] = [LabelRole::Inbox, LabelRole::Archive].map(|role| View {
+        mailbox_id,
+        label_id: d.server.label(mailbox_id, role),
+    });
+    let store = d.store();
+    let threads = |view| {
+        let rows = store.rows(view, 0, 10).unwrap();
+        rows.iter().map(|row| row.thread_id).collect::<Vec<_>>()
+    };
+    assert_eq!(threads(inbox), [d.message.thread_id]);
+    assert!(threads(archive).is_empty());
+    let told = |view| {
+        d.recorder
+            .count(|h| matches!(h, Heard::Views(views) if views.contains(&view)))
+    };
+    let before = [told(inbox), told(archive)];
+    d.server.set_offline(true);
+
+    let change = LabelChange {
+        message_ids: vec![d.message.id],
+        add: vec![archive.label_id],
+        remove: vec![inbox.label_id],
+    };
+    d.engine
+        .change_labels(mailbox_id, vec![change])
+        .await
+        .unwrap();
+
+    assert!(threads(inbox).is_empty());
+    assert_eq!(threads(archive), [d.message.thread_id]);
+    assert!(told(inbox) > before[0] && told(archive) > before[1]);
+}
+
+/// The server's migration made a Label the person had named Archive the System label.
+#[tokio::test(start_paused = true)]
+async fn a_label_the_device_holds_can_become_the_archive() {
+    let d = Device::new().await;
+    d.server.edit(d.mailbox, |mailbox| {
+        mailbox
+            .labels
+            .retain(|label| label.role != Some(LabelRole::Archive));
+    });
+    let own = d.server.add_label(d.mailbox, "ARCHIVE");
+    let theirs = d
+        .server
+        .deliver(d.mailbox, "Old", "ada@example.org", &[own]);
+    // It has never heard of the Archive that the fake began with.
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, recorder) = open(&d.server, dir.path(), &d.clock, None);
+    recorder.idle_after(|| engine.start()).await;
+    let store = engine.store().unwrap();
+    let held = || {
+        let labels = store.labels(d.mailbox).unwrap();
+        labels.into_iter().find(|label| label.id == own).unwrap()
+    };
+    assert_eq!(held().role, None);
+
+    d.server.edit(d.mailbox, |mailbox| {
+        mailbox.summary.version += 1;
+        let version = mailbox.summary.version;
+        let label = mailbox.labels.iter_mut().find(|l| l.id == own).unwrap();
+        (label.name, label.role) = ("Archive".into(), Some(LabelRole::Archive));
+        label.version = version;
+    });
+    recorder.idle_after(|| engine.sync_now()).await;
+
+    assert_eq!(held().name, "Archive");
+    assert_eq!(held().role, Some(LabelRole::Archive));
+    let change = LabelChange {
+        message_ids: vec![d.message.id],
+        add: vec![own],
+        remove: vec![d.server.label(d.mailbox, LabelRole::Inbox)],
+    };
+    engine.change_labels(d.mailbox, vec![change]).await.unwrap();
+    let view = View {
+        mailbox_id: d.mailbox,
+        label_id: own,
+    };
+    let rows = store.rows(view, 0, 10).unwrap();
+    let threads: Vec<_> = rows.iter().map(|row| row.thread_id).collect();
+    assert_eq!(threads, [theirs.thread_id, d.message.thread_id]);
 }
 
 /// Undone while the archive waits, once the server has it but the Device hasn't synced that, and
@@ -1137,7 +1216,13 @@ async fn a_reply_to_an_archived_thread_shows_it_in_inbox_and_archive() {
             d.server.set_offline(true);
             d.recorder.failure_after(|| d.engine.sync_now()).await;
         }
+        let idles = d.recorder.idles();
         let archived = m.archive().await;
+        if !waiting {
+            d.recorder.until(|| d.recorder.idles() > idles).await;
+            assert!(d.outbox_is_empty());
+            assert_eq!(m.labels(), [m.archived(), m.archived()]);
+        }
         d.server.set_offline(false);
         let new = reply(d, d.message.thread_id, &[m.inbox]);
         d.recorder.idle_after(|| d.engine.sync_now()).await;

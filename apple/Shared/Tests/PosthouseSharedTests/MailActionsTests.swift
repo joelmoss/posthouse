@@ -187,13 +187,43 @@ private struct Archivable {
 @Test func whatIsntInTheInboxCantBeArchived() async throws {
     let thread = try Archivable()
     let mail = thread.mail
-    await thread.archiveThread()
-    mail.undo.removeAllActions()
+    // One the person sent, and nobody has answered.
+    let sent = aMessage(threadID: mail.newest.threadId, labels: [thread.sent])
+    mail.engine.threadMessages[mail.newest.threadId] = [sent]
+    #expect(!thread.canArchive)
 
     await thread.archiveThread()
 
+    #expect(thread.labels == [[thread.sent]])
     #expect(!mail.undo.canUndo)
-    #expect(mail.said.lines == ["Archived"])
+    #expect(mail.said.lines.isEmpty)
+}
+
+/// The store has it in the Inbox until the change is made.
+@MainActor
+@Test func aThreadBeingArchivedIsLeavingTheInboxUnlessThatFails() async throws {
+    let thread = try Archivable()
+    let (actions, mailbox) = (thread.mail.session.actions, thread.mail.engine.mailbox.id)
+    let threadID = thread.mail.newest.threadId
+    var isLeaving: Bool { actions.isLeavingInbox(mailboxID: mailbox, threadID: threadID) }
+    func archive() {
+        actions.archive(mailboxID: mailbox, threadID: threadID, undo: thread.mail.undo)
+    }
+    #expect(!isLeaving)
+
+    thread.mail.engine.failNextFlag = true
+    archive()
+    #expect(isLeaving && !thread.canArchive)
+    await actions.finish()
+    #expect(!isLeaving && thread.canArchive)
+
+    archive()
+    await actions.finish()
+    #expect(isLeaving && !thread.canArchive)
+
+    thread.mail.undo.undo()
+    await actions.finish()
+    #expect(!isLeaving && thread.canArchive)
 }
 
 /// As on a server from before there was one.
@@ -249,6 +279,8 @@ private func dropped(
     let changes = [
         dropped(add: [], addLabels: [archive], removeLabels: [inbox]),
         dropped(add: [], count: 3, addLabels: [inbox], removeLabels: [archive]),
+        // It was in Archive already, so this only took it out of Inbox.
+        dropped(add: [], removeLabels: [inbox]),
         // They had gone from the store.
         dropped(add: []),
     ]
@@ -256,7 +288,8 @@ private func dropped(
     #expect(
         changes.map(\.explanation) == [
             "Posthouse couldn’t archive “Lunch”. \(why)",
-            "Posthouse couldn’t move 3 messages back to the inbox. \(why)",
+            "Posthouse couldn’t move 3 messages back to Inbox. \(why)",
+            "Posthouse couldn’t archive “Lunch”. \(why)",
             "Posthouse couldn’t change the labels of “Lunch”. \(why)",
         ])
 }

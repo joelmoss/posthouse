@@ -184,7 +184,8 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   that did to them, with one `LabelChange` for each set of Labels that came and
   went. Making the opposite of those is an undo, and gives each Message exactly the
   Labels it had. A Message that was in Inbox and Archive both comes back to both,
-  since archiving it only took Inbox off. Archiving is the app's to ask for: it
+  since archiving it only took Inbox off. An undo of several changes that touch the
+  same Messages must also reverse their order. Archiving is the app's to ask for: it
   names the Messages in Inbox, by the Labels' roles.
 - **Showing it.** `messages` is only ever the server's state. A write that
   changes the outbox works out the rows of the Threads under it again, and
@@ -974,7 +975,9 @@ reading:
 - **Actions.** `actions` is a `MailActions`, which every change goes through. It
   makes them one at a time, in order, offers each one the person asked for to
   undo, and has VoiceOver say what it did. `canArchive` says whether a Thread is in
-  the Inbox of a Mailbox that has an Archive. A Message that became Read by itself
+  the Inbox of a Mailbox that has an Archive, and `isLeavingInbox` whether it is out
+  of the Inbox or about to be: a list still shows one that is being archived until
+  it reloads. A Message that became Read by itself
   has nothing to undo. It takes none while signing out. Before quitting, stop the
   engine, then wait for its `finish()`. `droppedActions` are the
   changes given up, which `DroppedActionsView` explains.

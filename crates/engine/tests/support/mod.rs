@@ -1067,14 +1067,24 @@ fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> Acti
         mailbox.acted.push((action.clone(), result.clone()));
         return result;
     }
+    let (Change::ChangeFlags { message_ids, .. } | Change::ChangeLabels { message_ids, .. }) =
+        &action.change;
+    if message_ids.len() > 1000 {
+        let result = ActionResult {
+            id,
+            outcome: ActionOutcome::Rejected {
+                problem: serde_json::from_slice(&problem(413, "too-large", None).body).unwrap(),
+            },
+        };
+        mailbox.acted.push((action.clone(), result.clone()));
+        return result;
+    }
     fn change<T: Copy + PartialEq>(held: &mut Vec<T>, add: &[T], remove: &[T]) {
         held.retain(|one| !add.contains(one));
         held.extend(add);
         held.retain(|one| !remove.contains(one));
     }
     let version = mailbox.bump();
-    let (Change::ChangeFlags { message_ids, .. } | Change::ChangeLabels { message_ids, .. }) =
-        &action.change;
     for message in &mut mailbox.messages {
         if message_ids.contains(&message.id) {
             match &action.change {

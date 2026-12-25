@@ -49,6 +49,32 @@ import PosthouseTestSupport
     #expect(reloads == 1)
 }
 
+/// As when the server's migration makes a Label the person had named Archive the System label.
+@MainActor
+@Test func aLabelThatBecomesTheArchiveTakesItsPlaceAndCanBeArchivedTo() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let inbox = engine.inboxLabel.id
+    let message = aMessage(labels: [inbox])
+    engine.threadMessages[message.threadId] = [message]
+    var own = aLabel("ARCHIVE")
+    engine.moreLabels = [aLabel("Sent", .sent), aLabel("Accounts"), own]
+    let sidebar = Sidebar(session: session)
+    var names: [String]? { sidebar.sections.first?.labels.map(\.name) }
+    var canArchive: Bool {
+        session.actions.canArchive(mailboxID: engine.mailbox.id, threadID: message.threadId)
+    }
+    #expect(names == ["Inbox", "Sent", "Accounts", "ARCHIVE"])
+    #expect(!canArchive)
+
+    (own.name, own.role) = ("Archive", .archive)
+    engine.moreLabels[2] = own
+    events.yield(.status(.idle))
+
+    await waitUntil { names == ["Inbox", "Archive", "Sent", "Accounts"] }
+    #expect(names == ["Inbox", "Archive", "Sent", "Accounts"])
+    #expect(canArchive)
+}
+
 func aLabel(_ name: String, _ role: LabelRole? = nil) -> MailLabel {
     MailLabel(id: UUID(), version: 1, name: name, role: role)
 }

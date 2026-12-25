@@ -266,9 +266,9 @@ impl Engine {
             .await?)
     }
 
-    /// Makes each change to those of its Messages that it alters, and returns
-    /// what that did to them, whose opposite is an undo. It is kept, shown and
-    /// sent as `set_flag`'s is, all of it or none.
+    /// Makes each change to those of its Messages that it alters, and returns what that did to
+    /// them, whose opposite is an undo. It is kept, shown and sent as `set_flag`'s is, all of it or
+    /// none. An undo of several changes that touch the same Messages must reverse their order too.
     pub async fn change_labels(
         &self,
         mailbox_id: Uuid,

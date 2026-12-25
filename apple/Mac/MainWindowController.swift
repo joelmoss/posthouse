@@ -22,6 +22,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         alert.beginSheetModal(for: window) { _ in closed() }
     }
 
+    /// The event under way, which a test gives.
+    var currentEvent: () -> NSEvent? = { NSApplication.shared.currentEvent }
+
     init(session: Session) {
         self.session = session
         let split = NSSplitViewController()
@@ -38,8 +41,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         sidebar.maximumThickness = 320
         sidebar.canCollapse = true
 
-        // The reader shows the Thread opened from the list until another
-        // is, even after it leaves the View.
+        // The reader shows the Thread opened from the list until another is, even after it leaves
+        // the View, unless it was archived here.
         readerController = ReaderViewController(session: session, reader: Reader(session: session))
         listController.onOpen = { [readerController] mailboxID, threadID in
             readerController.reader.open(mailboxID: mailboxID, threadID: threadID)
@@ -87,7 +90,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         }
         listController.onChange = { [weak self] in self?.showMarks() }
         readerController.onChange = { [weak self] in self?.showMarks() }
-        session.actions.onFailure = { [weak self] in self?.sayChangeFailed() }
+        session.actions.onFailure = { [weak self] in
+            self?.sayChangeFailed()
+            self?.showMarks()
+        }
         watchSignOut()
         showMarks()
     }
@@ -103,9 +109,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     /// selected in the list. With none selected, the reader's all the same.
     private var target: (mailboxID: Uuid, threadID: Uuid, shows: (MarkedFlag) -> Bool)? {
         let reader = readerController.reader
-        let inReader = (window?.firstResponder as? NSView)?.isDescendant(of: readerController.view)
         let list = listController.list
-        if inReader != true, list.selectedThreadID != nil {
+        if !readerHasKeyboard, list.selectedThreadID != nil {
             // None for the moment while a sync moves its row, rather than another Thread.
             guard let mailboxID = list.view?.mailboxId, let row = list.selectedRow else {
                 return nil
@@ -116,20 +121,43 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         return (shown.mailboxID, shown.threadID, reader.messages.shows)
     }
 
-    /// Archives the Thread. The selection moves on if that takes it out of the Inbox on show, so
-    /// the next key acts on the next Thread. The reader keeps what it shows.
+    private var readerHasKeyboard: Bool {
+        (window?.firstResponder as? NSView)?.isDescendant(of: readerController.view) ?? false
+    }
+
+    /// Archives the Thread, and moves on to the next if that takes it out of the Inbox on show.
     @objc func archiveThread(_ sender: Any?) {
+        // Whichever key it is, held down it would go on through the whole Inbox.
+        if let event = currentEvent(), event.type == .keyDown, event.isARepeat { return }
         guard canArchive, let target else {
             NSSound.beep()
             return
         }
         session.actions.archive(
             mailboxID: target.mailboxID, threadID: target.threadID, undo: window?.undoManager)
-        let list = listController.list
-        if list.labelRole == .inbox, list.view?.mailboxId == target.mailboxID,
-            list.selectedThreadID == target.threadID
-        {
-            listController.selectNext()
+        moveOn(from: target.threadID, in: target.mailboxID)
+        showMarks()
+    }
+
+    /// Selects the Thread next to one that is leaving the Inbox on show, at once, so the next key
+    /// acts on that. If the reader showed the one leaving, it opens the next, or empties when there
+    /// is none. The keyboard stays in its pane.
+    private func moveOn(from threadID: Uuid, in mailboxID: Uuid) {
+        let (list, reader) = (listController.list, readerController.reader)
+        guard list.labelRole == .inbox, list.view?.mailboxId == mailboxID else { return }
+        let wasOpen = reader.shown.map { $0 == (mailboxID, threadID) } ?? false
+        guard wasOpen || list.selectedThreadID == threadID else { return }
+        let next = list.neighbour(of: threadID) { [actions = session.actions] in
+            actions.isLeavingInbox(mailboxID: mailboxID, threadID: $0)
+        }
+        if let next { listController.select(row: next) }
+        guard wasOpen else { return }
+        let hadKeyboard = readerHasKeyboard
+        if next == nil { reader.close() } else { listController.openSelected() }
+        // What had the keyboard may have gone with the Thread, and an empty reader can't have it.
+        if hadKeyboard {
+            let pane = next == nil ? listController.tableView : readerController.documentView
+            window?.makeFirstResponder(pane)
         }
     }
 
@@ -295,8 +323,7 @@ extension ChangesMail {
         guard modifiers.isEmpty else { return false }
         // Lowercased, since Caps Lock makes the s key "S".
         switch event.charactersIgnoringModifiers?.lowercased() {
-        // Held down, it would go on through the whole Inbox.
-        case "e": if !event.isARepeat { onArchive() }
+        case "e": onArchive()
         case "u": onMark(.read)
         case "s": onMark(.starred)
         default: return false

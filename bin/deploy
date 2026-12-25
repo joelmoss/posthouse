@@ -9,7 +9,10 @@
 #                          https://<website>/health for 30 seconds. If that
 #                          fails, switch back to the previous build and stop.
 #   bin/deploy --rollback  switch to the previous build by hand (a second
-#                          rollback switches back again), and check /health
+#                          rollback switches back again), and check /health.
+#                          Never to a build from before the migration
+#                          20261225093235_archive_label, which can't sync once
+#                          that has run: deploy a newer build instead
 #
 # Like bin/provision, it reaches the one server in posthouse-ops' inventory
 # over the tailnet, as the admin user, and looks for posthouse-ops beside this
