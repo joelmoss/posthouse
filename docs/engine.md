@@ -469,7 +469,8 @@ and calls `signed_out`. The app deletes the tokens.
   may count the same store again, or a new one with nothing in it. So the larger
   count stands, the two are never added, and `some` stays `some`. If that launch
   ends in `SignInAgain` with Actions still in the store, nothing was lost after all,
-  and the file goes.
+  and the file goes. The app forgets it once someone has signed in again, or at the
+  first `Idle` of a launch that finds one, if it quit before it could.
 - `stop()` waits for a delete that has begun, so quitting doesn't cut it short.
 - Once the request is sent, it and what follows run as one task. If the
   app stops waiting on `sign_out()`, the sign-out still finishes: the data

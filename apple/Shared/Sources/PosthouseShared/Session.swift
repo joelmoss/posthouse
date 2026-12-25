@@ -131,6 +131,9 @@ public final class Session {
     /// The sign-in ended before a change the person made could join the outbox, so the engine's
     /// count hasn't got it.
     @ObservationIgnored private var missedChange = false
+    /// The engine started with a loss still kept: this launch has the tokens of the sign-in that
+    /// lost it, or the app quit as someone signed in again, before it could forget it.
+    @ObservationIgnored private var startedWithLoss = false
     /// How many changes the person agreed to lose by signing out, or nil if nobody could tell.
     @ObservationIgnored private var agreedToLose: Int? = 0
     /// Where the Mac says it woke from sleep.
@@ -622,6 +625,7 @@ public final class Session {
         // Each store counts its own.
         dismissedUpTo = 0
         missedChange = false
+        startedWithLoss = keptLoss != nil
         readDroppedActions(from: engine)
         listen(to: events, from: engine)
         watchNetwork(for: engine)
@@ -695,6 +699,12 @@ public final class Session {
             viewsChange = ViewsChange(serial: viewsChange.serial + 1, views: views)
         case .status(let status):
             self.status = status
+            // The server took the tokens, so they are from after the loss. Only the first time: a
+            // later loss may be on the disk before this hears of it.
+            if startedWithLoss, status == .idle {
+                startedWithLoss = false
+                keepLoss(nil)
+            }
         case .actionsDropped:
             if let engine { readDroppedActions(from: engine) }
         case .signedOut(let reason):
