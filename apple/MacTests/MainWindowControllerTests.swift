@@ -1542,8 +1542,13 @@ private final class JunkWindow {
 /// haven't read that yet. What is left of the old Thread is genuine.
 @MainActor
 @Test func aCommandInTheJunkViewLeavesAThreadTheMessageHasJustLeftAlone() async throws {
+    // The last two follow a delete that has nothing to take and is still on its way.
+    let presses: [[(String, UInt16)]] = [
+        [("#", 42)], [("e", 14)], [("u", 32)], [("s", 1)],
+        [("#", 42), ("u", 32)], [("#", 42), ("s", 1)],
+    ]
     for inReader in [false, true] {
-        for (character, code) in [("#", 42), ("e", 14), ("u", 32), ("s", 1)] as [(String, UInt16)] {
+        for keys in presses {
             let window = try JunkWindow()
             defer { window.controller.close() }
             try window.select(messageAt: 2)
@@ -1557,12 +1562,15 @@ private final class JunkWindow {
             window.thread(2, in: UUID())
             let genuine = window.engine.threadMessages[window.threads[0]]!
             #expect(window.list.selectedThreadID == window.threads[0] && genuine.count == 2)
-            pane.keyDown(with: try key(character, code: code))
+            for (character, code) in keys {
+                pane.keyDown(with: try key(character, code: code))
+            }
             await window.session.actions.finish()
 
             let after = window.engine.threadMessages[window.threads[0]]!
-            #expect(after.map(\.labels) == genuine.map(\.labels), "\(character)")
-            #expect(after.map(\.flags) == genuine.map(\.flags), "\(character)")
+            let pressed = keys.map(\.0).joined()
+            #expect(after.map(\.labels) == genuine.map(\.labels), "\(pressed)")
+            #expect(after.map(\.flags) == genuine.map(\.flags), "\(pressed)")
         }
     }
 }

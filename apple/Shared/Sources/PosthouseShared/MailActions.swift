@@ -221,9 +221,9 @@ public final class MailActions {
         }
     }
 
-    /// The Messages that marking this part of the Thread is for. When a change asked for has just
-    /// left none in it, that is the others out of Trash. But when none are in Junk and no change is
-    /// on its way, the server has moved those that were, and the others are genuine.
+    /// The Messages that marking this part of the Thread is for. When a change on its way leaves
+    /// none in Junk, that is those it takes out, and never the others, which are genuine. When none
+    /// are left in the rest, it is those in Junk, which the reader may still show as the rest.
     private func markable(_ part: ThreadPart, of threadID: Uuid, in mailboxID: Uuid) -> [Uuid] {
         guard let engine = session?.engine,
             let labels = try? engine.systemLabels(of: mailboxID),
@@ -231,9 +231,10 @@ public final class MailActions {
         else { return [] }
         let after = afterPending(thread, of: threadID, labels: labels)
         let held = after.filter { part.holds($0, labels) }
-        let moved = part == .junk && !isPending(threadID)
-        if part == .trash || moved || !held.isEmpty { return held.map(\.id) }
-        return after.filter { !ThreadPart.trash.holds($0, labels) }.map(\.id)
+        if part == .trash || !held.isEmpty { return held.map(\.id) }
+        if part == .rest { return after.filter { ThreadPart.junk.holds($0, labels) }.map(\.id) }
+        let inTrash = Set(after.filter { ThreadPart.trash.holds($0, labels) }.map(\.id))
+        return thread.filter { part.holds($0, labels) && !inTrash.contains($0.id) }.map(\.id)
     }
 
     /// The part of the Thread that this Message is in, once what has been asked for is done.
