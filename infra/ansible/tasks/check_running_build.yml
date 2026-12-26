@@ -1,0 +1,21 @@
+---
+# For deploy.yml, when a deploy has failed and the server is on its earlier
+# build: whether that build knows every migration the database holds. Its own
+# migrate says so, since it refuses a database holding one it doesn't have
+# before it changes anything (docs/adr/0011), and otherwise has nothing to do.
+# Asking the build, and not whether this deploy migrated, still answers after a
+# second failed deploy, whose migrations ran in the first.
+#
+# It never fails the run: the server is already on this build. Any refusal
+# counts, so a database that couldn't be asked is warned about too.
+- name: Ask the running build whether it knows the database's migrations
+  ansible.builtin.command:
+    argv: [timeout, "60", "{{ deploy_current }}", migrate]
+  environment:
+    DATABASE_URL: "{{ deploy_migrate_url }}"
+  vars:
+    ansible_become: true
+    ansible_become_user: "{{ posthouse_admin_user }}"
+  register: deploy_running_migrate
+  changed_when: false
+  failed_when: false

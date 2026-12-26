@@ -8,6 +8,8 @@
 #                          role, restart the server, and check
 #                          https://<website>/health for 30 seconds. If that
 #                          fails, switch back to the previous build and stop.
+#                          Whatever fails, warn if the build left running
+#                          doesn't know a migration the database now holds.
 #   bin/deploy --rollback  switch to the previous build by hand (a second
 #                          rollback switches back again), and check /health.
 #                          Never to a build from before the migration
@@ -101,6 +103,19 @@ healthy() {
   done
 }
 
+# warn_if_refused OUTPUT: what /health can't tell, if a failed deploy's play
+# says in its output that the build left running refused the database.
+warn_if_refused() {
+  if [[ "$1" != *"The running build refused the database."* ]]; then return; fi
+  cat >&2 <<'WARNING'
+
+WARNING: the server's earlier build is running, but it may not work with the
+database, which keeps the migrations a failed deploy ran. Apps may not sync,
+even if /health answers. Don't open an app that waits for this deploy. Fix the
+build and run bin/deploy again: bin/deploy --rollback won't help.
+WARNING
+}
+
 build_it() {
   if [[ -n "$build" ]]; then
     return
@@ -132,14 +147,17 @@ if [[ "$action" == rollback ]]; then
 fi
 
 build_it
-play ship
+if ! shipped="$(play ship | tee /dev/stderr)"; then
+  warn_if_refused "$shipped"
+  exit 1
+fi
 if healthy; then
   echo "Deployed, and https://$site/health answers."
   exit 0
 fi
 
 echo "https://$site/health didn't answer within ${wait_seconds} seconds, so switching back to the previous build." >&2
-if ! play switch_back; then
+if ! switched="$(play switch_back | tee /dev/stderr)"; then
   echo "No previous build was put back: see Ansible's message above." >&2
   exit 1
 fi
@@ -148,4 +166,5 @@ if healthy; then
 else
   echo "Switched back to the previous build, but https://$site/health still doesn't answer." >&2
 fi
+warn_if_refused "$switched"
 exit 1

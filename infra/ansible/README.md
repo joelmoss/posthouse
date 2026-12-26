@@ -381,6 +381,11 @@ stored, but a first sync, and any sync that has yet to pass the new Label, gets 
 `500`. Those apps get no new mail until a newer build is deployed. No mail is
 lost.
 
+`bin/deploy` warns of this itself. After any failure from the migrations on, it
+asks the build left running to `migrate`, which refuses a database holding a
+migration it doesn't have. So it can also warn about a migration that build
+would have worked with. A `--rollback` by hand isn't checked.
+
 ## Checking it
 
 ```sh
@@ -444,7 +449,9 @@ container, whose `/health`, through Caddy, names the build and the role
 it signs in to Postgres as. It checks that a first build which fails
 stops the server and is removed; that a deploy migrates as `posthouse_admin` and serves
 as `posthouse`; that `--rollback` switches to the previous build; and that
-a build which fails `/health` is switched back on its own and dropped.
+a build which fails `/health` is switched back on its own and dropped. A failed
+deploy must warn only if the build left running doesn't know the database's
+migrations, wherever it failed.
 
 Then `test/verify-monitoring.yml` runs the watch script against a stand-in
 for Sentry (`test/stand-in-sentry`), which records what it is sent. With
