@@ -39,6 +39,8 @@ func theSidebarLooksRightWithNestedLabels(appearance: NSAppearance.Name) throws 
     let sidebar = SidebarViewController(session: session, list: elsewhere)
     let view = backdrop(sidebar.view, NSSize(width: 180, height: 480), appearance)
     let outline = sidebar.outlineView
+    // A source list draws a translucent material behind its rows, whose shade depends on the Mac.
+    outline.backgroundColor = .clear
     // Under the Mailbox and six others comes Old, which has another under it.
     #expect(outline.isExpandable(outline.item(atRow: 7)))
     outline.collapseItem(outline.item(atRow: 7))

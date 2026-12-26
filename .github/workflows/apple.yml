@@ -71,8 +71,17 @@ jobs:
           xcodebuild build test
           -project Posthouse.xcodeproj -scheme Posthouse
           -destination 'platform=macOS'
+          -resultBundlePath "$RUNNER_TEMP/tests.xcresult"
           CODE_SIGNING_ALLOWED=NO
         working-directory: apple
         # xcodebuild hands TEST_RUNNER_ variables to the tests, as CI.
         env:
           TEST_RUNNER_CI: "true"
+      # Holds the pictures a failed snapshot drew, beside the ones it expected.
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests.xcresult
+          path: ${{ runner.temp }}/tests.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
