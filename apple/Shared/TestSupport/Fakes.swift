@@ -407,6 +407,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var saveError: EngineError?
     /// Whether a save gets to the server, or waits here.
     public var savesReachServer = true
+    /// Runs before each save.
+    public var onSave: @Sendable () async -> Void = {}
     /// Runs before each write.
     public var onWrite: @Sendable () async -> Void = {}
 
@@ -426,6 +428,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func saveDraft(mailboxId: Uuid, id: Uuid) async throws {
+        await onSave()
         try lock.withLock {
             _draftCalls.append("save")
             if let saveError { throw saveError }
@@ -459,6 +462,11 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             return _draftStates[id]
         }
     }
+
+    /// The drafts that show nowhere.
+    public var stranded: [StrandedDraft] = []
+
+    public override func strandedDrafts() throws -> [StrandedDraft] { stranded }
 
     public override func discardDraft(mailboxId: Uuid, id: Uuid) async throws {
         lock.withLock {

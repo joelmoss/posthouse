@@ -17,12 +17,12 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
     /// Brings its window forward, to ask something of it.
     var bringForward: () -> Void = {}
-    /// It is closing, once what was typed is kept.
-    private var isClosing = false { didSet { showEditable() } }
-    /// The app is quitting or signing out, so nothing more can be typed.
-    var isHeld = false { didSet { showEditable() } }
-    /// The person would rather lose what can't be kept. Typing more takes that back.
-    private(set) var agreedToLose = false
+    /// How many attempts to close it, quit or sign out are under way. Nothing can be typed meanwhile,
+    /// so that what each finds is still so as it ends.
+    private var holds = 0 { didSet { showEditable() } }
+    private var closing: Task<Bool, Never>?
+    /// The one question up, whose answer is for everyone who asks meanwhile.
+    private var question: Task<Bool, Never>?
     private static let size = NSSize(width: 640, height: 520)
 
     /// `address` is the one it is from, to tell drafts of two Mailboxes apart.
@@ -45,7 +45,6 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         keeper.content = { [composer] in composer.content }
         keeper.onStatus = { [weak self] in self?.showStatus() }
         composer.onChange = { [weak self] in
-            self?.agreedToLose = false
             self?.keeper.changed()
             self?.showTitle()
         }
@@ -70,64 +69,72 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     private func showEditable() {
-        let editable = !isClosing && !isHeld && keeper.status != .ended
+        let editable = holds == 0 && keeper.status != .ended
         if composer.isEditable != editable { composer.isEditable = editable }
     }
 
-    /// Keeps and saves all that has been typed, with a word still being composed as it shows.
-    func finish() async {
+    /// Lets nothing more be typed until as many `release()`s, and takes a word still being composed as
+    /// it shows.
+    func hold() {
+        // First, since a word can't be taken from a view that can't be edited.
         composer.endComposing()
-        await keeper.finish()
+        holds += 1
     }
+
+    func release() { holds -= 1 }
 
     // MARK: - Closing
 
     /// It closes once all of it is kept, which takes a moment. If that can't be, it asks.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard !isClosing else { return false }
         Task { await finishAndClose() }
         return false
     }
 
-    /// Returns whether it closed. Nothing can be typed meanwhile. `beforeClosing` runs once all of
-    /// it is kept.
+    /// Closes it once all that has been typed is kept, or the person agrees to lose what can't be.
+    /// Returns whether it closed. `beforeClosing` runs after the answer, and only for whoever began
+    /// to close it.
     @discardableResult
-    func finishAndClose(beforeClosing: () -> Void = {}) async -> Bool {
-        guard !isClosing else { return false }
-        // First, since a word can't be taken from a view that can't be edited.
-        composer.endComposing()
-        isClosing = true
-        await finish()
-        beforeClosing()
-        guard await mayClose() else {
-            isClosing = false
-            return false
-        }
-        await discardIfAgreed()
-        await closeWindow()
-        return true
-    }
-
-    /// Closes the window from the run loop. The last one to close quits the app, which waits for
-    /// its own work to finish, and none would run while a task still held the main actor.
-    private func closeWindow() async {
-        await withCheckedContinuation { continuation in
-            RunLoop.main.perform(inModes: [.common]) { [window] in
-                MainActor.assumeIsolated { window?.close() }
-                continuation.resume()
+    func finishAndClose(beforeClosing: @escaping @MainActor () -> Void = {}) async -> Bool {
+        if let closing { return await closing.value }
+        let task = Task {
+            hold()
+            await keeper.finish()
+            guard await agreesToLoss() else {
+                release()
+                closing = nil
+                return false
             }
+            beforeClosing()
+            await forgetIfUnreachable()
+            await window?.closeFromRunLoop()
+            return true
         }
+        closing = task
+        return await task.value
     }
 
-    /// Forgets a draft that nobody could find again, once the person has said so. Otherwise it
-    /// would count for ever among what signing out loses.
-    func discardIfAgreed() async {
-        if agreedToLose, keeper.loss == .wayBack { await keeper.discard() }
+    /// Forgets a draft that nobody could find again, once the person has agreed to that. Otherwise
+    /// it would count for ever among what signing out loses.
+    func forgetIfUnreachable() async {
+        if keeper.loss == .wayBack { await keeper.discard() }
     }
 
-    /// Whether nothing would be lost, or the person agrees that it is.
-    func mayClose() async -> Bool {
-        guard keeper.loss != .nothing, !agreedToLose, let window else { return true }
+    /// Whether nothing would be lost, or the person agrees that it is. They agree to this one
+    /// attempt: another asks again.
+    func agreesToLoss() async -> Bool {
+        guard keeper.loss != .nothing else { return true }
+        if let question { return await question.value }
+        let task = Task {
+            defer { question = nil }
+            return await ask()
+        }
+        question = task
+        return await task.value
+    }
+
+    private func ask() async -> Bool {
+        guard let window else { return true }
         bringForward()
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -146,8 +153,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         let button = alert.addButton(withTitle: "Close Without Saving")
         button.hasDestructiveAction = true
         button.tag = Self.agreed
-        agreedToLose = await ask(alert, window).rawValue == Self.agreed
-        return agreedToLose
+        return await ask(alert, window).rawValue == Self.agreed
     }
 
     /// A button's tag is what the alert answers with.
@@ -164,7 +170,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     /// Saves it now, for those who are used to asking.
     @objc func saveDraft(_ sender: Any?) {
-        Task { await keeper.saveAgain() }
+        Task { await keeper.finish() }
     }
 
     /// The Message menu's Delete, which here is for the draft.
@@ -176,7 +182,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     private var canDelete: Bool {
         switch keeper.status {
         case .new, .inTrash, .ended: false
-        default: !isClosing
+        default: closing == nil
         }
     }
 

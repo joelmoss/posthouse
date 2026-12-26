@@ -116,7 +116,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             guard let self, let shown = self.readerController.reader.shown else { return }
             self.composers.open(draft: $0, in: shown.mailboxID)
         }
-        self.composers.onFailure = { [weak self] in self?.say($0, because: $1) }
         self.composers.undoManager = { [weak window] in window?.undoManager }
         sidebarController.onNewLabel = { [weak self] in self?.askForNewLabel(in: $0, under: $1) }
         sidebarController.onRename = { [weak self] in self?.askToRename($0) }

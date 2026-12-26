@@ -21,7 +21,11 @@ private final class Desk {
     var shown: [ComposerWindowController] = []
     var asked: [String] = []
     var answer = NSApplication.ModalResponse.alertFirstButtonReturn
-    var failures: [String] = []
+    let leaving: Leaving
+    /// How many changes each question about signing out said would be lost.
+    var warnedOf: [Int?] = []
+    var agreesToSignOut: () async -> Bool = { true }
+    var signOutFailures = 0
     /// The windows that stood in for a draft on its way, each time one was shown.
     var waiting: [OpeningDraftWindowController] = []
     let openingPause = ManualPause()
@@ -34,6 +38,7 @@ private final class Desk {
             aLabel("Archive", .archive), aLabel("Junk", .junk), drafts, trash,
         ]
         composers = Composers(session: session)
+        leaving = Leaving(session: session, composers: composers)
         composers.pauses = .init(
             keep: { [keep] in try await keep.wait() }, save: { [save] in try await save.wait() })
         composers.show = { [weak self] in self?.shown.append($0) }
@@ -43,7 +48,12 @@ private final class Desk {
             self?.asked.append(alert.messageText)
             return self?.answer ?? .cancel
         }
-        composers.onFailure = { [weak self] message, _ in self?.failures.append(message) }
+        leaving.askToSignOut = { [weak self] unsent in
+            guard let self else { return false }
+            warnedOf.append(unsent)
+            return await agreesToSignOut()
+        }
+        leaving.onFailure = { [weak self] _ in self?.signOutFailures += 1 }
     }
 
     /// What the engine of the next sign-in holds.
@@ -151,7 +161,7 @@ private func type(_ text: String, into view: NSTextView) {
     view.setSelectedRange(NSRange(location: 5, length: 0))
     type(",", into: view)
 
-    await controller.finish()
+    await controller.keeper.finish()
     #expect(controller.keeper.status == .saved)
 
     // Another Mac's version arrives, and its deletion, which the line at the foot says once the
@@ -172,7 +182,8 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let controller = try desk.begin()
     let view = controller.composer.textView
-    var kept = ""
+    type("前", into: view)
+    var kept = "前"
     // One word after another, with no pause between them long enough to find none on its way.
     for word in ["日本", "語", "です"] {
         view.setMarkedText(
@@ -183,7 +194,7 @@ private func type(_ text: String, into view: NSTextView) {
         try await until { desk.keep.count == 1 }
         let writes = desk.engine.draftCalls.count
         desk.keep.end()
-        // The engine is given what is done, before the first word is that it is empty.
+        // The engine is given what is done.
         try await until { desk.engine.draftCalls.count > writes }
         #expect(desk.text(of: controller) == kept)
         #expect(!desk.engine.draftCalls.contains { $0.contains("にほ") })
@@ -194,14 +205,15 @@ private func type(_ text: String, into view: NSTextView) {
         #expect(!view.hasMarkedText())
         kept += word
     }
-    await controller.finish()
-    #expect(desk.text(of: controller) == "日本語です")
+    await controller.keeper.finish()
+    #expect(desk.text(of: controller) == "前日本語です")
 }
 
 @MainActor
 @Test func closingTakesAWordBeingComposedAsItShows() async throws {
     let desk = try Desk()
     let controller = try desk.begin()
+    type("前", into: controller.composer.textView)
     controller.composer.textView.setMarkedText(
         "にほん", selectedRange: NSRange(location: 3, length: 0),
         replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -214,7 +226,7 @@ private func type(_ text: String, into view: NSTextView) {
 
     await controller.finishAndClose()
 
-    #expect(desk.text(of: controller) == "にほん")
+    #expect(desk.text(of: controller) == "前にほん")
     #expect(desk.composers.windows.isEmpty)
 }
 
@@ -318,7 +330,7 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let controller = try desk.begin()
     type("Hello", into: controller.composer.textView)
-    await controller.finish()
+    await controller.keeper.finish()
     let copy = UUID()
     desk.engine.draftStates[controller.keeper.id]?.messageId = copy
 
@@ -354,7 +366,7 @@ private func type(_ text: String, into view: NSTextView) {
     type("one", into: first.composer.textView)
     type("two", into: second.composer.textView)
 
-    #expect(await desk.composers.finishToQuit())
+    #expect(await desk.leaving.mayQuit())
     // Nothing more can be typed while the app quits.
     #expect(!first.composer.isEditable && !second.composer.isEditable)
 
@@ -370,8 +382,8 @@ private func type(_ text: String, into view: NSTextView) {
     desk.engine.writeError = .Bug(reason: "the disk is full")
     type("Hello", into: controller.composer.textView)
 
-    #expect(await !desk.composers.finishToQuit())
-    #expect(await !desk.composers.agreeToQuit())
+    #expect(await !desk.leaving.mayQuit())
+    #expect(await !desk.leaving.agreeToQuit())
     #expect(controller.composer.isEditable, "writing goes on")
     #expect(await !controller.finishAndClose())
     #expect(controller.composer.isEditable)
@@ -380,10 +392,9 @@ private func type(_ text: String, into view: NSTextView) {
     #expect(desk.composers.windows.count == 1)
 
     desk.answer = .init(rawValue: ComposerWindowController.agreed)
-    #expect(await desk.composers.agreeToQuit())
-    #expect(await desk.composers.finishToQuit(), "asked once")
-    #expect(await controller.finishAndClose())
-    #expect(desk.composers.windows.isEmpty)
+    #expect(await !desk.leaving.mayQuit())
+    #expect(await desk.leaving.agreeToQuit())
+    #expect(await desk.leaving.mayQuit(), "asked once")
 }
 
 @MainActor
@@ -471,9 +482,12 @@ private func type(_ text: String, into view: NSTextView) {
     desk.engine.openable[[desk.engine.mailbox.id, message]] = .failure(.DraftNotPlain)
 
     desk.composers.open(draft: message, in: desk.engine.mailbox.id)
-    try await until { !desk.failures.isEmpty }
+    try await until { !desk.waiting.isEmpty }
 
-    #expect(desk.failures == ["This draft can’t be edited here"])
+    // In the window it was to open in, which stays until the person closes it.
+    let window = desk.waiting[0]
+    #expect(window.label.stringValue.hasPrefix("This draft can’t be edited here. "))
+    #expect(window.isShown)
     #expect(desk.composers.windows.isEmpty)
 }
 
@@ -485,11 +499,15 @@ private func type(_ text: String, into view: NSTextView) {
     let controller = try desk.begin()
     type("Hello", into: controller.composer.textView)
 
-    #expect(try await desk.session.signOut(warnedOf: 0))
+    let signingOut = Task { await desk.leaving.signOut() }
+    try await until { desk.engine.signOutCalls == 1 }
     desk.events.yield(.signedOut(.signedOut))
-    try await until { desk.composers.windows.isEmpty }
+    await signingOut.value
 
+    #expect(desk.composers.windows.isEmpty)
     #expect(desk.text(of: controller) == "Hello")
+    #expect(desk.asked.isEmpty)
+    #expect(desk.warnedOf.count == 1)
 }
 
 /// The plain question, of how many changes would be lost, can't count what was never kept.
@@ -500,23 +518,268 @@ private func type(_ text: String, into view: NSTextView) {
     desk.engine.writeError = .Bug(reason: "the disk is full")
     type("Hello", into: controller.composer.textView)
 
-    #expect(await !desk.composers.agreeToSignOut())
+    await desk.leaving.signOut()
     #expect(desk.asked == ["Close this draft without saving it?"])
-    // Nor does it go ahead if only the last try, as it signs out, fails.
-    #expect(try await !desk.session.signOut(warnedOf: 0))
-    #expect(desk.engine.signOutCalls == 0)
-    try await until { controller.composer.isEditable }
-    #expect(desk.composers.windows.count == 1)
+    #expect(desk.warnedOf.isEmpty)
+    #expect(controller.composer.isEditable)
 
+    // Agreed to, but then the person would rather stay, so the next attempt asks again.
     desk.answer = .init(rawValue: ComposerWindowController.agreed)
-    #expect(await desk.composers.agreeToSignOut())
-    // Typing more takes that back.
-    type(" again", into: controller.composer.textView)
-    #expect(try await !desk.session.signOut(warnedOf: 0))
-    #expect(await desk.composers.agreeToSignOut())
-    #expect(try await desk.session.signOut(warnedOf: 0))
+    desk.agreesToSignOut = { false }
+    await desk.leaving.signOut()
+    #expect(desk.asked.count == 2 && desk.warnedOf.count == 1)
+    #expect(controller.composer.isEditable)
+    #expect(desk.engine.signOutCalls == 0)
+
+    desk.agreesToSignOut = { true }
+    let signingOut = Task { await desk.leaving.signOut() }
+    try await until { desk.engine.signOutCalls == 1 }
+    #expect(desk.asked.count == 3)
     desk.events.yield(.signedOut(.signedOut))
-    try await until { desk.composers.windows.isEmpty }
+    await signingOut.value
+    #expect(desk.composers.windows.isEmpty)
+}
+
+/// The server ends the sign-in while the last of the text is being kept.
+@MainActor
+@Test func aSignInThatEndsAsThePersonSignsOutClosesOnlyWhatIsSafe() async throws {
+    let desk = try Desk()
+    let message = desk.add("On the server")
+    desk.composers.open(draft: message, in: desk.engine.mailbox.id)
+    try await until { desk.shown.count == 1 }
+    let safe = desk.shown[0]
+    let unsafe = try desk.begin()
+    type("Hello", into: unsafe.composer.textView)
+    let slow = ManualPause()
+    desk.engine.onWrite = { try? await slow.wait() }
+
+    let signingOut = Task { await desk.leaving.signOut() }
+    try await until { slow.count == 1 }
+    desk.events.yield(.signedOut(.deviceRevoked(lost: 1)))
+    try await until { desk.session.engine == nil }
+    slow.end()
+    await signingOut.value
+
+    #expect(!desk.composers.windows.contains { $0 === safe })
+    #expect(desk.composers.windows.contains { $0 === unsafe })
+    #expect(unsafe.composer.textView.string == "Hello")
+    #expect(!unsafe.composer.isEditable)
+    #expect(desk.warnedOf.isEmpty)
+}
+
+@MainActor
+@Test func signingOutTwiceIsOneAttempt() async throws {
+    let desk = try Desk()
+    let pause = ManualPause()
+    desk.agreesToSignOut = {
+        try? await pause.wait()
+        return false
+    }
+    let first = Task { await desk.leaving.signOut() }
+    try await until { pause.count == 1 }
+    await desk.leaving.signOut()
+    #expect(desk.warnedOf.count == 1)
+    pause.end()
+    await first.value
+}
+
+@MainActor
+@Test func aSignOutThatFailsLetsWritingGoOn() async throws {
+    let desk = try Desk()
+    let controller = try desk.begin()
+    desk.engine.signOutError = .Offline
+    await desk.leaving.signOut()
+    #expect(desk.signOutFailures == 1)
+    #expect(controller.composer.isEditable)
+    #expect(desk.composers.windows.count == 1)
+}
+
+// MARK: - What is asked, and when
+
+/// Agreeing for one attempt says nothing of the next.
+@MainActor
+@Test func agreeingToLoseADraftEndsWithTheAttempt() async throws {
+    let desk = try Desk()
+    let (first, second) = (try desk.begin(), try desk.begin())
+    desk.engine.writeError = .Bug(reason: "the disk is full")
+    for controller in [first, second] { type("Hello", into: controller.composer.textView) }
+    desk.composers.ask = nil
+    for (controller, answer) in [(first, 1), (second, 0)] {
+        controller.ask = { alert, _ in
+            desk.asked.append(alert.messageText)
+            return .init(rawValue: answer)
+        }
+    }
+
+    #expect(await !desk.leaving.mayQuit())
+    #expect(await !desk.leaving.agreeToQuit())
+    #expect(first.composer.isEditable && second.composer.isEditable)
+    #expect(desk.asked.count == 2)
+
+    first.ask = { alert, _ in
+        desk.asked.append(alert.messageText)
+        return .init(rawValue: 0)
+    }
+    #expect(await !first.finishAndClose())
+    #expect(desk.asked.count == 3, "asked again")
+}
+
+/// A window has one question up at most, and everyone who asks meanwhile hears its answer.
+@MainActor
+@Test(arguments: [true, false])
+func aQuestionThatIsUpAnswersEveryone(agrees: Bool) async throws {
+    let desk = try Desk()
+    let controller = try desk.begin()
+    desk.engine.writeError = .Bug(reason: "the disk is full")
+    type("Hello", into: controller.composer.textView)
+    let pause = ManualPause()
+    controller.ask = { alert, _ in
+        desk.asked.append(alert.messageText)
+        try? await pause.wait()
+        return .init(rawValue: agrees ? ComposerWindowController.agreed : 0)
+    }
+
+    let closing = Task { await controller.finishAndClose() }
+    try await until { pause.count == 1 }
+    let again = Task { await controller.finishAndClose() }
+    #expect(await !desk.leaving.mayQuit())
+    let quitting = Task { await desk.leaving.agreeToQuit() }
+    let signingOut = Task { await desk.leaving.signOut() }
+    for _ in 0..<50 { await Task.yield() }
+    #expect(desk.asked.count == 1)
+    desk.agreesToSignOut = { false }
+    pause.end()
+
+    #expect(await closing.value == agrees)
+    #expect(await again.value == agrees)
+    #expect(await quitting.value == agrees)
+    await signingOut.value
+    #expect(desk.asked.count == 1)
+    if agrees {
+        #expect(await desk.leaving.mayQuit())
+    } else {
+        #expect(controller.composer.isEditable, "nothing holds it any more")
+    }
+}
+
+/// Where a draft can be, and what each way of ending its window then asks.
+@MainActor
+@Test(arguments: Standing.allCases)
+func eachWayOfLeavingAsksOnlyWhenTextWouldBeLost(standing: Standing) async throws {
+    for way in Way.allCases {
+        let desk = try Desk()
+        let controller = try await standing.set(up: desk)
+        desk.agreesToSignOut = { false }
+        switch way {
+        case .close: _ = await controller.finishAndClose()
+        case .quit: if await !desk.leaving.mayQuit() { _ = await desk.leaving.agreeToQuit() }
+        case .signOut: await desk.leaving.signOut()
+        case .afterTheSignInEnded:
+            desk.events.yield(.signedOut(.deviceRevoked(lost: nil)))
+            try await until { controller.keeper.status == .ended }
+            _ = await controller.finishAndClose()
+        }
+        let asks = !desk.asked.isEmpty
+        #expect(asks == standing.asks(way), "\(standing), \(way)")
+        #expect(
+            asks == desk.composers.windows.contains { $0 === controller } || way.staysOpen,
+            "\(standing), \(way)")
+    }
+}
+
+enum Way: CaseIterable {
+    case close, quit, signOut, afterTheSignInEnded
+    /// These leave the window for something else to close.
+    var staysOpen: Bool { self == .quit || self == .signOut }
+}
+
+enum Standing: CaseIterable {
+    case empty, unwritable, unsayable, tooLarge, tooLargeAndListed, rejected, waiting, onServer
+    case replaced, emptyAndUnsayable
+
+    /// Puts a draft there, with its text typed.
+    @MainActor
+    fileprivate func set(up desk: Desk) async throws -> ComposerWindowController {
+        if self == .emptyAndUnsayable { desk.engine.failDraftStates = true }
+        let controller = try desk.begin()
+        switch self {
+        case .empty, .emptyAndUnsayable: return controller
+        case .unwritable: desk.engine.writeError = .Bug(reason: "the disk is full")
+        case .unsayable: desk.engine.failDraftStates = true
+        case .tooLarge, .tooLargeAndListed: desk.engine.saveError = .DraftTooLarge
+        case .rejected: desk.engine.saveError = .NotFound
+        case .waiting: desk.engine.savesReachServer = false
+        case .onServer, .replaced: break
+        }
+        type("Hello", into: controller.composer.textView)
+        await controller.keeper.finish()
+        if self == .tooLargeAndListed {
+            desk.engine.draftStates[controller.keeper.id]?.isListed = true
+        }
+        if self == .replaced {
+            desk.engine.draftStates[controller.keeper.id]?.place = .replaced
+        }
+        desk.events.yield(.viewsChanged([desk.engine.inbox]))
+        for _ in 0..<50 { await Task.yield() }
+        await controller.keeper.finish()
+        return controller
+    }
+
+    func asks(_ way: Way) -> Bool {
+        switch (self, way) {
+        case (.empty, _), (.emptyAndUnsayable, _), (.onServer, _): false
+        case (.unwritable, _), (.unsayable, _): true
+        // The count of what is unsent has these.
+        case (_, .signOut): false
+        case (_, .afterTheSignInEnded): true
+        case (.tooLarge, _), (.rejected, _): true
+        case (.tooLargeAndListed, _), (.waiting, _), (.replaced, _): false
+        }
+    }
+}
+
+@MainActor
+@Test func aDraftThatShowsNowhereIsOpenedAgain() throws {
+    let desk = try Desk()
+    let content = DraftContent(to: "", cc: "", bcc: "", subject: "Long", text: "Hello")
+    let id = UUID()
+    desk.engine.draftStates[id] = DraftState(
+        messageId: UUID(), place: .here, isListed: false, inTrash: false)
+    desk.engine.stranded = [
+        // Of the Mailbox, and of one that has gone.
+        StrandedDraft(
+            mailboxId: desk.engine.mailbox.id, draft: OpenDraft(id: id, content: content)),
+        StrandedDraft(mailboxId: UUID(), draft: OpenDraft(id: UUID(), content: content)),
+    ]
+
+    desk.composers.openStranded()
+    desk.composers.openStranded()
+
+    #expect(desk.composers.windows.count == 2)
+    #expect(desk.composers.windows[0].window?.subtitle == "From joel@example.com")
+    #expect(desk.composers.windows[0].keeper.status == .here)
+    #expect(desk.composers.windows[1].window?.subtitle.isEmpty == true)
+}
+
+@MainActor
+@Test func aWordThatIsGivenUpIsAChange() throws {
+    let desk = try Desk()
+    let composer = try desk.begin().composer
+    let view = composer.textView
+    type("keep this", into: view)
+    var changes = 0
+    composer.onChange = { changes += 1 }
+    // In place of what was selected, which goes with it.
+    view.setSelectedRange(NSRange(location: 4, length: 5))
+    let none = NSRange(location: NSNotFound, length: 0)
+    view.setMarkedText("x", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+    let before = changes
+    view.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: none)
+    #expect(view.string == "keep")
+    #expect(changes == before + 1)
+    view.setMarkedText("ん", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+    view.unmarkText()
+    #expect(changes > before + 1)
 }
 
 @MainActor
@@ -657,6 +920,30 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
     #expect(desk.text(of: composer)?.contains("More. ") == true)
     #expect(
         desk.engine.threadMessages[draft.threadId]?[0].labels.contains(desk.trash.id) == true)
+}
+
+/// The older text that Drafts has goes too, once the person has agreed to lose the newer.
+@MainActor
+@Test func deletingADraftWhoseLatestTextCantBeKeptDeletesWhatDraftsHas() async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    desk.composers.open(draft: draft.id, in: desk.engine.mailbox.id)
+    try await until { desk.shown.count == 1 }
+    desk.engine.writeError = .Bug(reason: "the disk is full")
+    type("More. ", into: desk.shown[0].composer.textView)
+    let isDeleted = {
+        desk.engine.threadMessages[draft.threadId]?[0].labels.contains(desk.trash.id) == true
+    }
+
+    desk.shown[0].trashThread(nil)
+    try await until { desk.asked.count == 1 && desk.shown[0].composer.isEditable }
+    #expect(!isDeleted())
+
+    desk.answer = .init(rawValue: ComposerWindowController.agreed)
+    desk.shown[0].trashThread(nil)
+    try await until { desk.composers.windows.isEmpty }
+    await desk.session.actions.finish()
+    #expect(isDeleted())
 }
 
 // MARK: - Layout

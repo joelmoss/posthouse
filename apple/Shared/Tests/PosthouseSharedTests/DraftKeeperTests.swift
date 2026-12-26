@@ -18,7 +18,7 @@ private final class Writing {
     init() throws {
         (session, engine, events) = try aSignedInSession()
         keeper = DraftKeeper(
-            session: session, mailboxID: engine.mailbox.id, id: UUID(),
+            session: session, mailboxID: engine.mailbox.id, id: UUID(), opened: DraftKeeper.nothing,
             pauses: .init(
                 keep: { [keep] in try await keep.wait() },
                 save: { [save] in try await save.wait() }))
@@ -200,8 +200,6 @@ private final class Writing {
     #expect(writing.keeper.status.isWarning)
 
     await writing.keeper.finish()
-    #expect(writing.keeper.status == .here)
-    await writing.keeper.saveAgain()
 
     #expect(writing.keeper.status == .saved)
     #expect(writing.engine.draftCalls == ["write Hello", "save", "save"])
@@ -251,14 +249,51 @@ private final class Writing {
     #expect(writing.keeper.loss == .nothing)
 }
 
+/// The text is on this Mac, but not yet on its way, and the store may go with the sign-in.
 @MainActor
-@Test func signingOutWaitsForADraftThatCantBeKept() async throws {
+@Test func aSignInThatEndsDuringASaveLosesTheText() async throws {
     let writing = try Writing()
-    writing.session.finishDrafts = { false }
-    #expect(try await !writing.session.signOut(warnedOf: nil))
-    #expect(writing.engine.signOutCalls == 0)
-    #expect(!writing.session.isSigningOut)
+    let slow = ManualPause()
+    writing.engine.onSave = { try? await slow.wait() }
+    writing.type("Hello")
+    let finishing = Task { await writing.keeper.finish() }
+    await waitUntil { slow.count == 1 }
 
-    writing.session.finishDrafts = { true }
-    #expect(try await writing.session.signOut(warnedOf: nil))
+    writing.events.yield(.signedOut(.deviceRevoked(lost: 1)))
+    await waitUntil { writing.keeper.status == .ended }
+
+    #expect(writing.keeper.loss == .text)
+    slow.end()
+    await finishing.value
+    #expect(writing.keeper.loss == .text)
+}
+
+/// The server had the text before. What was typed since was kept, and then the store couldn't say.
+@MainActor
+@Test func whatTheStoreSaidOfTheTextBeforeIsNotSaidOfThis() async throws {
+    let writing = try Writing()
+    writing.type("Hello")
+    await writing.keeper.finish()
+    #expect(writing.keeper.loss == .nothing)
+    writing.engine.failDraftStates = true
+    writing.engine.savesReachServer = false
+
+    writing.type("Hello again")
+    await writing.keeper.finish()
+    #expect(writing.keeper.loss == .text)
+    writing.engine.failDraftStates = false
+    await writing.keeper.finish()
+    #expect(writing.keeper.loss == .nothing)
+}
+
+@MainActor
+@Test func aDraftReplacedElsewhereSaysSo() async throws {
+    let writing = try Writing()
+    writing.type("Hello")
+    await writing.keeper.finish()
+    writing.engine.draftStates[writing.keeper.id]?.place = .replaced
+    writing.events.yield(.viewsChanged([writing.engine.inbox]))
+    await waitUntil { writing.keeper.status == .replaced }
+    #expect(writing.keeper.loss == .nothing)
+    #expect(!writing.keeper.status.isWarning)
 }

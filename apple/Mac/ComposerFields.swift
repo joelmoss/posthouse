@@ -136,12 +136,20 @@ final class ComposerTextView: NSTextView {
         textContainer?.lineFragmentPadding = 0
     }
 
-    /// Takes what an input method has shown so far as it is, as when the window closes. Returns
-    /// whether there was any.
-    func endComposing() -> Bool {
-        guard hasMarkedText() else { return false }
+    /// AppKit says when a marked word is taken as it is, but not when it goes, with whatever was
+    /// selected as it began.
+    override func setMarkedText(
+        _ string: Any, selectedRange: NSRange, replacementRange: NSRange
+    ) {
+        super.setMarkedText(
+            string, selectedRange: selectedRange, replacementRange: replacementRange)
+        if !hasMarkedText() { didChangeText() }
+    }
+
+    /// Takes what an input method has shown so far as it is, as when the window closes.
+    func endComposing() {
+        guard hasMarkedText() else { return }
         unmarkText()
         inputContext?.discardMarkedText()
-        return true
     }
 }

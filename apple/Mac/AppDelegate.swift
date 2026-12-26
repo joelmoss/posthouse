@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var smallWindow: SmallWindowController?
     private var mainWindow: MainWindowController?
     private let composers: Composers
+    private let leaving: Leaving
     private var shownState: Session.State?
 
     /// Where everything the app and the engine report goes on this Mac.
@@ -51,7 +52,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             report: { level, message in Self.report(level, message) }
         )
         composers = Composers(session: session)
+        leaving = Leaving(session: session, composers: composers)
         super.init()
+        leaving.askToSignOut = { [weak self] in await self?.askToSignOut(unsent: $0) ?? false }
+        leaving.onFailure = { [weak self] in await self?.signOutFailed($0) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -84,10 +88,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard session.engine != nil || !composers.windows.isEmpty else { return .terminateNow }
         Task {
-            guard await composers.finishToQuit() else {
+            guard await leaving.mayQuit() else {
                 // A question can't be asked while the app is quitting, so it quits after.
                 sender.reply(toApplicationShouldTerminate: false)
-                if await composers.agreeToQuit() {
+                if await leaving.agreeToQuit() {
                     // From the run loop. Asked from this task, quitting would wait for another that
                     // can't run until this one ends.
                     sender.perform(
@@ -134,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             main.showWindow(nil)
             smallWindow?.close()
             smallWindow = nil
+            composers.openStranded()
         case .signedOut:
             // A new screen each time, so no address or password is left over,
             // unless only the line saying why has changed.
@@ -179,44 +184,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     // MARK: - Signing out
 
     @objc func signOut(_ sender: Any?) {
-        Task { await askToSignOut() }
+        Task { await leaving.signOut() }
     }
 
-    private func askToSignOut() async {
-        var asking = true
-        while asking {
-            guard let window = mainWindow?.window, session.canSignOut else { return }
-            // What has been typed and not kept yet counts too.
-            guard await composers.agreeToSignOut() else { return }
-            await session.actions.finish()
-            let unsent = session.unsentActions
-            let answer = await SignOutAlert.make(unsent: unsent).beginSheetModal(for: window)
-            guard SignOutAlert.agreed(answer) else { return }
-            // A change made while the question was up, as when a body became Read, is asked about.
-            asking = await !confirmSignOut(warnedOf: unsent)
-        }
+    private func askToSignOut(unsent: Int?) async -> Bool {
+        guard let window = mainWindow?.window else { return false }
+        return SignOutAlert.agreed(
+            await SignOutAlert.make(unsent: unsent).beginSheetModal(for: window))
     }
 
-    /// Returns false when there is more to lose than the person agreed to.
-    private func confirmSignOut(warnedOf unsent: Int?) async -> Bool {
-        do {
-            return try await session.signOut(warnedOf: unsent)
-        } catch EngineError.SignedOut {
-            // Already signed out, as when the Device was revoked meanwhile:
-            // the app is returning to sign-in on its own.
-        } catch {
-            guard let window = mainWindow?.window else { return true }
-            let alert = NSAlert()
-            alert.messageText = "Posthouse couldn’t sign out"
-            if case EngineError.Offline = error {
-                alert.informativeText =
-                    "The server can’t be reached. Try again once this Mac is online."
-            } else {
-                alert.informativeText = "Something went wrong. Try again."
-            }
-            await alert.beginSheetModal(for: window)
+    private func signOutFailed(_ error: any Error) async {
+        guard let window = mainWindow?.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Posthouse couldn’t sign out"
+        if case EngineError.Offline = error {
+            alert.informativeText = "The server can’t be reached. Try again once this Mac is online."
+        } else {
+            alert.informativeText = "Something went wrong. Try again."
         }
-        return true
+        await alert.beginSheetModal(for: window)
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

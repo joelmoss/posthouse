@@ -166,9 +166,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
 
     /// Takes a word that an input method is part-way through as it shows.
     func endComposing() {
-        // AppKit says nothing of the word it leaves.
-        let ended = textViews.filter { $0.endComposing() }
-        if !ended.isEmpty { onChange() }
+        for view in textViews { view.endComposing() }
     }
 
     /// The text can still be selected and copied when it can't be changed.

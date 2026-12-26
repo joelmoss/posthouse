@@ -1,0 +1,143 @@
+import AppKit
+import Observation
+import PosthouseShared
+
+/// Quitting and signing out, which end the windows drafts are written in.
+///
+/// Each is an attempt. It holds the windows still, keeps what is typed in them, and asks about what
+/// can't be. What the person agrees to lose, they agree to for that attempt alone, and it ends with
+/// it.
+@MainActor
+final class Leaving {
+    /// Asks whether to sign out, given how many changes that would lose, or nil if nobody can tell.
+    var askToSignOut: (Int?) async -> Bool = { _ in false }
+    /// Says that signing out failed.
+    var onFailure: (any Error) async -> Void = { _ in }
+
+    private let session: Session
+    private let composers: Composers
+    /// The quit under way. It outlasts one try, since a question can't be asked during that.
+    private var quit: Attempt?
+    private var isSigningOut = false
+
+    init(session: Session, composers: Composers) {
+        self.session = session
+        self.composers = composers
+    }
+
+    /// The windows an attempt holds, and those whose loss was agreed to.
+    @MainActor
+    private final class Attempt {
+        private(set) var windows: [ComposerWindowController] = []
+        private var agreed: Set<ObjectIdentifier> = []
+
+        /// Holds these too, and keeps what is typed in all of them.
+        func finish(_ open: [ComposerWindowController]) async {
+            for window in open where !windows.contains(where: { $0 === window }) {
+                window.hold()
+                windows.append(window)
+            }
+            for window in windows { await window.keeper.finish() }
+        }
+
+        func agrees(to window: ComposerWindowController) -> Bool {
+            window.keeper.loss == .nothing || agreed.contains(ObjectIdentifier(window))
+        }
+
+        /// Asks about each of these losses not agreed to yet. Returns whether the person agrees to
+        /// them all.
+        func ask(about losses: Set<DraftKeeper.Loss>) async -> Bool {
+            for window in windows where losses.contains(window.keeper.loss) && !agrees(to: window) {
+                guard await window.agreesToLoss() else { return false }
+                agreed.insert(ObjectIdentifier(window))
+            }
+            return true
+        }
+
+        func end() {
+            for window in windows { window.release() }
+            windows = []
+        }
+    }
+
+    // MARK: - Quitting
+
+    /// Keeps and saves all that is open, as the app is asked to quit. Returns whether it may: nothing
+    /// would be lost, or the person has agreed to it. If not, ask with `agreeToQuit()`, then try to
+    /// quit again.
+    func mayQuit() async -> Bool {
+        let attempt = quit ?? Attempt()
+        quit = attempt
+        await attempt.finish(composers.windows)
+        guard attempt.windows.allSatisfy(attempt.agrees) else { return false }
+        for window in attempt.windows { await window.forgetIfUnreachable() }
+        return true
+    }
+
+    /// Asks about each draft that quitting would lose, or lose the way back to. If the person would
+    /// rather not, the attempt is over, and writing goes on.
+    func agreeToQuit() async -> Bool {
+        guard let attempt = quit else { return false }
+        if await attempt.ask(about: [.text, .wayBack]) { return true }
+        attempt.end()
+        quit = nil
+        return false
+    }
+
+    // MARK: - Signing out
+
+    /// Signs out, once the person has agreed to what that loses. Then the windows close, but for any
+    /// with text that nobody agreed to lose, as when the server ended the sign-in first: that can
+    /// still be copied.
+    func signOut() async {
+        guard session.canSignOut, !isSigningOut else { return }
+        isSigningOut = true
+        let attempt = Attempt()
+        defer {
+            isSigningOut = false
+            attempt.end()
+        }
+        await attempt.finish(composers.windows)
+        let agreed = await agreeAndSignOut(attempt)
+        while session.isSigningOut, session.engine != nil { await sessionChange() }
+        guard session.engine == nil else { return }
+        for window in attempt.windows where agreed || attempt.agrees(to: window) {
+            await window.window?.closeFromRunLoop()
+        }
+    }
+
+    /// Returns whether the person agreed to sign out and lose what they were told of.
+    private func agreeAndSignOut(_ attempt: Attempt) async -> Bool {
+        while session.engine != nil {
+            // Text that was never kept isn't in the count of what is unsent.
+            guard await attempt.ask(about: [.text]) else { return false }
+            await session.actions.finish()
+            let unsent = session.unsentActions
+            guard session.engine != nil, await askToSignOut(unsent) else { return false }
+            do {
+                // A change made while the question was up, as when a body became Read, is asked
+                // about.
+                if try await session.signOut(warnedOf: unsent) { return true }
+            } catch EngineError.SignedOut {
+                // The server ended the sign-in meanwhile.
+                return true
+            } catch {
+                await onFailure(error)
+                return false
+            }
+        }
+        return false
+    }
+
+    private func sessionChange() async {
+        await withCheckedContinuation { continuation in
+            withObservationTracking {
+                _ = session.engine
+                _ = session.isSigningOut
+            } onChange: {
+                // The change shows once this returns.
+                Task { @MainActor in continuation.resume() }
+            }
+        }
+    }
+}

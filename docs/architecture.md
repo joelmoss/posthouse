@@ -673,7 +673,10 @@ supports macOS 26 and later.
   asks first. So does closing or quitting with a new draft that can't be saved, such as one over
   25 MB: it shows nowhere, so it can't be opened again. Nothing can be typed while a window closes. If
   the server ends the sign-in, the window stays, so that the text can be copied, and
-  nothing in it goes to whoever signs in next.
+  nothing in it goes to whoever signs in next. The person agrees for that one attempt: if they then
+  cancel, or a quit is called off, the next asks again. A window has one question up at most.
+- **A draft that shows nowhere,** as when the app was killed with one over 25 MB open, has its window
+  opened again at launch.
 - **Not yet:** attachments ([POST-79](build-plan.md)), and a word when another Device's version was
   kept as a second draft (POST-80).
 
