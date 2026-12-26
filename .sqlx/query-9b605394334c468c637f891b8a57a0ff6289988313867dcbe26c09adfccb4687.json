@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT thread_id FROM messages WHERE mailbox_id = $1 AND id = $2",
+  "query": "SELECT m.thread_id FROM messages m\n         JOIN threads t ON t.mailbox_id = m.mailbox_id AND t.id = m.thread_id\n         WHERE m.mailbox_id = $1 AND m.id = $2 AND NOT t.junk",
   "describe": {
     "columns": [
       {
@@ -25,5 +25,5 @@
       false
     ]
   },
-  "hash": "584c80f8b3d9154f9f6f6c3020f3d86f6a2ba4179f728e93e3ec3bbb3ed53b4f"
+  "hash": "9b605394334c468c637f891b8a57a0ff6289988313867dcbe26c09adfccb4687"
 }

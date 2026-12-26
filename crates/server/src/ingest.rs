@@ -11,14 +11,14 @@ use bytes::Bytes;
 use posthouse_mime::ParsedMessage;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
 
 use crate::address::BaseAddress;
 use crate::audit::Actor;
 use crate::jobs;
-use crate::mailbox::MailboxWrite;
+use crate::mailbox::{HeldMailbox, MailboxWrite};
 use crate::storage::{Hash, Storage};
 
 /// How long one Mailbox's delivery may take before it is rolled back and
@@ -379,7 +379,15 @@ pub(crate) async fn file(
     let references = references(parsed);
     let thread_id = match thread_id {
         Some(id) => id,
-        None => thread(write, parsed, filed, &references).await?,
+        None => {
+            let keys = Keys {
+                subject_key: &parsed.subject_key,
+                message_id: parsed.message_id.as_deref(),
+                references: &references,
+            };
+            let version = write.version();
+            thread(write, mailbox_id, version, &keys, filed == Filed::Junk).await?
+        }
     };
     let mut delivered_to = delivered_to.to_vec();
     delivered_to.sort();
@@ -512,7 +520,17 @@ fn id_hash(id: &str) -> Vec<u8> {
     Sha256::digest(id.as_bytes()).to_vec()
 }
 
-/// The Thread a new Message joins, taking the write's version.
+/// What a Message is threaded by.
+struct Keys<'a> {
+    subject_key: &'a str,
+    /// Its own Message-ID.
+    message_id: Option<&'a str>,
+    /// The Message-IDs it refers to, as [`references`] gives them.
+    references: &'a [Vec<u8>],
+}
+
+/// The Thread a new Message joins, or one taken out of Junk, at the version of the write that
+/// holds the Mailbox.
 ///
 /// Junk starts a Thread of its own, which nothing else joins. Other mail
 /// joins the Threads it is linked to, whose subject key matches its own: the
@@ -524,21 +542,20 @@ fn id_hash(id: &str) -> Vec<u8> {
 /// `infra/recovery/paste-message.sql` follows the same rule for a Message
 /// brought back by hand (docs/adr/0032): change both.
 async fn thread(
-    write: &mut MailboxWrite,
-    parsed: &ParsedMessage,
-    filed: Filed,
-    references: &[Vec<u8>],
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    version: i64,
+    keys: &Keys<'_>,
+    junk: bool,
 ) -> sqlx::Result<Uuid> {
-    let mailbox_id = write.mailbox_id();
-    let own = parsed
+    let own = keys
         .message_id
-        .as_deref()
         .filter(|id| id.len() <= MAX_ID_LENGTH)
         .map(id_hash);
-    let linked = if filed == Filed::Junk {
+    let linked = if junk {
         Vec::new()
     } else {
-        let mut ids = references.to_vec();
+        let mut ids = keys.references.to_vec();
         ids.extend(own.clone());
         sqlx::query_scalar!(
             "SELECT t.id FROM threads t
@@ -552,15 +569,15 @@ async fn thread(
                    WHERE r.mailbox_id = $1 AND r.referenced = $4)
              ORDER BY t.created_at, t.id",
             mailbox_id,
-            parsed.subject_key,
+            keys.subject_key,
             &ids as &[Vec<u8>],
             own
         )
-        .fetch_all(&mut **write)
+        .fetch_all(&mut *held)
         .await?
     };
     let Some((&earliest, later)) = linked.split_first() else {
-        return start_thread(write, parsed, filed).await;
+        return start_thread(held, mailbox_id, keys.subject_key, junk).await;
     };
     if !later.is_empty() {
         sqlx::query!(
@@ -568,37 +585,90 @@ async fn thread(
              WHERE mailbox_id = $1 AND thread_id = ANY($4)",
             mailbox_id,
             earliest,
-            write.version(),
+            version,
             later
         )
-        .execute(&mut **write)
+        .execute(&mut *held)
         .await?;
         sqlx::query!(
             "DELETE FROM threads WHERE mailbox_id = $1 AND id = ANY($2)",
             mailbox_id,
             later
         )
-        .execute(&mut **write)
+        .execute(&mut *held)
         .await?;
     }
     Ok(earliest)
 }
 
-/// Starts a Thread for a new Message.
+/// Starts a Thread for a Message. Nothing joins one that is `junk`.
 pub(crate) async fn start_thread(
-    write: &mut MailboxWrite,
-    parsed: &ParsedMessage,
-    filed: Filed,
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    subject_key: &str,
+    junk: bool,
 ) -> sqlx::Result<Uuid> {
-    let mailbox_id = write.mailbox_id();
     sqlx::query_scalar!(
         "INSERT INTO threads (mailbox_id, subject_key, junk) VALUES ($1, $2, $3) RETURNING id",
         mailbox_id,
-        parsed.subject_key,
-        filed == Filed::Junk
+        subject_key,
+        junk
     )
-    .fetch_one(&mut **write)
+    .fetch_one(held)
     .await
+}
+
+/// Threads Messages again that have just gained Junk, or lost it, as if they had just arrived with
+/// it or without it, in the order they came. A Thread left with no Messages goes.
+pub(crate) async fn thread_again(
+    held: &mut HeldMailbox,
+    message_ids: &[Uuid],
+    junk: bool,
+) -> sqlx::Result<()> {
+    let mailbox_id = held.mailbox_id();
+    let version = held.take_version().await?;
+    let messages = sqlx::query!(
+        r#"SELECT m.id, m.thread_id, m.subject, m.message_id_header,
+                  ARRAY(SELECT r.referenced FROM message_references r
+                        WHERE r.mailbox_id = m.mailbox_id AND r.message_id = m.id) AS "references!"
+           FROM messages m
+           WHERE m.mailbox_id = $1 AND m.id = ANY($2)
+           ORDER BY m.received_at, m.id"#,
+        mailbox_id,
+        message_ids
+    )
+    .fetch_all(&mut **held)
+    .await?;
+    for message in &messages {
+        // Not the Thread's key: a report is in the Thread of the message it is about, whose subject
+        // isn't its own.
+        let keys = Keys {
+            subject_key: &posthouse_mime::subject_key(&message.subject),
+            message_id: message.message_id_header.as_deref(),
+            references: &message.references,
+        };
+        let thread_id = thread(held, mailbox_id, version, &keys, junk).await?;
+        sqlx::query!(
+            "UPDATE messages SET thread_id = $3, version = $4 WHERE mailbox_id = $1 AND id = $2",
+            mailbox_id,
+            message.id,
+            thread_id,
+            version
+        )
+        .execute(&mut **held)
+        .await?;
+    }
+    let left: Vec<Uuid> = messages.iter().map(|message| message.thread_id).collect();
+    sqlx::query!(
+        "DELETE FROM threads t WHERE t.mailbox_id = $1 AND t.id = ANY($2)
+           AND NOT EXISTS (SELECT 1 FROM messages m
+                           WHERE m.mailbox_id = t.mailbox_id AND m.thread_id = t.id)",
+        mailbox_id,
+        &left
+    )
+    .execute(&mut **held)
+    .await?;
+    Ok(())
 }
 
 /// The `Date` header for Postgres: only a time it can hold, with a year from
@@ -637,8 +707,11 @@ fn clean(mut parsed: ParsedMessage) -> ParsedMessage {
             strip(name);
         }
     }
-    strip(&mut parsed.subject);
-    strip(&mut parsed.subject_key);
+    if parsed.subject.contains('\0') {
+        strip(&mut parsed.subject);
+        // From the subject as it is stored, which a Message taken out of Junk is threaded by.
+        parsed.subject_key = posthouse_mime::subject_key(&parsed.subject);
+    }
     strip(&mut parsed.snippet);
     if let Some(id) = &mut parsed.message_id {
         strip(id);

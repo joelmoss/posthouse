@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM threads t WHERE t.mailbox_id = $1 AND t.id = ANY($2)\n           AND NOT EXISTS (SELECT 1 FROM messages m\n                           WHERE m.mailbox_id = t.mailbox_id AND m.thread_id = t.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "590269caff0e18a21c0c6fac2f9b9d7e356568b3c027732aefc7acf0b503d651"
+}

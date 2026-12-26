@@ -166,7 +166,7 @@ struct About {
 }
 
 /// Files a report under Inbox, in the Thread of the message it is about, or in
-/// one of its own if that has been deleted. Does nothing if it is filed
+/// one of its own if that has been deleted or is in Junk. Does nothing if it is filed
 /// already. `failed` is what Postfix's own report says of each recipient.
 async fn file(
     db: &PgPool,
@@ -215,7 +215,9 @@ async fn file(
     // Not by ingest's rules: a report's subject isn't the message's, and what
     // it says of the message could have been written by a recipient.
     let thread_id = sqlx::query_scalar!(
-        "SELECT thread_id FROM messages WHERE mailbox_id = $1 AND id = $2",
+        "SELECT m.thread_id FROM messages m
+         JOIN threads t ON t.mailbox_id = m.mailbox_id AND t.id = m.thread_id
+         WHERE m.mailbox_id = $1 AND m.id = $2 AND NOT t.junk",
         about.mailbox_id,
         about.message_id
     )
@@ -223,7 +225,9 @@ async fn file(
     .await?;
     let thread_id = match thread_id {
         Some(id) => id,
-        None => ingest::start_thread(&mut write, &parsed, Filed::Inbox).await?,
+        None => {
+            ingest::start_thread(&mut write, about.mailbox_id, &parsed.subject_key, false).await?
+        }
     };
     let message_id = ingest::file(
         &mut write,

@@ -636,6 +636,23 @@ async fn a_report_about_a_deleted_message_starts_a_thread(db: PgPool) {
     assert!(raw(&joel, &reports[1]).await.contains("ann@example.org"));
 }
 
+/// The person marked the message as Junk. Mail that comes later never joins its Thread.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_report_about_a_message_in_junk_starts_a_thread(db: PgPool) {
+    let (joel, delivery) = handed_over(&db).await;
+    let postfix = Listening::start(&joel).await;
+    joel.sql("UPDATE threads SET junk = true").await;
+
+    let answer = postfix.bring(&report_on(delivery, &[ANN_IS_UNKNOWN])).await;
+
+    assert_eq!(answer, "250 2.0.0 Delivered");
+    let report = report(&joel).await;
+    assert_ne!(report.thread_id, sent(&joel, delivery).await.1);
+    assert_eq!(report.labels, ["inbox"]);
+    let own = "SELECT count(*) FROM threads WHERE NOT junk";
+    assert_eq!(count(&db, own).await, 1);
+}
+
 /// It is filed, never sent, so nothing about it can fail. It says that no
 /// person wrote it, and that there is nobody to answer.
 #[sqlx::test(migrator = "MIGRATOR")]
