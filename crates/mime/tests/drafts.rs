@@ -300,7 +300,59 @@ fn a_bracket_holds_one_address_and_nobody_else() {
     );
 }
 
-/// Whole recipients, broken ones and pieces, in any order.
+/// With what parts them forgotten, two people aren't one with the other's name.
+#[test]
+fn an_address_in_a_name_is_never_dropped() {
+    for typed in [
+        "Ann <ann@example.org> Bob <bob@example.org>",
+        "ann@example.org Bob <bob@example.org>",
+        "Ann <ann@example.org> <bob@example.org>",
+        "Ann <ann@example.org>Bob <bob@example.org>",
+        "\"Ann\" ann@example.org <bob@example.org>",
+        "(ann@example.org) Bob <bob@example.org>",
+        "j\u{f6}rg@example.org Bob <bob@example.org>",
+        "\"a b\"@example.org Bob <bob@example.org>",
+        "ann@example.org.uk <ann@example.org>",
+    ] {
+        for (typed, shown) in [
+            (typed.to_owned(), typed),
+            (typed.replace("> ", ">\t").replace("org ", "org\t"), typed),
+        ] {
+            assert_read_as(&typed, &[], shown);
+            let raw = build_draft(&Draft {
+                to: typed.clone(),
+                ..draft()
+            });
+            assert_eq!(parse(&raw).without_address, ["To"], "{typed}");
+        }
+    }
+}
+
+#[test]
+fn a_name_may_hold_its_own_address_or_be_quoted() {
+    for typed in [
+        "ann@example.org <ann@example.org>",
+        "Ann@Example.org <ann@example.org>",
+        "'ann@example.org' <ann@example.org>",
+        "Ann (ann@example.org) <ann@example.org>",
+        "Ann @ Work <ann@example.org>",
+        "\"bob@example.org Ann\" <ann@example.org>",
+        "\"Bob <bob@example.org> Ann\" <ann@example.org>",
+    ] {
+        let raw = build_draft(&Draft {
+            to: typed.into(),
+            ..draft()
+        });
+        let people = parse(&raw).to;
+        assert_eq!(people.len(), 1, "{typed}");
+        assert!(people[0].address.eq_ignore_ascii_case("ann@example.org"));
+        assert_eq!(read_draft(&raw).unwrap().to, typed);
+    }
+}
+
+/// Whole recipients, broken ones and pieces, in any order, some with nothing to part them from the
+/// next. Every address typed outside quotes is someone the message is to, or is in something left
+/// as it was typed, which the server refuses.
 #[test]
 fn nobody_typed_is_ever_lost() {
     let runs = std::env::var("POSTHOUSE_RECIPIENT_RUNS").map_or(3_000, |n| n.parse().unwrap());
@@ -333,35 +385,47 @@ fn nobody_typed_is_ever_lost() {
         ":",
     ];
     let parts = [
-        ",", ";", ", ", "; ", "\n", "\r\n", "\r", "\u{2028}", ",,", " , ",
+        ",", ";", ", ", "; ", "\n", "\r\n", "\r", "\u{2028}", ",,", " , ", "\n\n", "\t\n ",
     ];
     let blanks = ["", " ", "  ", "\t", "\u{a0}", "\u{3000}", "\u{b}", "\0"];
     for run in 0..runs {
         let mut random = fastrand::Rng::with_seed(run);
         let mut typed = String::new();
-        // Where each address stands complete, or in brackets, between two separators.
+        // Where each address stands. No other address holds one of them.
         let mut whole: Vec<(usize, String)> = Vec::new();
         for n in 0..random.usize(1..9) {
-            let address = format!("person{n}@example.org");
-            match random.u8(..7) {
-                0..=1 => {
-                    whole.push((typed.len(), address.clone()));
-                    typed.push_str(&address);
-                }
-                2 => {
-                    typed.push_str(random.choice(&blanks).unwrap());
-                    whole.push((typed.len(), address.clone()));
-                    typed.push_str(&format!("Ann <{address}>"));
-                }
-                3 => typed.push_str(&format!("{}<{address}", random.choice(&pieces).unwrap())),
-                _ => {
-                    for _ in 0..random.usize(1..5) {
-                        typed.push_str(random.choice(&pieces).unwrap());
-                        typed.push_str(random.choice(&blanks).unwrap());
-                    }
-                }
+            let (address, other) = (
+                format!("person{n}@example.org"),
+                format!("other{n}@example.org"),
+            );
+            let entry = match random.u8(..12) {
+                0..=1 => address.clone(),
+                2 => format!("Ann <{address}>"),
+                3 => format!("{}<{address}", random.choice(&pieces).unwrap()),
+                4 => format!("\"Ann {address}\" <{other}>"),
+                5 => format!("\"Ann <{address}>, Bob\" <{other}>"),
+                6 => format!("Ann {address} Bob <{other}>"),
+                7 => format!("{address} <{address}>"),
+                _ => (0..random.usize(1..5))
+                    .flat_map(|_| {
+                        [
+                            *random.choice(&pieces).unwrap(),
+                            random.choice(&blanks).unwrap(),
+                        ]
+                    })
+                    .collect(),
+            };
+            typed.push_str(random.choice(&blanks).unwrap());
+            for address in [address, other] {
+                whole.extend(
+                    entry
+                        .match_indices(&address)
+                        .map(|(at, _)| (typed.len() + at, address.clone())),
+                );
             }
-            typed.push_str(random.choice(&parts).unwrap());
+            typed.push_str(&entry);
+            let between: &[&str] = if random.u8(..3) == 0 { &blanks } else { &parts };
+            typed.push_str(random.choice(between).unwrap());
         }
 
         let build = |to: &str| {
@@ -370,21 +434,26 @@ fn nobody_typed_is_ever_lost() {
                 ..draft()
             })
         };
-        let addresses =
-            |raw: &[u8]| -> Vec<String> { parse(raw).to.into_iter().map(|p| p.address).collect() };
         let raw = build(&typed);
-        let people = addresses(&raw);
+        let (people, unfinished) = people_and_unfinished(&raw);
+        let quoted = quoted_parts(&typed);
         for (at, address) in &whole {
+            // A letter typed against an address is part of it.
+            let is_there = |text: &String| text.contains(address);
             assert!(
-                people.contains(address) || is_quoted(&typed, *at),
-                "run {run}: {address} is lost from {typed:?}: {people:?}"
+                people.iter().any(is_there)
+                    || unfinished.iter().any(is_there)
+                    || quoted.iter().any(|part| part.contains(at)),
+                "run {run}: {address} is lost from {typed:?}: {people:?}, {unfinished:?}"
             );
         }
+        let refused = !parse(&raw).without_address.is_empty();
+        assert_eq!(refused, !unfinished.is_empty(), "run {run}: {typed:?}");
         let shown = read_draft(&raw).unwrap().to;
         let again = build(&shown);
         assert_eq!(
-            addresses(&again),
-            people,
+            people_and_unfinished(&again),
+            (people, unfinished),
             "run {run}: {typed:?} shown as {shown:?}"
         );
         assert_eq!(
@@ -396,28 +465,51 @@ fn nobody_typed_is_ever_lost() {
     }
 }
 
-/// Whether this place in the list is in a quoted part that is well formed: it opens where a
-/// recipient begins, and where it closes comes an address, a separator or the end.
-fn is_quoted(list: &str, at: usize) -> bool {
+/// The addresses a message is to, and what stands in its `To` with no address.
+fn people_and_unfinished(raw: &[u8]) -> (Vec<String>, Vec<String>) {
+    let people = parse(raw).to.into_iter().map(|p| p.address).collect();
+    let message = mail_parser::MessageParser::new().parse(raw).unwrap();
+    let root = message.root();
+    let unfinished = root
+        .all_to()
+        .flat_map(|list| list.mailboxes().collect::<Vec<_>>())
+        .filter(|mailbox| mailbox.address().is_none_or(str::is_empty))
+        .filter_map(|mailbox| mailbox.name().map(str::to_owned))
+        .collect();
+    (people, unfinished)
+}
+
+/// The quoted parts of a list that are well formed: each opens where a recipient begins, and where
+/// it closes comes an address, a separator or the end.
+fn quoted_parts(list: &str) -> Vec<std::ops::Range<usize>> {
     let is_break = |c: char| "\n\r\u{2028}\u{2029}".contains(c);
     let is_blank = |c: char| (c.is_whitespace() || c.is_control()) && !is_break(c);
     let parts = |c: char| ",;".contains(c) || is_break(c);
-    list[..at].match_indices('"').any(|(open, _)| {
-        let begins = list[..open].trim_end_matches(is_blank);
-        if !(begins.is_empty() || begins.ends_with(parts)) {
-            return false;
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < list.len() {
+        let open = list.len() - list[at..].trim_start_matches(is_blank).len();
+        at = open;
+        if list[open..].starts_with('"') {
+            let mut escaped = false;
+            let close = list[open + 1..].char_indices().find(|(_, c)| {
+                let is_end = is_break(*c) || *c == '"' && !escaped;
+                escaped = *c == '\\' && !escaped;
+                is_end
+            });
+            if let Some((len, '"')) = close {
+                let end = open + 1 + len;
+                let after = list[end + 1..].trim_start_matches(is_blank);
+                if after.is_empty() || after.starts_with(['<', '@']) || after.starts_with(parts) {
+                    found.push(open..end);
+                    at = end + 1;
+                }
+            }
         }
-        let mut escaped = false;
-        let close = list[open + 1..].char_indices().find(|(_, c)| {
-            let is_end = is_break(*c) || *c == '"' && !escaped;
-            escaped = *c == '\\' && !escaped;
-            is_end
+        // On to the next recipient.
+        at = list[at..].find(parts).map_or(list.len(), |len| {
+            at + len + list[at + len..].chars().next().map_or(0, char::len_utf8)
         });
-        close.filter(|(_, c)| *c == '"').is_some_and(|(len, _)| {
-            let end = open + 1 + len;
-            let after = list[end + 1..].trim_start_matches(is_blank);
-            end > at
-                && (after.is_empty() || after.starts_with(['<', '@']) || after.starts_with(parts))
-        })
-    })
+    }
+    found
 }

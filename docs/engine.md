@@ -359,7 +359,10 @@ it back.
   made once, and again only when a save becomes another draft. Both are kept with it.
 - **Recipients** are parted by commas, semicolons and line breaks. Only a quoted part holds any of
   those: one that opens where a recipient begins, and closes before an address, a separator or the
-  end. Any other quote or bracket is a character like the rest, so it takes nobody with it.
+  end. Any other quote or bracket is a character like the rest, so it takes nobody with it. A name
+  that isn't quoted can't hold someone else's address, as `Ann <ann@example.org> Bob
+  <bob@example.org>` does with its comma forgotten. That is kept as typed, like `ann`, and the server
+  refuses to send it.
 - **Its bytes**, whether built or opened here, are in `draft_raws`, in the store, so they are there
   exactly when the save is. The files in `bodies/` are for what has been downloaded.
 

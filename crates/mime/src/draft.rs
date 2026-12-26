@@ -169,7 +169,7 @@ fn shown(recipient: &Recipient) -> String {
         Recipient::Person {
             name: Some(name),
             address,
-        } if name.contains([',', ';', '<', '>', '"', '\\']) => {
+        } if name.contains([',', ';', '<', '>', '"', '\\']) || holds_another(name, address) => {
             format!("{} <{address}>", quoted(name))
         }
         Recipient::Person {
@@ -262,14 +262,31 @@ fn recipient(text: &str) -> Option<Recipient> {
         && is_address(address.trim())
     {
         let name = name.trim();
-        let name = unquoted(name).unwrap_or_else(|| name.to_owned());
-        let name = name.trim();
+        let quoted_name = unquoted(name);
+        if quoted_name.is_none() && holds_another(name, address.trim()) {
+            return Some(Recipient::Unfinished(text.to_owned()));
+        }
+        let name = quoted_name.as_deref().map_or(name, str::trim);
         return Some(Recipient::Person {
             name: (!name.is_empty()).then(|| name.to_owned()),
             address: address.trim().to_owned(),
         });
     }
     Some(Recipient::Unfinished(text.to_owned()))
+}
+
+/// Whether what stands before an address holds another, as when the comma after someone is
+/// forgotten. Unquoted, that isn't a name, or whoever it is would be dropped. Any word with an `@`
+/// inside it counts, since someone may be meant by an address that a header can't hold as it is.
+fn holds_another(name: &str, address: &str) -> bool {
+    name.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
+        .filter(|word| word.trim_matches('@').contains('@'))
+        .any(|word| {
+            // The same address again is nobody else, as in `'ann@example.org' <ann@example.org>`.
+            let within = |open: char, close: char| word.strip_prefix(open)?.strip_suffix(close);
+            let within = within('\'', '\'').or_else(|| within('(', ')'));
+            !within.unwrap_or(word).eq_ignore_ascii_case(address)
+        })
 }
 
 fn unescaped(quoted: &str) -> String {
