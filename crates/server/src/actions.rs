@@ -129,8 +129,8 @@ async fn change(held: &mut HeldMailbox, change: &Change) -> sqlx::Result<Result<
 /// Adds and removes Labels. A Message or Label that is gone is passed over, and a Message that
 /// carries them so already is left alone. When that is all of them, the Mailbox keeps its version.
 /// When every Label to add is gone, none is removed either, or an archive could take Inbox off and
-/// leave the Message in no View. A Message that gains Junk leaves its Thread for one of its own, and
-/// one that loses it is threaded as if it had just arrived.
+/// leave the Message in no View. A Message that gains Junk leaves its Thread for one of its own,
+/// and one that loses it is threaded as if it had just arrived.
 async fn change_labels(
     held: &mut HeldMailbox,
     message_ids: &[Uuid],

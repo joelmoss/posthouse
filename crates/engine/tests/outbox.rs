@@ -1801,7 +1801,12 @@ async fn a_thread_whose_last_message_leaves_it_is_gone_from_every_view() {
         label_id: d.server.label(d.mailbox, role),
     });
     let (left, own) = (d.message.thread_id, Uuid::now_v7());
-    let told = |heard: &Heard| matches!(heard, Heard::Views(views) if views.contains(&inbox) && views.contains(&junk));
+    let told = |heard: &Heard| {
+        let Heard::Views(views) = heard else {
+            return false;
+        };
+        [inbox, junk].iter().all(|view| views.contains(view))
+    };
     let before = d.recorder.count(told);
 
     d.server.change(d.mailbox, d.message.id, |message| {
