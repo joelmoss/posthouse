@@ -140,6 +140,7 @@ final class LabelPicker: NSViewController, NSTableViewDataSource, NSTableViewDel
             } else {
                 refused?.explanation ?? "No labels match."
             }
+        note.isHidden = !rows.isEmpty
         isListing = true
         tableView.reloadData()
         // With nothing typed, Return would take one that nobody asked for.
@@ -314,13 +315,32 @@ private final class PickerCell: NSTableCellView {
     }
 }
 
+/// A menu item that does what it holds.
+@MainActor
+final class MenuItem: NSMenuItem {
+    private let run: () -> Void
+
+    init(_ title: String, run: @escaping () -> Void) {
+        self.run = run
+        super.init(title: title, action: #selector(chosen), keyEquivalent: "")
+        target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    @objc private func chosen() { run() }
+}
+
 /// The Message menu's Labels: each of the person's own, marked if the Thread has it. It is filled as
 /// it opens.
 @MainActor
 final class LabelsMenu: NSObject, NSMenuDelegate {
     /// The window that says which Thread, or nil if there is none.
     var window: () -> MainWindowController? = {
-        let action = #selector(MainWindowController.toggleLabel(_:))
+        let action = #selector(MainWindowController.chooseLabel(_:))
         return NSApp.target(forAction: action) as? MainWindowController
     }
 

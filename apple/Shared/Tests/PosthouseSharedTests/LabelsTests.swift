@@ -41,6 +41,13 @@ private func outline(_ nodes: [LabelNode], _ indent: String = "") -> [String] {
     #expect(Set(rows.compactMap(\.label?.id)) == Set(labels.dropLast().map(\.id)))
 }
 
+/// The server has `İ` alike with `i`, and Swift hasn't.
+@Test func labelsNestByTheNamesTheServerCallsAlike() {
+    let rows = LabelNode.tree(of: [aLabel("İzmir"), aLabel("izmir/Old")])
+
+    #expect(outline(rows) == ["İzmir", "  Old"])
+}
+
 // MARK: - Choosing by typing
 
 @Test func typingFindsLabelsByAnyPartOfTheirNames() {
@@ -54,12 +61,17 @@ private func outline(_ nodes: [LabelNode], _ indent: String = "") -> [String] {
     #expect(matching("ad wo") == ["Work/Admin"])
     #expect(matching("work/a") == ["Work/Admin"])
     #expect(matching("nothing").isEmpty)
+    let accents = ["Resume", "Résumé", "Résumé/Old"].map {
+        LabelChoice(label: aLabel($0), carried: .none)
+    }
+    #expect(accents.matching("RÉSUMÉ").map(\.label.name) == ["Résumé", "Resume", "Résumé/Old"])
 }
 
 @Test func aRefusalSaysWhy() {
     #expect(
         LabelRefusal.taken(name: "Work").explanation == "There’s already a label called “Work”.")
     #expect(LabelRefusal.empty.explanation == nil)
+    #expect(LabelRefusal.gone.explanation == "This label has been deleted.")
     #expect(LabelRefusal.tooLong.explanation?.contains("255") == true)
 }
 
@@ -195,6 +207,29 @@ private struct Labelled {
     mail.undo.undo()
     await actions.finish()
     #expect(mail.labels == [[mail.work.id]])
+}
+
+/// The first time, it left the Message with nothing, so it went to the Inbox. Another Device has put
+/// a Label on it since.
+@MainActor
+@Test(arguments: [false, true])
+func redoingWhatTakesALabelOffLeavesTheInboxToTheRule(fromTrash: Bool) async throws {
+    let mail = try Labelled()
+    let label = fromTrash ? mail.trash : mail.work
+    func put(_ labels: [Uuid]) { mail.engine.threadMessages[mail.thread]![0].labels = labels }
+    mail.engine.threadMessages[mail.thread] = [aMessage(threadID: mail.thread, labels: [label.id])]
+    let move = fromTrash ? .takeOutOfTrash : MailMove.label(label.id, name: "Work", on: false)
+    mail.ask(move, part: fromTrash ? .trash : .rest)
+    await mail.session.actions.finish()
+    #expect(mail.labels == [[mail.engine.inboxLabel.id]])
+    mail.undo.undo()
+    await mail.session.actions.finish()
+    put([label.id, mail.home.id])
+
+    mail.undo.redo()
+    await mail.session.actions.finish()
+
+    #expect(mail.labels == [[mail.home.id]])
 }
 
 // MARK: - Making, renaming and deleting

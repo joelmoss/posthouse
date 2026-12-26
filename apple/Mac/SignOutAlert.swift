@@ -37,7 +37,7 @@ enum SignOutAlert {
             + "The mail Posthouse keeps on this Mac is deleted too. "
             + "Your mail stays on the server, and signing in again downloads it."
         // Return's button, so pressing it by habit loses nothing.
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        alert.cancelByDefault(alert.addButton(withTitle: "Cancel"))
         let button = alert.addButton(withTitle: "Sign Out Anyway")
         button.hasDestructiveAction = true
         button.tag = signOut

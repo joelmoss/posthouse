@@ -224,8 +224,9 @@ public final class ThreadList {
 
     // MARK: - Reading
 
-    /// Finds the picked View, or the first Mailbox's Inbox once the picked
-    /// one's Label has gone, and whether its Mailbox's first sync is done.
+    /// Finds the picked View, or its Mailbox's Inbox once its Label has gone,
+    /// or the first Mailbox's once that has too, and whether its Mailbox's
+    /// first sync is done.
     /// It looks each time, so a Mailbox or Label that is replaced is
     /// followed.
     /// A read that fails changes nothing, so a store that is busy for a
@@ -250,11 +251,15 @@ public final class ThreadList {
         }
         let shown: (Mailbox, MailLabel)? =
             pickedLabel
-            ?? mailboxes.first.flatMap { mailbox in
-                labels(of: mailbox).first { $0.role == .inbox }.map { (mailbox, $0) }
+            ?? (mailboxes.first { $0.id == picked?.mailboxId } ?? mailboxes.first).flatMap {
+                mailbox in labels(of: mailbox).first { $0.role == .inbox }.map { (mailbox, $0) }
             }
         guard !failed, session.engine != nil else { return }
-        if pickedLabel == nil { picked = nil }
+        if pickedLabel == nil, let picked {
+            // It stays in that Mailbox.
+            let inbox = shown.flatMap { $0.0.id == picked.mailboxId ? $0.1.id : nil }
+            self.picked = inbox.map { MailView(mailboxId: picked.mailboxId, labelId: $0) }
+        }
         let mailbox = shown?.0 ?? mailboxes.first
         view = shown.map { MailView(mailboxId: $0.0.id, labelId: $0.1.id) }
         labelName = shown?.1.name

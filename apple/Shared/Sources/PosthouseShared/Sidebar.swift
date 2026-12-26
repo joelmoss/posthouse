@@ -5,8 +5,8 @@ import Observation
 /// lists them: the System labels Inbox, Archive, Sent, Drafts, Junk and
 /// Trash, then the rest A–Z, each with those nested under it.
 ///
-/// A sync that changes a Mailbox ends with a status, so each status and each
-/// change to a View reads the Mailboxes and Labels again.
+/// A sync that changes a Mailbox ends with a status, so each status and each change to a View reads
+/// the Mailboxes and Labels again.
 @MainActor
 public final class Sidebar {
     public struct Section: Equatable, Sendable {

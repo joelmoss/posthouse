@@ -6,10 +6,6 @@ import Testing
 // Making, renaming and deleting Labels from the sidebar and the menus, and choosing one for a
 // Thread. No window or alert is ever shown.
 
-private func aLabel(_ name: String, _ role: LabelRole? = nil) -> MailLabel {
-    MailLabel(id: UUID(), version: 1, name: name, role: role)
-}
-
 /// A window on an Inbox of three Threads, with a Message in each, the first two in Work too.
 @MainActor
 private final class LabelsWindow {
@@ -206,6 +202,12 @@ private func type(_ name: String, in alert: NSAlert) throws {
     let (alert, answer) = try #require(window.asked.first)
     let (field, note) = try nameFields(of: alert)
     #expect(field.stringValue == "Work/")
+    #expect(!alert.buttons[0].isEnabled && note.stringValue.isEmpty)
+    // What it is nested under isn't a name yet, though a Label has it.
+    for unfinished in ["Work/", "Work/ ", "Work / / "] {
+        try type(unfinished, in: alert)
+        #expect(!alert.buttons[0].isEnabled && note.stringValue.isEmpty)
+    }
     try type("Work/Admin", in: alert)
     #expect(alert.buttons[0].isEnabled)
     // No second question while this one is up.
@@ -299,9 +301,13 @@ private func type(_ name: String, in alert: NSAlert) throws {
     window.asked[1].answer(NSApplication.ModalResponse(rawValue: delete))
     await window.session.actions.finish()
     #expect(window.engine.labelEdits == ["delete Work"])
+    let reloads = window.sidebar.reloads
     window.events.yield(.viewsChanged([window.view(window.work)]))
     try await until { window.list.view == window.engine.inbox }
-    try await until { window.rows.suffix(2) == ["  Work", "    Clients"] }
+    try await until { window.sidebar.reloads > reloads }
+    // The name is still there for the one nested under it, but it is no Label's.
+    #expect(window.rows.suffix(2) == ["  Work", "    Clients"])
+    #expect(try window.menu(on: "Work").titles == ["New Label…", "New Label Under “Work”…"])
     #expect(window.outline.selectedRow == 1)
     #expect(!window.isOn(#selector(MainWindowController.deleteLabel(_:))))
 }
@@ -325,6 +331,102 @@ private func type(_ name: String, in alert: NSAlert) throws {
         said == [
             "Posthouse couldn’t save that label. There’s already a label called “Trips”."
         ])
+}
+
+/// Each is the same place to the person, though one had a Label and then not, or the other way.
+@MainActor
+@Test func aCollapsedRowStaysSoWhateverBecomesOfItsLabel() async throws {
+    let window = try LabelsWindow()
+    defer { window.controller.close() }
+    let (engine, outline) = (window.engine, window.outline)
+    engine.moreLabels = [window.work, window.clients, window.rome, aLabel("Top/Mid/Leaf")]
+    func reload() async throws {
+        let reloads = window.sidebar.reloads
+        window.events.yield(.viewsChanged([engine.inbox]))
+        try await until { window.sidebar.reloads > reloads }
+    }
+    func collapse(_ name: String) throws {
+        let row = try #require(window.rows.firstIndex { $0.hasSuffix(name) })
+        outline.collapseItem(outline.item(atRow: row))
+    }
+    try await reload()
+    for name in ["Work", "Travel", "Mid"] { try collapse(name) }
+    let collapsed = [
+        "joel@example.com", "  Inbox", "  Top", "    Mid", "  Travel", "  Work",
+    ]
+    #expect(window.rows == collapsed)
+
+    // Its Label is deleted, and a Label is made of a name that had none.
+    engine.moreLabels.removeFirst()
+    engine.moreLabels.append(aLabel("Travel"))
+    try await reload()
+    #expect(window.rows == collapsed)
+
+    // The only one nested under it gives way to another.
+    engine.moreLabels.removeAll { $0.id == window.rome.id || $0.name == "Travel" }
+    engine.moreLabels.append(aLabel("Travel/Oslo"))
+    try await reload()
+    #expect(window.rows == collapsed)
+
+    // What a name that no Label has is under is renamed.
+    let leaf = try #require(engine.moreLabels.firstIndex { $0.name == "Top/Mid/Leaf" })
+    engine.moreLabels[leaf].name = "Tip/Mid/Leaf"
+    try await reload()
+    #expect(window.rows == collapsed.map { $0 == "  Top" ? "  Tip" : $0 })
+}
+
+@MainActor
+@Test func theNewLabelButtonIsOnOnlyWhenItCanMakeOne() async throws {
+    let window = try LabelsWindow()
+    defer { window.controller.close() }
+    let button = window.sidebar.newLabelButton
+    #expect(button.isEnabled)
+
+    let asking = ReadingTime()
+    window.engine.onSignOut = { try? await asking.wait() }
+    window.engine.signOutError = .Offline
+    let signOut = Task { try await window.session.signOut(warnedOf: 0) }
+    try await until { asking.begun == 1 && !button.isEnabled }
+    asking.end()
+    _ = try? await signOut.value
+    try await until { button.isEnabled }
+
+    window.engine.hasMailbox = false
+    window.events.yield(.viewsChanged([window.engine.inbox]))
+    try await until { !button.isEnabled }
+}
+
+/// A button has one key, and Return takes Escape's place on Cancel.
+@MainActor
+@Test func returnAndEscapeBothCancelWhatWouldLoseSomething() throws {
+    let keys: [(String, UInt16, NSEvent.ModifierFlags)] = [
+        ("\r", 36, []), ("\u{1b}", 53, []), (".", 47, .command),
+    ]
+    for make in [{ LabelDeletionAlert.make("Work", nested: 0) }, { SignOutAlert.make(unsent: 2) }] {
+        for (characters, code, modifiers) in keys {
+            let alert = make()
+            let pressed = Pressed()
+            for button in alert.buttons {
+                button.target = pressed
+                button.action = #selector(Pressed.press(_:))
+            }
+            alert.layout()
+            let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                windowNumber: alert.window.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
+            alert.window.sendEvent(try #require(event))
+            #expect(pressed.titles == ["Cancel"], "\(code)")
+        }
+    }
+}
+
+/// Notes the buttons pressed.
+@MainActor
+private final class Pressed: NSObject {
+    private(set) var titles: [String] = []
+
+    @objc func press(_ button: NSButton) { titles.append(button.title) }
 }
 
 // MARK: - Choosing one for a Thread
@@ -519,4 +621,44 @@ private func type(_ name: String, in alert: NSAlert) throws {
     ]
     try await window.show(window.engine.inboxLabel)
     #expect(window.isOn(choose) && window.controller.validateToolbarItem(item))
+}
+
+/// The menu was filled for one Thread, and another is selected by the time an item is chosen.
+@MainActor
+@Test func theLabelsMenuKeepsTheThreadItWasFilledFor() async throws {
+    let window = try LabelsWindow()
+    defer { window.controller.close() }
+    try await window.show(window.engine.inboxLabel)
+    let menu = NSMenu()
+    window.controller.fillLabels(menu)
+    window.table.selectRowIndexes([1], byExtendingSelection: false)
+
+    try menu.choose("Travel/Rome")
+    await window.session.actions.finish()
+
+    #expect((0..<3).map { window.labels($0).contains(window.rome.id) } == [true, false, false])
+}
+
+@MainActor
+@Test func everyRowOfThePickerTakesAClickAndItsFieldCanBeCleared() throws {
+    let choices = (0..<8).map { LabelChoice(label: aLabel("Label \($0)"), carried: .none) }
+    let picker = LabelPicker(choices: choices, refusal: { _ in nil }, onTake: { _ in })
+    picker.announce = { _ in }
+    let window = NSWindow(contentViewController: picker)
+    window.isReleasedWhenClosed = false
+    window.layoutIfNeeded()
+    let (table, view) = (picker.tableView, picker.view)
+    for row in 0..<8 {
+        let rect = table.convert(table.rect(ofRow: row), to: view.superview)
+        let hit = view.hitTest(NSPoint(x: rect.midX, y: rect.midY))
+        #expect(hit?.isDescendant(of: table) == true, "row \(row)")
+    }
+
+    picker.field.stringValue = "Label 3"
+    picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+    #expect(picker.rows.count == 2)
+    window.makeFirstResponder(picker.field)
+    let clear = (picker.field.cell as? NSSearchFieldCell)?.cancelButtonCell
+    try #require(clear).performClick(picker.field)
+    #expect(picker.rows.count == 8)
 }

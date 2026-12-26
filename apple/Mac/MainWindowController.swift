@@ -310,9 +310,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             mailboxID: target.mailboxID, threadID: target.threadID, part: target.part)
     }
 
-    /// Lists the person's Labels in the menu, each marked if the Thread has it. They are off when
-    /// there is no Thread, or it can't have any.
+    /// Lists the person's Labels in the menu, each marked if the Thread has it. Each does what it
+    /// offered, to that Thread, whatever has changed since. They are off when there is no Thread, or
+    /// it can't have any.
     func fillLabels(_ menu: NSMenu) {
+        let target = target
         guard let choices = choices(for: target) else {
             for name in sidebarController.shownOwnNames {
                 menu.addItem(withTitle: name, action: nil, keyEquivalent: "").isEnabled = false
@@ -320,25 +322,17 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             return
         }
         for choice in choices {
-            let item = menu.addItem(
-                withTitle: choice.label.name, action: #selector(toggleLabel(_:)), keyEquivalent: "")
-            item.target = self
+            let item = MenuItem(choice.label.name) { [weak self] in
+                self?.move(choice.move, of: target)
+            }
             item.state =
                 switch choice.carried {
                 case .all: .on
                 case .some: .mixed
                 case .none: .off
                 }
-            item.representedObject = choice
+            menu.addItem(item)
         }
-    }
-
-    /// Does what the menu's item offered, even if the Thread has changed since.
-    @objc func toggleLabel(_ sender: Any?) {
-        guard let choice = (sender as? NSMenuItem)?.representedObject as? LabelChoice else {
-            return
-        }
-        move(choice.move)
     }
 
     private func refusal(in mailboxID: Uuid, renaming: Uuid? = nil) -> (String) -> LabelRefusal? {
@@ -573,6 +567,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     private func showMarks() {
         showToolbar()
         readerController.showMoves()
+        sidebarController.showNewLabelButton()
     }
 
     private func showToolbar() {

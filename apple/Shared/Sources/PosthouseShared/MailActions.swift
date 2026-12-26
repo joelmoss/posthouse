@@ -536,14 +536,32 @@ public final class MailActions {
         }
 
         /// These changes, as they are to be made now. Any that puts mail in Junk takes it out of
-        /// Inbox and Archive too, as marking it does: another Device may have moved it since.
+        /// Inbox and Archive too, as marking it does: another Device may have moved it since. One
+        /// that only takes a Label off adds none, though what it did last time included Inbox: that
+        /// is for mail left with nothing, which this may not be now.
         func resolved(_ changes: [LabelChange], _ labels: SystemLabels) -> [LabelChange] {
+            if onlyTakesOff {
+                return changes.map {
+                    LabelChange(messageIds: $0.messageIds, add: [], remove: $0.remove)
+                }
+            }
             guard putsInJunk else { return changes }
             let always = [labels.inbox, labels.archive].compactMap(\.self)
             return changes.map { change in
                 var change = change
                 change.remove += always.filter { !change.remove.contains($0) }
                 return change
+            }
+        }
+
+        private var onlyTakesOff: Bool {
+            switch what {
+            case .labels(_, _, .label(_, _, on: false), undone: false),
+                .labels(_, _, .label(_, _, on: true), undone: true),
+                .labels(_, _, .takeOutOfTrash, undone: false),
+                .labels(_, _, .delete, undone: true):
+                true
+            default: false
             }
         }
 

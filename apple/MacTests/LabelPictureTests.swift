@@ -17,10 +17,6 @@ private func backdrop(_ view: NSView, _ size: NSSize, _ appearance: NSAppearance
     return backdrop
 }
 
-private func aLabel(_ name: String, _ role: LabelRole? = nil) -> MailLabel {
-    MailLabel(id: UUID(), version: 1, name: name, role: role)
-}
-
 /// The sidebar at its narrowest: Labels nested four deep, a name that no Label has, one collapsed,
 /// and names too long to fit.
 @MainActor
@@ -80,9 +76,37 @@ func thePickerLooksRight(appearance: NSAppearance.Name) {
         view.frame.origin.x = typed.isEmpty ? 0 : 340
         both.addSubview(view)
         view.layoutSubtreeIfNeeded()
+        // The highlight is in the accent colour, which is the person's own.
+        #expect(picker.tableView.selectedRow == (typed.isEmpty ? -1 : 0))
+        picker.tableView.deselectAll(nil)
     }
 
     expectLooksRight(both, in: appearance, testName: "thePickerLooksRight")
+}
+
+/// A mark is a few points wide, which a picture that is a little off would still pass.
+@MainActor
+@Test func eachChoiceIsMarkedByWhetherTheThreadHasIt() throws {
+    _ = NSApplication.shared
+    let choices = [LabelChoice.Carried.all, .some, .none].enumerated().map {
+        LabelChoice(label: aLabel("Label \($0)"), carried: $1)
+    }
+    let picker = LabelPicker(choices: choices, refusal: { _ in nil }, onTake: { _ in })
+    picker.announce = { _ in }
+    _ = picker.view
+    picker.field.stringValue = "label"
+    picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+
+    let marks = try (0..<4).map { row in
+        let cell = picker.tableView.view(atColumn: 0, row: row, makeIfNecessary: true)
+        return try #require(cell as? NSTableCellView).imageView?.image?.tiffRepresentation
+    }
+    let symbols = ["checkmark", "minus", nil, "plus"].map { name in
+        name.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }?
+            .tiffRepresentation
+    }
+    #expect(marks == symbols)
+    #expect(Set(symbols).count == 4)
 }
 
 /// The field for a Label's name, with why a name won't do.

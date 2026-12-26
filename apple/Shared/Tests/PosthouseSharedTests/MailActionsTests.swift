@@ -747,7 +747,8 @@ private struct Junkable {
             .read, set: true, mailboxID: mail.mailbox, threadID: mail.thread, part: part,
             undo: nil)
         await mail.actions.finish()
-        #expect(mail.mail.engine.threadMessages[mail.thread]!.map(\.flags) == [[.starred], [.read]])
+        #expect(
+            mail.mail.engine.threadMessages[mail.thread]!.map(\.flags) == [[.starred], [.read]])
     }
 }
 
@@ -757,8 +758,9 @@ private struct Junkable {
     mail.mail.engine.moreLabels = [mail.archive]
 
     #expect(!mail.canMove(.junk) && !mail.canMove(.notJunk))
-    #expect(mail.actions.junkMessage(
-        mailboxID: mail.mailbox, threadID: mail.thread, inJunk: false) == nil)
+    #expect(
+        mail.actions.junkMessage(
+            mailboxID: mail.mailbox, threadID: mail.thread, inJunk: false) == nil)
     await mail.move(.junk)
 
     #expect(mail.labels == [mail.inbox] && !mail.mail.undo.canUndo)
@@ -894,6 +896,8 @@ private func dropped(
         dropped(add: [], count: 3, removeLabels: [aLabel("Work")]),
         // As undoing that does, for a Message it left in the Inbox.
         dropped(add: [], addLabels: [aLabel("Work")], removeLabels: [inbox]),
+        // It had no other, so it would have gone to the Inbox.
+        dropped(add: [], addLabels: [inbox], removeLabels: [aLabel("Work")]),
         dropped(add: [], labelChange: .make(name: "Work")),
         dropped(add: [], labelChange: .rename(from: "Work", to: "Jobs")),
         dropped(add: [], labelChange: .rename(from: nil, to: "Jobs")),
@@ -914,6 +918,7 @@ private func dropped(
             "Posthouse couldn’t add the label “Work” to “Lunch”. \(why)",
             "Posthouse couldn’t take the label “Work” off 3 messages. \(why)",
             "Posthouse couldn’t add the label “Work” to “Lunch”. \(why)",
+            "Posthouse couldn’t take the label “Work” off “Lunch”. \(why)",
             "Posthouse couldn’t make the label “Work”. \(why)",
             "Posthouse couldn’t rename the label “Work” to “Jobs”. \(why)",
             "Posthouse couldn’t rename a label to “Jobs”. \(why)",

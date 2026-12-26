@@ -1,8 +1,8 @@
 import Foundation
+import PosthouseTestSupport
 import Testing
 
 @testable import PosthouseShared
-import PosthouseTestSupport
 
 @MainActor
 @Test func eachMailboxListsItsSystemLabelsInOrderThenItsLabelsAToZ() throws {
@@ -31,7 +31,8 @@ import PosthouseTestSupport
     let sidebar = Sidebar(session: session)
 
     #expect(sidebar.sections.map(\.title) == ["joel@example.com", "Mailbox"])
-    #expect(sidebar.sections[1].view(of: sidebar.sections[1].labels[0].label!).mailboxId == other.id)
+    #expect(
+        sidebar.sections[1].view(of: sidebar.sections[1].labels[0].label!).mailboxId == other.id)
 }
 
 @MainActor
@@ -73,8 +74,4 @@ import PosthouseTestSupport
     await waitUntil { names == ["Inbox", "Archive", "Sent", "Accounts"] }
     #expect(names == ["Inbox", "Archive", "Sent", "Accounts"])
     #expect(canArchive)
-}
-
-func aLabel(_ name: String, _ role: LabelRole? = nil) -> MailLabel {
-    MailLabel(id: UUID(), version: 1, name: name, role: role)
 }

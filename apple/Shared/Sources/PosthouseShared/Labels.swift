@@ -48,7 +48,7 @@ public struct LabelNode: Equatable, Sendable {
         }
 
         func child(_ name: String) -> Branch {
-            let key = name.lowercased()
+            let key = labelNameKey(name: name)
             if let child = children[key] { return child }
             let child = Branch(name: name, path: path.isEmpty ? name : "\(path)/\(name)")
             children[key] = child
@@ -87,6 +87,7 @@ extension LabelRefusal {
         case .tooLong: "That’s too long. A label’s name has up to 255 characters."
         case .taken(let name): "There’s already a label called “\(name)”."
         case .system: "This label can’t be renamed or deleted."
+        case .gone: "This label has been deleted."
         }
     }
 }
@@ -117,25 +118,27 @@ public struct LabelChoice: Equatable, Sendable {
 
 extension [LabelChoice] {
     /// Those whose names hold each word typed, whatever its case or accents. One called just that
-    /// is first, then those with a part that begins so.
+    /// is first, then one that is but for its accents, then those with a part that begins so.
     public func matching(_ typed: String) -> [LabelChoice] {
         let typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let words = typed.split(whereSeparator: \.isWhitespace)
         guard !words.isEmpty else { return self }
+        let key = labelNameKey(name: typed.precomposedStringWithCanonicalMapping)
         func rank(_ choice: LabelChoice) -> Int {
             let name = choice.label.name
             let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-            if name.compare(typed, options: options) == .orderedSame { return 0 }
+            if labelNameKey(name: name) == key { return 0 }
+            if name.compare(typed, options: options) == .orderedSame { return 1 }
             let parts = name.split(separator: "/") + [name[...]]
             let begins = parts.contains {
                 $0.range(of: typed, options: options.union(.anchored)) != nil
             }
-            return begins ? 1 : 2
+            return begins ? 2 : 3
         }
         let found = filter { choice in
             words.allSatisfy { choice.label.name.localizedStandardContains($0) }
         }
         let ranked = found.map { (choice: $0, rank: rank($0)) }
-        return (0...2).flatMap { rank in ranked.filter { $0.rank == rank }.map(\.choice) }
+        return (0...3).flatMap { rank in ranked.filter { $0.rank == rank }.map(\.choice) }
     }
 }

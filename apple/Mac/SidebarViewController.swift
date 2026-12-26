@@ -2,11 +2,10 @@ import AppKit
 import PosthouseShared
 import SwiftUI
 
-/// The sidebar: each Mailbox, headed by its primary address, with its
-/// Labels in a source list, one with a slash in its name nested under
-/// another, and the sync status at its foot. Picking a Label shows its View
-/// in the Thread list. A menu on each row makes, renames and deletes Labels,
-/// and a button at the foot makes one.
+/// The sidebar: each Mailbox, headed by its primary address, with its Labels in a source list, one
+/// with a slash in its name nested under another, and the sync status at its foot. Picking a Label
+/// shows its View in the Thread list. A menu on each row makes, renames and deletes Labels, and a
+/// button at the foot makes one.
 @MainActor
 final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     NSOutlineViewDelegate, NSMenuDelegate
@@ -33,8 +32,6 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     private var mailboxItems: [MailboxItem] = []
     /// Selection and expansion changes made here, not by the person.
     private var isRestoring = false
-    /// The rows the person has collapsed, by `SidebarItem.key`, kept through reloads.
-    private var collapsed: Set<String> = []
     /// A Label just made, to bring into view once it is listed.
     private var revealing: Uuid?
     /// How many times the rows were rebuilt after a change.
@@ -107,30 +104,37 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
             self?.reloads += 1
             self?.reload()
         }
-        list.onViewChange = { [weak self] in self?.selectShownView() }
+        list.onViewChange = { [weak self] in
+            self?.selectShownView()
+            self?.showNewLabelButton()
+        }
         reload()
     }
 
     // MARK: - Reloading
 
     private func reload() {
+        let before = mailboxItems
         mailboxItems = sidebar.sections.map { section in
             let mailboxID = section.mailbox.id
-            return MailboxItem(
+            let item = MailboxItem(
                 id: mailboxID, title: section.title,
                 labels: section.labels.map { LabelItem($0, in: mailboxID) })
+            if let old = before.first(where: { $0.mailboxID == mailboxID }) {
+                item.takeCollapsed(from: old)
+            }
+            return item
         }
         if let revealing {
-            for item in mailboxItems {
-                guard let path = item.path(to: revealing) else { continue }
-                collapsed.subtract(path.map(\.key))
-            }
+            let path = mailboxItems.lazy.compactMap { $0.path(to: revealing) }.first
+            path?.forEach { $0.isCollapsed = false }
         }
         isRestoring = true
         outlineView.reloadData()
         mailboxItems.forEach(expand)
         isRestoring = false
         selectShownView()
+        showNewLabelButton()
         if let revealing, let item = allLabels.first(where: { $0.node.label?.id == revealing }) {
             outlineView.scrollRowToVisible(outlineView.row(forItem: item))
             self.revealing = nil
@@ -140,8 +144,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     /// Expands the row, and those under it, but for any the person has collapsed.
     private func expand(_ item: SidebarItem) {
         guard !item.labels.isEmpty else { return }
-        if !collapsed.contains(item.key) { outlineView.expandItem(item) }
+        if !item.isCollapsed { outlineView.expandItem(item) }
         item.labels.forEach(expand)
+    }
+
+    /// The button is off while there is no Mailbox to make a Label in, or no change is taken.
+    func showNewLabelButton() {
+        newLabelButton.isEnabled = session.takesChanges && list.view != nil
     }
 
     /// Brings a Label just made into view, though what it is nested under is collapsed.
@@ -244,13 +253,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     func outlineViewItemDidCollapse(_ notification: Notification) {
         guard !isRestoring, let item = notification.userInfo?["NSObject"] as? SidebarItem
         else { return }
-        collapsed.insert(item.key)
+        item.isCollapsed = true
     }
 
     func outlineViewItemDidExpand(_ notification: Notification) {
         guard !isRestoring, let item = notification.userInfo?["NSObject"] as? SidebarItem
         else { return }
-        collapsed.remove(item.key)
+        item.isCollapsed = false
         // Those under it were out of sight, and AppKit has forgotten which were expanded.
         isRestoring = true
         item.labels.forEach(expand)
@@ -293,35 +302,16 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     }
 }
 
-/// A menu item that does what it holds.
-@MainActor
-private final class MenuItem: NSMenuItem {
-    private let run: () -> Void
-
-    init(_ title: String, run: @escaping () -> Void) {
-        self.run = run
-        super.init(title: title, action: #selector(chosen), keyEquivalent: "")
-        target = self
-    }
-
-    @available(*, unavailable)
-    required init(coder: NSCoder) {
-        fatalError("not from a nib")
-    }
-
-    @objc private func chosen() { run() }
-}
-
 /// A row, and those under it.
 private class SidebarItem {
     let mailboxID: Uuid
-    /// What it is known by from one reload to the next.
-    let key: String
     let labels: [LabelItem]
+    /// Whether the person has collapsed it. It is noted for one with nothing under it too, which may
+    /// have something later.
+    var isCollapsed = false
 
-    init(mailboxID: Uuid, key: String, labels: [LabelItem]) {
+    init(mailboxID: Uuid, labels: [LabelItem]) {
         self.mailboxID = mailboxID
-        self.key = key
         self.labels = labels
     }
 
@@ -343,7 +333,28 @@ private final class MailboxItem: SidebarItem {
 
     init(id: Uuid, title: String, labels: [LabelItem]) {
         self.title = title
-        super.init(mailboxID: id, key: id.uuidString, labels: labels)
+        super.init(mailboxID: id, labels: labels)
+    }
+
+    /// Keeps the rows collapsed that were before the reload. A row is the one its Label had, whatever
+    /// that is called now. Or else it is the one in the same place, as when its Label was deleted, or
+    /// a name that no Label had is one now. Or else it is the one that was as far above a Label under
+    /// it, as when what they are all nested under was renamed.
+    func takeCollapsed(from old: MailboxItem) {
+        isCollapsed = old.isCollapsed
+        let rows = old.allLabels
+        func first<Key: Hashable>(_ pairs: [(Key, Bool)]) -> [Key: Bool] {
+            Dictionary(pairs, uniquingKeysWith: { first, _ in first })
+        }
+        let byLabel = first(
+            rows.compactMap { row in row.node.label.map { ($0.id, row.isCollapsed) } })
+        let byPlace = first(rows.map { ($0.place, $0.isCollapsed) })
+        let byNested = first(rows.flatMap { row in row.nested.map { ($0, row.isCollapsed) } })
+        for row in allLabels {
+            row.isCollapsed =
+                row.node.label.flatMap { byLabel[$0.id] } ?? byPlace[row.place]
+                ?? row.nested.lazy.compactMap { byNested[$0] }.first ?? false
+        }
     }
 }
 
@@ -352,14 +363,28 @@ private final class LabelItem: SidebarItem {
     /// Nil for a name that no Label has.
     let view: MailView?
 
+    /// A Label under a row, and how far.
+    struct Nested: Hashable {
+        let labelID: Uuid
+        let depth: Int
+    }
+
     init(_ node: LabelNode, in mailboxID: Uuid) {
         self.node = node
         view = node.label.map { MailView(mailboxId: mailboxID, labelId: $0.id) }
         super.init(
-            mailboxID: mailboxID,
-            // By its ID, so one stays as it is when it is renamed.
-            key: node.label?.id.uuidString ?? "\(mailboxID)/\(node.path.lowercased())",
-            labels: node.children.map { LabelItem($0, in: mailboxID) })
+            mailboxID: mailboxID, labels: node.children.map { LabelItem($0, in: mailboxID) })
+    }
+
+    var place: String { labelNameKey(name: node.path) }
+
+    var nested: [Nested] { nested(at: 1) }
+
+    private func nested(at depth: Int) -> [Nested] {
+        labels.flatMap { row in
+            (row.node.label.map { [Nested(labelID: $0.id, depth: depth)] } ?? [])
+                + row.nested(at: depth + 1)
+        }
     }
 }
 
@@ -509,4 +534,3 @@ struct SyncStatusFooter: View {
         }
     }
 }
-

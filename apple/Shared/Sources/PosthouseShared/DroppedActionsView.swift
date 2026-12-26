@@ -92,9 +92,11 @@ extension DroppedAction {
         if added.contains(.archive) || removed.contains(.inbox) && own == nil {
             return "archive \(mail)"
         }
-        if added.contains(.inbox) { return "move \(mail) back to Inbox" }
         if let own { return "add the label “\(own.name)” to \(mail)" }
-        if let own = removeLabels.first { return "take the label “\(own.name)” off \(mail)" }
+        if let own = removeLabels.first(where: { $0.role == nil }) {
+            return "take the label “\(own.name)” off \(mail)"
+        }
+        if added.contains(.inbox) { return "move \(mail) back to Inbox" }
         // Its Labels may have gone since, so it names none.
         if add.isEmpty && remove.isEmpty { return "change the labels of \(mail)" }
         if add.contains(.starred) { return "star \(mail)" }

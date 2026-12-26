@@ -30,12 +30,15 @@ final class LabelNameAlert: NSObject, NSTextFieldDelegate {
     static func toRename(
         _ name: String, nested: Int, refusal: @escaping (String) -> LabelRefusal?
     ) -> LabelNameAlert {
-        LabelNameAlert(
-            title: "Rename “\(name)”",
-            explanation: nested == 0
-                ? "A slash nests it under another label, as in Work/Clients."
-                : "The labels nested under it move with it.",
-            button: "Rename", name: name, refusal: refusal)
+        let explanation =
+            if nested == 0 {
+                "A slash nests it under another label, as in Work/Clients."
+            } else {
+                "The labels nested under it move with it."
+            }
+        return LabelNameAlert(
+            title: "Rename “\(name)”", explanation: explanation, button: "Rename", name: name,
+            refusal: refusal)
     }
 
     private init(
@@ -86,8 +89,10 @@ final class LabelNameAlert: NSObject, NSTextFieldDelegate {
         if !note.stringValue.isEmpty, note.stringValue != before { announce(note.stringValue) }
     }
 
+    /// A name that ends in a slash waits for what comes after it.
     private func check() {
-        let refusal = refusal(name)
+        let unfinished = name.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/")
+        let refusal = unfinished ? .empty : refusal(name)
         note.stringValue = refusal?.explanation ?? ""
         note.toolTip = note.stringValue
         alert.buttons[0].isEnabled = refusal == nil
@@ -106,7 +111,7 @@ enum LabelDeletionAlert {
             "It comes off every message that has it, on all your devices. No mail is deleted: a "
             + "message with no other label goes to the Inbox."
             + (nested == 0 ? "" : "\n\nThe labels nested under it stay.")
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        alert.cancelByDefault(alert.addButton(withTitle: "Cancel"))
         let button = alert.addButton(withTitle: "Delete Label")
         button.hasDestructiveAction = true
         button.tag = delete

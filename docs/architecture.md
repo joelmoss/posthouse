@@ -728,22 +728,26 @@ supports macOS 26 and later.
 ### Labels
 
 - **Making one:** the `+` at the foot of the sidebar, New Label in the Mailbox menu, or the menu
-  on any row of the sidebar. On a Label's row, New Label Under starts the name with that
-  Label's. The place it goes to is expanded, so it shows.
+  on any row of the sidebar. The `+` is off while no change is taken. On the row of a Label a
+  person made, or of a name that no Label has, New Label Under starts the name with that one. It
+  isn't on System labels' rows. The place the Label goes to is expanded, so it shows.
 - **Renaming and deleting:** the menu on the Label's row, or the Mailbox menu for the Label
   whose View is on show. System labels have neither.
 - **A name** that won't do is refused as it is typed, with why, and the button is off until
-  it will: one taken, in any case, or too long. The rule is
+  it will: one taken, in any case, or too long. One that ends in a `/` waits for the rest, and
+  says nothing. The rule is
   [the spec's](specs/sync-protocol.md#6-messages-and-labels). One taken by another Device
   while this one was offline is explained below the Thread list, and its mail
   [gets the other's Label](specs/sync-protocol.md#labels-made-on-two-devices).
 - **Nesting:** a `/` in a name nests a Label under another in the sidebar, at any depth. A name
   that others are nested under and no Label has is a grey row, which can't be picked.
-  Each row can be collapsed, and stays so through a sync or a rename, until the app quits.
-  Renaming a Label moves those nested under it along. Deleting one leaves them.
+  Each row can be collapsed, and stays so until the app quits, whether its Label is renamed or
+  deleted, a grey one's name becomes a Label's, or what it is under is renamed. Renaming a Label
+  moves those nested under it along, or none if one can't move. Deleting one leaves them.
 - **Deleting asks first.** It says that the Label comes off every Message, that no mail is
-  deleted, and that a Message with no other goes to the Inbox. Return cancels. If its View is on
-  show, the Inbox takes its place, and the reader keeps its Thread.
+  deleted, and that a Message with no other goes to the Inbox. Return and Escape both cancel. If
+  its View is on show, the Inbox of the same Mailbox takes its place, and the reader keeps its
+  Thread.
 - **Putting one on a Thread:** `l`, in the Thread list and the reader, opens a list of the
   person's Labels. Typing narrows it to those whose names hold each word, the arrows move,
   Return puts the one highlighted on the Thread or takes it off, and Escape closes. A name

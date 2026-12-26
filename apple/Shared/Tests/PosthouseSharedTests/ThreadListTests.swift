@@ -1,8 +1,8 @@
 import Foundation
+import PosthouseTestSupport
 import Testing
 
 @testable import PosthouseShared
-import PosthouseTestSupport
 
 @MainActor
 @Test func theSelectionFollowsItsThreadAsNewMailMovesIt() throws {
@@ -253,6 +253,29 @@ func withNoMailboxTheListGetsMailOnlyWhileItCan(status: SyncStatus, gettingMail:
     engine.moreLabels = []
     list.reload()
 
+    #expect(list.view == engine.inbox)
+}
+
+/// The first Mailbox's Inbox would be someone else's mail.
+@MainActor
+@Test func aPickedViewWhoseLabelGoesStaysInItsMailbox() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let (inbox, travel) = (aLabel("Inbox", .inbox), aLabel("Travel"))
+    let second = Mailbox(
+        id: UUID(), workspaceId: UUID(), primaryAddress: "support@example.com", version: 1)
+    engine.moreMailboxes = [(second, [inbox, travel])]
+    let list = ThreadList(session: session)
+    list.show(MailView(mailboxId: second.id, labelId: travel.id))
+
+    engine.moreMailboxes = [(second, [inbox])]
+    list.reload()
+    #expect(list.view == MailView(mailboxId: second.id, labelId: inbox.id))
+    // It is still that one as mail comes to the first.
+    list.reload()
+    #expect(list.view?.mailboxId == second.id)
+
+    engine.moreMailboxes = []
+    list.reload()
     #expect(list.view == engine.inbox)
 }
 

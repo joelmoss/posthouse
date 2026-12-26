@@ -301,17 +301,26 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         labelEdits.append(edit)
     }
 
-    /// Only whether it is empty, or another's in any case. The engine's own tests cover its rules.
+    /// Tidied as the engine does it, but for its letters. The engine's own tests cover its rules.
+    private func tidied(_ name: String) -> String {
+        name.split(separator: "/").map { part in
+            part.split { $0.isWhitespace || $0.isNewline }.joined(separator: " ")
+        }.filter { !$0.isEmpty }.joined(separator: "/")
+    }
+
+    /// Only whether it is empty, or another's in any case.
     public override func labelRefusal(
         mailboxId: Uuid, name: String, renaming: Uuid?
     ) throws -> LabelRefusal? {
+        let name = tidied(name)
         if name.isEmpty { return .empty }
         let others = [inboxLabel] + moreLabels.filter { $0.id != renaming }
-        let taken = others.first { $0.name.lowercased() == name.lowercased() }
+        let taken = others.first { labelNameKey(name: $0.name) == labelNameKey(name: name) }
         return taken.map { .taken(name: $0.name) }
     }
 
     public override func createLabel(mailboxId: Uuid, name: String) async throws -> Uuid {
+        let name = tidied(name)
         try editLabels("make \(name)")
         let label = MailLabel(id: UUID(), version: 0, name: name, role: nil)
         moreLabels.append(label)
@@ -319,6 +328,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func renameLabel(mailboxId: Uuid, labelId: Uuid, name: String) async throws {
+        let name = tidied(name)
         try editLabels("rename to \(name)")
         for index in moreLabels.indices where moreLabels[index].id == labelId {
             moreLabels[index].name = name
@@ -451,6 +461,11 @@ public final class ReadingTime: @unchecked Sendable {
             waiting = [:]
         }
     }
+}
+
+/// A Label, one that a person made unless it is given a role.
+public func aLabel(_ name: String, _ role: LabelRole? = nil) -> MailLabel {
+    MailLabel(id: UUID(), version: 1, name: name, role: role)
 }
 
 /// A Message from Ada to joel@example.com, `FakeEngine`'s primary address.
