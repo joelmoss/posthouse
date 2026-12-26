@@ -393,8 +393,8 @@ fn people(people: Vec<protocol::Person>) -> Vec<Person> {
     people.into_iter().map(Into::into).collect()
 }
 
-/// A Thread as a View lists it. In the Trash View it describes the Thread's Messages in Trash, and in
-/// any other the rest: "its Messages" below.
+/// A Thread as a View lists it. In the Trash View it describes the Thread's Messages in Trash, and
+/// in any other the rest: "its Messages" below.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Row {
     pub thread_id: Uuid,

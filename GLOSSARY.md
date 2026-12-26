@@ -121,7 +121,8 @@ _Avoid_: Conversation, chain
 
 **Label**:
 A tag on a Message that says where it shows. A Message can carry several, and
-a Thread shows the labels of all its Messages.
+a Thread shows the labels of all its Messages. One in Trash shows only as Trash,
+whatever else it carries.
 _Avoid_: Folder, tag, category
 
 **System label**:

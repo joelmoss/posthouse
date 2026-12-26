@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the Mac app's view tests (PosthouseMacTests) in a throwaway Tart
 # guest, so a run never draws on this Mac's screen and always sees the macOS
-# the row snapshots were recorded on. The tests are built here, the built
+# the snapshots were recorded on. The tests are built here, the built
 # products and the snapshots are copied in, and the guest is deleted after.
 #
 #   bin/test-mac-vm            run the tests in a guest

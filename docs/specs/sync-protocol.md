@@ -876,7 +876,8 @@ A Flag or Label in both `add` and `remove` ends up removed.
 **Archiving** a Thread is a `change_labels` that removes Inbox and adds Archive,
 the System label with the `role` `archive`
 ([ADR 0025](../adr/0025-archive-is-a-system-label.md)). It names only the
-Messages that carry Inbox, so a sent reply in the Thread isn't archived:
+Messages that carry Inbox and aren't in Trash, so a sent reply in the Thread isn't
+archived:
 
 ```json
 {
@@ -895,7 +896,8 @@ Action of its own.
 
 **Deleting** is a `change_labels` that adds Trash and removes nothing, and taking mail
 out of Trash is one that removes only Trash
-([ADR 0035](../adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)). Deleting a
+([ADR 0035](../adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)). A Message
+with no other Label also gains Inbox as it comes out, or it would show nowhere. Deleting a
 Thread names each of its Messages that isn't in Trash already, sent ones included. A
 Message in Trash keeps its other Labels, and a Device shows it in no View but Trash.
 
