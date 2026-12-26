@@ -145,6 +145,38 @@ impl Store {
         })
     }
 
+    /// The newest of the Thread's Messages that put it in the View, or `None` when the View doesn't
+    /// hold it.
+    pub fn listed_message(&self, view: View, thread_id: Uuid) -> Result<Option<Uuid>> {
+        self.readers.read(|conn| {
+            let message = conn
+                .prepare_cached(
+                    "SELECT m.id FROM view_threads v
+                     JOIN messages m ON m.mailbox_id = v.mailbox_id AND m.thread_id = v.thread_id
+                       AND m.received_at = v.sorted_at
+                     WHERE v.mailbox_id = ?1 AND v.label_id = ?2 AND v.thread_id = ?3
+                     ORDER BY m.id DESC LIMIT 1",
+                )?
+                .query_row(params![view.mailbox_id, view.label_id, thread_id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(message)
+        })
+    }
+
+    /// The Thread the Message is in now, or `None` if the store doesn't hold it. The server moves a
+    /// Message to another as it gains Junk or loses it, and when mail that comes links two.
+    pub fn thread_of(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<Uuid>> {
+        self.readers.read(|conn| {
+            let thread = conn
+                .prepare_cached("SELECT thread_id FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
+                .query_row(params![mailbox_id, message_id], |row| row.get(0))
+                .optional()?;
+            Ok(thread)
+        })
+    }
+
     /// How many Threads the View holds.
     pub fn row_count(&self, view: View) -> Result<u32> {
         self.readers.read(|conn| {

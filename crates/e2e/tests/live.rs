@@ -209,6 +209,105 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
     }
 }
 
+/// One Device marks a reply as Junk, then the other takes it out again.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn junk_changes_threads_on_both_devices(db: PgPool) {
+    let mailbox = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    let auth = Auth::new(&server.url, app()).unwrap();
+    server.deliver("Lunch on Friday?").await;
+    let (first, thread, message_id): (Uuid, Uuid, String) =
+        sqlx::query_as("SELECT id, thread_id, message_id_header FROM messages")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    server
+        .deliver_reply("Re: Lunch on Friday?", Some(&message_id))
+        .await;
+    let reply: Uuid = sqlx::query_scalar("SELECT id FROM messages WHERE id <> $1")
+        .bind(first)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut devices = Vec::new();
+    for name in ["mac", "phone"] {
+        let tokens = auth
+            .sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device())
+            .await
+            .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let config = EngineConfig {
+            data_dir: dir.path().join(name),
+            server_url: server.url.clone(),
+            app: app(),
+            signed_in: None,
+        };
+        let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
+        let engine = Engine::open(config, tokens, saves, observes, logs).unwrap();
+        engine.start();
+        recorder.wait_for(|| recorder.idle()).await;
+        devices.push((engine, recorder));
+    }
+    let labels = devices[0].0.store().unwrap().labels(mailbox).unwrap();
+    let label = |role| labels.iter().find(|l| l.role == Some(role)).unwrap().id;
+    let (inbox, junk) = (label(LabelRole::Inbox), label(LabelRole::Junk));
+    // The Threads each View lists, with their Messages.
+    let listed = |store: &Store, label_id| {
+        let view = View {
+            mailbox_id: mailbox,
+            label_id,
+        };
+        let messages = |thread| {
+            let thread = store.thread(mailbox, thread).unwrap();
+            thread.into_iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        let rows = store.rows(view, 0, 10).unwrap().into_iter();
+        rows.map(|row| (row.thread_id, messages(row.thread_id)))
+            .collect::<Vec<_>>()
+    };
+    let settled = |store: &Store| store.mailboxes_waiting().unwrap().is_empty();
+
+    let change = LabelChange {
+        message_ids: vec![reply],
+        add: vec![junk],
+        remove: vec![inbox],
+    };
+    let marked = devices[0].0.change_labels(mailbox, vec![change]).await;
+    assert_eq!(marked.unwrap().len(), 1);
+    let mut own = Vec::new();
+    for (engine, recorder) in &devices {
+        let store = engine.store().unwrap();
+        recorder
+            .wait_for(|| settled(&store) && listed(&store, inbox) == [(thread, vec![first])])
+            .await;
+        let junk = listed(&store, junk);
+        assert_eq!(junk.len(), 1);
+        assert_ne!(junk[0].0, thread);
+        assert_eq!(junk[0].1, [reply]);
+        own.push(junk[0].0);
+    }
+    assert_eq!(own[0], own[1]);
+
+    let change = LabelChange {
+        message_ids: vec![reply],
+        add: vec![inbox],
+        remove: vec![junk],
+    };
+    let marked = devices[1].0.change_labels(mailbox, vec![change]).await;
+    assert_eq!(marked.unwrap().len(), 1);
+    for (engine, recorder) in &devices {
+        let store = engine.store().unwrap();
+        recorder
+            .wait_for(|| settled(&store) && listed(&store, inbox) == [(thread, vec![first, reply])])
+            .await;
+        assert_eq!(listed(&store, junk), []);
+        assert_eq!(store.thread(mailbox, own[0]).unwrap(), []);
+        engine.stop().await;
+        assert!(recorder.warnings.lock().unwrap().is_empty());
+    }
+}
+
 /// The server threads the reply with the archived Message and files it in Inbox.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_reply_to_an_archived_thread_shows_it_in_inbox_and_archive(db: PgPool) {

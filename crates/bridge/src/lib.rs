@@ -221,6 +221,26 @@ impl Engine {
         Ok(self.store()?.thread_labels(mailbox_id, thread_id)?)
     }
 
+    /// The newest of the Thread's Messages that put it in the View, or `None` when the View doesn't
+    /// hold it.
+    pub fn listed_message(
+        &self,
+        view: MailView,
+        thread_id: Uuid,
+    ) -> Result<Option<Uuid>, EngineError> {
+        Ok(self.store()?.listed_message(view.into(), thread_id)?)
+    }
+
+    /// The Thread the Message is in now, which marking it as Junk changes, or `None` if the store
+    /// doesn't hold it.
+    pub fn thread_of(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<Option<Uuid>, EngineError> {
+        Ok(self.store()?.thread_of(mailbox_id, message_id)?)
+    }
+
     /// How many Threads the View holds.
     pub fn row_count(&self, view: MailView) -> Result<u32, EngineError> {
         Ok(self.store()?.row_count(view.into())?)

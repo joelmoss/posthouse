@@ -1701,3 +1701,121 @@ async fn an_archive_then_a_delete_are_undone_in_order() {
         assert_eq!(m.labels(), [m.before(), m.before()]);
     }
 }
+
+// Junk
+
+impl Mixed {
+    fn junk(&self) -> Uuid {
+        self.device
+            .server
+            .label(self.device.mailbox, LabelRole::Junk)
+    }
+
+    /// As the app does, for a Message in the Inbox and Work.
+    async fn mark_junk(&self, message: &Message) -> Vec<LabelChange> {
+        let mut remove = message.labels.clone();
+        remove.push(self.archive);
+        self.change(vec![LabelChange {
+            message_ids: vec![message.id],
+            add: vec![self.junk()],
+            remove,
+        }])
+        .await
+    }
+
+    fn view(&self, label_id: Uuid) -> View {
+        View {
+            mailbox_id: self.device.mailbox,
+            label_id,
+        }
+    }
+
+    /// The Thread's Messages, by ID.
+    fn in_thread(&self, thread: Uuid) -> Vec<Uuid> {
+        let thread = self.device.store().thread(self.device.mailbox, thread);
+        thread.unwrap().into_iter().map(|m| m.id).collect()
+    }
+
+    fn thread_of(&self, message: &Message) -> Uuid {
+        let store = self.device.store();
+        let thread = store.thread_of(self.device.mailbox, message.id);
+        thread.unwrap().unwrap()
+    }
+}
+
+/// Only the server threads, so until then it is one Thread in both Views.
+#[tokio::test(start_paused = true)]
+async fn junk_marked_offline_changes_its_labels_at_once_and_its_thread_once_online() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let (spam, thread) = (&m.messages[1], d.message.thread_id);
+    let everything = m.in_thread(thread);
+    let before = m.counts();
+    m.go_offline().await;
+
+    let marked = m.mark_junk(spam).await;
+
+    let mut labels = m.before();
+    labels[1] = vec![m.junk()];
+    assert_eq!(m.labels(), [labels.clone(), m.before()]);
+    assert_eq!(
+        m.counts(),
+        counted(&[("Archive", 5), ("Inbox", 5), ("Junk", 5), ("Sent", 5)])
+    );
+    assert_eq!(m.thread_of(spam), thread);
+    let listed = |label| d.store().listed_message(m.view(label), thread).unwrap();
+    assert_eq!(listed(m.junk()), Some(spam.id));
+    assert_eq!(listed(m.inbox), Some(m.messages[3].id));
+    assert_eq!(listed(m.trash()), None);
+
+    m.go_online().await;
+    let own = m.thread_of(spam);
+    assert_ne!(own, thread);
+    assert_eq!(m.in_thread(own), [spam.id]);
+    let rest = everything.iter().copied().filter(|id| *id != spam.id);
+    assert_eq!(m.in_thread(thread), rest.collect::<Vec<_>>());
+    assert_eq!(
+        m.counts(),
+        counted(&[("Archive", 4), ("Inbox", 4), ("Junk", 1), ("Sent", 4)])
+    );
+
+    m.go_offline().await;
+    m.undo(marked).await;
+    // Its own Thread is in the Views it was in.
+    assert_eq!(m.thread_of(spam), own);
+    assert_eq!(d.store().thread(d.mailbox, own).unwrap()[0].labels.len(), 2);
+    assert_eq!(m.row_in(m.junk()), None);
+    m.go_online().await;
+    assert_eq!(m.in_thread(thread), everything);
+    assert_eq!(m.labels(), [m.before(), m.before()]);
+    assert_eq!(m.counts(), before);
+    assert!(m.in_thread(own).is_empty());
+}
+
+/// It happens on another Device, and this one hears of it.
+#[tokio::test(start_paused = true)]
+async fn a_thread_whose_last_message_leaves_it_is_gone_from_every_view() {
+    let d = Device::new().await;
+    let [inbox, junk] = [LabelRole::Inbox, LabelRole::Junk].map(|role| View {
+        mailbox_id: d.mailbox,
+        label_id: d.server.label(d.mailbox, role),
+    });
+    let (left, own) = (d.message.thread_id, Uuid::now_v7());
+    let told = |heard: &Heard| matches!(heard, Heard::Views(views) if views.contains(&inbox) && views.contains(&junk));
+    let before = d.recorder.count(told);
+
+    d.server.change(d.mailbox, d.message.id, |message| {
+        message.thread_id = own;
+        message.labels = vec![junk.label_id];
+    });
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+
+    let store = d.store();
+    assert_eq!(store.thread(d.mailbox, left).unwrap(), []);
+    assert!(store.thread_labels(d.mailbox, left).unwrap().is_empty());
+    assert_eq!(store.row_count(inbox).unwrap(), 0);
+    let rows = store.rows(junk, 0, 10).unwrap();
+    assert_eq!(rows.iter().map(|r| r.thread_id).collect::<Vec<_>>(), [own]);
+    assert_eq!(d.recorder.count(told), before + 1);
+    assert_eq!(store.thread_of(d.mailbox, Uuid::now_v7()).unwrap(), None);
+}

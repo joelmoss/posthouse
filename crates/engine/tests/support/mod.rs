@@ -109,6 +109,8 @@ pub struct FakeMailbox {
     pub oldest: i64,
     /// The Actions applied or rejected, in order, with their results.
     pub acted: Vec<(Action, ActionResult)>,
+    /// The Thread each Message in Junk left for its own, which it goes back to.
+    pub left: BTreeMap<Uuid, Uuid>,
 }
 
 impl FakeMailbox {
@@ -255,7 +257,7 @@ impl FakeServer {
         self.state().history
     }
 
-    /// A new Mailbox with an Inbox, an Archive and a Sent label.
+    /// A new Mailbox with every System label but Drafts.
     pub fn add_mailbox(&self) -> Uuid {
         let id = Uuid::now_v7();
         let mut mailbox = FakeMailbox {
@@ -270,11 +272,13 @@ impl FakeServer {
             deleted: Vec::new(),
             oldest: 0,
             acted: Vec::new(),
+            left: BTreeMap::new(),
         };
         for (name, role) in [
             ("Inbox", LabelRole::Inbox),
             ("Archive", LabelRole::Archive),
             ("Sent", LabelRole::Sent),
+            ("Junk", LabelRole::Junk),
             ("Trash", LabelRole::Trash),
         ] {
             mailbox.labels.push(Label {
@@ -1087,6 +1091,9 @@ fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> Acti
     }
     let version = mailbox.bump();
     let known: Vec<Uuid> = mailbox.labels.iter().map(|label| label.id).collect();
+    let mut labels = mailbox.labels.iter();
+    let junk = labels.find(|label| label.role == Some(LabelRole::Junk));
+    let junk = junk.map(|label| label.id);
     for message in &mut mailbox.messages {
         if message_ids.contains(&message.id) {
             match &action.change {
@@ -1097,7 +1104,21 @@ fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> Acti
                     // One that is gone is passed over. When that is all it adds, so is the rest.
                     let held: Vec<_> = add.iter().copied().filter(|l| known.contains(l)).collect();
                     if add.is_empty() || !held.is_empty() {
+                        let in_junk = |m: &Message| junk.is_some_and(|j| m.labels.contains(&j));
+                        let was = in_junk(message);
                         change(&mut message.labels, &held, remove);
+                        // Which Thread it joins is for the server's own tests.
+                        match (was, in_junk(message)) {
+                            (false, true) => {
+                                mailbox.left.insert(message.id, message.thread_id);
+                                message.thread_id = Uuid::now_v7();
+                            }
+                            (true, false) => {
+                                let left = mailbox.left.remove(&message.id);
+                                message.thread_id = left.unwrap_or_else(Uuid::now_v7);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
