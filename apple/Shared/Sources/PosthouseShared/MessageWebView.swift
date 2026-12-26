@@ -29,7 +29,7 @@ public final class MessageWebView: WKWebView {
     /// `openURL` opens a clicked web link, in the default browser, and
     /// `report` hears parts the engine failed to serve.
     public init(
-        messageID: Uuid, engine: Engine,
+        mailboxID: Uuid, messageID: Uuid, engine: Engine,
         report: @escaping @Sendable (LogLevel, String) -> Void = { _, _ in },
         openURL: @escaping @MainActor (URL) -> Void
     ) {
@@ -38,7 +38,8 @@ public final class MessageWebView: WKWebView {
         // No cookies, storage or cache outlive the app.
         config.websiteDataStore = Self.dataStore
         config.setURLSchemeHandler(
-            PartSchemeHandler(messageID: messageID, engine: engine, report: report),
+            PartSchemeHandler(
+                mailboxID: mailboxID, messageID: messageID, engine: engine, report: report),
             forURLScheme: PartURL.scheme)
         config.userContentController.addUserScript(
             WKUserScript(
@@ -227,6 +228,7 @@ private final class Navigator: NSObject, WKNavigationDelegate, WKUIDelegate {
 /// Message's.
 @MainActor
 final class PartSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let mailboxID: Uuid
     private let messageID: Uuid
     private weak var engine: Engine?
     private let report: @Sendable (LogLevel, String) -> Void
@@ -234,9 +236,10 @@ final class PartSchemeHandler: NSObject, WKURLSchemeHandler {
     private var serving: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     init(
-        messageID: Uuid, engine: Engine,
+        mailboxID: Uuid, messageID: Uuid, engine: Engine,
         report: @escaping @Sendable (LogLevel, String) -> Void = { _, _ in }
     ) {
+        self.mailboxID = mailboxID
         self.messageID = messageID
         self.engine = engine
         self.report = report
@@ -258,10 +261,11 @@ final class PartSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         let key = ObjectIdentifier(task)
-        serving[key] = Task { [weak self] in
+        serving[key] = Task { [weak self, mailboxID] in
             var found: Part?
             do {
-                found = try await engine.part(messageId: part.messageID, part: part.part)
+                found = try await engine.part(
+                    mailboxId: mailboxID, messageId: part.messageID, part: part.part)
             } catch EngineError.NotFound, EngineError.SignedOut {
                 // A part the Message lacks, or a window closing.
             } catch {

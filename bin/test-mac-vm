@@ -103,6 +103,7 @@ tests=(
   LabelPictureTests/theSidebarLooksRightWithNestedLabels
   LabelPictureTests/thePickerLooksRight
   LabelPictureTests/theNameFieldLooksRight
+  ComposerPictureTests/aComposerLooksRight
 )
 only=()
 if [ -n "$record" ]; then

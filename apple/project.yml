@@ -78,6 +78,10 @@ targets:
       - Mac/CancelKeys.swift
       - Mac/LabelAlerts.swift
       - Mac/LabelPicker.swift
+      - Mac/ComposerFields.swift
+      - Mac/ComposerViewController.swift
+      - Mac/ComposerWindowController.swift
+      - Mac/Composers.swift
     dependencies:
       - package: PosthouseShared
         products: [PosthouseShared, PosthouseTestSupport]

@@ -150,6 +150,7 @@ private func aRow() -> Row {
         DroppedAction(
             position: 1, add: [.starred], remove: [], addLabels: [], removeLabels: [],
             labelChange: nil, messageCount: 1, subject: "Lunch",
+            savesDraft: false,
             reason: .rejected(title: "Too many messages to change at once"))
     ]
     events.yield(.actionsDropped)

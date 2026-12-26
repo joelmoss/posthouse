@@ -64,7 +64,9 @@ extension DroppedAction {
             case .mailboxGone: "You can’t open its mailbox any more."
             case .tooOld: "It waited over 90 days to reach the server."
             }
-        return "Posthouse couldn’t \(what). \(why)"
+        // Of a Mailbox that has gone, there is nothing to open it from.
+        let kept = savesDraft && reason != .mailboxGone ? " Its text is still on this Mac." : ""
+        return "Posthouse couldn’t \(what). \(why)\(kept)"
     }
 
     private var what: String {
@@ -82,6 +84,7 @@ extension DroppedAction {
             case (_, let subject?): subject.isEmpty ? "“No Subject”" : "“\(subject)”"
             default: "a message"
             }
+        if savesDraft { return "save the draft \(mail)" }
         let (added, removed) = (addLabels.map(\.role), removeLabels.map(\.role))
         if added.contains(.trash) { return "delete \(mail)" }
         if removed.contains(.trash) { return "move \(mail) out of Trash" }

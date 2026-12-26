@@ -378,6 +378,77 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         lock.withLock { dropped.removeAll { $0.position <= position } }
     }
 
+    /// The Threads and bodies of `moreMailboxes`, by Mailbox and Thread or Message.
+    public var moreThreads: [[Uuid]: [Message]] = [:]
+    public var moreBodies: [[Uuid]: Body] = [:]
+
+    // MARK: Drafts
+
+    /// What was done to drafts, in order, such as `write Hello` and `save`.
+    public var draftCalls: [String] { lock.withLock { _draftCalls } }
+    private var _draftCalls: [String] = []
+    /// What each draft was last written as, by what the app calls it.
+    public var drafts: [Uuid: DraftContent] { lock.withLock { _drafts } }
+    private var _drafts: [Uuid: DraftContent] = [:]
+    /// How far each has got. One written gets a Message of its own.
+    public var draftStates: [Uuid: DraftState] {
+        get { lock.withLock { _draftStates } }
+        set { lock.withLock { _draftStates = newValue } }
+    }
+    private var _draftStates: [Uuid: DraftState] = [:]
+    /// What `openDraft` gives, by Mailbox and Message ID.
+    public var openable: [[Uuid]: Result<OpenDraft, EngineError>] = [:]
+    /// What each write, and each save, fails with.
+    public var writeError: EngineError?
+    public var saveError: EngineError?
+    /// Whether a save gets to the server, or waits here.
+    public var savesReachServer = true
+    /// Runs before each write.
+    public var onWrite: @Sendable () async -> Void = {}
+
+    public override func writeDraft(
+        mailboxId: Uuid, id: Uuid, content: DraftContent
+    ) async throws {
+        await onWrite()
+        try lock.withLock {
+            if let writeError { throw writeError }
+            _draftCalls.append("write \(content.text)")
+            _drafts[id] = content
+            let message = _draftStates[id]?.messageId ?? UUID()
+            _draftStates[id] = DraftState(messageId: message, onServer: false, inTrash: false)
+        }
+    }
+
+    public override func saveDraft(mailboxId: Uuid, id: Uuid) async throws {
+        try lock.withLock {
+            _draftCalls.append("save")
+            if let saveError { throw saveError }
+            _draftStates[id]?.onServer = savesReachServer
+        }
+    }
+
+    public override func openDraft(mailboxId: Uuid, messageId: Uuid) async throws -> OpenDraft {
+        guard let draft = openable[[mailboxId, messageId]] else { throw EngineError.NotFound }
+        let opened = try draft.get()
+        lock.withLock {
+            _draftStates[opened.id] = DraftState(
+                messageId: messageId, onServer: true, inTrash: false)
+        }
+        return opened
+    }
+
+    public override func draftOf(mailboxId: Uuid, messageId: Uuid) throws -> Uuid? {
+        let opened = try? openable[[mailboxId, messageId]]?.get().id
+        return lock.withLock {
+            opened.flatMap { _draftStates[$0] == nil ? nil : $0 }
+                ?? _draftStates.first { $0.value.messageId == messageId && opened == nil }?.key
+        }
+    }
+
+    public override func draftState(mailboxId: Uuid, id: Uuid) throws -> DraftState? {
+        lock.withLock { _draftStates[id] }
+    }
+
     // MARK: Reading
 
     /// Each Thread's Messages, oldest first, by Thread ID.
@@ -390,27 +461,33 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var bodies: [Uuid: Body] = [:]
     /// The bodies asked for, in order, with whether remote content was
     /// allowed.
-    public var bodyRequests: [(messageID: Uuid, allowRemote: Bool)] {
+    public var bodyRequests: [(mailboxID: Uuid, messageID: Uuid, allowRemote: Bool)] {
         lock.withLock { _bodyRequests }
     }
-    private var _bodyRequests: [(messageID: Uuid, allowRemote: Bool)] = []
+    private var _bodyRequests: [(mailboxID: Uuid, messageID: Uuid, allowRemote: Bool)] = []
     /// `body` runs off the main actor, so two can run at once.
     private let lock = NSLock()
     /// The parts `part` serves, by Message ID and part number.
     public var parts: [Uuid: [String: Part]] = [:]
 
     public override func thread(mailboxId: Uuid, threadId: Uuid) throws -> [Message] {
-        mailboxId == mailbox.id ? threadMessages[threadId] ?? [] : []
+        mailboxId == mailbox.id
+            ? threadMessages[threadId] ?? [] : moreThreads[[mailboxId, threadId]] ?? []
     }
 
-    public override func body(messageId: Uuid, allowRemote: Bool) async throws -> Body {
-        lock.withLock { _bodyRequests.append((messageId, allowRemote)) }
-        guard let body = bodies[messageId] else { throw EngineError.Offline }
+    public override func body(
+        mailboxId: Uuid, messageId: Uuid, allowRemote: Bool
+    ) async throws -> Body {
+        lock.withLock { _bodyRequests.append((mailboxId, messageId, allowRemote)) }
+        let found = mailboxId == mailbox.id ? bodies[messageId] : moreBodies[[mailboxId, messageId]]
+        guard let body = found else { throw EngineError.Offline }
         return body
     }
 
-    public override func part(messageId: Uuid, part: String) async throws -> Part {
-        guard let found = parts[messageId]?[part] else { throw EngineError.NotFound }
+    public override func part(
+        mailboxId: Uuid, messageId: Uuid, part: String
+    ) async throws -> Part {
+        guard mailboxId == mailbox.id, let found = parts[messageId]?[part] else { throw EngineError.NotFound }
         return found
     }
 }
@@ -464,6 +541,42 @@ public final class ReadingTime: @unchecked Sendable {
 }
 
 /// A Label, one that a person made unless it is given a role.
+/// A pause that lasts until the test ends it.
+public final class ManualPause: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [UUID: CheckedContinuation<Void, any Error>] = [:]
+
+    public init() {}
+
+    /// How many are waiting now.
+    public var count: Int { lock.withLock { waiting.count } }
+
+    public func wait() async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.withLock { waiting[id] = continuation }
+                if Task.isCancelled { end(id) }
+            }
+        } onCancel: {
+            end(id)
+        }
+    }
+
+    private func end(_ id: UUID) {
+        lock.withLock { waiting.removeValue(forKey: id) }?.resume(throwing: CancellationError())
+    }
+
+    /// Ends every wait.
+    public func end() {
+        let all = lock.withLock {
+            defer { waiting = [:] }
+            return waiting.values
+        }
+        for continuation in all { continuation.resume() }
+    }
+}
+
 public func aLabel(_ name: String, _ role: LabelRole? = nil) -> MailLabel {
     MailLabel(id: UUID(), version: 1, name: name, role: role)
 }
@@ -474,11 +587,12 @@ public func aMessage(
     receivedAt: Date = .now,
     from: Person = Person(name: "Ada Lovelace", address: "ada@example.org"),
     subject: String = "Hello",
+    raw: String = "one",
     labels: [Uuid] = [],
     flags: [Flag] = []
 ) -> Message {
     Message(
-        id: UUID(), threadId: threadID, version: 1, size: 100, receivedAt: receivedAt,
+        id: UUID(), threadId: threadID, version: 1, raw: raw, size: 100, receivedAt: receivedAt,
         date: receivedAt, from: [from], to: [Person(name: nil, address: "joel@example.com")],
         cc: [], replyTo: [], subject: subject, messageId: nil, snippet: "Hi there",
         attachments: [], labels: labels, flags: flags)

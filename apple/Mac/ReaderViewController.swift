@@ -18,7 +18,7 @@ final class ReaderViewController: NSViewController {
     private let openURL: @MainActor (URL) -> Void
     /// The Thread the views show, and the side of Trash it was opened from, so another opens at its
     /// top.
-    private var shownThread: (id: Uuid, fromTrash: Bool)?
+    private var shownThread: (mailbox: Uuid, id: Uuid, fromTrash: Bool)?
     private var noting: Task<Void, Never>?
     /// Called when the Thread shown, or its Messages, may have changed.
     var onChange: () -> Void = {}
@@ -32,6 +32,8 @@ final class ReaderViewController: NSViewController {
     var movable: () -> MailActions.Movable = { .init() }
     /// Moves one of the Messages.
     var onMove: (MailMove, Uuid) -> Void = { _, _ in }
+    /// Opens a draft to be written.
+    var onEditDraft: (Uuid) -> Void = { _ in }
     /// Called when the Thread's last Message goes while the reader has the keyboard, which it can't
     /// keep.
     var onEmptied: () -> Void = {}
@@ -167,8 +169,13 @@ final class ReaderViewController: NSViewController {
         let readerHadKeyboard = responder(isIn: view)
         let hadKeyboard = responder(isIn: stack)
         let lineHadKeyboard = responder(isIn: othersLine)
-        let thread = reader.shown.map { (id: $0.threadID, fromTrash: reader.openedFromTrash) }
-        let newThread = thread?.id != shownThread?.id || thread?.fromTrash != shownThread?.fromTrash
+        let thread = reader.shown.map {
+            (mailbox: $0.mailboxID, id: $0.threadID, fromTrash: reader.openedFromTrash)
+        }
+        let newMailbox = thread?.mailbox != shownThread?.mailbox
+        let newThread =
+            newMailbox || thread?.id != shownThread?.id
+            || thread?.fromTrash != shownThread?.fromTrash
         let still = thread?.fromTrash == shownThread?.fromTrash ? messageInView() : nil
         shownThread = thread
         nothingOpen.isHidden = !reader.messages.isEmpty
@@ -176,6 +183,11 @@ final class ReaderViewController: NSViewController {
         subject.stringValue = reader.subject ?? ""
         othersLine.show(reader.othersText, open: reader.showsOthers)
 
+        // Another Mailbox can have a draft with the same ID, and a view reads from its own.
+        if newMailbox {
+            for view in messageViews { view.removeFromSuperview() }
+            messageViews = []
+        }
         let before = Dictionary(uniqueKeysWithValues: messageViews.map { ($0.messageID, $0) })
         messageViews = reader.messages.map { message in
             let view =
@@ -186,6 +198,7 @@ final class ReaderViewController: NSViewController {
                         self?.makeWebView(for: message.id)
                     })
             view.onMove = { [weak self] in self?.onMove($0, message.id) }
+            view.onEdit = { [weak self] in self?.onEditDraft(message.id) }
             view.headerText = { [headerText, address = reader.primaryAddress] in
                 headerText($0, address)
             }
@@ -286,7 +299,8 @@ final class ReaderViewController: NSViewController {
     }
 
     private func makeWebView(for messageID: Uuid) -> MessageWebView? {
-        session.makeMessageWebView(for: messageID, openURL: openURL)
+        guard let mailboxID = reader.shown?.mailboxID else { return nil }
+        return session.makeMessageWebView(for: messageID, in: mailboxID, openURL: openURL)
     }
 
     /// Where Tab goes after the reader and its buttons, such as the
@@ -408,7 +422,10 @@ final class MessageView: NSView {
     let moveButton = MoveButton()
     /// Marks the Message as Junk, or as not Junk, while it is open and out of Trash.
     let junkButton = MoveButton()
+    /// Opens a draft to be written.
+    let editButton = NSButton(title: "Edit Draft", target: nil, action: nil)
     var onMove: (MailMove) -> Void = { _ in }
+    var onEdit: () -> Void = {}
 
     private var message: Message
     private weak var reader: Reader?
@@ -462,6 +479,25 @@ final class MessageView: NSView {
             ])
         }
 
+        // In place of the button for Junk, which a draft hasn't.
+        editButton.bezelStyle = .accessoryBarAction
+        editButton.controlSize = .small
+        editButton.image = NSImage(
+            systemSymbolName: "square.and.pencil", accessibilityDescription: nil)
+        editButton.imagePosition = .imageOnly
+        editButton.showsBorderOnlyWhileMouseInside = true
+        editButton.contentTintColor = .secondaryLabelColor
+        editButton.toolTip = "Edit Draft"
+        editButton.setAccessibilityLabel("Edit Draft")
+        editButton.target = self
+        editButton.action = #selector(edit)
+        editButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(editButton)
+        NSLayoutConstraint.activate([
+            editButton.centerXAnchor.constraint(equalTo: junkButton.centerXAnchor),
+            editButton.centerYAnchor.constraint(equalTo: junkButton.centerYAnchor),
+        ])
+
         header.onClick = { [weak self] in
             guard let self else { return }
             self.reader?.toggle(self.messageID)
@@ -481,6 +517,8 @@ final class MessageView: NSView {
         fatalError("not from a nib")
     }
 
+    @objc private func edit() { onEdit() }
+
     /// Whether at least a line of the body is in view, in a window that may not be.
     var bodyIsInView: Bool {
         guard let webView, !webView.isHidden else { return false }
@@ -490,14 +528,18 @@ final class MessageView: NSView {
     }
 
     /// The buttons Tab can reach, in order.
-    var keyViews: [NSView] { [header, junkButton, moveButton, remoteBar.button, bodyState.retry] }
+    var keyViews: [NSView] {
+        [header, junkButton, editButton, moveButton, remoteBar.button, bodyState.retry]
+    }
 
     /// Shows what the buttons do.
     private func showMoves(_ reader: Reader) {
         let (open, inTrash) = (reader.isOpen(messageID), reader.isInTrash(message))
         moveButton.isHidden = !open
         moveButton.offer(.trash(of: inTrash))
-        junkButton.isHidden = !open || inTrash || !reader.hasJunk
+        let isDraft = reader.isDraft(message)
+        editButton.isHidden = !open || !isDraft
+        junkButton.isHidden = !open || inTrash || isDraft || !reader.hasJunk
         junkButton.offer(.junk(of: reader.isInJunk(message)))
     }
 

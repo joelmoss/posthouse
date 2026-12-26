@@ -70,12 +70,23 @@ enum MainMenu {
 
     private static func fileMenu() -> NSMenu {
         let menu = NSMenu(title: "File")
+        // In any window, or with none, when the app delegate takes them.
+        menu.addItem(
+            withTitle: "New Message", action: #selector(AppDelegate.newMessage(_:)),
+            keyEquivalent: "n")
+        menu.addItem(
+            withTitle: "Edit Draft", action: #selector(MainWindowController.openDraft(_:)),
+            keyEquivalent: "o")
+        menu.addItem(.separator())
         menu.addItem(
             withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        menu.addItem(
+            withTitle: "Save", action: #selector(ComposerWindowController.saveDraft(_:)),
+            keyEquivalent: "s")
         return menu
     }
 
-    /// The sign-in fields need cut, copy, paste and undo.
+    /// The sign-in fields need cut, copy, paste and undo, and a draft the rest.
     private static func editMenu() -> NSMenu {
         let menu = NSMenu(title: "Edit")
         menu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -86,6 +97,49 @@ enum MainMenu {
         menu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         menu.addItem(
             withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        menu.addItem(.separator())
+        menu.addItem(submenu(findMenu()))
+        menu.addItem(submenu(spellingMenu()))
+        return menu
+    }
+
+    private static func findMenu() -> NSMenu {
+        let menu = NSMenu(title: "Find")
+        for (title, key, action) in [
+            ("Find…", "f", NSTextFinder.Action.showFindInterface),
+            ("Find Next", "g", .nextMatch), ("Find Previous", "G", .previousMatch),
+        ] {
+            menu.addItem(
+                withTitle: title, action: #selector(NSResponder.performTextFinderAction(_:)),
+                keyEquivalent: key
+            ).tag = action.rawValue
+        }
+        return menu
+    }
+
+    /// As in every Mac app that edits text.
+    private static func spellingMenu() -> NSMenu {
+        let menu = NSMenu(title: "Spelling and Grammar")
+        menu.addItem(
+            withTitle: "Show Spelling and Grammar",
+            action: #selector(NSText.showGuessPanel(_:)), keyEquivalent: ":")
+        menu.addItem(
+            withTitle: "Check Document Now", action: #selector(NSText.checkSpelling(_:)),
+            keyEquivalent: ";")
+        menu.addItem(.separator())
+        for (title, action) in [
+            (
+                "Check Spelling While Typing",
+                #selector(NSTextView.toggleContinuousSpellChecking(_:))
+            ),
+            ("Check Grammar With Spelling", #selector(NSTextView.toggleGrammarChecking(_:))),
+            (
+                "Correct Spelling Automatically",
+                #selector(NSTextView.toggleAutomaticSpellingCorrection(_:))
+            ),
+        ] {
+            menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+        }
         return menu
     }
 
@@ -175,6 +229,10 @@ enum MainMenu {
             keyEquivalent: "m")
         menu.addItem(
             withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        // The way back to it, once it is closed and a draft's window isn't.
+        menu.addItem(
+            withTitle: "Mail", action: #selector(AppDelegate.showMail(_:)), keyEquivalent: "0")
         menu.addItem(.separator())
         menu.addItem(
             withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)),

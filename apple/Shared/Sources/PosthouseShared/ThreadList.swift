@@ -73,6 +73,9 @@ public final class ThreadList {
         return row
     }
 
+    /// The draft that the selected Thread is in Drafts for, or nil in any other View.
+    public var selectedDraftID: Uuid? { labelRole == .drafts ? selectedMessageID : nil }
+
     /// Selects the Thread at `index`, or nothing.
     public func select(index: Int?) {
         let selected = index.flatMap { self.row(at: $0) }
@@ -147,7 +150,8 @@ public final class ThreadList {
 
     /// What the list says when the View is empty, such as "No Mail in Junk".
     public var emptyText: String {
-        labelName.map { "No Mail in \($0)" } ?? "No Mail"
+        if labelRole == .drafts { return "No Drafts" }
+        return labelName.map { "No Mail in \($0)" } ?? "No Mail"
     }
 
     /// Shows a View picked in the sidebar.

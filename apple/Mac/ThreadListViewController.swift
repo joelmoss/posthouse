@@ -25,6 +25,9 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     private var shownView: MailView?
     /// Opens a Thread in the reader: a click, Return or Space on its row.
     var onOpen: ((_ view: MailView, _ threadID: Uuid, _ role: LabelRole?) -> Void)?
+    /// Opens the draft of the selected Thread to be written, in the Drafts View: a double-click or
+    /// Return on its row.
+    var onEditDraft: ((_ messageID: Uuid, _ mailboxID: Uuid) -> Void)?
     /// Called when the selected Thread, or what it shows, may have changed.
     var onChange: () -> Void = {}
     /// Says which changes were given up, below the list.
@@ -62,7 +65,11 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
         tableView.delegate = self
         tableView.target = self
         tableView.action = #selector(clicked)
+        tableView.doubleAction = #selector(doubleClicked)
         tableView.onOpen = { [weak self] in self?.openSelected() }
+        tableView.onReturn = { [weak self] in
+            if self?.editSelectedDraft() != true { self?.openSelected() }
+        }
 
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = true
@@ -212,7 +219,11 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
             tableView.makeView(withIdentifier: ThreadRowView.identifier, owner: self)
             as? ThreadRowView ?? ThreadRowView()
         cell.show(
-            list.row(at: row).map { ThreadRowText($0, primaryAddress: list.primaryAddress) })
+            list.row(at: row).map {
+                ThreadRowText(
+                    $0, primaryAddress: list.primaryAddress,
+                    isInDrafts: list.labelRole == .drafts)
+            })
         return cell
     }
 
@@ -223,6 +234,22 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
             return
         }
         openSelected()
+    }
+
+    /// The first click has opened it in the reader, which a draft's window then covers.
+    @objc private func doubleClicked() {
+        guard tableView.clickedRow >= 0, tableView.clickedRow == tableView.selectedRow else {
+            return
+        }
+        editSelectedDraft()
+    }
+
+    /// Opens the selected Thread's draft to be written, and returns whether it has one.
+    @discardableResult
+    func editSelectedDraft() -> Bool {
+        guard let view = list.view, let draft = list.selectedDraftID else { return false }
+        onEditDraft?(draft, view.mailboxId)
+        return true
     }
 
     /// Opens the selected Thread in the reader.
@@ -260,7 +287,7 @@ struct ScrollAnchor {
 }
 
 /// The table, with `j` and `k` moving down and up as the arrow keys do, Return or Space opening the
-/// selected Thread, `e` archiving it, `#` deleting it, `!` marking its Message as Junk, `l`
+/// selected Thread, or Return a draft to be written, `e` archiving it, `#` deleting it, `!` marking its Message as Junk, `l`
 /// choosing a Label for it, and `u` and `s` marking it.
 @MainActor
 final class ThreadTableView: NSTableView, ChangesMail {
@@ -270,6 +297,7 @@ final class ThreadTableView: NSTableView, ChangesMail {
     var onJunk: () -> Void = {}
     var onLabel: () -> Void = {}
     var onOpen: () -> Void = {}
+    var onReturn: () -> Void = {}
 
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -279,7 +307,8 @@ final class ThreadTableView: NSTableView, ChangesMail {
         switch (event.charactersIgnoringModifiers?.lowercased(), modifiers.isEmpty) {
         case ("j", true): move(by: 1)
         case ("k", true): move(by: -1)
-        case ("\r", true), ("\u{3}", true), (" ", true): onOpen()
+        case ("\r", true), ("\u{3}", true): onReturn()
+        case (" ", true): onOpen()
         case _ where tookMailKey(event): break
         default: super.keyDown(with: event)
         }

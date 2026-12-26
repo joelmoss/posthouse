@@ -15,6 +15,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Sign-in, or why there is no mail to show.
     private var smallWindow: SmallWindowController?
     private var mainWindow: MainWindowController?
+    private let composers: Composers
+    /// The person would rather quit than keep the text of a draft that can't be saved.
+    private var agreedToLoseDrafts = false
     private var shownState: Session.State?
 
     /// Where everything the app and the engine report goes on this Mac.
@@ -49,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 accessGroup: Posthouse.keychainAccessGroup, serverURL: Self.serverURL),
             report: { level, message in Self.report(level, message) }
         )
+        composers = Composers(session: session)
         super.init()
     }
 
@@ -76,16 +80,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         true
     }
 
-    /// Stops the engine's loop and live connection before quitting, so no
-    /// request is cut off halfway, then waits until every change is kept.
+    /// Keeps what has been typed into the drafts open, stops the engine's loop and live connection
+    /// before quitting, so no request is cut off halfway, then waits until every change is kept.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let engine = session.engine else { return .terminateNow }
+        guard session.engine != nil || !composers.windows.isEmpty else { return .terminateNow }
         Task {
-            await engine.stop()
+            if await !composers.finish(), !agreedToLoseDrafts {
+                // A question can't be asked while the app is quitting, so it quits after.
+                sender.reply(toApplicationShouldTerminate: false)
+                agreedToLoseDrafts = await composers.mayLoseText()
+                if agreedToLoseDrafts { sender.terminate(nil) }
+                return
+            }
+            await session.engine?.stop()
             await session.actions.finish()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    /// A click in the Dock brings the mail back when only a draft's window is open.
+    func applicationShouldHandleReopen(
+        _ sender: NSApplication, hasVisibleWindows: Bool
+    ) -> Bool {
+        if mainWindow?.window?.isVisible == false { showMail(nil) }
+        return true
     }
 
     // MARK: - Windows
@@ -106,7 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // last one quits the app.
         switch state {
         case .signedIn:
-            let main = MainWindowController(session: session)
+            let main = MainWindowController(session: session, composers: composers)
             mainWindow = main
             main.showWindow(nil)
             smallWindow?.close()
@@ -138,6 +157,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         mainWindow = nil
     }
 
+    @objc func showMail(_ sender: Any?) {
+        mainWindow?.showWindow(nil)
+    }
+
+    /// With no window open that says which Mailbox.
+    @objc func newMessage(_ sender: Any?) {
+        composers.newMessage(in: nil)
+    }
+
     // MARK: - Syncing
 
     @objc func syncNow(_ sender: Any?) {
@@ -154,6 +182,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         var asking = true
         while asking {
             guard let window = mainWindow?.window, session.canSignOut else { return }
+            // What has been typed and not kept yet counts too.
+            _ = await composers.finish()
             await session.actions.finish()
             let unsent = session.unsentActions
             let answer = await SignOutAlert.make(unsent: unsent).beginSheetModal(for: window)
@@ -189,6 +219,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if menuItem.action == #selector(signOut(_:)) {
             return session.canSignOut
         }
+        if menuItem.action == #selector(newMessage(_:)) { return composers.canCompose(in: nil) }
+        if menuItem.action == #selector(showMail(_:)) { return mainWindow != nil }
         if menuItem.action == #selector(syncNow(_:)) {
             return session.engine != nil && !session.isSigningOut
         }

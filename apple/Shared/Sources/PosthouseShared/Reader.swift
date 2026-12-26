@@ -84,6 +84,8 @@ public final class Reader {
     private var trash: Uuid?
     /// Its Junk.
     private var junk: Uuid?
+    /// Its Drafts.
+    private var drafts: Uuid?
     /// Whether it was opened from the Trash View. `inTrash` can change while the Thread is read.
     public var openedFromTrash: Bool { openedRole == .trash }
     /// The View it was opened from, and what that View's Label is, if it is a System label.
@@ -138,6 +140,12 @@ public final class Reader {
         message.isIn(junk)
     }
 
+    /// Whether the Message is a draft, which its writer can go on with. One in Trash must come out
+    /// first.
+    public func isDraft(_ message: Message) -> Bool {
+        message.isIn(drafts) && !isInTrash(message)
+    }
+
     /// Whether the Mailbox has a Junk to mark mail as.
     public var hasJunk: Bool { junk != nil }
 
@@ -177,7 +185,7 @@ public final class Reader {
         (openedView, openedRole) = (view, role)
         primaryAddress = readPrimaryAddress(of: mailboxID)
         if let read = read(mailboxID: mailboxID, threadID: threadID) {
-            (thread, trash, junk) = read
+            (thread, trash, junk, drafts) = read
         }
         arrange()
         openNewestIfNoneIs()
@@ -223,7 +231,7 @@ public final class Reader {
         primaryAddress = nil
         (openedView, openedRole) = (nil, nil)
         thread = []
-        (trash, junk) = (nil, nil)
+        (trash, junk, drafts) = (nil, nil, nil)
         showsOthers = false
         arrange()
         open = []
@@ -277,7 +285,7 @@ public final class Reader {
     }
 
     private func loadBody(_ messageID: Uuid) {
-        guard let engine = session.engine else { return }
+        guard let engine = session.engine, let mailboxID = shown?.mailboxID else { return }
         nextRequest += 1
         let request = nextRequest
         requests[messageID] = request
@@ -286,7 +294,8 @@ public final class Reader {
             let state: BodyState
             do {
                 state = .loaded(
-                    try await engine.body(messageId: messageID, allowRemote: allowRemote))
+                    try await engine.body(
+                        mailboxId: mailboxID, messageId: messageID, allowRemote: allowRemote))
             } catch EngineError.Offline {
                 state = .failed(.offline)
             } catch EngineError.NotFound {
@@ -367,7 +376,7 @@ public final class Reader {
     /// Messages that went are dropped; the rest keep their state, whichever side of Trash they are.
     private func threadChanged() {
         guard let shown, let read = read(mailboxID: shown.mailboxID, threadID: shown.threadID),
-            read != (thread, trash, junk)
+            read != (thread, trash, junk, drafts)
         else { return }
         let emptied = read.thread.isEmpty ? threadNow(in: shown.mailboxID) : nil
         let next = openedView.flatMap { successor?(shown.threadID, $0) ?? nil }
@@ -403,7 +412,8 @@ public final class Reader {
         let before = Set(thread.map(\.id))
         let after = Set(read.thread.map(\.id))
         let wasInTrash = inTrash
-        (thread, trash, junk) = read
+        let raws = Dictionary(uniqueKeysWithValues: thread.map { ($0.id, $0.raw) })
+        (thread, trash, junk, drafts) = read
         arrange()
         if !before.isEmpty, inTrash != wasInTrash, inTrash == openedFromTrash, otherCount > 0 {
             // It had only mail from the other side to show. New mail joins that, rather than take
@@ -423,6 +433,14 @@ public final class Reader {
                 openMessage(message.id)
             }
         }
+        // A draft that has been saved again says something else. What it said stays until that comes.
+        for message in thread where raws[message.id].map({ $0 != message.raw }) ?? false {
+            if open.contains(message.id) {
+                loadBody(message.id)
+            } else {
+                bodies[message.id] = nil
+            }
+        }
         openNewestIfNoneIs()
         onReload?()
     }
@@ -433,15 +451,15 @@ public final class Reader {
         return mailboxes?.first { $0.id == mailboxID }?.primaryAddress
     }
 
-    private typealias Read = (thread: [Message], trash: Uuid?, junk: Uuid?)
+    private typealias Read = (thread: [Message], trash: Uuid?, junk: Uuid?, drafts: Uuid?)
 
-    /// The Thread's Messages and its Mailbox's Trash and Junk, or nil when a read failed.
+    /// The Thread's Messages and its Mailbox's Trash, Junk and Drafts, or nil when a read failed.
     private func read(mailboxID: Uuid, threadID: Uuid) -> Read? {
         guard let engine = session.engine else { return nil }
         do {
             let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
             let labels = try engine.systemLabels(of: mailboxID)
-            return (thread, labels.trash, labels.junk)
+            return (thread, labels.trash, labels.junk, labels.drafts)
         } catch EngineError.SignedOut {
             return nil
         } catch {

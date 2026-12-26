@@ -43,7 +43,8 @@ import Testing
     let png = Part(contentType: "image/png", charset: nil, bytes: Data([0x89, 0x50]))
     engine.parts[message] = ["1.2": png]
     engine.parts[other] = ["1.2": png]
-    let handler = PartSchemeHandler(messageID: message, engine: engine)
+    let handler = PartSchemeHandler(
+        mailboxID: engine.mailbox.id, messageID: message, engine: engine)
 
     let own = FakeSchemeTask("posthouse-part://\(message.uuidString)/1.2")
     let others = FakeSchemeTask("posthouse-part://\(other.uuidString)/1.2")
@@ -63,7 +64,8 @@ import Testing
     let (_, engine, _) = try aSignedInSession()
     let message = UUID()
     engine.parts[message] = ["1": Part(contentType: "image/gif", charset: nil, bytes: Data([1]))]
-    let handler = PartSchemeHandler(messageID: message, engine: engine)
+    let handler = PartSchemeHandler(
+        mailboxID: engine.mailbox.id, messageID: message, engine: engine)
     let task = FakeSchemeTask("posthouse-part://\(message.uuidString)/1")
 
     handler.serve(task)
@@ -84,7 +86,8 @@ import Testing
                 "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAEElEQVR4nGP4z8AARBDqPwA88wX7VZ0X5wAAAABJRU5ErkJggg=="
         ))
     engine.parts[message] = ["2": Part(contentType: "image/png", charset: nil, bytes: png)]
-    let view = MessageWebView(messageID: message, engine: engine, openURL: { _ in })
+    let view = MessageWebView(
+        mailboxID: engine.mailbox.id, messageID: message, engine: engine, openURL: { _ in })
     view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
     var heights: [CGFloat] = []
     view.onHeightChange = { heights.append($0) }
@@ -107,7 +110,8 @@ import Testing
 @MainActor
 @Test func theBodyNeverNavigatesAway() async throws {
     let (_, engine, _) = try aSignedInSession()
-    let view = MessageWebView(messageID: UUID(), engine: engine, openURL: { _ in })
+    let view = MessageWebView(
+        mailboxID: engine.mailbox.id, messageID: UUID(), engine: engine, openURL: { _ in })
     view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
     var measured = false
     view.onHeightChange = { _ in measured = true }
@@ -127,7 +131,8 @@ import Testing
 @Test func aClickedWebLinkGoesToTheBrowserAndMailtoDoesNothing() async throws {
     let (_, engine, _) = try aSignedInSession()
     var opened: [URL] = []
-    let view = MessageWebView(messageID: UUID(), engine: engine, openURL: { opened.append($0) })
+    let view = MessageWebView(
+        mailboxID: engine.mailbox.id, messageID: UUID(), engine: engine, openURL: { opened.append($0) })
     view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
     var measured = false
     view.onHeightChange = { _ in measured = true }

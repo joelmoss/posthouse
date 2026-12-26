@@ -268,3 +268,25 @@ private func aReaderInAWindow(newestBody: String = "<p>Hi</p>") async throws -> 
 
     try await until { controller.readerController.reader.onScreen == [messages[1].id] }
 }
+
+/// A new draft has the ID an app gave it, so two Mailboxes can have one Thread ID and Message ID.
+@MainActor
+@Test func aMessageInAnotherMailboxWithTheSameIDGetsAViewOfItsOwn() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let other = Mailbox(
+        id: UUID(), workspaceId: UUID(), primaryAddress: "sales@example.com", version: 1)
+    engine.moreMailboxes = [(other, [])]
+    let draft = aMessage()
+    engine.threadMessages[draft.threadId] = [draft]
+    engine.moreThreads[[other.id, draft.threadId]] = [draft]
+    let controller = MainWindowController(session: session)
+    defer { controller.close() }
+    let reader = controller.readerController
+    reader.reader.open(mailboxID: engine.mailbox.id, threadID: draft.threadId)
+    let first = try #require(reader.messageViews.first)
+
+    reader.reader.open(mailboxID: other.id, threadID: draft.threadId)
+
+    #expect(reader.messageViews.count == 1)
+    #expect(reader.messageViews.first !== first)
+}

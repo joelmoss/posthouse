@@ -591,3 +591,44 @@ private struct Reading {
     reader.open(mailboxID: engine.mailbox.id, threadID: reading.thread, role: .inbox)
     #expect(reader.part == .junk && reader.partMessages == reading.messages)
 }
+
+@MainActor
+@Test func aDraftSavedAgainIsReadAgain() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    var draft = aMessage(raw: "first")
+    engine.threadMessages[draft.threadId] = [draft]
+    engine.bodies[draft.id] = Body(html: "first", hasRemoteContent: false)
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: draft.threadId)
+    await waitUntil { reader.body(of: draft.id) != .loading }
+
+    draft.raw = "second"
+    engine.threadMessages[draft.threadId] = [draft]
+    engine.bodies[draft.id] = Body(html: "second", hasRemoteContent: false)
+    events.yield(.viewsChanged([engine.inbox]))
+
+    let second = Reader.BodyState.loaded(Body(html: "second", hasRemoteContent: false))
+    await waitUntil { reader.body(of: draft.id) == second }
+    #expect(engine.bodyRequests.count == 2)
+}
+
+@MainActor
+@Test func twoMailboxesCanHaveADraftWithOneIDAndEachIsReadFromItsOwn() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let other = Mailbox(
+        id: UUID(), workspaceId: UUID(), primaryAddress: "sales@example.com", version: 1)
+    engine.moreMailboxes = [(other, [])]
+    let draft = aMessage()
+    engine.threadMessages[draft.threadId] = [draft]
+    engine.moreThreads[[other.id, draft.threadId]] = [draft]
+    engine.bodies[draft.id] = Body(html: "mine", hasRemoteContent: false)
+    engine.moreBodies[[other.id, draft.id]] = Body(html: "theirs", hasRemoteContent: false)
+    let reader = Reader(session: session)
+
+    reader.open(mailboxID: engine.mailbox.id, threadID: draft.threadId)
+    await waitUntil { reader.body(of: draft.id) != .loading }
+    #expect(reader.body(of: draft.id) == .loaded(Body(html: "mine", hasRemoteContent: false)))
+    reader.open(mailboxID: other.id, threadID: draft.threadId)
+    await waitUntil { reader.body(of: draft.id) != .loading }
+    #expect(reader.body(of: draft.id) == .loaded(Body(html: "theirs", hasRemoteContent: false)))
+}

@@ -13,6 +13,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     let listController: ThreadListViewController
     let readerController: ReaderViewController
     private let session: Session
+    let composers: Composers
     /// Up now, saying that a change couldn't be kept.
     private(set) var failure: NSAlert?
     /// Shows an alert on the window until it is closed. Tests, whose windows never show, only note
@@ -40,8 +41,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     /// The event under way, which a test gives.
     var currentEvent: () -> NSEvent? = { NSApplication.shared.currentEvent }
 
-    init(session: Session) {
+    init(session: Session, composers: Composers? = nil) {
         self.session = session
+        self.composers = composers ?? Composers(session: session)
         let split = NSSplitViewController()
         split.splitView.isVertical = true
         split.splitView.dividerStyle = .thin
@@ -107,6 +109,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             pane.onJunk = { [weak self] in self?.mark(.junk) }
             pane.onLabel = { [weak self] in self?.chooseLabel(nil) }
         }
+        listController.onEditDraft = { [composers = self.composers] in
+            composers.open(draft: $0, in: $1)
+        }
+        readerController.onEditDraft = { [weak self] in
+            guard let self, let shown = self.readerController.reader.shown else { return }
+            self.composers.open(draft: $0, in: shown.mailboxID)
+        }
+        self.composers.onFailure = { [weak self] in self?.say($0, because: $1) }
+        self.composers.undoManager = { [weak window] in window?.undoManager }
         sidebarController.onNewLabel = { [weak self] in self?.askForNewLabel(in: $0, under: $1) }
         sidebarController.onRename = { [weak self] in self?.askToRename($0) }
         sidebarController.onDelete = { [weak self] in self?.askToDelete($0) }
@@ -142,6 +153,42 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("not from a nib")
+    }
+
+    // MARK: - Writing mail
+
+    @objc func newMessage(_ sender: Any?) {
+        composers.newMessage(in: listController.list.view?.mailboxId)
+    }
+
+    /// Opens the draft that the reader or the list is on, whichever has the keyboard.
+    @objc func openDraft(_ sender: Any?) {
+        guard let draft = draftToOpen else {
+            beep()
+            return
+        }
+        composers.open(draft: draft.message, in: draft.mailbox)
+    }
+
+    private var draftToOpen: (message: Uuid, mailbox: Uuid)? {
+        guard session.takesChanges else { return nil }
+        let (list, reader) = (listController.list, readerController.reader)
+        if !readerHasKeyboard, let draft = list.selectedDraftID, let view = list.view {
+            return (draft, view.mailboxId)
+        }
+        guard let mailbox = reader.shown?.mailboxID,
+            let message = readerController.messageWithKeyboard, reader.isDraft(message)
+        else { return nil }
+        return (message.id, mailbox)
+    }
+
+    /// Closes the windows of any drafts that a delete is about to take.
+    private func closeDrafts(of target: Target, messageID: Uuid?, for move: MailMove) {
+        guard move == .delete else { return }
+        let thread = try? session.engine?.thread(
+            mailboxId: target.mailboxID, threadId: target.threadID)
+        let messages = messageID.map { [$0] } ?? thread?.map(\.id) ?? []
+        composers.close(messages, in: target.mailboxID)
     }
 
     // MARK: - Moving and marking mail
@@ -254,6 +301,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         session.actions.move(
             move, mailboxID: target.mailboxID, threadID: target.threadID, part: target.part,
             undo: window?.undoManager)
+        closeDrafts(of: target, messageID: nil, for: move)
         moveOn(from: target, after: move)
         showMarks()
     }
@@ -275,6 +323,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         session.actions.move(
             move, mailboxID: target.mailboxID, threadID: target.threadID, messageID: messageID,
             undo: window?.undoManager)
+        closeDrafts(of: target, messageID: messageID, for: move)
         if !canMove(move, target) { moveOn(from: target, after: move) }
         showMarks()
     }
@@ -492,6 +541,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(newMessage(_:)): return canCompose
+        case #selector(openDraft(_:)): return draftToOpen != nil
         case #selector(archiveThread(_:)): return canMove(.archive, target)
         case #selector(trashThread(_:)):
             let target = target
@@ -526,7 +577,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         return session.takesChanges && target != nil
     }
 
+    private var canCompose: Bool { composers.canCompose(in: listController.list.view?.mailboxId) }
+
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        if item.action == #selector(newMessage(_:)) { return canCompose }
         if item.action == #selector(archiveThread(_:)) { return canMove(.archive, target) }
         if item.action == #selector(chooseLabel(_:)) { return choices(for: target) != nil }
         if item.action == #selector(junkMessage(_:)) {
@@ -600,7 +654,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
-            .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .archive, .trash,
+            .toggleSidebar, .sidebarTrackingSeparator, .compose, .flexibleSpace, .archive, .trash,
             .junk, .label, .markRead, .markStarred,
         ]
     }
@@ -615,6 +669,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     ) -> NSToolbarItem? {
         let action: Selector
         switch itemIdentifier {
+        case .compose: action = #selector(newMessage(_:))
         case .archive: action = #selector(archiveThread(_:))
         case .trash: action = #selector(trashThread(_:))
         case .junk: action = #selector(junkMessage(_:))
@@ -627,6 +682,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         item.isBordered = true
         item.target = self
         item.action = action
+        if itemIdentifier == .compose {
+            offer("New Message", symbol: "square.and.pencil", set: true, on: item)
+        }
         if itemIdentifier == .archive {
             offer(
                 MailMove.archive.title(), symbol: MailMove.archive.symbol, set: true, on: item)
@@ -720,6 +778,7 @@ extension MailMove {
 }
 
 extension NSToolbarItem.Identifier {
+    static let compose = Self("Compose")
     static let archive = Self("Archive")
     static let trash = Self("Trash")
     static let junk = Self("Junk")

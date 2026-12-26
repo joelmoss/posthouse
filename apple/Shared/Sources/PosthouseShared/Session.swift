@@ -99,7 +99,7 @@ public final class Session {
 
     @ObservationIgnored public let settings: Settings
     @ObservationIgnored private let keychain: TokenKeychain
-    @ObservationIgnored let report: @Sendable (LogLevel, String) -> Void
+    @ObservationIgnored public let report: @Sendable (LogLevel, String) -> Void
     @ObservationIgnored private let openEngine: OpenEngine
     @ObservationIgnored private let newAuth: MakeAuth
     /// The sign-in `keptMail` holds up. Not in the Keychain, so the next
@@ -434,6 +434,10 @@ public final class Session {
     /// Whether a change to mail would be kept.
     public var takesChanges: Bool { engine != nil && !isSigningOut }
 
+    /// Keeps and saves what has been typed into the drafts open, before what signing out loses is
+    /// counted. Whoever has their windows sets it.
+    public var finishDrafts: @MainActor () async -> Void = {}
+
     /// Signs this Device out. The engine deletes its data, then its
     /// `signedOut` event returns the app to sign-in and deletes the tokens.
     /// Throws `Offline` when the server can't be reached, keeping everything,
@@ -447,6 +451,7 @@ public final class Session {
         // From here on no change is taken, so the count is the last word.
         isSigningOut = true
         agreedToLose = warnedOf
+        await finishDrafts()
         await actions.finish()
         guard !Self.mustAskAgain(warnedOf: warnedOf, now: unsentActions) else {
             isSigningOut = false
@@ -478,11 +483,12 @@ public final class Session {
 
     /// A web view for an open Message's body, while signed in.
     public func makeMessageWebView(
-        for messageID: Uuid, openURL: @escaping @MainActor (URL) -> Void
+        for messageID: Uuid, in mailboxID: Uuid, openURL: @escaping @MainActor (URL) -> Void
     ) -> MessageWebView? {
         guard let engine else { return nil }
         return MessageWebView(
-            messageID: messageID, engine: engine, report: report, openURL: openURL)
+            mailboxID: mailboxID, messageID: messageID, engine: engine, report: report,
+            openURL: openURL)
     }
 
     /// An `Auth` for this session's server, to sign in with.

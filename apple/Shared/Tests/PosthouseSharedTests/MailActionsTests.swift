@@ -613,20 +613,6 @@ private struct Junkable {
     }
 }
 
-/// A draft too, though none are made yet.
-@MainActor
-@Test func aDraftMarkedAsJunkLeavesDrafts() async throws {
-    let drafts = aLabel("Drafts", .drafts)
-    let mail = try Junkable { _ in [drafts.id] }
-    mail.mail.engine.moreLabels.append(drafts)
-
-    await mail.move(.junk)
-
-    #expect(mail.labels == [mail.junk.id])
-    let view = MailView(mailboxId: mail.mailbox, labelId: drafts.id)
-    #expect(mail.actions.isLeaving(view, threadID: mail.thread))
-}
-
 /// A Message in Junk that the server has yet to hear of, between two in the Inbox, and one in
 /// Trash.
 @MainActor
@@ -847,12 +833,12 @@ private func dropped(
     _ position: Int64 = 1, add: [Flag] = [.starred], remove: [Flag] = [], count: UInt32 = 1,
     subject: String? = "Lunch", reason: DropReason = .tooOld,
     addLabels: [MailLabel] = [], removeLabels: [MailLabel] = [],
-    labelChange: DroppedLabelChange? = nil
+    labelChange: DroppedLabelChange? = nil, savesDraft: Bool = false
 ) -> DroppedAction {
     DroppedAction(
         position: position, add: add, remove: remove, addLabels: addLabels,
         removeLabels: removeLabels, labelChange: labelChange, messageCount: count, subject: subject,
-        reason: reason)
+        savesDraft: savesDraft, reason: reason)
 }
 
 @MainActor
@@ -1067,4 +1053,63 @@ private func dropped(
     #expect(Session.mustAskAgain(warnedOf: 0, now: nil))
     #expect(!Session.mustAskAgain(warnedOf: nil, now: 3))
     #expect(!Session.mustAskAgain(warnedOf: nil, now: nil))
+}
+
+/// Two Mailboxes can each have a Thread with one ID: a new draft's has the ID the app gave it.
+@MainActor
+@Test func aChangeStillBeingKeptIsOnlySeenInItsOwnMailbox() async throws {
+    let mail = try Mail()
+    let (engine, thread) = (mail.engine, mail.newest.threadId)
+    let other = Mailbox(
+        id: UUID(), workspaceId: UUID(), primaryAddress: "sales@example.com", version: 1)
+    engine.moreLabels = [aLabel("Trash", .trash)]
+    engine.moreMailboxes = [(other, [aLabel("Trash", .trash)])]
+    engine.moreThreads[[other.id, thread]] = [mail.newest]
+    let actions = mail.session.actions
+
+    actions.move(.delete, mailboxID: engine.mailbox.id, threadID: thread, undo: mail.undo)
+
+    let id = mail.newest.id
+    func canDelete(in mailboxID: Uuid) -> Bool {
+        actions.canMove(.delete, mailboxID: mailboxID, threadID: thread, messageID: id)
+    }
+    #expect(!canDelete(in: engine.mailbox.id))
+    #expect(canDelete(in: other.id))
+    await actions.finish()
+}
+
+@MainActor
+@Test func aDraftIsNeitherArchivedNorJunkButCanBeDeletedStarredAndMarked() async throws {
+    let mail = try Mail()
+    let (engine, actions) = (mail.engine, mail.session.actions)
+    let drafts = aLabel("Drafts", .drafts)
+    let trash = aLabel("Trash", .trash)
+    engine.moreLabels = [aLabel("Archive", .archive), aLabel("Junk", .junk), drafts, trash]
+    let draft = aMessage(labels: [drafts.id], flags: [.read])
+    engine.threadMessages[draft.threadId] = [draft]
+    let (mailbox, thread) = (engine.mailbox.id, draft.threadId)
+
+    #expect(!actions.canMove(.archive, mailboxID: mailbox, threadID: thread))
+    #expect(!actions.canMove(.junk, mailboxID: mailbox, threadID: thread, messageID: draft.id))
+    #expect(actions.canMove(.delete, mailboxID: mailbox, threadID: thread))
+    let movable = actions.movable([draft], mailboxID: mailbox, threadID: thread)
+    #expect(movable == .init(trash: [draft.id]))
+
+    actions.move(.junk, mailboxID: mailbox, threadID: thread, undo: mail.undo)
+    await actions.finish()
+    #expect(engine.threadMessages[thread]?[0].labels == [drafts.id])
+
+    actions.mark(.starred, set: true, mailboxID: mailbox, threadID: thread, undo: mail.undo)
+    actions.move(.delete, mailboxID: mailbox, threadID: thread, undo: mail.undo)
+    await actions.finish()
+    let after = try #require(engine.threadMessages[thread]?[0])
+    #expect(after.labels.contains(trash.id))
+    #expect(after.flags.contains(.starred))
+}
+
+@MainActor
+@Test func aSaveThatCouldntReachTheServerSaysItsTextIsKept() {
+    #expect(
+        dropped(add: [], savesDraft: true).explanation.hasSuffix("Its text is still on this Mac."))
+    #expect(dropped(add: [], savesDraft: true).explanation.contains("save the draft"))
 }

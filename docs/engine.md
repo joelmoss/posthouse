@@ -983,7 +983,11 @@ Device ID, never a token.
    warning, so it reaches Sentry.
 5. **Read.** Call `rowCount` and `rows` for the visible part of a View,
    `thread` for a Thread's Messages, and `body` and `part` for the reader.
-6. **Sign out.** Call `signOut()`. The engine deletes its data and the
+6. **Write.** Pick a new ID for a new draft, or call `openDraft` for one in Drafts. Call
+   `writeDraft` as the person types and `saveDraft` once they pause. `draftState` says how far it
+   has got. Every call that opens a Message or a draft names its Mailbox too, because two
+   Mailboxes can hold the same ID.
+7. **Sign out.** Call `signOut()`. The engine deletes its data and the
    stream hears `signedOut`. After `signedOut(.signInAgain)` the data is still
    there, so don't delete it.
 
@@ -1095,6 +1099,10 @@ reading:
   has nothing to undo. It takes none while signing out. Before quitting, stop the
   engine, then wait for its `finish()`. `droppedActions` are the
   changes given up, which `DroppedActionsView` explains.
+- **Drafts.** A `DraftKeeper` for each open draft reads what has been typed, and calls `writeDraft`
+  and `saveDraft` one at a time, in order. Its `finish()` does both at once, for a window that
+  closes. It stays with the engine it began with, so its text never goes to the next sign-in.
+  `finishDrafts` runs as signing out begins, before what would be lost is counted.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
 - **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`
