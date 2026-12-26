@@ -39,6 +39,38 @@ import PosthouseTestSupport
     #expect(list.selectedThreadID == nil)
 }
 
+/// As once the server has heard of a Message marked as Junk offline.
+@MainActor
+@Test func theSelectionFollowsItsMessageToAnotherThreadInTheView() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let rows = (0..<3).map { _ in aRow() }
+    engine.inboxRows = rows
+    let inbox = engine.inboxLabel.id
+    let left = rows[1].threadId
+    // The newest isn't in the View, so it isn't what lists the Thread there.
+    let (message, other) = (aMessage(labels: [inbox]), aMessage())
+    engine.threadMessages[left] = [message, other]
+    let list = ThreadList(session: session, pageSize: 2)
+    var followed: [[Uuid]] = []
+    list.onFollow = { followed.append([$0, $1, $2]) }
+    list.select(index: 1)
+
+    // The Thread is there still for its other Messages, but not in this View.
+    let own = aRow()
+    engine.threadMessages = [left: [other], own.threadId: [message]]
+    engine.inboxRows = [rows[0], rows[2], own]
+    list.reload()
+
+    #expect(list.selectedThreadID == own.threadId && list.selectedIndex == 2)
+    #expect(followed == [[engine.mailbox.id, left, own.threadId]])
+
+    // To a Thread that this View doesn't list, it isn't followed.
+    engine.threadMessages = [UUID(): [message]]
+    engine.inboxRows = [rows[0], rows[2]]
+    list.reload()
+    #expect(list.selectedThreadID == nil && followed.count == 1)
+}
+
 @MainActor
 @Test func theRowsInViewHoldStillWhenAReplyLiftsTheTopOne() throws {
     let (session, engine, _) = try aSignedInSession()

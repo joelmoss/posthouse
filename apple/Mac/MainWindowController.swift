@@ -89,11 +89,20 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             pane.onMark = { [weak self] flag in self?.mark(flag, set: nil) }
             pane.onArchive = { [weak self] in self?.archiveThread(nil) }
             pane.onDelete = { [weak self] in self?.move(.delete) }
+            pane.onJunk = { [weak self] in self?.mark(.junk) }
         }
-        readerController.movable = { [weak self] in self?.movableMessages ?? [] }
-        readerController.onMove = { [weak self] in self?.move($0, message: $1) }
+        readerController.movable = { [weak self] in self?.movableMessages ?? .init() }
+        readerController.onMove = { [weak self] in
+            self?.move($0, message: $1, of: self?.readerTarget)
+        }
         readerController.onEmptied = { [weak self] in
             self?.window?.makeFirstResponder(self?.listController.tableView)
+        }
+        readerController.reader.successor = { [list = listController.list] in
+            list.successor(of: $0)
+        }
+        listController.list.onFollow = { [weak self] in
+            self?.readerController.reader.follow(mailboxID: $0, from: $1, to: $2)
         }
         listController.onChange = { [weak self] in self?.showToolbar() }
         readerController.onChange = { [weak self] in self?.showToolbar() }
@@ -167,7 +176,39 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             NSSound.beep()
             return
         }
-        move(.trash(of: Self.offered(by: sender) == false), message: message.id)
+        move(.trash(of: Self.offered(by: sender) == false), message: message.id, of: readerTarget)
+    }
+
+    /// Marks one Message as Junk, or as not Junk, as the menu's or the toolbar's title offered.
+    @objc func junkMessage(_ sender: Any?) {
+        mark(.junk(of: Self.offered(by: sender) == false))
+    }
+
+    private func mark(_ junk: MailMove) {
+        guard let marked = junkTarget else {
+            NSSound.beep()
+            return
+        }
+        move(junk, message: marked.message, of: marked.target)
+    }
+
+    /// The Message that marking as Junk is for, and whether it is Junk now. In the reader it is the
+    /// one that Delete Message is for. In the list it is the selected Thread's only one, since a
+    /// Thread of several doesn't say which is meant.
+    private var junkTarget: (target: Target, message: Uuid, isJunk: Bool)? {
+        let (list, reader) = (listController.list, readerController.reader)
+        guard let target else { return nil }
+        if !readerHasKeyboard, list.selectedThreadID != nil {
+            let inJunk = list.labelRole == .junk
+            guard !target.inTrash, inJunk || list.selectedRow?.messageCount == 1,
+                let message = session.actions.junkMessage(
+                    mailboxID: target.mailboxID, threadID: target.threadID, inJunk: inJunk)
+            else { return nil }
+            return (target, message.id, message.isJunk)
+        }
+        let only = reader.messages.count == 1 ? reader.messages.first : nil
+        guard let message = readerController.messageWithKeyboard ?? only else { return nil }
+        return (target, message.id, reader.isInJunk(message))
     }
 
     /// Moves the Thread, and goes on to the next if that takes it out of the View on show.
@@ -184,11 +225,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         showMarks()
     }
 
-    /// Moves one of the reader's Messages, and nothing else. When that leaves nothing of what the
+    /// Moves one of the Thread's Messages, and nothing else. When that leaves nothing of what the
     /// Thread is shown for, it goes on to the next as moving the Thread does.
-    private func move(_ move: MailMove, message messageID: Uuid) {
+    private func move(_ move: MailMove, message messageID: Uuid, of target: Target?) {
         guard !keyIsHeld else { return }
-        guard canMove(move, message: messageID), let target = readerTarget else {
+        guard let target, canMove(move, message: messageID, of: target) else {
             NSSound.beep()
             return
         }
@@ -239,17 +280,17 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             move, mailboxID: target.mailboxID, threadID: target.threadID)
     }
 
-    /// Whether the reader's Message can be moved so.
-    private func canMove(_ move: MailMove, message messageID: Uuid) -> Bool {
-        guard session.takesChanges, let shown = readerController.reader.shown else { return false }
+    /// Whether the Thread's Message can be moved so.
+    private func canMove(_ move: MailMove, message messageID: Uuid, of target: Target?) -> Bool {
+        guard session.takesChanges, let target else { return false }
         return session.actions.canMove(
-            move, mailboxID: shown.mailboxID, threadID: shown.threadID, messageID: messageID)
+            move, mailboxID: target.mailboxID, threadID: target.threadID, messageID: messageID)
     }
 
-    /// Those of the reader's Messages that can go to the other side of Trash.
-    private var movableMessages: Set<Uuid> {
+    /// Which of the reader's Messages can go to the other side of Trash, and into Junk or out.
+    private var movableMessages: MailActions.Movable {
         let reader = readerController.reader
-        guard session.takesChanges, let shown = reader.shown else { return [] }
+        guard session.takesChanges, let shown = reader.shown else { return .init() }
         return session.actions.movable(
             reader.messages, mailboxID: shown.mailboxID, threadID: shown.threadID)
     }
@@ -304,7 +345,13 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             let move = MailMove.trash(of: message.map(readerController.reader.isInTrash) ?? false)
             menuItem.title = move.title(oneMessage: true)
             menuItem.tag = move == .delete ? Self.setTag : Self.clearTag
-            return message.map { canMove(move, message: $0.id) } ?? false
+            return message.map { canMove(move, message: $0.id, of: readerTarget) } ?? false
+        case #selector(junkMessage(_:)):
+            let marked = junkTarget
+            let move = MailMove.junk(of: marked?.isJunk ?? false)
+            menuItem.title = move.title(oneMessage: true)
+            menuItem.tag = move == .junk ? Self.setTag : Self.clearTag
+            return canMark(marked, move)
         default: break
         }
         guard let flag = Self.flag(of: menuItem.action) else { return true }
@@ -317,6 +364,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         if item.action == #selector(archiveThread(_:)) { return canMove(.archive, target) }
+        if item.action == #selector(junkMessage(_:)) {
+            let marked = junkTarget
+            let move = MailMove.junk(of: marked?.isJunk ?? false)
+            offer(move.title(oneMessage: true), symbol: move.symbol, set: move == .junk, on: item)
+            return canMark(marked, move)
+        }
         let target = target
         if item.action == #selector(trashThread(_:)) {
             let move = MailMove.trash(of: target?.inTrash ?? false)
@@ -327,6 +380,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         let set = target.map { !$0.shows(flag) } ?? true
         offer(flag.title(set: set), symbol: flag.symbol(set: set), set: set, on: item)
         return session.takesChanges && target != nil
+    }
+
+    private func canMark(
+        _ marked: (target: Target, message: Uuid, isJunk: Bool)?, _ move: MailMove
+    ) -> Bool {
+        marked.map { canMove(move, message: $0.message, of: $0.target) } ?? false
     }
 
     private func offer(_ title: String, symbol: String, set: Bool, on item: NSToolbarItem) {
@@ -376,7 +435,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
             .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .archive, .trash,
-            .markRead, .markStarred,
+            .junk, .markRead, .markStarred,
         ]
     }
 
@@ -392,6 +451,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         switch itemIdentifier {
         case .archive: action = #selector(archiveThread(_:))
         case .trash: action = #selector(trashThread(_:))
+        case .junk: action = #selector(junkMessage(_:))
         case .markRead: action = #selector(markRead(_:))
         case .markStarred: action = #selector(markStarred(_:))
         default: return nil
@@ -421,13 +481,14 @@ final class MailWindow: NSWindow {
     }
 }
 
-/// A pane whose keys change mail: `e` archives it, `#` deletes it, `u` marks it as read or unread,
-/// and `s` stars it.
+/// A pane whose keys change mail: `e` archives it, `#` deletes it, `!` marks it as Junk, `u` marks
+/// it as read or unread, and `s` stars it.
 @MainActor
 protocol ChangesMail: NSResponder {
     var onMark: (MarkedFlag) -> Void { get set }
     var onArchive: () -> Void { get set }
     var onDelete: () -> Void { get set }
+    var onJunk: () -> Void { get set }
 }
 
 extension ChangesMail {
@@ -437,9 +498,16 @@ extension ChangesMail {
             .subtracting([.capsLock, .numericPad, .function])
         // Typed with Shift on an American keyboard, with Option on a British one, and with neither
         // on a German one.
-        if event.characters == "#", modifiers.subtracting([.shift, .option]).isEmpty {
-            onDelete()
-            return true
+        if modifiers.subtracting([.shift, .option]).isEmpty {
+            switch event.characters {
+            case "#":
+                onDelete()
+                return true
+            case "!":
+                onJunk()
+                return true
+            default: break
+            }
         }
         guard modifiers.isEmpty else { return false }
         // Lowercased, since Caps Lock makes the s key "S".
@@ -472,6 +540,8 @@ extension MailMove {
         case .archive: "archivebox"
         case .delete: "trash"
         case .takeOutOfTrash: "trash.slash"
+        case .junk: "xmark.bin"
+        case .notJunk: "arrow.up.bin"
         }
     }
 }
@@ -479,6 +549,7 @@ extension MailMove {
 extension NSToolbarItem.Identifier {
     static let archive = Self("Archive")
     static let trash = Self("Trash")
+    static let junk = Self("Junk")
     static let markRead = Self("MarkRead")
     static let markStarred = Self("MarkStarred")
 }

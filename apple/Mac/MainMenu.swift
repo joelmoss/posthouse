@@ -113,8 +113,7 @@ enum MainMenu {
     }
 
     /// The window says which of each pair applies to the Thread it acts on, or the Message. `e`,
-    /// `#`,
-    /// `u` and `s` do the same in the Thread list and the reader.
+    /// `#`, `!`, `u` and `s` do the same in the Thread list and the reader.
     private static func messageMenu() -> NSMenu {
         let menu = NSMenu(title: "Message")
         // As Mail's Archive, Mark as Unread and Flag.
@@ -131,6 +130,11 @@ enum MainMenu {
             withTitle: "Delete Message", action: #selector(MainWindowController.trashMessage(_:)),
             keyEquivalent: "\u{8}"
         ).keyEquivalentModifierMask = [.command, .control, .option]
+        // As Mail's Move to Junk.
+        menu.addItem(
+            withTitle: "Mark as Junk", action: #selector(MainWindowController.junkMessage(_:)),
+            keyEquivalent: "j"
+        ).keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(.separator())
         menu.addItem(
             withTitle: "Mark as Read", action: #selector(MainWindowController.markRead(_:)),

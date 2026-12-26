@@ -6,7 +6,8 @@ import Observation
 ///
 /// It reads rows from the engine a page at a time, as the list asks for
 /// them, and reloads when the engine says its View changed. The selection
-/// follows its Thread's ID through each reload.
+/// follows its Thread's ID through each reload, or the Message it lists the
+/// Thread for, once the server has moved that to another.
 @MainActor
 public final class ThreadList {
     /// The View shown, once the store holds a Mailbox and its Inbox.
@@ -25,6 +26,11 @@ public final class ThreadList {
     public private(set) var selectedThreadID: Uuid?
     /// Where the selected Thread is now, after the last reload.
     public private(set) var selectedIndex: Int?
+    /// The Message that puts the selected Thread in the View.
+    private var selectedMessageID: Uuid?
+    /// Called after a reload that found the selected Thread's Message in another Thread, which is
+    /// selected in its place, before `onReload`.
+    public var onFollow: ((_ mailboxID: Uuid, _ from: Uuid, _ to: Uuid) -> Void)?
     /// Called after each reload, for the table to reload too.
     public var onReload: (() -> Void)?
     /// Called after a reload that changed the View, as when a picked one's
@@ -73,6 +79,32 @@ public final class ThreadList {
         let selected = index.flatMap { self.row(at: $0) }
         selectedIndex = selected == nil ? nil : index
         selectedThreadID = selected?.threadId
+        noteSelectedMessage()
+    }
+
+    private func noteSelectedMessage() {
+        selectedMessageID = view.flatMap { view in
+            selectedThreadID.flatMap { id in
+                engineRead { try $0.listedMessage(view: view, threadId: id) } ?? nil
+            }
+        }
+    }
+
+    /// The Thread to show in place of this one, if it is the one selected, has left the View, and
+    /// the next reload will select another that its Message has gone to.
+    public func successor(of threadID: Uuid) -> Uuid? {
+        guard threadID == selectedThreadID, index(of: threadID) == nil else { return nil }
+        return followed()?.to
+    }
+
+    /// The Thread that the selected one's Message is in now, if the server has moved it to another
+    /// that the View lists, and where that is.
+    private func followed() -> (from: Uuid, to: Uuid, index: Int)? {
+        guard let mailboxID = view?.mailboxId, let from = selectedThreadID, let selectedMessageID,
+            let to = engineRead({ try $0.thread(of: selectedMessageID, in: mailboxID) }) ?? nil,
+            to != from, let index = index(of: to)
+        else { return nil }
+        return (from, to, index)
     }
 
     /// The row nearest a Thread's whose own Thread isn't `leaving`: the first below it, or else the
@@ -137,12 +169,16 @@ public final class ThreadList {
         if viewChanged {
             selectedThreadID = nil
         }
-        let index = selectedThreadID.flatMap(index(of:))
+        var index = selectedThreadID.flatMap(index(of:))
+        let followed = index == nil ? followed() : nil
+        if let followed { (selectedThreadID, index) = (followed.to, followed.index) }
         if index == nil { selectedThreadID = nil }
+        noteSelectedMessage()
         // Sync can write between the count and that read, leaving the
         // Thread past the count. The change it made brings another reload,
         // which selects it again.
         selectedIndex = index.flatMap { $0 < count ? $0 : nil }
+        if let followed, let view { onFollow?(view.mailboxId, followed.from, followed.to) }
         onReload?()
         if viewChanged { onViewChange?() }
     }

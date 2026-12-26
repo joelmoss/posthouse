@@ -99,6 +99,7 @@ tart exec "$vm" sh -c "cp -R '$share/snapshots/.' '$guest_home/snapshots/'"
 tests=(
   ThreadRowViewTests/aRowLooksRightInEachState
   ReaderPictureTests/aThreadPartlyInTrashLooksRight
+  ReaderPictureTests/aMessageInJunkLooksRight
 )
 only=()
 if [ -n "$record" ]; then

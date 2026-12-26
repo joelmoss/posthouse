@@ -472,3 +472,94 @@ private struct PartlyInTrash {
     mail.open()
     #expect(mail.shown == [0, 1] && mail.reader.othersText == nil && !mail.reader.inTrash)
 }
+
+// MARK: - Following a Message to another Thread
+
+/// A reader on a Thread, whose Mailbox has a Junk.
+@MainActor
+private struct Reading {
+    let engine: FakeEngine
+    let events: AsyncStream<EngineEvent>.Continuation
+    let reader: Reader
+    let junk = MailLabel(id: UUID(), version: 1, name: "Junk", role: .junk)
+    let thread = UUID()
+
+    init(_ count: Int) throws {
+        let (session, engine, events) = try aSignedInSession()
+        (self.engine, self.events) = (engine, events)
+        engine.moreLabels = [junk]
+        engine.threadMessages[thread] = (0..<count).map { [thread] n in
+            aMessage(threadID: thread, receivedAt: .now - Double(count - n) * 60)
+        }
+        for message in engine.threadMessages[thread]! {
+            engine.bodies[message.id] = Body(html: "<img src=x>", hasRemoteContent: true)
+        }
+        reader = Reader(session: session)
+        reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    }
+
+    var messages: [Message] { engine.threadMessages[thread]! }
+
+    /// Lets the reader hear of the Threads now.
+    func hear() async {
+        var reloads = 0
+        reader.onReload = { reloads += 1 }
+        events.yield(.viewsChanged([engine.inbox]))
+        await waitUntil { reloads > 0 }
+    }
+}
+
+/// As once the server has heard of a Message marked as Junk offline, and then of its undo.
+@MainActor
+@Test func theReaderFollowsItsOnlyMessageToAnotherThreadAsItWas() async throws {
+    let reading = try Reading(1)
+    let (engine, reader) = (reading.engine, reading.reader)
+    var message = reading.messages[0]
+    await waitUntil { reader.hidesRemoteContent(of: message.id) }
+    reader.loadImages(of: message.id)
+    await waitUntil { engine.bodyRequests.count == 2 }
+
+    let own = UUID()
+    message.labels = [reading.junk.id]
+    engine.threadMessages = [own: [message]]
+    await reading.hear()
+
+    #expect(reader.shown?.threadID == own)
+    #expect(reader.messages == [message] && reader.isInJunk(message))
+    #expect(reader.isOpen(message.id) && !reader.hidesRemoteContent(of: message.id))
+
+    // It rejoins a conversation, whose other Messages stay closed though they are new here.
+    let others = (0..<2).map { aMessage(threadID: UUID(), receivedAt: .now + Double($0) * 60) }
+    let conversation = UUID()
+    message.labels = []
+    engine.threadMessages = [conversation: [message] + others]
+    await reading.hear()
+
+    #expect(reader.shown?.threadID == conversation)
+    #expect(reader.messages.map(\.id) == [message.id] + others.map(\.id))
+    #expect(reader.messages.map { reader.isOpen($0.id) } == [true, false, false])
+    #expect(engine.bodyRequests.count == 2)
+}
+
+@MainActor
+@Test func theReaderStaysOnAThreadThatAMessageLeaves() async throws {
+    let reading = try Reading(2)
+    let (first, newest) = (reading.messages[0], reading.messages[1])
+
+    reading.engine.threadMessages = [reading.thread: [first], UUID(): [newest]]
+    await reading.hear()
+
+    #expect(reading.reader.shown?.threadID == reading.thread)
+    #expect(reading.reader.messages == [first] && reading.reader.isOpen(first.id))
+}
+
+@MainActor
+@Test func aThreadWhoseMessagesAreGoneLeavesTheReaderEmpty() async throws {
+    let reading = try Reading(1)
+
+    reading.engine.threadMessages = [reading.thread: [], UUID(): [aMessage()]]
+    await reading.hear()
+
+    #expect(reading.reader.messages.isEmpty)
+    #expect(reading.reader.shown?.threadID == reading.thread)
+}

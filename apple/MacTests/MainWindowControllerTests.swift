@@ -967,10 +967,10 @@ private final class DeletingWindow {
     window.select(2)
     #expect(worked == 0)
 
-    // One Thread has a Message, and the other three.
+    // One Thread has a Message, whose Labels the list's Junk command reads too, and one has three.
     let one = reads(opening: 1)
     #expect(worked == 1)
-    #expect(reads(opening: 0) == one)
+    #expect(reads(opening: 0) <= one)
     #expect(worked == 2)
 
     window.select(1)
@@ -1084,6 +1084,383 @@ private final class DeletingWindow {
     _ = try? await signOut.value
     try await until { item.isEnabled }
     #expect(offered() == [true, true, true, true])
+}
+
+// MARK: - Junk
+
+/// A window on an Inbox of three Threads. The first has two Messages in the Inbox and one sent, and
+/// the others one in the Inbox each.
+@MainActor
+private final class JunkWindow {
+    let controller: MainWindowController
+    let session: Session
+    let engine: FakeEngine
+    let events: AsyncStream<EngineEvent>.Continuation
+    let sent = MailLabel(id: UUID(), version: 1, name: "Sent", role: .sent)
+    let junk = MailLabel(id: UUID(), version: 1, name: "Junk", role: .junk)
+    let trash = MailLabel(id: UUID(), version: 1, name: "Trash", role: .trash)
+    let threads = (0..<3).map { _ in UUID() }
+    let messages: [Message]
+    var table: ThreadTableView { controller.listController.tableView }
+    var list: ThreadList { controller.listController.list }
+    var pane: ReaderViewController { controller.readerController }
+    var window: NSWindow { controller.window! }
+    var junkView: MailView { MailView(mailboxId: engine.mailbox.id, labelId: junk.id) }
+    let menuItem = NSMenuItem(
+        title: "", action: #selector(MainWindowController.junkMessage(_:)), keyEquivalent: "")
+
+    init() throws {
+        (session, engine, events) = try aSignedInSession()
+        let archive = MailLabel(id: UUID(), version: 1, name: "Archive", role: .archive)
+        engine.moreLabels = [archive, sent, junk, trash]
+        let (inbox, sentID) = (engine.inboxLabel.id, sent.id)
+        messages = [0, 0, 0, 1, 2].enumerated().map { [threads] n, thread in
+            aMessage(
+                threadID: threads[thread], receivedAt: .now - Double(10 - n) * 3600,
+                labels: [n == 1 ? sentID : inbox])
+        }
+        for thread in threads {
+            engine.threadMessages[thread] = messages.filter { $0.threadId == thread }
+        }
+        controller = MainWindowController(session: session)
+        controller.present = unexpectedFailure
+        window.setContentSize(NSSize(width: 1100, height: 600))
+        workOutRows()
+        list.reload()
+        window.makeFirstResponder(table)
+    }
+
+    /// Gives each View the rows the store would work out, the newest first.
+    func workOutRows() {
+        func rows(_ label: Uuid) -> [Row] {
+            let found = engine.threadMessages.compactMap { thread, all -> Row? in
+                let kept = all.filter { !$0.labels.contains(trash.id) || label == trash.id }
+                guard let last = kept.last(where: { $0.labels.contains(label) }) else { return nil }
+                return Row(
+                    threadId: thread, sortedAt: last.receivedAt, receivedAt: last.receivedAt,
+                    subject: "Hello", snippet: "", people: [], messageCount: Int64(kept.count),
+                    unread: true, starred: false)
+            }
+            return found.sorted { $0.sortedAt > $1.sortedAt }
+        }
+        engine.inboxRows = rows(engine.inboxLabel.id)
+        for label in [sent, junk, trash] {
+            let view = MailView(mailboxId: engine.mailbox.id, labelId: label.id)
+            engine.viewRows[view] = rows(label.id)
+        }
+    }
+
+    /// Moves a Message to a Thread, as the server does once it hears.
+    func thread(_ index: Int, in thread: Uuid) {
+        let id = messages[index].id
+        var moved: Message?
+        for (old, all) in engine.threadMessages {
+            guard let place = all.firstIndex(where: { $0.id == id }) else { continue }
+            moved = all[place]
+            engine.threadMessages[old]!.remove(at: place)
+        }
+        let all = engine.threadMessages[thread, default: []] + [moved!]
+        engine.threadMessages[thread] = all.sorted { $0.receivedAt < $1.receivedAt }
+    }
+
+    /// Lets the changes be made, and the list and the reader hear of them.
+    func settle() async throws {
+        await session.actions.finish()
+        workOutRows()
+        events.yield(.viewsChanged([engine.inbox, junkView]))
+        try await until {
+            let shown = self.pane.reader.shown.map { self.engine.threadMessages[$0.threadID] ?? [] }
+            let count = (try? self.engine.rowCount(view: self.list.view!)) ?? 0
+            return self.list.count == count && (shown ?? []) == self.pane.reader.messages
+        }
+    }
+
+    var toolbarItem: NSToolbarItem {
+        get throws { try #require(window.toolbar?.items.first { $0.itemIdentifier == .junk }) }
+    }
+
+    /// The row of the Thread that holds this Message.
+    func select(messageAt index: Int, opening: Bool = true) throws {
+        let row = try #require(list.index(of: threadOf(index)))
+        table.selectRowIndexes([row], byExtendingSelection: false)
+        if opening { controller.listController.openSelected() }
+    }
+
+    func threadOf(_ index: Int) -> Uuid {
+        engine.threadMessages.first { $0.value.contains { $0.id == messages[index].id } }!.key
+    }
+
+    func messageView(_ index: Int) throws -> MessageView {
+        try #require(pane.messageViews.first { $0.messageID == messages[index].id })
+    }
+
+    /// Where the Messages in Junk are among `messages`.
+    var inJunk: [Int] {
+        let all = engine.threadMessages.values.joined()
+        return messages.indices.filter { index in
+            all.first { $0.id == messages[index].id }!.labels.contains(junk.id)
+        }
+    }
+}
+
+@MainActor
+@Test func theJunkKeyMarksInTheListAndInTheReader() throws {
+    for pane in [ThreadTableView(), ReaderDocumentView()] as [any ChangesMail] {
+        var marked = 0
+        pane.onJunk = { marked += 1 }
+
+        pane.keyDown(with: try key("!", code: 18))
+        #expect(marked == 1)
+        pane.keyDown(with: try key("1", code: 18))
+        #expect(marked == 1)
+    }
+}
+
+@MainActor
+@Test func aThreadOfOneMessageIsMarkedFromTheListAndMovesOnAndUndoPutsItBack() async throws {
+    let window = try JunkWindow()
+    defer { window.controller.close() }
+    try window.select(messageAt: 4)
+    let item = try window.toolbarItem
+    #expect(item.isEnabled && item.label == "Mark as Junk")
+
+    window.table.keyDown(with: try key("!", code: 18))
+    // At once, so a second key acts on the next one.
+    #expect(window.list.selectedThreadID == window.threads[1])
+    #expect(window.pane.reader.shown?.threadID == window.threads[1])
+    try await window.settle()
+    #expect(window.inJunk == [4] && window.list.count == 2)
+
+    #expect(window.controller.validateMenuItem(window.menuItem))
+    #expect(window.menuItem.title == "Mark as Junk")
+    window.controller.junkMessage(window.menuItem)
+    #expect(window.list.selectedThreadID == window.threads[0])
+    try await window.settle()
+    #expect(window.inJunk == [3, 4])
+
+    let undo = try #require(window.window.undoManager)
+    #expect(undo.undoMenuItemTitle == "Undo Mark as Junk")
+    undo.undo()
+    try await window.settle()
+    #expect(window.inJunk == [4] && window.list.count == 2)
+    #expect(window.list.selectedThreadID == window.threads[0])
+}
+
+@MainActor
+@Test func holdingTheJunkKeyMarksOneMessage() async throws {
+    let window = try JunkWindow()
+    defer { window.controller.close() }
+    try window.select(messageAt: 4)
+    window.table.keyDown(with: try key("!", code: 18))
+
+    let held = try key("!", code: 18, isARepeat: true)
+    window.controller.currentEvent = { held }
+    window.table.keyDown(with: held)
+    window.controller.junkMessage(window.menuItem)
+
+    await window.session.actions.finish()
+    #expect(window.inJunk == [4])
+}
+
+/// A Thread of several doesn't say which is meant, so the reader has to.
+@MainActor
+@Test func oneMessageOfSeveralIsMarkedInTheReaderAndTheRestStay() async throws {
+    let window = try JunkWindow()
+    defer { window.controller.close() }
+    try window.select(messageAt: 2)
+    let item = try window.toolbarItem
+    #expect(!item.isEnabled && !window.controller.validateMenuItem(window.menuItem))
+    window.window.makeFirstResponder(window.pane.documentView)
+    #expect(!window.controller.validateMenuItem(window.menuItem))
+    window.table.keyDown(with: try key("!", code: 18))
+    await window.session.actions.finish()
+    #expect(window.inJunk == [])
+
+    // Only an open Message out of Trash has the button.
+    #expect(try window.messageView(0).junkButton.isHidden)
+    let newest = try window.messageView(2)
+    #expect(!newest.junkButton.isHidden && newest.junkButton.isEnabled)
+    #expect(newest.junkButton.accessibilityLabel() == "Mark as Junk")
+    #expect(window.window.makeFirstResponder(newest.junkButton))
+    #expect(window.controller.validateMenuItem(window.menuItem))
+    newest.junkButton.performClick(nil)
+    #expect(!newest.junkButton.isEnabled)
+    #expect(window.window.firstResponder === window.pane.documentView)
+    try await window.settle()
+
+    // Offline, it is where it was, and says so. The rest is in the Inbox still.
+    #expect(window.inJunk == [2])
+    #expect(window.pane.messageViews.count == 3)
+    #expect(newest.header.accessibilityLabel()?.contains("In Junk") == true)
+    #expect(newest.junkButton.accessibilityLabel() == "Mark as Not Junk")
+    #expect(window.list.selectedThreadID == window.threads[0])
+
+    // Then the server hears.
+    window.thread(2, in: UUID())
+    try await window.settle()
+    #expect(window.pane.messageViews.map(\.messageID) == window.messages.prefix(2).map(\.id))
+    #expect(window.pane.reader.shown?.threadID == window.threads[0])
+    #expect(window.list.selectedThreadID == window.threads[0])
+    #expect(window.window.firstResponder === window.pane.documentView)
+
+    // The menu's is the one with the keyboard, a sent one too.
+    window.window.makeFirstResponder(try window.messageView(1).header)
+    #expect(window.controller.validateMenuItem(window.menuItem))
+    window.controller.junkMessage(window.menuItem)
+    try await window.settle()
+    #expect(window.inJunk == [1, 2])
+}
+
+@MainActor
+@Test func theJunkViewOffersToTakeItsMailOutAndNothingElse() async throws {
+    let window = try JunkWindow()
+    defer { window.controller.close() }
+    for index in [4, 3] {
+        try window.select(messageAt: index)
+        window.controller.junkMessage(nil)
+        await window.session.actions.finish()
+        window.thread(index, in: UUID())
+    }
+    try await window.settle()
+    window.list.show(window.junkView)
+    #expect(window.list.count == 2)
+    try window.select(messageAt: 4)
+
+    let item = try window.toolbarItem
+    #expect(item.isEnabled && item.label == "Mark as Not Junk")
+    #expect(window.controller.validateMenuItem(window.menuItem))
+    #expect(window.menuItem.title == "Mark as Not Junk")
+    // It is Junk already, and the key never takes it out.
+    window.table.keyDown(with: try key("!", code: 18))
+    window.table.keyDown(with: try key("e", code: 14))
+    await window.session.actions.finish()
+    #expect(window.inJunk == [3, 4] && window.list.selectedThreadID == window.threadOf(4))
+
+    window.controller.junkMessage(window.menuItem)
+    #expect(window.list.selectedThreadID == window.threadOf(3))
+    #expect(window.pane.reader.shown?.threadID == window.threadOf(3))
+    window.controller.junkMessage(item)
+    #expect(window.pane.reader.shown == nil)
+    try await window.settle()
+    #expect(window.inJunk == [])
+    #expect(window.list.count == 0 && window.list.emptyText == "No Mail in Junk")
+    let labels = window.engine.threadMessages[window.threadOf(4)]!.last!.labels
+    #expect(labels == [window.engine.inboxLabel.id])
+
+    // Undone, it is back.
+    window.window.undoManager?.undo()
+    try await window.settle()
+    #expect(window.inJunk == [3] && window.list.count == 1)
+}
+
+/// The Messages are marked offline, and read in the Junk View as the Device reconnects. One is all
+/// of its Thread. The other's Thread has more, which stay in the Inbox. The list and the reader
+/// hear of the change in either order.
+@MainActor
+@Test func theReaderAndTheSelectionFollowAMessageToItsNewThread() async throws {
+    for (index, listFirst) in [(4, false), (2, false), (4, true), (2, true)] {
+        let window = try JunkWindow()
+        defer { window.controller.close() }
+        try window.select(messageAt: index)
+        try window.messageView(index).junkButton.performClick(nil)
+        try await window.settle()
+        window.list.show(window.junkView)
+        window.window.makeFirstResponder(window.table)
+        try window.select(messageAt: index)
+        // Though its old Thread has others, it is the only one here.
+        #expect(window.controller.validateMenuItem(window.menuItem))
+        #expect(window.menuItem.title == "Mark as Not Junk")
+        window.window.makeFirstResponder(window.pane.documentView)
+        let old = window.threadOf(index)
+        #expect(window.list.selectedThreadID == old && window.pane.reader.shown?.threadID == old)
+        let view = try window.messageView(index)
+
+        let own = UUID()
+        window.thread(index, in: own)
+        if listFirst {
+            window.workOutRows()
+            window.list.reload()
+            #expect(window.pane.reader.shown?.threadID == own)
+        }
+        try await window.settle()
+        try await until { window.pane.reader.shown?.threadID == own }
+
+        #expect(window.list.selectedThreadID == own && window.table.selectedRow == 0)
+        #expect(window.pane.messageViews.map(\.messageID) == [window.messages[index].id])
+        #expect(window.pane.messageViews.first === view, "its body isn't loaded again")
+        #expect(window.window.firstResponder === window.pane.documentView)
+        #expect(window.controller.validateMenuItem(window.menuItem))
+        #expect(window.menuItem.title == "Mark as Not Junk")
+    }
+}
+
+@MainActor
+@Test func aMessageThatRejoinsALongThreadStaysWhereItWasOnScreen() async throws {
+    let window = try JunkWindow()
+    defer { window.controller.close() }
+    try window.select(messageAt: 4)
+    window.window.layoutIfNeeded()
+    let clip = window.pane.scrollView.contentView
+    let view = try window.messageView(4)
+    func top() -> CGFloat {
+        view.convert(view.bounds, to: window.pane.documentView).minY - clip.bounds.minY
+    }
+    let before = top()
+
+    let conversation = UUID()
+    window.engine.threadMessages[conversation] = (0..<60).map { n in
+        aMessage(threadID: conversation, receivedAt: .now - Double(90 - n) * 86_400)
+    }
+    window.thread(4, in: conversation)
+    try await window.settle()
+    window.window.layoutIfNeeded()
+
+    #expect(window.pane.reader.shown?.threadID == conversation)
+    #expect(window.pane.messageViews.count == 61)
+    #expect(clip.bounds.minY > 1000 && abs(top() - before) < 1)
+}
+
+@MainActor
+@Test func nothingIsMarkedAsJunkWithNoJunkOrInTrashOrWhileSigningOut() async throws {
+    let window = try JunkWindow()
+    defer { window.controller.close() }
+    try window.select(messageAt: 4)
+    let (item, button) = (try window.toolbarItem, try window.messageView(4).junkButton)
+    func offered() -> [Bool] {
+        [
+            item.isEnabled, button.isEnabled && !button.isHidden,
+            window.controller.validateMenuItem(window.menuItem),
+        ]
+    }
+    #expect(offered() == [true, true, true])
+    let labels = window.engine.moreLabels
+    window.engine.moreLabels = labels.filter { $0.role != .junk }
+    window.events.yield(.viewsChanged([window.engine.inbox]))
+    try await until { !item.isEnabled && button.isHidden }
+    #expect(offered() == [false, false, false])
+    window.engine.moreLabels = labels
+    window.events.yield(.viewsChanged([window.engine.inbox]))
+    try await until { item.isEnabled && !button.isHidden }
+
+    let asking = ReadingTime()
+    window.engine.onSignOut = { try? await asking.wait() }
+    window.engine.signOutError = .Offline
+    let signOut = Task { try await window.session.signOut(warnedOf: 0) }
+    try await until { asking.begun == 1 && !item.isEnabled }
+    #expect(offered() == [false, false, false])
+    asking.end()
+    _ = try? await signOut.value
+    try await until { item.isEnabled }
+
+    window.controller.trashThread(nil)
+    try await window.settle()
+    let trashView = MailView(mailboxId: window.engine.mailbox.id, labelId: window.trash.id)
+    window.list.show(trashView)
+    try window.select(messageAt: 4)
+    #expect(!item.isEnabled && !window.controller.validateMenuItem(window.menuItem))
+    #expect(try window.messageView(4).junkButton.isHidden)
+    window.window.makeFirstResponder(window.pane.documentView)
+    #expect(!window.controller.validateMenuItem(window.menuItem))
 }
 
 // MARK: - Signing out

@@ -247,12 +247,15 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     /// The changes to Labels made, in order, each as `changeLabels` returned it.
     public var labelChanges: [[LabelChange]] { lock.withLock { _labelChanges } }
     private var _labelChanges: [[LabelChange]] = []
+    /// Hears each change to Labels as it was asked for.
+    public var onLabels: ([LabelChange]) -> Void = { _ in }
 
     /// Changes `threadMessages` as `setFlag` does.
     public override func changeLabels(
         mailboxId: Uuid, changes: [LabelChange]
     ) async throws -> [LabelChange] {
-        try lock.withLock {
+        onLabels(changes)
+        return try lock.withLock {
             if failNextFlag {
                 failNextFlag = false
                 throw EngineError.Bug(reason: "the disk is full")
@@ -291,6 +294,20 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     public override func droppedActions() throws -> [DroppedAction] {
         lock.withLock { dropped }
+    }
+
+    /// The Thread that `threadMessages` holds the Message in.
+    public override func threadOf(mailboxId: Uuid, messageId: Uuid) throws -> Uuid? {
+        threadMessages.first { $0.value.contains { $0.id == messageId } }?.key
+    }
+
+    public override func listedMessage(view: MailView, threadId: Uuid) throws -> Uuid? {
+        let trash = moreLabels.first { $0.role == .trash }?.id
+        return try thread(mailboxId: view.mailboxId, threadId: threadId).last { message in
+            let labels = message.labels
+            return labels.contains(view.labelId)
+                && (view.labelId == trash || !(trash.map(labels.contains) ?? false))
+        }?.id
     }
 
     /// Runs before the store forgets any.

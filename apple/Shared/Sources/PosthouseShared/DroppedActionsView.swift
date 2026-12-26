@@ -74,6 +74,8 @@ extension DroppedAction {
         let (added, removed) = (addLabels.map(\.role), removeLabels.map(\.role))
         if added.contains(.trash) { return "delete \(mail)" }
         if removed.contains(.trash) { return "move \(mail) out of Trash" }
+        if added.contains(.junk) { return "mark \(mail) as junk" }
+        if removed.contains(.junk) { return "mark \(mail) as not junk" }
         // One that was in Archive already only loses Inbox.
         if added.contains(.archive) || removed.contains(.inbox) { return "archive \(mail)" }
         if added.contains(.inbox) { return "move \(mail) back to Inbox" }

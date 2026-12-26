@@ -477,7 +477,7 @@ private struct Deletable {
     let movable = mail.mail.session.actions.movable(
         messages, mailboxID: engine.mailbox.id, threadID: messages[0].threadId)
 
-    #expect(movable == [messages[0].id, messages[2].id])
+    #expect(movable == .init(trash: [messages[0].id, messages[2].id]))
     #expect(engine.labelReads == reads + 1)
 }
 
@@ -492,6 +492,236 @@ private struct Deletable {
 
     #expect(mail.thread.labels == before)
     #expect(!mail.mail.undo.canUndo)
+}
+
+// MARK: - Junk
+
+/// A Mailbox with each System label and one of the person's, and one Message with these Labels.
+@MainActor
+private struct Junkable {
+    let mail: Mail
+    let archive = aLabel("Archive", .archive)
+    let sent = aLabel("Sent", .sent)
+    let junk = aLabel("Junk", .junk)
+    let trash = aLabel("Trash", .trash)
+    let work = aLabel("Work", nil)
+    let thread = UUID()
+    let message: Message
+    var actions: MailActions { mail.session.actions }
+    var mailbox: Uuid { mail.engine.mailbox.id }
+    var inbox: Uuid { mail.engine.inboxLabel.id }
+
+    init(_ labels: (Junkable) -> [Uuid]) throws {
+        mail = try Mail()
+        message = aMessage(threadID: thread)
+        mail.engine.moreLabels = [archive, sent, junk, trash, work]
+        mail.engine.threadMessages = [thread: [message]]
+        mail.engine.threadMessages[thread]![0].labels = labels(self)
+    }
+
+    /// Wherever its Thread is now.
+    var labels: Set<Uuid> {
+        let all = mail.engine.threadMessages.values.joined()
+        return Set(all.first { $0.id == message.id }!.labels)
+    }
+
+    func canMove(_ move: MailMove) -> Bool {
+        actions.canMove(move, mailboxID: mailbox, threadID: thread, messageID: message.id)
+    }
+
+    func ask(_ move: MailMove) {
+        actions.move(
+            move, mailboxID: mailbox, threadID: thread, messageID: message.id, undo: mail.undo)
+    }
+
+    func move(_ move: MailMove) async {
+        ask(move)
+        await actions.finish()
+    }
+
+    /// As the server does once it hears: the Message goes alone to another Thread, which is given.
+    func rethread() -> Uuid {
+        let own = UUID()
+        for (thread, messages) in mail.engine.threadMessages {
+            guard let place = messages.firstIndex(where: { $0.id == message.id }) else { continue }
+            mail.engine.threadMessages[own] = [messages[place]]
+            mail.engine.threadMessages[thread]!.remove(at: place)
+        }
+        return own
+    }
+}
+
+@MainActor
+@Test func junkKeepsNoLabelButSentAndUndoPutsBackExactlyWhatItHad() async throws {
+    let cases: [(from: (Junkable) -> [Uuid], to: (Junkable) -> Set<Uuid>)] = [
+        ({ [$0.inbox] }, { [$0.junk.id] }),
+        ({ [$0.archive.id] }, { [$0.junk.id] }),
+        ({ [$0.work.id] }, { [$0.junk.id] }),
+        ({ [$0.work.id, $0.inbox, $0.archive.id] }, { [$0.junk.id] }),
+        ({ [$0.sent.id] }, { [$0.junk.id, $0.sent.id] }),
+        ({ [$0.sent.id, $0.inbox] }, { [$0.junk.id, $0.sent.id] }),
+    ]
+    for (from, to) in cases {
+        let mail = try Junkable(from)
+        let before = mail.labels
+        #expect(mail.canMove(.junk) && !mail.canMove(.notJunk))
+
+        await mail.move(.junk)
+        #expect(mail.labels == to(mail))
+        #expect(mail.mail.undo.undoActionName == "Mark as Junk")
+        #expect(!mail.canMove(.junk) && mail.canMove(.notJunk))
+
+        mail.mail.undo.undo()
+        await mail.actions.finish()
+        #expect(mail.labels == before)
+        mail.mail.undo.redo()
+        await mail.actions.finish()
+        #expect(mail.labels == to(mail))
+        #expect(
+            mail.mail.said.lines == ["Marked as junk", "Moved out of Junk", "Marked as junk"])
+
+        // Out of it by hand, it is in the Inbox wherever it was.
+        await mail.move(.notJunk)
+        #expect(mail.labels == to(mail).subtracting([mail.junk.id]).union([mail.inbox]))
+        #expect(mail.mail.undo.undoActionName == "Mark as Not Junk")
+        mail.mail.undo.undo()
+        await mail.actions.finish()
+        #expect(mail.labels == to(mail))
+        #expect(mail.mail.said.lines.suffix(2) == ["Marked as not junk", "Moved back to Junk"])
+    }
+}
+
+/// Another Device may have archived it since, which this one hasn't heard.
+@MainActor
+@Test func markingAsJunkNamesInboxAndArchiveWhicheverItShows() async throws {
+    let mail = try Junkable { [$0.inbox] }
+    var asked: [LabelChange] = []
+    mail.mail.engine.onLabels = { asked += $0 }
+
+    await mail.move(.junk)
+
+    #expect(asked.map { Set($0.remove) } == [[mail.inbox, mail.archive.id]])
+    #expect(asked.map(\.add) == [[mail.junk.id]])
+}
+
+@MainActor
+@Test func mailInTrashIsMarkedNeitherWayAndADeletedOneInJunkGoesBackThere() async throws {
+    let mail = try Junkable { [$0.junk.id] }
+    await mail.move(.delete)
+    let both: Set<Uuid> = [mail.junk.id, mail.trash.id]
+    #expect(mail.labels == both)
+    #expect(!mail.canMove(.junk) && !mail.canMove(.notJunk))
+    func isLeaving(_ label: Uuid) -> Bool {
+        let view = MailView(mailboxId: mail.mailbox, labelId: label)
+        return mail.actions.isLeaving(view, threadID: mail.thread)
+    }
+    #expect(isLeaving(mail.junk.id) && !isLeaving(mail.trash.id))
+
+    await mail.move(.notJunk)
+    #expect(mail.labels == both)
+    await mail.move(.takeOutOfTrash)
+    #expect(mail.labels == [mail.junk.id])
+
+    let deleted = try Junkable { [$0.inbox, $0.trash.id] }
+    #expect(!deleted.canMove(.junk) && !deleted.canMove(.notJunk))
+    await deleted.move(.junk)
+    #expect(deleted.labels == [deleted.inbox, deleted.trash.id])
+}
+
+/// So the list goes on to the next Thread only where the one marked won't stay.
+@MainActor
+@Test func aMessageMarkedAsJunkLeavesEveryViewButJunkAndSent() {
+    let roles: [LabelRole?] = [.inbox, .archive, .sent, .junk, .trash, nil]
+    #expect(roles.map(MailMove.junk.leaves) == [true, true, false, false, false, true])
+    #expect(roles.map(MailMove.notJunk.leaves) == [false, false, false, true, false, false])
+}
+
+@MainActor
+@Test func nothingIsMarkedInAMailboxWithNoJunk() async throws {
+    let mail = try Junkable { [$0.inbox] }
+    mail.mail.engine.moreLabels = [mail.archive]
+
+    #expect(!mail.canMove(.junk) && !mail.canMove(.notJunk))
+    #expect(mail.actions.junkMessage(
+        mailboxID: mail.mailbox, threadID: mail.thread, inJunk: false) == nil)
+    await mail.move(.junk)
+
+    #expect(mail.labels == [mail.inbox] && !mail.mail.undo.canUndo)
+}
+
+/// The server threads the Message again between the change and its undo.
+@MainActor
+@Test func anUndoFollowsTheMessageToItsNewThread() async throws {
+    let mail = try Junkable { [$0.inbox] }
+    await mail.move(.junk)
+    let own = mail.rethread()
+    let junk = MailView(mailboxId: mail.mailbox, labelId: mail.junk.id)
+    #expect(!mail.actions.isLeaving(junk, threadID: own))
+
+    mail.mail.undo.undo()
+
+    // On its way out of Junk, though the store has yet to hear.
+    #expect(mail.actions.isLeaving(junk, threadID: own))
+    await mail.actions.finish()
+    #expect(mail.labels == [mail.inbox])
+}
+
+/// The change waits for the one before it, and the server threads the Message again meanwhile.
+@MainActor
+@Test func aMessageThatHasChangedThreadsIsStillMoved() async throws {
+    let mail = try Junkable { [$0.inbox] }
+
+    mail.ask(.junk)
+    _ = mail.rethread()
+    await mail.actions.finish()
+
+    #expect(mail.labels == [mail.junk.id])
+}
+
+/// Two of the Thread's Messages are in Junk until the server hears, and one in Trash never counts.
+@MainActor
+@Test func aThreadInTheListIsMarkedOnlyWhenItSaysWhichMessage() throws {
+    let mail = try Junkable { [$0.inbox] }
+    func marked(inJunk: Bool) -> [Bool]? {
+        let found = mail.actions.junkMessage(
+            mailboxID: mail.mailbox, threadID: mail.thread, inJunk: inJunk)
+        return found.map { [$0.id == mail.message.id, $0.isJunk] }
+    }
+    func add(_ labels: [Uuid]) {
+        let message = aMessage(threadID: mail.thread, labels: labels)
+        mail.mail.engine.threadMessages[mail.thread]!.append(message)
+    }
+    #expect(marked(inJunk: false) == [true, false])
+    add([mail.trash.id, mail.junk.id])
+    #expect(marked(inJunk: false) == [true, false])
+    #expect(marked(inJunk: true) == nil)
+
+    add([mail.inbox])
+    #expect(marked(inJunk: false) == nil)
+    mail.mail.engine.threadMessages[mail.thread]![0].labels = [mail.junk.id]
+    #expect(marked(inJunk: true) == [true, true])
+    add([mail.junk.id])
+    #expect(marked(inJunk: true) == nil)
+}
+
+@MainActor
+@Test func theReadersJunkButtonsLeaveOutWhatIsMovingOrInTrash() throws {
+    let mail = try Junkable { [$0.inbox] }
+    let engine = mail.mail.engine
+    let others = [mail.junk.id, mail.trash.id].map {
+        aMessage(threadID: mail.thread, labels: [$0])
+    }
+    engine.threadMessages[mail.thread]! += others
+    func movable() -> MailActions.Movable {
+        mail.actions.movable(
+            engine.threadMessages[mail.thread]!, mailboxID: mail.mailbox, threadID: mail.thread)
+    }
+    let all = Set([mail.message.id] + others.map(\.id))
+    #expect(movable() == .init(trash: all, junk: [mail.message.id, others[0].id]))
+
+    mail.ask(.junk)
+
+    #expect(movable() == .init(trash: all, junk: [others[0].id]))
 }
 
 // MARK: - Changes given up
@@ -531,7 +761,7 @@ private func dropped(
 @MainActor
 @Test func aDroppedChangeOfLabelsSaysWhatItWouldHaveDone() {
     let (inbox, archive) = (aLabel("Inbox", .inbox), aLabel("Archive", .archive))
-    let trash = aLabel("Trash", .trash)
+    let (trash, junk) = (aLabel("Trash", .trash), aLabel("Junk", .junk))
     let changes = [
         dropped(add: [], addLabels: [trash]),
         dropped(add: [], count: 3, removeLabels: [trash]),
@@ -541,6 +771,8 @@ private func dropped(
         dropped(add: [], removeLabels: [inbox]),
         // They had gone from the store.
         dropped(add: []),
+        dropped(add: [], addLabels: [junk], removeLabels: [inbox, archive]),
+        dropped(add: [], addLabels: [inbox], removeLabels: [junk]),
     ]
     let why = "It waited over 90 days to reach the server."
     #expect(
@@ -551,6 +783,8 @@ private func dropped(
             "Posthouse couldn’t move 3 messages back to Inbox. \(why)",
             "Posthouse couldn’t archive “Lunch”. \(why)",
             "Posthouse couldn’t change the labels of “Lunch”. \(why)",
+            "Posthouse couldn’t mark “Lunch” as junk. \(why)",
+            "Posthouse couldn’t mark “Lunch” as not junk. \(why)",
         ])
 }
 
