@@ -1,11 +1,9 @@
 name: Local stack
 
-# Pull requests run here; pushes only on main, so a PR's branch isn't checked
-# twice.
+# Work lands on main without a pull request, so each push there is checked.
 on:
   push:
     branches: [main]
-  pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

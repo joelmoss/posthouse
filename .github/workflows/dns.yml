@@ -8,11 +8,6 @@ on:
       - "infra/dns/**"
       - "bin/dns"
       - ".github/workflows/dns.yml"
-  pull_request:
-    paths:
-      - "infra/dns/**"
-      - "bin/dns"
-      - ".github/workflows/dns.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

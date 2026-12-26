@@ -10,13 +10,6 @@ on:
       - "bin/provision"
       - "bin/deploy"
       - ".github/workflows/ansible.yml"
-  pull_request:
-    paths:
-      - "infra/ansible/**"
-      - "edge/**"
-      - "bin/provision"
-      - "bin/deploy"
-      - ".github/workflows/ansible.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

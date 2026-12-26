@@ -1,27 +1,11 @@
 name: Apple
 
 # macOS runners are slow, so this only runs when the apps or the code they
-# build on change. Pushes build only on main: a branch with a pull request
-# is built by the pull_request trigger, so it isn't built twice.
+# build on change.
 on:
   push:
     branches:
       - main
-    paths:
-      - "apple/**"
-      # The app icon, which the Mac app builds from brand/.
-      - "brand/AppIcon.icon/**"
-      - "crates/engine/**"
-      - "crates/protocol/**"
-      - "crates/mime/**"
-      - "crates/bridge/**"
-      - "bin/build-bridge"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "rust-toolchain.toml"
-      - ".cargo/config.toml"
-      - ".github/workflows/apple.yml"
-  pull_request:
     paths:
       - "apple/**"
       # The app icon, which the Mac app builds from brand/.

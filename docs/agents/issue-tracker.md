@@ -1,7 +1,7 @@
 # Issue tracker: Codaset
 
 Codaset is the only tracker for this repo. Tickets, specs and maps are cards in its project, worked
-with the `codaset` CLI. Pull requests, CI and releases stay on GitHub, through `gh`.
+with the `codaset` CLI. CI and releases stay on GitHub, through `gh`.
 
 You may create, edit, move, comment on, assign and close cards without asking. Open GitHub issues
 from before the switch are cards too: leave the GitHub copies as they are.
@@ -79,15 +79,14 @@ open until the work is on `main`. `next` won't offer the cards it blocks, so cho
 rather than asking a person to confirm the start. Once the branch is on `main`, close the tickets,
 blockers first, then the spec.
 
-## Commits, pull requests and closing
+## Commits and closing
 
-- Quote the card's number in the commit message and the pull request body, for example
-  "Card: POST-12". Nothing closes a card for you, so leave GitHub's closing keywords (`Fixes #12`) out.
-- Whoever merges a pull request closes the cards it names.
-- Close a card once its work is on `main`, never before, with a comment naming the commit there:
+- Quote the card's number in the commit message, for example "Card: POST-12". Nothing closes a card
+  for you, so leave GitHub's closing keywords (`Fixes #12`) out.
+- Whoever pushes `main` closes the cards its new commits name.
+- Close a card once its work is on GitHub's `main`, never before, with a comment naming the commit:
   `codaset card close POST-12 --outcome Done --comment "Done in <sha>."`
-  Local `main` counts only if the user told you to land there without pushing. Then add "not
-  pushed yet" to the comment.
+  Landing on local `main` isn't enough.
 
 ## Pull requests as a triage surface
 

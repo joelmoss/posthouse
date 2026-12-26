@@ -539,8 +539,8 @@ anywhere, because it has no public mail IPs.
     `cloudflare-dns-token`, from Secret Manager: DNS for both zones. The
     server's `cloudflare-token` can edit only `posthousemail.net`'s DNS.
     CI runs `dnscontrol check`, at the pinned version, with test addresses
-    on PRs that touch `infra/dns/`; it can't see the live zones, so drift
-    shows in Joel's preview.
+    on pushes to `main` that touch `infra/dns/`; it can't see the live zones,
+    so drift shows in Joel's preview.
 - **Rspamd** runs without Redis in M1, as it does locally: its rules,
   blocklists and DMARC checks work without it. M2 doesn't need it either: the
   server counts sending limits in Postgres.
@@ -697,7 +697,7 @@ waiting are held until he allows it again.
 **Work, in order**
 
 The steps say what each part must do. The work itself is split into tickets,
-one pull request each, that each deliver something that can be tried. GitHub
+one branch each, that each deliver something that can be tried. Codaset
 holds what blocks what, so tickets from different steps can be under way at
 once.
 

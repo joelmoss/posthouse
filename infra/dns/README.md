@@ -50,10 +50,9 @@ token from the environment, so no file holds it.
 ## Checks
 
 CI runs `dnscontrol check` with the test addresses, at the version in
-`dnscontrol-version`, when a pull request or a push to main changes
-`infra/dns/`, `bin/dns` or the workflow. It has no token, so it can't see
-the live zones: a record changed by hand in Cloudflare shows only in
-`bin/dns`'s preview.
+`dnscontrol-version`, when a push to main changes `infra/dns/`, `bin/dns`
+or the workflow. It has no token, so it can't see the live zones: a record
+changed by hand in Cloudflare shows only in `bin/dns`'s preview.
 
 To move to a new DNSControl version, change `dnscontrol-version` and
 `DNSCONTROL_SHA256` in `.github/workflows/dns.yml` together, from the
