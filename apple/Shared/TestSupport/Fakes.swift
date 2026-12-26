@@ -265,11 +265,14 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                 for (thread, var messages) in _threadMessages {
                     for index in messages.indices
                     where change.messageIds.contains(messages[index].id) {
-                        let add = change.add.filter { !messages[index].labels.contains($0) }
-                        let remove = change.remove.filter(messages[index].labels.contains)
+                        let before = messages[index].labels
+                        var after = before + change.add.filter { !before.contains($0) }
+                        after.removeAll(where: change.remove.contains)
+                        if after.isEmpty { after = [inboxLabel.id] }
+                        let add = after.filter { !before.contains($0) }
+                        let remove = before.filter { !after.contains($0) }
                         if add.isEmpty && remove.isEmpty { continue }
-                        messages[index].labels.append(contentsOf: add)
-                        messages[index].labels.removeAll(where: remove.contains)
+                        messages[index].labels = after
                         done.append(
                             LabelChange(messageIds: [messages[index].id], add: add, remove: remove))
                     }
@@ -279,6 +282,53 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             _labelChanges.append(done)
             return done
         }
+    }
+
+    /// What was done to the first Mailbox's Labels, in order, such as `make Work`.
+    public private(set) var labelEdits: [String] = []
+    /// What the next one asked for is refused with, though `labelRefusal` allowed it.
+    public var refuseNextLabel: LabelRefusal?
+
+    private func editLabels(_ edit: String) throws {
+        if let refusal = refuseNextLabel {
+            refuseNextLabel = nil
+            throw EngineError.LabelRefused(refusal: refusal)
+        }
+        if failNextFlag {
+            failNextFlag = false
+            throw EngineError.Bug(reason: "the disk is full")
+        }
+        labelEdits.append(edit)
+    }
+
+    /// Only whether it is empty, or another's in any case. The engine's own tests cover its rules.
+    public override func labelRefusal(
+        mailboxId: Uuid, name: String, renaming: Uuid?
+    ) throws -> LabelRefusal? {
+        if name.isEmpty { return .empty }
+        let others = [inboxLabel] + moreLabels.filter { $0.id != renaming }
+        let taken = others.first { $0.name.lowercased() == name.lowercased() }
+        return taken.map { .taken(name: $0.name) }
+    }
+
+    public override func createLabel(mailboxId: Uuid, name: String) async throws -> Uuid {
+        try editLabels("make \(name)")
+        let label = MailLabel(id: UUID(), version: 0, name: name, role: nil)
+        moreLabels.append(label)
+        return label.id
+    }
+
+    public override func renameLabel(mailboxId: Uuid, labelId: Uuid, name: String) async throws {
+        try editLabels("rename to \(name)")
+        for index in moreLabels.indices where moreLabels[index].id == labelId {
+            moreLabels[index].name = name
+        }
+    }
+
+    public override func deleteLabel(mailboxId: Uuid, labelId: Uuid) async throws {
+        let label = moreLabels.first { $0.id == labelId }
+        try editLabels("delete \(label?.name ?? "")")
+        moreLabels.removeAll { $0.id == labelId }
     }
 
     /// A Message in Trash counts only towards that, as in the store.

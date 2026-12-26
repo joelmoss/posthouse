@@ -309,13 +309,15 @@ final class ReaderViewController: NSViewController {
 
 /// The reader's scrolling content. It takes the keyboard once a Thread is
 /// shown, so Space, the arrows and Page Up and Down scroll it, `e` archives the
-/// Thread, `#` deletes it, `!` marks a Message as Junk, and `u` and `s` mark the Thread.
+/// Thread, `#` deletes it, `!` marks a Message as Junk, `l` chooses a Label for the Thread, and `u`
+/// and `s` mark it.
 @MainActor
 final class ReaderDocumentView: NSView, ChangesMail {
     var onMark: (MarkedFlag) -> Void = { _ in }
     var onArchive: () -> Void = {}
     var onDelete: () -> Void = {}
     var onJunk: () -> Void = {}
+    var onLabel: () -> Void = {}
     /// The reader whose Thread this shows, which says whether there is
     /// anything to focus.
     weak var reader: Reader?

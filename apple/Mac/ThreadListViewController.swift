@@ -260,14 +260,15 @@ struct ScrollAnchor {
 }
 
 /// The table, with `j` and `k` moving down and up as the arrow keys do, Return or Space opening the
-/// selected Thread, `e` archiving it, `#` deleting it, `!` marking its Message as Junk, and `u` and
-/// `s` marking it.
+/// selected Thread, `e` archiving it, `#` deleting it, `!` marking its Message as Junk, `l`
+/// choosing a Label for it, and `u` and `s` marking it.
 @MainActor
 final class ThreadTableView: NSTableView, ChangesMail {
     var onMark: (MarkedFlag) -> Void = { _ in }
     var onArchive: () -> Void = {}
     var onDelete: () -> Void = {}
     var onJunk: () -> Void = {}
+    var onLabel: () -> Void = {}
     var onOpen: () -> Void = {}
 
     override func keyDown(with event: NSEvent) {

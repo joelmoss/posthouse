@@ -22,6 +22,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         alert.beginSheetModal(for: window) { _ in closed() }
     }
 
+    /// Asks on the window, and hands over the answer. Tests give one.
+    var ask:
+        (NSAlert, NSWindow, _ answered: @escaping (NSApplication.ModalResponse) -> Void) ->
+            Void = { alert, window, answered in
+                alert.beginSheetModal(for: window, completionHandler: answered)
+            }
+    /// Shows the picker over the window. Tests only note it.
+    lazy var showPicker: (LabelPicker) -> Void = { [weak self] in
+        self?.contentViewController?.presentAsSheet($0)
+    }
+    /// Up now, asking for a Label's name.
+    private var naming: LabelNameAlert?
+
     /// Says that a command can't be done. Tests count these.
     var beep: () -> Void = { NSSound.beep() }
     /// The event under way, which a test gives.
@@ -92,7 +105,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             pane.onArchive = { [weak self] in self?.archiveThread(nil) }
             pane.onDelete = { [weak self] in self?.move(.delete) }
             pane.onJunk = { [weak self] in self?.mark(.junk) }
+            pane.onLabel = { [weak self] in self?.chooseLabel(nil) }
         }
+        sidebarController.onNewLabel = { [weak self] in self?.askForNewLabel(in: $0, under: $1) }
+        sidebarController.onRename = { [weak self] in self?.askToRename($0) }
+        sidebarController.onDelete = { [weak self] in self?.askToDelete($0) }
         readerController.movable = { [weak self] in self?.movableMessages ?? .init() }
         readerController.onMove = { [weak self] in
             self?.move($0, message: $1, of: self?.readerTarget)
@@ -109,8 +126,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         listController.onChange = { [weak self] in self?.showToolbar() }
         readerController.onChange = { [weak self] in self?.showToolbar() }
         session.actions.onFailure = { [weak self] in
-            self?.sayChangeFailed()
+            self?.say(
+                "Posthouse couldn’t save that change", because: "Nothing has changed. Try again.")
             self?.showMarks()
+        }
+        session.actions.onLabelRefused = { [weak self] refusal in
+            self?.say(
+                "Posthouse couldn’t save that label",
+                because: refusal.explanation ?? "A label needs a name.")
         }
         watchSignOut()
         showMarks()
@@ -217,9 +240,13 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         return (target, message.id, reader.isInJunk(message))
     }
 
-    /// Moves the Thread, and goes on to the next if that takes it out of the View on show.
     private func move(_ move: MailMove) {
         guard !keyIsHeld else { return }
+        self.move(move, of: target)
+    }
+
+    /// Moves the Thread, and goes on to the next if that takes it out of the View on show.
+    private func move(_ move: MailMove, of target: Target?) {
         guard let target, canMove(move, target) else {
             beep()
             return
@@ -251,6 +278,133 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         if !canMove(move, target) { moveOn(from: target, after: move) }
         showMarks()
     }
+
+    // MARK: - Labels
+
+    /// Shows the person's Labels, to put one on the Thread or take it off. Any other change can
+    /// reach the Thread meanwhile, but not another Thread the choice.
+    @objc func chooseLabel(_ sender: Any?) {
+        guard !keyIsHeld else { return }
+        guard let target, let choices = choices(for: target), window?.attachedSheet == nil else {
+            beep()
+            return
+        }
+        let mailboxID = target.mailboxID
+        showPicker(
+            LabelPicker(choices: choices, refusal: refusal(in: mailboxID)) { [weak self] row in
+                switch row {
+                case .choice(let choice): self?.move(choice.move, of: target)
+                case .make(let name):
+                    self?.session.actions.makeLabel(named: name, in: mailboxID) { label in
+                        self?.sidebarController.reveal(label.id)
+                        self?.move(.label(label.id, name: label.name, on: true), of: target)
+                    }
+                }
+            })
+    }
+
+    /// The Labels to choose from for the Thread, or nil when it can't have any.
+    private func choices(for target: Target?) -> [LabelChoice]? {
+        guard session.takesChanges, let target else { return nil }
+        return session.actions.labelChoices(
+            mailboxID: target.mailboxID, threadID: target.threadID, part: target.part)
+    }
+
+    /// Lists the person's Labels in the menu, each marked if the Thread has it. They are off when
+    /// there is no Thread, or it can't have any.
+    func fillLabels(_ menu: NSMenu) {
+        guard let choices = choices(for: target) else {
+            for name in sidebarController.shownOwnNames {
+                menu.addItem(withTitle: name, action: nil, keyEquivalent: "").isEnabled = false
+            }
+            return
+        }
+        for choice in choices {
+            let item = menu.addItem(
+                withTitle: choice.label.name, action: #selector(toggleLabel(_:)), keyEquivalent: "")
+            item.target = self
+            item.state =
+                switch choice.carried {
+                case .all: .on
+                case .some: .mixed
+                case .none: .off
+                }
+            item.representedObject = choice
+        }
+    }
+
+    /// Does what the menu's item offered, even if the Thread has changed since.
+    @objc func toggleLabel(_ sender: Any?) {
+        guard let choice = (sender as? NSMenuItem)?.representedObject as? LabelChoice else {
+            return
+        }
+        move(choice.move)
+    }
+
+    private func refusal(in mailboxID: Uuid, renaming: Uuid? = nil) -> (String) -> LabelRefusal? {
+        { [weak session] name in
+            try? session?.engine?.labelRefusal(
+                mailboxId: mailboxID, name: name, renaming: renaming)
+        }
+    }
+
+    @objc func newLabel(_ sender: Any?) {
+        guard let mailboxID = listController.list.view?.mailboxId else { return }
+        askForNewLabel(in: mailboxID, under: nil)
+    }
+
+    @objc func renameLabel(_ sender: Any?) { sidebarController.shownOwnLabel.map(askToRename) }
+    @objc func deleteLabel(_ sender: Any?) { sidebarController.shownOwnLabel.map(askToDelete) }
+
+    /// Whether the person can be asked about a Label now.
+    private var canAsk: Bool {
+        session.takesChanges && window?.attachedSheet == nil && naming == nil
+    }
+
+    private func askForNewLabel(in mailboxID: Uuid, under parent: String?) {
+        let naming = LabelNameAlert.toMake(under: parent, refusal: refusal(in: mailboxID))
+        ask(naming) { [weak self] name in
+            self?.session.actions.makeLabel(named: name, in: mailboxID) {
+                self?.sidebarController.reveal($0.id)
+            }
+        }
+    }
+
+    private func askToRename(_ own: SidebarViewController.OwnLabel) {
+        let naming = LabelNameAlert.toRename(
+            own.label.name, nested: own.nested,
+            refusal: refusal(in: own.mailboxID, renaming: own.label.id))
+        ask(naming) { [weak self] name in
+            self?.session.actions.renameLabel(own.label.id, in: own.mailboxID, to: name)
+        }
+    }
+
+    /// Asks for a name, and hands it over if the person agrees.
+    private func ask(_ naming: LabelNameAlert, then use: @escaping (String) -> Void) {
+        guard canAsk, let window else {
+            beep()
+            return
+        }
+        self.naming = naming
+        ask(naming.alert, window) { [weak self] answer in
+            self?.naming = nil
+            if answer == .alertFirstButtonReturn { use(naming.name) }
+        }
+        naming.didShow()
+    }
+
+    private func askToDelete(_ own: SidebarViewController.OwnLabel) {
+        guard canAsk, let window else {
+            beep()
+            return
+        }
+        ask(LabelDeletionAlert.make(own.label.name, nested: own.nested), window) { [weak self] in
+            guard LabelDeletionAlert.agreed($0) else { return }
+            self?.session.actions.deleteLabel(own.label.id, in: own.mailboxID)
+        }
+    }
+
+    // MARK: - After a move
 
     /// Selects the Thread next to one that is leaving the View on show, at once, so the next key
     /// acts on that. One that other mail keeps there stays selected. If the reader showed the same
@@ -363,6 +517,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             menuItem.title = move.title(oneMessage: true)
             menuItem.tag = move == .junk ? Self.setTag : Self.clearTag
             return canMark(marked, move)
+        case #selector(chooseLabel(_:)):
+            return window?.attachedSheet == nil && choices(for: target) != nil
+        case #selector(newLabel(_:)): return canAsk && listController.list.view != nil
+        case #selector(renameLabel(_:)), #selector(deleteLabel(_:)):
+            return canAsk && sidebarController.shownOwnLabel != nil
         default: break
         }
         guard let flag = Self.flag(of: menuItem.action) else { return true }
@@ -375,6 +534,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         if item.action == #selector(archiveThread(_:)) { return canMove(.archive, target) }
+        if item.action == #selector(chooseLabel(_:)) { return choices(for: target) != nil }
         if item.action == #selector(junkMessage(_:)) {
             let marked = junkTarget
             let move = MailMove.junk(of: marked?.isJunk ?? false)
@@ -432,11 +592,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     }
 
     /// Once for however many changes fail before it is closed.
-    private func sayChangeFailed() {
+    private func say(_ message: String, because: String) {
         guard let window, failure == nil else { return }
         let alert = NSAlert()
-        alert.messageText = "Posthouse couldn’t save that change"
-        alert.informativeText = "Nothing has changed. Try again."
+        alert.messageText = message
+        alert.informativeText = because
         failure = alert
         present(alert, window) { [weak self] in self?.failure = nil }
     }
@@ -446,7 +606,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
             .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .archive, .trash,
-            .junk, .markRead, .markStarred,
+            .junk, .label, .markRead, .markStarred,
         ]
     }
 
@@ -463,6 +623,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         case .archive: action = #selector(archiveThread(_:))
         case .trash: action = #selector(trashThread(_:))
         case .junk: action = #selector(junkMessage(_:))
+        case .label: action = #selector(chooseLabel(_:))
         case .markRead: action = #selector(markRead(_:))
         case .markStarred: action = #selector(markStarred(_:))
         default: return nil
@@ -474,6 +635,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         if itemIdentifier == .archive {
             offer(
                 MailMove.archive.title(), symbol: MailMove.archive.symbol, set: true, on: item)
+        }
+        if itemIdentifier == .label {
+            offer("Add or Remove Label", symbol: "tag", set: true, on: item)
         }
         item.isEnabled = validateToolbarItem(item)
         return item
@@ -492,14 +656,15 @@ final class MailWindow: NSWindow {
     }
 }
 
-/// A pane whose keys change mail: `e` archives it, `#` deletes it, `!` marks it as Junk, `u` marks
-/// it as read or unread, and `s` stars it.
+/// A pane whose keys change mail: `e` archives it, `#` deletes it, `!` marks it as Junk, `l` chooses
+/// a Label for it, `u` marks it as read or unread, and `s` stars it.
 @MainActor
 protocol ChangesMail: NSResponder {
     var onMark: (MarkedFlag) -> Void { get set }
     var onArchive: () -> Void { get set }
     var onDelete: () -> Void { get set }
     var onJunk: () -> Void { get set }
+    var onLabel: () -> Void { get set }
 }
 
 extension ChangesMail {
@@ -524,6 +689,7 @@ extension ChangesMail {
         // Lowercased, since Caps Lock makes the s key "S".
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "e": onArchive()
+        case "l": onLabel()
         case "u": onMark(.read)
         case "s": onMark(.starred)
         default: return false
@@ -553,6 +719,7 @@ extension MailMove {
         case .takeOutOfTrash: "trash.slash"
         case .junk: "xmark.bin"
         case .notJunk: "arrow.up.bin"
+        case .label: "tag"
         }
     }
 }
@@ -561,6 +728,7 @@ extension NSToolbarItem.Identifier {
     static let archive = Self("Archive")
     static let trash = Self("Trash")
     static let junk = Self("Junk")
+    static let label = Self("Label")
     static let markRead = Self("MarkRead")
     static let markStarred = Self("MarkStarred")
 }

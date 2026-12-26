@@ -70,7 +70,7 @@ public enum ThreadPart: Sendable {
 }
 
 /// A move of a Thread, or of one Message, from some Views to others.
-public enum MailMove: Sendable {
+public enum MailMove: Sendable, Equatable {
     /// Out of the Inbox, to Archive.
     case archive
     /// To Trash. The other Labels stay, so taking it out puts it back where it was.
@@ -80,6 +80,8 @@ public enum MailMove: Sendable {
     case junk
     /// Out of Junk to the Inbox, for one Message. The server threads it as if it had just arrived.
     case notJunk
+    /// A person's own Label, put on or taken off. What has it stays wherever else it is.
+    case label(Uuid, name: String, on: Bool)
 
     /// The one that moves mail to Trash, or out of it if it is there.
     public static func trash(of inTrash: Bool) -> Self { inTrash ? .takeOutOfTrash : .delete }
@@ -97,6 +99,8 @@ public enum MailMove: Sendable {
         case (.takeOutOfTrash, true): "Move Message Out of Trash"
         case (.junk, _): "Mark as Junk"
         case (.notJunk, _): "Mark as Not Junk"
+        case (.label(_, let name, true), _): "Add Label “\(name)”"
+        case (.label(_, let name, false), _): "Remove Label “\(name)”"
         }
     }
 
@@ -105,9 +109,9 @@ public enum MailMove: Sendable {
 
     /// What it does to those of the Messages it would alter. Nothing, if the Mailbox lacks a Label
     /// it needs. Archiving takes Inbox off those that carry it, and leaves what is in Trash alone.
-    /// A Message with no Label but Trash goes to the Inbox as it comes out, or it would be in no
-    /// View. Marking as Junk takes off every Label but Sent, as mail that arrives as Junk has no
-    /// other, and leaves what is in Trash alone.
+    /// Marking as Junk takes off every Label but Sent, as mail that arrives as Junk has no other,
+    /// and leaves what is in Trash alone. A person's Label goes on nothing in either. The store puts
+    /// a Message that is left with no Label in the Inbox.
     fileprivate func changes(to messages: [Message], labels: SystemLabels) -> [LabelChange] {
         func change(
             _ which: (Message) -> Bool, add: [Uuid] = [], remove: [Uuid] = []
@@ -129,11 +133,7 @@ public enum MailMove: Sendable {
             changes = [change({ !$0.isIn(trash) }, add: [trash])]
         case .takeOutOfTrash:
             guard let trash else { return [] }
-            let inbox = [labels.inbox].compactMap(\.self)
-            changes = [
-                change({ $0.isIn(trash) && $0.labels != [trash] }, remove: [trash]),
-                change({ $0.labels == [trash] }, add: inbox, remove: [trash]),
-            ]
+            changes = [change({ $0.isIn(trash) }, remove: [trash])]
         case .junk:
             guard let junk = labels.junk else { return [] }
             // Another Device may have archived it since, so that is named whether it shows or not.
@@ -149,6 +149,11 @@ public enum MailMove: Sendable {
             changes = [
                 change({ !$0.isIn(trash) && $0.isIn(junk) }, add: [inbox], remove: [junk])
             ]
+        case .label(let label, _, let on):
+            let which = { (message: Message) in
+                !message.isIn(trash) && !message.isIn(labels.junk) && message.isIn(label) != on
+            }
+            changes = [on ? change(which, add: [label]) : change(which, remove: [label])]
         }
         return changes.filter { !$0.messageIds.isEmpty }
     }
@@ -157,11 +162,17 @@ public enum MailMove: Sendable {
 /// The IDs of the System labels that moves name, for those the Mailbox has.
 struct SystemLabels {
     var inbox, archive, sent, junk, trash: Uuid?
+
+    init(_ labels: [MailLabel]) {
+        func id(_ role: LabelRole) -> Uuid? { labels.first { $0.role == role }?.id }
+        (inbox, archive, sent) = (id(.inbox), id(.archive), id(.sent))
+        (junk, trash) = (id(.junk), id(.trash))
+    }
 }
 
-enum VoiceOver {
+public enum VoiceOver {
     /// Says a line. A quiet one waits for what is being read.
-    static func say(_ line: String, quietly: Bool) {
+    public static func say(_ line: String, quietly: Bool) {
         var line = AttributedString(line)
         line.accessibilitySpeechAnnouncementPriority = quietly ? .low : .high
         AccessibilityNotification.Announcement(line).post()
@@ -174,6 +185,9 @@ enum VoiceOver {
 public final class MailActions {
     /// Called when a change the person asked for couldn't be kept, so it won't happen.
     public var onFailure: (() -> Void)?
+    /// Called when a Label couldn't have the name asked for after all, as when another Device's has
+    /// just come with it.
+    public var onLabelRefused: ((LabelRefusal) -> Void)?
     /// Says a line through VoiceOver. A quiet one waits for what is being read.
     var announce: (_ line: String, _ quietly: Bool) -> Void = VoiceOver.say
 
@@ -294,7 +308,7 @@ public final class MailActions {
                 guard let carried, carried.contains(inbox) else { return false }
                 // Without mail in Junk, all it has out of Trash is in the one part.
                 if !(labels.junk.map(carried.contains) ?? false) { return part != .junk }
-            case .junk, .notJunk: break
+            case .junk, .notJunk, .label: break
             }
         }
         guard let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID) else {
@@ -320,6 +334,59 @@ public final class MailActions {
         let messages = thread.filter { !$0.isIn(labels.trash) && (!inJunk || $0.isIn(junk)) }
         guard let only = messages.first, messages.count == 1 else { return nil }
         return (only.id, only.isIn(junk))
+    }
+
+    /// The person's own Labels, A–Z, and whether this part of the Thread has each, once what has been
+    /// asked for is done. Nil if it can't have any: mail in Trash or Junk, or none at all.
+    public func labelChoices(
+        mailboxID: Uuid, threadID: Uuid, part: ThreadPart
+    ) -> [LabelChoice]? {
+        guard part == .rest, let engine = session?.engine,
+            let held = try? engine.labels(mailboxId: mailboxID),
+            let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
+        else { return nil }
+        let labels = SystemLabels(held)
+        let messages = afterPending(thread, of: threadID, labels: labels)
+            .filter { part.holds($0, labels) }
+        guard !messages.isEmpty else { return nil }
+        return held.filter { $0.role == nil }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            .map { label in
+                let count = messages.count { $0.labels.contains(label.id) }
+                return LabelChoice(
+                    label: label,
+                    carried: count == 0 ? .none : count == messages.count ? .all : .some)
+            }
+    }
+
+    /// Makes a Label, then hands it over, so it can be put on mail at once. It isn't undone: it can
+    /// be deleted.
+    public func makeLabel(
+        named name: String, in mailboxID: Uuid,
+        then: @escaping @MainActor (MailLabel) -> Void = { _ in }
+    ) {
+        enqueue(byPerson: true) { actions, engine in
+            let id = try await engine.createLabel(mailboxId: mailboxID, name: name)
+            actions.announce("Label made", false)
+            let made = try engine.labels(mailboxId: mailboxID).first { $0.id == id }
+            if let made { then(made) }
+        }
+    }
+
+    /// Renames a Label, and those nested under it.
+    public func renameLabel(_ labelID: Uuid, in mailboxID: Uuid, to name: String) {
+        enqueue(byPerson: true) { actions, engine in
+            try await engine.renameLabel(mailboxId: mailboxID, labelId: labelID, name: name)
+            actions.announce("Label renamed", false)
+        }
+    }
+
+    /// Deletes a Label, which takes it off every Message and deletes none. The person has been asked.
+    public func deleteLabel(_ labelID: Uuid, in mailboxID: Uuid) {
+        enqueue(byPerson: true) { actions, engine in
+            try await engine.deleteLabel(mailboxId: mailboxID, labelId: labelID)
+            actions.announce("Label deleted", false)
+        }
     }
 
     /// Some of the reader's Messages, by what can be done to them.
@@ -385,6 +452,9 @@ public final class MailActions {
                 where change.messageIds.contains(messages[index].id) {
                     messages[index].labels.removeAll { (change.add + change.remove).contains($0) }
                     messages[index].labels += change.add
+                    if messages[index].labels.isEmpty {
+                        messages[index].labels = [labels.inbox].compactMap(\.self)
+                    }
                 }
             }
         }
@@ -498,6 +568,8 @@ public final class MailActions {
             case .labels(_, _, .junk, let undone): undone ? "Moved out of Junk" : "Marked as junk"
             case .labels(_, _, .notJunk, let undone):
                 undone ? "Moved back to Junk" : "Marked as not junk"
+            case .labels(_, _, .label(_, let name, let on), let undone):
+                on != undone ? "Added label \(name)" : "Removed label \(name)"
             }
         }
 
@@ -542,6 +614,8 @@ public final class MailActions {
                 return true
             } catch EngineError.SignedOut {
                 if byPerson { session.changeMissed() }
+            } catch EngineError.LabelRefused(let refusal) {
+                onLabelRefused?(refusal)
             } catch EngineError.NotFound {
                 // The Mailbox has gone, and what it was for with it.
             } catch {
@@ -590,11 +664,7 @@ public final class MailActions {
 
 extension Engine {
     func systemLabels(of mailboxID: Uuid) throws -> SystemLabels {
-        let labels = try labels(mailboxId: mailboxID)
-        func id(_ role: LabelRole) -> Uuid? { labels.first { $0.role == role }?.id }
-        return SystemLabels(
-            inbox: id(.inbox), archive: id(.archive), sent: id(.sent), junk: id(.junk),
-            trash: id(.trash))
+        SystemLabels(try labels(mailboxId: mailboxID))
     }
 
     /// The Thread the Message is in now, if there is a Message and the store holds it.

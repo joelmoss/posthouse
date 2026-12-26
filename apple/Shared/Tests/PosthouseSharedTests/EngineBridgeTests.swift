@@ -32,4 +32,7 @@ import PosthouseShared
     #expect(try engine.rowCount(view: view) == 0)
     #expect(try engine.rows(view: view, offset: 0, limit: 50).isEmpty)
     #expect(try engine.mailboxes().isEmpty)
+    // By the server's own rule, which only the engine has.
+    let refusal = try engine.labelRefusal(mailboxId: UUID(), name: " /\u{0}/ ", renaming: nil)
+    #expect(refusal == .empty)
 }

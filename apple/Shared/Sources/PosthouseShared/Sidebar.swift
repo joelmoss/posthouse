@@ -3,18 +3,17 @@ import Observation
 
 /// The sidebar's Mailboxes, each with its Labels in the order the sidebar
 /// lists them: the System labels Inbox, Archive, Sent, Drafts, Junk and
-/// Trash, then the rest A–Z.
+/// Trash, then the rest A–Z, each with those nested under it.
 ///
-/// The engine says nothing when only a Label changes, but a sync that
-/// changes one ends with a status, so each status and each change to a View
-/// reads the Mailboxes and Labels again.
+/// A sync that changes a Mailbox ends with a status, so each status and each
+/// change to a View reads the Mailboxes and Labels again.
 @MainActor
 public final class Sidebar {
     public struct Section: Equatable, Sendable {
         public let mailbox: Mailbox
         /// The Mailbox's primary address, or "Mailbox" without one.
         public let title: String
-        public let labels: [MailLabel]
+        public let labels: [LabelNode]
 
         /// The View of one of this Mailbox's Labels.
         public func view(of label: MailLabel) -> MailView {
@@ -58,7 +57,7 @@ public final class Sidebar {
                 Section(
                     mailbox: mailbox,
                     title: mailbox.primaryAddress ?? "Mailbox",
-                    labels: try engine.labels(mailboxId: mailbox.id).sorted(by: Self.listsBefore))
+                    labels: LabelNode.tree(of: try engine.labels(mailboxId: mailbox.id)))
             }
         } catch EngineError.SignedOut {
             return []
@@ -66,18 +65,5 @@ public final class Sidebar {
             session.report(.error, "couldn't read the sidebar: \(error)")
             return sections
         }
-    }
-
-    private static let systemOrder: [LabelRole] = [
-        .inbox, .archive, .sent, .drafts, .junk, .trash,
-    ]
-
-    /// System labels first, in their fixed order, then the rest by name as
-    /// Finder sorts them.
-    private static func listsBefore(_ a: MailLabel, _ b: MailLabel) -> Bool {
-        let rankA = a.role.flatMap(systemOrder.firstIndex) ?? systemOrder.count
-        let rankB = b.role.flatMap(systemOrder.firstIndex) ?? systemOrder.count
-        if rankA != rankB { return rankA < rankB }
-        return a.name.localizedStandardCompare(b.name) == .orderedAscending
     }
 }

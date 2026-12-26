@@ -100,6 +100,9 @@ tests=(
   ThreadRowViewTests/aRowLooksRightInEachState
   ReaderPictureTests/aThreadPartlyInTrashLooksRight
   ReaderPictureTests/aMessageInJunkLooksRight
+  LabelPictureTests/theSidebarLooksRightWithNestedLabels
+  LabelPictureTests/thePickerLooksRight
+  LabelPictureTests/theNameFieldLooksRight
 )
 only=()
 if [ -n "$record" ]; then

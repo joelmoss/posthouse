@@ -109,11 +109,24 @@ enum MainMenu {
         menu.addItem(
             withTitle: "Sync Now", action: #selector(AppDelegate.syncNow(_:)), keyEquivalent: "n"
         ).keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(.separator())
+        menu.addItem(
+            withTitle: "New Label…", action: #selector(MainWindowController.newLabel(_:)),
+            keyEquivalent: "")
+        // For the Label whose View is on show. The sidebar's own menu does the same for any.
+        menu.addItem(
+            withTitle: "Rename Label…", action: #selector(MainWindowController.renameLabel(_:)),
+            keyEquivalent: "")
+        menu.addItem(
+            withTitle: "Delete Label…", action: #selector(MainWindowController.deleteLabel(_:)),
+            keyEquivalent: "")
         return menu
     }
 
+    private static let labels = LabelsMenu()
+
     /// The window says which of each pair applies to the Thread it acts on, or the Message. `e`,
-    /// `#`, `!`, `u` and `s` do the same in the Thread list and the reader.
+    /// `#`, `!`, `l`, `u` and `s` do the same in the Thread list and the reader.
     private static func messageMenu() -> NSMenu {
         let menu = NSMenu(title: "Message")
         // As Mail's Archive, Mark as Unread and Flag.
@@ -135,6 +148,14 @@ enum MainMenu {
             withTitle: "Mark as Junk", action: #selector(MainWindowController.junkMessage(_:)),
             keyEquivalent: "j"
         ).keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(.separator())
+        menu.addItem(
+            withTitle: "Add or Remove Label…",
+            action: #selector(MainWindowController.chooseLabel(_:)), keyEquivalent: "l"
+        ).keyEquivalentModifierMask = [.command, .control]
+        let labelsMenu = NSMenu(title: "Labels")
+        labelsMenu.delegate = labels
+        menu.addItem(submenu(labelsMenu))
         menu.addItem(.separator())
         menu.addItem(
             withTitle: "Mark as Read", action: #selector(MainWindowController.markRead(_:)),

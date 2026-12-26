@@ -31,7 +31,7 @@ import PosthouseTestSupport
     let sidebar = Sidebar(session: session)
 
     #expect(sidebar.sections.map(\.title) == ["joel@example.com", "Mailbox"])
-    #expect(sidebar.sections[1].view(of: sidebar.sections[1].labels[0]).mailboxId == other.id)
+    #expect(sidebar.sections[1].view(of: sidebar.sections[1].labels[0].label!).mailboxId == other.id)
 }
 
 @MainActor

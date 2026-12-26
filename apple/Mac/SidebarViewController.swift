@@ -3,12 +3,27 @@ import PosthouseShared
 import SwiftUI
 
 /// The sidebar: each Mailbox, headed by its primary address, with its
-/// Labels in a source list, and the sync status at its foot. Picking a
-/// Label shows its View in the Thread list.
+/// Labels in a source list, one with a slash in its name nested under
+/// another, and the sync status at its foot. Picking a Label shows its View
+/// in the Thread list. A menu on each row makes, renames and deletes Labels,
+/// and a button at the foot makes one.
 @MainActor
 final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
-    NSOutlineViewDelegate
+    NSOutlineViewDelegate, NSMenuDelegate
 {
+    /// A Label that a person made, to rename or delete.
+    struct OwnLabel {
+        let mailboxID: Uuid
+        let label: MailLabel
+        /// How many Labels are nested under it.
+        let nested: Int
+    }
+
+    /// Asks for a new Label in this Mailbox, nested under the one of this name if one is given.
+    var onNewLabel: (_ mailboxID: Uuid, _ parent: String?) -> Void = { _, _ in }
+    var onRename: (OwnLabel) -> Void = { _ in }
+    var onDelete: (OwnLabel) -> Void = { _ in }
+    let newLabelButton = NSButton()
     let outlineView = NSOutlineView()
     private let sidebar: Sidebar
     private let list: ThreadList
@@ -18,8 +33,10 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     private var mailboxItems: [MailboxItem] = []
     /// Selection and expansion changes made here, not by the person.
     private var isRestoring = false
-    /// The Mailboxes the person has collapsed, kept through reloads.
-    private var collapsed: Set<Uuid> = []
+    /// The rows the person has collapsed, by `SidebarItem.key`, kept through reloads.
+    private var collapsed: Set<String> = []
+    /// A Label just made, to bring into view once it is listed.
+    private var revealing: Uuid?
     /// How many times the rows were rebuilt after a change.
     private(set) var reloads = 0
 
@@ -47,6 +64,17 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
         outlineView.setAccessibilityLabel("Mailboxes")
         outlineView.dataSource = self
         outlineView.delegate = self
+        let menu = NSMenu()
+        menu.delegate = self
+        outlineView.menu = menu
+
+        newLabelButton.image = NSImage(
+            systemSymbolName: "plus", accessibilityDescription: "New Label")
+        newLabelButton.isBordered = false
+        newLabelButton.contentTintColor = .secondaryLabelColor
+        newLabelButton.toolTip = "New Label"
+        newLabelButton.target = self
+        newLabelButton.action = #selector(newLabelInShownMailbox)
 
         let scrollView = NSScrollView()
         scrollView.documentView = outlineView
@@ -56,7 +84,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
 
         let footer = NSHostingView(rootView: SyncStatusFooter(session: session))
         let view = NSView()
-        for subview in [scrollView, footer] as [NSView] {
+        for subview in [scrollView, footer, newLabelButton] as [NSView] {
             subview.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(subview)
         }
@@ -66,7 +94,11 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: footer.topAnchor),
             footer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            footer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            footer.trailingAnchor.constraint(equalTo: newLabelButton.leadingAnchor),
+            newLabelButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            newLabelButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            newLabelButton.widthAnchor.constraint(equalToConstant: 24),
+            newLabelButton.heightAnchor.constraint(equalToConstant: 24),
             footer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
         self.view = view
@@ -83,25 +115,65 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
 
     private func reload() {
         mailboxItems = sidebar.sections.map { section in
-            MailboxItem(
-                id: section.mailbox.id,
-                title: section.title,
-                labels: section.labels.map { label in
-                    LabelItem(label: label, view: section.view(of: label))
-                })
+            let mailboxID = section.mailbox.id
+            return MailboxItem(
+                id: mailboxID, title: section.title,
+                labels: section.labels.map { LabelItem($0, in: mailboxID) })
+        }
+        if let revealing {
+            for item in mailboxItems {
+                guard let path = item.path(to: revealing) else { continue }
+                collapsed.subtract(path.map(\.key))
+            }
         }
         isRestoring = true
         outlineView.reloadData()
-        for item in mailboxItems where !collapsed.contains(item.id) {
-            outlineView.expandItem(item)
-        }
+        mailboxItems.forEach(expand)
         isRestoring = false
         selectShownView()
+        if let revealing, let item = allLabels.first(where: { $0.node.label?.id == revealing }) {
+            outlineView.scrollRowToVisible(outlineView.row(forItem: item))
+            self.revealing = nil
+        }
+    }
+
+    /// Expands the row, and those under it, but for any the person has collapsed.
+    private func expand(_ item: SidebarItem) {
+        guard !item.labels.isEmpty else { return }
+        if !collapsed.contains(item.key) { outlineView.expandItem(item) }
+        item.labels.forEach(expand)
+    }
+
+    /// Brings a Label just made into view, though what it is nested under is collapsed.
+    func reveal(_ labelID: Uuid) {
+        revealing = labelID
+        reload()
+    }
+
+    private var allLabels: some Sequence<LabelItem> {
+        mailboxItems.lazy.flatMap(\.allLabels)
+    }
+
+    /// The Label whose View is on show, if a person made it.
+    var shownOwnLabel: OwnLabel? {
+        allLabels.first { $0.view == list.view }.flatMap(ownLabel)
+    }
+
+    /// The names of the Labels a person made in the Mailbox on show.
+    var shownOwnNames: [String] {
+        allLabels.filter { $0.mailboxID == list.view?.mailboxId }
+            .compactMap { ownLabel($0)?.label.name }
+    }
+
+    private func ownLabel(_ item: LabelItem) -> OwnLabel? {
+        guard let label = item.node.label, label.role == nil else { return nil }
+        let nested = item.allLabels.count { $0.node.label != nil }
+        return OwnLabel(mailboxID: item.mailboxID, label: label, nested: nested)
     }
 
     /// Selects the row of the View the Thread list shows.
     private func selectShownView() {
-        let item = mailboxItems.lazy.flatMap(\.labels).first { $0.view == self.list.view }
+        let item = allLabels.first { $0.view == self.list.view }
         let row = item.map(outlineView.row(forItem:)) ?? -1
         guard row != outlineView.selectedRow else { return }
         isRestoring = true
@@ -116,22 +188,16 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     // MARK: - Outline
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-        switch item {
-        case nil: mailboxItems.count
-        case let mailbox as MailboxItem: mailbox.labels.count
-        default: 0
-        }
+        guard let item else { return mailboxItems.count }
+        return (item as? SidebarItem)?.labels.count ?? 0
     }
 
     func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
-        switch item {
-        case let mailbox as MailboxItem: mailbox.labels[index]
-        default: mailboxItems[index]
-        }
+        (item as? SidebarItem)?.labels[index] ?? mailboxItems[index]
     }
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-        item is MailboxItem
+        item is MailboxItem || (item as? SidebarItem)?.labels.isEmpty == false
     }
 
     func outlineView(_ outlineView: NSOutlineView, isGroupItem item: Any) -> Bool {
@@ -139,7 +205,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     }
 
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
-        item is LabelItem
+        (item as? LabelItem)?.view != nil
     }
 
     func outlineView(
@@ -156,7 +222,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
             let cell =
                 outlineView.makeView(withIdentifier: LabelCell.identifier, owner: self)
                 as? LabelCell ?? LabelCell()
-            cell.show(label.label)
+            cell.show(label.node)
             return cell
         default:
             return nil
@@ -165,47 +231,135 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !isRestoring else { return }
-        guard let item = outlineView.item(atRow: outlineView.selectedRow) as? LabelItem else {
+        let item = outlineView.item(atRow: outlineView.selectedRow) as? LabelItem
+        guard let view = item?.view else {
             // Nothing selected, as after a ⌘-click: the list still shows its
             // View, so the sidebar says so.
             selectShownView()
             return
         }
-        list.show(item.view)
+        list.show(view)
     }
 
     func outlineViewItemDidCollapse(_ notification: Notification) {
-        guard !isRestoring, let item = notification.userInfo?["NSObject"] as? MailboxItem
+        guard !isRestoring, let item = notification.userInfo?["NSObject"] as? SidebarItem
         else { return }
-        collapsed.insert(item.id)
+        collapsed.insert(item.key)
     }
 
     func outlineViewItemDidExpand(_ notification: Notification) {
-        guard !isRestoring, let item = notification.userInfo?["NSObject"] as? MailboxItem
+        guard !isRestoring, let item = notification.userInfo?["NSObject"] as? SidebarItem
         else { return }
-        collapsed.remove(item.id)
+        collapsed.remove(item.key)
+        // Those under it were out of sight, and AppKit has forgotten which were expanded.
+        isRestoring = true
+        item.labels.forEach(expand)
+        isRestoring = false
+        selectShownView()
+    }
+
+    // MARK: - Changing Labels
+
+    @objc private func newLabelInShownMailbox() {
+        guard let mailboxID = list.view?.mailboxId else { return }
+        onNewLabel(mailboxID, nil)
+    }
+
+    /// The row's menu. Away from any row, it is for the Mailbox on show.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        fill(menu, forRow: outlineView.clickedRow)
+    }
+
+    /// Offers what can be done to the row's Label. A System label can be neither renamed nor
+    /// deleted, and nor can a name that no Label has.
+    func fill(_ menu: NSMenu, forRow row: Int) {
+        let item = outlineView.item(atRow: row) as? SidebarItem
+        guard session.takesChanges, let mailboxID = item?.mailboxID ?? list.view?.mailboxId else {
+            return
+        }
+        menu.addItem(
+            MenuItem("New Label…") { [weak self] in self?.onNewLabel(mailboxID, nil) })
+        guard let label = item as? LabelItem, label.node.label?.role == nil else { return }
+        let path = label.node.path
+        menu.addItem(
+            MenuItem("New Label Under “\(label.node.name)”…") { [weak self] in
+                self?.onNewLabel(mailboxID, path)
+            })
+        guard let own = ownLabel(label) else { return }
+        menu.addItem(.separator())
+        menu.addItem(MenuItem("Rename Label…") { [weak self] in self?.onRename(own) })
+        menu.addItem(MenuItem("Delete Label…") { [weak self] in self?.onDelete(own) })
     }
 }
 
-private final class MailboxItem {
-    let id: Uuid
-    let title: String
+/// A menu item that does what it holds.
+@MainActor
+private final class MenuItem: NSMenuItem {
+    private let run: () -> Void
+
+    init(_ title: String, run: @escaping () -> Void) {
+        self.run = run
+        super.init(title: title, action: #selector(chosen), keyEquivalent: "")
+        target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    @objc private func chosen() { run() }
+}
+
+/// A row, and those under it.
+private class SidebarItem {
+    let mailboxID: Uuid
+    /// What it is known by from one reload to the next.
+    let key: String
     let labels: [LabelItem]
 
-    init(id: Uuid, title: String, labels: [LabelItem]) {
-        self.id = id
-        self.title = title
+    init(mailboxID: Uuid, key: String, labels: [LabelItem]) {
+        self.mailboxID = mailboxID
+        self.key = key
         self.labels = labels
+    }
+
+    /// Every row below it, in order.
+    var allLabels: [LabelItem] { labels.flatMap { [$0] + $0.allLabels } }
+
+    /// The rows from this one down to the Label's, that one left out, if it is under here.
+    func path(to labelID: Uuid) -> [SidebarItem]? {
+        for item in labels {
+            if item.node.label?.id == labelID { return [self] }
+            if let path = item.path(to: labelID) { return [self] + path }
+        }
+        return nil
     }
 }
 
-private final class LabelItem {
-    let label: MailLabel
-    let view: MailView
+private final class MailboxItem: SidebarItem {
+    let title: String
 
-    init(label: MailLabel, view: MailView) {
-        self.label = label
-        self.view = view
+    init(id: Uuid, title: String, labels: [LabelItem]) {
+        self.title = title
+        super.init(mailboxID: id, key: id.uuidString, labels: labels)
+    }
+}
+
+private final class LabelItem: SidebarItem {
+    let node: LabelNode
+    /// Nil for a name that no Label has.
+    let view: MailView?
+
+    init(_ node: LabelNode, in mailboxID: Uuid) {
+        self.node = node
+        view = node.label.map { MailView(mailboxId: mailboxID, labelId: $0.id) }
+        super.init(
+            mailboxID: mailboxID,
+            // By its ID, so one stays as it is when it is renamed.
+            key: node.label?.id.uuidString ?? "\(mailboxID)/\(node.path.lowercased())",
+            labels: node.children.map { LabelItem($0, in: mailboxID) })
     }
 }
 
@@ -235,7 +389,7 @@ private final class HeaderCell: NSTableCellView {
     }
 }
 
-/// A Label: its symbol and name.
+/// A Label: its symbol, and its name without what it is nested under.
 @MainActor
 final class LabelCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("Label")
@@ -267,10 +421,14 @@ final class LabelCell: NSTableCellView {
         fatalError("not from a nib")
     }
 
-    func show(_ label: MailLabel) {
-        textField?.stringValue = label.name
-        imageView?.image = NSImage(
-            systemSymbolName: Self.symbol(for: label.role), accessibilityDescription: nil)
+    func show(_ node: LabelNode) {
+        textField?.stringValue = node.name
+        // A name no Label has can't be picked, and looks it.
+        textField?.textColor = node.label == nil ? .secondaryLabelColor : .labelColor
+        toolTip = node.path
+        imageView?.image = node.label.flatMap {
+            NSImage(systemSymbolName: Self.symbol(for: $0.role), accessibilityDescription: nil)
+        }
     }
 
     private static func symbol(for role: LabelRole?) -> String {

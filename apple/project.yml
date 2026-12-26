@@ -75,6 +75,8 @@ targets:
       - Mac/MainWindowController.swift
       - Mac/ReaderViewController.swift
       - Mac/SignOutAlert.swift
+      - Mac/LabelAlerts.swift
+      - Mac/LabelPicker.swift
     dependencies:
       - package: PosthouseShared
         products: [PosthouseShared, PosthouseTestSupport]

@@ -58,6 +58,9 @@ extension DroppedAction {
         let why =
             switch reason {
             case .rejected(let title): "The server refused it: \(title)."
+            case .otherLabelUsed:
+                "Another device had already made one called that. Mail you added to yours has that "
+                    + "one instead."
             case .mailboxGone: "You can’t open its mailbox any more."
             case .tooOld: "It waited over 90 days to reach the server."
             }
@@ -65,6 +68,14 @@ extension DroppedAction {
     }
 
     private var what: String {
+        switch labelChange {
+        case .make(let name): return "make the label “\(name)”"
+        case .rename(let from?, let to): return "rename the label “\(from)” to “\(to)”"
+        case .rename(nil, let to): return "rename a label to “\(to)”"
+        case .delete(let name?): return "delete the label “\(name)”"
+        case .delete(nil): return "delete a label"
+        case nil: break
+        }
         let mail =
             switch (messageCount, subject) {
             case (2..., _): "\(messageCount) messages"
@@ -77,8 +88,13 @@ extension DroppedAction {
         if added.contains(.junk) { return "mark \(mail) as junk" }
         if removed.contains(.junk) { return "mark \(mail) as not junk" }
         // One that was in Archive already only loses Inbox.
-        if added.contains(.archive) || removed.contains(.inbox) { return "archive \(mail)" }
+        let own = addLabels.first { $0.role == nil }
+        if added.contains(.archive) || removed.contains(.inbox) && own == nil {
+            return "archive \(mail)"
+        }
         if added.contains(.inbox) { return "move \(mail) back to Inbox" }
+        if let own { return "add the label “\(own.name)” to \(mail)" }
+        if let own = removeLabels.first { return "take the label “\(own.name)” off \(mail)" }
         // Its Labels may have gone since, so it names none.
         if add.isEmpty && remove.isEmpty { return "change the labels of \(mail)" }
         if add.contains(.starred) { return "star \(mail)" }

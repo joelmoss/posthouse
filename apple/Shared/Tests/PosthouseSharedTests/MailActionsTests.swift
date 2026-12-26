@@ -844,11 +844,13 @@ private struct Junkable {
 private func dropped(
     _ position: Int64 = 1, add: [Flag] = [.starred], remove: [Flag] = [], count: UInt32 = 1,
     subject: String? = "Lunch", reason: DropReason = .tooOld,
-    addLabels: [MailLabel] = [], removeLabels: [MailLabel] = []
+    addLabels: [MailLabel] = [], removeLabels: [MailLabel] = [],
+    labelChange: DroppedLabelChange? = nil
 ) -> DroppedAction {
     DroppedAction(
         position: position, add: add, remove: remove, addLabels: addLabels,
-        removeLabels: removeLabels, messageCount: count, subject: subject, reason: reason)
+        removeLabels: removeLabels, labelChange: labelChange, messageCount: count, subject: subject,
+        reason: reason)
 }
 
 @MainActor
@@ -888,6 +890,15 @@ private func dropped(
         dropped(add: []),
         dropped(add: [], addLabels: [junk], removeLabels: [inbox, archive]),
         dropped(add: [], addLabels: [inbox], removeLabels: [junk]),
+        dropped(add: [], addLabels: [aLabel("Work")]),
+        dropped(add: [], count: 3, removeLabels: [aLabel("Work")]),
+        // As undoing that does, for a Message it left in the Inbox.
+        dropped(add: [], addLabels: [aLabel("Work")], removeLabels: [inbox]),
+        dropped(add: [], labelChange: .make(name: "Work")),
+        dropped(add: [], labelChange: .rename(from: "Work", to: "Jobs")),
+        dropped(add: [], labelChange: .rename(from: nil, to: "Jobs")),
+        dropped(add: [], labelChange: .delete(name: "Work")),
+        dropped(add: [], labelChange: .delete(name: nil)),
     ]
     let why = "It waited over 90 days to reach the server."
     #expect(
@@ -900,7 +911,20 @@ private func dropped(
             "Posthouse couldn’t change the labels of “Lunch”. \(why)",
             "Posthouse couldn’t mark “Lunch” as junk. \(why)",
             "Posthouse couldn’t mark “Lunch” as not junk. \(why)",
+            "Posthouse couldn’t add the label “Work” to “Lunch”. \(why)",
+            "Posthouse couldn’t take the label “Work” off 3 messages. \(why)",
+            "Posthouse couldn’t add the label “Work” to “Lunch”. \(why)",
+            "Posthouse couldn’t make the label “Work”. \(why)",
+            "Posthouse couldn’t rename the label “Work” to “Jobs”. \(why)",
+            "Posthouse couldn’t rename a label to “Jobs”. \(why)",
+            "Posthouse couldn’t delete the label “Work”. \(why)",
+            "Posthouse couldn’t delete a label. \(why)",
         ])
+    let taken = dropped(add: [], reason: .otherLabelUsed, labelChange: .make(name: "Work"))
+    #expect(
+        taken.explanation
+            == "Posthouse couldn’t make the label “Work”. Another device had already made one called "
+            + "that. Mail you added to yours has that one instead.")
 }
 
 @MainActor
