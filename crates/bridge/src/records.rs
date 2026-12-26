@@ -899,6 +899,55 @@ mod tests {
         }
     }
 
+    /// Only for a Label being made: one renamed keeps its own name.
+    #[test]
+    fn a_label_that_gave_way_to_anothers_says_so() {
+        let dropped = |change, label_id| {
+            DroppedAction::from(engine_store::DroppedAction {
+                position: 1,
+                change,
+                labels: vec![protocol::Label {
+                    id: Uuid::nil(),
+                    version: 1,
+                    name: "Work".into(),
+                    role: None,
+                }],
+                subject: None,
+                reason: engine_store::DropReason::Rejected(protocol::Problem {
+                    kind: "https://posthouse.email/problems/label-name-taken".into(),
+                    title: "Another label has that name".into(),
+                    status: 422,
+                    detail: None,
+                    label_id,
+                }),
+            })
+        };
+        let (label_id, name) = (Uuid::nil(), "Jobs".to_owned());
+        let make = protocol::Change::CreateLabel {
+            label_id,
+            name: name.clone(),
+        };
+        let rename = protocol::Change::RenameLabel { label_id, name };
+        let refused = DropReason::Rejected {
+            title: "Another label has that name".into(),
+        };
+
+        let made = dropped(make.clone(), Some(Uuid::max()));
+        assert_eq!(made.reason, DropReason::OtherLabelUsed);
+        let make_jobs = DroppedLabelChange::Make {
+            name: "Jobs".into(),
+        };
+        assert_eq!(made.label_change, Some(make_jobs));
+        assert_eq!(dropped(make, None).reason, refused);
+        let renamed = dropped(rename, Some(Uuid::max()));
+        assert_eq!(renamed.reason, refused);
+        let rename_jobs = DroppedLabelChange::Rename {
+            from: Some("Work".into()),
+            to: "Jobs".into(),
+        };
+        assert_eq!(renamed.label_change, Some(rename_jobs));
+    }
+
     #[test]
     fn the_servers_times_cross_as_timestamps() {
         let m = Message::try_from(message(Some("2026-12-02T09:14:02Z"))).unwrap();

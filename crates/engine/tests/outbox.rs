@@ -2301,3 +2301,52 @@ async fn a_label_made_before_a_restore_is_made_again_or_gives_way() {
         assert_eq!(m.dropped().len(), usize::from(taken));
     }
 }
+
+/// The server refuses it, so the Label is back, on the mail it was on.
+#[tokio::test(start_paused = true)]
+async fn a_rename_or_a_delete_the_server_refuses_is_undone_and_told() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let work = m.work();
+    m.relabel(&[1], &[], &[m.inbox]).await;
+    m.go_online().await;
+    let before = m.labels()[0].clone();
+    m.go_offline().await;
+    d.server.add_label(d.mailbox, "Jobs");
+    m.rename(work, "jobs").await.unwrap();
+    assert_eq!(m.names()[0], ["jobs"]);
+    m.go_online().await;
+    assert_eq!(m.names(), [["Jobs", "Work"], ["Jobs", "Work"]]);
+
+    m.go_offline().await;
+    m.remove(work).await;
+    assert_eq!(m.row_in(work), None);
+    d.server.reject_next("system-label");
+    m.go_online().await;
+
+    assert_eq!(m.names()[0], ["Jobs", "Work"]);
+    assert_eq!(m.labels()[0], before);
+    assert!(m.row_in(work).is_some());
+    let dropped = d.store().dropped_actions().unwrap();
+    let names = dropped.iter().map(|dropped| dropped.labels[0].name.clone());
+    assert_eq!(names.collect::<Vec<_>>(), ["Work", "Work"]);
+}
+
+/// All of it before the server hears any: the undo still names the Label.
+#[tokio::test(start_paused = true)]
+async fn undoing_junk_after_its_label_was_deleted_here_shows_it_in_the_inbox() {
+    let m = Mixed::new().await;
+    let work = m.work();
+    m.relabel(&[1], &[], &[m.inbox]).await;
+    m.go_online().await;
+    m.go_offline().await;
+    let marked = m.relabel(&[1], &[m.junk()], &[m.inbox, work]).await;
+    m.remove(work).await;
+
+    m.undo(marked).await;
+
+    assert_eq!(m.labels()[0][1], [m.inbox]);
+    m.go_online().await;
+    assert_eq!(m.labels()[0][1], [m.inbox]);
+    assert_eq!(m.labels()[1][1], [m.inbox]);
+}

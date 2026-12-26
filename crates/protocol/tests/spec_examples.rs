@@ -41,6 +41,7 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("Sending the outbox", Is("Actions")),
     ("Sending the outbox", Is("ActionResults")),
     ("The Actions", Is("Action")),
+    ("Labels made on two Devices", Is("ActionResult")),
     ("Drafts", NotBuilt("`save_draft` comes in #140")),
     (
         "Drafts",

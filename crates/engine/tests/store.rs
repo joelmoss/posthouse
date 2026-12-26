@@ -602,6 +602,39 @@ fn deleting_a_label_takes_it_off_its_messages() {
     assert_eq!(f.thread(thread)[0].labels, vec![INBOX]);
 }
 
+/// The Message comes with the server's word for it on a later page, or after a lost connection.
+#[test]
+fn a_deleted_label_leaves_mail_with_no_other_in_the_inbox_at_once() {
+    let f = fixture();
+    let mailbox = f.mailbox;
+    let thread = Uuid::now_v7();
+    f.apply(&message(thread, 1, "2026-12-01T09:00:00Z", &[WORK]));
+    f.store
+        .write(move |w| {
+            for (id, name, role) in [
+                (INBOX, "Inbox", Some(LabelRole::Inbox)),
+                (WORK, "Work", None),
+            ] {
+                let name = name.into();
+                let version = 1;
+                let label = Label {
+                    id,
+                    version,
+                    name,
+                    role,
+                };
+                w.apply_label(mailbox, &label)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    f.delete(DeletedKind::Label, WORK, 6);
+
+    assert_eq!(f.thread(thread)[0].labels, vec![INBOX]);
+    assert_eq!(f.store.row_count(f.view(INBOX)).unwrap(), 1);
+}
+
 #[test]
 fn a_write_inside_a_write_fails_rather_than_waiting_forever() {
     let f = fixture();
