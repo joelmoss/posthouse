@@ -211,3 +211,44 @@ fn a_draft_that_holds_more_than_plain_text_is_not_opened() {
         assert_eq!(read_draft(more.as_bytes()), None, "{more}");
     }
 }
+
+/// Each is read as these people, and shown as this once it has been saved and opened again.
+fn assert_read_as(typed: &str, people: &[&str], shown: &str) {
+    let raw = build_draft(&Draft {
+        to: typed.into(),
+        ..draft()
+    });
+    let addresses: Vec<String> = parse(&raw).to.into_iter().map(|p| p.address).collect();
+    assert_eq!(addresses, people, "{typed}");
+    assert_eq!(read_draft(&raw).unwrap().to, shown, "{typed}");
+}
+
+#[test]
+fn a_bracket_left_open_takes_nobody_with_it() {
+    let ann_and_bob = "Ann <ann@example.org, Bob <bob@example.org>";
+    assert_read_as(ann_and_bob, &["bob@example.org"], ann_and_bob);
+    let lines = "Ann <ann@example.org\nBob <bob@example.org>";
+    assert_read_as(lines, &["bob@example.org"], ann_and_bob);
+    let closed = "Ann <a, b>, Bob <bob@example.org>";
+    assert_read_as(closed, &["bob@example.org"], closed);
+}
+
+#[test]
+fn a_stray_quote_parts_nobody_and_joins_nobody() {
+    let stray = "5\" Ann <ann@example.org>, Bob <bob@example.org>, 6\" Cy <cy@example.org>";
+    assert_read_as(
+        stray,
+        &["ann@example.org", "bob@example.org", "cy@example.org"],
+        "\"5\\\" Ann\" <ann@example.org>, Bob <bob@example.org>, \"6\\\" Cy\" <cy@example.org>",
+    );
+    // One that opens at the start of a line and closes on another isn't a pair.
+    assert_read_as(
+        "\"Ann <ann@example.org>\nBob\" <bob@example.org>",
+        &["ann@example.org", "bob@example.org"],
+        "\"\\\"Ann\" <ann@example.org>, \"Bob\\\"\" <bob@example.org>",
+    );
+    for name in ["Smith, John\\\\", "Smith, \\\"J\\\"", "a, b\\\\\\\""] {
+        let to = format!("\"{name}\" <j@example.org>, bob@example.org");
+        assert_read_as(&to, &["j@example.org", "bob@example.org"], &to);
+    }
+}

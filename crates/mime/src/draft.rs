@@ -165,45 +165,58 @@ fn shown(recipient: &Recipient) -> String {
     }
 }
 
+const LINE_BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
 /// The people in a list, in order.
 fn recipients(list: &str) -> Vec<Recipient> {
-    let (mut found, mut start) = (Vec::new(), 0);
-    let (mut in_quotes, mut in_brackets, mut escaped) = (false, false, false);
-    // A quote that is never closed is a character like any other, or it would swallow the rest.
-    let quotes = list.matches('"').count() - list.matches("\\\"").count();
-    for (at, c) in list.char_indices() {
-        let ends = match c {
-            _ if std::mem::take(&mut escaped) => false,
-            '\\' if in_quotes => {
-                escaped = true;
-                false
-            }
-            '"' if quotes.is_multiple_of(2) => {
-                in_quotes = !in_quotes;
-                false
-            }
-            '\n' | '\r' | '\u{2028}' | '\u{2029}' => true,
-            '<' if !in_quotes => {
-                in_brackets = list[at..].contains('>');
-                false
-            }
-            '>' if !in_quotes => {
-                in_brackets = false;
-                false
-            }
-            ',' | ';' => !in_quotes && !in_brackets,
-            _ => false,
-        };
-        if ends {
-            found.extend(recipient(&list[start..at]));
-            start = at + c.len_utf8();
-            if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-                (in_quotes, in_brackets) = (false, false);
-            }
+    let mut found = Vec::new();
+    let mut rest = list;
+    while !rest.is_empty() {
+        let (one, after) = rest.split_at(recipient_len(rest));
+        found.extend(recipient(one));
+        let mut after = after.chars();
+        after.next();
+        rest = after.as_str();
+    }
+    found
+}
+
+/// How long the first recipient of the list is, up to what parts it from the next: a comma, a
+/// semicolon or a line break. A quoted name at its start and an address in brackets can hold the
+/// first two, but only if they end: one left open is a character like any other, or it would take
+/// the next person with it.
+fn recipient_len(list: &str) -> usize {
+    let start = list.len() - list.trim_start_matches([' ', '\t']).len();
+    let mut at = start + quoted_len(&list[start..]).unwrap_or(0);
+    while let Some(c) = list[at..].chars().next() {
+        if matches!(c, ',' | ';') || LINE_BREAKS.contains(&c) {
+            return at;
+        }
+        at += c.len_utf8();
+        if c == '<'
+            && let Some(end) =
+                list[at..].find(|c| matches!(c, '<' | '>') || LINE_BREAKS.contains(&c))
+            && list[at + end..].starts_with('>')
+        {
+            at += end;
         }
     }
-    found.extend(recipient(&list[start..]));
-    found
+    at
+}
+
+/// How long the quoted text at the start of this is, with its quotes, if it ends on the same line.
+fn quoted_len(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    chars.next().filter(|(_, c)| *c == '"')?;
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return Some(at + 1),
+            '\\' if chars.next().is_none_or(|(_, c)| LINE_BREAKS.contains(&c)) => return None,
+            c if LINE_BREAKS.contains(&c) => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn recipient(text: &str) -> Option<Recipient> {
@@ -219,9 +232,10 @@ fn recipient(text: &str) -> Option<Recipient> {
     if !is_address(address) {
         return Some(Recipient::Unfinished(text.to_owned()));
     }
-    let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-        Some(quoted) => unescaped(quoted),
-        None => name.to_owned(),
+    let name = if quoted_len(name) == Some(name.len()) {
+        unescaped(&name[1..name.len() - 1])
+    } else {
+        name.to_owned()
     };
     let name = name.trim();
     Some(Recipient::Person {
