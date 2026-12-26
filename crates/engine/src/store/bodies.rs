@@ -4,6 +4,7 @@
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
+use super::drafts::waiting_for;
 use super::{Result, Store, Writes};
 
 /// Where a Message's raw message comes from.
@@ -17,17 +18,25 @@ pub struct BodySource {
 }
 
 impl Store {
-    /// Where the Message's raw message comes from, or `None` if no Message
-    /// has this ID. A Message ID is the server's, and names one Message; if
-    /// two Mailboxes held it, the first by Mailbox ID is taken.
-    pub fn body_source(&self, message_id: Uuid) -> Result<Option<BodySource>> {
+    /// Where the Message's raw message comes from, or `None` if the Mailbox
+    /// has no Message with this ID. A Device chooses the ID of a draft, so
+    /// another Mailbox may have one too. For a draft with a save waiting,
+    /// that is the save's, which [`Store::draft_raw`] holds.
+    pub fn body_source(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<BodySource>> {
         self.readers.read(|conn| {
+            let conn = conn.unchecked_transaction()?;
+            if let Some(draft) = waiting_for(&conn, mailbox_id, message_id)? {
+                return Ok(Some(BodySource {
+                    mailbox_id,
+                    hash: draft.message.raw,
+                    size: draft.message.size,
+                }));
+            }
             let source = conn
                 .prepare_cached(
-                    "SELECT mailbox_id, raw, size FROM messages WHERE id = ?1
-                     ORDER BY mailbox_id LIMIT 1",
+                    "SELECT mailbox_id, raw, size FROM messages WHERE mailbox_id = ?1 AND id = ?2",
                 )?
-                .query_row([message_id], |row| {
+                .query_row(params![mailbox_id, message_id], |row| {
                     Ok(BodySource {
                         mailbox_id: row.get(0)?,
                         hash: row.get(1)?,
@@ -73,6 +82,7 @@ impl Store {
                      FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
                      WHERE b.synced_version IS NOT NULL AND m.received_at >= ?1
                        AND NOT EXISTS (SELECT 1 FROM bodies WHERE hash = m.raw)
+                       AND NOT EXISTS (SELECT 1 FROM draft_raws WHERE hash = m.raw)
                      GROUP BY m.raw
                      ORDER BY newest DESC, m.raw",
                 )?

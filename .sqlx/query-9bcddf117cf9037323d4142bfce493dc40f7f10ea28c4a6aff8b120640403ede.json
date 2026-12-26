@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE messages\n         SET version = $3, raw_hash = $4, size = $5, received_at = now(),\n             date = $6::text::timestamptz, from_addresses = $7, to_addresses = $8,\n             cc_addresses = $9, reply_to_addresses = $10, subject = $11, message_id_header = $12,\n             snippet = $13, attachments = $14, attachment_spans = $15\n         WHERE mailbox_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Bytea",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9bcddf117cf9037323d4142bfce493dc40f7f10ea28c4a6aff8b120640403ede"
+}

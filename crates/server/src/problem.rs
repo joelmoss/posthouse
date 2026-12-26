@@ -153,6 +153,25 @@ impl Problem {
         )
     }
 
+    /// The bytes uploaded aren't those of the hash they were sent under.
+    pub const fn hash_mismatch() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "hash-mismatch",
+            "The upload doesn't match its hash",
+        )
+    }
+
+    /// An Action's rejection: the Mailbox doesn't hold the raw message it names. Whether another
+    /// does, it never says.
+    pub const fn raw_not_uploaded() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "raw-not-uploaded",
+            "The message it names isn't uploaded",
+        )
+    }
+
     /// An Action's rejection: it names more Messages than one may.
     pub const fn too_many_messages() -> Self {
         Self::new(

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM uploads WHERE mailbox_id = $1 AND raw_hash = $2)\n               OR EXISTS (SELECT 1 FROM messages WHERE mailbox_id = $1 AND raw_hash = $2)\n               AS \"known!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "known!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "01d311c109984bd02b0981d751b7ae7b80a6b1fdd7160a1342992ee9e211b199"
+}

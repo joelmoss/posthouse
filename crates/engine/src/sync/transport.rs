@@ -26,7 +26,9 @@ pub type BodyStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, TransportError>>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
+    Head,
     Post,
+    Put,
 }
 
 /// One request. Its `Debug` shows the method and path only, since the
@@ -39,7 +41,7 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     /// Names in lower case.
     pub headers: Vec<(String, String)>,
-    /// A JSON body.
+    /// A JSON body, unless a `content-type` header says otherwise.
     pub body: Option<Vec<u8>>,
     /// How long this request may take, in place of the transport's own
     /// limit.
@@ -289,7 +291,9 @@ impl ReqwestTransport {
     fn build(&self, request: Request) -> reqwest::RequestBuilder {
         let method = match request.method {
             Method::Get => reqwest::Method::GET,
+            Method::Head => reqwest::Method::HEAD,
             Method::Post => reqwest::Method::POST,
+            Method::Put => reqwest::Method::PUT,
         };
         let mut builder = self
             .client
@@ -299,9 +303,10 @@ impl ReqwestTransport {
             builder = builder.header(name, value);
         }
         if let Some(body) = request.body {
-            builder = builder
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body);
+            if find_header(&request.headers, "content-type").is_none() {
+                builder = builder.header(reqwest::header::CONTENT_TYPE, "application/json");
+            }
+            builder = builder.body(body);
         }
         if let Some(timeout) = request.timeout {
             builder = builder.timeout(timeout);

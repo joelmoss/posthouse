@@ -6,6 +6,7 @@ use posthouse_protocol::{Label, LabelRole, MailboxSummary, Message};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
 use uuid::Uuid;
 
+use super::drafts::{shown_new, waiting_for, waiting_in_thread};
 use super::outbox::{Shown, waiting_on_thread};
 use super::{LastMe, Result, Row, Store, View, Writes, role_from_name, role_name};
 
@@ -154,6 +155,17 @@ impl Store {
                 mailbox_id,
                 label_id,
             } = view;
+            if !waiting_in_thread(&conn, mailbox_id, thread_id)?.is_empty() {
+                // A draft being saved isn't where the table below has it.
+                let trash = system_label(&conn, mailbox_id, LabelRole::Trash)?;
+                let messages = thread(&conn, mailbox_id, thread_id)?;
+                let listed = messages.iter().rev().find(|message| {
+                    message.labels.contains(&label_id)
+                        && (trash == Some(label_id)
+                            || !trash.is_some_and(|trash| message.labels.contains(&trash)))
+                });
+                return Ok(listed.map(|message| message.id));
+            }
             // Several can have come in the same second, and only some carry the Label.
             let newest = conn
                 .prepare_cached(
@@ -198,6 +210,10 @@ impl Store {
                 .prepare_cached("SELECT thread_id FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
                 .query_row(params![mailbox_id, message_id], |row| row.get(0))
                 .optional()?;
+            if thread.is_none() {
+                let draft = waiting_for(conn, mailbox_id, message_id)?;
+                return Ok(draft.map(|draft| draft.message.thread_id));
+            }
             Ok(thread)
         })
     }
@@ -283,59 +299,82 @@ impl Store {
     /// them.
     pub fn thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>> {
         self.readers.read(|conn| {
-            // One snapshot, so an Action never leaves the outbox between the two reads.
+            // One snapshot, so an Action never leaves the outbox between the reads.
             let conn = conn.unchecked_transaction()?;
-            let mut labels = conn.prepare_cached(LABELS_OF)?;
-            let mut messages = conn.prepare_cached(
-                r#"SELECT id, thread_id, version, raw, size, received_at, date, "from", "to",
-                     cc, reply_to, subject, message_id, snippet, attachments, read, starred,
-                     answered
-                   FROM messages WHERE mailbox_id = ?1 AND thread_id = ?2
-                   ORDER BY received_at, id"#,
-            )?;
-            let mut rows = messages.query(params![mailbox_id, thread_id])?;
-            let mut thread = Vec::new();
-            let mut shown = Vec::new();
-            while let Some(row) = rows.next()? {
-                let id: Uuid = row.get(0)?;
-                shown.push(Shown {
-                    version: row.get(2)?,
-                    read: row.get(15)?,
-                    starred: row.get(16)?,
-                    answered: row.get(17)?,
-                    labels: labels_of(&mut labels, mailbox_id, id)?,
-                });
-                thread.push(Message {
-                    id,
-                    thread_id: row.get(1)?,
-                    version: row.get(2)?,
-                    raw: row.get(3)?,
-                    size: row.get(4)?,
-                    received_at: row.get(5)?,
-                    date: row.get(6)?,
-                    from: serde_json::from_str(&row.get::<_, String>(7)?)?,
-                    to: serde_json::from_str(&row.get::<_, String>(8)?)?,
-                    cc: serde_json::from_str(&row.get::<_, String>(9)?)?,
-                    reply_to: serde_json::from_str(&row.get::<_, String>(10)?)?,
-                    subject: row.get(11)?,
-                    message_id: row.get(12)?,
-                    snippet: row.get(13)?,
-                    attachments: serde_json::from_str(&row.get::<_, String>(14)?)?,
-                    labels: Vec::new(),
-                    flags: Vec::new(),
-                });
-            }
-            let waiting = waiting_on_thread(&conn, mailbox_id, thread_id)?;
-            if !waiting.is_empty() {
-                let ids = thread.iter().map(|message| message.id);
-                let mut shown: HashMap<_, _> = ids.zip(&mut shown).collect();
-                waiting.lay_over(&mut shown);
-            }
-            for (message, mut shown) in thread.iter_mut().zip(shown) {
-                message.labels = std::mem::take(&mut shown.labels);
-                message.flags = shown.flags();
-            }
-            Ok(thread)
+            thread(&conn, mailbox_id, thread_id)
         })
     }
+}
+
+/// As [`Store::thread`].
+fn thread(conn: &Connection, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>> {
+    let mut labels = conn.prepare_cached(LABELS_OF)?;
+    let mut messages = conn.prepare_cached(
+        r#"SELECT id, thread_id, version, raw, size, received_at, date, "from", "to",
+             cc, reply_to, subject, message_id, snippet, attachments, read, starred,
+             answered
+           FROM messages WHERE mailbox_id = ?1 AND thread_id = ?2
+           ORDER BY received_at, id"#,
+    )?;
+    let mut rows = messages.query(params![mailbox_id, thread_id])?;
+    let mut thread = Vec::new();
+    let mut shown = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: Uuid = row.get(0)?;
+        shown.push(Shown {
+            version: row.get(2)?,
+            read: row.get(15)?,
+            starred: row.get(16)?,
+            answered: row.get(17)?,
+            labels: labels_of(&mut labels, mailbox_id, id)?,
+        });
+        thread.push(Message {
+            id,
+            thread_id: row.get(1)?,
+            version: row.get(2)?,
+            raw: row.get(3)?,
+            size: row.get(4)?,
+            received_at: row.get(5)?,
+            date: row.get(6)?,
+            from: serde_json::from_str(&row.get::<_, String>(7)?)?,
+            to: serde_json::from_str(&row.get::<_, String>(8)?)?,
+            cc: serde_json::from_str(&row.get::<_, String>(9)?)?,
+            reply_to: serde_json::from_str(&row.get::<_, String>(10)?)?,
+            subject: row.get(11)?,
+            message_id: row.get(12)?,
+            snippet: row.get(13)?,
+            attachments: serde_json::from_str(&row.get::<_, String>(14)?)?,
+            labels: Vec::new(),
+            flags: Vec::new(),
+        });
+    }
+    for draft in waiting_in_thread(conn, mailbox_id, thread_id)? {
+        let held = thread
+            .iter()
+            .position(|message| message.id == draft.message.id);
+        match held {
+            Some(at) => {
+                thread[at] = Message {
+                    version: thread[at].version,
+                    ..draft.message
+                }
+            }
+            None => {
+                thread.push(draft.message);
+                shown.push(shown_new(conn, mailbox_id)?);
+            }
+        }
+    }
+    let waiting = waiting_on_thread(conn, mailbox_id, thread_id)?;
+    if !waiting.is_empty() {
+        let ids = thread.iter().map(|message| message.id);
+        let mut shown: HashMap<_, _> = ids.zip(&mut shown).collect();
+        waiting.lay_over(&mut shown);
+    }
+    for (message, mut shown) in thread.iter_mut().zip(shown) {
+        message.labels = std::mem::take(&mut shown.labels);
+        message.flags = shown.flags();
+    }
+    thread.sort_by(|a, b| (&a.received_at, a.id).cmp(&(&b.received_at, b.id)));
+    Ok(thread)
 }

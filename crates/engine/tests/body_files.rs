@@ -209,7 +209,7 @@ async fn a_download_told_to_sign_in_again_keeps_the_store() {
     h.start().await;
 
     h.server.restore_without_tokens();
-    let answer = h.engine.body(message.id, false).await;
+    let answer = h.engine.body(h.mailbox, message.id, false).await;
 
     assert_eq!(answer, Err(EngineError::SignedOut));
     assert_eq!(
@@ -228,7 +228,7 @@ async fn a_revoke_seen_by_a_download_signs_out_with_the_loop_idle() {
     *h.recorder.store.lock().unwrap() = Arc::downgrade(&h.engine.store().unwrap());
 
     h.server.revoke();
-    let revoked = h.engine.body(message.id, false).await;
+    let revoked = h.engine.body(h.mailbox, message.id, false).await;
 
     assert_eq!(revoked, Err(EngineError::SignedOut));
     assert!(!h.data_dir().exists(), "the data directory is still there");
@@ -273,7 +273,7 @@ async fn quitting_during_a_delete_a_download_began_keeps_what_was_lost() {
     }));
     h.server.revoke();
 
-    let body = h.engine.body(message.id, false);
+    let body = h.engine.body(h.mailbox, message.id, false);
     let quit = async {
         tokio::task::spawn_blocking(move || is_deleting.recv().unwrap())
             .await
@@ -301,7 +301,7 @@ async fn a_download_answered_after_a_halt_leaves_the_partial_file_alone() {
     let partial = h.partial(&message);
 
     {
-        let call = h.engine.body(message.id, false);
+        let call = h.engine.body(h.mailbox, message.id, false);
         tokio::pin!(call);
         tokio::select! {
             outcome = &mut call => panic!("answered while held: {outcome:?}"),
@@ -335,7 +335,7 @@ async fn a_download_answered_after_the_sign_in_ended_leaves_the_partial_file_alo
     h.start().await;
     let (arrived, release) = h.server.gate(to(leak(raw_path(&message))));
     let partial = h.partial(&message);
-    let mut body = std::pin::pin!(h.engine.body(message.id, false));
+    let mut body = std::pin::pin!(h.engine.body(h.mailbox, message.id, false));
     tokio::select! {
         outcome = &mut body => panic!("answered while held: {outcome:?}"),
         heard = arrived => heard.unwrap(),
@@ -364,10 +364,10 @@ async fn a_partial_file_whose_message_is_deleted_goes_after_the_next_pass() {
     h.start().await;
     h.server.cut_next(to(leak(raw_path(&lost))), 200);
     assert_eq!(
-        h.engine.body(lost.id, false).await,
+        h.engine.body(h.mailbox, lost.id, false).await,
         Err(EngineError::Offline)
     );
-    h.engine.body(kept.id, false).await.unwrap();
+    h.engine.body(h.mailbox, kept.id, false).await.unwrap();
     assert!(h.partial(&lost).exists());
 
     h.server.delete(h.mailbox, lost.id);
@@ -384,13 +384,17 @@ async fn part_reads_only_a_cached_raw_message() {
     h.start().await;
 
     assert_eq!(
-        h.engine.part(message.id, "1".into()).await,
+        h.engine.part(h.mailbox, message.id, "1".into()).await,
         Err(EngineError::NotFound)
     );
     assert_eq!(h.downloads(&message), 0);
 
-    h.engine.body(message.id, false).await.unwrap();
-    let part = h.engine.part(message.id, "1".into()).await.unwrap();
+    h.engine.body(h.mailbox, message.id, false).await.unwrap();
+    let part = h
+        .engine
+        .part(h.mailbox, message.id, "1".into())
+        .await
+        .unwrap();
 
     assert_eq!(part.content_type, "text/plain");
     assert_eq!(h.downloads(&message), 1);
@@ -404,7 +408,7 @@ async fn a_resume_answered_with_the_whole_message_starts_the_file_again() {
     h.start().await;
     h.server.cut_next(to(leak(raw_path(&message))), 200);
     assert_eq!(
-        h.engine.body(message.id, false).await,
+        h.engine.body(h.mailbox, message.id, false).await,
         Err(EngineError::Offline)
     );
 
@@ -417,7 +421,7 @@ async fn a_resume_answered_with_the_whole_message_starts_the_file_again() {
             body: plain(&text),
         }),
     );
-    let body = h.engine.body(message.id, false).await.unwrap();
+    let body = h.engine.body(h.mailbox, message.id, false).await.unwrap();
 
     assert!(body.html.contains("A long message."));
     let ranges: Vec<_> = h

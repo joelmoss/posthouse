@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -16,8 +16,8 @@ use posthouse_protocol::{
     Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Changes, Deleted,
     DeletedKind, Flag, Label, LabelNameRefusal, LabelRole, Labels, MailboxSummary, Me, Message,
     Messages, NewName, Nudge, PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions,
-    Refresh, TokenPair, UserSummary, WorkspaceSummary, change_labels_of, free_label_name,
-    rename_labels,
+    Refresh, SavedAs, SavedBecause, TokenPair, UserSummary, WorkspaceSummary, change_labels_of,
+    free_label_name, rename_labels,
 };
 use serde::Serialize;
 use tokio::sync::{Barrier, Notify, mpsc, oneshot};
@@ -112,6 +112,8 @@ pub struct FakeMailbox {
     pub acted: Vec<(Action, ActionResult)>,
     /// The Thread each Message in Junk left for its own, which it goes back to.
     pub left: BTreeMap<Uuid, Uuid>,
+    /// The hashes of the raw messages uploaded.
+    pub uploads: BTreeSet<String>,
 }
 
 impl FakeMailbox {
@@ -297,6 +299,7 @@ impl FakeServer {
             oldest: 0,
             acted: Vec::new(),
             left: BTreeMap::new(),
+            uploads: BTreeSet::new(),
         };
         for (name, role) in [
             ("Inbox", LabelRole::Inbox),
@@ -328,6 +331,37 @@ impl FakeServer {
             .find(|l| l.role == Some(role))
             .unwrap()
             .id
+    }
+
+    /// The Mailbox gets its Drafts.
+    pub fn add_drafts(&self, mailbox: Uuid) -> Uuid {
+        let id = self.add_label(mailbox, "Drafts");
+        self.edit(mailbox, |mailbox| {
+            let label = mailbox.labels.last_mut().unwrap();
+            label.role = Some(LabelRole::Drafts);
+        });
+        id
+    }
+
+    /// The raw messages of the Mailbox's drafts, by ID.
+    pub fn drafts(&self, mailbox: Uuid) -> BTreeMap<Uuid, String> {
+        let drafts = self.label(mailbox, LabelRole::Drafts);
+        let state = self.state();
+        let messages = state.mailboxes[&mailbox].messages.iter();
+        messages
+            .filter(|m| m.labels.contains(&drafts))
+            .map(|m| (m.id, String::from_utf8(state.raws[&m.raw].clone()).unwrap()))
+            .collect()
+    }
+
+    /// Another Device saves the draft as `raw`.
+    pub fn save_elsewhere(&self, mailbox: Uuid, id: Uuid, raw: &[u8]) {
+        let hash = sha256(raw);
+        self.serve_raw(&hash, raw);
+        self.change(mailbox, id, |message| {
+            message.subject = posthouse_mime::parse(raw).subject;
+            message.raw = hash;
+        });
     }
 
     /// Adds a Label with no role.
@@ -1055,7 +1089,7 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
             let results = actions
                 .iter()
                 .take(state.fail_after.take().unwrap_or(actions.len()))
-                .map(|action| act(mailbox, action, reject.take()))
+                .map(|action| act(mailbox, &state.raws, action, reject.take()))
                 .collect();
             json(&ActionResults { results })
         }
@@ -1091,6 +1125,42 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                 _ => problem(404, "not-found", None),
             }
         }
+        (Method::Head, ["v1", "mailboxes", id, "raw", hash]) => {
+            let Some(mailbox) = id
+                .parse::<Uuid>()
+                .ok()
+                .and_then(|id| state.mailboxes.get(&id))
+            else {
+                return problem(404, "not-found", None);
+            };
+            if mailbox.uploads.contains(*hash) {
+                return Response {
+                    status: 200,
+                    ..Response::default()
+                };
+            }
+            Response {
+                status: 404,
+                headers: vec![("upload-offset".into(), "0".into())],
+                body: Vec::new(),
+            }
+        }
+        (Method::Put, ["v1", "mailboxes", id, "raw", hash]) => {
+            let raw = request.body.clone().unwrap();
+            let whole = format!("bytes 0-{}/{}", raw.len() - 1, raw.len());
+            assert_eq!(request.header("content-range"), Some(whole.as_str()));
+            assert_eq!(request.header("content-type"), Some("message/rfc822"));
+            if sha256(&raw) != **hash {
+                return problem(422, "hash-mismatch", None);
+            }
+            let mailbox = state.mailboxes.get_mut(&id.parse().unwrap()).unwrap();
+            mailbox.uploads.insert((*hash).to_owned());
+            state.raws.insert((*hash).to_owned(), raw);
+            Response {
+                status: 204,
+                ..Response::default()
+            }
+        }
         (Method::Get, ["v1", "mailboxes", id, "raw", hash]) => {
             let held = id
                 .parse::<Uuid>()
@@ -1107,7 +1177,12 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
 }
 
 /// Applies an Action once, as the server does.
-fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> ActionResult {
+fn act(
+    mailbox: &mut FakeMailbox,
+    raws: &BTreeMap<String, Vec<u8>>,
+    action: &Action,
+    reject: Option<&str>,
+) -> ActionResult {
     let id = action.id;
     if let Some((_, original)) = mailbox.acted.iter().find(|(seen, _)| seen.id == id) {
         let original = Box::new(original.clone());
@@ -1126,9 +1201,18 @@ fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> Acti
         mailbox.acted.push((action.clone(), result.clone()));
         return result;
     }
-    let outcome = match change(mailbox, &action.change) {
-        Ok(()) => ActionOutcome::Applied {
+    let changed = match &action.change {
+        Change::SaveDraft {
+            message_id,
+            base_raw,
+            raw,
+        } => save_draft(mailbox, raws, *message_id, base_raw.as_ref(), raw),
+        other => change(mailbox, other).map(|()| None),
+    };
+    let outcome = match changed {
+        Ok(saved) => ActionOutcome::Applied {
             version: mailbox.summary.version,
+            saved,
         },
         Err((status, name, label_id)) => {
             let body = problem(status, name, None).body;
@@ -1140,6 +1224,66 @@ fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> Acti
     let result = ActionResult { id, outcome };
     mailbox.acted.push((action.clone(), result.clone()));
     result
+}
+
+/// Saves a draft by the spec's rule. The finer points are for the server's own tests.
+fn save_draft(
+    mailbox: &mut FakeMailbox,
+    raws: &BTreeMap<String, Vec<u8>>,
+    id: Uuid,
+    base: Option<&String>,
+    raw: &String,
+) -> Result<Option<SavedAs>, (u16, &'static str, Option<Uuid>)> {
+    if !mailbox.uploads.contains(raw) {
+        return Err((422, "raw-not-uploaded", None));
+    }
+    let bytes = &raws[raw];
+    let parsed = posthouse_mime::parse(bytes);
+    let mut labels = mailbox.labels.iter();
+    let drafts = labels.find(|l| l.role == Some(LabelRole::Drafts)).unwrap();
+    let drafts = drafts.id;
+    let held = mailbox.messages.iter().position(|m| m.id == id);
+    let mut saved = None;
+    let mut new_id = id;
+    match held {
+        Some(at) if mailbox.messages[at].raw == *raw => return Ok(None),
+        Some(at) if Some(&mailbox.messages[at].raw) == base => {}
+        None if base.is_none() && !mailbox.deleted.iter().any(|d| d.id == id) => {}
+        _ => {
+            new_id = Uuid::now_v7();
+            saved = Some(SavedAs {
+                saved_as: new_id,
+                saved_because: match held {
+                    Some(_) => SavedBecause::Changed,
+                    None => SavedBecause::Deleted,
+                },
+            });
+        }
+    }
+    let version = mailbox.bump();
+    let old = held
+        .filter(|_| saved.is_none())
+        .map(|at| mailbox.messages.remove(at));
+    mailbox.messages.push(Message {
+        id: new_id,
+        thread_id: old.as_ref().map_or(new_id, |old| old.thread_id),
+        version,
+        raw: raw.clone(),
+        size: bytes.len() as i64,
+        received_at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+        date: parsed.date,
+        from: parsed.from,
+        to: parsed.to,
+        cc: parsed.cc,
+        reply_to: parsed.reply_to,
+        subject: parsed.subject,
+        message_id: parsed.message_id,
+        snippet: parsed.snippet,
+        attachments: parsed.attachments,
+        labels: old.as_ref().map_or(vec![drafts], |old| old.labels.clone()),
+        flags: old.map_or(vec![Flag::Read], |old| old.flags),
+    });
+    Ok(saved)
 }
 
 /// Makes the change, or says with which status and problem it is refused, and the Label that has
@@ -1235,6 +1379,7 @@ fn change(
                 });
             }
         }
+        Change::SaveDraft { .. } => unreachable!("save_draft makes it"),
         Change::DeleteLabel { label_id } => {
             if known.contains(label_id) {
                 mailbox.remove_label(*label_id);

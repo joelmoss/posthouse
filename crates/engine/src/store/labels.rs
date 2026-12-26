@@ -95,7 +95,8 @@ pub(super) fn labels_before(
                 }
             }
             Change::DeleteLabel { label_id } => labels.retain(|label| label.id != label_id),
-            Change::ChangeLabels { .. } | Change::ChangeFlags { .. } => {}
+            Change::ChangeLabels { .. } | Change::ChangeFlags { .. } | Change::SaveDraft { .. } => {
+            }
         }
     }
     labels.sort_by_cached_key(|label| (label_name_key(&label.name), label.id));
@@ -263,7 +264,10 @@ impl Writes<'_> {
         match labels.iter().find(|label| label.id == label_id) {
             None => Err(Error::LabelRefused(LabelRefusal::Gone)),
             Some(label) if label.role.is_some() => Err(Error::LabelRefused(LabelRefusal::System)),
-            Some(_) => self.queue(mailbox_id, Change::DeleteLabel { label_id }, now),
+            Some(_) => {
+                self.queue(mailbox_id, Change::DeleteLabel { label_id }, now)?;
+                Ok(())
+            }
         }
     }
 

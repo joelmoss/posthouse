@@ -879,6 +879,8 @@ Outlook blocks us, we want to know early.
      in the Thread it replies to.
    - `mime` also reads `Bcc`, so a draft opened on another Mac keeps those
      recipients.
+     It takes the server first and the app second: the build before refuses a whole batch with a
+     `save_draft` in it, so nothing after that would be sent either.
    - Two Devices editing one draft keep both copies, as the spec says. A save
      names the raw draft it started from, not the Message's version, which also
      moves when a Flag, a Label or the Thread changes.

@@ -213,8 +213,8 @@ async fn body_downloads_a_raw_message_once_then_reads_its_file() {
     h.start().await;
     assert_eq!(h.downloads(&message), 0);
 
-    let first = h.engine.body(message.id, false).await.unwrap();
-    let second = h.engine.body(message.id, false).await.unwrap();
+    let first = h.engine.body(h.mailbox, message.id, false).await.unwrap();
+    let second = h.engine.body(h.mailbox, message.id, false).await.unwrap();
 
     assert!(first.html.contains("See you Thursday"));
     assert!(!first.has_remote_content);
@@ -235,8 +235,12 @@ async fn a_body_shows_its_inline_parts_by_the_part_number_part_serves() {
     let other = h.deliver("Another", 40 * DAY);
     h.start().await;
 
-    let body = h.engine.body(message.id, false).await.unwrap();
-    let logo = h.engine.part(message.id, "2".into()).await.unwrap();
+    let body = h.engine.body(h.mailbox, message.id, false).await.unwrap();
+    let logo = h
+        .engine
+        .part(h.mailbox, message.id, "2".into())
+        .await
+        .unwrap();
 
     assert!(
         body.html
@@ -248,11 +252,11 @@ async fn a_body_shows_its_inline_parts_by_the_part_number_part_serves() {
     assert_eq!(&logo.bytes[..6], b"GIF89a");
     // Only the Message named is read.
     assert_eq!(
-        h.engine.part(other.id, "2".into()).await,
+        h.engine.part(h.mailbox, other.id, "2".into()).await,
         Err(EngineError::NotFound)
     );
     assert_eq!(
-        h.engine.part(Uuid::now_v7(), "2".into()).await,
+        h.engine.part(h.mailbox, Uuid::now_v7(), "2".into()).await,
         Err(EngineError::NotFound)
     );
 }
@@ -265,8 +269,8 @@ async fn two_calls_for_one_body_share_its_download() {
     let (arrived, release) = h.server.gate(to(leak(raw_path(&message))));
 
     let (first, second, ()) = tokio::join!(
-        h.engine.body(message.id, false),
-        h.engine.body(message.id, true),
+        h.engine.body(h.mailbox, message.id, false),
+        h.engine.body(h.mailbox, message.id, true),
         async {
             arrived.await.unwrap();
             // Let the second call find the download on its way.
@@ -287,7 +291,7 @@ async fn bytes_that_dont_match_the_hash_leave_no_file_and_the_next_call_fetches_
     h.server.serve_raw(&message.raw, &plain("Something else"));
     h.start().await;
 
-    let mismatched = h.engine.body(message.id, false).await;
+    let mismatched = h.engine.body(h.mailbox, message.id, false).await;
 
     assert!(
         matches!(mismatched, Err(EngineError::Bug { .. })),
@@ -296,7 +300,7 @@ async fn bytes_that_dont_match_the_hash_leave_no_file_and_the_next_call_fetches_
     assert!(h.files().is_empty(), "{:?}", h.files());
 
     h.server.serve_raw(&message.raw, &plain("The real one"));
-    let body = h.engine.body(message.id, false).await.unwrap();
+    let body = h.engine.body(h.mailbox, message.id, false).await.unwrap();
 
     assert!(body.html.contains("The real one"));
     assert_eq!(h.downloads(&message), 2);
@@ -310,14 +314,14 @@ async fn a_download_cut_off_resumes_from_where_it_stopped() {
     h.start().await;
     h.server.cut_next(to(leak(raw_path(&message))), 200);
 
-    let cut_off = h.engine.body(message.id, false).await;
+    let cut_off = h.engine.body(h.mailbox, message.id, false).await;
 
     assert_eq!(cut_off, Err(EngineError::Offline));
     assert!(!h.has_file(&message));
     let partial = h.bodies().join(format!("{}.part", message.raw));
     assert_eq!(std::fs::metadata(&partial).unwrap().len(), 200);
 
-    let body = h.engine.body(message.id, false).await.unwrap();
+    let body = h.engine.body(h.mailbox, message.id, false).await.unwrap();
 
     assert!(body.html.contains("A long message."));
     let ranges: Vec<_> = h
@@ -336,18 +340,18 @@ async fn with_the_transport_offline_a_cached_body_still_returns() {
     let cached = h.deliver("Cached", 40 * DAY);
     let not_cached = h.deliver("Not cached", 40 * DAY);
     h.start().await;
-    h.engine.body(cached.id, false).await.unwrap();
+    h.engine.body(h.mailbox, cached.id, false).await.unwrap();
 
     h.server.set_offline(true);
 
-    let body = h.engine.body(cached.id, false).await.unwrap();
+    let body = h.engine.body(h.mailbox, cached.id, false).await.unwrap();
     assert!(body.html.contains("Cached"));
     assert_eq!(
-        h.engine.body(not_cached.id, false).await,
+        h.engine.body(h.mailbox, not_cached.id, false).await,
         Err(EngineError::Offline)
     );
     assert_eq!(
-        h.engine.body(Uuid::now_v7(), false).await,
+        h.engine.body(h.mailbox, Uuid::now_v7(), false).await,
         Err(EngineError::NotFound)
     );
 }
@@ -364,7 +368,7 @@ async fn after_first_sync_bodies_from_the_last_30_days_are_prefetched() {
     assert!(!h.has_file(&old));
     assert_eq!(h.downloads(&old), 0);
     // Cached: no second download.
-    h.engine.body(recent.id, false).await.unwrap();
+    h.engine.body(h.mailbox, recent.id, false).await.unwrap();
     assert_eq!(h.downloads(&recent), 1);
 }
 
@@ -382,7 +386,7 @@ async fn prefetch_runs_newest_first_two_at_a_time_and_body_jumps_the_queue() {
     a_arrived.await.unwrap();
     b_arrived.await.unwrap();
 
-    let body = h.engine.body(d.id, false).await.unwrap();
+    let body = h.engine.body(h.mailbox, d.id, false).await.unwrap();
 
     assert!(body.html.contains('D'));
     // The two newest start together, so which asks first is up to the file
@@ -456,8 +460,8 @@ async fn a_resync_deletes_the_bodies_no_message_refers_to() {
     let kept = h.deliver("Kept", 40 * DAY);
     let lost = h.deliver("Lost", 40 * DAY);
     h.start().await;
-    h.engine.body(kept.id, false).await.unwrap();
-    h.engine.body(lost.id, false).await.unwrap();
+    h.engine.body(h.mailbox, kept.id, false).await.unwrap();
+    h.engine.body(h.mailbox, lost.id, false).await.unwrap();
     assert_eq!(h.files().len(), 2);
 
     h.server.delete(h.mailbox, lost.id);
@@ -481,8 +485,8 @@ async fn removing_a_mailbox_deletes_its_bodies() {
         &[other_inbox],
     );
     h.start().await;
-    h.engine.body(kept.id, false).await.unwrap();
-    h.engine.body(gone.id, false).await.unwrap();
+    h.engine.body(h.mailbox, kept.id, false).await.unwrap();
+    h.engine.body(other, gone.id, false).await.unwrap();
 
     h.server.remove_mailbox(other);
     h.engine.refresh_mailboxes();
@@ -490,7 +494,7 @@ async fn removing_a_mailbox_deletes_its_bodies() {
 
     assert_eq!(h.files(), std::slice::from_ref(&kept.raw));
     assert_eq!(
-        h.engine.body(gone.id, false).await,
+        h.engine.body(other, gone.id, false).await,
         Err(EngineError::NotFound)
     );
 }

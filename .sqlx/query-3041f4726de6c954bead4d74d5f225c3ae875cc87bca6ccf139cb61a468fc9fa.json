@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE threads t SET subject_key = $3\n                 WHERE t.mailbox_id = $1 AND t.id = $2\n                   AND NOT EXISTS (SELECT 1 FROM messages m\n                                   WHERE m.mailbox_id = $1 AND m.thread_id = $2 AND m.id <> $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3041f4726de6c954bead4d74d5f225c3ae875cc87bca6ccf139cb61a468fc9fa"
+}

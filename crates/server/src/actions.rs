@@ -14,7 +14,8 @@ use axum::Json;
 use axum::extract::{Path, State};
 use posthouse_protocol::{
     ACTION_DAYS, Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Flag, Label,
-    MAX_ACTION_MESSAGES, MAX_ACTIONS, NewName, change_labels_of, free_label_name, rename_labels,
+    MAX_ACTION_MESSAGES, MAX_ACTIONS, NewName, SavedAs, change_labels_of, free_label_name,
+    rename_labels,
 };
 use sqlx::PgPool;
 use sqlx::types::Json as Jsonb;
@@ -22,12 +23,14 @@ use uuid::Uuid;
 
 use crate::audit::Actor;
 use crate::auth::guard::SignedIn;
+use crate::drafts;
 use crate::history;
 use crate::ingest;
 use crate::mailbox::HeldMailbox;
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
 use crate::sync;
+use crate::uploads::{self, Upload};
 
 /// Applies a batch, in order. When one fails for a reason of the server's own,
 /// the ones before it stay applied, and their results are the answer: the
@@ -57,7 +60,7 @@ pub async fn apply_all(
     let actor = Actor::device(signed_in.user_id, signed_in.device_id);
     let mut results = Vec::with_capacity(actions.len());
     for action in &actions {
-        match apply(&state.db, mailbox.id, history, &actor, action).await {
+        match apply(&state, mailbox.id, history, &actor, action).await {
             Ok(result) => results.push(result),
             Err(problem) if some_results && problem.is_ours() && !results.is_empty() => break,
             Err(problem) => return Err(problem),
@@ -67,13 +70,18 @@ pub async fn apply_all(
 }
 
 async fn apply(
-    db: &PgPool,
+    state: &AppState,
     mailbox_id: Uuid,
     history: Uuid,
     actor: &Actor,
     action: &Action,
 ) -> Result<ActionResult, Problem> {
-    let mut held = HeldMailbox::begin(db, mailbox_id, actor)
+    // Before the Mailbox is held, since it reads the object storage.
+    let upload = match &action.change {
+        Change::SaveDraft { raw, .. } => uploads::load(state, mailbox_id, raw).await?,
+        _ => None,
+    };
+    let mut held = HeldMailbox::begin(&state.db, mailbox_id, actor)
         .await?
         .ok_or_else(Problem::not_found)?;
     // The database may have been restored since the batch began.
@@ -96,9 +104,10 @@ async fn apply(
             outcome: ActionOutcome::Duplicate { original },
         });
     }
-    let outcome = match change(&mut held, &action.change).await? {
-        Ok(()) => ActionOutcome::Applied {
+    let outcome = match change(&mut held, &action.change, upload.as_ref()).await? {
+        Ok(saved) => ActionOutcome::Applied {
             version: held.version(),
+            saved,
         },
         Err(rejection) => ActionOutcome::Rejected {
             problem: rejection.into(),
@@ -118,31 +127,46 @@ async fn apply(
 }
 
 /// Makes the change, or says why it can't be made. A rejection comes before
-/// anything is written, since its result is committed all the same.
-async fn change(held: &mut HeldMailbox, change: &Change) -> sqlx::Result<Result<(), Problem>> {
+/// anything is written, since its result is committed all the same. `upload` is the raw message that
+/// a `save_draft` names, if the Mailbox has it.
+async fn change(
+    held: &mut HeldMailbox,
+    change: &Change,
+    upload: Option<&Upload>,
+) -> sqlx::Result<Result<Option<SavedAs>, Problem>> {
     if change.message_ids().len() > MAX_ACTION_MESSAGES {
         return Ok(Err(Problem::too_many_messages()));
     }
-    match change {
+    let done = match change {
         Change::ChangeLabels {
             message_ids,
             add,
             remove,
-        } => change_labels(held, message_ids, add, remove).await?,
+        } => Ok(change_labels(held, message_ids, add, remove).await?),
         Change::ChangeFlags {
             message_ids,
             add,
             remove,
-        } => change_flags(held, message_ids, add, remove).await?,
-        Change::CreateLabel { label_id, name } => return create_label(held, *label_id, name).await,
+        } => Ok(change_flags(held, message_ids, add, remove).await?),
+        Change::CreateLabel { label_id, name } => create_label(held, *label_id, name).await?,
         Change::RenameLabel {
             label_id,
             name,
             nested,
-        } => return rename_label(held, *label_id, name, nested).await,
-        Change::DeleteLabel { label_id } => return delete_label(held, *label_id).await,
-    }
-    Ok(Ok(()))
+        } => rename_label(held, *label_id, name, nested).await?,
+        Change::DeleteLabel { label_id } => delete_label(held, *label_id).await?,
+        Change::SaveDraft {
+            message_id,
+            base_raw,
+            ..
+        } => {
+            let Some(upload) = upload else {
+                return Ok(Err(Problem::raw_not_uploaded()));
+            };
+            return drafts::save(held, *message_id, base_raw.as_deref(), upload).await;
+        }
+    };
+    Ok(done.map(|()| None))
 }
 
 /// Makes a Label with the ID the Device chose. One that is there already, or has been deleted, is

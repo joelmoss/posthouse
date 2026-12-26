@@ -45,6 +45,12 @@ pub enum EngineError {
     /// A Label can't have that name, or can't change. Nothing has.
     #[error("the Label was refused")]
     LabelRefused { refusal: LabelRefusal },
+    /// The draft would be larger than the server takes. It is kept here.
+    #[error("the draft is too large to save")]
+    DraftTooLarge,
+    /// The draft holds more than plain text, such as an attachment, which this version would lose.
+    #[error("this version can't edit the draft")]
+    DraftNotPlain,
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -62,6 +68,8 @@ impl From<eng::EngineError> for EngineError {
             eng::EngineError::LabelRefused(refusal) => EngineError::LabelRefused {
                 refusal: refusal.into(),
             },
+            eng::EngineError::DraftTooLarge => EngineError::DraftTooLarge,
+            eng::EngineError::DraftNotPlain => EngineError::DraftNotPlain,
             eng::EngineError::Bug { reason } => EngineError::Bug { reason },
         }
     }
@@ -540,6 +548,9 @@ pub struct DroppedAction {
     pub message_count: u32,
     /// The subject of the first of them, if the store held it.
     pub subject: Option<String>,
+    /// Whether it was a save of a draft. What was typed is still here, and is saved again when it
+    /// next changes, or the app next opens.
+    pub saves_draft: bool,
     pub reason: DropReason,
 }
 
@@ -556,6 +567,7 @@ impl From<engine_store::DroppedAction> for DroppedAction {
         let (mut add, mut remove) = (Vec::new(), Vec::new());
         let (mut add_labels, mut remove_labels) = (Vec::new(), Vec::new());
         let mut label_change = None;
+        let saves_draft = matches!(&dropped.change, protocol::Change::SaveDraft { .. });
         let message_count = u32::try_from(dropped.change.message_ids().len()).unwrap_or(u32::MAX);
         // The server names the Label that has the name only if this one can give way to it.
         let other_used = matches!(
@@ -565,6 +577,7 @@ impl From<engine_store::DroppedAction> for DroppedAction {
         let mut reason = dropped.reason.into();
         let own_name = || dropped.labels.first().map(|label| label.name.clone());
         match dropped.change {
+            protocol::Change::SaveDraft { .. } => {}
             protocol::Change::ChangeFlags {
                 add: set,
                 remove: cleared,
@@ -609,6 +622,7 @@ impl From<engine_store::DroppedAction> for DroppedAction {
             label_change,
             message_count,
             subject: dropped.subject,
+            saves_draft,
             reason,
         }
     }
@@ -664,6 +678,8 @@ pub struct Message {
     pub id: Uuid,
     pub thread_id: Uuid,
     pub version: i64,
+    /// The content hash of its raw message, which changes each time a draft is saved.
+    pub raw: String,
     /// The raw message's size, in bytes.
     pub size: i64,
     pub received_at: SystemTime,
@@ -691,6 +707,7 @@ impl TryFrom<protocol::Message> for Message {
             id: m.id,
             thread_id: m.thread_id,
             version: m.version,
+            raw: m.raw,
             size: m.size,
             received_at: time(&m.received_at)?,
             date: m.date.as_deref().and_then(read_time),
@@ -722,6 +739,73 @@ impl From<engine_bodies::Body> for Body {
         Body {
             html: b.html,
             has_remote_content: b.has_remote_content,
+        }
+    }
+}
+
+/// What a person types into a draft. Recipients are people between commas, semicolons or line
+/// breaks, finished or not.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct DraftContent {
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub text: String,
+}
+
+impl From<DraftContent> for engine_store::DraftContent {
+    fn from(c: DraftContent) -> engine_store::DraftContent {
+        engine_store::DraftContent {
+            to: c.to,
+            cc: c.cc,
+            bcc: c.bcc,
+            subject: c.subject,
+            text: c.text,
+        }
+    }
+}
+
+/// A draft to go on writing.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct OpenDraft {
+    /// What to call it by from now on, whatever becomes of its Message.
+    pub id: Uuid,
+    pub content: DraftContent,
+}
+
+impl From<engine_store::OpenDraft> for OpenDraft {
+    fn from(draft: engine_store::OpenDraft) -> OpenDraft {
+        let c = draft.content;
+        OpenDraft {
+            id: draft.id,
+            content: DraftContent {
+                to: c.to,
+                cc: c.cc,
+                bcc: c.bcc,
+                subject: c.subject,
+                text: c.text,
+            },
+        }
+    }
+}
+
+/// How far a draft has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DraftState {
+    /// The Message it is now.
+    pub message_id: Uuid,
+    /// Whether the server has all of it.
+    pub on_server: bool,
+    pub in_trash: bool,
+}
+
+impl From<engine_store::DraftState> for DraftState {
+    fn from(state: engine_store::DraftState) -> DraftState {
+        DraftState {
+            message_id: state.message_id,
+            on_server: state.on_server,
+            in_trash: state.in_trash,
         }
     }
 }

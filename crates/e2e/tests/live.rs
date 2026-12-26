@@ -16,7 +16,7 @@ use posthouse_engine::engine::{
     Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::{DropReason, LabelChange, Store, View};
+use posthouse_engine::store::{DraftContent, DropReason, LabelChange, Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{Change, Flag, LabelRole, NewDevice, Platform, TokenPair, label_name_key};
 use posthouse_server::auth::password;
@@ -207,6 +207,96 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
         };
         recorder.wait_for(settled).await;
         engine.stop().await;
+        assert!(recorder.warnings.lock().unwrap().is_empty());
+    }
+}
+
+/// One Device writes a draft, and the other opens it, Bcc and all, and saves it over. The first then
+/// saves what it had meanwhile, and both are kept.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_is_written_on_one_device_and_opened_on_another(db: PgPool) {
+    let mailbox = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    let auth = Auth::new(&server.url, app()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut devices = Vec::new();
+    for name in ["mac", "other mac"] {
+        let tokens = auth
+            .sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device())
+            .await
+            .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let config = EngineConfig {
+            data_dir: dir.path().join(name),
+            server_url: server.url.clone(),
+            app: app(),
+            signed_in: None,
+        };
+        let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
+        let engine = Engine::open(config, tokens, saves, observes, logs).unwrap();
+        engine.start();
+        recorder.wait_for(|| recorder.idle()).await;
+        devices.push((engine, recorder));
+    }
+    let [(mac, heard), (other, other_heard)] = &devices[..] else {
+        unreachable!("two were made")
+    };
+    let (store, other_store) = (mac.store().unwrap(), other.store().unwrap());
+    let content = |text: &str| DraftContent {
+        to: "Zoë <zoe@example.org>, somebody".into(),
+        bcc: "secret@example.org".into(),
+        subject: "昼食".into(),
+        text: text.into(),
+        ..DraftContent::default()
+    };
+    let snippets = |store: &Store| {
+        let labels = store.labels(mailbox).unwrap();
+        let drafts = labels.iter().find(|l| l.role == Some(LabelRole::Drafts));
+        let view = View {
+            mailbox_id: mailbox,
+            label_id: drafts.unwrap().id,
+        };
+        let rows = store.rows(view, 0, 10).unwrap().into_iter();
+        rows.map(|row| row.snippet).collect::<BTreeSet<_>>()
+    };
+    let settled = |store: &Store, texts: &[&str]| {
+        let texts = texts.iter().map(|text| (*text).to_owned()).collect();
+        store.mailboxes_waiting().unwrap().is_empty() && snippets(store) == texts
+    };
+
+    let draft = Uuid::new_v4();
+    mac.write_draft(mailbox, draft, content("まだ途中"))
+        .await
+        .unwrap();
+    mac.save_draft(mailbox, draft).await.unwrap();
+    heard.wait_for(|| settled(&store, &["まだ途中"])).await;
+    other_heard
+        .wait_for(|| settled(&other_store, &["まだ途中"]))
+        .await;
+    let state = store.draft_state(mailbox, draft).unwrap().unwrap();
+    assert!(state.on_server);
+    let there = other.open_draft(mailbox, state.message_id).await.unwrap();
+    assert_eq!(there.content, content("まだ途中"));
+
+    mac.write_draft(mailbox, draft, content("mine"))
+        .await
+        .unwrap();
+    other
+        .write_draft(mailbox, there.id, content("theirs"))
+        .await
+        .unwrap();
+    other.save_draft(mailbox, there.id).await.unwrap();
+    heard.wait_for(|| settled(&store, &["theirs"])).await;
+    mac.save_draft(mailbox, draft).await.unwrap();
+    for (engine, recorder) in &devices {
+        let store = engine.store().unwrap();
+        recorder
+            .wait_for(|| settled(&store, &["mine", "theirs"]))
+            .await;
+    }
+    mac.stop().await;
+    other.stop().await;
+    for (_, recorder) in &devices {
         assert!(recorder.warnings.lock().unwrap().is_empty());
     }
 }
@@ -974,6 +1064,7 @@ async fn mailbox_at(db: &PgPool, address: &str) -> Uuid {
     for (name, role) in [
         ("Inbox", "inbox"),
         ("Archive", "archive"),
+        ("Drafts", "drafts"),
         ("Junk", "junk"),
         ("Trash", "trash"),
     ] {

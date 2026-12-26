@@ -289,6 +289,10 @@ pub const MAX_ACTIONS: usize = 100;
 /// The most Messages one Action names (section 9).
 pub const MAX_ACTION_MESSAGES: usize = 1000;
 
+/// The largest raw message a Device may upload, in bytes: 25 MB (section 7). Many providers refuse
+/// more.
+pub const MAX_RAW_BYTES: usize = 25 * 1024 * 1024;
+
 /// How many days the server remembers an Action's result, and the longest the
 /// engine keeps one to send (section 9). Were the engine's longer, an Action
 /// sent again could be applied twice.
@@ -345,6 +349,16 @@ pub enum Change {
     },
     /// Takes the Label off every Message, and removes it.
     DeleteLabel { label_id: Uuid },
+    /// Makes a draft, or puts a new raw message in the place of the one it has. The raw message must
+    /// be uploaded already.
+    SaveDraft {
+        /// The draft's ID, which the Device chose.
+        message_id: Uuid,
+        /// The `raw` of the draft that this was written from, or `None` for a new one.
+        base_raw: Option<String>,
+        /// The content hash of the raw message to keep.
+        raw: String,
+    },
 }
 
 impl Change {
@@ -354,6 +368,7 @@ impl Change {
             Change::ChangeLabels { message_ids, .. } | Change::ChangeFlags { message_ids, .. } => {
                 message_ids
             }
+            Change::SaveDraft { message_id, .. } => std::slice::from_ref(message_id),
             Change::CreateLabel { .. }
             | Change::RenameLabel { .. }
             | Change::DeleteLabel { .. } => &[],
@@ -387,11 +402,35 @@ pub struct ActionResult {
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum ActionOutcome {
     /// The Mailbox's version once it was applied.
-    Applied { version: i64 },
+    Applied {
+        version: i64,
+        /// Where a `save_draft` was kept, if not in the draft it names.
+        #[serde(flatten)]
+        saved: Option<SavedAs>,
+    },
     /// The server had seen this ID before, and gave this result then.
     Duplicate { original: Box<ActionResult> },
     /// It changed nothing, and never will under this ID.
     Rejected { problem: Problem },
+}
+
+/// A save kept as a draft of its own, so that neither its text nor what it would have replaced is
+/// lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAs {
+    /// The draft that holds it.
+    pub saved_as: Uuid,
+    pub saved_because: SavedBecause,
+}
+
+/// Why a save couldn't go in the draft it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedBecause {
+    /// It isn't as it was when this was written: another Device has saved it since.
+    Changed,
+    Deleted,
+    Sent,
 }
 
 /// Where every problem type lives; the part after it names the problem.

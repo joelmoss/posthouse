@@ -21,6 +21,7 @@ getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hickory-resolver = "0.26.4"
 hkdf = "0.13.0"
 hmac = "0.13.0"
+http-body-util = "0.1"
 jiff = "1.1.0"
 mail-auth = { version = "0.17.3", default-features = false, features = ["aws-lc-rs"] }
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
@@ -46,7 +47,6 @@ webauthn-rs = { version = "0.6.2", features = ["conditional-ui", "danger-allow-s
 webauthn-rs-proto = "0.6.2"
 
 [dev-dependencies]
-http-body-util = "0.1"
 log = "0.4.35"
 sentry = { version = "0.49.6", default-features = false, features = ["test"] }
 tokio-tungstenite = "0.29.0"

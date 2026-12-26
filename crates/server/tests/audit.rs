@@ -54,6 +54,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
     ("deletion_markers", "mail: they are the record of deletions"),
     (
+        "uploads",
+        "mail: which raw messages a Device has uploaded, for a day or so",
+    ),
+    (
         "action_results",
         "mail: what became of each Action, for 90 days",
     ),

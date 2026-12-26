@@ -552,7 +552,7 @@ them), each affected Message gets the new `thread_id` and a new version.
 | `version` | The version at which it last changed |
 | `raw` | Content hash of its raw message (see [section 7](#7-bodies-and-uploads)) |
 | `size` | Size of the raw message, in bytes |
-| `received_at` | When Posthouse received or stored it |
+| `received_at` | When Posthouse received or stored it; for a draft, when it was last saved |
 | `date` | Its `Date` header, or `null` if missing or unreadable |
 | `from`, `to`, `cc`, `reply_to` | Lists of `{name, address}`; `name` may be `null` |
 | `subject` | Its `Subject` header, decoded; `""` if missing |
@@ -652,24 +652,39 @@ HEAD /v1/mailboxes/{mailbox_id}/raw/{hash}
 
 `200` if the Mailbox already has the complete raw message (skip the upload).
 Otherwise `404`, with an `Upload-Offset` header giving how many bytes of an
-unfinished upload the server holds.
+unfinished upload the server holds. A `404` with no such header is `not-found`:
+there is no such Mailbox for this User.
 
 ```
 PUT /v1/mailboxes/{mailbox_id}/raw/{hash}
 Content-Range: bytes 1048576-2097151/5242880
 ```
 
-Sends the raw message, whole or from `Upload-Offset` onwards. When the last
-byte arrives, the server checks the bytes match the hash. If they don't, it
-discards the upload and answers `422` with the
-[`hash-mismatch` problem](#10-errors-and-busy-servers). Unfinished uploads are
+Sends the raw message, whole or from `Upload-Offset` onwards. With no
+`Content-Range`, the body is all of it. When the last
+byte arrives, the server checks the bytes match the hash, and answers `204` if they
+do. If they don't, it discards the upload and answers `422` with the
+[`hash-mismatch` problem](#10-errors-and-busy-servers). While any are missing, it
+answers `202` with `Upload-Offset`, which says where to go on from. That may be less
+than what was sent, since the server needn't keep a part: until resuming is built
+(POST-79) it keeps none, and the offset is always 0. Unfinished uploads are
 discarded after 24 hours.
+
+A raw message may be up to 25 MB (26,214,400 bytes). A larger one, by its
+`Content-Range` or its body, is answered `413` with `too-large`.
+
+The answers say nothing of other Mailboxes. A Device that sends a raw message which only
+another Mailbox has still sends every byte before it hears more than `Upload-Offset: 0`, and
+an Action that names one is rejected as if nobody had it.
 
 A finished upload that no Action has named yet is kept for at least 24 hours
 after its last byte arrived or a `HEAD` last answered `200` for it. If it has
 gone by the time an Action names it, that Action is rejected with
 `raw-not-uploaded`. The engine then uploads it again and queues the same Action
 under a new ID, because the server remembers the rejection under the old one.
+
+Removing uploads and the raw messages that nothing names any more is a clean-up job's
+work (POST-77), which isn't built yet. Until it is, they stay.
 
 ## 8. Nudges
 
@@ -866,7 +881,9 @@ POST /v1/mailboxes/{mailbox_id}/actions
 - **Remembering Action IDs:** the server keeps each Action's ID and result for
   90 days, the time a refresh token lasts without use. The engine never sends an
   Action that has waited longer than that. It drops it, and tells the person what
-  was dropped.
+  was dropped. A `save_draft` is never dropped so, since that would lose what was typed:
+  the engine sends it as a new Action, under a new ID. If the server had applied the first,
+  the draft has its `raw` already, or has been saved since, and then both are kept.
 - **A Device that hasn't connected for 90 days** usually has no outbox left to
   drop. Its refresh token has expired, so the server answers `device-revoked`, and
   the engine [deletes the store](#10-errors-and-busy-servers), outbox included. Only
@@ -1061,7 +1078,16 @@ new raw message first, then names it:
   it. If it already equals the save's own `raw`, the save is `applied` and
   changes nothing.
 - A save the engine has already tried to send is never replaced by a later one,
-  since the server may have applied it.
+  since the server may have applied it. One it hasn't tried is, so the outbox holds the
+  latest save of each draft, and at most one more on its way.
+- **After its save's result:** an Action that names a draft, another save of it included,
+  is sent only once the engine has the result of the save before it, so never in the same
+  batch. That result may give the draft another ID.
+- A new draft is Read from the start. Unless it replies to something, it starts a Thread with
+  the draft's own ID, so the Device can show it there before the server has answered. A Device
+  must not count on that: the Thread may be another.
+- A save changes what the draft says, its `received_at` and its version. It keeps its
+  Labels, Flags and Thread. So one deleted while a save was on its way stays in Trash.
 - If another Device saved it since, the server keeps both: this save becomes a
   new draft with an ID the server creates, and the result names it:
 
@@ -1077,16 +1103,29 @@ new raw message first, then names it:
 
 - The same happens if the draft is gone (deleted, or sent from another
   Device): the save becomes a new draft rather than being lost. This is the
-  one exception to "delete beats edit".
+  one exception to "delete beats edit". A `base_raw` that isn't `null` for a draft the
+  server doesn't know means it is gone, though no deletion marker is left. So does a Message
+  that no longer carries Drafts: a save never changes mail that isn't a draft.
+- A raw message is in one Message of a Mailbox. If a save's `raw` is in another already,
+  nothing is written, and `saved_as` names that one, which has the text.
 - `saved_as` and `saved_because` appear only in these cases. `saved_because` is
   `changed`, `deleted` or `sent`. It is `sent` whenever the draft has been sent,
   even if the sent Message has since been deleted for good. The server keeps the
   draft's ID with its Delivery for at least 90 days after the send, as long as
   an outbox can wait.
 - On replay, the Device moves any later outbox Actions for that draft to the
-  new ID. The exception is a `send` when `saved_because` is `sent`: the message
+  new ID, and gives its next save another `Message-ID`, so that the two drafts are two
+  messages if both are sent. The exception is a `send` when `saved_because` is `sent`: the message
   has already gone out once, so the Device drops the send, keeps the new draft,
   and tells the person.
+
+- **After a restore that lost a draft,** the Device saves it again, with the same ID and
+  `base_raw` `null`, if it was written there and isn't in Trash. A Resync into another History
+  finds that out. It may bring back one that another Device had deleted for good, which is
+  better than losing one that nobody had.
+
+What the raw message of a draft holds, and what makes the same draft give the same one, is in
+[the engine's page](../engine.md#drafts).
 
 ### Sending
 
@@ -1152,7 +1191,7 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 | 404 | `not-found` | No such Mailbox for this User, or no such raw message in it. A Mailbox the User can't open also answers `404`. Fetch `/v1/me`. |
 | 410 | `changes-expired` | `since` is older than the oldest kept deletion marker, or it or a batch of Actions belongs to another History. [Resync](#resync). |
 | 413 | `too-large` | The upload or request is over the size limit. Show the person. |
-| 422 | `hash-mismatch` | The uploaded bytes don't match the hash. Rebuild and upload again. |
+| 422 | `hash-mismatch` | The uploaded bytes don't match the hash. Upload again, after a wait. |
 | 422 | (Action rejections) | Inside an Action result only. See below. |
 | 426 | `upgrade-required` | This app version is no longer supported. Ask the person to update. |
 | 429 | `rate-limited` | Too many requests. Wait for `Retry-After`. |

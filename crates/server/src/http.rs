@@ -13,9 +13,9 @@ use tracing::Level;
 
 use crate::problem::Problem;
 use crate::state::AppState;
-use crate::{actions, auth, live, me, raw, sync, web};
+use crate::{actions, auth, live, me, raw, sync, uploads, web};
 
-/// Requests to the API are small: bodies of uploads will get their own limit.
+/// Requests to the API are small. Only an upload may be larger, and it checks its own size.
 const API_BODY_LIMIT: usize = 64 * 1024;
 
 pub fn router(state: AppState) -> Router {
@@ -30,7 +30,10 @@ pub fn router(state: AppState) -> Router {
         .layer(CompressionLayer::new())
         // Downloads aren't compressed, so a Range counts bytes of the
         // message itself.
-        .route("/mailboxes/{mailbox_id}/raw/{hash}", get(raw::message))
+        .route(
+            "/mailboxes/{mailbox_id}/raw/{hash}",
+            get(raw::message).head(uploads::held).put(uploads::upload),
+        )
         .route(
             "/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}",
             get(raw::part),

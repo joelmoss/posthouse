@@ -7,7 +7,7 @@
 //! the Labels themselves. A write to the outbox works out the rows of the Threads it touches again,
 //! so listing a View costs the same however many Actions wait.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use posthouse_protocol::{
     Action, ActionOutcome, ActionResult, Change, Flag, Label, LabelRole, MAX_ACTION_MESSAGES,
@@ -16,6 +16,7 @@ use posthouse_protocol::{
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
+use super::drafts::{shown_new, waiting_for};
 use super::labels::{current_label, labels_before, labels_now};
 use super::reads::{LABELS_OF, labels_of, system_label};
 use super::{Error, Result, Store, Writes};
@@ -61,7 +62,8 @@ impl Shown {
                     change_labels_of(&mut self.labels, &[], &[*label_id], inbox);
                 }
             }
-            Change::CreateLabel { .. } | Change::RenameLabel { .. } => {}
+            // What a draft says is laid over it apart from this, by `drafts.rs`.
+            Change::CreateLabel { .. } | Change::RenameLabel { .. } | Change::SaveDraft { .. } => {}
             Change::ChangeFlags { add, remove, .. } => {
                 for flag in add {
                     *self.flag(*flag) = true;
@@ -136,7 +138,7 @@ impl Waiting {
                     made.push(*label_id);
                     continue;
                 }
-                Change::RenameLabel { .. } => continue,
+                Change::RenameLabel { .. } | Change::SaveDraft { .. } => continue,
                 Change::DeleteLabel { label_id } => deleted.push(*label_id),
             }
             changes.push((change, result));
@@ -187,6 +189,9 @@ pub(super) fn waiting_on_thread(
            SELECT o.position FROM messages m
            CROSS JOIN outbox_messages o ON o.mailbox_id = m.mailbox_id AND o.message_id = m.id
            WHERE m.mailbox_id = ?1 AND m.thread_id = ?2
+           UNION ALL
+           -- A draft the server has yet to hear of is in a Thread with its own ID.
+           SELECT position FROM outbox_messages WHERE mailbox_id = ?1 AND message_id = ?2
            UNION ALL SELECT position FROM outbox_labels WHERE mailbox_id = ?1)
          ORDER BY o.position"
     ))?;
@@ -237,7 +242,103 @@ fn original(result: &ActionResult) -> &ActionOutcome {
     }
 }
 
+fn next_batch(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Action>> {
+    let mut unsent = conn.prepare_cached(
+        "SELECT action FROM outbox WHERE mailbox_id = ?1 AND result_version IS NULL
+         ORDER BY position LIMIT ?2",
+    )?;
+    let mut rows = unsent.query(params![mailbox_id, MAX_ACTIONS as i64])?;
+    let (mut batch, mut bytes) = (Vec::new(), 0);
+    // The Labels being made, and the drafts being saved.
+    let mut unsettled: Vec<String> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let action: String = row.get(0)?;
+        bytes += action.len() + 1;
+        if bytes > BATCH_BYTES && !batch.is_empty() {
+            break;
+        }
+        if unsettled.iter().any(|id| action.contains(id)) {
+            break;
+        }
+        let action: Action = serde_json::from_str(&action)?;
+        match &action.change {
+            Change::CreateLabel { label_id: id, .. } | Change::SaveDraft { message_id: id, .. } => {
+                unsettled.push(id.to_string());
+            }
+            _ => {}
+        }
+        batch.push(action);
+    }
+    Ok(batch)
+}
+
+/// What the Message shows, or `None` if the store doesn't hold it.
+pub(super) fn shown(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+) -> Result<Option<Shown>> {
+    let held = conn
+        .prepare_cached(
+            "SELECT read, starred, answered, version FROM messages
+             WHERE mailbox_id = ?1 AND id = ?2",
+        )?
+        .query_row(params![mailbox_id, message_id], |row| {
+            Ok(Shown {
+                read: row.get(0)?,
+                starred: row.get(1)?,
+                answered: row.get(2)?,
+                version: row.get(3)?,
+                labels: Vec::new(),
+            })
+        })
+        .optional()?;
+    let mut shown = match held {
+        Some(mut shown) => {
+            let mut labels = conn.prepare_cached(LABELS_OF)?;
+            shown.labels = labels_of(&mut labels, mailbox_id, message_id)?;
+            shown
+        }
+        None if waiting_for(conn, mailbox_id, message_id)?.is_some() => {
+            shown_new(conn, mailbox_id)?
+        }
+        None => return Ok(None),
+    };
+    let mut waiting = conn.prepare_cached(&format!(
+        "SELECT o.action, {RESULT_HERE} FROM outbox o WHERE o.position IN (
+           SELECT position FROM outbox_messages WHERE mailbox_id = ?1 AND message_id = ?2
+           UNION ALL SELECT position FROM outbox_labels WHERE mailbox_id = ?1)
+         ORDER BY o.position"
+    ))?;
+    let actions = waiting.query_map(params![mailbox_id, message_id], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Waiting::read(conn, mailbox_id, actions)?
+        .lay_over(&mut HashMap::from([(message_id, &mut shown)]));
+    Ok(Some(shown))
+}
+
 impl Writes<'_> {
+    /// Takes the Mailbox's next batch to send, as [`Store::next_batch`] gives it. The saves in it
+    /// are tried from now on. `None` if one of them isn't among those `uploaded`, as when a later
+    /// save has just taken its place.
+    pub fn take_batch(
+        &self,
+        mailbox_id: Uuid,
+        uploaded: &HashSet<String>,
+    ) -> Result<Option<Vec<Action>>> {
+        let batch = next_batch(self.tx, mailbox_id)?;
+        let ready = batch.iter().all(|action| match &action.change {
+            Change::SaveDraft { raw, .. } => uploaded.contains(raw),
+            _ => true,
+        });
+        if !ready {
+            return Ok(None);
+        }
+        self.mark_tried(&batch)?;
+        Ok(Some(batch))
+    }
+
     /// Sets or clears the Flag on each of these Messages that doesn't show it
     /// so already, by queueing an Action, and returns those. `now` is in
     /// seconds since 1970.
@@ -395,8 +496,8 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Puts an Action at the end of the outbox, under a new ID.
-    pub(super) fn queue(&self, mailbox_id: Uuid, change: Change, now: i64) -> Result<()> {
+    /// Puts an Action at the end of the outbox, under a new ID, and returns its position.
+    pub(super) fn queue(&self, mailbox_id: Uuid, change: Change, now: i64) -> Result<i64> {
         let action = Action {
             id: Uuid::now_v7(),
             change,
@@ -430,44 +531,12 @@ impl Writes<'_> {
                 )?
                 .execute(params![mailbox_id, position, label_id])?;
         }
-        self.touch_under("position = ?1", params![position])
+        self.touch_under("position = ?1", params![position])?;
+        Ok(position)
     }
 
-    /// What the Message shows, or `None` if the store doesn't hold it.
     fn shown(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<Shown>> {
-        let held = self
-            .tx
-            .prepare_cached(
-                "SELECT read, starred, answered, version FROM messages
-                 WHERE mailbox_id = ?1 AND id = ?2",
-            )?
-            .query_row(params![mailbox_id, message_id], |row| {
-                Ok(Shown {
-                    read: row.get(0)?,
-                    starred: row.get(1)?,
-                    answered: row.get(2)?,
-                    version: row.get(3)?,
-                    labels: Vec::new(),
-                })
-            })
-            .optional()?;
-        let Some(mut shown) = held else {
-            return Ok(None);
-        };
-        let mut labels = self.tx.prepare_cached(LABELS_OF)?;
-        shown.labels = labels_of(&mut labels, mailbox_id, message_id)?;
-        let mut waiting = self.tx.prepare_cached(&format!(
-            "SELECT o.action, {RESULT_HERE} FROM outbox o WHERE o.position IN (
-               SELECT position FROM outbox_messages WHERE mailbox_id = ?1 AND message_id = ?2
-               UNION ALL SELECT position FROM outbox_labels WHERE mailbox_id = ?1)
-             ORDER BY o.position"
-        ))?;
-        let actions = waiting.query_map(params![mailbox_id, message_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
-        Waiting::read(self.tx, mailbox_id, actions)?
-            .lay_over(&mut HashMap::from([(message_id, &mut shown)]));
-        Ok(Some(shown))
+        shown(self.tx, mailbox_id, message_id)
     }
 
     /// Notes the Threads under Actions that name the Label, which has come or gone: what they do
@@ -510,7 +579,12 @@ impl Writes<'_> {
                 "SELECT DISTINCT m.mailbox_id, m.thread_id
                  FROM outbox_messages o
                  JOIN messages m ON m.mailbox_id = o.mailbox_id AND m.id = o.message_id
-                 WHERE o.position IN (SELECT position FROM outbox WHERE {which})"
+                 WHERE o.position IN (SELECT position FROM outbox WHERE {which})
+                 -- And the Thread each draft has until the server has it.
+                 UNION
+                 SELECT d.mailbox_id, d.message_id FROM outbox_messages n
+                 JOIN outbox_drafts d ON d.mailbox_id = n.mailbox_id AND d.message_id = n.message_id
+                 WHERE n.position IN (SELECT position FROM outbox WHERE {which})"
             ))?
             .query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<(Uuid, Uuid)>>>()?;
@@ -536,7 +610,10 @@ impl Writes<'_> {
                 ActionOutcome::Rejected { problem } => {
                     rejected |= self.reject(result.id, problem)?;
                 }
-                ActionOutcome::Applied { version } => {
+                ActionOutcome::Applied { version, saved } => {
+                    if let Some(saved) = saved {
+                        self.draft_saved_as(result.id, *saved)?;
+                    }
                     self.tx
                         .prepare_cached(
                             "UPDATE outbox SET result_version = ?2, result_history = ?3
@@ -566,6 +643,15 @@ impl Writes<'_> {
                     return self
                         .label_name_was_taken(mailbox_id, position, label_id, name, problem);
                 }
+            } else if let Change::SaveDraft { .. } = change
+                && problem.name() == Some("raw-not-uploaded")
+            {
+                // It is uploaded again, and named by a new Action.
+                self.queue_save_again(position, None)?;
+                self.tx
+                    .prepare_cached("UPDATE outbox_drafts SET tried = 0 WHERE position = ?1")?
+                    .execute([position])?;
+                return Ok(false);
             } else if self.is_superseded(mailbox_id, position, &change)? {
                 self.touch_under("position = ?1", [position])?;
                 self.tx
@@ -590,7 +676,7 @@ impl Writes<'_> {
         self.tx
             .prepare_cached(&format!("DELETE FROM outbox WHERE {settled}"))?
             .execute([mailbox_id])?;
-        Ok(())
+        self.forget_raws()
     }
 
     /// Forgets every result from another history than the one the server is
@@ -609,8 +695,9 @@ impl Writes<'_> {
 
     /// Gives up the Mailbox's Actions that were queued before `then`, in
     /// seconds since 1970, and still have no result. Returns whether there
-    /// were any.
-    pub fn drop_old_actions(&self, mailbox_id: Uuid, then: i64) -> Result<bool> {
+    /// were any. A save of a draft is never one: it goes as a new Action, taken `now`.
+    pub fn drop_old_actions(&self, mailbox_id: Uuid, then: i64, now: i64) -> Result<bool> {
+        self.renew_old_saves(mailbox_id, then, now)?;
         self.drop_actions(
             &DropReason::TooOld,
             "mailbox_id = ?1 AND queued_at < ?2 AND result_version IS NULL",
@@ -660,7 +747,9 @@ impl Writes<'_> {
             let change = serde_json::from_str::<Action>(action)?.change;
             let named: Vec<&Uuid> = match &change {
                 Change::ChangeLabels { add, remove, .. } => add.iter().chain(remove).collect(),
-                Change::ChangeFlags { .. } | Change::CreateLabel { .. } => Vec::new(),
+                Change::ChangeFlags { .. }
+                | Change::CreateLabel { .. }
+                | Change::SaveDraft { .. } => Vec::new(),
                 Change::RenameLabel { label_id, .. } | Change::DeleteLabel { label_id } => {
                     vec![label_id]
                 }
@@ -674,11 +763,24 @@ impl Writes<'_> {
             }
             let subject: Option<String> = self
                 .tx
-                .prepare_cached("SELECT subject FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
-                .query_row(params![mailbox_id, change.message_ids().first()], |row| {
-                    row.get(0)
-                })
+                .prepare_cached(
+                    "SELECT message ->> 'subject' FROM outbox_drafts WHERE position = ?3
+                     UNION ALL
+                     SELECT subject FROM messages WHERE mailbox_id = ?1 AND id = ?2",
+                )?
+                .query_row(
+                    params![mailbox_id, change.message_ids().first(), position],
+                    |row| row.get(0),
+                )
                 .optional()?;
+            if let Change::SaveDraft {
+                message_id,
+                base_raw,
+                raw,
+            } = &change
+            {
+                self.unsave_draft(*mailbox_id, *message_id, base_raw.as_deref(), raw)?;
+            }
             self.tx
                 .prepare_cached(
                     "INSERT INTO dropped_actions (action, labels, subject, reason, problem)
@@ -742,12 +844,19 @@ impl Store {
         })
     }
 
-    /// How many Actions the server hasn't answered, in every Mailbox: what
-    /// deleting the store would lose.
+    /// How many changes the server hasn't answered, in every Mailbox: what deleting the store would
+    /// lose. They are the outbox's Actions, and each draft with something typed since its last save,
+    /// unless one still waits, which would count it twice.
     pub fn unsent_actions(&self) -> Result<u32> {
         self.readers.read(|conn| {
             let count = conn
-                .prepare_cached("SELECT count(*) FROM outbox WHERE result_version IS NULL")?
+                .prepare_cached(
+                    "SELECT (SELECT count(*) FROM outbox WHERE result_version IS NULL)
+                          + (SELECT count(*) FROM drafts d WHERE edited AND NOT EXISTS (
+                               SELECT 1 FROM outbox_drafts s JOIN outbox o ON o.position = s.position
+                               WHERE s.mailbox_id = d.mailbox_id AND s.message_id = d.message_id
+                                 AND o.result_version IS NULL))",
+                )?
                 .query_row([], |row| row.get(0))?;
             Ok(count)
         })
@@ -755,33 +864,10 @@ impl Store {
 
     /// The Mailbox's next Actions to send, in order: as many as one batch may
     /// hold. One that names a Label waits for the result of the Action that makes it, which may be
-    /// that another Label has the name.
+    /// that another Label has the name. One that names a draft waits for the result of the save
+    /// before it, which may be that the server kept that as another draft.
     pub fn next_batch(&self, mailbox_id: Uuid) -> Result<Vec<Action>> {
-        self.readers.read(|conn| {
-            let mut unsent = conn.prepare_cached(
-                "SELECT action FROM outbox WHERE mailbox_id = ?1 AND result_version IS NULL
-                 ORDER BY position LIMIT ?2",
-            )?;
-            let mut rows = unsent.query(params![mailbox_id, MAX_ACTIONS as i64])?;
-            let (mut batch, mut bytes) = (Vec::new(), 0);
-            let mut making: Vec<String> = Vec::new();
-            while let Some(row) = rows.next()? {
-                let action: String = row.get(0)?;
-                bytes += action.len() + 1;
-                if bytes > BATCH_BYTES && !batch.is_empty() {
-                    break;
-                }
-                if making.iter().any(|label| action.contains(label)) {
-                    break;
-                }
-                let action: Action = serde_json::from_str(&action)?;
-                if let Change::CreateLabel { label_id, .. } = &action.change {
-                    making.push(label_id.to_string());
-                }
-                batch.push(action);
-            }
-            Ok(batch)
-        })
+        self.readers.read(|conn| next_batch(conn, mailbox_id))
     }
 
     /// The Actions given up that the person hasn't been told of, oldest first.

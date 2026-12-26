@@ -10,6 +10,7 @@ use posthouse_protocol::{
 use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
+use super::drafts::{shown_new, waiting_in_thread};
 use super::outbox::{Shown, waiting_on_thread};
 use super::reads::{LABELS_OF, labels_of, system_label};
 use super::{Error, LastMe, Result, View, role_name};
@@ -105,6 +106,7 @@ impl<'a> Writes<'a> {
                  WHERE EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)",
             )?
             .execute([last.user_id])?;
+        self.forget_drafts_of_others(last.user_id)?;
         self.tx
             .prepare_cached(
                 "INSERT INTO last_me (one, user_id, history) VALUES (1, ?1, ?2)
@@ -359,10 +361,13 @@ impl<'a> Writes<'a> {
         }
 
         self.touch(mailbox_id, message.thread_id);
-        if let Some((_, old_thread)) = held {
-            self.touch(mailbox_id, old_thread);
+        match held {
+            Some((_, old_thread)) => {
+                self.touch(mailbox_id, old_thread);
+                Ok(())
+            }
+            None => self.touch_if_waiting(mailbox_id, message.id),
         }
-        Ok(())
     }
 
     /// Removes the Message or Label if the marker's version is higher than
@@ -419,6 +424,7 @@ impl<'a> Writes<'a> {
                     .optional()?;
                 if let Some(thread) = thread {
                     self.touch(mailbox_id, thread);
+                    self.touch_if_waiting(mailbox_id, deleted.id)?;
                 }
             }
         }
@@ -507,6 +513,31 @@ impl<'a> Writes<'a> {
         for part in &mut parts {
             part.shown.labels = labels_of(&mut labels, mailbox_id, part.id)?;
         }
+        for draft in waiting_in_thread(self.tx, mailbox_id, thread_id)? {
+            let message = draft.message;
+            let held = parts.iter_mut().find(|part| part.id == message.id);
+            let shown = match &held {
+                Some(part) => part.shown.clone(),
+                None => shown_new(self.tx, mailbox_id)?,
+            };
+            let part = Part {
+                people: [
+                    serde_json::to_string(&message.from)?,
+                    serde_json::to_string(&message.to)?,
+                    serde_json::to_string(&message.cc)?,
+                ],
+                id: message.id,
+                received_at: message.received_at,
+                subject: message.subject,
+                snippet: message.snippet,
+                shown,
+            };
+            match held {
+                Some(held) => *held = part,
+                None => parts.push(part),
+            }
+        }
+        parts.sort_by(|a, b| (&a.received_at, a.id).cmp(&(&b.received_at, b.id)));
         let waiting = waiting_on_thread(self.tx, mailbox_id, thread_id)?;
         if !waiting.is_empty() {
             let mut shown: HashMap<_, _> = parts.iter_mut().map(|p| (p.id, &mut p.shown)).collect();

@@ -348,6 +348,8 @@ and fails.
 
 Devices download stored mail as the sync spec's section 7 says:
 
+- `HEAD` and `PUT` on the same path are for [uploads](specs/sync-protocol.md#uploading-m2),
+  in `crates/server/src/uploads.rs`.
 - `GET /v1/mailboxes/{mailbox_id}/raw/{hash}` gives the raw message as
   `message/rfc822`. It reads and decrypts 1 MiB at a time, so memory stays
   small whatever the message's size.

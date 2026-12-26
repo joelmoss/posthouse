@@ -63,6 +63,9 @@ store.write(move |w| {
 | `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages, and which of the Thread's rows the View lists. A Message in Trash counts only towards Trash |
 | `outbox` | The Actions taken here, in order, until each one's result has synced, with that result |
 | `outbox_messages` | The Messages each Action in the outbox names |
+| `outbox_drafts` | The `save_draft`s in the outbox, with what each one's Message says, and whether it has been tried |
+| `drafts` | Each draft being written here, as typed, and the hash its next save is written from |
+| `draft_raws` | The raw messages built here, while a draft or a save names them |
 | `outbox_labels` | The Actions in the outbox that make, rename or delete a Label, and which |
 | `replaced_labels` | The IDs that Labels were known by here before the server's took their place |
 | `dropped_actions` | The Actions given up, with the Labels they named, and why, until the person has been told |
@@ -259,6 +262,7 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   Actions that wait. A restore to before the migration that added Archive does this.
   `replaced_labels` keeps the old ID, so an undo or a redo from before that finds the
   new one.
+- **A draft's save** is in [Drafts](#drafts).
 - **A Label that is gone** is passed over, as on the server. A move already waiting
   when its Label goes shows as the server will leave it: out of where it was, and in the
   Inbox if it has nothing else.
@@ -268,15 +272,61 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   why, then calls `forget_dropped_actions`. A store that becomes another User's
   forgets them.
 - **An older engine** can't read an Action added since, so the store's version went up with
-  `change_labels`, and again with those that change a Label. An older app then says to update,
+  `change_labels`, again with those that change a Label, and again with `save_draft`. An older app then says to update,
   and nothing waiting is lost.
 - **Deleting the store** loses what hasn't been sent. `unsent_actions()` says how
-  many, so the app can warn before a sign-out. A `device-revoked` still deletes it
+  many, drafts with something typed since their last save included, so the app can warn before a sign-out. A `device-revoked` still deletes it
   ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)), and
   `signed_out` [says how many went](#signing-out).
 
 `crates/engine/tests/outbox.rs` tests this against `FakeServer`, and `crates/e2e`
 runs two Devices against the real server.
+
+## Drafts
+
+A person writes a draft in the app, and the engine keeps it. The code is in
+`crates/engine/src/store/drafts.rs`, and `crates/mime/src/draft.rs` builds the raw message and reads
+it back.
+
+- **Writing.** `write_draft(mailbox, id, content)` keeps what has been typed, in the store, before it
+  returns. The app does this within a second or so of a change, so little is lost if it is killed. It
+  chooses `id` for a new draft, and calls it that from then on. That isn't the Message's ID, which
+  [can change](specs/sync-protocol.md#drafts). A new draft with nothing in it isn't begun. It works
+  even if the Mailbox has gone meanwhile.
+- **Saving.** `save_draft(mailbox, id)` builds the raw message and queues a `save_draft`, if anything
+  has changed since the last one. The app calls it after a pause and as the window closes. Until the
+  save is tried, the next one takes its place in the outbox, with the same ID and `base_raw`. A save is
+  marked as tried in the write that reads its batch, so none can change as it is sent. If one was
+  replaced while its raw message was uploading, the new one is uploaded first.
+- **Showing it.** What the last save says is laid over the server's copy, as the rest of the outbox
+  is. One the server has yet to hear of shows in a Thread with its own ID, under Drafts, and is Read.
+  Every other Action works on it as on any Message.
+- **Opening.** `open_draft(mailbox, message)` gives the draft and what to call it. What was written
+  here is what opens, if it isn't saved yet or the server's copy is still that. Otherwise its raw
+  message is read, downloaded first if need be, with its Bcc. `draft_of` says which draft a Message
+  is, so that the app can bring its window forward. A draft that holds more than plain text, such
+  as an attachment, HTML or what it replies to, fails with `DraftNotPlain`, since a save would lose
+  that.
+- **Nothing is written over.** The engine never changes the text of an open draft. If another Device
+  has saved it, the next save here comes back with `saved_as`, and `draft_saved_as` points the draft
+  and whatever waits for it at the copy.
+- **What isn't lost.** On `start()`, a draft typed and never saved is saved. A save waits however long
+  the Mac is offline. If the server rejects one, or its Mailbox goes, the person is told, and the text
+  stays in `drafts` to be saved again. A draft over 25 MB fails with `DraftTooLarge` and stays here. A
+  draft written here that a restore of the server lost is saved again as the Resync ends.
+- **Its raw message** is plain text in UTF-8, in ASCII lines of at most 78 characters that end in CRLF.
+  So no mail server on the way has a reason to change it, which would break its signature. A name or a
+  subject that isn't plain is in encoded words, and a control character or a line break in one is a
+  space, so nothing pasted can begin a header. Someone who isn't an address yet, such as `ann`, is kept
+  in the header as a name with no address, and comes back as typed. So is an address with letters
+  outside ASCII, which mail can't yet be sent to from here.
+- **The same draft gives the same bytes.** Its `Date` is when it was last changed and its `Message-ID`
+  is made once, and both are kept with it. The content hash then says whether it needs saving.
+- **Its bytes** are in `draft_raws`, in the store, so they are there exactly when the save is. The files
+  in `bodies/` are for what has been downloaded.
+
+`crates/engine/tests/drafts.rs` tests this against `FakeServer`, and `crates/mime/tests/drafts.rs` the
+raw message.
 
 ## Sync
 
@@ -596,11 +646,11 @@ device by content hash. The code is `crates/engine/src/bodies.rs` and
 
 **Calling it.**
 
-- `body(message_id, allow_remote)` returns a `Body`: the sanitiser's `html`
+- `body(mailbox_id, message_id, allow_remote)` returns a `Body`: the sanitiser's `html`
   and `has_remote_content`. It downloads the raw message first if it isn't
   cached, parses it with `mime`, and sanitises its HTML part, or its text if
   it has no HTML.
-- `part(message_id, part)` returns a `Part`: one MIME part, such as `1.2`,
+- `part(mailbox_id, message_id, part)` returns a `Part`: one MIME part, such as `1.2`,
   decoded, with its `content_type` and `charset`. It is the engine's side of
   the web view's `posthouse-part:` scheme. It reads only the cached raw
   message of the Message named, so a URL can't reach another Message's
@@ -612,8 +662,11 @@ device by content hash. The code is `crates/engine/src/bodies.rs` and
 - A download that gets `device-revoked` or `sign-in-again` signs out as the
   loop does, even while the loop is stopped or idle, and `signed_out` is
   called. The call fails with `SignedOut`.
-- A Message ID names one Message. The store keys Messages by Mailbox and
-  ID, so if two Mailboxes held the same ID, the first by Mailbox ID is used.
+- A Message is named by its Mailbox and its ID
+  ([ADR 0012](adr/0012-mailbox-scoped-keys.md)). A Device chooses the ID of a
+  draft, so two Mailboxes can hold the same one. Files are named by content, so
+  those are shared.
+- A [draft](#drafts) written here is read from the store, not a file.
 
 **`content_ids`.** `mime::body(raw)` gives the body and a map from each
 part's Content-ID, in lower case without angle brackets, to its part
@@ -866,7 +919,8 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
 - `Auth` and `Engine`, as objects. `Engine` takes the engine's calls and its
   reads: `mailboxes()`, `labels(mailbox_id)`, `row_count(view)`,
   `rows(view, offset, limit)` and `thread(mailbox_id, thread_id)`, the
-  Thread's Messages, with `unsent_actions()` and `dropped_actions()`. The app reads through `Engine`, with no store object.
+  Thread's Messages, with `unsent_actions()`, `dropped_actions()`, `draft_of()` and
+  `draft_state()`. The app reads through `Engine`, with no store object.
 - `TokenStore`, `Observer` and `EngineLogger`, as traits the app implements.
   `TokenStore.save` throws a `TokenSaveError` when it can't keep a pair.
 - Records for the token pair, Mailboxes, Labels (`MailLabel`), Views

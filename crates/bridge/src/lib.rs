@@ -4,7 +4,8 @@
 //! **Async.** UniFFI polls a Rust future from Swift's side, on no tokio
 //! runtime. Every async call here goes straight to an engine call that
 //! already runs where tokio is: `body`, `part`, `set_flag`, `change_labels`,
-//! `create_label`, `rename_label`, `delete_label`, `forget_dropped_actions`,
+//! `create_label`, `rename_label`, `delete_label`, `write_draft`, `save_draft`,
+//! `open_draft`, `forget_dropped_actions`,
 //! `sign_out` and `Auth`'s calls spawn their work onto the engine's own runtime
 //! and await its `JoinHandle`, which any executor can poll, and `stop` only
 //! sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio
@@ -341,8 +342,58 @@ impl Engine {
         Ok(self.inner.delete_label(mailbox_id, label_id).await?)
     }
 
-    /// How many Actions the server hasn't answered: what signing out would
-    /// lose.
+    /// Keeps what has been typed into a draft, here alone, before it returns. The app chooses `id`
+    /// for a new one, and calls it that from then on. One with nothing in it isn't begun.
+    pub async fn write_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        content: DraftContent,
+    ) -> Result<(), EngineError> {
+        Ok(self
+            .inner
+            .write_draft(mailbox_id, id, content.into())
+            .await?)
+    }
+
+    /// Queues a save of what has been typed into the draft since the last one, if anything, to be
+    /// sent to the server once it can be reached. Fails with `DraftTooLarge` if the server wouldn't
+    /// take it, and then it stays here.
+    pub async fn save_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
+        Ok(self.inner.save_draft(mailbox_id, id).await?)
+    }
+
+    /// Opens a draft of this Mailbox to go on writing it, downloading it first if it isn't here.
+    /// Fails with `DraftNotPlain` if it holds more than plain text.
+    pub async fn open_draft(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<OpenDraft, EngineError> {
+        Ok(self.inner.open_draft(mailbox_id, message_id).await?.into())
+    }
+
+    /// What a draft being written here is called by, if this is its Message, so that a window open
+    /// for it can be found.
+    pub fn draft_of(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<Option<Uuid>, EngineError> {
+        Ok(self.store()?.draft_of(mailbox_id, message_id)?)
+    }
+
+    /// How far the draft has got, or `None` if nothing of it has been kept.
+    pub fn draft_state(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+    ) -> Result<Option<DraftState>, EngineError> {
+        Ok(self.store()?.draft_state(mailbox_id, id)?.map(Into::into))
+    }
+
+    /// How many changes the server hasn't answered, drafts not sent to it included: what signing
+    /// out would lose.
     pub fn unsent_actions(&self) -> Result<u32, EngineError> {
         Ok(self.store()?.unsent_actions()?)
     }
@@ -361,14 +412,27 @@ impl Engine {
 
     /// The Message's body, sanitised for the web view. Its raw message is
     /// downloaded first if it isn't cached.
-    pub async fn body(&self, message_id: Uuid, allow_remote: bool) -> Result<Body, EngineError> {
-        let body = self.inner.body(message_id, allow_remote).await?;
+    pub async fn body(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        allow_remote: bool,
+    ) -> Result<Body, EngineError> {
+        let body = self
+            .inner
+            .body(mailbox_id, message_id, allow_remote)
+            .await?;
         Ok(body.into())
     }
 
     /// One part of the Message, such as `1.2`, from its cached raw message.
-    pub async fn part(&self, message_id: Uuid, part: String) -> Result<Part, EngineError> {
-        let part = self.inner.part(message_id, part).await?;
+    pub async fn part(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        part: String,
+    ) -> Result<Part, EngineError> {
+        let part = self.inner.part(mailbox_id, message_id, part).await?;
         Ok(part.into())
     }
 }

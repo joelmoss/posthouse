@@ -38,6 +38,9 @@ const SAVE_RETRY: Duration = Duration::from_secs(30);
 /// `Range`.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// How long a raw message's upload may take.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// The app and its version, sent as `Posthouse-App` on every request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppVersion {
@@ -89,7 +92,8 @@ pub(crate) enum Failure {
     /// `stop()` was called; not an error.
     Stopped,
     /// A downloaded raw message didn't match its hash: downloading it
-    /// again won't change that.
+    /// again won't change that. Or `422 hash-mismatch`: the server didn't get
+    /// an upload as it was sent.
     HashMismatch,
     /// Something that shouldn't happen: a `400`, an answer the engine can't
     /// read, a store that failed.
@@ -123,6 +127,7 @@ impl Failure {
             (401, _) => Failure::Unauthorized,
             (404, _) => Failure::NotFound,
             (410, Some("changes-expired")) => Failure::ChangesExpired,
+            (422, Some("hash-mismatch")) => Failure::HashMismatch,
             (426, _) => Failure::UpgradeRequired,
             (status @ (429 | 500..=599), _) => Failure::Busy {
                 status,
@@ -175,7 +180,9 @@ impl Api {
             .send(request)
             .await
             .map_err(|e| Failure::Offline(e.0))?;
-        if response.status >= 400 {
+        // The Mailbox is there, and hasn't the raw message asked about.
+        let not_uploaded = response.status == 404 && response.header("upload-offset").is_some();
+        if response.status >= 400 && !not_uploaded {
             let failure = Failure::from_response(&response);
             tracing::debug!(%path, status = response.status, ?failure, "request failed");
             return Err(failure);
@@ -620,6 +627,33 @@ impl Session {
         };
         let request = self.api.post(&path, &batch)?;
         read(&self.send(request).await?)
+    }
+
+    /// Uploads a raw message, unless the Mailbox has it already.
+    pub(crate) async fn upload(
+        &self,
+        mailbox_id: Uuid,
+        hash: &str,
+        raw: Vec<u8>,
+    ) -> Result<(), Failure> {
+        let path = format!("/v1/mailboxes/{mailbox_id}/raw/{hash}");
+        let held = self.api.request(Method::Head, path.clone());
+        if self.send(held).await?.status == 200 {
+            return Ok(());
+        }
+        let mut request = self.api.request(Method::Put, path);
+        request.timeout = Some(UPLOAD_TIMEOUT);
+        let whole = format!("bytes 0-{}/{}", raw.len().saturating_sub(1), raw.len());
+        request.headers.extend([
+            ("content-type".into(), "message/rfc822".into()),
+            ("content-range".into(), whole),
+        ]);
+        request.body = Some(raw);
+        match self.send(request).await?.status {
+            // It has part of it, and that was all there is.
+            202 => Err(Failure::Bug("a whole upload was taken for a part".into())),
+            _ => Ok(()),
+        }
     }
 
     /// The raw message with this hash, from byte `from` on. Past byte 0 it

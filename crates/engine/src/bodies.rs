@@ -229,10 +229,11 @@ impl Bodies {
     pub(crate) async fn body(
         self: &Arc<Self>,
         store: Arc<Store>,
+        mailbox_id: Uuid,
         message_id: Uuid,
         allow_remote: bool,
     ) -> Result<Body, EngineError> {
-        let raw = self.raw(store, message_id).await?;
+        let raw = self.raw(store, mailbox_id, message_id).await?;
         tokio::task::spawn_blocking(move || render(message_id, &raw, allow_remote))
             .await
             .map_err(|_| EngineError::bug("rendering a body panicked"))
@@ -245,10 +246,11 @@ impl Bodies {
     pub(crate) async fn part(
         &self,
         store: &Arc<Store>,
+        mailbox_id: Uuid,
         message_id: Uuid,
         part: String,
     ) -> Result<Part, EngineError> {
-        let source = self.source(store, message_id).await?;
+        let source = self.source(store, mailbox_id, message_id).await?;
         let raw = self
             .cached(store, &source.hash)
             .await?
@@ -268,9 +270,10 @@ impl Bodies {
     async fn source(
         &self,
         store: &Arc<Store>,
+        mailbox_id: Uuid,
         message_id: Uuid,
     ) -> Result<BodySource, EngineError> {
-        let source = mailbox::read(store, move |s| s.body_source(message_id))
+        let source = mailbox::read(store, move |s| s.body_source(mailbox_id, message_id))
             .await?
             .ok_or(EngineError::NotFound)?;
         if !is_hash(&source.hash) {
@@ -282,12 +285,13 @@ impl Bodies {
     /// The Message's raw message, from its file, downloading it first if it
     /// isn't cached. The download goes ahead of any prefetch waiting. The
     /// store isn't held while it downloads, so sign-out can close it.
-    async fn raw(
+    pub(crate) async fn raw(
         self: &Arc<Self>,
         store: Arc<Store>,
+        mailbox_id: Uuid,
         message_id: Uuid,
     ) -> Result<Vec<u8>, EngineError> {
-        let source = self.source(&store, message_id).await?;
+        let source = self.source(&store, mailbox_id, message_id).await?;
         if let Some(raw) = self.cached(&store, &source.hash).await? {
             return Ok(raw);
         }
@@ -307,9 +311,13 @@ impl Bodies {
             .ok_or_else(|| EngineError::bug("a downloaded raw message went missing"))
     }
 
-    /// The raw message's bytes, if the store says it is cached and its file
-    /// is there.
+    /// The raw message's bytes, if it is a draft built here, or the store says
+    /// it is cached and its file is there.
     async fn cached(&self, store: &Arc<Store>, hash: &str) -> Result<Option<Vec<u8>>, EngineError> {
+        let wanted = hash.to_owned();
+        if let Some(raw) = mailbox::read(store, move |s| s.draft_raw(&wanted)).await? {
+            return Ok(Some(raw));
+        }
         let wanted = hash.to_owned();
         if !mailbox::read(store, move |s| s.has_body(&wanted)).await? {
             return Ok(None);

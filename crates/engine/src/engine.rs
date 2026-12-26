@@ -18,7 +18,9 @@ use uuid::Uuid;
 use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
-use crate::store::{self, LabelChange, LabelRefusal, LastMe, Store, View, Writes};
+use crate::store::{
+    self, DraftContent, LabelChange, LabelRefusal, LastMe, OpenDraft, Store, View, Writes,
+};
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
 use crate::sync::mailbox::{self, Context};
@@ -147,6 +149,12 @@ pub enum EngineError {
     /// A Label can't have that name, or can't change. Nothing was queued.
     #[error("the Label was refused")]
     LabelRefused(LabelRefusal),
+    /// The draft would be larger than the server takes. It is kept here.
+    #[error("the draft is too large to save")]
+    DraftTooLarge,
+    /// The draft holds more than plain text, such as an attachment, which this version would lose.
+    #[error("this version can't edit the draft")]
+    DraftNotPlain,
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -165,6 +173,7 @@ impl From<store::Error> for EngineError {
         match error {
             store::Error::TooNew { .. } => EngineError::StoreTooNew,
             store::Error::UnknownMailbox(_) => EngineError::NotFound,
+            store::Error::DraftTooLarge => EngineError::DraftTooLarge,
             store::Error::LabelRefused(refusal) => EngineError::LabelRefused(refusal),
             error => EngineError::bug(error),
         }
@@ -549,6 +558,71 @@ impl Engine {
         Ok(())
     }
 
+    /// Keeps what has been typed into a draft, on this Device alone, before it returns. The app
+    /// chooses `id` for a new one, and calls it that from then on, whatever becomes of its Message.
+    /// One with nothing in it isn't begun.
+    pub async fn write_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        content: DraftContent,
+    ) -> Result<(), EngineError> {
+        let core = Arc::clone(&self.core);
+        self.core
+            .on_runtime(async move {
+                let (store, queueing) = Queueing::begin(&core).ok_or(EngineError::SignedOut)?;
+                let now = unix_seconds((core.clock)());
+                let write = move || {
+                    let _queueing = queueing;
+                    store.write(move |w| w.write_draft(mailbox_id, id, &content, now))
+                };
+                tokio::task::spawn_blocking(write)
+                    .await
+                    .map_err(|_| EngineError::bug("the store's write panicked"))??;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Queues a save of what has been typed into the draft since the last one, if anything. It is
+    /// kept, shown and sent as [`Engine::set_flag`]'s Actions are. Fails with `DraftTooLarge` if the
+    /// server wouldn't take it, and then it stays on this Device.
+    pub async fn save_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
+        self.queue(mailbox_id, move |w, now| {
+            let saved = w.save_draft(mailbox_id, id, now)?;
+            Ok(if saved { vec![id] } else { vec![] })
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Opens a draft of this Mailbox to go on writing it, downloading it first if this Device hasn't
+    /// got it. What was last typed here is there, saved or not. Fails with `DraftNotPlain` if it
+    /// holds more than plain text.
+    pub async fn open_draft(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<OpenDraft, EngineError> {
+        let core = Arc::clone(&self.core);
+        self.core
+            .on_runtime(async move {
+                let store = core.store().ok_or(EngineError::SignedOut)?;
+                let kept = mailbox::read(&store, move |s| s.kept_draft(mailbox_id, message_id));
+                if let Some(draft) = kept.await? {
+                    return Ok(draft);
+                }
+                let bodies = &core.bodies;
+                let raw = bodies.raw(store, mailbox_id, message_id).await?;
+                // Not held while it downloads.
+                let store = core.store().ok_or(EngineError::SignedOut)?;
+                let opened =
+                    mailbox::write(&store, move |w| w.open_draft(mailbox_id, message_id, &raw));
+                opened.await?.0.ok_or(EngineError::DraftNotPlain)
+            })
+            .await
+    }
+
     /// Runs a write that queues Actions, given the time in seconds since 1970, and returns what it
     /// changed. If that is anything, the app hears which Views to read again, and the outbox goes.
     async fn queue<T: Send + 'static>(
@@ -598,12 +672,19 @@ impl Engine {
     /// The Message's body, sanitised for the web view, with remote content
     /// allowed for this open if `allow_remote`. Its raw message is
     /// downloaded first if it isn't cached (docs/engine.md, "Bodies").
-    pub async fn body(&self, message_id: Uuid, allow_remote: bool) -> Result<Body, EngineError> {
+    pub async fn body(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        allow_remote: bool,
+    ) -> Result<Body, EngineError> {
         let core = Arc::clone(&self.core);
         self.core
             .on_runtime(async move {
                 let store = core.store().ok_or(EngineError::SignedOut)?;
-                core.bodies.body(store, message_id, allow_remote).await
+                core.bodies
+                    .body(store, mailbox_id, message_id, allow_remote)
+                    .await
             })
             .await
     }
@@ -612,12 +693,17 @@ impl Engine {
     /// `posthouse-part:` scheme, from its cached raw message: `NotFound` if
     /// `body()` hasn't cached it. Only parts of the Message named are
     /// served.
-    pub async fn part(&self, message_id: Uuid, part: String) -> Result<Part, EngineError> {
+    pub async fn part(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        part: String,
+    ) -> Result<Part, EngineError> {
         let core = Arc::clone(&self.core);
         self.core
             .on_runtime(async move {
                 let store = core.store().ok_or(EngineError::SignedOut)?;
-                core.bodies.part(&store, message_id, part).await
+                core.bodies.part(&store, mailbox_id, message_id, part).await
             })
             .await
     }
@@ -978,6 +1064,7 @@ impl Core {
     /// closed.
     async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) -> Option<Ending> {
         lock(&self.wanted).me = true;
+        self.recover_drafts().await;
         // The live connection's first open asks for `/v1/me` too, so a
         // start fetches it once. Without a live connection, or with a slow
         // one, the loop goes ahead.
@@ -1091,6 +1178,18 @@ impl Core {
         }
         self.bodies.stop_prefetch();
         None
+    }
+
+    /// Queues what was typed into drafts and never saved, as when the app was killed. The first
+    /// pass sends it. If it can't, it stays in the store for the next launch.
+    async fn recover_drafts(&self) {
+        let Some(store) = self.store() else { return };
+        let now = unix_seconds((self.clock)());
+        match mailbox::write(&store, move |w| w.recover_drafts(now)).await {
+            Ok((_, views)) if views.is_empty() => {}
+            Ok((_, views)) => self.observer.views_changed(views),
+            Err(failure) => tracing::error!(?failure, "couldn't save the drafts left"),
+        }
     }
 
     /// `/v1/me` if wanted, then the Mailboxes wanted, at once. What fails

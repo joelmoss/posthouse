@@ -805,7 +805,7 @@ async fn an_older_store_is_left_unmigrated_until_an_open_works() {
             drop(open(&server, data_dir.clone()));
             settle().await;
             assert!(!data_dir.join("store.sqlite-wal").exists());
-            assert_eq!(version_and_subjects(&path), (9, vec!["Lunch?".into()]));
+            assert_eq!(version_and_subjects(&path), (10, vec!["Lunch?".into()]));
         }
     }
     assert!(changed.is_empty(), "changed: {changed:?}");
@@ -1544,7 +1544,7 @@ async fn refresh_answered_once_the_next_engine_runs(answer: Response) {
         .fail_next(|request| request.path.contains("/raw/"), Ok(unauthorized));
     h.server.fail_next(to("/auth/refresh"), Ok(answer));
     let (arrived, release) = h.server.gate(to("/auth/refresh"));
-    let mut body = std::pin::pin!(h.engine.body(message.id, false));
+    let mut body = std::pin::pin!(h.engine.body(mailbox, message.id, false));
     tokio::select! {
         body = &mut body => panic!("{body:?}"),
         arrived = arrived => arrived.unwrap(),
@@ -1612,7 +1612,7 @@ async fn a_revoke_heard_as_the_loop_ends_the_sign_in_keeps_the_store_the_loop_ke
     let revoked = problem(401, "device-revoked", None);
     h.server
         .fail_next(|request| request.path.contains("/raw/"), Ok(revoked));
-    let body = h.engine.body(message.id, false).await;
+    let body = h.engine.body(mailbox, message.id, false).await;
 
     assert_eq!(body, Err(EngineError::SignedOut));
     assert_eq!(h.recorder.signed_out(), [SignedOutReason::SignInAgain]);

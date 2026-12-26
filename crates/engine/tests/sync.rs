@@ -986,7 +986,7 @@ async fn a_body_download_saves_an_unsaved_pair_first() {
 
     h.recorder.saves_fail.store(0, Ordering::SeqCst);
     let from = h.server.events.lock().unwrap().len();
-    h.engine.body(message.id, false).await.unwrap();
+    h.engine.body(mailbox, message.id, false).await.unwrap();
 
     let events = h.server.events.lock().unwrap()[from..].to_vec();
     assert_eq!(saves(&h, from), ["saved pha_2"], "{events:#?}");

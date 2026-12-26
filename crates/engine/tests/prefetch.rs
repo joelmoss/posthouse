@@ -230,7 +230,7 @@ async fn a_text_part_beside_the_html_shows_in_the_body_escaped_once() {
     );
     h.start().await;
 
-    let body = h.engine.body(message.id, false).await.unwrap();
+    let body = h.engine.body(h.mailbox, message.id, false).await.unwrap();
 
     assert!(
         body.html.contains(

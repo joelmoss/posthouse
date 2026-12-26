@@ -115,6 +115,11 @@ _Avoid_: Role address, system address
 One email, as sent or received.
 _Avoid_: Email, mail item
 
+**Draft**:
+A Message still being written, which carries the Drafts label. Each save gives it a new
+raw message.
+_Avoid_: Unsent mail, outgoing message
+
 **Thread**:
 The Messages in one Mailbox that belong to one conversation.
 _Avoid_: Conversation, chain

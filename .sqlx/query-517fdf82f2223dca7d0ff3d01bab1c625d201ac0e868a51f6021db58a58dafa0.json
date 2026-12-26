@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO threads (mailbox_id, subject_key, id)\n         SELECT $1, $2, CASE WHEN EXISTS (SELECT 1 FROM threads WHERE mailbox_id = $1 AND id = $3)\n                             THEN uuidv7() ELSE $3 END\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "517fdf82f2223dca7d0ff3d01bab1c625d201ac0e868a51f6021db58a58dafa0"
+}

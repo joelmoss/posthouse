@@ -377,10 +377,10 @@ pub(crate) async fn file(
 ) -> Result<Uuid, jobs::Error> {
     let mailbox_id = write.mailbox_id();
     let label_id = label(write, filed).await?;
-    let references = references(parsed);
     let thread_id = match thread_id {
         Some(id) => id,
         None => {
+            let references = references(parsed);
             let keys = Keys {
                 subject_key: &parsed.subject_key,
                 message_id: parsed.message_id.as_deref(),
@@ -393,22 +393,55 @@ pub(crate) async fn file(
     let mut delivered_to = delivered_to.to_vec();
     delivered_to.sort();
     delivered_to.dedup();
-    let spans: std::collections::BTreeMap<&str, &posthouse_mime::AttachmentSpan> = parsed
-        .attachment_spans
-        .iter()
-        .map(|span| (span.part.as_str(), span))
-        .collect();
+    let new = NewMessage {
+        id: None,
+        thread_id,
+        delivered_to: &delivered_to,
+        read: filed == Filed::Sent,
+    };
+    let version = write.version();
+    let message_id = insert(write, mailbox_id, version, parsed, hash, size, new).await?;
+    sqlx::query!(
+        "INSERT INTO message_labels (mailbox_id, message_id, label_id) VALUES ($1, $2, $3)",
+        mailbox_id,
+        message_id,
+        label_id
+    )
+    .execute(&mut **write)
+    .await?;
+    Ok(message_id)
+}
+
+/// What a new Message has that its raw message doesn't say.
+pub(crate) struct NewMessage<'a> {
+    /// Its ID, if a Device chose it.
+    pub(crate) id: Option<Uuid>,
+    pub(crate) thread_id: Uuid,
+    pub(crate) delivered_to: &'a [String],
+    pub(crate) read: bool,
+}
+
+/// Adds a Message with no Labels, and what it refers to.
+pub(crate) async fn insert(
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    version: i64,
+    parsed: &ParsedMessage,
+    hash: &Hash,
+    size: usize,
+    new: NewMessage<'_>,
+) -> sqlx::Result<Uuid> {
     let message_id = sqlx::query_scalar!(
         "INSERT INTO messages (mailbox_id, thread_id, version, raw_hash, size, received_at,
                                date, from_addresses, to_addresses, cc_addresses,
                                reply_to_addresses, subject, message_id_header, snippet,
-                               attachments, attachment_spans, delivered_to, read)
+                               attachments, attachment_spans, delivered_to, read, id)
          VALUES ($1, $2, $3, $4, $5, now(), $6::text::timestamptz, $7, $8, $9, $10, $11, $12,
-                 $13, $14, $15, $16, $17)
+                 $13, $14, $15, $16, $17, coalesce($18, uuidv7()))
          RETURNING id",
         mailbox_id,
-        thread_id,
-        write.version(),
+        new.thread_id,
+        version,
         &hash[..],
         i64::try_from(size).unwrap_or(i64::MAX),
         date(parsed.date.as_deref()),
@@ -420,30 +453,122 @@ pub(crate) async fn file(
         parsed.message_id,
         parsed.snippet,
         json!(parsed.attachments),
-        json!(spans),
-        &delivered_to,
-        filed == Filed::Sent
+        spans(parsed),
+        new.delivered_to,
+        new.read,
+        new.id
     )
-    .fetch_one(&mut **write)
+    .fetch_one(&mut *held)
     .await?;
+    refer(held, mailbox_id, message_id, parsed).await?;
+    Ok(message_id)
+}
+
+/// Puts what a new raw message says in the place of what a Message's last one did. It counts as
+/// received now, so the last draft saved is the first listed.
+pub(crate) async fn replace_raw(
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+    version: i64,
+    parsed: &ParsedMessage,
+    hash: &Hash,
+    size: usize,
+) -> sqlx::Result<()> {
+    sqlx::query!(
+        "UPDATE messages
+         SET version = $3, raw_hash = $4, size = $5, received_at = now(),
+             date = $6::text::timestamptz, from_addresses = $7, to_addresses = $8,
+             cc_addresses = $9, reply_to_addresses = $10, subject = $11, message_id_header = $12,
+             snippet = $13, attachments = $14, attachment_spans = $15
+         WHERE mailbox_id = $1 AND id = $2",
+        mailbox_id,
+        message_id,
+        version,
+        &hash[..],
+        i64::try_from(size).unwrap_or(i64::MAX),
+        date(parsed.date.as_deref()),
+        json!(parsed.from),
+        json!(parsed.to),
+        json!(parsed.cc),
+        json!(parsed.reply_to),
+        parsed.subject,
+        parsed.message_id,
+        parsed.snippet,
+        json!(parsed.attachments),
+        spans(parsed)
+    )
+    .execute(&mut *held)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM message_references WHERE mailbox_id = $1 AND message_id = $2",
+        mailbox_id,
+        message_id
+    )
+    .execute(&mut *held)
+    .await?;
+    refer(held, mailbox_id, message_id, parsed).await
+}
+
+/// Where each attachment lies in the raw message, by its part.
+fn spans(parsed: &ParsedMessage) -> serde_json::Value {
+    let spans: std::collections::BTreeMap<&str, &posthouse_mime::AttachmentSpan> = parsed
+        .attachment_spans
+        .iter()
+        .map(|span| (span.part.as_str(), span))
+        .collect();
+    json!(spans)
+}
+
+async fn refer(
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+    parsed: &ParsedMessage,
+) -> sqlx::Result<()> {
     sqlx::query!(
         "INSERT INTO message_references (mailbox_id, message_id, referenced)
          SELECT $1, $2, unnest($3::bytea[])",
         mailbox_id,
         message_id,
-        &references as &[Vec<u8>]
+        &references(parsed) as &[Vec<u8>]
     )
-    .execute(&mut **write)
+    .execute(held)
     .await?;
-    sqlx::query!(
-        "INSERT INTO message_labels (mailbox_id, message_id, label_id) VALUES ($1, $2, $3)",
+    Ok(())
+}
+
+/// The Thread a new draft joins: that of what it replies to, or one of its own. That one has the
+/// draft's ID if it can, so that a Device can show the draft in it before the server has answered.
+pub(crate) async fn thread_draft(
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    version: i64,
+    parsed: &ParsedMessage,
+    draft_id: Uuid,
+) -> sqlx::Result<Uuid> {
+    let references = references(parsed);
+    if !references.is_empty() {
+        let keys = Keys {
+            subject_key: &parsed.subject_key,
+            // A copy of a draft has the Message-ID of the one it was made from, and isn't in its
+            // Thread for that.
+            message_id: None,
+            references: &references,
+        };
+        return thread(held, mailbox_id, version, &keys, false).await;
+    }
+    sqlx::query_scalar!(
+        "INSERT INTO threads (mailbox_id, subject_key, id)
+         SELECT $1, $2, CASE WHEN EXISTS (SELECT 1 FROM threads WHERE mailbox_id = $1 AND id = $3)
+                             THEN uuidv7() ELSE $3 END
+         RETURNING id",
         mailbox_id,
-        message_id,
-        label_id
+        parsed.subject_key,
+        draft_id
     )
-    .execute(&mut **write)
-    .await?;
-    Ok(message_id)
+    .fetch_one(held)
+    .await
 }
 
 /// Puts a Message the Mailbox has already under Sent and makes it Read,

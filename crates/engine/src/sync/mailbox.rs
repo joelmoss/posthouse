@@ -1,11 +1,12 @@
 //! Syncing one Mailbox: its outbox, first sync, changes and Resync (sync
 //! spec, sections 4, 5 and 9).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use posthouse_protocol::{ACTION_DAYS, Changes};
+use posthouse_protocol::{ACTION_DAYS, ActionOutcome, Change, Changes};
 use uuid::Uuid;
 
 use super::client::{Failure, Session};
@@ -154,18 +155,48 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
     let too_old = unix_seconds((cx.clock)() - LONGEST_WAIT);
     let oldest = read(&cx.store, move |s| s.oldest_unsent(mailbox_id)).await?;
     if oldest.is_some_and(|queued| queued < too_old) {
-        tracing::warn!(%mailbox_id, "Actions waited too long; dropped");
-        cx.write(move |w| w.drop_old_actions(mailbox_id, too_old))
+        let now = unix_seconds((cx.clock)());
+        let dropped = cx
+            .write(move |w| w.drop_old_actions(mailbox_id, too_old, now))
             .await?;
-        cx.observer.actions_dropped();
+        if dropped {
+            tracing::warn!(%mailbox_id, "Actions waited too long; dropped");
+            cx.observer.actions_dropped();
+        }
     }
     let mut sent = false;
+    // The raw messages the server has said it has, and those it then said it hadn't.
+    let (mut uploaded, mut refused) = (HashSet::new(), HashSet::new());
     loop {
         cx.check_stop()?;
         let batch = read(&cx.store, move |s| s.next_batch(mailbox_id)).await?;
         if batch.is_empty() {
             return Ok(sent);
         }
+        for action in batch {
+            if let Change::SaveDraft { raw, .. } = action.change
+                && !uploaded.contains(&raw)
+            {
+                upload(cx, mailbox_id, raw.clone()).await?;
+                uploaded.insert(raw);
+            }
+        }
+        // Read again as it is marked, since a later save may have taken the place of one while that
+        // was uploaded.
+        let ready = uploaded.clone();
+        let Some(batch) = cx.write(move |w| w.take_batch(mailbox_id, &ready)).await? else {
+            continue;
+        };
+        if batch.is_empty() {
+            return Ok(sent);
+        }
+        let raws: Vec<Option<String>> = batch
+            .iter()
+            .map(|action| match &action.change {
+                Change::SaveDraft { raw, .. } => Some(raw.clone()),
+                _ => None,
+            })
+            .collect();
         let ids: Vec<Uuid> = batch.iter().map(|action| action.id).collect();
         let results = cx.session.act(mailbox_id, history, batch).await?.results;
         // There are fewer when the server failed part way. The rest are the next batch.
@@ -174,6 +205,16 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
             return Err(Failure::Bug("results for other Actions than sent".into()));
         }
         sent = true;
+        let mut again = false;
+        for (result, raw) in results.iter().zip(raws) {
+            if let ActionOutcome::Rejected { problem } = &result.outcome
+                && problem.name() == Some("raw-not-uploaded")
+                && let Some(raw) = raw
+            {
+                uploaded.remove(&raw);
+                again |= !refused.insert(raw);
+            }
+        }
         let rejected = cx
             .write(move |w| w.record_results(mailbox_id, history, &results))
             .await?;
@@ -181,6 +222,23 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
             tracing::warn!(%mailbox_id, "the server rejected an Action");
             cx.observer.actions_dropped();
         }
+        if again {
+            // It says so of what it has just taken. Waiting may help, and sending at once won't.
+            return Err(Failure::Bug(
+                "an upload is refused though it was taken".into(),
+            ));
+        }
+    }
+}
+
+/// Uploads the raw message of a save, which the store holds while the save waits.
+async fn upload(cx: &Context, mailbox_id: Uuid, hash: String) -> Result<(), Failure> {
+    let wanted = hash.clone();
+    let raw = read(&cx.store, move |s| s.draft_raw(&wanted)).await?;
+    match raw {
+        Some(raw) => cx.session.upload(mailbox_id, &hash, raw).await,
+        // A later save has taken its place, which `take_batch` will find.
+        None => Ok(()),
     }
 }
 
@@ -249,11 +307,13 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
         message_ids.extend(page.messages.iter().map(|m| m.id));
         let keep = last.then(|| (label_ids.clone(), std::mem::take(&mut message_ids)));
         cursor = page.next_cursor;
+        let now = unix_seconds((cx.clock)());
         cx.write(move |w| {
             for message in &page.messages {
                 w.replace_message(mailbox_id, message)?;
             }
             if let Some((labels, messages)) = keep {
+                w.keep_lost_drafts(mailbox_id, history, &messages, now)?;
                 w.remove_absent(mailbox_id, &labels, &messages)?;
                 w.set_synced_version(mailbox_id, version)?;
                 w.set_synced_history(mailbox_id, history)?;
