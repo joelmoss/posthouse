@@ -973,6 +973,9 @@ async fn a_save_waiting_behind_a_conflict_gets_a_message_id_of_its_own() {
     assert_eq!(mac.on_server(), ["mine, longer", "theirs"]);
     let headers = mac.headers();
     assert_ne!(headers[0], headers[1]);
+    let drafts = mac.server.drafts(mac.mailbox);
+    let hidden = drafts.values().map(|raw| read(raw).bcc);
+    assert!(hidden.into_iter().all(|bcc| bcc == "secret@example.org"));
     // And it is the one held here, so nothing more is to be saved.
     mac.save(draft).await;
     assert_eq!((mac.unsent(), mac.saves().len()), (0, 3));
@@ -1596,7 +1599,17 @@ impl Office {
             self.excused.insert(self.raws[raw].text.clone());
         }
         for desk in &self.desks {
-            let Some(state) = self.state(desk) else {
+            // A write may be under way on a thread of its own, so all are read as of one moment.
+            let store = self.macs[desk.mac].store();
+            let (last, state, unsent) = loop {
+                let last = store.last_me().unwrap().unwrap();
+                let state = self.state(desk);
+                let unsent = store.unsent_actions().unwrap();
+                if store.last_me().unwrap() == Some(last) && self.state(desk) == state {
+                    break (last, state, unsent);
+                }
+            };
+            let Some(state) = state else {
                 continue;
             };
             let text = &desk.content.text;
@@ -1606,7 +1619,6 @@ impl Office {
             let says = |raw: &String| self.raws[raw] == desk.content;
             match state.place {
                 DraftPlace::Server => {
-                    let last = self.macs[desk.mac].store().last_me().unwrap().unwrap();
                     let mut held = past.held.iter();
                     let had = held.any(|(history, raw)| *history == last.history && says(raw));
                     assert!(had, "Mac {} says the server has {text}", desk.mac);
@@ -1616,7 +1628,7 @@ impl Office {
                     assert!(is_gone, "Mac {} says {text} was replaced", desk.mac);
                 }
                 DraftPlace::Here | DraftPlace::Waiting => {
-                    assert!(self.macs[desk.mac].unsent() > 0, "{text} is counted");
+                    assert!(unsent > 0, "{text} is counted");
                 }
             }
         }
