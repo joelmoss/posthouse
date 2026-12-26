@@ -12,7 +12,7 @@ private let pictureTime = Date(timeIntervalSince1970: 1_796_479_320)
 private func readers(
     two session: Session, on thread: Uuid, in mailbox: Uuid, height: CGFloat,
     appearance: NSAppearance.Name, prepare: (Reader, _ lower: Bool) -> Void
-) async throws -> NSView {
+) async throws -> PictureView {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(identifier: "Europe/London")!
     let size = NSSize(width: 360, height: height)
@@ -126,5 +126,8 @@ func aMessageInJunkLooksRight(appearance: NSAppearance.Name) async throws {
         if !lower { reader.toggle(reader.messages[0].id) }
     }
 
+    // The marks are too small for the comparison to miss them.
+    let marks = both.readers.map { $0.messageViews.map(\.header.junkMark.isHidden) }
+    #expect(marks == [[false, true], [false, true]])
     expectLooksRight(both, in: appearance, testName: "aMessageInJunkLooksRight")
 }

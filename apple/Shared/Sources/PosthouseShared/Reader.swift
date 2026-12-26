@@ -7,7 +7,7 @@ import Observation
 /// A Thread is shown from when it is opened until another is, or the reader is closed, even after it
 /// leaves its View. Its Messages are read again whenever a View changes, so new mail in it appears.
 /// If they have all gone to another Thread, as when one is marked as Junk, it shows that Thread. So
-/// it does if the list follows one there.
+/// it does if the list follows one there, in the View the reader's Thread was opened from.
 /// The newest Message is open; earlier ones open when clicked. A body is asked of the engine only
 /// once its Message opens.
 ///
@@ -39,8 +39,24 @@ public final class Reader {
     public private(set) var messages: [Message] = []
     /// Whether the Thread is shown for its Messages in Trash, rather than for the rest.
     public private(set) var inTrash = false
-    /// Those Messages, oldest first, which a command on the Thread is for.
+    /// Those Messages, oldest first.
     public private(set) var mainMessages: [Message] = []
+    /// The part of the Thread that a command on it is for. One opened from the Junk View is for its
+    /// Messages in Junk, while it has any, and one opened from any other is for the rest.
+    public var part: ThreadPart {
+        if inTrash { return .trash }
+        let inJunk = mainMessages.filter(isInJunk)
+        if inJunk.isEmpty { return .rest }
+        return openedRole == .junk || inJunk.count == mainMessages.count ? .junk : .rest
+    }
+    /// The Messages of that part, oldest first.
+    public var partMessages: [Message] {
+        switch part {
+        case .trash: mainMessages
+        case .junk: mainMessages.filter(isInJunk)
+        case .rest: mainMessages.filter { !isInJunk($0) }
+        }
+    }
     /// How many Messages of the Thread are on the other side of Trash.
     public var otherCount: Int { thread.count - mainMessages.count }
     /// Whether those are on show too.
@@ -51,7 +67,7 @@ public final class Reader {
     public var onReload: (() -> Void)?
     /// The Thread that the list is about to select in place of the one shown, if any. The two hear
     /// of a change in either order.
-    public var successor: ((_ threadID: Uuid) -> Uuid?)?
+    public var successor: ((_ threadID: Uuid, _ view: MailView) -> Uuid?)?
     /// Called when one Message opens or closes, or its body changes.
     public var onMessageChange: ((Uuid) -> Void)?
 
@@ -69,7 +85,10 @@ public final class Reader {
     /// Its Junk.
     private var junk: Uuid?
     /// Whether it was opened from the Trash View. `inTrash` can change while the Thread is read.
-    public private(set) var openedFromTrash = false
+    public var openedFromTrash: Bool { openedRole == .trash }
+    /// The View it was opened from, and what that View's Label is, if it is a System label.
+    private var openedView: MailView?
+    private var openedRole: LabelRole?
     /// Waits for as long as a body must be on screen. Tests end it when they like.
     private let readingTime: @Sendable () async throws -> Void
     /// The unread Messages on screen, each waiting to become Read, or whose wait is over. One that
@@ -139,15 +158,23 @@ public final class Reader {
     }
 
     /// Shows a Thread, with its newest Message open. The Thread already
-    /// shown stays as it is, with the Messages opened and images loaded.
-    public func open(mailboxID: Uuid, threadID: Uuid, fromTrash: Bool = false) {
+    /// shown stays as it is, with the Messages opened and images loaded. `role` is that of the
+    /// View's Label.
+    public func open(
+        mailboxID: Uuid, threadID: Uuid, view: MailView? = nil, role: LabelRole? = nil
+    ) {
         // A read that came back empty, as a busy store's can, reads again.
-        if let shown, shown == (mailboxID, threadID), openedFromTrash == fromTrash,
+        if let shown, shown == (mailboxID, threadID), openedFromTrash == (role == .trash),
             !messages.isEmpty
-        { return }
+        {
+            guard openedView != view || openedRole != role else { return }
+            (openedView, openedRole) = (view, role)
+            onReload?()
+            return
+        }
         forgetThread()
         shown = (mailboxID, threadID)
-        openedFromTrash = fromTrash
+        (openedView, openedRole) = (view, role)
         primaryAddress = readPrimaryAddress(of: mailboxID)
         if let read = read(mailboxID: mailboxID, threadID: threadID) {
             (thread, trash, junk) = read
@@ -194,7 +221,7 @@ public final class Reader {
     private func forgetThread() {
         shown = nil
         primaryAddress = nil
-        openedFromTrash = false
+        (openedView, openedRole) = (nil, nil)
         thread = []
         (trash, junk) = (nil, nil)
         showsOthers = false
@@ -343,8 +370,9 @@ public final class Reader {
             read != (thread, trash, junk)
         else { return }
         let emptied = read.thread.isEmpty ? threadNow(in: shown.mailboxID) : nil
-        if let moved = successor?(shown.threadID) ?? emptied, moved != shown.threadID {
-            follow(mailboxID: shown.mailboxID, from: shown.threadID, to: moved)
+        let next = openedView.flatMap { successor?(shown.threadID, $0) ?? nil }
+        if let moved = next ?? emptied, moved != shown.threadID {
+            follow(to: moved, in: shown.mailboxID)
         } else {
             show(read, followed: false)
         }
@@ -355,11 +383,17 @@ public final class Reader {
         try? session.engine?.thread(of: mainMessages.last?.id, in: mailboxID)
     }
 
+    /// Follows the list to the Thread it has selected in place of this one, if that is the one
+    /// shown and was opened from this View.
+    public func follow(in view: MailView, from: Uuid, to threadID: Uuid) {
+        guard let shown, shown.threadID == from, openedView == view else { return }
+        follow(to: threadID, in: shown.mailboxID)
+    }
+
     /// Shows the Thread that the server has moved a Message of the one shown to. The Message stays
     /// as it is, and those it has joined are closed.
-    public func follow(mailboxID: Uuid, from: Uuid, to threadID: Uuid) {
-        guard let shown, shown == (mailboxID, from),
-            let read = read(mailboxID: mailboxID, threadID: threadID), !read.thread.isEmpty
+    private func follow(to threadID: Uuid, in mailboxID: Uuid) {
+        guard let read = read(mailboxID: mailboxID, threadID: threadID), !read.thread.isEmpty
         else { return }
         self.shown = (mailboxID, threadID)
         show(read, followed: true)
@@ -406,9 +440,8 @@ public final class Reader {
         guard let engine = session.engine else { return nil }
         do {
             let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
-            let labels = try engine.labels(mailboxId: mailboxID)
-            func id(_ role: LabelRole) -> Uuid? { labels.first { $0.role == role }?.id }
-            return (thread, id(.trash), id(.junk))
+            let labels = try engine.systemLabels(of: mailboxID)
+            return (thread, labels.trash, labels.junk)
         } catch EngineError.SignedOut {
             return nil
         } catch {

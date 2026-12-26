@@ -677,7 +677,7 @@ final class MessageHeaderView: PressableView {
     private let dot = UnreadDot()
     private let star = StarMark()
     private let trash = LabelMark(symbol: "trash")
-    private let junk = LabelMark(symbol: MailMove.junk.symbol)
+    let junkMark = LabelMark(symbol: MailMove.junk.symbol)
     /// Whether the Message can be opened or closed.
     private var canToggle = false
     override var canPress: Bool { canToggle }
@@ -709,7 +709,7 @@ final class MessageHeaderView: PressableView {
         address.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
         // Hidden ones take no room.
-        let marks = NSStackView(views: [junk, trash, star])
+        let marks = NSStackView(views: [junkMark, trash, star])
         marks.spacing = 6
         marks.setHuggingPriority(.required, for: .horizontal)
         for label in [sender, address, date, recipients, snippet, dot, marks] as [NSView] {
@@ -772,7 +772,7 @@ final class MessageHeaderView: PressableView {
         dot.isHidden = !text.unread
         star.isHidden = !text.starred
         trash.isHidden = !inTrash
-        junk.isHidden = !inJunk
+        junkMark.isHidden = !inJunk
         address.isHidden = !open
         recipients.isHidden = !open
         self.snippet.isHidden = open

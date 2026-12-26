@@ -24,7 +24,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     /// The View the table last showed, so a new one opens at its top.
     private var shownView: MailView?
     /// Opens a Thread in the reader: a click, Return or Space on its row.
-    var onOpen: ((_ mailboxID: Uuid, _ threadID: Uuid, _ fromTrash: Bool) -> Void)?
+    var onOpen: ((_ view: MailView, _ threadID: Uuid, _ role: LabelRole?) -> Void)?
     /// Called when the selected Thread, or what it shows, may have changed.
     var onChange: () -> Void = {}
     /// Says which changes were given up, below the list.
@@ -228,7 +228,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     /// Opens the selected Thread in the reader.
     func openSelected() {
         guard let view = list.view, let threadID = list.selectedThreadID else { return }
-        onOpen?(view.mailboxId, threadID, list.labelRole == .trash)
+        onOpen?(view, threadID, list.labelRole)
     }
 
     /// Selects the Thread at `row`, and brings it into view.

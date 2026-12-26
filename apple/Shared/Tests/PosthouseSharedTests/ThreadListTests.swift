@@ -52,7 +52,7 @@ import PosthouseTestSupport
     engine.threadMessages[left] = [message, other]
     let list = ThreadList(session: session, pageSize: 2)
     var followed: [[Uuid]] = []
-    list.onFollow = { followed.append([$0, $1, $2]) }
+    list.onFollow = { followed.append([$0.labelId, $1, $2]) }
     list.select(index: 1)
 
     // The Thread is there still for its other Messages, but not in this View.
@@ -62,7 +62,7 @@ import PosthouseTestSupport
     list.reload()
 
     #expect(list.selectedThreadID == own.threadId && list.selectedIndex == 2)
-    #expect(followed == [[engine.mailbox.id, left, own.threadId]])
+    #expect(followed == [[inbox, left, own.threadId]])
 
     // To a Thread that this View doesn't list, it isn't followed.
     engine.threadMessages = [UUID(): [message]]

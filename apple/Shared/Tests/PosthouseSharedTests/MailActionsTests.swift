@@ -384,7 +384,7 @@ private struct Deletable {
     // And in the Trash View, only what is in Trash.
     mail.mail.session.actions.mark(
         .read, set: nil, mailboxID: mail.mail.engine.mailbox.id,
-        threadID: mail.mail.newest.threadId, inTrash: true, undo: nil)
+        threadID: mail.mail.newest.threadId, part: .trash, undo: nil)
     await mail.mail.session.actions.finish()
     #expect(mail.mail.flags == [[.read], [.starred, .read], [.read]])
 }
@@ -591,6 +591,95 @@ private struct Junkable {
     }
 }
 
+/// Another Device archives it once it is out of Junk, before it goes back.
+@MainActor
+@Test func whateverPutsAMessageBackInJunkTakesItOutOfArchive() async throws {
+    for (labels, move) in [(\Junkable.inbox, MailMove.junk), (\.junk.id, .notJunk)] {
+        let mail = try Junkable { [$0[keyPath: labels]] }
+        await mail.move(move)
+        if move == .junk {
+            mail.mail.undo.undo()
+            await mail.actions.finish()
+        }
+        #expect(mail.labels == [mail.inbox])
+        mail.mail.engine.threadMessages[mail.thread]![0].labels = [mail.archive.id]
+        let archive = MailView(mailboxId: mail.mailbox, labelId: mail.archive.id)
+
+        if move == .junk { mail.mail.undo.redo() } else { mail.mail.undo.undo() }
+        #expect(mail.actions.isLeaving(archive, threadID: mail.thread))
+        await mail.actions.finish()
+
+        #expect(mail.labels == [mail.junk.id])
+    }
+}
+
+/// A draft too, though none are made yet.
+@MainActor
+@Test func aDraftMarkedAsJunkLeavesDrafts() async throws {
+    let drafts = aLabel("Drafts", .drafts)
+    let mail = try Junkable { _ in [drafts.id] }
+    mail.mail.engine.moreLabels.append(drafts)
+
+    await mail.move(.junk)
+
+    #expect(mail.labels == [mail.junk.id])
+}
+
+/// A Message in Junk that the server has yet to hear of, between two in the Inbox, and one in
+/// Trash.
+@MainActor
+@Test func aCommandOnAThreadIsForOnlyItsPart() async throws {
+    let mail = try Junkable { [$0.junk.id] }
+    let engine = mail.mail.engine
+    let around = [mail.inbox, mail.inbox].map { aMessage(threadID: mail.thread, labels: [$0]) }
+    let deleted = aMessage(threadID: mail.thread, labels: [mail.junk.id, mail.trash.id])
+    engine.threadMessages[mail.thread] = [
+        around[0], engine.threadMessages[mail.thread]![0], around[1], deleted,
+    ]
+    func part(_ role: LabelRole?) -> (part: ThreadPart, messages: [Message]?) {
+        mail.actions.part(of: mail.thread, in: mail.mailbox, role: role)
+    }
+    #expect(part(.junk).part == .junk && part(.junk).messages?.map(\.id) == [mail.message.id])
+    #expect(part(.inbox).part == .rest && part(.inbox).messages?.map(\.id) == around.map(\.id))
+    #expect(part(.trash).part == .trash && part(.trash).messages == nil)
+    func can(_ move: MailMove, _ part: ThreadPart) -> Bool {
+        mail.actions.canMove(move, mailboxID: mail.mailbox, threadID: mail.thread, part: part)
+    }
+    #expect(!can(.archive, .junk) && can(.archive, .rest))
+
+    for (part, places) in [(ThreadPart.junk, [1]), (.rest, [0, 2])] {
+        let before = engine.threadMessages[mail.thread]!
+        mail.actions.mark(
+            .read, set: true, mailboxID: mail.mailbox, threadID: mail.thread, part: part,
+            undo: nil)
+        mail.actions.mark(
+            .starred, set: true, mailboxID: mail.mailbox, threadID: mail.thread, part: part,
+            undo: nil)
+        mail.actions.move(
+            .delete, mailboxID: mail.mailbox, threadID: mail.thread, part: part,
+            undo: mail.mail.undo)
+        await mail.actions.finish()
+
+        let after = engine.threadMessages[mail.thread]!
+        let changed = after.indices.filter { after[$0].labels != before[$0].labels }
+        #expect(changed == places)
+        #expect(after.indices.filter { after[$0].flags != before[$0].flags } == places)
+        #expect(after.last { $0.flags.contains(.starred) }?.id == after[places.last!].id)
+        mail.mail.undo.undo()
+        await mail.actions.finish()
+        let undone = engine.threadMessages[mail.thread]!
+        #expect(undone.map { Set($0.labels) } == before.map { Set($0.labels) })
+    }
+
+    // With no other mail out of Trash, it is for what is in Junk from any View.
+    engine.threadMessages[mail.thread]!.removeAll { message in
+        around.contains { $0.id == message.id }
+    }
+    #expect(part(.sent).part == .junk && part(.sent).messages == nil)
+    engine.threadMessages[mail.thread] = around
+    #expect(part(.junk).part == .rest && part(.inbox).messages == nil)
+}
+
 /// Another Device may have archived it since, which this one hasn't heard.
 @MainActor
 @Test func markingAsJunkNamesInboxAndArchiveWhicheverItShows() async throws {
@@ -631,9 +720,9 @@ private struct Junkable {
 /// So the list goes on to the next Thread only where the one marked won't stay.
 @MainActor
 @Test func aMessageMarkedAsJunkLeavesEveryViewButJunkAndSent() {
-    let roles: [LabelRole?] = [.inbox, .archive, .sent, .junk, .trash, nil]
-    #expect(roles.map(MailMove.junk.leaves) == [true, true, false, false, false, true])
-    #expect(roles.map(MailMove.notJunk.leaves) == [false, false, false, true, false, false])
+    let roles: [LabelRole?] = [.inbox, .archive, .drafts, .sent, .junk, .trash, nil]
+    #expect(roles.map(MailMove.junk.leaves) == [true, true, true, false, false, false, true])
+    #expect(roles.map(MailMove.notJunk.leaves) == [false, false, false, false, true, false, false])
 }
 
 @MainActor

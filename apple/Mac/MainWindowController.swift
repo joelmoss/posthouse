@@ -22,6 +22,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         alert.beginSheetModal(for: window) { _ in closed() }
     }
 
+    /// Says that a command can't be done. Tests count these.
+    var beep: () -> Void = { NSSound.beep() }
     /// The event under way, which a test gives.
     var currentEvent: () -> NSEvent? = { NSApplication.shared.currentEvent }
 
@@ -44,9 +46,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         // The reader shows the Thread opened from the list until another is, even after it leaves
         // the View, unless it was archived or deleted here.
         readerController = ReaderViewController(session: session, reader: Reader(session: session))
-        listController.onOpen = { [readerController] mailboxID, threadID, fromTrash in
+        listController.onOpen = { [readerController] view, threadID, role in
             readerController.reader.open(
-                mailboxID: mailboxID, threadID: threadID, fromTrash: fromTrash)
+                mailboxID: view.mailboxId, threadID: threadID, view: view, role: role)
         }
         let list = NSSplitViewItem(contentListWithViewController: listController)
         list.minimumThickness = 280
@@ -99,10 +101,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             self?.window?.makeFirstResponder(self?.listController.tableView)
         }
         readerController.reader.successor = { [list = listController.list] in
-            list.successor(of: $0)
+            list.successor(of: $0, in: $1)
         }
         listController.list.onFollow = { [weak self] in
-            self?.readerController.reader.follow(mailboxID: $0, from: $1, to: $2)
+            self?.readerController.reader.follow(in: $0, from: $1, to: $2)
         }
         listController.onChange = { [weak self] in self?.showToolbar() }
         readerController.onChange = { [weak self] in self?.showToolbar() }
@@ -121,11 +123,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     // MARK: - Moving and marking mail
 
-    /// A Thread to act on: its Messages in Trash, or the rest.
+    /// A Thread to act on, and which of its Messages.
     private struct Target {
         var mailboxID: Uuid
         var threadID: Uuid
-        var inTrash: Bool
+        var part: ThreadPart
         var shows: (MarkedFlag) -> Bool
     }
 
@@ -138,19 +140,21 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             guard let mailboxID = list.view?.mailboxId, let row = list.selectedRow else {
                 return nil
             }
+            let (part, messages) = session.actions.part(
+                of: row.threadId, in: mailboxID, role: list.labelRole)
             return Target(
-                mailboxID: mailboxID, threadID: row.threadId, inTrash: list.labelRole == .trash,
-                shows: row.shows)
+                mailboxID: mailboxID, threadID: row.threadId, part: part,
+                shows: { messages?.shows($0) ?? row.shows($0) })
         }
         return readerTarget
     }
 
     private var readerTarget: Target? {
         let reader = readerController.reader
-        guard let shown = reader.shown, !reader.mainMessages.isEmpty else { return nil }
+        guard let shown = reader.shown, !reader.partMessages.isEmpty else { return nil }
         return Target(
-            mailboxID: shown.mailboxID, threadID: shown.threadID, inTrash: reader.inTrash,
-            shows: reader.mainMessages.shows)
+            mailboxID: shown.mailboxID, threadID: shown.threadID, part: reader.part,
+            shows: reader.partMessages.shows)
     }
 
     private var readerHasKeyboard: Bool {
@@ -173,7 +177,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     /// As `trashThread`, for the one Message in the reader that has the keyboard.
     @objc func trashMessage(_ sender: Any?) {
         guard let message = readerController.messageWithKeyboard else {
-            NSSound.beep()
+            beep()
             return
         }
         move(.trash(of: Self.offered(by: sender) == false), message: message.id, of: readerTarget)
@@ -185,8 +189,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     }
 
     private func mark(_ junk: MailMove) {
+        guard !keyIsHeld else { return }
         guard let marked = junkTarget else {
-            NSSound.beep()
+            beep()
             return
         }
         move(junk, message: marked.message, of: marked.target)
@@ -200,7 +205,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         guard let target else { return nil }
         if !readerHasKeyboard, list.selectedThreadID != nil {
             let inJunk = list.labelRole == .junk
-            guard !target.inTrash, inJunk || list.selectedRow?.messageCount == 1,
+            guard target.part != .trash, inJunk || list.selectedRow?.messageCount == 1,
                 let message = session.actions.junkMessage(
                     mailboxID: target.mailboxID, threadID: target.threadID, inJunk: inJunk)
             else { return nil }
@@ -215,11 +220,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     private func move(_ move: MailMove) {
         guard !keyIsHeld else { return }
         guard let target, canMove(move, target) else {
-            NSSound.beep()
+            beep()
             return
         }
         session.actions.move(
-            move, mailboxID: target.mailboxID, threadID: target.threadID,
+            move, mailboxID: target.mailboxID, threadID: target.threadID, part: target.part,
             undo: window?.undoManager)
         moveOn(from: target, after: move)
         showMarks()
@@ -230,13 +235,13 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     private func move(_ move: MailMove, message messageID: Uuid, of target: Target?) {
         guard !keyIsHeld else { return }
         guard let target, canMove(move, message: messageID, of: target) else {
-            NSSound.beep()
+            beep()
             return
         }
         session.actions.move(
             move, mailboxID: target.mailboxID, threadID: target.threadID, messageID: messageID,
             undo: window?.undoManager)
-        if target.inTrash == move.isForTrash, !canMove(move, target) {
+        if (target.part == .trash) == move.isForTrash, !canMove(move, target) {
             moveOn(from: target, after: move)
         }
         showMarks()
@@ -250,7 +255,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         let (list, reader) = (listController.list, readerController.reader)
         let wasOpen =
             reader.shown.map { $0 == (target.mailboxID, target.threadID) } ?? false
-            && reader.inTrash == target.inTrash
+            && reader.part == target.part
         let view = list.view.flatMap {
             $0.mailboxId == target.mailboxID && move.leaves(list.labelRole) ? $0 : nil
         }
@@ -273,11 +278,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     }
 
     private func canMove(_ move: MailMove, _ target: Target?) -> Bool {
-        guard session.takesChanges, let target, target.inTrash == move.isForTrash else {
+        guard session.takesChanges, let target, (target.part == .trash) == move.isForTrash else {
             return false
         }
         return session.actions.canMove(
-            move, mailboxID: target.mailboxID, threadID: target.threadID)
+            move, mailboxID: target.mailboxID, threadID: target.threadID, part: target.part)
     }
 
     /// Whether the Thread's Message can be moved so.
@@ -298,12 +303,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     /// Sets or clears the Flag, or switches it when `set` is nil.
     private func mark(_ flag: MarkedFlag, set: Bool?) {
         guard session.takesChanges, let target else {
-            NSSound.beep()
+            beep()
             return
         }
         session.actions.mark(
             flag, set: set, mailboxID: target.mailboxID, threadID: target.threadID,
-            inTrash: target.inTrash, undo: window?.undoManager)
+            part: target.part, undo: window?.undoManager)
     }
 
     /// From a menu or the toolbar, whose item's tag is what its title offered, so it does that
@@ -336,7 +341,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         case #selector(archiveThread(_:)): return canMove(.archive, target)
         case #selector(trashThread(_:)):
             let target = target
-            let move = MailMove.trash(of: target?.inTrash ?? false)
+            let move = MailMove.trash(of: target?.part == .trash)
             menuItem.title = move.title()
             menuItem.tag = move == .delete ? Self.setTag : Self.clearTag
             return canMove(move, target)
@@ -372,7 +377,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         }
         let target = target
         if item.action == #selector(trashThread(_:)) {
-            let move = MailMove.trash(of: target?.inTrash ?? false)
+            let move = MailMove.trash(of: target?.part == .trash)
             offer(move.title(), symbol: move.symbol, set: move == .delete, on: item)
             return canMove(move, target)
         }

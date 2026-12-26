@@ -335,8 +335,8 @@ private struct PartlyInTrash {
         reader = Reader(session: session)
     }
 
-    func open(fromTrash: Bool = false) {
-        reader.open(mailboxID: engine.mailbox.id, threadID: thread, fromTrash: fromTrash)
+    func open(_ role: LabelRole? = .inbox) {
+        reader.open(mailboxID: engine.mailbox.id, threadID: thread, role: role)
     }
 
     /// Puts these Messages in Trash and takes the rest out, and lets the reader hear.
@@ -378,7 +378,7 @@ private struct PartlyInTrash {
     mail.reader.toggleOthers()
     #expect(mail.shown == [0, 1, 2, 3] && mail.open == [2])
     // What a command on the Thread is for, and what it is called, stay the same.
-    #expect(mail.reader.mainMessages.map(\.id) == [mail.messages[2].id])
+    #expect(mail.reader.partMessages.map(\.id) == [mail.messages[2].id])
     #expect(mail.reader.subject == "Mail 2")
     #expect(mail.reader.messages.map(mail.reader.isInTrash) == [true, true, false, true])
 
@@ -392,7 +392,7 @@ private struct PartlyInTrash {
 @MainActor
 @Test func aThreadOpenedFromTrashShowsWhatIsThereAndALineForTheRest() throws {
     let mail = try PartlyInTrash(3, trashed: [0, 1])
-    mail.open(fromTrash: true)
+    mail.open(.trash)
     #expect(mail.shown == [0, 1] && mail.open == [1])
     #expect(mail.reader.inTrash)
     #expect(mail.reader.othersText == "1 message not in Trash")
@@ -406,7 +406,7 @@ private struct PartlyInTrash {
 @Test func aThreadWhoseFirstReadCameBackEmptyOpensAsItWouldHave() async throws {
     let mail = try PartlyInTrash(4, trashed: [0, 1])
     mail.engine.threadMessages[mail.thread] = []
-    mail.open(fromTrash: true)
+    mail.open(.trash)
     #expect(mail.reader.messages.isEmpty)
 
     mail.engine.threadMessages[mail.thread] = mail.messages
@@ -528,14 +528,14 @@ private struct Reading {
     #expect(reader.messages == [message] && reader.isInJunk(message))
     #expect(reader.isOpen(message.id) && !reader.hidesRemoteContent(of: message.id))
 
-    // It rejoins a conversation, whose other Messages stay closed though they are new here.
+    // It rejoins a Thread, whose other Messages stay closed though they are new here.
     let others = (0..<2).map { aMessage(threadID: UUID(), receivedAt: .now + Double($0) * 60) }
-    let conversation = UUID()
+    let joined = UUID()
     message.labels = []
-    engine.threadMessages = [conversation: [message] + others]
+    engine.threadMessages = [joined: [message] + others]
     await reading.hear()
 
-    #expect(reader.shown?.threadID == conversation)
+    #expect(reader.shown?.threadID == joined)
     #expect(reader.messages.map(\.id) == [message.id] + others.map(\.id))
     #expect(reader.messages.map { reader.isOpen($0.id) } == [true, false, false])
     #expect(engine.bodyRequests.count == 2)
@@ -562,4 +562,32 @@ private struct Reading {
 
     #expect(reading.reader.messages.isEmpty)
     #expect(reading.reader.shown?.threadID == reading.thread)
+}
+
+/// As while the server has yet to hear that one was marked.
+@MainActor
+@Test func aCommandInTheReaderIsForThePartItsThreadWasOpenedFor() async throws {
+    let reading = try Reading(3)
+    let (engine, reader) = (reading.engine, reading.reader)
+    #expect(reader.part == .rest && reader.partMessages == reading.messages)
+    engine.threadMessages[reading.thread]![1].labels = [reading.junk.id]
+    await reading.hear()
+    let (all, junk) = (reading.messages, reading.messages[1])
+    #expect(reader.part == .rest && reader.partMessages == [all[0], all[2]])
+    reader.toggle(all[0].id)
+
+    // From the Junk View it is the same Thread, as it was.
+    var reloads = 0
+    reader.onReload = { reloads += 1 }
+    reader.open(mailboxID: engine.mailbox.id, threadID: reading.thread, role: .junk)
+    #expect(reader.part == .junk && reader.partMessages == [junk])
+    #expect(reader.messages == all && reader.isOpen(all[0].id) && reloads == 1)
+
+    // All of it in Junk is for all of it, from any View.
+    for index in all.indices {
+        engine.threadMessages[reading.thread]![index].labels = [reading.junk.id]
+    }
+    await reading.hear()
+    reader.open(mailboxID: engine.mailbox.id, threadID: reading.thread, role: .inbox)
+    #expect(reader.part == .junk && reader.partMessages == reading.messages)
 }

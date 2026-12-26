@@ -1,13 +1,12 @@
 import Foundation
 import Observation
 
-/// The Threads of a View, as the Thread list shows them: the one picked in
-/// the sidebar, or the first Mailbox's Inbox.
+/// The Threads of a View, as the Thread list shows them: the one picked in the sidebar, or the
+/// first Mailbox's Inbox.
 ///
-/// It reads rows from the engine a page at a time, as the list asks for
-/// them, and reloads when the engine says its View changed. The selection
-/// follows its Thread's ID through each reload, or the Message it lists the
-/// Thread for, once the server has moved that to another.
+/// It reads rows from the engine a page at a time, as the list asks for them, and reloads when the
+/// engine says its View changed. The selection follows its Thread's ID through each reload, or the
+/// Message it lists the Thread for, once the server has moved that to another.
 @MainActor
 public final class ThreadList {
     /// The View shown, once the store holds a Mailbox and its Inbox.
@@ -30,7 +29,7 @@ public final class ThreadList {
     private var selectedMessageID: Uuid?
     /// Called after a reload that found the selected Thread's Message in another Thread, which is
     /// selected in its place, before `onReload`.
-    public var onFollow: ((_ mailboxID: Uuid, _ from: Uuid, _ to: Uuid) -> Void)?
+    public var onFollow: ((_ view: MailView, _ from: Uuid, _ to: Uuid) -> Void)?
     /// Called after each reload, for the table to reload too.
     public var onReload: (() -> Void)?
     /// Called after a reload that changed the View, as when a picked one's
@@ -90,10 +89,12 @@ public final class ThreadList {
         }
     }
 
-    /// The Thread to show in place of this one, if it is the one selected, has left the View, and
-    /// the next reload will select another that its Message has gone to.
-    public func successor(of threadID: Uuid) -> Uuid? {
-        guard threadID == selectedThreadID, index(of: threadID) == nil else { return nil }
+    /// The Thread to show in place of this one of the View's, if it is the one selected, has left
+    /// the View, and the next reload will select another that its Message has gone to.
+    public func successor(of threadID: Uuid, in view: MailView) -> Uuid? {
+        guard view == self.view, threadID == selectedThreadID, index(of: threadID) == nil else {
+            return nil
+        }
         return followed()?.to
     }
 
@@ -178,7 +179,7 @@ public final class ThreadList {
         // Thread past the count. The change it made brings another reload,
         // which selects it again.
         selectedIndex = index.flatMap { $0 < count ? $0 : nil }
-        if let followed, let view { onFollow?(view.mailboxId, followed.from, followed.to) }
+        if let followed, let view { onFollow?(view, followed.from, followed.to) }
         onReload?()
         if viewChanged { onViewChange?() }
     }
