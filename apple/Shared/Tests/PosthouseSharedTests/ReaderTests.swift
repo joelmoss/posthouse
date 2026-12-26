@@ -308,3 +308,153 @@ import Testing
 
     await waitUntil { time.begun == 2 }
 }
+
+// MARK: - Mail in Trash
+
+/// A reader, and a Thread of Messages an hour apart, those at `trashed` in Trash.
+@MainActor
+private struct PartlyInTrash {
+    let session: Session
+    let engine: FakeEngine
+    let events: AsyncStream<EngineEvent>.Continuation
+    let reader: Reader
+    let trash = aLabel("Trash", .trash)
+    let thread = UUID()
+    let messages: [Message]
+
+    init(_ count: Int, trashed: [Int]) throws {
+        (session, engine, events) = try aSignedInSession()
+        engine.moreLabels = [trash]
+        let (thread, trash, inbox) = (thread, trash.id, engine.inboxLabel.id)
+        messages = (0..<count).map { n in
+            aMessage(
+                threadID: thread, receivedAt: .now - Double(count - n) * 3600,
+                subject: "Mail \(n)", labels: trashed.contains(n) ? [inbox, trash] : [inbox])
+        }
+        engine.threadMessages[thread] = messages
+        reader = Reader(session: session)
+    }
+
+    func open(fromTrash: Bool = false) {
+        reader.open(mailboxID: engine.mailbox.id, threadID: thread, fromTrash: fromTrash)
+    }
+
+    /// Puts these Messages in Trash and takes the rest out, and lets the reader hear.
+    func put(inTrash places: [Int]) async {
+        for index in engine.threadMessages[thread]!.indices {
+            var labels = engine.threadMessages[thread]![index].labels.filter { $0 != trash.id }
+            if places.contains(index) { labels.append(trash.id) }
+            engine.threadMessages[thread]![index].labels = labels
+        }
+        await reloaded()
+    }
+
+    func reloaded() async {
+        var reloads = 0
+        reader.onReload = { reloads += 1 }
+        events.yield(.viewsChanged([]))
+        await waitUntil { reloads == 1 }
+    }
+
+    /// Where each Message on show is in the Thread, and which of them are open.
+    var shown: [Int] { places(of: reader.messages.map(\.id)) }
+    var open: [Int] { places(of: reader.messages.map(\.id).filter(reader.isOpen)) }
+
+    private func places(of ids: [Uuid]) -> [Int] {
+        let all = engine.threadMessages[thread]!.map(\.id)
+        return ids.map { all.firstIndex(of: $0)! }
+    }
+}
+
+@MainActor
+@Test func aThreadPartlyInTrashShowsTheRestAndOneLineThatShowsWhatIsThere() throws {
+    let mail = try PartlyInTrash(4, trashed: [0, 1, 3])
+    mail.open()
+    #expect(mail.shown == [2] && mail.open == [2])
+    #expect(mail.reader.othersText == "3 messages in Trash")
+    #expect(mail.reader.subject == "Mail 2")
+    #expect(!mail.reader.inTrash)
+
+    mail.reader.toggleOthers()
+    #expect(mail.shown == [0, 1, 2, 3] && mail.open == [2])
+    // What a command on the Thread is for, and what it is called, stay the same.
+    #expect(mail.reader.mainMessages.map(\.id) == [mail.messages[2].id])
+    #expect(mail.reader.subject == "Mail 2")
+    #expect(mail.reader.messages.map(mail.reader.isInTrash) == [true, true, false, true])
+
+    // Closed while the others were on show, it can't be left closed alone.
+    mail.reader.toggle(mail.messages[2].id)
+    #expect(mail.open.isEmpty)
+    mail.reader.toggleOthers()
+    #expect(mail.shown == [2] && mail.open == [2])
+}
+
+@MainActor
+@Test func aThreadOpenedFromTrashShowsWhatIsThereAndALineForTheRest() throws {
+    let mail = try PartlyInTrash(3, trashed: [0, 1])
+    mail.open(fromTrash: true)
+    #expect(mail.shown == [0, 1] && mail.open == [1])
+    #expect(mail.reader.inTrash)
+    #expect(mail.reader.othersText == "1 message not in Trash")
+
+    // Opened from another View, it is shown for the rest.
+    mail.open()
+    #expect(mail.shown == [2] && !mail.reader.inTrash)
+}
+
+@MainActor
+@Test func aMessageDeletedLeavesTheReaderAndComesBackAsItWas() async throws {
+    let mail = try PartlyInTrash(3, trashed: [])
+    mail.open()
+    #expect(mail.reader.othersText == nil)
+
+    await mail.put(inTrash: [2])
+    #expect(mail.shown == [0, 1] && mail.open == [1])
+    #expect(mail.reader.othersText == "1 message in Trash")
+    await mail.put(inTrash: [0, 2])
+    #expect(mail.shown == [1])
+
+    // The oldest was closed, and the newest open.
+    await mail.put(inTrash: [])
+    #expect(mail.shown == [0, 1, 2] && mail.open == [1, 2])
+    #expect(mail.reader.othersText == nil)
+}
+
+/// The rest of the Thread stays where it is.
+@MainActor
+@Test func aReplyToADeletedThreadShowsAloneWithALineForTheRest() async throws {
+    let mail = try PartlyInTrash(2, trashed: [0, 1])
+    let reply = aMessage(threadID: mail.thread, labels: [mail.engine.inboxLabel.id])
+    mail.engine.threadMessages[mail.thread]!.append(reply)
+
+    mail.open()
+
+    #expect(mail.shown == [2] && mail.open == [2])
+    #expect(mail.reader.othersText == "2 messages in Trash")
+}
+
+/// As when another Device deletes it.
+@MainActor
+@Test func aThreadDeletedWhileItIsReadStaysAndAReplyTakesNothingOffTheScreen() async throws {
+    let mail = try PartlyInTrash(2, trashed: [])
+    mail.open()
+    await mail.put(inTrash: [0, 1])
+    #expect(mail.shown == [0, 1] && mail.reader.inTrash)
+    #expect(mail.reader.othersText == nil)
+
+    let reply = aMessage(threadID: mail.thread, labels: [mail.engine.inboxLabel.id])
+    mail.engine.threadMessages[mail.thread]!.append(reply)
+    await mail.reloaded()
+
+    #expect(mail.shown == [0, 1, 2] && mail.open == [1, 2])
+    #expect(!mail.reader.inTrash)
+    #expect(mail.reader.othersText == "2 messages in Trash" && mail.reader.showsOthers)
+}
+
+@MainActor
+@Test func aMailboxWithNoTrashShowsEveryMessage() throws {
+    let mail = try PartlyInTrash(2, trashed: [])
+    mail.engine.moreLabels = []
+    mail.open()
+    #expect(mail.shown == [0, 1] && mail.reader.othersText == nil && !mail.reader.inTrash)
+}

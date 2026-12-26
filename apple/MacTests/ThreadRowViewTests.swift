@@ -4,7 +4,7 @@ import SnapshotTesting
 import Testing
 
 // Snapshots of a Thread list row in each of its states, in light and dark
-// mode. A difference shows in the failure's image; after a change meant to
+// mode, and what other tests need to take theirs. A difference shows in the failure's image; after a change meant to
 // alter the look, record them afresh with bin/test-mac-vm --record.
 //
 // Text draws a little differently from one macOS to the next, so the
@@ -13,21 +13,41 @@ import Testing
 // else, a different macOS fails, so an upgrade can't quietly stop them.
 
 /// The macOS the snapshots were recorded on.
-private let snapshotMacOS = 27
-private let macOS = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+let snapshotMacOS = 27
+let macOS = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
 
 /// Where the snapshots are: beside this file, or where
 /// `POSTHOUSE_SNAPSHOTS` says, as in a Tart guest, which has no copy of
 /// this Mac's folders.
-private func snapshotDirectory(filePath: String = #filePath) -> String {
-    if let directory = ProcessInfo.processInfo.environment["POSTHOUSE_SNAPSHOTS"] {
-        return directory
-    }
+private func snapshotDirectory(filePath: String) -> String {
     let file = URL(fileURLWithPath: filePath)
-    return file.deletingLastPathComponent()
-        .appending(path: "__Snapshots__")
-        .appending(path: file.deletingPathExtension().lastPathComponent)
-        .path
+    let all =
+        ProcessInfo.processInfo.environment["POSTHOUSE_SNAPSHOTS"].map(URL.init(fileURLWithPath:))
+        ?? file.deletingLastPathComponent().appending(path: "__Snapshots__")
+    return all.appending(path: file.deletingPathExtension().lastPathComponent).path
+}
+
+/// Compares the view with its picture, named after the test and the appearance.
+@MainActor
+func expectLooksRight(
+    _ view: NSView, in appearance: NSAppearance.Name, testName: String,
+    filePath: String = #filePath, sourceLocation: SourceLocation = #_sourceLocation
+) {
+    guard macOS == snapshotMacOS else {
+        Issue.record(
+            """
+            The snapshots were recorded on macOS \(snapshotMacOS), and this is macOS \(macOS). \
+            Run them with bin/test-mac-vm, or record them afresh on this macOS with \
+            bin/test-mac-vm --record (with VM_BASE on this macOS) and set snapshotMacOS.
+            """, sourceLocation: sourceLocation)
+        return
+    }
+    let failure = verifySnapshot(
+        of: view, as: .image(precision: 0.99, perceptualPrecision: 0.98),
+        named: appearance == .aqua ? "light" : "dark",
+        snapshotDirectory: snapshotDirectory(filePath: filePath),
+        testName: "\(testName)-appearance")
+    if let failure { Issue.record(Comment(rawValue: failure), sourceLocation: sourceLocation) }
 }
 
 @MainActor
@@ -37,15 +57,6 @@ private func snapshotDirectory(filePath: String = #filePath) -> String {
         "the snapshots were recorded on macOS \(snapshotMacOS)"),
     arguments: [NSAppearance.Name.aqua, .darkAqua])
 func aRowLooksRightInEachState(appearance: NSAppearance.Name) {
-    guard macOS == snapshotMacOS else {
-        Issue.record(
-            """
-            The snapshots were recorded on macOS \(snapshotMacOS), and this is macOS \(macOS). \
-            Run them with bin/test-mac-vm, or record them afresh on this macOS with \
-            bin/test-mac-vm --record (with VM_BASE on this macOS) and set snapshotMacOS.
-            """)
-        return
-    }
     _ = NSApplication.shared
     let rows: [(ThreadRowText, selected: Bool)] = [
         (text(unread: true, count: 3), false),
@@ -62,12 +73,7 @@ func aRowLooksRightInEachState(appearance: NSAppearance.Name) {
     let view = Stack(rows: rows)
     view.appearance = NSAppearance(named: appearance)
 
-    let failure = verifySnapshot(
-        of: view, as: .image(precision: 0.99, perceptualPrecision: 0.98),
-        named: appearance == .aqua ? "light" : "dark",
-        snapshotDirectory: snapshotDirectory(),
-        testName: "aRowLooksRightInEachState-appearance")
-    if let failure { Issue.record(Comment(rawValue: failure)) }
+    expectLooksRight(view, in: appearance, testName: "aRowLooksRightInEachState")
 }
 
 @MainActor

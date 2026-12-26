@@ -59,8 +59,8 @@ store.write(move |w| {
 | `labels` | Each Label, as the protocol sends it |
 | `messages` | Each Message as the server last described it, with every field in section 6 of the sync spec |
 | `message_labels` | The Labels each Message carries |
-| `threads` | One row per Thread, describing all its Messages, with the outbox laid over them |
-| `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages |
+| `threads` | One row for a Thread's Messages in Trash and one for the rest, if it has any, with the outbox laid over them |
+| `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages, and which of the Thread's rows the View lists. A Message in Trash counts only towards Trash |
 | `outbox` | The Actions taken here, in order, until each one's result has synced, with that result |
 | `outbox_messages` | The Messages each Action in the outbox names |
 | `dropped_actions` | The Actions given up, with the Labels they named, and why, until the person has been told |
@@ -91,6 +91,10 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
   commits, each noted Thread's row and its place in every View are worked out
   again from its Messages, once. So reads inside the closure see the old
   Thread rows. A Thread with no Messages left disappears.
+- **Trash.** A Message in Trash counts only towards the Trash View, whatever
+  other Labels it carries
+  ([ADR 0035](adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)). So a
+  Thread partly in Trash has two rows, each worked out from its own Messages.
 
 ### Reading
 
@@ -105,13 +109,16 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
 - `thread_index(view, thread_id)` says where a Thread is among those rows,
   or that the View doesn't hold it, so an app can find its selection again
   after a change without reading every row.
-- `thread_labels(mailbox, thread_id)` returns the Labels of a Thread's Messages,
-  read from its places in the Views, so an app can tell whether it is in the Inbox.
-- Each `Row` describes the whole Thread: the newest Message's `received_at`,
+- `thread_labels(mailbox, thread_id)` returns the Labels whose Views list the
+  Thread, so an app can tell whether it is in the Inbox. A Message in Trash gives
+  only Trash.
+- Each `Row` describes the Thread's Messages in Trash in the Trash View, and the
+  rest of them in any other: the newest Message's `received_at`,
   subject and snippet, everyone in `from`, `to` and `cc` of any Message (each
   address once, oldest Message first), the Message count, `unread` if any
   Message lacks the Read Flag, and `starred` if any has the Starred one. `sorted_at` is the time the View sorts it by.
-- `thread(mailbox, thread_id)` returns the Thread's Messages, oldest first.
+- `thread(mailbox, thread_id)` returns all the Thread's Messages, those in Trash
+  included, oldest first.
 - Both show the outbox's Actions as if the server had applied them.
 
 Times sort as text. This works because the server sends every time in one
@@ -134,8 +141,12 @@ Migrations are numbered `.sql` files in
 the migrations inside one `BEGIN IMMEDIATE` transaction. So when two openers
 make a new store at once, the second waits, then finds it made.
 
-A store from an older engine is migrated, and keeps what it holds. One from a
-newer engine, at a `user_version` this one doesn't know, may hold work the
+A store from an older engine is migrated, and keeps what it holds. When what a
+Thread's row says changes in a way SQL can't work out, as it did for Trash, `migrate`
+works those Threads out again from the store, in the same transaction, and nothing is
+downloaded.
+
+A store from a newer engine, at a `user_version` this one doesn't know, may hold work the
 server hasn't got ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)).
 So `Store::open` fails with `Error::TooNew` and leaves the
 database, its `-wal` and its `-shm` as they were. It reads the version first,
@@ -186,7 +197,8 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   Labels it had. A Message that was in Inbox and Archive both comes back to both,
   since archiving it only took Inbox off. An undo of several changes that touch the
   same Messages must also reverse their order. Archiving is the app's to ask for: it
-  names the Messages in Inbox, by the Labels' roles.
+  names the Messages in Inbox, by the Labels' roles. So is deleting, which adds Trash
+  and takes nothing off, and moving out of Trash, which takes only that off.
 - **Showing it.** `messages` is only ever the server's state. A write that
   changes the outbox works out the rows of the Threads under it again, and
   their places in the Views, with the outbox replayed over their Messages, so
@@ -984,10 +996,10 @@ reading:
   delete left, even if a `-wal` is left, and each launch tries to clear it.
 - **Actions.** `actions` is a `MailActions`, which every change goes through. It
   makes them one at a time, in order, offers each one the person asked for to
-  undo, and has VoiceOver say what it did. `canArchive` says whether a Thread is in
-  the Inbox of a Mailbox that has an Archive, and `isLeavingInbox` whether it is out
-  of the Inbox or about to be: a list still shows one that is being archived until
-  it reloads. A Message that became Read by itself
+  undo, and has VoiceOver say what it did. `move` archives a Thread, deletes it or
+  one of its Messages, or takes either out of Trash. `canMove` says whether it can,
+  and `isLeaving` whether a Thread is out of a View or about to be: a list still shows
+  one that is being moved until it reloads. A Message that became Read by itself
   has nothing to undo. It takes none while signing out. Before quitting, stop the
   engine, then wait for its `finish()`. `droppedActions` are the
   changes given up, which `DroppedActionsView` explains.

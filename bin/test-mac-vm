@@ -48,7 +48,7 @@ xctestrun="${xctestrun#./}"
 tar -cf "$run_dir/products.tar" -C "$products" .
 mkdir -p "$run_dir/snapshots"
 if [ -z "$record" ]; then
-  cp "$root/apple/MacTests/__Snapshots__/ThreadRowViewTests/"*.png "$run_dir/snapshots/"
+  cp -R "$root/apple/MacTests/__Snapshots__/." "$run_dir/snapshots/"
 fi
 
 vm="posthouse-test-$$"
@@ -91,13 +91,19 @@ share="/Volumes/My Shared Files/run"
 guest_home="$(tart exec "$vm" printenv HOME)"
 tart exec "$vm" mkdir -p "$guest_home/products" "$guest_home/snapshots"
 tart exec "$vm" tar -xf "$share/products.tar" -C "$guest_home/products"
-tart exec "$vm" sh -c "cp '$share'/snapshots/*.png '$guest_home/snapshots/' 2>/dev/null || true"
+tart exec "$vm" sh -c "cp -R '$share/snapshots/.' '$guest_home/snapshots/'"
 
-# Recording runs only the snapshot test, which fails as it records each
+# Recording runs only the snapshot tests, which fail as they record each
 # picture, so its status says nothing; the pictures it wrote do.
+tests=(
+  ThreadRowViewTests/aRowLooksRightInEachState
+  ReaderPictureTests/aThreadPartlyInTrashLooksRight
+)
 only=()
 if [ -n "$record" ]; then
-  only=("-only-testing:PosthouseMacTests/aRowLooksRightInEachState(appearance:)")
+  for test in "${tests[@]}"; do
+    only+=("-only-testing:PosthouseMacTests/${test#*/}(appearance:)")
+  done
   say "recording the snapshots"
 else
   say "running the tests"
@@ -107,19 +113,20 @@ tart exec "$vm" env TEST_RUNNER_POSTHOUSE_SNAPSHOTS="$guest_home/snapshots" \
   xcodebuild test-without-building \
   -xctestrun "$guest_home/products/$xctestrun" -destination 'platform=macOS' \
   -resultBundlePath "$share/Tests.xcresult" ${only[@]+"${only[@]}"} || status=$?
-tart exec "$vm" sh -c "cp '$guest_home'/snapshots/*.png '$share/snapshots/' 2>/dev/null" || true
+tart exec "$vm" sh -c "cp -R '$guest_home/snapshots/.' '$share/snapshots/'" || true
 
 if [ -n "$record" ]; then
-  snapshots="$root/apple/MacTests/__Snapshots__/ThreadRowViewTests"
-  for name in light dark; do
-    file="aRowLooksRightInEachState-appearance.$name.png"
-    if [ ! -f "$run_dir/snapshots/$file" ]; then
-      say "the guest recorded no $file, so nothing was copied; results are in $run_dir"
-      exit 1
-    fi
+  for test in "${tests[@]}"; do
+    for name in light dark; do
+      file="$test-appearance.$name.png"
+      if [ ! -f "$run_dir/snapshots/$file" ]; then
+        say "the guest recorded no $file, so nothing was copied; results are in $run_dir"
+        exit 1
+      fi
+    done
   done
-  cp "$run_dir/snapshots/"aRowLooksRightInEachState-appearance.{light,dark}.png "$snapshots/"
-  say "recorded both snapshots into apple/MacTests/__Snapshots__; look at them before committing"
+  cp -R "$run_dir/snapshots/." "$root/apple/MacTests/__Snapshots__/"
+  say "recorded the snapshots into apple/MacTests/__Snapshots__; look at them before committing"
   exit 0
 fi
 say "results are in $run_dir"

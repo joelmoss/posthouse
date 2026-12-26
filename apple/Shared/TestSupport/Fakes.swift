@@ -274,8 +274,13 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         }
     }
 
+    /// A Message in Trash counts only towards that, as in the store.
     public override func threadLabels(mailboxId: Uuid, threadId: Uuid) throws -> [Uuid] {
-        Array(Set(try thread(mailboxId: mailboxId, threadId: threadId).flatMap(\.labels)))
+        let trash = moreLabels.first { $0.role == .trash }?.id
+        let labels = try thread(mailboxId: mailboxId, threadId: threadId).flatMap { message in
+            trash.map { message.labels.contains($0) ? [$0] : message.labels } ?? message.labels
+        }
+        return Array(Set(labels))
     }
 
     public override func unsentActions() throws -> UInt32 { try unsent.get() }

@@ -146,13 +146,14 @@ private struct Archivable {
     }
 
     var canArchive: Bool {
-        mail.session.actions.canArchive(
-            mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId)
+        mail.session.actions.canMove(
+            .archive, mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId)
     }
 
     func archiveThread() async {
-        mail.session.actions.archive(
-            mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId, undo: mail.undo)
+        mail.session.actions.move(
+            .archive, mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId,
+            undo: mail.undo)
         await mail.session.actions.finish()
     }
 }
@@ -208,9 +209,9 @@ private struct Archivable {
     let thread = try Archivable()
     let (actions, mailbox) = (thread.mail.session.actions, thread.mail.engine.mailbox.id)
     let threadID = thread.mail.newest.threadId
-    var isLeaving: Bool { actions.isLeavingInbox(mailboxID: mailbox, threadID: threadID) }
+    var isLeaving: Bool { actions.isLeaving(thread.mail.engine.inbox, threadID: threadID) }
     func archive() {
-        actions.archive(mailboxID: mailbox, threadID: threadID, undo: thread.mail.undo)
+        actions.move(.archive, mailboxID: mailbox, threadID: threadID, undo: thread.mail.undo)
     }
     #expect(!isLeaving)
 
@@ -240,6 +241,196 @@ private struct Archivable {
     await thread.archiveThread()
 
     #expect(thread.labels == before)
+}
+
+// MARK: - Deleting
+
+/// The Thread of `Archivable`, in a Mailbox with a Trash.
+@MainActor
+private struct Deletable {
+    let thread: Archivable
+    let trash = aLabel("Trash", .trash)
+    var mail: Mail { thread.mail }
+    var messages: [Message] { mail.engine.threadMessages[mail.newest.threadId]! }
+
+    init() throws {
+        thread = try Archivable()
+        thread.mail.engine.moreLabels.append(trash)
+    }
+
+    func canMove(_ move: MailMove, messageID: Uuid? = nil) -> Bool {
+        mail.session.actions.canMove(
+            move, mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId,
+            messageID: messageID)
+    }
+
+    /// Asks for it, and doesn't wait.
+    func ask(_ move: MailMove, messageID: Uuid? = nil) {
+        mail.session.actions.move(
+            move, mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId,
+            messageID: messageID, undo: mail.undo)
+    }
+
+    func move(_ move: MailMove, messageID: Uuid? = nil) async {
+        ask(move, messageID: messageID)
+        await mail.session.actions.finish()
+    }
+
+    func undo() async {
+        mail.undo.undo()
+        await mail.session.actions.finish()
+    }
+
+    func redo() async {
+        mail.undo.redo()
+        await mail.session.actions.finish()
+    }
+
+    /// These Labels, with Trash on the Messages at `places` too.
+    func trashed(_ labels: [Set<Uuid>], _ places: [Int]) -> [Set<Uuid>] {
+        labels.enumerated().map { places.contains($0) ? $1.union([trash.id]) : $1 }
+    }
+}
+
+@MainActor
+@Test func deletingAThreadKeepsEveryLabelAndUndoPutsItBackAsItWas() async throws {
+    let mail = try Deletable()
+    let before = mail.thread.labels
+    let deleted = mail.trashed(before, [0, 1, 2])
+
+    await mail.move(.delete)
+    #expect(mail.thread.labels == deleted)
+    #expect(mail.mail.undo.undoActionName == "Delete")
+    #expect(!mail.canMove(.archive))
+
+    await mail.undo()
+    #expect(mail.thread.labels == before)
+    #expect(mail.mail.undo.redoActionName == "Delete")
+    await mail.redo()
+    #expect(mail.thread.labels == deleted)
+
+    await mail.move(.takeOutOfTrash)
+    #expect(mail.thread.labels == before)
+    #expect(mail.mail.undo.undoActionName == "Move Out of Trash")
+    await mail.undo()
+    #expect(mail.thread.labels == deleted)
+    #expect(
+        mail.mail.said.lines == [
+            "Moved to Trash", "Moved out of Trash", "Moved to Trash", "Moved out of Trash",
+            "Moved to Trash",
+        ])
+}
+
+@MainActor
+@Test func deletingOneMessageLeavesTheRestAndDeletingThemThenUndoesInOrder() async throws {
+    let mail = try Deletable()
+    let before = mail.thread.labels
+    let middle = mail.messages[1].id
+
+    await mail.move(.delete, messageID: middle)
+    #expect(mail.thread.labels == mail.trashed(before, [1]))
+    #expect(mail.mail.undo.undoActionName == "Delete Message")
+    await mail.move(.delete)
+    #expect(mail.thread.labels == mail.trashed(before, [0, 1, 2]))
+
+    // The one deleted before stays there.
+    await mail.undo()
+    #expect(mail.thread.labels == mail.trashed(before, [1]))
+    await mail.undo()
+    #expect(mail.thread.labels == before)
+
+    await mail.move(.delete)
+    await mail.move(.takeOutOfTrash, messageID: middle)
+    #expect(mail.thread.labels == mail.trashed(before, [0, 2]))
+    #expect(mail.mail.undo.undoActionName == "Move Message Out of Trash")
+}
+
+@MainActor
+@Test func anArchiveThenADeleteAreUndoneInOrder() async throws {
+    let mail = try Deletable()
+    let before = mail.thread.labels
+    // Before either is made, as quick keys do.
+    mail.ask(.archive)
+    mail.ask(.delete)
+    await mail.mail.session.actions.finish()
+    let archive = mail.thread.archive.id
+    let archived: [Set<Uuid>] = [[archive, mail.thread.work], [mail.thread.sent], [archive]]
+    #expect(mail.thread.labels == mail.trashed(archived, [0, 1, 2]))
+
+    await mail.undo()
+    #expect(mail.thread.labels == archived)
+    await mail.undo()
+    #expect(mail.thread.labels == before)
+}
+
+@MainActor
+@Test func whatIsInTrashIsLeftAloneByEveryOtherCommand() async throws {
+    let mail = try Deletable()
+    let before = mail.thread.labels
+    await mail.move(.delete, messageID: mail.messages[2].id)
+
+    await mail.move(.archive)
+    let archive = mail.thread.archive.id
+    #expect(
+        mail.thread.labels == [
+            [archive, mail.thread.work], [mail.thread.sent], before[2].union([mail.trash.id]),
+        ])
+    #expect(!mail.canMove(.archive))
+
+    // The newest of the rest is the one to star, and all of the rest become Read.
+    await mail.mail.mark(.starred)
+    await mail.mail.mark(.read)
+    #expect(mail.mail.flags == [[.read], [.starred, .read], []])
+    // And in the Trash View, only what is in Trash.
+    mail.mail.session.actions.mark(
+        .read, set: nil, mailboxID: mail.mail.engine.mailbox.id,
+        threadID: mail.mail.newest.threadId, inTrash: true, undo: nil)
+    await mail.mail.session.actions.finish()
+    #expect(mail.mail.flags == [[.read], [.starred, .read], [.read]])
+}
+
+/// The store has the Thread where it was until the change is made.
+@MainActor
+@Test func aThreadBeingDeletedIsLeavingEveryViewButTrash() async throws {
+    let mail = try Deletable()
+    let (actions, engine) = (mail.mail.session.actions, mail.mail.engine)
+    let thread = mail.mail.newest.threadId
+    func isLeaving(_ label: Uuid) -> Bool {
+        actions.isLeaving(MailView(mailboxId: engine.mailbox.id, labelId: label), threadID: thread)
+    }
+    let (archive, trash) = (mail.thread.archive.id, mail.trash.id)
+    #expect(!isLeaving(archive) && !isLeaving(engine.inboxLabel.id))
+
+    // One Message on its way takes only itself.
+    mail.ask(.delete, messageID: mail.messages[1].id)
+    #expect(!isLeaving(archive) && !mail.canMove(.delete, messageID: mail.messages[1].id))
+    #expect(mail.canMove(.delete, messageID: mail.messages[0].id) && mail.canMove(.delete))
+
+    mail.ask(.delete)
+    #expect(isLeaving(archive) && isLeaving(engine.inboxLabel.id))
+    #expect(!mail.canMove(.delete) && !mail.canMove(.archive))
+    #expect(!mail.canMove(.delete, messageID: mail.messages[0].id))
+    await actions.finish()
+    #expect(isLeaving(archive) && !isLeaving(trash))
+
+    mail.mail.undo.undo()
+    // Undoing it takes it out of Trash.
+    #expect(isLeaving(trash))
+    await actions.finish()
+    #expect(!isLeaving(archive))
+}
+
+@MainActor
+@Test func nothingCanBeDeletedInAMailboxWithNoTrash() async throws {
+    let mail = try Deletable()
+    let before = mail.thread.labels
+    mail.mail.engine.moreLabels = [mail.thread.archive]
+    #expect(!mail.canMove(.delete) && mail.canMove(.archive))
+
+    await mail.move(.delete)
+
+    #expect(mail.thread.labels == before)
+    #expect(!mail.mail.undo.canUndo)
 }
 
 // MARK: - Changes given up
@@ -279,7 +470,10 @@ private func dropped(
 @MainActor
 @Test func aDroppedChangeOfLabelsSaysWhatItWouldHaveDone() {
     let (inbox, archive) = (aLabel("Inbox", .inbox), aLabel("Archive", .archive))
+    let trash = aLabel("Trash", .trash)
     let changes = [
+        dropped(add: [], addLabels: [trash]),
+        dropped(add: [], count: 3, removeLabels: [trash]),
         dropped(add: [], addLabels: [archive], removeLabels: [inbox]),
         dropped(add: [], count: 3, addLabels: [inbox], removeLabels: [archive]),
         // It was in Archive already, so this only took it out of Inbox.
@@ -290,6 +484,8 @@ private func dropped(
     let why = "It waited over 90 days to reach the server."
     #expect(
         changes.map(\.explanation) == [
+            "Posthouse couldn’t delete “Lunch”. \(why)",
+            "Posthouse couldn’t move 3 messages out of Trash. \(why)",
             "Posthouse couldn’t archive “Lunch”. \(why)",
             "Posthouse couldn’t move 3 messages back to Inbox. \(why)",
             "Posthouse couldn’t archive “Lunch”. \(why)",
