@@ -156,17 +156,19 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     /// says so already.
     var firstResponder: NSView { to.textView.string.isEmpty ? to.textView : textView }
 
-    /// What has been typed, or nil while an input method is part-way through a word.
-    var content: DraftContent? {
-        guard !textViews.contains(where: { $0.hasMarkedText() }) else { return nil }
-        return DraftContent(
-            to: to.textView.string, cc: cc.textView.string, bcc: bcc.textView.string,
-            subject: subject.textView.string, text: textView.string)
+    /// What has been typed, without a word that an input method is part-way through.
+    var content: DraftContent {
+        DraftContent(
+            to: to.textView.settledString, cc: cc.textView.settledString,
+            bcc: bcc.textView.settledString, subject: subject.textView.settledString,
+            text: textView.settledString)
     }
 
     /// Takes a word that an input method is part-way through as it shows.
     func endComposing() {
-        for view in textViews { view.endComposing() }
+        // AppKit says nothing of the word it leaves.
+        let ended = textViews.filter { $0.endComposing() }
+        if !ended.isEmpty { onChange() }
     }
 
     /// The text can still be selected and copied when it can't be changed.
@@ -174,6 +176,8 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         get { textView.isEditable }
         set { for view in textViews { view.isEditable = newValue } }
     }
+
+    func undoManager(for view: NSTextView) -> UndoManager? { textView.undo }
 
     func textDidChange(_ notification: Notification) {
         onChange()

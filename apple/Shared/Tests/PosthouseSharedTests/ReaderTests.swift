@@ -632,3 +632,65 @@ private struct Reading {
     await waitUntil { reader.body(of: draft.id) != .loading }
     #expect(reader.body(of: draft.id) == .loaded(Body(html: "theirs", hasRemoteContent: false)))
 }
+
+/// A draft saved again, whose new text can't be downloaded, doesn't go on showing the old as if it
+/// were that.
+@MainActor
+@Test func aDraftSavedAgainWhoseTextWontComeSaysSoAndTriesAgain() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    var draft = aMessage(raw: "first")
+    engine.threadMessages[draft.threadId] = [draft]
+    engine.bodies[draft.id] = Body(html: "first", hasRemoteContent: false)
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: draft.threadId)
+    await waitUntil { reader.body(of: draft.id) != .loading }
+
+    draft.raw = "second"
+    engine.threadMessages[draft.threadId] = [draft]
+    engine.bodies[draft.id] = nil
+    events.yield(.viewsChanged([engine.inbox]))
+    await waitUntil { reader.body(of: draft.id) == .failed(.offline) }
+
+    let second = Body(html: "second", hasRemoteContent: false)
+    engine.bodies[draft.id] = second
+    events.yield(.status(.syncing))
+    events.yield(.status(.idle))
+    await waitUntil { reader.body(of: draft.id) == .loaded(second) }
+}
+
+@MainActor
+@Test func aLateDownloadOfOldTextIsNotKeptForAClosedMessage() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let thread = UUID()
+    var draft = aMessage(threadID: thread, receivedAt: .now - 3600, raw: "first")
+    let newest = aMessage(threadID: thread)
+    engine.threadMessages[thread] = [draft, newest]
+    engine.bodies[draft.id] = Body(html: "first", hasRemoteContent: false)
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: thread)
+    await waitUntil { reader.body(of: newest.id) == .failed(.offline) }
+    let slow = ManualPause()
+    engine.onBody = { try? await slow.wait() }
+    reader.toggle(draft.id)
+    await waitUntil { slow.count == 1 }
+    reader.toggle(draft.id)
+
+    draft.raw = "second"
+    engine.threadMessages[thread] = [draft, newest]
+    let reloads = Counter()
+    reader.onReload = { reloads.count += 1 }
+    events.yield(.viewsChanged([engine.inbox]))
+    await waitUntil { reloads.count > 0 }
+    slow.end()
+    for _ in 0..<50 { await Task.yield() }
+    #expect(reader.body(of: draft.id) == nil)
+
+    engine.onBody = {}
+    let second = Body(html: "second", hasRemoteContent: false)
+    engine.bodies[draft.id] = second
+    reader.toggle(draft.id)
+    await waitUntil { reader.body(of: draft.id) == .loaded(second) }
+}
+
+@MainActor
+private final class Counter { var count = 0 }

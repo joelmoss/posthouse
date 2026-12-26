@@ -106,6 +106,8 @@ public final class Reader {
     /// Each Message's latest body request, so an older one that ends late
     /// is dropped.
     private var requests: [Uuid: Int] = [:]
+    /// Which raw message each body is of.
+    private var bodyRaws: [Uuid: String] = [:]
     private var nextRequest = 0
 
     /// A reader with no Thread shown, which follows the session's changes.
@@ -236,6 +238,7 @@ public final class Reader {
         arrange()
         open = []
         bodies = [:]
+        bodyRaws = [:]
         remoteAllowed = []
         requests = [:]
         onScreen = []
@@ -290,6 +293,7 @@ public final class Reader {
         let request = nextRequest
         requests[messageID] = request
         let allowRemote = remoteAllowed.contains(messageID)
+        let raw = thread.first { $0.id == messageID }?.raw
         Task { [weak self] in
             let state: BodyState
             do {
@@ -308,13 +312,17 @@ public final class Reader {
             }
             guard let self, self.requests[messageID] == request else { return }
             self.requests[messageID] = nil
-            // A body that couldn't load images keeps the one it has.
-            if case .failed = state, case .loaded = self.bodies[messageID] {
+            // A body that couldn't load images keeps the one it has, unless that is of a draft that
+            // has been saved again since, and says something else now.
+            if case .failed = state, case .loaded = self.bodies[messageID],
+                self.bodyRaws[messageID] == raw
+            {
                 self.remoteAllowed.remove(messageID)
                 self.onMessageChange?(messageID)
                 return
             }
             self.bodies[messageID] = state
+            self.bodyRaws[messageID] = raw
             self.onMessageChange?(messageID)
         }
     }
@@ -439,6 +447,7 @@ public final class Reader {
                 loadBody(message.id)
             } else {
                 bodies[message.id] = nil
+                requests[message.id] = nil
             }
         }
         openNewestIfNoneIs()

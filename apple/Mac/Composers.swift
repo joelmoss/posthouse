@@ -11,6 +11,12 @@ final class Composers {
     var show: (ComposerWindowController) -> Void = { $0.showWindow(nil) }
     /// Asks a question of a window. Tests give the answer.
     var ask: ((NSAlert, NSWindow) async -> NSApplication.ModalResponse)?
+    /// Shows the window that stands in for a draft on its way, or brings it forward.
+    var showOpening: (OpeningDraftWindowController) -> Void = { $0.showWindow(nil) }
+    /// How long a draft may take to open before that window shows. Tests end it when they like.
+    var openingPause: @Sendable () async throws -> Void = {
+        try await Task.sleep(for: .milliseconds(400))
+    }
     /// Says that a draft couldn't be opened.
     var onFailure: (_ message: String, _ because: String) -> Void = { _, _ in }
     /// Where deleting a draft can be undone.
@@ -19,14 +25,14 @@ final class Composers {
 
     private let session: Session
     /// The drafts on their way to being opened, by Mailbox and Message.
-    private var opening: Set<[Uuid]> = []
+    private var opening: [[Uuid]: OpeningDraftWindowController] = [:]
     private var cascade = NSPoint.zero
     /// The person agreed to sign out, so the windows go with the mail.
     private var isSigningOut = false
 
     init(session: Session) {
         self.session = session
-        session.finishDrafts = { [weak self] in await self?.finishForSignOut() }
+        session.finishDrafts = { [weak self] in await self?.finishForSignOut() ?? true }
         observe()
     }
 
@@ -63,18 +69,42 @@ final class Composers {
             return
         }
         let key = [mailboxID, messageID]
-        guard let mailbox = mailbox(mailboxID), opening.insert(key).inserted else { return }
+        if let window = opening[key] {
+            // Asked for twice, so the wait is worth showing now.
+            window.isShown = true
+            showOpening(window)
+            return
+        }
+        guard let mailbox = mailbox(mailboxID) else { return }
+        let window = OpeningDraftWindowController()
+        // Closing it gives up on the draft.
+        window.onClose = { [weak self] in self?.opening[key] = nil }
+        opening[key] = window
+        let waiting = Task { [weak self, openingPause] in
+            guard (try? await openingPause()) != nil, !Task.isCancelled, let self,
+                self.opening[key] === window, !window.isShown
+            else { return }
+            window.isShown = true
+            self.showOpening(window)
+        }
         Task {
-            defer { opening.remove(key) }
+            var failure: (any Error)?
             do {
                 let draft = try await engine.openDraft(mailboxId: mailboxID, messageId: messageID)
-                guard session.engine === engine, session.takesChanges else { return }
-                open(draft.id, content: draft.content, mailbox)
+                if opening[key] === window, session.engine === engine, session.takesChanges {
+                    // Before the other closes, since the last window to close quits the app.
+                    open(draft.id, content: draft.content, mailbox)
+                }
             } catch EngineError.SignedOut {
                 // The app is returning to sign-in on its own.
             } catch {
-                failed(error)
+                failure = error
             }
+            waiting.cancel()
+            guard opening[key] === window else { return }
+            opening[key] = nil
+            window.close()
+            if let failure { failed(failure) }
         }
     }
 
@@ -82,13 +112,19 @@ final class Composers {
     /// than the one the window was opened with.
     func window(for messageID: Uuid, in mailboxID: Uuid) -> ComposerWindowController? {
         let id = try? session.engine?.draftOf(mailboxId: mailboxID, messageId: messageID)
-        return windows.first { $0.keeper.mailboxID == mailboxID && $0.keeper.id == id }
+        return id.flatMap { window(of: $0, in: mailboxID) }
+    }
+
+    /// The window writing what the engine calls this. Not one whose sign-in has ended: that keeps
+    /// nothing, and is there only for its text to be copied.
+    private func window(of id: Uuid, in mailboxID: Uuid) -> ComposerWindowController? {
+        windows.first {
+            $0.keeper.mailboxID == mailboxID && $0.keeper.id == id && $0.keeper.status != .ended
+        }
     }
 
     private func open(_ id: Uuid, content: DraftContent, _ mailbox: Mailbox) {
-        if let open = windows.first(where: {
-            $0.keeper.mailboxID == mailbox.id && $0.keeper.id == id
-        }) {
+        if let open = window(of: id, in: mailbox.id) {
             show(open)
             return
         }
@@ -97,6 +133,9 @@ final class Composers {
         let controller = ComposerWindowController(
             keeper: keeper, content: content, address: mailbox.primaryAddress)
         if let ask { controller.ask = ask }
+        controller.bringForward = { [weak self, weak controller] in
+            if let controller { self?.show(controller) }
+        }
         controller.onNewMessage = { [weak self] in self?.newMessage(in: mailbox.id) }
         controller.onDelete = { [weak self, weak controller] in
             if let controller { self?.delete(controller) }
@@ -138,21 +177,19 @@ final class Composers {
     /// Deletes a draft from its own window. All of it is kept first, so taking it out of Trash gives
     /// it back whole.
     private func delete(_ controller: ComposerWindowController) {
+        let keeper = controller.keeper
         Task {
-            await controller.finish()
-            let keeper = controller.keeper
-            guard let engine = session.engine,
-                let kept = try? engine.draftState(mailboxId: keeper.mailboxID, id: keeper.id),
-                let threadID = try? engine.threadOf(
-                    mailboxId: keeper.mailboxID, messageId: kept.messageId)
-            else {
-                NSSound.beep()
-                return
+            await controller.finishAndClose { [session, undoManager] in
+                // One that shows nowhere has nothing to delete, and closing it asks.
+                guard keeper.loss == .nothing, let engine = session.engine,
+                    let kept = try? engine.draftState(mailboxId: keeper.mailboxID, id: keeper.id),
+                    let threadID = try? engine.threadOf(
+                        mailboxId: keeper.mailboxID, messageId: kept.messageId)
+                else { return }
+                session.actions.move(
+                    .delete, mailboxID: keeper.mailboxID, threadID: threadID,
+                    messageID: kept.messageId, undo: undoManager())
             }
-            session.actions.move(
-                .delete, mailboxID: keeper.mailboxID, threadID: threadID,
-                messageID: kept.messageId, undo: undoManager())
-            await controller.finishAndClose()
         }
     }
 
@@ -165,22 +202,53 @@ final class Composers {
         }
     }
 
-    /// Keeps and saves all that is open. Returns whether all of it is kept.
-    func finish() async -> Bool {
-        for window in windows { await window.finish() }
-        return !windows.contains { $0.keeper.mayLoseText }
-    }
-
-    /// Asks about each window whose text would be lost. Returns whether the person agrees to it all.
-    func mayLoseText() async -> Bool {
-        for window in windows where await !window.mayClose() { return false }
+    /// Before the app quits: keeps and saves all that is open, and lets nothing more be typed.
+    /// Returns whether nothing would be lost, or the person has agreed to it. If not, ask with
+    /// `agreeToQuit()`.
+    func finishToQuit() async -> Bool {
+        await finishAll()
+        guard windows.allSatisfy({ $0.keeper.loss == .nothing || $0.agreedToLose }) else {
+            return false
+        }
+        for window in windows { await window.discardIfAgreed() }
         return true
     }
 
-    private func finishForSignOut() async {
-        isSigningOut = true
-        for window in windows { window.composer.isEditable = false }
+    /// Asks about each draft that quitting would lose, or lose the way back to. Returns whether the
+    /// person agrees to it all. If not, writing goes on.
+    func agreeToQuit() async -> Bool {
+        for window in windows where await !window.mayClose() {
+            hold(false)
+            return false
+        }
+        return true
+    }
+
+    /// Before the person is asked to sign out: keeps and saves all that is open, and asks about any
+    /// draft that can't be kept, which no count of what is unsent has in it. Returns whether to go
+    /// on.
+    func agreeToSignOut() async -> Bool {
         for window in windows { await window.finish() }
+        for window in windows where window.keeper.loss == .text {
+            guard await window.mayClose() else { return false }
+        }
+        return true
+    }
+
+    private func finishForSignOut() async -> Bool {
+        isSigningOut = true
+        await finishAll()
+        return windows.allSatisfy { $0.keeper.loss != .text || $0.agreedToLose }
+    }
+
+    private func finishAll() async {
+        for window in windows { window.composer.endComposing() }
+        hold(true)
+        for window in windows { await window.finish() }
+    }
+
+    private func hold(_ held: Bool) {
+        for window in windows { window.isHeld = held }
     }
 
     /// Closes them all once the person has signed out. If the server ended the sign-in, they stay,
@@ -201,8 +269,10 @@ final class Composers {
         guard isSigningOut, !session.isSigningOut else { return }
         isSigningOut = false
         let hasEnded = session.engine == nil
-        for window in windows {
-            if hasEnded { window.window?.close() } else { window.composer.isEditable = true }
+        guard hasEnded else {
+            hold(false)
+            return
         }
+        for window in windows { window.window?.close() }
     }
 }

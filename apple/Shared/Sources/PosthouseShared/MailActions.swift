@@ -110,8 +110,8 @@ public enum MailMove: Sendable, Equatable {
     /// What it does to those of the Messages it would alter. Nothing, if the Mailbox lacks a Label
     /// it needs. Archiving takes Inbox off those that carry it, and leaves what is in Trash alone.
     /// Marking as Junk takes off every Label but Sent, as mail that arrives as Junk has no other,
-    /// and leaves what is in Trash alone, and drafts, which nobody sent. A person's Label goes on nothing in either. The store puts
-    /// a Message that is left with no Label in the Inbox.
+    /// and leaves alone what is in Trash, and drafts, which nobody sent. A person's Label goes on
+    /// nothing in Trash or Junk. The store puts a Message that is left with no Label in the Inbox.
     fileprivate func changes(to messages: [Message], labels: SystemLabels) -> [LabelChange] {
         func change(
             _ which: (Message) -> Bool, add: [Uuid] = [], remove: [Uuid] = []

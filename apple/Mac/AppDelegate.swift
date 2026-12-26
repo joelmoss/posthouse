@@ -16,8 +16,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var smallWindow: SmallWindowController?
     private var mainWindow: MainWindowController?
     private let composers: Composers
-    /// The person would rather quit than keep the text of a draft that can't be saved.
-    private var agreedToLoseDrafts = false
     private var shownState: Session.State?
 
     /// Where everything the app and the engine report goes on this Mac.
@@ -80,18 +78,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         true
     }
 
-    /// Keeps what has been typed into the drafts open, stops the engine's loop and live connection
-    /// before quitting, so no request is cut off halfway, then waits until every change is kept.
+    /// Keeps what has been typed into the drafts open, and gives the last saves a moment to reach
+    /// the server. Then stops the engine's loop and live connection, so no request is cut off
+    /// halfway, and waits until every change is kept.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard session.engine != nil || !composers.windows.isEmpty else { return .terminateNow }
         Task {
-            if await !composers.finish(), !agreedToLoseDrafts {
+            guard await composers.finishToQuit() else {
                 // A question can't be asked while the app is quitting, so it quits after.
                 sender.reply(toApplicationShouldTerminate: false)
-                agreedToLoseDrafts = await composers.mayLoseText()
-                if agreedToLoseDrafts { sender.terminate(nil) }
+                if await composers.agreeToQuit() {
+                    // From the run loop. Asked from this task, quitting would wait for another that
+                    // can't run until this one ends.
+                    sender.perform(
+                        #selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
+                }
                 return
             }
+            await session.engine?.finishSaves()
             await session.engine?.stop()
             await session.actions.finish()
             sender.reply(toApplicationShouldTerminate: true)
@@ -183,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         while asking {
             guard let window = mainWindow?.window, session.canSignOut else { return }
             // What has been typed and not kept yet counts too.
-            _ = await composers.finish()
+            guard await composers.agreeToSignOut() else { return }
             await session.actions.finish()
             let unsent = session.unsentActions
             let answer = await SignOutAlert.make(unsent: unsent).beginSheetModal(for: window)

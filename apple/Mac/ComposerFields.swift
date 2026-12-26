@@ -15,7 +15,8 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
     private lazy var height = heightAnchor.constraint(equalToConstant: 0)
     static let mostLines: CGFloat = 3
 
-    /// `label` is what VoiceOver calls it.
+    /// `label` is what VoiceOver calls it. `checksSpelling` is for words, not addresses, which
+    /// nothing may correct as they are typed.
     init(label: String, font: NSFont, lineBreak: String, checksSpelling: Bool) {
         self.lineBreak = lineBreak
         super.init(frame: .zero)
@@ -23,6 +24,13 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
         textView.isContinuousSpellCheckingEnabled = checksSpelling
         textView.isAutomaticSpellingCorrectionEnabled =
             checksSpelling && NSSpellChecker.isAutomaticSpellingCorrectionEnabled
+        // A curly quote round a name isn't one that a header reads.
+        textView.isAutomaticQuoteSubstitutionEnabled =
+            checksSpelling && NSSpellChecker.isAutomaticQuoteSubstitutionEnabled
+        textView.isAutomaticDashSubstitutionEnabled =
+            checksSpelling && NSSpellChecker.isAutomaticDashSubstitutionEnabled
+        textView.isAutomaticTextReplacementEnabled =
+            checksSpelling && NSSpellChecker.isAutomaticTextReplacementEnabled
         textView.setAccessibilityLabel(label)
         textView.delegate = self
         documentView = textView
@@ -55,6 +63,8 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
         let tall = ceil(min(text, line * Self.mostLines) + 2 * textView.textContainerInset.height)
         if height.constant != tall { height.constant = tall }
     }
+
+    func undoManager(for view: NSTextView) -> UndoManager? { textView.undo }
 
     func textDidChange(_ notification: Notification) {
         fit()
@@ -91,6 +101,14 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
 /// Plain text, with the system's spelling, input methods and undo.
 @MainActor
 final class ComposerTextView: NSTextView {
+    /// Its own, so that undoing in one never changes another. Its delegate gives it to it.
+    let undo = UndoManager()
+    /// What it holds without the word an input method is part-way through.
+    var settledString: String {
+        guard hasMarkedText() else { return string }
+        return (string as NSString).replacingCharacters(in: markedRange(), with: "")
+    }
+
     convenience init() {
         self.init(usingTextLayoutManager: false)
     }
@@ -118,10 +136,12 @@ final class ComposerTextView: NSTextView {
         textContainer?.lineFragmentPadding = 0
     }
 
-    /// Takes what an input method has shown so far as it is, as when the window closes.
-    func endComposing() {
-        guard hasMarkedText() else { return }
+    /// Takes what an input method has shown so far as it is, as when the window closes. Returns
+    /// whether there was any.
+    func endComposing() -> Bool {
+        guard hasMarkedText() else { return false }
         unmarkText()
         inputContext?.discardMarkedText()
+        return true
     }
 }

@@ -435,8 +435,9 @@ public final class Session {
     public var takesChanges: Bool { engine != nil && !isSigningOut }
 
     /// Keeps and saves what has been typed into the drafts open, before what signing out loses is
-    /// counted. Whoever has their windows sets it.
-    public var finishDrafts: @MainActor () async -> Void = {}
+    /// counted. Returns false if some of it can't be, and nobody agreed to lose that. Whoever has
+    /// their windows sets it.
+    public var finishDrafts: @MainActor () async -> Bool = { true }
 
     /// Signs this Device out. The engine deletes its data, then its
     /// `signedOut` event returns the app to sign-in and deletes the tokens.
@@ -444,16 +445,16 @@ public final class Session {
     /// so the person can try again.
     ///
     /// `warnedOf` is how many unsent changes the person agreed to lose, or nil
-    /// if they were told that nobody could tell. With more to lose now, it
-    /// does nothing and returns false: ask again.
+    /// if they were told that nobody could tell. With more to lose now, a draft that can't be kept
+    /// included, it does nothing and returns false: ask again.
     public func signOut(warnedOf: Int?) async throws -> Bool {
         guard let engine, canSignOut else { return true }
         // From here on no change is taken, so the count is the last word.
         isSigningOut = true
         agreedToLose = warnedOf
-        await finishDrafts()
+        let hasDrafts = await finishDrafts()
         await actions.finish()
-        guard !Self.mustAskAgain(warnedOf: warnedOf, now: unsentActions) else {
+        guard hasDrafts, !Self.mustAskAgain(warnedOf: warnedOf, now: unsentActions) else {
             isSigningOut = false
             return false
         }

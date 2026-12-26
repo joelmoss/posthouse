@@ -12,8 +12,8 @@ private final class Writing {
     let events: AsyncStream<EngineEvent>.Continuation
     let (keep, save) = (ManualPause(), ManualPause())
     let keeper: DraftKeeper
-    /// What has been typed, or nil part-way through a word.
-    var text: String? = ""
+    /// What has been typed.
+    var text = ""
 
     init() throws {
         (session, engine, events) = try aSignedInSession()
@@ -23,11 +23,11 @@ private final class Writing {
                 keep: { [keep] in try await keep.wait() },
                 save: { [save] in try await save.wait() }))
         keeper.content = { [weak self] in
-            self?.text.map { DraftContent(to: "", cc: "", bcc: "", subject: "", text: $0) }
+            DraftContent(to: "", cc: "", bcc: "", subject: "", text: self?.text ?? "")
         }
     }
 
-    func type(_ text: String?) {
+    func type(_ text: String) {
         self.text = text
         keeper.changed()
     }
@@ -68,20 +68,25 @@ private final class Writing {
     #expect(writing.engine.draftCalls == ["write Hello", "save"])
 }
 
+/// As while a window closes, whose text can still be changed until AppKit hears otherwise.
 @MainActor
-@Test func aWordPartWayThroughAnInputMethodIsNotKeptUntilItIsDone() async throws {
+@Test func finishingGoesOnUntilAllThatWasTypedMeanwhileIsKept() async throws {
     let writing = try Writing()
-    writing.type(nil)
-    await waitUntil { writing.keep.count == 1 }
-    writing.keep.end()
-    // It waits again of its own accord.
-    await waitUntil { writing.keep.count == 1 }
-    #expect(writing.engine.draftCalls.isEmpty)
+    let slow = ManualPause()
+    writing.engine.onWrite = { try? await slow.wait() }
+    writing.type("one")
+    let finishing = Task { await writing.keeper.finish() }
+    await waitUntil { slow.count == 1 }
+    writing.type("one, two")
+    #expect(writing.keeper.loss == .text)
+    slow.end()
+    await waitUntil { slow.count == 1 }
+    slow.end()
+    await finishing.value
 
-    writing.text = "日本"
-    writing.keep.end()
-
-    await waitUntil { writing.engine.draftCalls == ["write 日本"] }
+    #expect(writing.engine.draftCalls.last == "save")
+    #expect(writing.engine.drafts[writing.keeper.id]?.text == "one, two")
+    #expect(writing.keeper.loss == .nothing)
 }
 
 @MainActor
@@ -117,12 +122,12 @@ private final class Writing {
 
     writing.events.yield(.status(.offline(retryAt: .now)))
     await waitUntil { writing.keeper.status == .offline }
-    #expect(!writing.keeper.mayLoseText)
+    #expect(writing.keeper.loss == .nothing)
     writing.events.yield(.status(.idle))
     await waitUntil { writing.keeper.status == .saving }
 
     let id = writing.keeper.id
-    writing.engine.draftStates[id]?.onServer = true
+    writing.engine.draftStates[id]?.place = .server
     writing.events.yield(.viewsChanged([writing.engine.inbox]))
     await waitUntil { writing.keeper.status == .saved }
     writing.engine.draftStates[id]?.inTrash = true
@@ -137,7 +142,11 @@ private final class Writing {
     writing.type("Hello")
     await writing.keeper.finish()
     #expect(writing.keeper.status == .tooLarge)
-    #expect(!writing.keeper.mayLoseText)
+    // It is kept, and nobody could open it again.
+    #expect(writing.keeper.loss == .wayBack)
+    writing.engine.draftStates[writing.keeper.id]?.isListed = true
+    writing.events.yield(.viewsChanged([writing.engine.inbox]))
+    await waitUntil { writing.keeper.loss == .nothing }
 
     writing.engine.saveError = nil
     writing.type("Hi")
@@ -152,14 +161,14 @@ private final class Writing {
     writing.type("Hello")
     await writing.keeper.finish()
     #expect(writing.keeper.status == .failed)
-    #expect(writing.keeper.mayLoseText)
+    #expect(writing.keeper.loss == .text)
 
     writing.engine.writeError = nil
     await waitUntil { writing.save.count == 1 }
     writing.save.end()
 
     await waitUntil { writing.keeper.status == .saved }
-    #expect(!writing.keeper.mayLoseText)
+    #expect(writing.keeper.loss == .nothing)
 }
 
 /// Whoever signs in next may be someone else.
@@ -171,9 +180,85 @@ private final class Writing {
 
     writing.events.yield(.signedOut(.deviceRevoked(lost: 1)))
     await waitUntil { writing.keeper.status == .ended }
-    #expect(writing.keeper.mayLoseText)
+    #expect(writing.keeper.loss == .text)
     await writing.keeper.finish()
 
     #expect(writing.engine.draftCalls.isEmpty)
     #expect(writing.keeper.status == .ended)
+}
+
+/// As after the server rejected its last save, or in a window opened on one that is too large.
+@MainActor
+@Test func aDraftKeptHereAloneSaysSoAndSavingTriesAgain() async throws {
+    let writing = try Writing()
+    writing.type("Hello")
+    await writing.keeper.finish()
+    let id = writing.keeper.id
+    writing.engine.draftStates[id]?.place = .here
+    writing.events.yield(.viewsChanged([writing.engine.inbox]))
+    await waitUntil { writing.keeper.status == .here }
+    #expect(writing.keeper.status.isWarning)
+
+    await writing.keeper.finish()
+    #expect(writing.keeper.status == .here)
+    await writing.keeper.saveAgain()
+
+    #expect(writing.keeper.status == .saved)
+    #expect(writing.engine.draftCalls == ["write Hello", "save", "save"])
+}
+
+@MainActor
+@Test func aDraftInTrashWhoseSaveHasntGoneIsNotSaved() async throws {
+    let writing = try Writing()
+    writing.engine.savesReachServer = false
+    writing.type("Hello")
+    await writing.keeper.finish()
+    writing.engine.draftStates[writing.keeper.id]?.inTrash = true
+    writing.events.yield(.viewsChanged([writing.engine.inbox]))
+    writing.events.yield(.status(.offline(retryAt: .now)))
+    await waitUntil { writing.keeper.status == .offline }
+
+    writing.events.yield(.signedOut(.deviceRevoked(lost: 1)))
+    await waitUntil { writing.keeper.status == .ended }
+    #expect(writing.keeper.loss == .text)
+}
+
+@MainActor
+@Test func aStoreThatCantSayLeavesTheDraftAsItWas() async throws {
+    let writing = try Writing()
+    writing.engine.savesReachServer = false
+    writing.type("Hello")
+    await writing.keeper.finish()
+    #expect(writing.keeper.status == .saving)
+    writing.engine.failDraftStates = true
+
+    writing.events.yield(.status(.offline(retryAt: .now)))
+    await waitUntil { writing.keeper.status == .offline }
+    writing.events.yield(.signedOut(.deviceRevoked(lost: 1)))
+    await waitUntil { writing.keeper.status == .ended }
+    #expect(writing.keeper.loss == .text)
+}
+
+@MainActor
+@Test func aSignInThatEndsWithTheDraftOnTheServerLosesNothing() async throws {
+    let writing = try Writing()
+    writing.type("Hello")
+    await writing.keeper.finish()
+
+    writing.events.yield(.signedOut(.deviceRevoked(lost: 0)))
+    await waitUntil { writing.keeper.status == .ended }
+
+    #expect(writing.keeper.loss == .nothing)
+}
+
+@MainActor
+@Test func signingOutWaitsForADraftThatCantBeKept() async throws {
+    let writing = try Writing()
+    writing.session.finishDrafts = { false }
+    #expect(try await !writing.session.signOut(warnedOf: nil))
+    #expect(writing.engine.signOutCalls == 0)
+    #expect(!writing.session.isSigningOut)
+
+    writing.session.finishDrafts = { true }
+    #expect(try await writing.session.signOut(warnedOf: nil))
 }

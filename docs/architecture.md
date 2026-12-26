@@ -649,25 +649,32 @@ supports macOS 26 and later.
   and plain text. Nothing sends yet.
 - **It is kept** in the engine's store within a second of a change, and saved to the server four
   seconds after the last one, on `⌘S`, and when its window closes or the app quits
-  ([ADR 0038](adr/0038-a-draft-is-kept-where-it-is-written.md)). The line at the foot says how far
-  it has got, and why it waits. VoiceOver hears that line only when there is something to do.
+  ([ADR 0038](adr/0038-a-draft-is-kept-where-it-is-written.md)). Quitting waits up to three seconds
+  for the last saves to reach the server, if it can be reached. The rest go at the next launch. The
+  line at the foot says how far the draft has got, and why it waits. VoiceOver hears that line only
+  when there is something to do.
 - **Nothing that syncs changes an open draft.** Its text is set once, as the window opens.
-- **An input method's unfinished word** is never read, so it is kept once it is done. Closing the
-  window takes it as it shows.
+- **An input method's unfinished word** is left alone. What is around it is kept, and the word once it
+  is done. Closing the window takes it as it shows.
+- **In To, Cc and Bcc** nothing is corrected or replaced as it is typed: a curly quote isn't one that a
+  header reads. Each field undoes only its own typing.
 - **Each line above the text** grows to three lines, then scrolls. A line break pasted into one
   becomes a comma, or a space in the subject. Tab and Return go on to the next, and `⇧Tab` back.
 - **The Drafts View:** a double-click, Return or File > Edit Draft (`⌘O`) opens the draft to be
   written, and a click or Space shows it in the reader, which has a button to edit it. Opening one
-  that has a window brings that forward. One with formatting, attachments or a quoted message
+  that has a window brings that forward. One that is still downloading says so in a small window, and
+  closing that gives up on it. One with formatting, attachments or a quoted message
   can't be edited yet, and says so.
 - **Commands:** a draft can be starred, labelled, marked as read and deleted. It can't be archived
   or marked as Junk. Deleting one, from its window (`⌃⌘⌫`), the list or the reader, keeps what was
   typed, closes the window and puts the draft in Trash. There it can't be edited until it is moved
   out.
-- **If the text can't be kept,** as when the disk is full, closing the window or quitting asks
-  first. If the server ends the sign-in, the window stays, so that the text can be copied, and
+- **If the text can't be kept,** as when the disk is full, closing the window, quitting or signing out
+  asks first. So does closing or quitting with a new draft that can't be saved, such as one over
+  25 MB: it shows nowhere, so it can't be opened again. Nothing can be typed while a window closes. If
+  the server ends the sign-in, the window stays, so that the text can be copied, and
   nothing in it goes to whoever signs in next.
-- **Not yet:** attachments ([POST-79](build-plan.md)), and a word when another device's version was
+- **Not yet:** attachments ([POST-79](build-plan.md)), and a word when another Device's version was
   kept as a second draft (POST-80).
 
 ### Archiving

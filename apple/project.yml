@@ -82,6 +82,7 @@ targets:
       - Mac/ComposerViewController.swift
       - Mac/ComposerWindowController.swift
       - Mac/Composers.swift
+      - Mac/OpeningDraftWindowController.swift
     dependencies:
       - package: PosthouseShared
         products: [PosthouseShared, PosthouseTestSupport]

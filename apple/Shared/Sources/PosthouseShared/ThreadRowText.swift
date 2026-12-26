@@ -3,7 +3,8 @@ import Foundation
 /// What a Thread list row says, worked out from a View's `Row`.
 public struct ThreadRowText: Equatable, Sendable {
     /// Everyone in the Thread but the Mailbox's primary address, or "me"
-    /// when no one else is left, or in Drafts, that it is to nobody yet.
+    /// when no one else is left. In Drafts that says "Draft": it may be to nobody yet, or only in
+    /// Bcc, which isn't synced.
     public var people: String
     /// The number of Messages, when there is more than one.
     public var count: String?
@@ -29,7 +30,8 @@ public struct ThreadRowText: Equatable, Sendable {
             .map { person in
                 if let name = person.name, !name.isEmpty { name } else { person.address }
             }
-        people = others.isEmpty ? (isInDrafts ? "No Recipients" : "me") : others.joined(separator: ", ")
+        let nobody = isInDrafts ? "Draft" : "me"
+        people = others.isEmpty ? nobody : others.joined(separator: ", ")
         count = row.messageCount > 1 ? String(row.messageCount) : nil
         subject = row.subject.isEmpty ? "No Subject" : row.subject
         snippet = row.snippet

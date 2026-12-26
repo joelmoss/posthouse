@@ -30,6 +30,10 @@ private func text(
     let row = aRow(people: [Person(name: "Joel Moss", address: "joel@example.com")])
 
     #expect(text(row).people == "me")
+    // In Drafts that would be odd, and so would saying it is to nobody: it may be to its writer, or
+    // to someone in Bcc.
+    let draft = ThreadRowText(row, primaryAddress: "joel@example.com", isInDrafts: true)
+    #expect(draft.people == "Draft")
 }
 
 @Test func aRowCountsItsMessagesOnlyWhenThereIsMoreThanOne() {

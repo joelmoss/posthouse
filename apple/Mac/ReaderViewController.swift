@@ -176,7 +176,8 @@ final class ReaderViewController: NSViewController {
         let newThread =
             newMailbox || thread?.id != shownThread?.id
             || thread?.fromTrash != shownThread?.fromTrash
-        let still = thread?.fromTrash == shownThread?.fromTrash ? messageInView() : nil
+        let sameSide = !newMailbox && thread?.fromTrash == shownThread?.fromTrash
+        let still = sameSide ? messageInView() : nil
         shownThread = thread
         nothingOpen.isHidden = !reader.messages.isEmpty
         scrollView.isHidden = reader.messages.isEmpty

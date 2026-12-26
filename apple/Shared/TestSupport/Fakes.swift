@@ -398,6 +398,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     private var _draftStates: [Uuid: DraftState] = [:]
     /// What `openDraft` gives, by Mailbox and Message ID.
     public var openable: [[Uuid]: Result<OpenDraft, EngineError>] = [:]
+    /// Whether nobody can say how far a draft has got.
+    public var failDraftStates = false
+    /// Runs before a draft opens, as its download does.
+    public var onOpenDraft: @Sendable () async -> Void = {}
     /// What each write, and each save, fails with.
     public var writeError: EngineError?
     public var saveError: EngineError?
@@ -414,8 +418,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             if let writeError { throw writeError }
             _draftCalls.append("write \(content.text)")
             _drafts[id] = content
-            let message = _draftStates[id]?.messageId ?? UUID()
-            _draftStates[id] = DraftState(messageId: message, onServer: false, inTrash: false)
+            let before = _draftStates[id]
+            _draftStates[id] = DraftState(
+                messageId: before?.messageId ?? UUID(), place: .here,
+                isListed: before?.isListed ?? false, inTrash: before?.inTrash ?? false)
         }
     }
 
@@ -423,16 +429,18 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         try lock.withLock {
             _draftCalls.append("save")
             if let saveError { throw saveError }
-            _draftStates[id]?.onServer = savesReachServer
+            _draftStates[id]?.place = savesReachServer ? .server : .waiting
+            _draftStates[id]?.isListed = true
         }
     }
 
     public override func openDraft(mailboxId: Uuid, messageId: Uuid) async throws -> OpenDraft {
+        await onOpenDraft()
         guard let draft = openable[[mailboxId, messageId]] else { throw EngineError.NotFound }
         let opened = try draft.get()
         lock.withLock {
             _draftStates[opened.id] = DraftState(
-                messageId: messageId, onServer: true, inTrash: false)
+                messageId: messageId, place: .server, isListed: true, inTrash: false)
         }
         return opened
     }
@@ -446,7 +454,17 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func draftState(mailboxId: Uuid, id: Uuid) throws -> DraftState? {
-        lock.withLock { _draftStates[id] }
+        try lock.withLock {
+            if failDraftStates { throw EngineError.Bug(reason: "the store is busy") }
+            return _draftStates[id]
+        }
+    }
+
+    public override func discardDraft(mailboxId: Uuid, id: Uuid) async throws {
+        lock.withLock {
+            _draftCalls.append("discard")
+            _draftStates[id] = nil
+        }
     }
 
     // MARK: Reading
@@ -467,12 +485,17 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     private var _bodyRequests: [(mailboxID: Uuid, messageID: Uuid, allowRemote: Bool)] = []
     /// `body` runs off the main actor, so two can run at once.
     private let lock = NSLock()
+    /// Runs before each body is given, once it has been read, as a slow download would.
+    public var onBody: @Sendable () async -> Void = {}
     /// The parts `part` serves, by Message ID and part number.
     public var parts: [Uuid: [String: Part]] = [:]
 
     public override func thread(mailboxId: Uuid, threadId: Uuid) throws -> [Message] {
-        mailboxId == mailbox.id
-            ? threadMessages[threadId] ?? [] : moreThreads[[mailboxId, threadId]] ?? []
+        let thread =
+            if mailboxId == mailbox.id { threadMessages[threadId] } else {
+                moreThreads[[mailboxId, threadId]]
+            }
+        return thread ?? []
     }
 
     public override func body(
@@ -480,6 +503,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     ) async throws -> Body {
         lock.withLock { _bodyRequests.append((mailboxId, messageId, allowRemote)) }
         let found = mailboxId == mailbox.id ? bodies[messageId] : moreBodies[[mailboxId, messageId]]
+        await onBody()
         guard let body = found else { throw EngineError.Offline }
         return body
     }
@@ -540,7 +564,6 @@ public final class ReadingTime: @unchecked Sendable {
     }
 }
 
-/// A Label, one that a person made unless it is given a role.
 /// A pause that lasts until the test ends it.
 public final class ManualPause: @unchecked Sendable {
     private let lock = NSLock()
@@ -577,6 +600,7 @@ public final class ManualPause: @unchecked Sendable {
     }
 }
 
+/// A Label, one that a person made unless it is given a role.
 public func aLabel(_ name: String, _ role: LabelRole? = nil) -> MailLabel {
     MailLabel(id: UUID(), version: 1, name: name, role: role)
 }
@@ -618,6 +642,7 @@ public func aSignedInSession(engines: FakeEngines = FakeEngines()) throws -> (
         ),
         keychain: keychain,
         report: { _, _ in },
+        makeAuth: { _, _ in FakeAuth() },
         open: engines.open
     )
     session.restore()

@@ -13,6 +13,8 @@ public enum DraftStatus: Equatable, Sendable {
     case offline
     /// Kept on this Mac, and the server can't take it for now.
     case waiting
+    /// Kept on this Mac, and not on its way anywhere, as when the server rejected it.
+    case here
     case saved
     /// Saved, and in Trash, as when another Mac deleted it.
     case inTrash
@@ -31,6 +33,7 @@ public enum DraftStatus: Equatable, Sendable {
         case .saving: "Saving…"
         case .offline: "Kept on this Mac until you’re back online"
         case .waiting: "Kept on this Mac. Posthouse can’t sync right now."
+        case .here: "Kept on this Mac only. Choose File > Save to try again."
         case .saved: "Saved in Drafts"
         case .inTrash: "Saved. This draft is in Trash."
         case .tooLarge: "Too large to sync. It’s kept on this Mac only."
@@ -42,7 +45,7 @@ public enum DraftStatus: Equatable, Sendable {
     /// Whether the person has something to do about it.
     public var isWarning: Bool {
         switch self {
-        case .tooLarge, .failed, .ended: true
+        case .here, .tooLarge, .failed, .ended: true
         default: false
         }
     }
@@ -77,9 +80,11 @@ public final class DraftKeeper {
     public let mailboxID: Uuid
     /// What the engine calls the draft, which stays the same whatever becomes of its Message.
     public let id: Uuid
-    /// Gives what has been typed, or nil while an input method is part-way through a word, whose
-    /// text isn't what the person means yet.
-    public var content: () -> DraftContent? = { nil }
+    /// Gives what has been typed, without any word an input method is part-way through, which isn't
+    /// what the person means yet. Such a word is another change once it is done.
+    public var content: () -> DraftContent = {
+        DraftContent(to: "", cc: "", bcc: "", subject: "", text: "")
+    }
     public private(set) var status = DraftStatus.new
     /// Called when `status` changes.
     public var onStatus: () -> Void = {}
@@ -93,6 +98,8 @@ public final class DraftKeeper {
     private var isChanged = false
     /// Kept here since it was last saved.
     private var isUnsaved = false
+    /// What the engine last said of it. Kept when the engine can't say.
+    private var kept: DraftState?
     private var isTooLarge = false
     private var hasFailed = false
     private var hasEnded = false
@@ -113,8 +120,21 @@ public final class DraftKeeper {
         observe()
     }
 
-    /// Whether closing it now may lose something typed.
-    public var mayLoseText: Bool { hasFailed || hasEnded && !wasSafe }
+    /// What closing the window now would lose.
+    public enum Loss: Equatable, Sendable {
+        case nothing
+        /// Something typed isn't kept, or may not be since the sign-in ended.
+        case text
+        /// All of it is kept here, but it shows nowhere, so it couldn't be opened again.
+        case wayBack
+    }
+
+    public var loss: Loss {
+        if hasEnded { return wasSafe ? .nothing : .text }
+        if isChanged || hasFailed { return .text }
+        if let kept, kept.place == .here, !kept.isListed { return .wayBack }
+        return .nothing
+    }
 
     /// The person has typed something.
     public func changed() {
@@ -142,12 +162,28 @@ public final class DraftKeeper {
         }
     }
 
-    /// Keeps and saves all of it now, and returns once that is done.
+    /// Keeps and saves all of it now, what is typed meanwhile included, and returns once that is
+    /// done or can't be.
     public func finish() async {
-        keeping?.cancel()
-        keeping = nil
-        saving?.cancel()
-        await enqueue { await $0.save() }.value
+        repeat {
+            keeping?.cancel()
+            keeping = nil
+            saving?.cancel()
+            await enqueue { await $0.save() }.value
+        } while isChanged && !hasFailed && !hasEnded
+    }
+
+    /// The person asks for it to be saved, even if the last try got nowhere.
+    public func saveAgain() async {
+        if kept?.place == .here { isUnsaved = true }
+        await finish()
+    }
+
+    /// Forgets what is kept here, once the person has agreed to lose the way back to it.
+    public func discard() async {
+        await enqueue { keeper in
+            try? await keeper.engine?.discardDraft(mailboxId: keeper.mailboxID, id: keeper.id)
+        }.value
     }
 
     private func enqueue(
@@ -165,11 +201,7 @@ public final class DraftKeeper {
     private func keep() async {
         guard isChanged, !hasEnded else { return }
         guard let engine else { return end() }
-        guard let content = content() else {
-            // Once the word is done, or at the next change.
-            if keeping == nil { keepLater() }
-            return
-        }
+        let content = content()
         isChanged = false
         do {
             try await engine.writeDraft(mailboxId: mailboxID, id: id, content: content)
@@ -185,11 +217,7 @@ public final class DraftKeeper {
 
     private func save() async {
         await keep()
-        guard !hasEnded, !isChanged, isUnsaved, let engine else {
-            // A word still being composed, or a disk that is full: soon again.
-            if isChanged, !hasEnded { saveLater() }
-            return
-        }
+        guard !hasEnded, !isChanged, isUnsaved, let engine else { return }
         isUnsaved = false
         do {
             try await engine.saveDraft(mailboxId: mailboxID, id: id)
@@ -215,7 +243,8 @@ public final class DraftKeeper {
     private func end() {
         guard !hasEnded else { return }
         hasEnded = true
-        wasSafe = !isChanged && [.new, .saved, .inTrash].contains(status)
+        let isOnServer = kept.map { $0.place == .server } ?? true
+        wasSafe = !isChanged && !isUnsaved && !hasFailed && isOnServer
         keeping?.cancel()
         saving?.cancel()
     }
@@ -236,6 +265,13 @@ public final class DraftKeeper {
     }
 
     private func refresh() {
+        do {
+            if let engine, !hasEnded {
+                kept = try engine.draftState(mailboxId: mailboxID, id: id)
+            }
+        } catch {
+            // It is as it last was, for all anyone knows.
+        }
         let now = statusNow
         guard now != status else { return }
         status = now
@@ -246,11 +282,13 @@ public final class DraftKeeper {
         if hasEnded { return .ended }
         if hasFailed { return .failed }
         if isTooLarge { return .tooLarge }
-        let kept = (try? engine?.draftState(mailboxId: mailboxID, id: id)) ?? nil
         guard let kept else { return isChanged ? .edited : .new }
         if isChanged || isUnsaved { return .edited }
-        if kept.inTrash { return .inTrash }
-        if kept.onServer { return .saved }
+        switch kept.place {
+        case .server: return kept.inTrash ? .inTrash : .saved
+        case .here: return .here
+        case .waiting: break
+        }
         return switch session?.status {
         case .offline: .offline
         case .failing, .upgradeRequired: .waiting
