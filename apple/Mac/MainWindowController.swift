@@ -90,10 +90,13 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             pane.onArchive = { [weak self] in self?.archiveThread(nil) }
             pane.onDelete = { [weak self] in self?.move(.delete) }
         }
-        readerController.canMove = { [weak self] in self?.canMove($0, message: $1) ?? false }
+        readerController.movable = { [weak self] in self?.movableMessages ?? [] }
         readerController.onMove = { [weak self] in self?.move($0, message: $1) }
-        listController.onChange = { [weak self] in self?.showMarks() }
-        readerController.onChange = { [weak self] in self?.showMarks() }
+        readerController.onEmptied = { [weak self] in
+            self?.window?.makeFirstResponder(self?.listController.tableView)
+        }
+        listController.onChange = { [weak self] in self?.showToolbar() }
+        readerController.onChange = { [weak self] in self?.showToolbar() }
         session.actions.onFailure = { [weak self] in
             self?.sayChangeFailed()
             self?.showMarks()
@@ -174,10 +177,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             NSSound.beep()
             return
         }
-        self.move(move, target)
-    }
-
-    private func move(_ move: MailMove, _ target: Target) {
         session.actions.move(
             move, mailboxID: target.mailboxID, threadID: target.threadID,
             undo: window?.undoManager)
@@ -185,24 +184,20 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         showMarks()
     }
 
-    /// Moves one of the reader's Messages. When it is all that is left of what the Thread is shown
-    /// for, that moves the Thread.
+    /// Moves one of the reader's Messages, and nothing else. When that leaves nothing of what the
+    /// Thread is shown for, it goes on to the next as moving the Thread does.
     private func move(_ move: MailMove, message messageID: Uuid) {
         guard !keyIsHeld else { return }
         guard canMove(move, message: messageID), let target = readerTarget else {
             NSSound.beep()
             return
         }
-        let others = readerController.reader.mainMessages.map(\.id).filter {
-            $0 != messageID && !session.actions.isUnderWay(move, of: $0)
-        }
-        if target.inTrash == move.isForTrash, others.isEmpty {
-            self.move(move, target)
-            return
-        }
         session.actions.move(
             move, mailboxID: target.mailboxID, threadID: target.threadID, messageID: messageID,
             undo: window?.undoManager)
+        if target.inTrash == move.isForTrash, !canMove(move, target) {
+            moveOn(from: target, after: move)
+        }
         showMarks()
     }
 
@@ -244,15 +239,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             move, mailboxID: target.mailboxID, threadID: target.threadID)
     }
 
-    /// Whether the reader's Message, which is where the move takes it from, can be moved.
+    /// Whether the reader's Message can be moved so.
     private func canMove(_ move: MailMove, message messageID: Uuid) -> Bool {
-        let reader = readerController.reader
-        guard session.takesChanges, let shown = reader.shown,
-            let message = reader.messages.first(where: { $0.id == messageID }),
-            reader.isInTrash(message) == move.isForTrash
-        else { return false }
+        guard session.takesChanges, let shown = readerController.reader.shown else { return false }
         return session.actions.canMove(
             move, mailboxID: shown.mailboxID, threadID: shown.threadID, messageID: messageID)
+    }
+
+    /// Those of the reader's Messages that can go to the other side of Trash.
+    private var movableMessages: Set<Uuid> {
+        let reader = readerController.reader
+        guard session.takesChanges, let shown = reader.shown else { return [] }
+        return session.actions.movable(
+            reader.messages, mailboxID: shown.mailboxID, threadID: shown.threadID)
     }
 
     /// Sets or clears the Flag, or switches it when `set` is nil.
@@ -339,11 +338,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         item.tag = set ? Self.setTag : Self.clearTag
     }
 
-    /// The toolbar and the reader's buttons follow the Thread as it changes, not only once the person
-    /// does something.
+    /// The toolbar and the reader's buttons follow the Thread as it changes, not only once the
+    /// person does something.
     private func showMarks() {
-        window?.toolbar?.validateVisibleItems()
+        showToolbar()
         readerController.showMoves()
+    }
+
+    private func showToolbar() {
+        window?.toolbar?.validateVisibleItems()
     }
 
     /// The commands go while signing out, and come back if that fails.

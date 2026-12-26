@@ -107,6 +107,14 @@ private func aRow() -> Row {
 
 // MARK: - Marking mail
 
+/// What a window that expects no change to fail does with the alert that says one did. A test that
+/// fails one gives the window another.
+@MainActor
+private func unexpectedFailure(_: NSAlert, _: NSWindow, closed: @escaping () -> Void) {
+    Issue.record("a change failed")
+    closed()
+}
+
 /// A window whose list has two Threads of one unread Message each, the first selected.
 @MainActor
 private func aWindowWithMail() throws -> (
@@ -116,8 +124,8 @@ private func aWindowWithMail() throws -> (
     let messages = [aMessage(), aMessage()]
     for message in messages { engine.threadMessages[message.threadId] = [message] }
     showRows(of: messages, in: engine)
-    session.actions.onFailure = { Issue.record("a change failed") }
     let controller = MainWindowController(session: session)
+    controller.present = unexpectedFailure
     controller.listController.tableView.selectRowIndexes([0], byExtendingSelection: false)
     controller.window?.makeFirstResponder(controller.listController.tableView)
     return (controller, session, engine, messages, events)
@@ -288,6 +296,7 @@ private final class ArchivingWindow {
         for message in messages { engine.threadMessages[message.threadId] = [message] }
         showRows(of: messages, in: engine)
         controller = MainWindowController(session: session)
+        controller.present = unexpectedFailure
         controller.window?.makeFirstResponder(controller.listController.tableView)
     }
 
@@ -572,8 +581,8 @@ private final class DeletingWindow {
         for thread in threads {
             engine.threadMessages[thread] = messages.filter { $0.threadId == thread }
         }
-        session.actions.onFailure = { Issue.record("a change failed") }
         controller = MainWindowController(session: session)
+        controller.present = unexpectedFailure
         window.setContentSize(NSSize(width: 1100, height: 600))
         workOutRows()
         controller.listController.list.reload()
@@ -649,8 +658,9 @@ private final class DeletingWindow {
 /// As typed on an American keyboard, a British one and a German one.
 @MainActor
 @Test func theDeleteKeyWorksHoweverAKeyboardTypesIt() throws {
-    let deletes = [("#", [.shift]), ("3", [.option]), ("#", [])] as [(String, NSEvent.ModifierFlags)]
-    let others = [("3", []), ("#", [.command]), ("3", [.shift])] as [(String, NSEvent.ModifierFlags)]
+    typealias Press = (String, NSEvent.ModifierFlags)
+    let deletes: [Press] = [("#", [.shift]), ("3", [.option]), ("#", [])]
+    let others: [Press] = [("3", []), ("#", [.command]), ("3", [.shift])]
     for pane in [ThreadTableView(), ReaderDocumentView()] as [any ChangesMail] {
         var deleted = 0
         pane.onDelete = { deleted += 1 }
@@ -712,15 +722,20 @@ private final class DeletingWindow {
     window.select(1)
     window.controller.listController.openSelected()
     window.window.makeFirstResponder(window.pane.documentView)
-    let press = try key("#", code: 42, isARepeat: true)
+    let press = try key("#", code: 42)
     window.controller.currentEvent = { press }
-
     window.pane.documentView.keyDown(with: press)
+
+    // The key, then the menu's two, each still held as the next Thread shows.
+    let held = try key("#", code: 42, isARepeat: true)
+    window.controller.currentEvent = { held }
+    window.pane.documentView.keyDown(with: held)
     window.controller.trashThread(window.menuItem)
     window.controller.trashMessage(window.messageItem)
 
+    #expect(window.pane.reader.shown?.threadID == window.threads[2])
     await window.session.actions.finish()
-    #expect(window.trashed == [])
+    #expect(window.trashed == [3])
 }
 
 /// The reader showed it from the Inbox, which is no longer on show.
@@ -869,6 +884,168 @@ private final class DeletingWindow {
     #expect(window.list.selectedThreadID == window.threads[1])
     try await window.settle()
     #expect(window.trashed == [0, 1, 2])
+}
+
+/// The Message deleted is all the reader shows, and the reply is in the store before that is made.
+@MainActor
+@Test func deletingTheLastMessageShownLeavesAReplyNobodyHasSeen() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(1)
+    window.controller.listController.openSelected()
+
+    try window.messageView(3).moveButton.performClick(nil)
+    #expect(window.pane.reader.shown?.threadID == window.threads[2])
+    let reply = aMessage(threadID: window.threads[1], labels: [window.engine.inboxLabel.id])
+    window.engine.threadMessages[window.threads[1]]!.append(reply)
+    try await window.settle()
+
+    #expect(window.trashed == [3])
+    #expect(window.engine.threadMessages[window.threads[1]]!.last == reply)
+    #expect(window.list.row(at: 1)?.threadId == window.threads[1])
+}
+
+/// The Thread has mail outside Trash still, so nothing moves on.
+@MainActor
+@Test func aMessageOnItsWayOutOfTrashStaysOutWhenTheOtherIsDeleted() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    window.pane.reader.toggle(window.messages[0].id)
+    window.pane.reader.toggle(window.messages[1].id)
+    for index in 0..<2 { try window.messageView(index).moveButton.performClick(nil) }
+    try await window.settle()
+    window.pane.reader.toggleOthers()
+    #expect(window.trashed == [0, 1])
+
+    try window.messageView(0).moveButton.performClick(nil)
+    try window.messageView(2).moveButton.performClick(nil)
+
+    #expect(window.pane.reader.shown?.threadID == window.threads[0])
+    #expect(window.list.selectedThreadID == window.threads[0])
+    try await window.settle()
+    #expect(window.trashed == [1, 2])
+}
+
+/// As when another Device deletes more of the Thread meanwhile.
+@MainActor
+@Test func movingTheLastMessageOutOfTrashLeavesWhatHasJoinedItThere() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    let thread = window.threads[0]
+    window.engine.threadMessages[thread]![0].labels.append(window.trash.id)
+    window.workOutRows()
+    window.list.show(window.trashView)
+    window.select(0)
+    window.controller.listController.openSelected()
+    #expect(window.pane.reader.inTrash)
+
+    try window.messageView(0).moveButton.performClick(nil)
+    #expect(window.pane.reader.shown == nil)
+    window.engine.threadMessages[thread]![1].labels.append(window.trash.id)
+    try await window.settle()
+
+    #expect(window.trashed == [1])
+}
+
+@MainActor
+@Test func theReadersButtonsAreWorkedOutOnceAndNotForTheSelection() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    var worked = 0
+    window.pane.movable = { [movable = window.pane.movable] in
+        worked += 1
+        return movable()
+    }
+    func reads(opening row: Int) -> Int {
+        let before = window.engine.labelReads
+        window.select(row)
+        window.controller.listController.openSelected()
+        return window.engine.labelReads - before
+    }
+    window.select(2)
+    #expect(worked == 0)
+
+    // One Thread has a Message, and the other three.
+    let one = reads(opening: 1)
+    #expect(worked == 1)
+    #expect(reads(opening: 0) == one)
+    #expect(worked == 2)
+
+    window.select(1)
+    window.select(2)
+    #expect(worked == 2)
+}
+
+@MainActor
+@Test func theKeyboardGoesToTheReaderWhenTheButtonThatHadItGoesOff() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    let button = try window.messageView(2).moveButton
+    #expect(window.window.makeFirstResponder(button))
+
+    button.performClick(nil)
+
+    #expect(window.window.firstResponder === window.pane.documentView)
+    try await window.settle()
+    #expect(window.window.firstResponder === window.pane.documentView)
+}
+
+/// As when it is deleted for good elsewhere.
+@MainActor
+@Test func theListTakesTheKeyboardFromAThreadThatVanishes() async throws {
+    for inHeader in [true, false] {
+        let window = try DeletingWindow()
+        defer { window.controller.close() }
+        window.select(0)
+        window.controller.listController.openSelected()
+        let holder = try inHeader ? window.messageView(1).header : window.pane.documentView
+        #expect(window.window.makeFirstResponder(holder))
+
+        window.engine.threadMessages[window.threads[0]] = []
+        window.workOutRows()
+        window.events.yield(.viewsChanged([window.engine.inbox]))
+        try await until { window.pane.reader.messages.isEmpty }
+
+        #expect(window.window.firstResponder === window.table)
+    }
+}
+
+@MainActor
+@Test func aThreadOpenedFromTheOtherSideOfTrashOpensAtItsTop() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    let (thread, trash) = (window.threads[0], window.trash.id)
+    window.engine.threadMessages[thread] = (0..<60).map { n in
+        aMessage(
+            threadID: thread, receivedAt: .now - Double(60 - n) * 60,
+            labels: n % 2 == 0 ? [trash] : [window.engine.inboxLabel.id])
+    }
+    let (reader, clip) = (window.pane.reader, window.pane.scrollView.contentView)
+    let mailbox = window.engine.mailbox.id
+    reader.open(mailboxID: mailbox, threadID: thread)
+    window.window.layoutIfNeeded()
+    let top = clip.bounds.minY
+    func scrollDown() {
+        clip.scroll(to: NSPoint(x: 0, y: 300))
+        window.pane.scrollView.reflectScrolledClipView(clip)
+    }
+    scrollDown()
+
+    reader.open(mailboxID: mailbox, threadID: thread, fromTrash: true)
+    window.window.layoutIfNeeded()
+    #expect(clip.bounds.minY == top)
+
+    // All of it comes out of Trash while it is read, which isn't another opening.
+    scrollDown()
+    for index in 0..<60 { window.engine.threadMessages[thread]![index].labels = [] }
+    window.events.yield(.viewsChanged([]))
+    try await until { !reader.inTrash }
+    window.window.layoutIfNeeded()
+    #expect(clip.bounds.minY == 300)
 }
 
 @MainActor

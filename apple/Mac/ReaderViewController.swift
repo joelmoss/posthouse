@@ -16,8 +16,9 @@ final class ReaderViewController: NSViewController {
     private(set) var messageViews: [MessageView] = []
     /// Opens a web link clicked in a body.
     private let openURL: @MainActor (URL) -> Void
-    /// The Thread the views show, so another opens at its top.
-    private var shownThread: Uuid?
+    /// The Thread the views show, and the side of Trash it was opened from, so another opens at its
+    /// top.
+    private var shownThread: (id: Uuid, fromTrash: Bool)?
     private var noting: Task<Void, Never>?
     /// Called when the Thread shown, or its Messages, may have changed.
     var onChange: () -> Void = {}
@@ -27,10 +28,13 @@ final class ReaderViewController: NSViewController {
     var headerText: (Message, _ primaryAddress: String?) -> MessageHeaderText = {
         MessageHeaderText($0, primaryAddress: $1)
     }
-    /// Whether one of the Messages can be moved so.
-    var canMove: (MailMove, Uuid) -> Bool = { _, _ in false }
+    /// Which of the Messages can be moved to the other side of Trash.
+    var movable: () -> Set<Uuid> = { [] }
     /// Moves one of the Messages.
     var onMove: (MailMove, Uuid) -> Void = { _, _ in }
+    /// Called when the Thread's last Message goes while the reader has the keyboard, which it can't
+    /// keep.
+    var onEmptied: () -> Void = {}
     /// Whether the person can see any of the window. Tests, whose windows never show, say so.
     var windowIsVisible: (NSWindow?) -> Bool = {
         $0?.occlusionState.contains(.visible) ?? false
@@ -160,11 +164,12 @@ final class ReaderViewController: NSViewController {
     /// isn't loaded again when new mail joins the Thread, and the keyboard stays in the header or
     /// body that has it. If that goes, the reader keeps it.
     private func reload() {
+        let readerHadKeyboard = responder(isIn: view)
         let hadKeyboard = responder(isIn: stack)
         let lineHadKeyboard = responder(isIn: othersLine)
-        let threadID = reader.shown?.threadID
-        let newThread = threadID != shownThread
-        shownThread = threadID
+        let thread = reader.shown.map { (id: $0.threadID, fromTrash: reader.openedFromTrash) }
+        let newThread = thread?.id != shownThread?.id || thread?.fromTrash != shownThread?.fromTrash
+        shownThread = thread
         nothingOpen.isHidden = !reader.messages.isEmpty
         scrollView.isHidden = reader.messages.isEmpty
         subject.stringValue = reader.subject ?? ""
@@ -179,7 +184,6 @@ final class ReaderViewController: NSViewController {
                     makeWebView: { [weak self] in
                         self?.makeWebView(for: message.id)
                     })
-            view.canMove = { [weak self] in self?.canMove($0, message.id) ?? false }
             view.onMove = { [weak self] in self?.onMove($0, message.id) }
             view.headerText = { [headerText, address = reader.primaryAddress] in
                 headerText($0, address)
@@ -198,7 +202,9 @@ final class ReaderViewController: NSViewController {
         }
         linkKeyViews()
         // AppKit gives the keyboard of a view that hides to another of its own choice.
-        if hadKeyboard, !responder(isIn: stack) || lineHadKeyboard && othersLine.isHidden {
+        if readerHadKeyboard, reader.messages.isEmpty {
+            onEmptied()
+        } else if hadKeyboard, !responder(isIn: stack) || lineHadKeyboard && othersLine.isHidden {
             view.window?.makeFirstResponder(documentView)
         }
         if newThread {
@@ -207,6 +213,7 @@ final class ReaderViewController: NSViewController {
             scrollView.reflectScrolledClipView(clip)
         }
         noteOnScreen()
+        showMoves()
         onChange()
     }
 
@@ -214,8 +221,8 @@ final class ReaderViewController: NSViewController {
         (self.view.window?.firstResponder as? NSView)?.isDescendant(of: view) ?? false
     }
 
-    /// The Message with the keyboard, in its header or its body. When the reader has the keyboard and
-    /// shows only one Message, it is that.
+    /// The Message with the keyboard, in its header or its body. When the reader has the keyboard
+    /// and shows only one Message, it is that.
     var messageWithKeyboard: Message? {
         guard responder(isIn: view) else { return nil }
         let id = messageViews.first(where: responder(isIn:))?.messageID
@@ -223,9 +230,17 @@ final class ReaderViewController: NSViewController {
         return reader.messages.first { $0.id == id } ?? only
     }
 
-    /// Shows on each Message's button what can be done to it now.
+    /// Turns each Message's button on or off. One that had the keyboard gives it to the reader as
+    /// it goes off.
     func showMoves() {
-        for view in messageViews { view.showMove() }
+        let movable = movable()
+        for view in messageViews {
+            let hadKeyboard = responder(isIn: view.moveButton)
+            view.moveButton.isEnabled = movable.contains(view.messageID)
+            if hadKeyboard, !view.moveButton.isEnabled {
+                view.window?.makeFirstResponder(documentView)
+            }
+        }
     }
 
     /// The subject, above the first Message.
@@ -366,7 +381,6 @@ final class MessageView: NSView {
     let remoteBar = RemoteImagesBar()
     /// Moves the Message to Trash, or out of it, while it is open.
     let moveButton = NSButton()
-    var canMove: (MailMove) -> Bool = { _ in false }
     var onMove: (MailMove) -> Void = { _ in }
     /// What the button offers, and does even if the Message has moved since.
     private var move: MailMove?
@@ -458,9 +472,8 @@ final class MessageView: NSView {
         if let move { onMove(move) }
     }
 
-    /// Shows what the button does, and whether it can.
-    func showMove() {
-        guard let reader else { return }
+    /// Shows what the button does.
+    private func showMove(_ reader: Reader) {
         moveButton.isHidden = !reader.isOpen(messageID)
         let move = MailMove.trash(of: reader.isInTrash(message))
         if self.move != move {
@@ -471,7 +484,6 @@ final class MessageView: NSView {
             moveButton.toolTip = title
             moveButton.setAccessibilityLabel(title)
         }
-        moveButton.isEnabled = canMove(move)
     }
 
     /// Shows the Message as the reader has it now.
@@ -482,8 +494,9 @@ final class MessageView: NSView {
         }
         let open = reader.isOpen(messageID)
         header.show(
-            headerText(message), snippet: message.snippet, inTrash: reader.isInTrash(message), open: open, canClose: reader.messages.count > 1)
-        showMove()
+            headerText(message), snippet: message.snippet, inTrash: reader.isInTrash(message),
+            open: open, canClose: reader.messages.count > 1)
+        showMove(reader)
         remoteBar.isHidden = !open || !reader.hidesRemoteContent(of: messageID)
 
         guard open else {
@@ -549,13 +562,64 @@ final class MessageView: NSView {
     }
 }
 
+/// Something in the reader that a click, Return or Space presses, and that Tab reaches while it can
+/// be. To VoiceOver it is one button.
+@MainActor
+class PressableView: NSView {
+    var onClick: () -> Void = {}
+    var canPress: Bool { true }
+    /// Where the focus ring goes.
+    var focusRing: NSRect { bounds.insetBy(dx: 12, dy: 4) }
+
+    init() {
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        focusRingType = .default
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard canPress, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        onClick()
+    }
+
+    // Takes the click, so a drag starting here doesn't select text.
+    override func mouseDown(with event: NSEvent) {}
+
+    override var acceptsFirstResponder: Bool { canPress }
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
+        switch (event.charactersIgnoringModifiers, modifiers.isEmpty) {
+        case ("\r", true), ("\u{3}", true), (" ", true): onClick()
+        default: super.keyDown(with: event)
+        }
+    }
+
+    override var focusRingMaskBounds: NSRect { focusRing }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: focusRing, xRadius: 6, yRadius: 6).fill()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard canPress else { return false }
+        onClick()
+        return true
+    }
+}
+
 /// A Message's header. Open, it names the sender, who it went to and when;
 /// closed, it is one line: the sender, the snippet and the date. A click
 /// opens or closes the Message.
 @MainActor
-final class MessageHeaderView: NSView {
-    var onClick: () -> Void = {}
-
+final class MessageHeaderView: PressableView {
     private let sender = NSTextField(labelWithString: "")
     private let address = NSTextField(labelWithString: "")
     private let date = NSTextField(labelWithString: "")
@@ -564,7 +628,9 @@ final class MessageHeaderView: NSView {
     private let dot = UnreadDot()
     private let star = StarMark()
     private let trash = TrashMark()
+    /// Whether the Message can be opened or closed.
     private var canToggle = false
+    override var canPress: Bool { canToggle }
     /// How far the middle of an open Message's button is from the trailing edge.
     static let buttonInset: CGFloat = 26
     /// The middle of the first line.
@@ -572,8 +638,8 @@ final class MessageHeaderView: NSView {
     private var openConstraints: [NSLayoutConstraint] = []
     private var closedConstraints: [NSLayoutConstraint] = []
 
-    init() {
-        super.init(frame: .zero)
+    override init() {
+        super.init()
         sender.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         for label in [address, date, recipients, snippet] {
             label.font = .systemFont(ofSize: NSFont.smallSystemFontSize + 1)
@@ -632,9 +698,6 @@ final class MessageHeaderView: NSView {
                 lessThanOrEqualTo: marks.leadingAnchor, constant: -6),
             sender.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
         ]
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        focusRingType = .default
     }
 
     @available(*, unavailable)
@@ -662,7 +725,10 @@ final class MessageHeaderView: NSView {
         NSLayoutConstraint.deactivate(open ? closedConstraints : openConstraints)
         NSLayoutConstraint.activate(open ? openConstraints : closedConstraints)
         canToggle = !open || canClose
-        let marks = [text.unread ? "Unread" : nil, text.starred ? "Starred" : nil, inTrash ? "In Trash" : nil]
+        let marks = [
+            text.unread ? "Unread" : nil, text.starred ? "Starred" : nil,
+            inTrash ? "In Trash" : nil,
+        ]
         let about: [String?]
         if open {
             about = [text.sender, text.to.map { "to \($0)" }, text.date]
@@ -671,43 +737,6 @@ final class MessageHeaderView: NSView {
         }
         setAccessibilityLabel((marks + about).compactMap(\.self).joined(separator: ", "))
         setAccessibilityHelp(canToggle ? (open ? "Closes the message" : "Opens the message") : nil)
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        guard canToggle, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-        onClick()
-    }
-
-    // Takes the click, so a drag starting here doesn't select text.
-    override func mouseDown(with event: NSEvent) {}
-
-    // MARK: - Keyboard
-
-    /// A header that can open or close its Message takes the keyboard, so
-    /// Tab reaches it and Return or Space opens or closes it.
-    override var acceptsFirstResponder: Bool { canToggle }
-
-    override func keyDown(with event: NSEvent) {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            .subtracting([.capsLock, .numericPad, .function])
-        switch (event.charactersIgnoringModifiers, modifiers.isEmpty) {
-        case ("\r", true), ("\u{3}", true), (" ", true): onClick()
-        default: super.keyDown(with: event)
-        }
-    }
-
-    override var focusRingMaskBounds: NSRect {
-        bounds.insetBy(dx: 12, dy: 4)
-    }
-
-    override func drawFocusRingMask() {
-        NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 6, yRadius: 6).fill()
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        guard canToggle else { return false }
-        onClick()
-        return true
     }
 }
 
@@ -730,16 +759,15 @@ final class TrashMark: NSImageView {
     }
 }
 
-/// One line that stands for the Thread's Messages on the other side of Trash, such as "3 messages in
-/// Trash". A click, Return or Space shows them among the rest, or hides them again.
+/// One line that stands for the Thread's Messages on the other side of Trash, such as "3 messages
+/// in Trash". A click, Return or Space shows them among the rest, or hides them again.
 @MainActor
-final class OthersLine: NSView {
-    var onClick: () -> Void = {}
+final class OthersLine: PressableView {
     private let label = NSTextField(labelWithString: "")
     private let chevron = NSImageView()
 
-    init() {
-        super.init(frame: .zero)
+    override init() {
+        super.init()
         label.font = .systemFont(ofSize: NSFont.smallSystemFontSize + 1)
         label.textColor = .secondaryLabelColor
         label.lineBreakMode = .byTruncatingTail
@@ -761,9 +789,6 @@ final class OthersLine: NSView {
             label.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
         ])
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        focusRingType = .default
     }
 
     @available(*, unavailable)
@@ -783,38 +808,12 @@ final class OthersLine: NSView {
         setAccessibilityHelp(open ? "Hides them" : "Shows them")
     }
 
-    override func mouseUp(with event: NSEvent) {
-        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-        onClick()
-    }
+    override var canPress: Bool { !isHidden }
 
-    // Takes the click, so a drag starting here doesn't select text.
-    override func mouseDown(with event: NSEvent) {}
-
-    override var acceptsFirstResponder: Bool { !isHidden }
-
-    override func keyDown(with event: NSEvent) {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            .subtracting([.capsLock, .numericPad, .function])
-        switch (event.charactersIgnoringModifiers, modifiers.isEmpty) {
-        case ("\r", true), ("\u{3}", true), (" ", true): onClick()
-        default: super.keyDown(with: event)
-        }
-    }
-
-    override var focusRingMaskBounds: NSRect {
+    override var focusRing: NSRect {
         NSRect(
             x: 4, y: label.frame.minY - 3, width: label.frame.maxX + 4,
             height: label.frame.height + 6)
-    }
-
-    override func drawFocusRingMask() {
-        NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 6, yRadius: 6).fill()
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        onClick()
-        return true
     }
 }
 

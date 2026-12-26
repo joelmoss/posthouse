@@ -78,6 +78,45 @@ public enum MailMove: Sendable {
         case .takeOutOfTrash: role == .trash
         }
     }
+
+    /// What it does to those of the Messages it would alter. Nothing, if the Mailbox lacks a Label
+    /// it needs. Archiving takes Inbox off those that carry it, and leaves what is in Trash alone.
+    /// A Message with no Label but Trash goes to the Inbox as it comes out, or it would be in no
+    /// View.
+    fileprivate func changes(to messages: [Message], labels: SystemLabels) -> [LabelChange] {
+        func change(
+            _ which: (Message) -> Bool, add: [Uuid] = [], remove: [Uuid] = []
+        ) -> LabelChange {
+            LabelChange(messageIds: messages.filter(which).map(\.id), add: add, remove: remove)
+        }
+        let trash = labels.trash
+        let changes: [LabelChange]
+        switch self {
+        case .archive:
+            guard let inbox = labels.inbox, let archive = labels.archive else { return [] }
+            changes = [
+                change(
+                    { !$0.isIn(trash) && $0.labels.contains(inbox) }, add: [archive],
+                    remove: [inbox])
+            ]
+        case .delete:
+            guard let trash else { return [] }
+            changes = [change({ !$0.isIn(trash) }, add: [trash])]
+        case .takeOutOfTrash:
+            guard let trash else { return [] }
+            let inbox = [labels.inbox].compactMap(\.self)
+            changes = [
+                change({ $0.isIn(trash) && $0.labels != [trash] }, remove: [trash]),
+                change({ $0.labels == [trash] }, add: inbox, remove: [trash]),
+            ]
+        }
+        return changes.filter { !$0.messageIds.isEmpty }
+    }
+}
+
+/// The IDs of the System labels that moves name, for those the Mailbox has.
+private struct SystemLabels {
+    var inbox, archive, trash: Uuid?
 }
 
 enum VoiceOver {
@@ -101,13 +140,15 @@ public final class MailActions {
     private weak var session: Session?
     /// The last change asked for, and whether it was kept. The next waits for it.
     private var last: Task<Bool, Never>?
-    /// The moves asked for and not yet made, nor failed. The store still has the mail where it was.
-    private var underWay: Set<Moving> = []
+    /// The moves asked for and not yet made, nor failed, undoing one included, in order. The store
+    /// may still have the mail where it was.
+    private var pending: [Pending] = []
 
-    private struct Moving: Hashable {
-        /// The Thread, or the one Message.
-        var id: Uuid
-        var move: MailMove
+    private struct Pending {
+        let id = UUID()
+        var threadID: Uuid
+        /// What it does to the Thread's Messages, once those before it have been made.
+        var changes: ([Message], SystemLabels) -> [LabelChange]
     }
 
     init(session: Session) {
@@ -136,61 +177,97 @@ public final class MailActions {
         }
     }
 
-    /// Whether the Thread, or one of its Messages, can be moved so. Its Mailbox must have the Label
-    /// it goes to: one on a server from before there was an Archive has none. Only a Thread in the
-    /// Inbox can be archived. Whether the mail is in Trash is for the caller to know.
+    /// Whether there is anything to move so in the Thread, or in the one Message, once what has
+    /// been asked for is done. Its Mailbox must have the Label it goes to: one on a server from
+    /// before there was an Archive has none. Only a Thread in the Inbox can be archived.
     public func canMove(
         _ move: MailMove, mailboxID: Uuid, threadID: Uuid, messageID: Uuid? = nil
     ) -> Bool {
-        guard let engine = session?.engine, !isUnderWay(move, of: threadID),
-            messageID.map({ !isUnderWay(move, of: $0) }) ?? true
-        else { return false }
-        guard move == .archive else {
-            return (try? engine.label(.trash, of: mailboxID)) != nil
-        }
-        guard !isUnderWay(.delete, of: threadID),
-            let inbox = try? engine.label(.inbox, of: mailboxID),
-            (try? engine.label(.archive, of: mailboxID)) != nil,
-            let labels = try? engine.threadLabels(mailboxId: mailboxID, threadId: threadID)
-        else { return false }
-        return labels.contains(inbox)
-    }
-
-    /// Whether this move of the Thread, or of the one Message, has been asked for and not yet made.
-    public func isUnderWay(_ move: MailMove, of id: Uuid) -> Bool {
-        underWay.contains(Moving(id: id, move: move))
-    }
-
-    /// Whether the Thread is out of the View, or about to be, though a list may show it there until
-    /// it reloads. One that can't be read counts as staying.
-    public func isLeaving(_ view: MailView, threadID: Uuid) -> Bool {
         guard let engine = session?.engine,
-            let label = try? engine.labels(mailboxId: view.mailboxId)
-                .first(where: { $0.id == view.labelId })
+            let labels = try? engine.systemLabels(of: mailboxID)
         else { return false }
-        if underWay.contains(where: { $0.id == threadID && $0.move.leaves(label.role) }) {
-            return true
+        if messageID == nil, !isPending(threadID) {
+            // Whether it has mail in Trash, or not there, is for the caller to know.
+            guard move == .archive else { return labels.trash != nil }
+            guard let inbox = labels.inbox, labels.archive != nil else { return false }
+            let carried = try? engine.threadLabels(mailboxId: mailboxID, threadId: threadID)
+            return carried?.contains(inbox) ?? false
         }
-        guard let labels = try? engine.threadLabels(mailboxId: view.mailboxId, threadId: threadID)
-        else { return false }
-        return !labels.contains(view.labelId)
+        guard let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID) else {
+            return false
+        }
+        let messages = afterPending(thread, of: threadID, labels: labels)
+            .filter { messageID == nil || $0.id == messageID }
+        return !move.changes(to: messages, labels: labels).isEmpty
     }
 
-    /// Moves a Thread, or one of its Messages. Undoing it puts back the Labels that each Message had.
+    /// Which of these Messages of the Thread, as the reader has them, can be moved to the other
+    /// side of Trash. The rest are on their way there. It reads the Labels once, and no Message.
+    public func movable(_ messages: [Message], mailboxID: Uuid, threadID: Uuid) -> Set<Uuid> {
+        guard let engine = session?.engine,
+            let labels = try? engine.systemLabels(of: mailboxID), let trash = labels.trash
+        else { return [] }
+        let after = afterPending(messages, of: threadID, labels: labels)
+        return Set(
+            zip(messages, after).filter { $0.isIn(trash) == $1.isIn(trash) }.map(\.0.id))
+    }
+
+    /// Whether the Thread is out of the View, or will be once what has been asked for is done,
+    /// though a list may show it there until it reloads. One that can't be read counts as staying.
+    public func isLeaving(_ view: MailView, threadID: Uuid) -> Bool {
+        guard let engine = session?.engine else { return false }
+        let mailboxID = view.mailboxId
+        guard isPending(threadID) else {
+            let carried = try? engine.threadLabels(mailboxId: mailboxID, threadId: threadID)
+            return carried.map { !$0.contains(view.labelId) } ?? false
+        }
+        guard let labels = try? engine.systemLabels(of: mailboxID),
+            let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
+        else { return false }
+        return !afterPending(thread, of: threadID, labels: labels).contains {
+            $0.isIn(labels.trash)
+                ? view.labelId == labels.trash : $0.labels.contains(view.labelId)
+        }
+    }
+
+    private func isPending(_ threadID: Uuid) -> Bool {
+        pending.contains { $0.threadID == threadID }
+    }
+
+    /// The Thread's Messages as they will be once the moves asked for are made. One that the store
+    /// has made already changes nothing more.
+    private func afterPending(
+        _ messages: [Message], of threadID: Uuid, labels: SystemLabels
+    ) -> [Message] {
+        pending.filter { $0.threadID == threadID }.reduce(into: messages) { messages, move in
+            for change in move.changes(messages, labels) {
+                for index in messages.indices
+                where change.messageIds.contains(messages[index].id) {
+                    messages[index].labels.removeAll { (change.add + change.remove).contains($0) }
+                    messages[index].labels += change.add
+                }
+            }
+        }
+    }
+
+    /// Moves a Thread as it is when its turn comes, or one of its Messages alone. Undoing it puts
+    /// back the Labels that each Message had.
     public func move(
         _ move: MailMove, mailboxID: Uuid, threadID: Uuid, messageID: Uuid? = nil,
         undo: UndoManager?
     ) {
-        let id = messageID ?? threadID
-        enqueue(byPerson: true, moving: Moving(id: id, move: move)) { actions, engine in
+        let changes = { (thread: [Message], labels: SystemLabels) in
+            move.changes(
+                to: thread.filter { messageID == nil || $0.id == messageID }, labels: labels)
+        }
+        let pending = Pending(threadID: threadID, changes: changes)
+        enqueue(byPerson: true, pending: pending) { actions, engine in
             // Read once the changes before this one show.
-            let messages = try engine.thread(mailboxId: mailboxID, threadId: threadID)
-                .filter { messageID == nil || $0.id == messageID }
-            guard let labels = try engine.change(for: move, of: messages, in: mailboxID) else {
-                return
-            }
+            let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
+            let labels = changes(thread, try engine.systemLabels(of: mailboxID))
+            guard !labels.isEmpty else { return }
             let change = Change(
-                mailboxID: mailboxID, what: .labels([labels], of: id, move, undone: false))
+                mailboxID: mailboxID, what: .labels(labels, of: threadID, move, undone: false))
             let changed = try await actions.make(change, engine: engine, quietly: false)
             if let undo, !changed.isEmpty {
                 let name = move.title(oneMessage: messageID != nil)
@@ -221,7 +298,7 @@ public final class MailActions {
     private struct Change {
         enum What {
             case flag(MarkedFlag, set: Bool, messageIDs: [Uuid])
-            /// Moving the Thread, or the one Message, or putting back what that changed.
+            /// Moving the Thread's Messages, or putting back what that changed.
             case labels([LabelChange], of: Uuid, MailMove, undone: Bool)
         }
         var mailboxID: Uuid
@@ -234,14 +311,10 @@ public final class MailActions {
             }
         }
 
-        /// The move it makes, if it does. Putting mail back from Archive isn't one.
-        var moving: Moving? {
-            switch what {
-            case .flag, .labels(_, _, .archive, undone: true): nil
-            case .labels(_, let id, let move, undone: false): Moving(id: id, move: move)
-            case .labels(_, let id, let move, undone: true):
-                Moving(id: id, move: .trash(of: move == .delete))
-            }
+        /// What it is while it waits, if it changes Labels.
+        var pending: Pending? {
+            guard case .labels(let changes, let threadID, _, _) = what else { return nil }
+            return Pending(threadID: threadID) { _, _ in changes }
         }
 
         /// What VoiceOver says once it has been made.
@@ -249,9 +322,11 @@ public final class MailActions {
             switch what {
             case .flag(let flag, let set, _): flag.outcome(set: set)
             case .labels(_, _, .archive, let undone): undone ? "Moved back to Inbox" : "Archived"
-            case .labels(_, _, .delete, undone: false), .labels(_, _, .takeOutOfTrash, undone: true):
+            case .labels(_, _, .delete, undone: false),
+                .labels(_, _, .takeOutOfTrash, undone: true):
                 "Moved to Trash"
-            case .labels(_, _, .delete, undone: true), .labels(_, _, .takeOutOfTrash, undone: false):
+            case .labels(_, _, .delete, undone: true),
+                .labels(_, _, .takeOutOfTrash, undone: false):
                 "Moved out of Trash"
             }
         }
@@ -274,16 +349,16 @@ public final class MailActions {
     /// Takes a change, to be made once those before it have been. Nil if none can be taken now.
     @discardableResult
     private func enqueue(
-        byPerson: Bool, moving: Moving? = nil,
+        byPerson: Bool, pending move: Pending? = nil,
         _ work: @escaping @MainActor (MailActions, Engine) async throws -> Void
     ) -> Task<Bool, Never>? {
         guard session?.takesChanges == true else { return nil }
-        if let moving { underWay.insert(moving) }
+        if let move { pending.append(move) }
         let task = Task { [last] in
             _ = await last?.value
             // Once the work is done, the store says where the mail is.
             @MainActor func settle() {
-                if let moving { underWay.remove(moving) }
+                if let move { pending.removeAll { $0.id == move.id } }
             }
             guard let session else { return false }
             guard let engine = session.engine else {
@@ -333,7 +408,7 @@ public final class MailActions {
             let opposite = change.opposite
             // At once, while the undo is under way, so that it is kept as the redo.
             if let undo { actions.offer(toUndo: opposite, called: name, in: undo) }
-            actions.enqueue(byPerson: true, moving: opposite.moving) { actions, engine in
+            actions.enqueue(byPerson: true, pending: opposite.pending) { actions, engine in
                 _ = try await actions.make(opposite, engine: engine, quietly: false)
             }
         }
@@ -347,27 +422,10 @@ extension Engine {
         try labels(mailboxId: mailboxID).first { $0.role == role }?.id
     }
 
-    /// What the move does to the Messages, or nil if the Mailbox lacks a Label it needs. The engine
-    /// passes over those it wouldn't alter, such as one in Trash already. Archiving takes Inbox off those that carry it, and leaves what is in Trash alone.
-    fileprivate func change(for move: MailMove, of messages: [Message], in mailboxID: Uuid) throws
-        -> LabelChange?
-    {
-        let trash = try label(.trash, of: mailboxID)
-        let ids = { (messages: [Message]) in messages.map(\.id) }
-        switch move {
-        case .archive:
-            guard let inbox = try label(.inbox, of: mailboxID),
-                let archive = try label(.archive, of: mailboxID)
-            else { return nil }
-            let inInbox = messages.filter { !$0.isIn(trash) && $0.labels.contains(inbox) }
-            return LabelChange(messageIds: ids(inInbox), add: [archive], remove: [inbox])
-        case .delete:
-            guard let trash else { return nil }
-            return LabelChange(messageIds: ids(messages), add: [trash], remove: [])
-        case .takeOutOfTrash:
-            guard let trash else { return nil }
-            return LabelChange(messageIds: ids(messages), add: [], remove: [trash])
-        }
+    fileprivate func systemLabels(of mailboxID: Uuid) throws -> SystemLabels {
+        let labels = try labels(mailboxId: mailboxID)
+        func id(_ role: LabelRole) -> Uuid? { labels.first { $0.role == role }?.id }
+        return SystemLabels(inbox: id(.inbox), archive: id(.archive), trash: id(.trash))
     }
 }
 
