@@ -64,6 +64,12 @@ impl Shown {
         }
     }
 
+    /// Whether it puts its Thread in the View of this Label. One in Trash counts only towards that.
+    pub(super) fn is_listed_under(&self, label: Uuid, trash: Option<Uuid>) -> bool {
+        self.labels.contains(&label)
+            && (trash == Some(label) || !trash.is_some_and(|trash| self.labels.contains(&trash)))
+    }
+
     /// The Flags that are set.
     pub(super) fn flags(mut self) -> Vec<Flag> {
         [Flag::Read, Flag::Starred, Flag::Answered]

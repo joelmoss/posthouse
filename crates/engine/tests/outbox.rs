@@ -1792,6 +1792,34 @@ async fn junk_marked_offline_changes_its_labels_at_once_and_its_thread_once_onli
     assert!(m.in_thread(own).is_empty());
 }
 
+/// Times are whole seconds, so Messages can share one.
+#[tokio::test(start_paused = true)]
+async fn the_message_that_lists_a_thread_carries_the_label_though_others_came_with_it() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let thread = d.message.thread_id;
+    let trashed = reply(d, thread, &[m.inbox, m.trash()]);
+    let at = trashed.received_at.clone();
+    for message in &m.messages {
+        d.server.change(d.mailbox, message.id, |message| {
+            message.received_at = at.clone();
+        });
+    }
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    let listed = |label| d.store().listed_message(m.view(label), thread).unwrap();
+    // The newest by ID of those that carry it: not those with no Label, or in Trash.
+    assert_eq!(listed(m.inbox), Some(m.messages[3].id));
+    assert_eq!(listed(m.trash()), Some(trashed.id));
+    assert_eq!(listed(m.junk()), None);
+
+    // As the outbox leaves them, before the server hears.
+    m.go_offline().await;
+    m.mark_junk(&m.messages[3]).await;
+
+    assert_eq!(listed(m.inbox), Some(m.messages[1].id));
+    assert_eq!(listed(m.junk()), Some(m.messages[3].id));
+}
+
 /// It happens on another Device, and this one hears of it.
 #[tokio::test(start_paused = true)]
 async fn a_thread_whose_last_message_leaves_it_is_gone_from_every_view() {

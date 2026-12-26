@@ -11,7 +11,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::outbox::{Shown, lay_over, waiting_on_thread};
-use super::reads::{LABELS_OF, labels_of};
+use super::reads::{LABELS_OF, labels_of, trash};
 use super::{Error, LastMe, Result, View, role_name};
 
 /// The writes allowed inside one transaction of [`Store::write`].
@@ -468,18 +468,6 @@ impl<'a> Writes<'a> {
         }
     }
 
-    /// The Mailbox's Trash, once the store holds it.
-    fn trash(&self, mailbox_id: Uuid) -> Result<Option<Uuid>> {
-        let trash = self
-            .tx
-            .prepare_cached("SELECT id FROM labels WHERE mailbox_id = ?1 AND role = ?2")?
-            .query_row(params![mailbox_id, role_name(LabelRole::Trash)], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        Ok(trash)
-    }
-
     /// Works out a Thread's rows and its place in each View again from its Messages, with the
     /// outbox laid over them, and removes them if it has none left. Its Messages in Trash have a
     /// row of their own, which only the Trash View lists.
@@ -529,7 +517,7 @@ impl<'a> Writes<'a> {
         self.tx
             .prepare_cached("DELETE FROM threads WHERE mailbox_id = ?1 AND id = ?2")?
             .execute(params![mailbox_id, thread_id])?;
-        let trash = self.trash(mailbox_id)?;
+        let trash = trash(self.tx, mailbox_id)?;
         let (mut trashed, rest): (Vec<_>, Vec<_>) = parts
             .into_iter()
             .partition(|part| trash.is_some_and(|trash| part.shown.labels.contains(&trash)));

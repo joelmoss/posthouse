@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
-use posthouse_protocol::{Label, MailboxSummary, Message};
+use posthouse_protocol::{Label, LabelRole, MailboxSummary, Message};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
 use uuid::Uuid;
 
 use super::outbox::{Shown, lay_over, waiting_on_thread};
-use super::{LastMe, Result, Row, Store, View, Writes, role_from_name};
+use super::{LastMe, Result, Row, Store, View, Writes, role_from_name, role_name};
 
 /// A row of `id, version, name, role` from `labels`.
 pub(super) fn label_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Label> {
@@ -34,6 +34,17 @@ pub(super) fn labels_of(
     labels
         .query_map(params![mailbox_id, message_id], |row| row.get(0))?
         .collect()
+}
+
+/// The Mailbox's Trash, once the store holds it.
+pub(super) fn trash(conn: &Connection, mailbox_id: Uuid) -> Result<Option<Uuid>> {
+    let trash = conn
+        .prepare_cached("SELECT id FROM labels WHERE mailbox_id = ?1 AND role = ?2")?
+        .query_row(params![mailbox_id, role_name(LabelRole::Trash)], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(trash)
 }
 
 fn last_me(conn: &Connection) -> Result<Option<LastMe>> {
@@ -149,19 +160,45 @@ impl Store {
     /// hold it.
     pub fn listed_message(&self, view: View, thread_id: Uuid) -> Result<Option<Uuid>> {
         self.readers.read(|conn| {
-            let message = conn
+            // One snapshot, so an Action never leaves the outbox between the reads.
+            let conn = conn.unchecked_transaction()?;
+            let View {
+                mailbox_id,
+                label_id,
+            } = view;
+            // Several can have come in the same second, and only some carry the Label.
+            let newest = conn
                 .prepare_cached(
                     "SELECT m.id FROM view_threads v
                      JOIN messages m ON m.mailbox_id = v.mailbox_id AND m.thread_id = v.thread_id
                        AND m.received_at = v.sorted_at
                      WHERE v.mailbox_id = ?1 AND v.label_id = ?2 AND v.thread_id = ?3
-                     ORDER BY m.id DESC LIMIT 1",
+                     ORDER BY m.id DESC",
                 )?
-                .query_row(params![view.mailbox_id, view.label_id, thread_id], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            Ok(message)
+                .query_map(params![mailbox_id, label_id, thread_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+            if newest.len() < 2 {
+                return Ok(newest.first().copied());
+            }
+            let mut labels = conn.prepare_cached(LABELS_OF)?;
+            let mut shown = Vec::with_capacity(newest.len());
+            for id in &newest {
+                shown.push(Shown {
+                    read: false,
+                    starred: false,
+                    answered: false,
+                    labels: labels_of(&mut labels, mailbox_id, *id)?,
+                });
+            }
+            let waiting = waiting_on_thread(&conn, mailbox_id, thread_id)?;
+            lay_over(
+                &waiting,
+                &mut newest.iter().copied().zip(&mut shown).collect(),
+            );
+            let trash = trash(&conn, mailbox_id)?;
+            let mut shown = newest.iter().zip(&shown);
+            let listed = shown.find(|(_, shown)| shown.is_listed_under(label_id, trash));
+            Ok(listed.map(|(id, _)| *id))
         })
     }
 
