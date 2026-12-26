@@ -25,16 +25,14 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     init(content: DraftContent, font: NSFont = .preferredFont(forTextStyle: .body)) {
         self.font = font
         func people(_ label: String, _ text: String) -> ComposerField {
-            let field = ComposerField(
-                label: label, font: font, lineBreak: ", ", checksSpelling: false)
+            let field = ComposerField(label: label, font: font, kind: .people)
             field.textView.string = text
             return field
         }
         to = people("To", content.to)
         cc = people("Cc", content.cc)
         bcc = people("Bcc", content.bcc)
-        subject = ComposerField(
-            label: "Subject", font: font, lineBreak: " ", checksSpelling: true)
+        subject = ComposerField(label: "Subject", font: font, kind: .words)
         subject.textView.string = content.subject
         super.init(nibName: nil, bundle: nil)
         textView.setUp(font: font, inset: NSSize(width: 15, height: 12))

@@ -658,8 +658,9 @@ supports macOS 26 and later.
   is done. Closing the window takes it as it shows.
 - **In To, Cc and Bcc** nothing is corrected or replaced as it is typed: a curly quote isn't one that a
   header reads. Each field undoes only its own typing.
-- **Each line above the text** grows to three lines, then scrolls. A line break pasted into one
-  becomes a comma, or a space in the subject. Tab and Return go on to the next, and `⇧Tab` back.
+- **Each line above the text** grows to three lines, then scrolls. A line break pasted between people
+  stays, at the end of a paste too, and parts them as a comma does. In the subject it becomes a space.
+  Tab and Return go on to the next, and `⇧Tab` back.
 - **The Drafts View:** a double-click, Return or File > Edit Draft (`⌘O`) opens the draft to be
   written, and a click or Space shows it in the reader, which has a button to edit it. Opening one
   that has a window brings that forward. One that is still downloading says so in a small window, and

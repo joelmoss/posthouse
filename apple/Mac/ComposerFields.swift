@@ -7,19 +7,26 @@ import AppKit
 /// So each keeps its own undo, and can say whether an input method is part-way through a word.
 @MainActor
 final class ComposerField: NSScrollView, NSTextViewDelegate {
+    /// What is typed into one.
+    enum Kind {
+        /// People, whom a line break parts as a comma does.
+        case people
+        /// Words, which are one line however they are pasted.
+        case words
+    }
+
     let textView = ComposerTextView()
     /// Called when the person has changed it.
     var onChange: () -> Void = {}
-    /// What a line break pasted into it becomes.
-    private let lineBreak: String
+    private let kind: Kind
     private lazy var height = heightAnchor.constraint(equalToConstant: 0)
     static let mostLines: CGFloat = 3
 
-    /// `label` is what VoiceOver calls it. `checksSpelling` is for words, not addresses, which
-    /// nothing may correct as they are typed.
-    init(label: String, font: NSFont, lineBreak: String, checksSpelling: Bool) {
-        self.lineBreak = lineBreak
+    /// `label` is what VoiceOver calls it. Nothing corrects people as they are typed, only words.
+    init(label: String, font: NSFont, kind: Kind) {
+        self.kind = kind
         super.init(frame: .zero)
+        let checksSpelling = kind == .words
         textView.setUp(font: font, inset: NSSize(width: 0, height: 5))
         textView.isContinuousSpellCheckingEnabled = checksSpelling
         textView.isAutomaticSpellingCorrectionEnabled =
@@ -71,14 +78,25 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
         onChange()
     }
 
-    /// It is one line, however long: a line break pasted into it would begin another header.
+    /// Words pasted from several lines become one. People keep a line break between them, and at
+    /// either end, where it parts them from who is already there or is pasted next. Nothing stands
+    /// in for it, since a quote left open ends at a line break but not at a comma.
     func textView(
         _ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString text: String?
     ) -> Bool {
         guard let text, text.contains(where: \.isNewline) else { return true }
-        let lines = text.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        textView.insertText(lines.joined(separator: lineBreak), replacementRange: range)
+        // What undoing puts back has been through here already.
+        guard !self.textView.undo.isUndoing, !self.textView.undo.isRedoing else { return true }
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        let kept = lines.enumerated().filter { index, line in
+            let isEnd = index == lines.count - 1 || index == 0 && range.location > 0
+            return !line.isEmpty || kind == .people && isEnd
+        }
+        let settled = kept.map(\.element).joined(separator: kind == .people ? "\n" : " ")
+        // Inserting it comes back here.
+        if settled == text { return true }
+        textView.insertText(settled, replacementRange: range)
         return false
     }
 

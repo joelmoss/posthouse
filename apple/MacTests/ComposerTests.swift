@@ -235,13 +235,62 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let composer = try desk.begin().composer
 
-    type("ada@example.org\r\n  bob@example.org\n", into: composer.to.textView)
-    type("Lunch\nBcc: eve@example.org\u{2028}x", into: composer.subject.textView)
+    type("Lunch\nBcc: eve@example.org\u{2028}x\n", into: composer.subject.textView)
     type("a\nb", into: composer.textView)
 
-    #expect(composer.to.textView.string == "ada@example.org, bob@example.org")
     #expect(composer.subject.textView.string == "Lunch Bcc: eve@example.org x")
     #expect(composer.textView.string == "a\nb")
+}
+
+/// The engine parts people at a line break, and closes no quote over one, so each stays one.
+@MainActor
+@Test func aPastedLineBreakStillPartsPeople() throws {
+    let desk = try Desk()
+    let to = try desk.begin().composer.to.textView
+
+    // A line at a time, each with its line break, as a triple-click copies it.
+    type("\nada@example.org\r\n", into: to)
+    type("bob@example.org\n", into: to)
+    #expect(to.string == "ada@example.org\nbob@example.org\n")
+
+    to.string = "ada@example.org"
+    type("\n\n  bob@example.org\u{2028} \n\u{b}cy@example.org", into: to)
+    #expect(to.string == "ada@example.org\nbob@example.org\ncy@example.org")
+
+    to.string = ""
+    type("\"Ann <ann@example.org>\nBob\" <bob@example.org>", into: to)
+    #expect(to.string == "\"Ann <ann@example.org>\nBob\" <bob@example.org>")
+}
+
+@MainActor
+@Test func undoingBringsBackPastedPeopleAsTheyWere() throws {
+    let desk = try Desk()
+    let to = try desk.begin().composer.to.textView
+    to.undo.groupsByEvent = false
+    func step(_ change: () -> Void) {
+        to.undo.beginUndoGrouping()
+        change()
+        to.breakUndoCoalescing()
+        to.undo.endUndoGrouping()
+    }
+    step { type("ada@example.org\nbob@example.org\n", into: to) }
+    // Between the two, so that what is deleted next begins and ends with a space.
+    step { to.insertText("  ", replacementRange: NSRange(location: 15, length: 0)) }
+    step { to.insertText(" ", replacementRange: NSRange(location: 18, length: 0)) }
+    let typed = to.string
+    #expect(typed == "ada@example.org  \n bob@example.org\n")
+    step { to.insertText("", replacementRange: NSRange(location: 15, length: 4)) }
+    #expect(to.string == "ada@example.orgbob@example.org\n")
+
+    to.undo.undo()
+    #expect(to.string == typed)
+    to.undo.undo()
+    to.undo.undo()
+    #expect(to.string == "ada@example.org\nbob@example.org\n")
+    to.undo.undo()
+    #expect(to.string == "")
+    to.undo.redo()
+    #expect(to.string == "ada@example.org\nbob@example.org\n")
 }
 
 @MainActor
