@@ -222,20 +222,25 @@ expect_failure() {
     exit 1
   fi
   echo "  It failed, saying: $text"
+  failure="$output"
 }
-
 
 # bin/deploy against the container, with stand-in builds (test/stand-in-server)
 # whose /health names the build and the role the server signs in as. Caddy
 # answers https://posthouse-test.localhost with its own certificate authority.
 deploys() {
-  local name
+  local name refused="WARNING: the server's earlier build is running, but it may not work with the"
   # Not local: the EXIT trap removes it if a check fails.
   builds="$(mktemp -d)"
   for name in v1 v2 broken; do
     sed "s/^BUILD=.*/BUILD=$name/" test/stand-in-server >"$builds/$name"
     chmod +x "$builds/$name"
   done
+  # Fails like broken, but has a migration the others don't.
+  sed "s/^MIGRATIONS=.*/MIGRATIONS=2/" "$builds/broken" >"$builds/broken-migrated"
+  sed -e "s/^BUILD=.*/BUILD=half-migrated/" -e "s/^MIGRATIONS=.*/MIGRATIONS=2/" \
+    test/stand-in-server >"$builds/half-migrated"
+  chmod +x "$builds/broken-migrated" "$builds/half-migrated"
   local check="docker exec $container curl --fail --silent --show-error --max-time 5 --insecure --resolve posthouse-test.localhost:443:127.0.0.1 https://posthouse-test.localhost/health"
 
   deploy() {
@@ -274,8 +279,38 @@ deploys() {
   echo "A deploy whose build fails /health switches back on its own:"
   expect_failure "Switched back to the previous build, and https://posthouse-test.localhost/health answers." ship broken
   expect_health "v1 posthouse"
+  if [[ "$failure" == *"$refused"* ]]; then
+    echo "It warned about the database, which holds nothing the previous build doesn't know." >&2
+    exit 1
+  fi
   echo "The failed build was dropped, so there is nothing to roll back to:"
   expect_failure "There is no previous build to switch back to. Nothing was changed." deploy --rollback
+  expect_health "v1 posthouse"
+  echo "A deploy that fails partway through its migrations switches nothing, and warns of those that ran:"
+  expect_failure "$refused" ship half-migrated
+  if [[ "$failure" != *"The new build wasn't switched to"* ]]; then
+    echo "$failure" >&2
+    echo "It didn't say that nothing was switched." >&2
+    exit 1
+  fi
+  expect_health "v1 posthouse"
+  echo "Switching back to a build that doesn't know the database's migrations warns of it:"
+  expect_failure "$refused" ship broken-migrated
+  expect_health "v1 posthouse"
+  echo "So does the next failed deploy, whose migrations have already run:"
+  expect_failure "$refused" ship broken-migrated
+  expect_health "v1 posthouse"
+  echo "And one that systemd can't restart, which is put back before /health is checked:"
+  docker exec "$container" sh -c 'mkdir -p /etc/systemd/system/posthouse-server.service.d &&
+    printf "[Service]\nExecStartPre=/bin/sh -c \"! grep -q ^BUILD=broken /usr/local/lib/posthouse/posthouse-server\"\n" \
+      >/etc/systemd/system/posthouse-server.service.d/refuse-broken.conf && systemctl daemon-reload'
+  expect_failure "$refused" ship broken-migrated
+  if [[ "$failure" != *"systemd couldn't restart the server with the new build"* ]]; then
+    echo "$failure" >&2
+    echo "systemd restarted it." >&2
+    exit 1
+  fi
+  docker exec "$container" sh -c 'rm -r /etc/systemd/system/posthouse-server.service.d && systemctl daemon-reload'
   expect_health "v1 posthouse"
 }
 

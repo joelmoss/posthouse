@@ -1,12 +1,25 @@
 #!/bin/sh
 # test/run's stand-in for posthouse-server, which it ships to the test
 # container with bin/deploy. test/run makes a copy for each build, with BUILD
-# set to its name; the build named broken won't serve.
+# set to its name; the build named broken won't serve. MIGRATIONS is how many
+# migrations it has: like the real one, it refuses a database holding more. The
+# build named half-migrated fails after its last, as if on one more.
 BUILD=v1
+MIGRATIONS=1
 case "$1" in
   migrate)
     # Records which role bin/deploy's DATABASE_URL signs in as.
     psql "$DATABASE_URL" -Atc 'SELECT current_user' >/var/tmp/posthouse-migrated-as
+    held="$(cat /var/tmp/posthouse-migrations 2>/dev/null || echo 0)"
+    if [ "$held" -gt "$MIGRATIONS" ]; then
+      echo "posthouse-server: migration $held was previously applied but is missing in the resolved migrations" >&2
+      exit 1
+    fi
+    echo "$MIGRATIONS" >/var/tmp/posthouse-migrations
+    if [ "$BUILD" = half-migrated ]; then
+      echo "posthouse-server: a stand-in for a migration that fails" >&2
+      exit 1
+    fi
     ;;
   serve)
     if [ "$BUILD" = broken ]; then

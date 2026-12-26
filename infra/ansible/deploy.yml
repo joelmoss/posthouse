@@ -20,7 +20,9 @@
 # One migration breaks that rule: 20261225093235_archive_label. The build
 # before it can't read the Archive label, so once it has run, neither rollback
 # nor switch_back brings a working server back: ship a newer build instead
-# (README.md, "Deploying").
+# (README.md, "Deploying"). A failed deploy that leaves the server on its
+# earlier build asks that build whether it knows the database's migrations, and
+# warns if it doesn't (tasks/check_running_build.yml).
 
 - name: Deploy posthouse-server
   hosts: posthouse
@@ -29,6 +31,11 @@
     deploy_current: "{{ posthouse_server_binary }}"
     deploy_previous: "{{ posthouse_server_binary }}.previous"
     deploy_new: "{{ posthouse_server_binary }}.new"
+    deploy_migrate_url: postgres:///posthouse?host=/var/run/postgresql&user=posthouse_admin
+    # bin/deploy looks for the first sentence, to say so itself.
+    deploy_running_refused: >-
+      The running build refused the database.
+      It said: {{ deploy_running_migrate.stderr | default('', true) | trim | default('nothing', true) }}
   tasks:
     - name: Stop unless there is one server
       ansible.builtin.assert:
@@ -71,30 +78,51 @@
             group: root
             mode: "0755"
 
-        # As the admin user, whom Postgres lets sign in as posthouse_admin,
-        # the role that owns the database (the database role). If this
-        # fails, nothing has been switched, and the running build carries on.
-        - name: Migrate the database with the new build, as the admin role
-          ansible.builtin.command:
-            argv: ["{{ deploy_new }}", migrate]
-          environment:
-            DATABASE_URL: postgres:///posthouse?host=/var/run/postgresql&user=posthouse_admin
-          vars:
-            ansible_become: true
-            ansible_become_user: "{{ posthouse_admin_user }}"
-          register: deploy_migrate
-          changed_when: true
+        # If either step fails, nothing has been switched, and the running
+        # build carries on. Each migration is committed on its own, though, so
+        # those before the one that failed stay.
+        - name: Migrate and switch, or say what a failure left
+          block:
+            # As the admin user, whom Postgres lets sign in as posthouse_admin,
+            # the role that owns the database (the database role).
+            - name: Migrate the database with the new build, as the admin role
+              ansible.builtin.command:
+                argv: ["{{ deploy_new }}", migrate]
+              environment:
+                DATABASE_URL: "{{ deploy_migrate_url }}"
+              vars:
+                ansible_become: true
+                ansible_become_user: "{{ posthouse_admin_user }}"
+              changed_when: true
 
-        # The running build becomes the previous one, by a second name for
-        # the same file, then the new build takes its name in one step.
-        - name: Switch to the new build, keeping the running one as the previous
-          ansible.builtin.shell: |
-            set -e
-            if [ -e {{ deploy_current | quote }} ]; then
-              ln -f {{ deploy_current | quote }} {{ deploy_previous | quote }}
-            fi
-            mv -f {{ deploy_new | quote }} {{ deploy_current | quote }}
-          changed_when: true
+            # The running build becomes the previous one, by a second name for
+            # the same file, then the new build takes its name in one step.
+            - name: Switch to the new build, keeping the running one as the previous
+              ansible.builtin.shell: |
+                set -e
+                if [ -e {{ deploy_current | quote }} ]; then
+                  ln -f {{ deploy_current | quote }} {{ deploy_previous | quote }}
+                fi
+                mv -f {{ deploy_new | quote }} {{ deploy_current | quote }}
+              changed_when: true
+          rescue:
+            - name: Check for a running build
+              ansible.builtin.stat:
+                path: "{{ deploy_current }}"
+              register: deploy_running
+
+            - name: Check the running build against the database
+              ansible.builtin.include_tasks: tasks/check_running_build.yml
+              when: deploy_running.stat.exists
+
+            - name: Stop, since the new build wasn't switched to
+              ansible.builtin.fail:
+                msg: >-
+                  The new build wasn't switched to
+                  ({{ ansible_failed_result.stderr | default('', true) | trim
+                      or ansible_failed_result.msg | default('see above') }}).
+                  {{ deploy_running_refused
+                     if deploy_running.stat.exists and deploy_running_migrate.rc != 0 else '' }}
 
         # If systemd can't restart the server with the new build, the switch
         # is undone here, since bin/deploy stops at a failed run and never
@@ -121,6 +149,10 @@
               register: deploy_undo
               changed_when: true
 
+            - name: Check the running build against the database
+              ansible.builtin.include_tasks: tasks/check_running_build.yml
+              when: deploy_undo.stdout == 'previous'
+
             - name: Stop, since the new build didn't restart
               ansible.builtin.fail:
                 msg: >-
@@ -129,6 +161,8 @@
                   {{ 'The previous build was put back, and the new one dropped.'
                      if deploy_undo.stdout == 'previous' else
                      'There was no previous build, so the server has been stopped and the new one removed.' }}
+                  {{ deploy_running_refused
+                     if deploy_undo.stdout == 'previous' and deploy_running_migrate.rc != 0 else '' }}
 
     - name: Switch back to the previous build
       when: deploy_action in ['rollback', 'switch_back']
@@ -188,3 +222,14 @@
       ansible.builtin.systemd_service:
         name: posthouse-server
         state: restarted
+
+    - name: Check the running build against the database
+      ansible.builtin.include_tasks: tasks/check_running_build.yml
+      when: deploy_action == 'switch_back'
+
+    - name: Say if the running build doesn't know the database's migrations
+      ansible.builtin.debug:
+        var: deploy_running_refused
+      when:
+        - deploy_action == 'switch_back'
+        - deploy_running_migrate.rc != 0
