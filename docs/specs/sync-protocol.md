@@ -893,6 +893,12 @@ Message on the Device. If several touched the same Message, they are undone in t
 opposite order. A Message that carried Archive already keeps it, so it needs an
 Action of its own.
 
+**Deleting** is a `change_labels` that adds Trash and removes nothing, and taking mail
+out of Trash is one that removes only Trash
+([ADR 0035](../adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)). Deleting a
+Thread names each of its Messages that isn't in Trash already, sent ones included. A
+Message in Trash keeps its other Labels, and a Device shows it in no View but Trash.
+
 Snooze and send-later arrive in M5.
 
 **Junk changes Threads.** A Message that gains Junk moves to a Thread of its
@@ -916,7 +922,7 @@ with marking mail as Junk: until then, the server changes only the Labels.
   nowhere.
 - **New mail arrives with Inbox,** so its Thread shows in the inbox again,
   whatever happened to the Thread's earlier Messages. If they are archived, it
-  shows in both Inbox and Archive.
+  shows in both Inbox and Archive. If they are in Trash, they stay there.
 - **Drafts:** if two Devices edit one draft, both copies are kept (see
   [Drafts](#drafts)).
 

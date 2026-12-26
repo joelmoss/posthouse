@@ -8,6 +8,10 @@ import Observation
 /// leaves its View. Its Messages are read again whenever a View changes, so new mail in it appears.
 /// The newest Message is open; earlier ones open when clicked. A body is asked of the engine only
 /// once its Message opens.
+///
+/// A Thread opened from the Trash View shows its Messages in Trash, and one opened from any other
+/// shows the rest. Those it leaves out are counted on one line, which shows them too when clicked.
+/// If all the Thread's mail is on the other side, it shows that instead.
 @MainActor
 public final class Reader {
     /// A body, as far as the reader has it.
@@ -29,8 +33,16 @@ public final class Reader {
 
     /// The Mailbox and Thread shown, or nil before one is opened.
     public private(set) var shown: (mailboxID: Uuid, threadID: Uuid)?
-    /// The shown Thread's Messages, oldest first.
+    /// The Messages on show, oldest first.
     public private(set) var messages: [Message] = []
+    /// Whether the Thread is shown for its Messages in Trash, rather than for the rest.
+    public private(set) var inTrash = false
+    /// Those Messages, oldest first, which a command on the Thread is for.
+    public private(set) var mainMessages: [Message] = []
+    /// How many Messages of the Thread are on the other side of Trash.
+    public var otherCount: Int { thread.count - mainMessages.count }
+    /// Whether those are on show too.
+    public private(set) var showsOthers = false
     /// The shown Mailbox's primary address, which headers call "me".
     public private(set) var primaryAddress: String?
     /// Called when the Thread shown, or its Messages, change.
@@ -45,6 +57,11 @@ public final class Reader {
     }
 
     private let session: Session
+    /// All the Thread's Messages, oldest first.
+    private var thread: [Message] = []
+    /// The Mailbox's Trash, if it has one.
+    private var trash: Uuid?
+    private var openedFromTrash = false
     /// Waits for as long as a body must be on screen. Tests end it when they like.
     private let readingTime: @Sendable () async throws -> Void
     /// The unread Messages on screen, each waiting to become Read, or whose wait is over. One that
@@ -74,9 +91,20 @@ public final class Reader {
         observe()
     }
 
-    /// The subject of the Thread's newest Message.
+    /// The subject of the newest Message the Thread is shown for.
     public var subject: String? {
-        messages.last.map { $0.subject.isEmpty ? "No Subject" : $0.subject }
+        mainMessages.last.map { $0.subject.isEmpty ? "No Subject" : $0.subject }
+    }
+
+    /// The line that stands for the other Messages, such as "3 messages in Trash", or nil for none.
+    public var othersText: String? {
+        guard otherCount > 0 else { return nil }
+        let messages = otherCount == 1 ? "1 message" : "\(otherCount) messages"
+        return inTrash ? "\(messages) not in Trash" : "\(messages) in Trash"
+    }
+
+    public func isInTrash(_ message: Message) -> Bool {
+        message.isIn(trash)
     }
 
     /// Whether the Message shows its body, rather than one line.
@@ -97,17 +125,46 @@ public final class Reader {
 
     /// Shows a Thread, with its newest Message open. The Thread already
     /// shown stays as it is, with the Messages opened and images loaded.
-    public func open(mailboxID: Uuid, threadID: Uuid) {
+    public func open(mailboxID: Uuid, threadID: Uuid, fromTrash: Bool = false) {
         // A read that came back empty, as a busy store's can, reads again.
-        if let shown, shown == (mailboxID, threadID), !messages.isEmpty { return }
+        if let shown, shown == (mailboxID, threadID), openedFromTrash == fromTrash,
+            !messages.isEmpty
+        { return }
         forgetThread()
         shown = (mailboxID, threadID)
+        openedFromTrash = fromTrash
         primaryAddress = readPrimaryAddress(of: mailboxID)
-        messages = read(mailboxID: mailboxID, threadID: threadID) ?? []
-        if let newest = messages.last {
-            openMessage(newest.id)
-        }
+        if let read = read(mailboxID: mailboxID, threadID: threadID) { (thread, trash) = read }
+        arrange()
+        openNewestIfNoneIs()
         onReload?()
+    }
+
+    /// Shows the Messages on the other side of Trash among the rest, or hides them again. Where they
+    /// are doesn't change.
+    public func toggleOthers() {
+        guard otherCount > 0 else { return }
+        showsOthers.toggle()
+        arrange()
+        openNewestIfNoneIs()
+        onReload?()
+    }
+
+    /// Works out which Messages are on show.
+    private func arrange() {
+        let (trashed, kept) = (thread.filter(isInTrash), thread.filter { !isInTrash($0) })
+        inTrash = openedFromTrash ? !trashed.isEmpty : kept.isEmpty && !thread.isEmpty
+        mainMessages = inTrash ? trashed : kept
+        if otherCount == 0 { showsOthers = false }
+        messages = showsOthers ? thread : mainMessages
+    }
+
+    /// The newest is open whenever none on show is, as when the open one went.
+    private func openNewestIfNoneIs() {
+        guard !messages.contains(where: { isOpen($0.id) }), let newest = mainMessages.last else {
+            return
+        }
+        openMessage(newest.id)
     }
 
     /// Shows no Thread, as before one is opened.
@@ -120,7 +177,11 @@ public final class Reader {
     private func forgetThread() {
         shown = nil
         primaryAddress = nil
-        messages = []
+        openedFromTrash = false
+        thread = []
+        trash = nil
+        showsOthers = false
+        arrange()
         open = []
         bodies = [:]
         remoteAllowed = []
@@ -259,27 +320,32 @@ public final class Reader {
     }
 
     /// Reads the Thread again. New Messages open, as the newest does, and
-    /// Messages that went are dropped; the rest keep their state.
+    /// Messages that went are dropped; the rest keep their state, whichever side of Trash they are.
     private func threadChanged() {
         guard let shown, let read = read(mailboxID: shown.mailboxID, threadID: shown.threadID),
-            read != messages
+            read != (thread, trash)
         else { return }
-        let before = Set(messages.map(\.id))
-        let after = Set(read.map(\.id))
-        messages = read
+        let before = Set(thread.map(\.id))
+        let after = Set(read.thread.map(\.id))
+        let wasInTrash = inTrash
+        (thread, trash) = read
+        arrange()
+        if inTrash != wasInTrash, inTrash == openedFromTrash, otherCount > 0 {
+            // It had only mail from the other side to show. New mail joins that, rather than take
+            // what is being read off the screen.
+            showsOthers = true
+            arrange()
+        }
         for gone in before.subtracting(after) {
             open.remove(gone)
             bodies[gone] = nil
             remoteAllowed.remove(gone)
             requests[gone] = nil
         }
-        for message in read where !before.contains(message.id) {
+        for message in messages where !before.contains(message.id) {
             openMessage(message.id)
         }
-        // The newest is open whenever none is, as when the open one went.
-        if open.isEmpty, let newest = read.last {
-            openMessage(newest.id)
-        }
+        openNewestIfNoneIs()
         onReload?()
     }
 
@@ -289,11 +355,14 @@ public final class Reader {
         return mailboxes?.first { $0.id == mailboxID }?.primaryAddress
     }
 
-    /// The Thread's Messages, or nil when the read failed.
-    private func read(mailboxID: Uuid, threadID: Uuid) -> [Message]? {
+    /// The Thread's Messages and its Mailbox's Trash, or nil when a read failed.
+    private func read(mailboxID: Uuid, threadID: Uuid) -> (thread: [Message], trash: Uuid?)? {
         guard let engine = session.engine else { return nil }
         do {
-            return try engine.thread(mailboxId: mailboxID, threadId: threadID)
+            return (
+                try engine.thread(mailboxId: mailboxID, threadId: threadID),
+                try engine.label(.trash, of: mailboxID)
+            )
         } catch EngineError.SignedOut {
             return nil
         } catch {

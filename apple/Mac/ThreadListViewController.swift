@@ -24,7 +24,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     /// The View the table last showed, so a new one opens at its top.
     private var shownView: MailView?
     /// Opens a Thread in the reader: a click, Return or Space on its row.
-    var onOpen: ((_ mailboxID: Uuid, _ threadID: Uuid) -> Void)?
+    var onOpen: ((_ mailboxID: Uuid, _ threadID: Uuid, _ fromTrash: Bool) -> Void)?
     /// Called when the selected Thread, or what it shows, may have changed.
     var onChange: () -> Void = {}
     /// Says which changes were given up, below the list.
@@ -228,7 +228,7 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     /// Opens the selected Thread in the reader.
     func openSelected() {
         guard let view = list.view, let threadID = list.selectedThreadID else { return }
-        onOpen?(view.mailboxId, threadID)
+        onOpen?(view.mailboxId, threadID, list.labelRole == .trash)
     }
 
     /// Selects the Thread at `row`, and brings it into view.
@@ -260,12 +260,13 @@ struct ScrollAnchor {
 }
 
 /// The table, with `j` and `k` moving down and up as the arrow keys do,
-/// Return or Space opening the selected Thread, `e` archiving it, and `u` and
-/// `s` marking it.
+/// Return or Space opening the selected Thread, `e` archiving it, `#` deleting
+/// it, and `u` and `s` marking it.
 @MainActor
 final class ThreadTableView: NSTableView, ChangesMail {
     var onMark: (MarkedFlag) -> Void = { _ in }
     var onArchive: () -> Void = {}
+    var onDelete: () -> Void = {}
     var onOpen: () -> Void = {}
 
     override func keyDown(with event: NSEvent) {

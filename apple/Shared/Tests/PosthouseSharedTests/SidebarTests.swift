@@ -61,7 +61,7 @@ import PosthouseTestSupport
     let sidebar = Sidebar(session: session)
     var names: [String]? { sidebar.sections.first?.labels.map(\.name) }
     var canArchive: Bool {
-        session.actions.canArchive(mailboxID: engine.mailbox.id, threadID: message.threadId)
+        session.actions.canMove(.archive, mailboxID: engine.mailbox.id, threadID: message.threadId)
     }
     #expect(names == ["Inbox", "Sent", "Accounts", "ARCHIVE"])
     #expect(!canArchive)

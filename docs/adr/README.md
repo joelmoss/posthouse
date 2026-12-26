@@ -39,3 +39,4 @@ record instead.
 | [0031](0031-deleted-mail-is-kept-15-days.md) | Deleted mail is kept 15 days, so it can be brought back, superseding a consequence of 0018 |
 | [0032](0032-what-outlasts-a-deletion-and-what-a-restore-undoes.md) | What outlasts a deletion, and what a restore undoes, superseding two consequences of 0031, with an exception to 0002 for bringing a message back |
 | [0034](0034-reports-come-by-a-path-of-their-own.md) | The outbound Postfix's reports come by a path of their own, tied to their Delivery by the envelope's ID |
+| [0035](0035-deleting-adds-trash-and-keeps-the-other-labels.md) | Deleting adds Trash and keeps the other Labels, and mail in Trash counts only towards the Trash View |

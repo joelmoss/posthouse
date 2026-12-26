@@ -228,7 +228,9 @@ and a Thread shows the labels of all its Messages, so marking one reply as Junk
 doesn't move the whole conversation
 ([ADR 0008](adr/0008-labels-on-messages.md)). Archiving a Thread replaces Inbox
 with Archive on the Messages that carry it
-([ADR 0025](adr/0025-archive-is-a-system-label.md)).
+([ADR 0025](adr/0025-archive-is-a-system-label.md)). Deleting adds Trash and keeps the
+other Labels, and a Message in Trash shows in no other View
+([ADR 0035](adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)).
 
 **Threads.** Within one Mailbox, Messages are grouped by their `References`
 and `In-Reply-To` headers. A reply whose subject, with "Re:" and "Fwd:"
@@ -655,6 +657,28 @@ supports macOS 26 and later.
   where they are.
 - **A reply** arrives in Inbox, so its Thread shows in both Inbox and Archive.
 
+### Deleting
+
+- **A Thread:** `#` deletes it, in the Thread list and the reader. The Message menu
+  (`⌃⌘⌫`) and the toolbar do the same. Every Message goes to Trash, sent ones included.
+  The next Thread, held keys and undo work as for archiving, but in every View, since a
+  deleted Thread leaves them all. It leaves the reader whatever View is on show.
+- **One Message:** each open Message has a button for it, and the Message menu has
+  Delete Message (`⌥⌃⌘⌫`), for the Message with the keyboard, or the reader's only one.
+  The rest of the Thread stays. Deleting the last one left deletes the Thread.
+- **A Thread partly in Trash** shows the rest, and one line above them, such as "3
+  messages in Trash". A click, Return or Space shows those among the rest, each with a
+  mark, and hides them again. They stay in Trash. Commands on the Thread leave them
+  alone.
+- **In the Trash View** a Thread shows its Messages in Trash, and the line counts those
+  that aren't. The menu's and toolbar's Delete become Move Out of Trash, and a Message's
+  button too. `#` does nothing there, and nothing there can be archived.
+- **A Thread deleted elsewhere** stays in the reader, marked as in Trash, as one that
+  leaves its View does. A reply to it then joins what is on screen.
+- **Without a Trash** in the Mailbox, the commands are off.
+- **Not `⌘⌫`,** Finder's key: a menu takes its keys before a text field does, even while
+  the item is off, and there it deletes to the start of the line.
+
 ### Read and Starred
 
 - **Read.** A Message becomes Read once its body has been on screen for one
@@ -667,7 +691,8 @@ supports macOS 26 and later.
 - **Which Thread:** the reader's while the keyboard is there, otherwise the one
   selected in the list.
 - **Which Messages:** marking a Thread as read, or taking its star off, is for all
-  of its Messages. Marking it as unread, or starring it, is for the newest.
+  of its Messages. Marking it as unread, or starring it, is for the newest. Those in
+  Trash count only in the Trash View, and there they alone do.
 - **Undo** makes the opposite change to the Messages that changed. A Message that
   became Read by itself has nothing to undo.
 - **A change the outbox gave up** is explained below the Thread list until the
@@ -717,7 +742,8 @@ arrive in M2.
   "No Mail in Junk" and so on.
 - **Live changes** keep the selection on the same Thread and hold the
   scroll position. A Thread that leaves the View stays in the reader until
-  another is picked, unless it was [archived here](#archiving).
+  another is picked, unless it was [archived](#archiving) or
+  [deleted](#deleting) here.
 - **Dark mode** applies everywhere but mail bodies, which keep a white page.
 - **Sync status** sits at the foot of the sidebar, never as an alert. A
   revoked Device returns to the sign-in screen with a line saying why.

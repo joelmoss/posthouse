@@ -536,6 +536,379 @@ private final class ArchivingWindow {
     #expect(window.controller.readerController.reader.shown?.threadID == window.threads[0])
 }
 
+// MARK: - Deleting
+
+/// A window on an Inbox of three Threads. The first has three Messages, and the others one each.
+@MainActor
+private final class DeletingWindow {
+    let controller: MainWindowController
+    let session: Session
+    let engine: FakeEngine
+    let events: AsyncStream<EngineEvent>.Continuation
+    let trash = MailLabel(id: UUID(), version: 1, name: "Trash", role: .trash)
+    let threads = (0..<3).map { _ in UUID() }
+    let messages: [Message]
+    var table: ThreadTableView { controller.listController.tableView }
+    var list: ThreadList { controller.listController.list }
+    var pane: ReaderViewController { controller.readerController }
+    var window: NSWindow { controller.window! }
+    let menuItem = NSMenuItem(
+        title: "", action: #selector(MainWindowController.trashThread(_:)), keyEquivalent: "")
+    let messageItem = NSMenuItem(
+        title: "", action: #selector(MainWindowController.trashMessage(_:)), keyEquivalent: "")
+    var trashView: MailView { MailView(mailboxId: engine.mailbox.id, labelId: trash.id) }
+
+    init() throws {
+        (session, engine, events) = try aSignedInSession()
+        engine.moreLabels = [
+            MailLabel(id: UUID(), version: 1, name: "Archive", role: .archive), trash,
+        ]
+        let inbox = engine.inboxLabel.id
+        messages = [0, 0, 0, 1, 2].enumerated().map { [threads] n, thread in
+            aMessage(
+                threadID: threads[thread], receivedAt: .now - Double(10 - n) * 3600,
+                labels: [inbox])
+        }
+        for thread in threads {
+            engine.threadMessages[thread] = messages.filter { $0.threadId == thread }
+        }
+        session.actions.onFailure = { Issue.record("a change failed") }
+        controller = MainWindowController(session: session)
+        window.setContentSize(NSSize(width: 1100, height: 600))
+        workOutRows()
+        controller.listController.list.reload()
+        window.makeFirstResponder(table)
+    }
+
+    /// Gives each View the rows the store would work out.
+    func workOutRows() {
+        func rows(_ belongs: (Message) -> Bool) -> [Row] {
+            threads.compactMap { thread in
+                let messages = engine.threadMessages[thread]!.filter(belongs)
+                guard let newest = messages.last else { return nil }
+                return Row(
+                    threadId: thread, sortedAt: newest.receivedAt, receivedAt: newest.receivedAt,
+                    subject: "Hello", snippet: "", people: [], messageCount: Int64(messages.count),
+                    unread: true, starred: false)
+            }
+        }
+        engine.inboxRows = rows { !isInTrash($0) && $0.labels.contains(engine.inboxLabel.id) }
+        engine.viewRows[trashView] = rows(isInTrash)
+    }
+
+    private func isInTrash(_ message: Message) -> Bool { message.labels.contains(trash.id) }
+
+    var toolbarItem: NSToolbarItem {
+        get throws {
+            try #require(window.toolbar?.items.first { $0.itemIdentifier == .trash })
+        }
+    }
+
+    func select(_ row: Int) {
+        table.selectRowIndexes([row], byExtendingSelection: false)
+    }
+
+    /// Lets the changes be made, and the list and the reader hear of them.
+    func settle() async throws {
+        await session.actions.finish()
+        workOutRows()
+        var reloads = 0
+        let onChange = controller.listController.onChange
+        controller.listController.onChange = {
+            onChange()
+            reloads += 1
+        }
+        events.yield(.viewsChanged([engine.inbox, trashView]))
+        try await until { reloads > 0 }
+        controller.listController.onChange = onChange
+        // The reader hears in a task of its own.
+        try await until {
+            guard let shown = self.pane.reader.shown else { return true }
+            let reader = self.pane.reader
+            let all = self.engine.threadMessages[shown.threadID]!
+            return all.allSatisfy { message in
+                reader.messages.first { $0.id == message.id }.map { $0 == message }
+                    ?? (reader.inTrash != self.isInTrash(message))
+            }
+        }
+    }
+
+    func messageView(_ index: Int) throws -> MessageView {
+        try #require(pane.messageViews.first { $0.messageID == messages[index].id })
+    }
+
+    /// Where the Messages in Trash are among `messages`.
+    var trashed: [Int] {
+        messages.indices.filter { index in
+            let thread = engine.threadMessages[messages[index].threadId]!
+            return thread.contains { $0.id == messages[index].id && isInTrash($0) }
+        }
+    }
+}
+
+/// As typed on an American keyboard, a British one and a German one.
+@MainActor
+@Test func theDeleteKeyWorksHoweverAKeyboardTypesIt() throws {
+    let deletes = [("#", [.shift]), ("3", [.option]), ("#", [])] as [(String, NSEvent.ModifierFlags)]
+    let others = [("3", []), ("#", [.command]), ("3", [.shift])] as [(String, NSEvent.ModifierFlags)]
+    for pane in [ThreadTableView(), ReaderDocumentView()] as [any ChangesMail] {
+        var deleted = 0
+        pane.onDelete = { deleted += 1 }
+        func press(_ ignoring: String, _ modifiers: NSEvent.ModifierFlags, types: String) throws {
+            pane.keyDown(
+                with: try #require(
+                    NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                        windowNumber: 0, context: nil, characters: types,
+                        charactersIgnoringModifiers: ignoring, isARepeat: false, keyCode: 20)))
+        }
+        for (ignoring, modifiers) in deletes { try press(ignoring, modifiers, types: "#") }
+        #expect(deleted == 3)
+        try press(others[0].0, others[0].1, types: "3")
+        try press(others[1].0, others[1].1, types: "#")
+        try press(others[2].0, others[2].1, types: "£")
+        #expect(deleted == 3)
+    }
+}
+
+@MainActor
+@Test func aDeleteTakesTheWholeThreadAndMovesOnAndUndoPutsItBack() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    #expect(try window.toolbarItem.isEnabled && window.toolbarItem.label == "Delete")
+
+    window.table.keyDown(with: try key("#", code: 42))
+    // At once, so a second key acts on the next one.
+    #expect(window.list.selectedThreadID == window.threads[1])
+    #expect(window.pane.reader.shown?.threadID == window.threads[1])
+    try await window.settle()
+    #expect(window.trashed == [0, 1, 2])
+    #expect(window.list.count == 2 && window.table.selectedRow == 0)
+
+    #expect(window.controller.validateMenuItem(window.menuItem))
+    #expect(window.menuItem.title == "Delete")
+    window.controller.trashThread(window.menuItem)
+    window.controller.trashThread(try window.toolbarItem)
+    #expect(window.pane.reader.shown == nil)
+    try await window.settle()
+    #expect(window.trashed == [0, 1, 2, 3, 4])
+    #expect(window.list.count == 0 && window.table.selectedRow == -1)
+    #expect(!window.controller.validateMenuItem(window.menuItem))
+    #expect(try !window.toolbarItem.isEnabled)
+
+    let undo = try #require(window.window.undoManager)
+    #expect(undo.undoMenuItemTitle == "Undo Delete")
+    undo.undo()
+    try await window.settle()
+    #expect(window.trashed == [0, 1, 2, 3])
+}
+
+@MainActor
+@Test func holdingADeleteKeyDeletesOnce() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(1)
+    window.controller.listController.openSelected()
+    window.window.makeFirstResponder(window.pane.documentView)
+    let press = try key("#", code: 42, isARepeat: true)
+    window.controller.currentEvent = { press }
+
+    window.pane.documentView.keyDown(with: press)
+    window.controller.trashThread(window.menuItem)
+    window.controller.trashMessage(window.messageItem)
+
+    await window.session.actions.finish()
+    #expect(window.trashed == [])
+}
+
+/// The reader showed it from the Inbox, which is no longer on show.
+@MainActor
+@Test func aThreadDeletedFromTheReaderLeavesItWhateverViewIsOnShow() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(1)
+    window.controller.listController.openSelected()
+    window.list.show(window.trashView)
+    window.window.makeFirstResponder(window.pane.documentView)
+
+    window.pane.documentView.keyDown(with: try key("#", code: 42))
+
+    #expect(window.pane.reader.shown == nil)
+    #expect(window.window.firstResponder === window.table)
+    try await window.settle()
+    #expect(window.trashed == [3])
+    #expect(window.list.selectedThreadID == nil)
+}
+
+@MainActor
+@Test func theTrashOffersToMoveItsMailOutAndNothingElse() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    for row in [2, 1] {
+        window.select(row)
+        window.controller.trashThread(nil)
+    }
+    try await window.settle()
+    window.list.show(window.trashView)
+    #expect(window.list.count == 2)
+    window.select(0)
+    window.controller.listController.openSelected()
+    #expect(window.pane.reader.inTrash)
+
+    let item = try window.toolbarItem
+    #expect(item.isEnabled && item.label == "Move Out of Trash")
+    #expect(window.controller.validateMenuItem(window.menuItem))
+    #expect(window.menuItem.title == "Move Out of Trash")
+    let archive = NSMenuItem(
+        title: "", action: #selector(MainWindowController.archiveThread(_:)), keyEquivalent: "")
+    #expect(!window.controller.validateMenuItem(archive))
+    // It is in Trash already, and the key never takes it out.
+    window.table.keyDown(with: try key("#", code: 42))
+    window.table.keyDown(with: try key("e", code: 14))
+    await window.session.actions.finish()
+    #expect(window.trashed == [3, 4] && window.list.selectedThreadID == window.threads[1])
+
+    window.controller.trashThread(window.menuItem)
+    #expect(window.list.selectedThreadID == window.threads[2])
+    #expect(window.pane.reader.shown?.threadID == window.threads[2])
+    window.controller.trashThread(item)
+    #expect(window.pane.reader.shown == nil)
+    try await window.settle()
+    #expect(window.trashed == [])
+    #expect(window.list.count == 0 && window.list.emptyText == "No Mail in Trash")
+}
+
+@MainActor
+@Test func oneMessageIsDeletedFromItsButtonAndTheReaderKeepsTheKeyboard() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    // Only an open Message has a button, and it says what it does.
+    #expect(try window.messageView(0).moveButton.isHidden)
+    let newest = try window.messageView(2)
+    #expect(!newest.moveButton.isHidden && newest.moveButton.isEnabled)
+    #expect(newest.moveButton.accessibilityLabel() == "Delete Message")
+    #expect(window.window.makeFirstResponder(newest.header))
+
+    newest.moveButton.performClick(nil)
+    #expect(!newest.moveButton.isEnabled)
+    try await window.settle()
+
+    #expect(window.trashed == [2])
+    #expect(window.window.undoManager?.undoMenuItemTitle == "Undo Delete Message")
+    // The rest stay, where they were.
+    #expect(window.pane.messageViews.map(\.messageID) == window.messages.prefix(2).map(\.id))
+    #expect(window.list.selectedThreadID == window.threads[0])
+    #expect(window.window.firstResponder === window.pane.documentView)
+    let line = window.pane.othersLine
+    #expect(!line.isHidden && line.accessibilityLabel() == "1 message in Trash")
+
+    // Tab reaches the line, and Return shows the Message, which can come back.
+    window.pane.documentView.keyDown(with: try key("\t", code: 48))
+    #expect(window.window.firstResponder === line)
+    line.keyDown(with: try key("\r", code: 36))
+    #expect(line.isAccessibilityExpanded() && window.window.firstResponder === line)
+    let deleted = try window.messageView(2)
+    #expect(deleted.header.accessibilityLabel()?.contains("In Trash") == true)
+    #expect(deleted.moveButton.accessibilityLabel() == "Move Message Out of Trash")
+    deleted.moveButton.performClick(nil)
+    try await window.settle()
+    #expect(window.trashed == [])
+    // The line went, and it had the keyboard.
+    #expect(line.isHidden && window.window.firstResponder === window.pane.documentView)
+}
+
+@MainActor
+@Test func theMenusOneMessageIsTheOneWithTheKeyboard() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    let item = window.messageItem
+    // The list has it, then the reader, but none of its three Messages.
+    #expect(!window.controller.validateMenuItem(item))
+    window.window.makeFirstResponder(window.pane.documentView)
+    #expect(!window.controller.validateMenuItem(item))
+
+    window.window.makeFirstResponder(try window.messageView(1).header)
+    #expect(window.controller.validateMenuItem(item) && item.title == "Delete Message")
+    window.controller.trashMessage(item)
+    try await window.settle()
+    #expect(window.trashed == [1])
+
+    // A Thread of one Message goes whole, and the reader moves on.
+    window.select(1)
+    window.controller.listController.openSelected()
+    window.window.makeFirstResponder(window.pane.documentView)
+    #expect(window.controller.validateMenuItem(item))
+    window.controller.trashMessage(item)
+    #expect(window.pane.reader.shown?.threadID == window.threads[2])
+    try await window.settle()
+    #expect(window.trashed == [1, 3])
+}
+
+/// Each goes before the one before it has been made.
+@MainActor
+@Test func deletingEveryMessageOneByOneMovesOnWithTheLast() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    for index in 0..<2 { window.pane.reader.toggle(window.messages[index].id) }
+    let buttons = try (0..<3).map { try window.messageView($0).moveButton }
+
+    buttons[0].performClick(nil)
+    buttons[1].performClick(nil)
+    #expect(window.pane.reader.shown?.threadID == window.threads[0])
+    buttons[2].performClick(nil)
+
+    #expect(window.pane.reader.shown?.threadID == window.threads[1])
+    #expect(window.list.selectedThreadID == window.threads[1])
+    try await window.settle()
+    #expect(window.trashed == [0, 1, 2])
+}
+
+@MainActor
+@Test func nothingCanBeDeletedWithNoTrashOrWhileSigningOut() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(1)
+    window.controller.listController.openSelected()
+    window.window.makeFirstResponder(window.pane.documentView)
+    let button = try window.messageView(3).moveButton
+    let item = try window.toolbarItem
+    func offered() -> [Bool] {
+        [
+            item.isEnabled, button.isEnabled,
+            window.controller.validateMenuItem(window.menuItem),
+            window.controller.validateMenuItem(window.messageItem),
+        ]
+    }
+    #expect(offered() == [true, true, true, true])
+
+    let labels = window.engine.moreLabels
+    window.engine.moreLabels = []
+    try await window.settle()
+    #expect(offered() == [false, false, false, false])
+    window.engine.moreLabels = labels
+    try await window.settle()
+    #expect(offered() == [true, true, true, true])
+
+    let asking = ReadingTime()
+    window.engine.onSignOut = { try? await asking.wait() }
+    window.engine.signOutError = .Offline
+    let signOut = Task { try await window.session.signOut(warnedOf: 0) }
+    try await until { asking.begun == 1 && !item.isEnabled }
+    #expect(offered() == [false, false, false, false])
+    asking.end()
+    _ = try? await signOut.value
+    try await until { item.isEnabled }
+    #expect(offered() == [true, true, true, true])
+}
+
 // MARK: - Signing out
 
 @MainActor

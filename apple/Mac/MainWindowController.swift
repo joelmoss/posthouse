@@ -42,10 +42,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         sidebar.canCollapse = true
 
         // The reader shows the Thread opened from the list until another is, even after it leaves
-        // the View, unless it was archived here.
+        // the View, unless it was archived or deleted here.
         readerController = ReaderViewController(session: session, reader: Reader(session: session))
-        listController.onOpen = { [readerController] mailboxID, threadID in
-            readerController.reader.open(mailboxID: mailboxID, threadID: threadID)
+        listController.onOpen = { [readerController] mailboxID, threadID, fromTrash in
+            readerController.reader.open(
+                mailboxID: mailboxID, threadID: threadID, fromTrash: fromTrash)
         }
         let list = NSSplitViewItem(contentListWithViewController: listController)
         list.minimumThickness = 280
@@ -87,7 +88,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         for pane in [listController.tableView, readerController.documentView] as [any ChangesMail] {
             pane.onMark = { [weak self] flag in self?.mark(flag, set: nil) }
             pane.onArchive = { [weak self] in self?.archiveThread(nil) }
+            pane.onDelete = { [weak self] in self?.move(.delete) }
         }
+        readerController.canMove = { [weak self] in self?.canMove($0, message: $1) ?? false }
+        readerController.onMove = { [weak self] in self?.move($0, message: $1) }
         listController.onChange = { [weak self] in self?.showMarks() }
         readerController.onChange = { [weak self] in self?.showMarks() }
         session.actions.onFailure = { [weak self] in
@@ -103,52 +107,123 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         fatalError("not from a nib")
     }
 
-    // MARK: - Archiving and marking mail
+    // MARK: - Moving and marking mail
+
+    /// A Thread to act on: its Messages in Trash, or the rest.
+    private struct Target {
+        var mailboxID: Uuid
+        var threadID: Uuid
+        var inTrash: Bool
+        var shows: (MarkedFlag) -> Bool
+    }
 
     /// The Thread the commands act on: the reader's while the keyboard is there, or the one
     /// selected in the list. With none selected, the reader's all the same.
-    private var target: (mailboxID: Uuid, threadID: Uuid, shows: (MarkedFlag) -> Bool)? {
-        let reader = readerController.reader
+    private var target: Target? {
         let list = listController.list
         if !readerHasKeyboard, list.selectedThreadID != nil {
             // None for the moment while a sync moves its row, rather than another Thread.
             guard let mailboxID = list.view?.mailboxId, let row = list.selectedRow else {
                 return nil
             }
-            return (mailboxID, row.threadId, row.shows)
+            return Target(
+                mailboxID: mailboxID, threadID: row.threadId, inTrash: list.labelRole == .trash,
+                shows: row.shows)
         }
-        guard let shown = reader.shown, !reader.messages.isEmpty else { return nil }
-        return (shown.mailboxID, shown.threadID, reader.messages.shows)
+        return readerTarget
+    }
+
+    private var readerTarget: Target? {
+        let reader = readerController.reader
+        guard let shown = reader.shown, !reader.mainMessages.isEmpty else { return nil }
+        return Target(
+            mailboxID: shown.mailboxID, threadID: shown.threadID, inTrash: reader.inTrash,
+            shows: reader.mainMessages.shows)
     }
 
     private var readerHasKeyboard: Bool {
         (window?.firstResponder as? NSView)?.isDescendant(of: readerController.view) ?? false
     }
 
-    /// Archives the Thread, and moves on to the next if that takes it out of the Inbox on show.
-    @objc func archiveThread(_ sender: Any?) {
-        // Whichever key it is, held down it would go on through the whole Inbox.
-        if let event = currentEvent(), event.type == .keyDown, event.isARepeat { return }
-        guard canArchive, let target else {
+    /// Whichever key it is, held down it would go on through the whole View.
+    private var keyIsHeld: Bool {
+        guard let event = currentEvent(), event.type == .keyDown else { return false }
+        return event.isARepeat
+    }
+
+    @objc func archiveThread(_ sender: Any?) { move(.archive) }
+
+    /// Moves the Thread to Trash, or out of it, as the menu's or the toolbar's title offered.
+    @objc func trashThread(_ sender: Any?) {
+        move(.trash(of: Self.offered(by: sender) == false))
+    }
+
+    /// As `trashThread`, for the one Message in the reader that has the keyboard.
+    @objc func trashMessage(_ sender: Any?) {
+        guard let message = readerController.messageWithKeyboard else {
             NSSound.beep()
             return
         }
-        session.actions.archive(
-            mailboxID: target.mailboxID, threadID: target.threadID, undo: window?.undoManager)
-        moveOn(from: target.threadID, in: target.mailboxID)
+        move(.trash(of: Self.offered(by: sender) == false), message: message.id)
+    }
+
+    /// Moves the Thread, and goes on to the next if that takes it out of the View on show.
+    private func move(_ move: MailMove) {
+        guard !keyIsHeld else { return }
+        guard let target, canMove(move, target) else {
+            NSSound.beep()
+            return
+        }
+        self.move(move, target)
+    }
+
+    private func move(_ move: MailMove, _ target: Target) {
+        session.actions.move(
+            move, mailboxID: target.mailboxID, threadID: target.threadID,
+            undo: window?.undoManager)
+        moveOn(from: target, after: move)
         showMarks()
     }
 
-    /// Selects the Thread next to one that is leaving the Inbox on show, at once, so the next key
+    /// Moves one of the reader's Messages. When it is all that is left of what the Thread is shown
+    /// for, that moves the Thread.
+    private func move(_ move: MailMove, message messageID: Uuid) {
+        guard !keyIsHeld else { return }
+        guard canMove(move, message: messageID), let target = readerTarget else {
+            NSSound.beep()
+            return
+        }
+        let others = readerController.reader.mainMessages.map(\.id).filter {
+            $0 != messageID && !session.actions.isUnderWay(move, of: $0)
+        }
+        if target.inTrash == move.isForTrash, others.isEmpty {
+            self.move(move, target)
+            return
+        }
+        session.actions.move(
+            move, mailboxID: target.mailboxID, threadID: target.threadID, messageID: messageID,
+            undo: window?.undoManager)
+        showMarks()
+    }
+
+    /// Selects the Thread next to one that is leaving the View on show, at once, so the next key
     /// acts on that. If the reader showed the one leaving, it opens the next, or empties when there
-    /// is none. The keyboard stays in its pane.
-    private func moveOn(from threadID: Uuid, in mailboxID: Uuid) {
+    /// is none. The keyboard stays in its pane. A deleted Thread leaves the reader whatever View is
+    /// on show.
+    private func moveOn(from target: Target, after move: MailMove) {
         let (list, reader) = (listController.list, readerController.reader)
-        guard list.labelRole == .inbox, list.view?.mailboxId == mailboxID else { return }
-        let wasOpen = reader.shown.map { $0 == (mailboxID, threadID) } ?? false
-        guard wasOpen || list.selectedThreadID == threadID else { return }
-        let next = list.neighbour(of: threadID) { [actions = session.actions] in
-            actions.isLeavingInbox(mailboxID: mailboxID, threadID: $0)
+        let wasOpen =
+            reader.shown.map { $0 == (target.mailboxID, target.threadID) } ?? false
+            && reader.inTrash == target.inTrash
+        let view = list.view.flatMap {
+            $0.mailboxId == target.mailboxID && move.leaves(list.labelRole) ? $0 : nil
+        }
+        let wasSelected = view != nil && list.selectedThreadID == target.threadID
+        guard wasSelected || wasOpen && (view != nil || move == .delete) else { return }
+        let next = view.flatMap { view in
+            list.neighbour(of: target.threadID) { [actions = session.actions] in
+                actions.isLeaving(view, threadID: $0)
+            }
         }
         if let next { listController.select(row: next) }
         guard wasOpen else { return }
@@ -161,10 +236,23 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         }
     }
 
-    private var canArchive: Bool {
-        guard session.takesChanges, let target else { return false }
-        return session.actions.canArchive(
-            mailboxID: target.mailboxID, threadID: target.threadID)
+    private func canMove(_ move: MailMove, _ target: Target?) -> Bool {
+        guard session.takesChanges, let target, target.inTrash == move.isForTrash else {
+            return false
+        }
+        return session.actions.canMove(
+            move, mailboxID: target.mailboxID, threadID: target.threadID)
+    }
+
+    /// Whether the reader's Message, which is where the move takes it from, can be moved.
+    private func canMove(_ move: MailMove, message messageID: Uuid) -> Bool {
+        let reader = readerController.reader
+        guard session.takesChanges, let shown = reader.shown,
+            let message = reader.messages.first(where: { $0.id == messageID }),
+            reader.isInTrash(message) == move.isForTrash
+        else { return false }
+        return session.actions.canMove(
+            move, mailboxID: shown.mailboxID, threadID: shown.threadID, messageID: messageID)
     }
 
     /// Sets or clears the Flag, or switches it when `set` is nil.
@@ -175,7 +263,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         }
         session.actions.mark(
             flag, set: set, mailboxID: target.mailboxID, threadID: target.threadID,
-            undo: window?.undoManager)
+            inTrash: target.inTrash, undo: window?.undoManager)
     }
 
     /// From a menu or the toolbar, whose item's tag is what its title offered, so it does that
@@ -204,7 +292,22 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(archiveThread(_:)) { return canArchive }
+        switch menuItem.action {
+        case #selector(archiveThread(_:)): return canMove(.archive, target)
+        case #selector(trashThread(_:)):
+            let target = target
+            let move = MailMove.trash(of: target?.inTrash ?? false)
+            menuItem.title = move.title()
+            menuItem.tag = move == .delete ? Self.setTag : Self.clearTag
+            return canMove(move, target)
+        case #selector(trashMessage(_:)):
+            let message = readerController.messageWithKeyboard
+            let move = MailMove.trash(of: message.map(readerController.reader.isInTrash) ?? false)
+            menuItem.title = move.title(oneMessage: true)
+            menuItem.tag = move == .delete ? Self.setTag : Self.clearTag
+            return message.map { canMove(move, message: $0.id) } ?? false
+        default: break
+        }
         guard let flag = Self.flag(of: menuItem.action) else { return true }
         let target = target
         let set = target.map { !$0.shows(flag) } ?? true
@@ -214,24 +317,33 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     }
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
-        if item.action == #selector(archiveThread(_:)) { return canArchive }
-        guard let flag = Self.flag(of: item.action) else { return true }
+        if item.action == #selector(archiveThread(_:)) { return canMove(.archive, target) }
         let target = target
-        let set = target.map { !$0.shows(flag) } ?? true
-        let title = flag.title(set: set)
-        if item.label != title || item.image == nil {
-            item.label = title
-            item.toolTip = title
-            item.image = NSImage(
-                systemSymbolName: flag.symbol(set: set), accessibilityDescription: title)
+        if item.action == #selector(trashThread(_:)) {
+            let move = MailMove.trash(of: target?.inTrash ?? false)
+            offer(move.title(), symbol: move.symbol, set: move == .delete, on: item)
+            return canMove(move, target)
         }
-        item.tag = set ? Self.setTag : Self.clearTag
+        guard let flag = Self.flag(of: item.action) else { return true }
+        let set = target.map { !$0.shows(flag) } ?? true
+        offer(flag.title(set: set), symbol: flag.symbol(set: set), set: set, on: item)
         return session.takesChanges && target != nil
     }
 
-    /// The toolbar follows the Thread as it changes, not only once the person does something.
+    private func offer(_ title: String, symbol: String, set: Bool, on item: NSToolbarItem) {
+        if item.label != title || item.image == nil {
+            item.label = title
+            item.toolTip = title
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        }
+        item.tag = set ? Self.setTag : Self.clearTag
+    }
+
+    /// The toolbar and the reader's buttons follow the Thread as it changes, not only once the person
+    /// does something.
     private func showMarks() {
         window?.toolbar?.validateVisibleItems()
+        readerController.showMoves()
     }
 
     /// The commands go while signing out, and come back if that fails.
@@ -260,8 +372,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
-            .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .archive, .markRead,
-            .markStarred,
+            .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .archive, .trash,
+            .markRead, .markStarred,
         ]
     }
 
@@ -276,6 +388,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         let action: Selector
         switch itemIdentifier {
         case .archive: action = #selector(archiveThread(_:))
+        case .trash: action = #selector(trashThread(_:))
         case .markRead: action = #selector(markRead(_:))
         case .markStarred: action = #selector(markStarred(_:))
         default: return nil
@@ -285,10 +398,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         item.target = self
         item.action = action
         if itemIdentifier == .archive {
-            item.label = "Archive"
-            item.toolTip = "Archive"
-            item.image = NSImage(
-                systemSymbolName: "archivebox", accessibilityDescription: "Archive")
+            offer(
+                MailMove.archive.title(), symbol: MailMove.archive.symbol, set: true, on: item)
         }
         item.isEnabled = validateToolbarItem(item)
         return item
@@ -307,12 +418,13 @@ final class MailWindow: NSWindow {
     }
 }
 
-/// A pane whose keys change mail: `e` archives it, `u` marks it as read or unread, and `s` stars
-/// it.
+/// A pane whose keys change mail: `e` archives it, `#` deletes it, `u` marks it as read or unread,
+/// and `s` stars it.
 @MainActor
 protocol ChangesMail: NSResponder {
     var onMark: (MarkedFlag) -> Void { get set }
     var onArchive: () -> Void { get set }
+    var onDelete: () -> Void { get set }
 }
 
 extension ChangesMail {
@@ -320,6 +432,12 @@ extension ChangesMail {
     func tookMailKey(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             .subtracting([.capsLock, .numericPad, .function])
+        // Typed with Shift on an American keyboard, with Option on a British one, and with neither
+        // on a German one.
+        if event.characters == "#", modifiers.subtracting([.shift, .option]).isEmpty {
+            onDelete()
+            return true
+        }
         guard modifiers.isEmpty else { return false }
         // Lowercased, since Caps Lock makes the s key "S".
         switch event.charactersIgnoringModifiers?.lowercased() {
@@ -344,8 +462,20 @@ extension MarkedFlag {
     }
 }
 
+extension MailMove {
+    /// The symbol of the button that makes it.
+    var symbol: String {
+        switch self {
+        case .archive: "archivebox"
+        case .delete: "trash"
+        case .takeOutOfTrash: "trash.slash"
+        }
+    }
+}
+
 extension NSToolbarItem.Identifier {
     static let archive = Self("Archive")
+    static let trash = Self("Trash")
     static let markRead = Self("MarkRead")
     static let markStarred = Self("MarkStarred")
 }
