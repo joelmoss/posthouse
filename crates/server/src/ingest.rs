@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::address::BaseAddress;
 use crate::audit::Actor;
+use crate::delivery_report;
 use crate::jobs;
 use crate::mailbox::{HeldMailbox, MailboxWrite};
 use crate::storage::{Hash, Storage};
@@ -619,7 +620,8 @@ pub(crate) async fn start_thread(
 }
 
 /// Threads Messages again that have just gained Junk, or lost it, as if they had just arrived with
-/// it or without it, in the order they came. A Thread left with no Messages goes.
+/// it or without it, in the order they came. A report goes back to the Thread of the message it is
+/// about. A Thread left with no Messages goes.
 pub(crate) async fn thread_again(
     held: &mut HeldMailbox,
     message_ids: &[Uuid],
@@ -628,7 +630,7 @@ pub(crate) async fn thread_again(
     let mailbox_id = held.mailbox_id();
     let version = held.take_version().await?;
     let messages = sqlx::query!(
-        r#"SELECT m.id, m.thread_id, m.subject, m.message_id_header,
+        r#"SELECT m.id, m.thread_id, m.raw_hash, m.subject, m.message_id_header,
                   ARRAY(SELECT r.referenced FROM message_references r
                         WHERE r.mailbox_id = m.mailbox_id AND r.message_id = m.id) AS "references!"
            FROM messages m
@@ -640,14 +642,22 @@ pub(crate) async fn thread_again(
     .fetch_all(&mut **held)
     .await?;
     for message in &messages {
-        // Not the Thread's key: a report is in the Thread of the message it is about, whose subject
-        // isn't its own.
+        // Not the Thread's key: a report may have been in the Thread of the message it is about,
+        // whose subject isn't its own.
         let keys = Keys {
             subject_key: &posthouse_mime::subject_key(&message.subject),
             message_id: message.message_id_header.as_deref(),
             references: &message.references,
         };
-        let thread_id = thread(held, mailbox_id, version, &keys, junk).await?;
+        let about = if junk {
+            None
+        } else {
+            delivery_report::thread_of_report(held, mailbox_id, &message.raw_hash).await?
+        };
+        let thread_id = match about {
+            Some(id) => id,
+            None => thread(held, mailbox_id, version, &keys, junk).await?,
+        };
         sqlx::query!(
             "UPDATE messages SET thread_id = $3, version = $4 WHERE mailbox_id = $1 AND id = $2",
             mailbox_id,

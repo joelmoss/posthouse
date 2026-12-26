@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT m.id, m.thread_id, m.subject, m.message_id_header,\n                  ARRAY(SELECT r.referenced FROM message_references r\n                        WHERE r.mailbox_id = m.mailbox_id AND r.message_id = m.id) AS \"references!\"\n           FROM messages m\n           WHERE m.mailbox_id = $1 AND m.id = ANY($2)\n           ORDER BY m.received_at, m.id",
+  "query": "SELECT m.id, m.thread_id, m.raw_hash, m.subject, m.message_id_header,\n                  ARRAY(SELECT r.referenced FROM message_references r\n                        WHERE r.mailbox_id = m.mailbox_id AND r.message_id = m.id) AS \"references!\"\n           FROM messages m\n           WHERE m.mailbox_id = $1 AND m.id = ANY($2)\n           ORDER BY m.received_at, m.id",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "raw_hash",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "raw_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "subject",
         "type_info": "Text",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "message_id_header",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "references!",
         "type_info": "ByteaArray",
         "origin": "Expression"
@@ -64,9 +75,10 @@
       false,
       false,
       false,
+      false,
       true,
       null
     ]
   },
-  "hash": "c16faa7e1a234500c1546c05eac76f54b94918feaf88e4fd9b218d1c791847aa"
+  "hash": "c5207bb9214b170d47275270ad49fc0205225de7836bee16480126c677ebfd9d"
 }

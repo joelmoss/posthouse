@@ -3,16 +3,19 @@
 
 mod common;
 
+use axum::body::Body;
 use bytes::Bytes;
-use common::mail::{delete_message, restore};
+use common::mail::{delete_message, give_access, label, member, restore};
 use common::postfix::OnData;
 use common::reports::{Failed, Listening, NO_SUCH, postfix_report, report_on};
 use common::sender::{FROM, MESSAGE, Sender};
+use common::{mail, request, send, signed_in_user};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::Settle;
 use posthouse_server::ingest::{Ingest, Outcome};
 use posthouse_server::jobs::Ran;
 use posthouse_server::{history, sending};
+use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -651,6 +654,49 @@ async fn a_report_about_a_message_in_junk_starts_a_thread(db: PgPool) {
     assert_eq!(report.labels, ["inbox"]);
     let own = "SELECT count(*) FROM threads WHERE NOT junk";
     assert_eq!(count(&db, own).await, 1);
+}
+
+/// Undone or marked as not Junk, the Action is the same.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_report_taken_out_of_junk_goes_back_to_the_message_it_is_about(db: PgPool) {
+    let (joel, delivery) = handed_over(&db).await;
+    let postfix = Listening::start(&joel).await;
+    postfix.bring(&report_on(delivery, &[ANN_IS_UNKNOWN])).await;
+    let junk = label(&db, joel.mailbox, "Junk", Some("junk")).await;
+    let (app, user, token) = signed_in_user(&db).await;
+    member(&db, joel.workspace, user).await;
+    give_access(&db, joel.workspace, joel.mailbox, user).await;
+    let swap = async |message: Uuid, add: Uuid, remove: Uuid| {
+        let batch = json!({ "history": mail::history(&db).await, "actions": [{
+            "id": Uuid::now_v7(), "type": "change_labels",
+            "message_ids": [message], "add": [add], "remove": [remove]
+        }] });
+        let request = request("POST", &format!("/v1/mailboxes/{}/actions", joel.mailbox))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(batch.to_string()))
+            .unwrap();
+        let response = send(&app, request).await;
+        assert_eq!(response.body["results"][0]["status"], "applied");
+    };
+    let filed = report(&joel).await;
+    let (message, thread) = sent(&joel, delivery).await;
+
+    swap(filed.id, junk, joel.inbox).await;
+    assert_ne!(report(&joel).await.thread_id, thread);
+    swap(filed.id, joel.inbox, junk).await;
+
+    assert_eq!(report(&joel).await.thread_id, thread);
+    assert_eq!(count(&db, "SELECT count(*) FROM threads").await, 1);
+
+    // While the message it is about is in Junk itself, it starts a Thread.
+    swap(filed.id, junk, joel.inbox).await;
+    swap(message, junk, joel.inbox).await;
+    swap(filed.id, joel.inbox, junk).await;
+    let own = report(&joel).await.thread_id;
+    assert_ne!(own, sent(&joel, delivery).await.1);
+    let genuine = "SELECT count(*) FROM threads WHERE NOT junk";
+    assert_eq!(count(&db, genuine).await, 1);
 }
 
 /// It is filed, never sent, so nothing about it can fail. It says that no

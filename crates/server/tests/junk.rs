@@ -190,28 +190,28 @@ async fn a_message_marked_as_junk_leaves_its_thread_alone_and_later_mail_never_j
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_reply_taken_out_of_junk_rejoins_its_conversation_in_the_inbox(db: PgPool) {
+async fn a_reply_taken_out_of_junk_rejoins_its_thread_in_the_inbox(db: PgPool) {
     let joel = Joel::new(&db).await;
     let lunch = joel.arrives("lunch", "Lunch", &[]).await;
     let reply = joel
         .scanned("add header", "reply", "Re: Lunch", &["lunch"])
         .await;
-    let (conversation, junk) = (joel.synced(lunch).await, joel.synced(reply).await);
-    assert_ne!(junk.thread, conversation.thread);
+    let (before, junk) = (joel.synced(lunch).await, joel.synced(reply).await);
+    assert_ne!(junk.thread, before.thread);
 
     joel.act(&joel.mark_not_junk(&[reply])).await;
 
     let back = joel.synced(reply).await;
-    assert_eq!(back.thread, conversation.thread);
+    assert_eq!(back.thread, before.thread);
     assert_eq!(back.labels, [joel.inbox]);
     assert!(back.version > junk.version);
-    assert_eq!(joel.synced(lunch).await, conversation);
+    assert_eq!(joel.synced(lunch).await, before);
     let threads = joel.threads().await;
     assert_eq!(threads.len(), 1, "the emptied Thread is gone: {threads:?}");
 
     // Marked again, it leaves again.
     joel.act(&joel.mark_junk(&[reply])).await;
-    assert_ne!(joel.thread(reply).await, conversation.thread);
+    assert_ne!(joel.thread(reply).await, before.thread);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -293,7 +293,7 @@ async fn messages_marked_together_each_get_a_thread_and_come_back_to_one(db: PgP
     );
 }
 
-/// A report is in the Thread of the message it is about, whose subject isn't its own.
+/// It only looks like a report on the message whose Thread it is in: no Delivery had it.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_message_is_threaded_by_its_own_subject_not_its_threads(db: PgPool) {
     let joel = Joel::new(&db).await;

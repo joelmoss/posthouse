@@ -214,16 +214,7 @@ async fn file(
     let parsed = ingest::read(&raw);
     // Not by ingest's rules: a report's subject isn't the message's, and what
     // it says of the message could have been written by a recipient.
-    let thread_id = sqlx::query_scalar!(
-        "SELECT m.thread_id FROM messages m
-         JOIN threads t ON t.mailbox_id = m.mailbox_id AND t.id = m.thread_id
-         WHERE m.mailbox_id = $1 AND m.id = $2 AND NOT t.junk",
-        about.mailbox_id,
-        about.message_id
-    )
-    .fetch_optional(&mut *write)
-    .await?;
-    let thread_id = match thread_id {
+    let thread_id = match thread_about(&mut write, about.mailbox_id, about.message_id).await? {
         Some(id) => id,
         None => {
             ingest::start_thread(&mut write, about.mailbox_id, &parsed.subject_key, false).await?
@@ -248,6 +239,45 @@ async fn file(
         "told the sender that a Delivery failed"
     );
     Ok(())
+}
+
+/// The Thread a report about this Message goes in: the Message's own, unless it has gone or is in
+/// Junk.
+async fn thread_about(
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar!(
+        "SELECT m.thread_id FROM messages m
+         JOIN threads t ON t.mailbox_id = m.mailbox_id AND t.id = m.thread_id
+         WHERE m.mailbox_id = $1 AND m.id = $2 AND NOT t.junk",
+        mailbox_id,
+        message_id
+    )
+    .fetch_optional(held)
+    .await
+}
+
+/// The Thread that a report filed here goes back to when it is taken out of Junk, by the rule that
+/// filed it. Nothing if the message with this hash isn't a report, whatever it looks like.
+pub(crate) async fn thread_of_report(
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    raw_hash: &[u8],
+) -> sqlx::Result<Option<Uuid>> {
+    let about = sqlx::query_scalar!(
+        "SELECT d.message_id FROM delivery_reports r JOIN deliveries d ON d.id = r.delivery_id
+         WHERE r.raw_hash = $2 AND d.mailbox_id = $1",
+        mailbox_id,
+        raw_hash
+    )
+    .fetch_optional(&mut *held)
+    .await?;
+    match about {
+        Some(message_id) => thread_about(held, mailbox_id, message_id).await,
+        None => Ok(None),
+    }
 }
 
 /// Takes the reports the outbound Postfix writes, on a listener that nothing
