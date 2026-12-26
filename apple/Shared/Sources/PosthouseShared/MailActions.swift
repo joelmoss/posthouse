@@ -347,8 +347,8 @@ extension Engine {
         try labels(mailboxId: mailboxID).first { $0.role == role }?.id
     }
 
-    /// What the move does to those of the Messages it is for, or nil if the Mailbox lacks a Label it
-    /// needs. Archiving takes Inbox off those that carry it, and leaves what is in Trash alone.
+    /// What the move does to the Messages, or nil if the Mailbox lacks a Label it needs. The engine
+    /// passes over those it wouldn't alter, such as one in Trash already. Archiving takes Inbox off those that carry it, and leaves what is in Trash alone.
     fileprivate func change(for move: MailMove, of messages: [Message], in mailboxID: Uuid) throws
         -> LabelChange?
     {
@@ -363,12 +363,10 @@ extension Engine {
             return LabelChange(messageIds: ids(inInbox), add: [archive], remove: [inbox])
         case .delete:
             guard let trash else { return nil }
-            let kept = messages.filter { !$0.isIn(trash) }
-            return LabelChange(messageIds: ids(kept), add: [trash], remove: [])
+            return LabelChange(messageIds: ids(messages), add: [trash], remove: [])
         case .takeOutOfTrash:
             guard let trash else { return nil }
-            let trashed = messages.filter { $0.isIn(trash) }
-            return LabelChange(messageIds: ids(trashed), add: [], remove: [trash])
+            return LabelChange(messageIds: ids(messages), add: [], remove: [trash])
         }
     }
 }
