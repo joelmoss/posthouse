@@ -2,8 +2,8 @@
 //!
 //! A built message is one that no mail server on its way needs to change, since a change would break
 //! its signature: every line is ASCII, ends in CRLF, and is well within the 78 characters that mail
-//! asks for, but for an address that is longer. The same draft always gives the same bytes, so its
-//! content hash says whether it has been saved.
+//! asks for, but for an address or a quoted name that is longer. The same draft always gives the same
+//! bytes, so its content hash says whether it has been saved.
 
 use mail_parser::{DateTime, MessageParser, PartKind};
 use std::fmt::Write;
@@ -109,10 +109,7 @@ pub fn read_draft(raw: &[u8]) -> Option<Draft> {
         return None;
     }
     let text = part.text().unwrap_or_default().replace("\r\n", "\n");
-    let list = |people: Vec<Recipient>| {
-        let people: Vec<String> = people.iter().map(shown).collect();
-        people.join(", ")
-    };
+    let list = |people: Vec<Recipient>| shown_list(&people);
     Some(Draft {
         from: list(root.all_from().flat_map(read_people).collect()),
         to: list(root.all_to().flat_map(read_people).collect()),
@@ -144,6 +141,23 @@ fn read_people(list: mail_parser::AddressList<'_>) -> Vec<Recipient> {
         .collect()
 }
 
+/// The list as a person would type it, which reads as the same people.
+fn shown_list(people: &[Recipient]) -> String {
+    let join = |shown: &dyn Fn(&Recipient) -> String| {
+        let people: Vec<String> = people.iter().map(shown).collect();
+        people.join(", ")
+    };
+    let list = join(&shown);
+    if recipients(&list) == people {
+        return list;
+    }
+    // Something unfinished would run into what is after it, or be read as someone.
+    join(&|recipient| match recipient {
+        Recipient::Unfinished(text) => quoted(text),
+        person => shown(person),
+    })
+}
+
 /// A recipient as a person would type it.
 fn shown(recipient: &Recipient) -> String {
     match recipient {
@@ -165,8 +179,6 @@ fn shown(recipient: &Recipient) -> String {
     }
 }
 
-const LINE_BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
-
 /// The people in a list, in order.
 fn recipients(list: &str) -> Vec<Recipient> {
     let mut found = Vec::new();
@@ -182,41 +194,49 @@ fn recipients(list: &str) -> Vec<Recipient> {
 }
 
 /// How long the first recipient of the list is, up to what parts it from the next: a comma, a
-/// semicolon or a line break. A quoted name at its start and an address in brackets can hold the
-/// first two, but only if they end: one left open is a character like any other, or it would take
-/// the next person with it.
+/// semicolon or a line break. Only a quoted part at its start holds any of those.
 fn recipient_len(list: &str) -> usize {
-    let start = list.len() - list.trim_start_matches([' ', '\t']).len();
-    let mut at = start + quoted_len(&list[start..]).unwrap_or(0);
-    while let Some(c) = list[at..].chars().next() {
-        if matches!(c, ',' | ';') || LINE_BREAKS.contains(&c) {
-            return at;
-        }
-        at += c.len_utf8();
-        if c == '<'
-            && let Some(end) =
-                list[at..].find(|c| matches!(c, '<' | '>') || LINE_BREAKS.contains(&c))
-            && list[at + end..].starts_with('>')
-        {
-            at += end;
-        }
-    }
-    at
+    let start = list.len() - list.trim_start_matches(is_blank).len();
+    let quoted = quoted_len(&list[start..]).unwrap_or(0);
+    let rest = &list[start + quoted..];
+    start + quoted + rest.find(is_separator).unwrap_or(rest.len())
 }
 
-/// How long the quoted text at the start of this is, with its quotes, if it ends on the same line.
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn is_separator(c: char) -> bool {
+    matches!(c, ',' | ';') || is_line_break(c)
+}
+
+/// A space of any kind, or a control character, which a header can't hold and so becomes one.
+fn is_blank(c: char) -> bool {
+    (c.is_whitespace() || c.is_control()) && !is_line_break(c)
+}
+
+/// How long the quoted part at the start of this is, with its quotes. It is one only if it closes on
+/// the same line, where a quoted part can: before an address, a separator or the end. Any other quote
+/// is a character like the rest, or it would take the people after it along.
 fn quoted_len(text: &str) -> Option<usize> {
     let mut chars = text.char_indices();
     chars.next().filter(|(_, c)| *c == '"')?;
-    while let Some((at, c)) = chars.next() {
-        match c {
-            '"' => return Some(at + 1),
-            '\\' if chars.next().is_none_or(|(_, c)| LINE_BREAKS.contains(&c)) => return None,
-            c if LINE_BREAKS.contains(&c) => return None,
-            _ => {}
-        }
-    }
-    None
+    let mut escaped = false;
+    let end = chars.find(|(_, c)| {
+        let ends = is_line_break(*c) || *c == '"' && !escaped;
+        escaped = *c == '\\' && !escaped;
+        ends
+    });
+    let len = end.filter(|(_, c)| *c == '"')?.0 + 1;
+    let after = text[len..].trim_start_matches(is_blank).chars().next();
+    after
+        .is_none_or(|c| matches!(c, '<' | '@') || is_separator(c))
+        .then_some(len)
+}
+
+/// What a quoted part says, if that is all this is.
+fn unquoted(text: &str) -> Option<String> {
+    (quoted_len(text) == Some(text.len())).then(|| unescaped(&text[1..text.len() - 1]))
 }
 
 fn recipient(text: &str) -> Option<Recipient> {
@@ -225,23 +245,31 @@ fn recipient(text: &str) -> Option<Recipient> {
     if text.is_empty() {
         return None;
     }
-    let (name, address) = match text.strip_suffix('>').and_then(|t| t.rsplit_once('<')) {
-        Some((name, address)) => (name.trim(), address.trim()),
-        None => ("", text),
-    };
-    if !is_address(address) {
-        return Some(Recipient::Unfinished(text.to_owned()));
+    // Quotes round all of it say only where it ends.
+    let whole = unquoted(text);
+    let text = whole.as_deref().map_or(text, str::trim);
+    if text.is_empty() {
+        return None;
     }
-    let name = if quoted_len(name) == Some(name.len()) {
-        unescaped(&name[1..name.len() - 1])
-    } else {
-        name.to_owned()
-    };
-    let name = name.trim();
-    Some(Recipient::Person {
-        name: (!name.is_empty()).then(|| name.to_owned()),
-        address: address.to_owned(),
-    })
+    if is_address(text) {
+        return Some(Recipient::Person {
+            name: None,
+            address: text.to_owned(),
+        });
+    }
+    if whole.is_none()
+        && let Some((name, address)) = text.strip_suffix('>').and_then(|t| t.rsplit_once('<'))
+        && is_address(address.trim())
+    {
+        let name = name.trim();
+        let name = unquoted(name).unwrap_or_else(|| name.to_owned());
+        let name = name.trim();
+        return Some(Recipient::Person {
+            name: (!name.is_empty()).then(|| name.to_owned()),
+            address: address.trim().to_owned(),
+        });
+    }
+    Some(Recipient::Unfinished(text.to_owned()))
 }
 
 fn unescaped(quoted: &str) -> String {
@@ -270,7 +298,9 @@ fn is_address(text: &str) -> bool {
     };
     let atom = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b);
     let host = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-    text.len() <= LONGEST_ADDRESS
+    // Which a header would take for the start of an encoded word.
+    !text.contains("=?")
+        && text.len() <= LONGEST_ADDRESS
         && text
             .split_once('@')
             .is_some_and(|(local, domain)| dotted(local, &atom) && dotted(domain, &host))

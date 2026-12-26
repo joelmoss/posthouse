@@ -252,3 +252,172 @@ fn a_stray_quote_parts_nobody_and_joins_nobody() {
         assert_read_as(&to, &["j@example.org", "bob@example.org"], &to);
     }
 }
+
+#[test]
+fn an_open_quote_never_ends_at_someone_elses() {
+    assert_read_as(
+        "\"Ann, cy@example.org, \"Smith, John\" <j@example.org>",
+        &["cy@example.org", "j@example.org"],
+        "\"Ann, cy@example.org, \"Smith, John\" <j@example.org>",
+    );
+    assert_read_as(
+        "\"Ann, cy@example.org, 5\" Bob <bob@example.org>",
+        &["cy@example.org", "bob@example.org"],
+        "\"Ann, cy@example.org, \"5\\\" Bob\" <bob@example.org>",
+    );
+    // Nor at one put round a name as it is shown.
+    let shown = "\"Ann, cy@example.org, \"Bob \\\\ Co\" <bob@example.org>";
+    let people = ["cy@example.org", "bob@example.org"];
+    let typed = "\"Ann, cy@example.org, Bob \\ Co <bob@example.org>";
+    assert_read_as(typed, &people, shown);
+    assert_read_as(shown, &people, shown);
+    // This one would, so what is unfinished is shown in quotes of its own.
+    let typed = "\"Ann, cy@example.org, <Bob <bob@example.org>";
+    let shown = "\"\\\"Ann\", cy@example.org, \"<Bob\" <bob@example.org>";
+    assert_read_as(typed, &people, shown);
+    assert_read_as(shown, &people, shown);
+}
+
+#[test]
+fn any_blank_may_come_before_a_quoted_name() {
+    for blank in ["\u{a0}", "\u{3000}", "\t", " \u{2003} "] {
+        let typed = format!("a@example.org,{blank}\"Smith, John\"{blank}<j@example.org>{blank}");
+        assert_read_as(
+            &typed,
+            &["a@example.org", "j@example.org"],
+            "a@example.org, \"Smith, John\" <j@example.org>",
+        );
+    }
+}
+
+#[test]
+fn a_bracket_holds_one_address_and_nobody_else() {
+    let typed = "Ann <ann@example.org, cy@example.org, Bob> <bob@example.org>";
+    assert_read_as(
+        typed,
+        &["cy@example.org", "bob@example.org"],
+        "Ann <ann@example.org, cy@example.org, \"Bob>\" <bob@example.org>",
+    );
+}
+
+/// Whole recipients, broken ones and pieces, in any order.
+#[test]
+fn nobody_typed_is_ever_lost() {
+    let runs = std::env::var("POSTHOUSE_RECIPIENT_RUNS").map_or(3_000, |n| n.parse().unwrap());
+    let pieces = [
+        "Ann",
+        "Smith, John",
+        "\"Smith, John\"",
+        "\"Smith; \\\"J\\\"\"",
+        "Bob \\ Co",
+        "5\"",
+        "\"",
+        "\"\"",
+        "\\",
+        "\\\"",
+        "<",
+        ">",
+        "<>",
+        "< >",
+        "@",
+        "half@",
+        "\"a,b\"@example.org",
+        "(Cy, home)",
+        "(",
+        ")",
+        "\u{65e5}\u{672c}",
+        "J\u{f6}rg",
+        "<ann@example.org, cy>",
+        ".",
+        "=?utf-8?B?eA==?=",
+        ":",
+    ];
+    let parts = [
+        ",", ";", ", ", "; ", "\n", "\r\n", "\r", "\u{2028}", ",,", " , ",
+    ];
+    let blanks = ["", " ", "  ", "\t", "\u{a0}", "\u{3000}", "\u{b}", "\0"];
+    for run in 0..runs {
+        let mut random = fastrand::Rng::with_seed(run);
+        let mut typed = String::new();
+        // Where each address stands complete, or in brackets, between two separators.
+        let mut whole: Vec<(usize, String)> = Vec::new();
+        for n in 0..random.usize(1..9) {
+            let address = format!("person{n}@example.org");
+            match random.u8(..7) {
+                0..=1 => {
+                    whole.push((typed.len(), address.clone()));
+                    typed.push_str(&address);
+                }
+                2 => {
+                    typed.push_str(random.choice(&blanks).unwrap());
+                    whole.push((typed.len(), address.clone()));
+                    typed.push_str(&format!("Ann <{address}>"));
+                }
+                3 => typed.push_str(&format!("{}<{address}", random.choice(&pieces).unwrap())),
+                _ => {
+                    for _ in 0..random.usize(1..5) {
+                        typed.push_str(random.choice(&pieces).unwrap());
+                        typed.push_str(random.choice(&blanks).unwrap());
+                    }
+                }
+            }
+            typed.push_str(random.choice(&parts).unwrap());
+        }
+
+        let build = |to: &str| {
+            build_draft(&Draft {
+                to: to.into(),
+                ..draft()
+            })
+        };
+        let addresses =
+            |raw: &[u8]| -> Vec<String> { parse(raw).to.into_iter().map(|p| p.address).collect() };
+        let raw = build(&typed);
+        let people = addresses(&raw);
+        for (at, address) in &whole {
+            assert!(
+                people.contains(address) || is_quoted(&typed, *at),
+                "run {run}: {address} is lost from {typed:?}: {people:?}"
+            );
+        }
+        let shown = read_draft(&raw).unwrap().to;
+        let again = build(&shown);
+        assert_eq!(
+            addresses(&again),
+            people,
+            "run {run}: {typed:?} shown as {shown:?}"
+        );
+        assert_eq!(
+            read_draft(&again).unwrap().to,
+            shown,
+            "run {run}: {typed:?}"
+        );
+        assert_eq!(again, raw, "run {run}: {typed:?} shown as {shown:?}");
+    }
+}
+
+/// Whether this place in the list is in a quoted part that is well formed: it opens where a
+/// recipient begins, and where it closes comes an address, a separator or the end.
+fn is_quoted(list: &str, at: usize) -> bool {
+    let is_break = |c: char| "\n\r\u{2028}\u{2029}".contains(c);
+    let is_blank = |c: char| (c.is_whitespace() || c.is_control()) && !is_break(c);
+    let parts = |c: char| ",;".contains(c) || is_break(c);
+    list[..at].match_indices('"').any(|(open, _)| {
+        let begins = list[..open].trim_end_matches(is_blank);
+        if !(begins.is_empty() || begins.ends_with(parts)) {
+            return false;
+        }
+        let mut escaped = false;
+        let close = list[open + 1..].char_indices().find(|(_, c)| {
+            let is_end = is_break(*c) || *c == '"' && !escaped;
+            escaped = *c == '\\' && !escaped;
+            is_end
+        });
+        close.filter(|(_, c)| *c == '"').is_some_and(|(len, _)| {
+            let end = open + 1 + len;
+            let after = list[end + 1..].trim_start_matches(is_blank);
+            end > at
+                && (after.is_empty() || after.starts_with(['<', '@']) || after.starts_with(parts))
+        })
+    })
+}
