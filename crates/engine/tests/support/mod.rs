@@ -1085,6 +1085,7 @@ fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> Acti
         held.retain(|one| !remove.contains(one));
     }
     let version = mailbox.bump();
+    let known: Vec<Uuid> = mailbox.labels.iter().map(|label| label.id).collect();
     for message in &mut mailbox.messages {
         if message_ids.contains(&message.id) {
             match &action.change {
@@ -1092,7 +1093,11 @@ fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> Acti
                     change(&mut message.flags, add, remove);
                 }
                 Change::ChangeLabels { add, remove, .. } => {
-                    change(&mut message.labels, add, remove);
+                    // One that is gone is passed over. When that is all it adds, so is the rest.
+                    let held: Vec<_> = add.iter().copied().filter(|l| known.contains(l)).collect();
+                    if add.is_empty() || !held.is_empty() {
+                        change(&mut message.labels, &held, remove);
+                    }
                 }
             }
             message.version = version;

@@ -90,15 +90,24 @@ const MORE_FIRST_SYNCS: u32 = 1;
 const LONGEST_WAIT: Duration = Duration::from_secs(ACTION_DAYS as u64 * 24 * 60 * 60);
 
 /// Sends the Mailbox's outbox, then brings the store up to date, which is
-/// when the Actions applied leave the outbox.
+/// when the Actions applied leave the outbox. A store whose copy isn't of the
+/// server's history is brought up to date first.
 pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let mut pulled = false;
     loop {
         // An older engine's store may not name one yet. Its Actions wait until `/v1/me` does.
         let history = last_history(cx).await?;
+        let synced = read(&cx.store, move |s| s.synced_history(mailbox_id)).await?;
         let sent = match history {
-            Some(history) => send(cx, mailbox_id, history).await,
-            None => Ok(false),
+            Some(history) if synced == Some(history) => send(cx, mailbox_id, history).await,
+            // The store's copy isn't of this history yet, so an Action may name a System label by
+            // an ID the server has replaced. The pull puts that right before any goes.
+            Some(_) if !pulled => {
+                pull(cx, mailbox_id).await?;
+                pulled = true;
+                continue;
+            }
+            _ => Ok(false),
         };
         let sent = match sent {
             // The server was restored, and took none of the batch. The Resync this brings forgets
@@ -213,7 +222,10 @@ async fn pull(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
 /// be trusted. The last page also removes whatever the listing didn't
 /// return. The outbox is kept, and lies over the new state.
 async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
-    let labels = cx.session.labels(mailbox_id).await?;
+    let mut labels = cx.session.labels(mailbox_id).await?;
+    // System labels first. One may take over from a Label that comes back with no role, which the
+    // store can only tell while it still holds the role.
+    labels.labels.sort_by_key(|label| label.role.is_none());
     let (version, history) = (labels.version, labels.history);
     let label_ids: Vec<Uuid> = labels.labels.iter().map(|l| l.id).collect();
     cx.write(move |w| {

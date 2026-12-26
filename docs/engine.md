@@ -194,10 +194,12 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   it as it reads. `Shown::replay` is the one place that says what an Action
   does to a Message on the Device.
 - **Sending.** A Mailbox's sync sends its outbox first, in order, a batch at a
-  time, then pulls changes. An Action taken while the loop is idle wakes it. One
-  taken while the loop waits after a failure doesn't cut that wait short. When the
-  server can't take a batch (a `400` or a `500`), the Mailbox still pulls changes,
-  so mail keeps arriving, and the batch is tried again on the next pass.
+  time, then pulls changes. It pulls first if the store's copy isn't of the History
+  the server is in, as before a first sync has ended or after a restore. An Action
+  taken while the loop is idle wakes it. One taken while the loop waits after a
+  failure doesn't cut that wait short. When the server can't take a batch (a `400`
+  or a `500`), the Mailbox still pulls changes, so mail keeps arriving, and the
+  batch is tried again on the next pass.
 - **Leaving.** An Action leaves once the store has synced the version in its
   result, in the same History, in the write that brings that version in.
 - **A Resync** keeps the outbox.
@@ -208,6 +210,14 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   another, with `410 changes-expired`. So no later Action goes ahead of them: the
   refusal brings a Resync, which records the new History, and the outbox is sent
   again. A store with no `last_me` sends nothing until `/v1/me` has filled it in.
+- **A System label the server made again,** under another ID, takes the place of the
+  one with its role in the write that brings it in: on the Messages, and in the
+  Actions that wait. A restore to before the migration that added Archive does this.
+  `replaced_labels` keeps the old ID, so an undo or a redo from before that finds the
+  new one.
+- **A Label that is gone** is passed over, as on the server. A change that adds only
+  such Labels does nothing at all. One already waiting when its Label goes stops
+  showing, so its mail is back where the server will leave it.
 - **Given up.** An Action the server rejects, one that has waited over 90 days, and
   one for a Mailbox the User can't open any more move to `dropped_actions`, and
   their effect goes. The observer hears `actions_dropped`. The app says which and
