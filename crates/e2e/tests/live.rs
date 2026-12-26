@@ -16,7 +16,7 @@ use posthouse_engine::engine::{
     Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::{DraftContent, DropReason, LabelChange, Store, View};
+use posthouse_engine::store::{DraftContent, DraftPlace, DropReason, LabelChange, Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{Change, Flag, LabelRole, NewDevice, Platform, TokenPair, label_name_key};
 use posthouse_server::auth::password;
@@ -274,7 +274,7 @@ async fn a_draft_is_written_on_one_device_and_opened_on_another(db: PgPool) {
         .wait_for(|| settled(&other_store, &["まだ途中"]))
         .await;
     let state = store.draft_state(mailbox, draft).unwrap().unwrap();
-    assert!(state.on_server);
+    assert_eq!(state.place, DraftPlace::Server);
     let there = other.open_draft(mailbox, state.message_id).await.unwrap();
     assert_eq!(there.content, content("まだ途中"));
 

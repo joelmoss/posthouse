@@ -3,14 +3,13 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use posthouse_protocol::{ACTION_DAYS, ActionOutcome, Change, Changes};
 use uuid::Uuid;
 
 use super::client::{Failure, Session};
-use crate::engine::{Clock, Observer, unix_seconds};
+use crate::engine::{Clock, Observer, Stop, unix_seconds};
 use crate::store::{self, Store, View, Writes};
 
 /// What one Mailbox's sync needs.
@@ -18,15 +17,15 @@ pub(crate) struct Context {
     pub(crate) session: Arc<Session>,
     pub(crate) store: Arc<Store>,
     pub(crate) observer: Arc<dyn Observer>,
-    /// Set by `stop()`, and checked between pages.
-    pub(crate) stopping: Arc<AtomicBool>,
+    /// Set by `stop()`, checked between pages, and what cuts an upload off.
+    pub(crate) stop: Arc<Stop>,
     /// The wall clock, which the age of an outbox is read against.
     pub(crate) clock: Clock,
 }
 
 impl Context {
     fn check_stop(&self) -> Result<(), Failure> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.stop.is_set() {
             Err(Failure::Stopped)
         } else {
             Ok(())
@@ -77,6 +76,7 @@ where
 /// A store error, said without anything it read.
 fn store_failure(error: store::Error) -> Failure {
     let reason = match error {
+        store::Error::DraftGone => return Failure::NotFound,
         store::Error::Json(_) => "the store holds JSON it can't read".to_owned(),
         other => other.to_string(),
     };
@@ -124,7 +124,11 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
                 continue;
             }
             // The server can't take this batch. That mustn't stop mail arriving.
-            Err(failure @ (Failure::Bug(_) | Failure::Busy { status: 500, .. })) => {
+            Err(
+                failure @ (Failure::Bug(_)
+                | Failure::HashMismatch
+                | Failure::Busy { status: 500, .. }),
+            ) => {
                 pull(cx, mailbox_id).await?;
                 return Err(failure);
             }
@@ -173,22 +177,19 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
         if batch.is_empty() {
             return Ok(sent);
         }
-        for action in batch {
-            if let Change::SaveDraft { raw, .. } = action.change
-                && !uploaded.contains(&raw)
-            {
-                upload(cx, mailbox_id, raw.clone()).await?;
-                uploaded.insert(raw);
-            }
+        // Only once what was queued before it has gone, which a failed upload would hold back.
+        if let Change::SaveDraft { raw, .. } = &batch[0].change
+            && !uploaded.contains(raw)
+        {
+            upload(cx, mailbox_id, raw.clone()).await?;
+            uploaded.insert(raw.clone());
         }
         // Read again as it is marked, since a later save may have taken the place of one while that
         // was uploaded.
         let ready = uploaded.clone();
-        let Some(batch) = cx.write(move |w| w.take_batch(mailbox_id, &ready)).await? else {
-            continue;
-        };
+        let batch = cx.write(move |w| w.take_batch(mailbox_id, &ready)).await?;
         if batch.is_empty() {
-            return Ok(sent);
+            continue;
         }
         let raws: Vec<Option<String>> = batch
             .iter()
@@ -236,7 +237,7 @@ async fn upload(cx: &Context, mailbox_id: Uuid, hash: String) -> Result<(), Fail
     let wanted = hash.clone();
     let raw = read(&cx.store, move |s| s.draft_raw(&wanted)).await?;
     match raw {
-        Some(raw) => cx.session.upload(mailbox_id, &hash, raw).await,
+        Some(raw) => cx.session.upload(mailbox_id, &hash, raw, &cx.stop).await,
         // A later save has taken its place, which `take_batch` will find.
         None => Ok(()),
     }
@@ -356,6 +357,7 @@ async fn changes(cx: &Context, mailbox_id: Uuid, since: i64, history: Uuid) -> R
             if let Some(version) = page.version {
                 w.set_synced_version(mailbox_id, version)?;
                 w.settle_outbox(mailbox_id)?;
+                w.note_outdated_drafts(mailbox_id)?;
             }
             Ok(())
         })

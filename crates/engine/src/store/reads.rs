@@ -206,13 +206,15 @@ impl Store {
     /// Message to another as it gains Junk or loses it, and when mail that comes links two.
     pub fn thread_of(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<Uuid>> {
         self.readers.read(|conn| {
+            // So that a draft the server gets between the two reads is in one of them.
+            let conn = conn.unchecked_transaction()?;
             let thread = conn
                 .prepare_cached("SELECT thread_id FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
                 .query_row(params![mailbox_id, message_id], |row| row.get(0))
                 .optional()?;
             if thread.is_none() {
-                let draft = waiting_for(conn, mailbox_id, message_id)?;
-                return Ok(draft.map(|draft| draft.message.thread_id));
+                let draft = waiting_for(&conn, mailbox_id, message_id)?;
+                return Ok(draft.map(|draft| draft.thread_id));
             }
             Ok(thread)
         })
@@ -349,18 +351,16 @@ fn thread(conn: &Connection, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Me
         });
     }
     for draft in waiting_in_thread(conn, mailbox_id, thread_id)? {
-        let held = thread
-            .iter()
-            .position(|message| message.id == draft.message.id);
+        let held = thread.iter().position(|message| message.id == draft.id);
         match held {
             Some(at) => {
                 thread[at] = Message {
                     version: thread[at].version,
-                    ..draft.message
+                    ..draft
                 }
             }
             None => {
-                thread.push(draft.message);
+                thread.push(draft);
                 shown.push(shown_new(conn, mailbox_id)?);
             }
         }

@@ -311,8 +311,8 @@ impl Bodies {
             .ok_or_else(|| EngineError::bug("a downloaded raw message went missing"))
     }
 
-    /// The raw message's bytes, if it is a draft built here, or the store says
-    /// it is cached and its file is there.
+    /// The raw message's bytes, if it is a draft built here, or the store says it is cached and its
+    /// file is there.
     async fn cached(&self, store: &Arc<Store>, hash: &str) -> Result<Option<Vec<u8>>, EngineError> {
         let wanted = hash.to_owned();
         if let Some(raw) = mailbox::read(store, move |s| s.draft_raw(&wanted)).await? {

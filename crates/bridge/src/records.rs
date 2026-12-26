@@ -795,16 +795,34 @@ impl From<engine_store::OpenDraft> for OpenDraft {
 pub struct DraftState {
     /// The Message it is now.
     pub message_id: Uuid,
-    /// Whether the server has all of it.
-    pub on_server: bool,
+    pub place: DraftPlace,
+    /// Whether it shows in the Mailbox, so that it can be opened from there again.
+    pub is_listed: bool,
     pub in_trash: bool,
+}
+
+/// Where all that has been typed into a draft is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DraftPlace {
+    /// On the server.
+    Server,
+    /// Here, on its way to the server as soon as that can be reached.
+    Waiting,
+    /// Here alone, until it is saved: it was never saved, it is too large, the server rejected the
+    /// save, or its Mailbox has gone.
+    Here,
 }
 
 impl From<engine_store::DraftState> for DraftState {
     fn from(state: engine_store::DraftState) -> DraftState {
         DraftState {
             message_id: state.message_id,
-            on_server: state.on_server,
+            place: match state.place {
+                engine_store::DraftPlace::Server => DraftPlace::Server,
+                engine_store::DraftPlace::Waiting => DraftPlace::Waiting,
+                engine_store::DraftPlace::Here => DraftPlace::Here,
+            },
+            is_listed: state.is_listed,
             in_trash: state.in_trash,
         }
     }

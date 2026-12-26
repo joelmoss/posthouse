@@ -319,24 +319,18 @@ pub(super) fn shown(
 }
 
 impl Writes<'_> {
-    /// Takes the Mailbox's next batch to send, as [`Store::next_batch`] gives it. The saves in it
-    /// are tried from now on. `None` if one of them isn't among those `uploaded`, as when a later
-    /// save has just taken its place.
-    pub fn take_batch(
-        &self,
-        mailbox_id: Uuid,
-        uploaded: &HashSet<String>,
-    ) -> Result<Option<Vec<Action>>> {
-        let batch = next_batch(self.tx, mailbox_id)?;
-        let ready = batch.iter().all(|action| match &action.change {
-            Change::SaveDraft { raw, .. } => uploaded.contains(raw),
-            _ => true,
+    /// Takes the Mailbox's next batch to send, as [`Store::next_batch`] gives it, but only up to the
+    /// first save whose raw message isn't among those `uploaded`. The saves in it are tried from now
+    /// on.
+    pub fn take_batch(&self, mailbox_id: Uuid, uploaded: &HashSet<String>) -> Result<Vec<Action>> {
+        let mut batch = next_batch(self.tx, mailbox_id)?;
+        let waits = batch.iter().position(|action| match &action.change {
+            Change::SaveDraft { raw, .. } => !uploaded.contains(raw),
+            _ => false,
         });
-        if !ready {
-            return Ok(None);
-        }
+        batch.truncate(waits.unwrap_or(batch.len()));
         self.mark_tried(&batch)?;
-        Ok(Some(batch))
+        Ok(batch)
     }
 
     /// Sets or clears the Flag on each of these Messages that doesn't show it
@@ -830,6 +824,18 @@ impl Store {
                 )?
                 .query_row([mailbox_id], |row| row.get(0))?;
             Ok(oldest)
+        })
+    }
+
+    /// Whether any save of a draft has yet to be answered.
+    pub(crate) fn has_unsent_saves(&self) -> Result<bool> {
+        self.readers.read(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT 1 FROM outbox_drafts d JOIN outbox o ON o.position = d.position
+                     WHERE o.result_version IS NULL",
+                )?
+                .exists([])?)
         })
     }
 

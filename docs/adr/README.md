@@ -42,4 +42,4 @@ record instead.
 | [0035](0035-deleting-adds-trash-and-keeps-the-other-labels.md) | Deleting adds Trash and keeps the other Labels, and mail in Trash counts only towards the Trash View, superseding part of 0008 |
 | [0036](0036-junk-keeps-no-other-label-but-sent.md) | Marking mail as Junk takes off every other Label but Sent |
 | [0037](0037-a-message-with-no-label-goes-to-the-inbox.md) | A Message that a change would leave with no Label goes to the Inbox, and the server decides, superseding part of 0035 |
-| [0038](0038-a-draft-is-kept-where-it-is-written.md) | A draft is kept where it is written until the server has it, and a save of one is never dropped |
+| [0038](0038-a-draft-is-kept-where-it-is-written.md) | A draft is kept where it is written until the server has it, and its text is never dropped |

@@ -46,6 +46,8 @@ pub struct Request {
     /// How long this request may take, in place of the transport's own
     /// limit.
     pub timeout: Option<Duration>,
+    /// How long its body may go without any of it being taken, in place of a limit on the whole.
+    pub stall: Option<Duration>,
 }
 
 impl Request {
@@ -289,6 +291,13 @@ fn check_url(server_url: &str) -> Result<(reqwest::Url, bool), TransportError> {
 
 impl ReqwestTransport {
     fn build(&self, request: Request) -> reqwest::RequestBuilder {
+        let mut request = request;
+        let body = request.body.take().map(reqwest::Body::from);
+        self.build_with(request, body)
+    }
+
+    /// `build`, with a body of its own.
+    fn build_with(&self, request: Request, body: Option<reqwest::Body>) -> reqwest::RequestBuilder {
         let method = match request.method {
             Method::Get => reqwest::Method::GET,
             Method::Head => reqwest::Method::HEAD,
@@ -302,7 +311,7 @@ impl ReqwestTransport {
         for (name, value) in &request.headers {
             builder = builder.header(name, value);
         }
-        if let Some(body) = request.body {
+        if let Some(body) = body {
             if find_header(&request.headers, "content-type").is_none() {
                 builder = builder.header(reqwest::header::CONTENT_TYPE, "application/json");
             }
@@ -313,6 +322,76 @@ impl ReqwestTransport {
         }
         builder
     }
+}
+
+/// How much of a body is handed over at a time.
+const CHUNK: usize = 16 * 1024;
+
+/// How long the answer may take once the last of a body is handed over. The network still holds
+/// some of it then, which nothing here can see move.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Longer than any upload, in place of the client's limit on a whole request.
+const NO_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+impl ReqwestTransport {
+    /// Sends the request for as long as its body moves, at least a chunk every `stall`.
+    fn send_while_moving(
+        &self,
+        mut request: Request,
+        stall: Duration,
+    ) -> BoxFuture<Result<Response, TransportError>> {
+        let raw = request.body.take().unwrap_or_default();
+        let length = raw.len().to_string();
+        request.headers.push(("content-length".into(), length));
+        request.timeout = Some(NO_TIMEOUT);
+        // Closed with the last chunk.
+        let (moved, mut moving) = tokio::sync::watch::channel(());
+        let chunks = futures::stream::unfold((raw, 0, moved), |(raw, at, moved)| async move {
+            let chunk = raw.get(at..).filter(|rest| !rest.is_empty())?;
+            let chunk = chunk[..chunk.len().min(CHUNK)].to_vec();
+            moved.send_replace(());
+            let at = at + chunk.len();
+            Some((Ok::<_, std::convert::Infallible>(chunk), (raw, at, moved)))
+        });
+        let sending = self
+            .build_with(request, Some(reqwest::Body::wrap_stream(chunks)))
+            .send();
+        Box::pin(async move {
+            tokio::pin!(sending);
+            let mut limit = stall;
+            loop {
+                tokio::select! {
+                    response = &mut sending => {
+                        let response =
+                            response.map_err(|e| TransportError(e.without_url().to_string()))?;
+                        return answer(response).await;
+                    }
+                    moved = moving.changed(), if limit == stall => {
+                        if moved.is_err() {
+                            limit = ANSWER_TIMEOUT;
+                        }
+                    }
+                    () = tokio::time::sleep(limit) => {
+                        return Err(TransportError("the upload stopped moving".into()));
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// The whole answer.
+async fn answer(response: reqwest::Response) -> Result<Response, TransportError> {
+    let status = response.status().as_u16();
+    let headers = headers(&response);
+    let body = response.bytes().await;
+    let body = body.map_err(|e| TransportError(e.without_url().to_string()))?;
+    Ok(Response {
+        status,
+        headers,
+        body: body.to_vec(),
+    })
 }
 
 impl Transport for ReqwestTransport {
@@ -341,21 +420,14 @@ impl Transport for ReqwestTransport {
     }
 
     fn send(&self, request: Request) -> BoxFuture<Result<Response, TransportError>> {
+        if let Some(stall) = request.stall {
+            return self.send_while_moving(request, stall);
+        }
         let builder = self.build(request);
         // Errors drop the URL: its query can hold a cursor, which is fine,
         // but nothing in a log should need checking.
         let failed = |e: reqwest::Error| TransportError(e.without_url().to_string());
-        Box::pin(async move {
-            let response = builder.send().await.map_err(failed)?;
-            let status = response.status().as_u16();
-            let headers = headers(&response);
-            let body = response.bytes().await.map_err(failed)?.to_vec();
-            Ok(Response {
-                status,
-                headers,
-                body,
-            })
-        })
+        Box::pin(async move { answer(builder.send().await.map_err(failed)?).await })
     }
 
     fn live(&self, request: Request) -> BoxFuture<Result<LiveAnswer, TransportError>> {
@@ -535,6 +607,7 @@ mod tests {
             headers: Vec::new(),
             body: None,
             timeout,
+            stall: None,
         };
 
         let short = transport.build(request(Some(Duration::from_secs(15))));
@@ -545,6 +618,58 @@ mod tests {
             Some(&Duration::from_secs(15))
         );
         assert_eq!(plain.build().unwrap().timeout(), None);
+    }
+
+    /// A server that reads a body of 16 MB in this many parts, with this long before each, then
+    /// answers, and how the upload to it went.
+    async fn upload_read_in(parts: usize, wait: Duration) -> Result<u16, TransportError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const LEN: usize = 16 * 1024 * 1024;
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        // So that what isn't read soon stops the sender.
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut left = LEN;
+            for _ in 0..parts {
+                tokio::time::sleep(wait).await;
+                let mut part = vec![0; LEN / parts];
+                stream.read_exact(&mut part).await?;
+                left -= part.len();
+            }
+            // The head came first, so as much is left of the body.
+            let mut rest = vec![0; left + 1];
+            stream.read_exact(&mut rest).await?;
+            let answer = b"HTTP/1.1 204 No Content\r\n\r\n";
+            stream.write_all(answer).await?;
+            std::io::Result::Ok(())
+        });
+        let sent = ReqwestTransport::new(&url)
+            .unwrap()
+            .send(Request {
+                method: Method::Put,
+                path: "/v1/raw".into(),
+                query: Vec::new(),
+                headers: vec![("content-type".into(), "message/rfc822".into())],
+                body: Some(vec![b'x'; LEN]),
+                timeout: None,
+                stall: Some(Duration::from_millis(400)),
+            })
+            .await;
+        server.abort();
+        sent.map(|response| response.status)
+    }
+
+    #[tokio::test]
+    async fn an_upload_goes_on_while_it_moves_and_ends_once_it_stops() {
+        // Over twice as long as it may stand still.
+        let slow = upload_read_in(16, Duration::from_millis(60)).await;
+        assert_eq!(slow, Ok(204));
+        let stuck = upload_read_in(1, Duration::from_secs(30)).await;
+        assert!(stuck.is_err());
     }
 
     /// A WebSocket server on a loopback port that accepts one socket, and
@@ -570,6 +695,7 @@ mod tests {
             headers: vec![("authorization".into(), "Bearer pha_1".into())],
             body: None,
             timeout: None,
+            stall: None,
         }
     }
 

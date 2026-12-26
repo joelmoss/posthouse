@@ -172,7 +172,7 @@ impl From<store::Error> for EngineError {
     fn from(error: store::Error) -> EngineError {
         match error {
             store::Error::TooNew { .. } => EngineError::StoreTooNew,
-            store::Error::UnknownMailbox(_) => EngineError::NotFound,
+            store::Error::UnknownMailbox(_) | store::Error::DraftGone => EngineError::NotFound,
             store::Error::DraftTooLarge => EngineError::DraftTooLarge,
             store::Error::LabelRefused(refusal) => EngineError::LabelRefused(refusal),
             error => EngineError::bug(error),
@@ -338,6 +338,8 @@ impl Engine {
             wake: Notify::new(),
             wakes: AtomicU64::new(0),
             queued: Notify::new(),
+            passed: Notify::new(),
+            is_waiting: AtomicBool::new(false),
             live_retry: Notify::new(),
             woken: Notify::new(),
             live_woken: Notify::new(),
@@ -383,6 +385,17 @@ impl Engine {
         let core = Arc::clone(&self.core);
         let finishing = move || drop(lock(&core.finishing));
         let _ = self.core.handle.spawn_blocking(finishing).await;
+    }
+
+    /// Gives the saves of drafts still waiting a moment to reach the server, before `stop()`. It
+    /// waits for nothing if the server can't be reached.
+    pub async fn finish_saves(&self) {
+        let core = Arc::clone(&self.core);
+        let finish = async move {
+            let _ = tokio::time::timeout(FINISH_SAVES, core.saves_sent()).await;
+            Ok(())
+        };
+        let _ = self.core.on_runtime(finish).await;
     }
 
     /// Syncs every Mailbox now, cutting short any wait, including one the
@@ -567,19 +580,35 @@ impl Engine {
         id: Uuid,
         content: DraftContent,
     ) -> Result<(), EngineError> {
+        self.write(move |w, now| w.write_draft(mailbox_id, id, &content, now))
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets what was typed into a draft, once the person has agreed to lose it. What the server
+    /// has of it stays.
+    pub async fn discard_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
+        self.write(move |w, _| w.discard_draft(mailbox_id, id))
+            .await
+    }
+
+    /// Runs a write that queues nothing and changes no View, given the time in seconds since 1970.
+    async fn write<T: Send + 'static>(
+        &self,
+        change: impl FnOnce(&Writes<'_>, i64) -> store::Result<T> + Send + 'static,
+    ) -> Result<T, EngineError> {
         let core = Arc::clone(&self.core);
         self.core
             .on_runtime(async move {
                 let (store, queueing) = Queueing::begin(&core).ok_or(EngineError::SignedOut)?;
                 let now = unix_seconds((core.clock)());
                 let write = move || {
+                    // Until the write is over, though nobody waits for it any more.
                     let _queueing = queueing;
-                    store.write(move |w| w.write_draft(mailbox_id, id, &content, now))
+                    store.write(move |w| change(w, now))
                 };
-                tokio::task::spawn_blocking(write)
-                    .await
-                    .map_err(|_| EngineError::bug("the store's write panicked"))??;
-                Ok(())
+                let written = tokio::task::spawn_blocking(write).await;
+                Ok(written.map_err(|_| EngineError::bug("the store's write panicked"))??)
             })
             .await
     }
@@ -867,10 +896,11 @@ impl Observer for Guarded {
 }
 
 /// Asks a run to stop: a flag checked between pages, and a wake for its
-/// wait and for its live connection.
+/// wait, for its uploads and for its live connection.
 #[derive(Default)]
-struct Stop {
-    stopping: Arc<AtomicBool>,
+pub(crate) struct Stop {
+    stopping: AtomicBool,
+    uploads: Notify,
     notify: Notify,
     live: Notify,
     /// The live connection's first try to open has ended.
@@ -882,13 +912,23 @@ struct Stop {
 impl Stop {
     fn set(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.uploads.notify_waiters();
         self.notify.notify_one();
         self.live.notify_one();
         self.saving.notify_one();
     }
 
-    fn is_set(&self) -> bool {
+    pub(crate) fn is_set(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Returns once it is set.
+    pub(crate) async fn stopped(&self) {
+        // Made before the flag is read, so that it hears of one set in between.
+        let told = self.uploads.notified();
+        if !self.is_set() {
+            told.await;
+        }
     }
 }
 
@@ -916,6 +956,10 @@ struct Core {
     /// An Action joined the outbox. Unlike `wake`, it doesn't cut short a wait after a failure,
     /// or each Action taken offline would try again.
     queued: Notify,
+    /// The loop has ended a pass.
+    passed: Notify,
+    /// The last pass failed, and nothing goes until the next.
+    is_waiting: AtomicBool,
     /// Cuts short a wait to reconnect the live connection has under way.
     live_retry: Notify,
     /// The Mac woke: a wait for a retry checks the wall clock again.
@@ -1042,6 +1086,22 @@ impl Core {
         }
     }
 
+    /// Returns once no save of a draft waits, or none can go for now.
+    async fn saves_sent(&self) {
+        while self.running() && !self.is_waiting.load(Ordering::SeqCst) {
+            let passed = self.passed.notified();
+            let Some(store) = self.store() else { return };
+            if !matches!(
+                mailbox::read(&store, |s| s.has_unsent_saves()).await,
+                Ok(true)
+            ) {
+                return;
+            }
+            drop(store);
+            passed.await;
+        }
+    }
+
     /// Whether the loop runs and hasn't been asked to stop.
     fn running(&self) -> bool {
         lock(&self.run)
@@ -1097,7 +1157,10 @@ impl Core {
                 return work.signed_out;
             }
             self.observer.status(SyncStatus::Syncing);
+            self.is_waiting.store(false, Ordering::SeqCst);
             let outcome = self.pass(&stop, work).await;
+            self.is_waiting.store(outcome.is_err(), Ordering::SeqCst);
+            self.passed.notify_waiters();
             if let Err(failure) = &outcome
                 && let Some(reason) = failure.signs_out()
             {
@@ -1195,7 +1258,7 @@ impl Core {
     /// `/v1/me` if wanted, then the Mailboxes wanted, at once. What fails
     /// stays wanted for the next pass. Returns the failure that matters
     /// most, if any.
-    async fn pass(&self, stop: &Stop, work: Wanted) -> Result<(), Failure> {
+    async fn pass(&self, stop: &Arc<Stop>, work: Wanted) -> Result<(), Failure> {
         let Some(store) = self.store() else {
             self.want_again(work);
             return Err(Failure::Stopped);
@@ -1204,7 +1267,7 @@ impl Core {
             session: Arc::clone(&self.session),
             store,
             observer: Arc::clone(&self.observer),
-            stopping: Arc::clone(&stop.stopping),
+            stop: Arc::clone(stop),
             clock: Arc::clone(&self.clock),
         };
         let mut targets = BTreeSet::new();
@@ -1486,6 +1549,9 @@ impl live::Loop for Core {
 /// How long a start waits for the live connection's first try to open
 /// before the loop goes ahead without it.
 const FIRST_TRY_WAIT: Duration = Duration::from_secs(2);
+
+/// How long `finish_saves()` holds up an app that is quitting.
+const FINISH_SAVES: Duration = Duration::from_secs(3);
 
 /// What the loop's next pass syncs.
 #[derive(Debug, Default)]

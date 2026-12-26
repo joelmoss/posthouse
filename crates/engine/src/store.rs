@@ -26,7 +26,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use uuid::Uuid;
 
 pub use bodies::BodySource;
-pub use drafts::{DraftContent, DraftState, OpenDraft};
+pub use drafts::{DraftContent, DraftPlace, DraftState, OpenDraft};
 pub use labels::LabelRefusal;
 pub use outbox::{DropReason, DroppedAction, LabelChange};
 pub use writes::Writes;
@@ -44,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0008_trash.sql"),
     include_str!("store/migrations/0009_outbox_labels.sql"),
     include_str!("store/migrations/0010_drafts.sql"),
+    include_str!("store/migrations/0011_outdated_drafts.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -77,6 +78,8 @@ pub enum Error {
     /// The draft would be larger than the server takes. It is kept here.
     #[error("the draft is too large to save")]
     DraftTooLarge,
+    #[error("the draft has gone")]
+    DraftGone,
     #[error("the store's writer has stopped")]
     WriterStopped,
     /// `Store::write` was called from inside a write, where it would wait
@@ -911,6 +914,66 @@ mod tests {
             assert_eq!(version_on_disk(&copy).unwrap(), known.len() as i64);
             let store = Store::open_at(&copy, &known).unwrap();
             assert_eq!(store.thread(MAILBOX, THREAD).unwrap(), [message()]);
+        }
+    }
+
+    /// The server's copy of a draft arrives and its save leaves the outbox in one write. Whoever asks
+    /// as that commits finds the one or the other.
+    #[test]
+    fn a_draft_always_has_a_thread_as_the_server_gets_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store.sqlite")).unwrap();
+        let history = Uuid::from_u128(0xc1);
+        store
+            .write(move |w| {
+                w.put_mailbox(&MailboxSummary {
+                    id: MAILBOX,
+                    workspace_id: Uuid::from_u128(0xa4),
+                    primary_address: None,
+                    version: 1,
+                })?;
+                w.set_synced_version(MAILBOX, 1)?;
+                w.set_synced_history(MAILBOX, history)
+            })
+            .unwrap();
+        let content = DraftContent {
+            text: "Hello".into(),
+            ..DraftContent::default()
+        };
+        for version in 2..400 {
+            let id = Uuid::now_v7();
+            let content = content.clone();
+            store
+                .write(move |w| {
+                    w.write_draft(MAILBOX, id, &content, version)?;
+                    w.save_draft(MAILBOX, id, version)
+                })
+                .unwrap();
+            let draft = store.draft_state(MAILBOX, id).unwrap().unwrap().message_id;
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let asking = scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        assert_eq!(store.thread_of(MAILBOX, draft).unwrap(), Some(draft));
+                    }
+                });
+                let arrived = Message {
+                    id: draft,
+                    thread_id: draft,
+                    version,
+                    ..message()
+                };
+                store
+                    .write(move |w| {
+                        w.apply_message(MAILBOX, &arrived)?;
+                        w.tx.execute("DELETE FROM outbox", [])?;
+                        Ok(())
+                    })
+                    .unwrap();
+                done.store(true, Ordering::SeqCst);
+                asking.join().unwrap();
+            });
         }
     }
 }

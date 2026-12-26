@@ -114,6 +114,8 @@ pub struct FakeMailbox {
     pub left: BTreeMap<Uuid, Uuid>,
     /// The hashes of the raw messages uploaded.
     pub uploads: BTreeSet<String>,
+    /// The Messages that have been sent.
+    pub sent: BTreeSet<Uuid>,
 }
 
 impl FakeMailbox {
@@ -300,6 +302,7 @@ impl FakeServer {
             acted: Vec::new(),
             left: BTreeMap::new(),
             uploads: BTreeSet::new(),
+            sent: BTreeSet::new(),
         };
         for (name, role) in [
             ("Inbox", LabelRole::Inbox),
@@ -1192,6 +1195,9 @@ fn act(
         };
     }
     if let Some(name) = reject {
+        if let (Change::SaveDraft { raw, .. }, "raw-not-uploaded") = (&action.change, name) {
+            mailbox.uploads.remove(raw);
+        }
         let result = ActionResult {
             id,
             outcome: ActionOutcome::Rejected {
@@ -1226,7 +1232,7 @@ fn act(
     result
 }
 
-/// Saves a draft by the spec's rule. The finer points are for the server's own tests.
+/// Saves a draft by the spec's rules.
 fn save_draft(
     mailbox: &mut FakeMailbox,
     raws: &BTreeMap<String, Vec<u8>>,
@@ -1243,23 +1249,29 @@ fn save_draft(
     let drafts = labels.find(|l| l.role == Some(LabelRole::Drafts)).unwrap();
     let drafts = drafts.id;
     let held = mailbox.messages.iter().position(|m| m.id == id);
-    let mut saved = None;
-    let mut new_id = id;
-    match held {
-        Some(at) if mailbox.messages[at].raw == *raw => return Ok(None),
-        Some(at) if Some(&mailbox.messages[at].raw) == base => {}
-        None if base.is_none() && !mailbox.deleted.iter().any(|d| d.id == id) => {}
-        _ => {
-            new_id = Uuid::now_v7();
-            saved = Some(SavedAs {
-                saved_as: new_id,
-                saved_because: match held {
-                    Some(_) => SavedBecause::Changed,
-                    None => SavedBecause::Deleted,
-                },
-            });
-        }
+    let there = held.map(|at| &mailbox.messages[at]);
+    if there.is_some_and(|there| there.raw == *raw) {
+        return Ok(None);
     }
+    let because = match there {
+        _ if mailbox.sent.contains(&id) => Some(SavedBecause::Sent),
+        Some(there) => (!there.labels.contains(&drafts) || Some(&there.raw) != base)
+            .then_some(SavedBecause::Changed),
+        None => (base.is_some() || mailbox.deleted.iter().any(|d| d.id == id))
+            .then_some(SavedBecause::Deleted),
+    };
+    // A raw message is in one Message of a Mailbox.
+    if let Some(holder) = mailbox.messages.iter().find(|m| m.raw == *raw) {
+        return Ok(Some(SavedAs {
+            saved_as: holder.id,
+            saved_because: because.unwrap_or(SavedBecause::Changed),
+        }));
+    }
+    let new_id = because.map_or(id, |_| Uuid::now_v7());
+    let saved = because.map(|saved_because| SavedAs {
+        saved_as: new_id,
+        saved_because,
+    });
     let version = mailbox.bump();
     let old = held
         .filter(|_| saved.is_none())

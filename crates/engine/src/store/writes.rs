@@ -513,8 +513,7 @@ impl<'a> Writes<'a> {
         for part in &mut parts {
             part.shown.labels = labels_of(&mut labels, mailbox_id, part.id)?;
         }
-        for draft in waiting_in_thread(self.tx, mailbox_id, thread_id)? {
-            let message = draft.message;
+        for message in waiting_in_thread(self.tx, mailbox_id, thread_id)? {
             let held = parts.iter_mut().find(|part| part.id == message.id);
             let shown = match &held {
                 Some(part) => part.shown.clone(),

@@ -5,7 +5,7 @@
 //! runtime. Every async call here goes straight to an engine call that
 //! already runs where tokio is: `body`, `part`, `set_flag`, `change_labels`,
 //! `create_label`, `rename_label`, `delete_label`, `write_draft`, `save_draft`,
-//! `open_draft`, `forget_dropped_actions`,
+//! `open_draft`, `discard_draft`, `finish_saves`, `forget_dropped_actions`,
 //! `sign_out` and `Auth`'s calls spawn their work onto the engine's own runtime
 //! and await its `JoinHandle`, which any executor can poll, and `stop` only
 //! sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio
@@ -168,6 +168,12 @@ impl Engine {
     /// have.
     pub async fn stop(&self) {
         self.inner.stop().await;
+    }
+
+    /// Gives the saves of drafts still waiting up to three seconds to reach the server, for an app
+    /// that is quitting, before `stop`. Returns at once if the server can't be reached.
+    pub async fn finish_saves(&self) {
+        self.inner.finish_saves().await;
     }
 
     /// Syncs every Mailbox now, cutting short any wait.
@@ -371,6 +377,12 @@ impl Engine {
         message_id: Uuid,
     ) -> Result<OpenDraft, EngineError> {
         Ok(self.inner.open_draft(mailbox_id, message_id).await?.into())
+    }
+
+    /// Forgets what was typed into a draft, once the person has agreed to lose it. What the server
+    /// has of it stays.
+    pub async fn discard_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
+        Ok(self.inner.discard_draft(mailbox_id, id).await?)
     }
 
     /// What a draft being written here is called by, if this is its Message, so that a window open

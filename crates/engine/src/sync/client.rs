@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::transport::{LiveAnswer, LiveSocket, Method, Request, Response, Streamed, Transport};
-use crate::engine::{Ending, LONGEST_RETRY, TokenStore};
+use crate::engine::{Ending, LONGEST_RETRY, Stop, TokenStore};
 
 /// How long before its access token expires a pair is refreshed.
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
@@ -38,8 +38,9 @@ const SAVE_RETRY: Duration = Duration::from_secs(30);
 /// `Range`.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// How long a raw message's upload may take.
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a raw message's upload may go on with none of it sent. A slow one takes as long as it
+/// needs.
+const UPLOAD_STALL: Duration = Duration::from_secs(60);
 
 /// The app and its version, sent as `Posthouse-App` on every request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,9 +92,8 @@ pub(crate) enum Failure {
     UpgradeRequired,
     /// `stop()` was called; not an error.
     Stopped,
-    /// A downloaded raw message didn't match its hash: downloading it
-    /// again won't change that. Or `422 hash-mismatch`: the server didn't get
-    /// an upload as it was sent.
+    /// A downloaded raw message didn't match its hash: downloading it again won't change that. Or
+    /// `422 hash-mismatch`: the server didn't get an upload as it was sent.
     HashMismatch,
     /// Something that shouldn't happen: a `400`, an answer the engine can't
     /// read, a store that failed.
@@ -162,6 +162,7 @@ impl Api {
             headers: vec![("posthouse-app".into(), self.app.clone())],
             body: None,
             timeout: None,
+            stall: None,
         }
     }
 
@@ -629,12 +630,13 @@ impl Session {
         read(&self.send(request).await?)
     }
 
-    /// Uploads a raw message, unless the Mailbox has it already.
+    /// Uploads a raw message, unless the Mailbox has it already. `stop` cuts it off.
     pub(crate) async fn upload(
         &self,
         mailbox_id: Uuid,
         hash: &str,
         raw: Vec<u8>,
+        stop: &Stop,
     ) -> Result<(), Failure> {
         let path = format!("/v1/mailboxes/{mailbox_id}/raw/{hash}");
         let held = self.api.request(Method::Head, path.clone());
@@ -642,14 +644,29 @@ impl Session {
             return Ok(());
         }
         let mut request = self.api.request(Method::Put, path);
-        request.timeout = Some(UPLOAD_TIMEOUT);
+        request.stall = Some(UPLOAD_STALL);
         let whole = format!("bytes 0-{}/{}", raw.len().saturating_sub(1), raw.len());
         request.headers.extend([
             ("content-type".into(), "message/rfc822".into()),
             ("content-range".into(), whole),
         ]);
         request.body = Some(raw);
-        match self.send(request).await?.status {
+        // Only the upload itself: a refresh cut off could lose the next refresh token.
+        let put = async |token: &str| {
+            tokio::select! {
+                answer = self.api.send(signed(request.clone(), token)) => answer,
+                () = stop.stopped() => Err(Failure::Stopped),
+            }
+        };
+        let token = self.fresh_token().await?;
+        let answer = match put(&token).await {
+            Err(Failure::Unauthorized) => {
+                self.refresh(&token).await?;
+                put(&self.current().0).await
+            }
+            answer => answer,
+        };
+        match answer?.status {
             // It has part of it, and that was all there is.
             202 => Err(Failure::Bug("a whole upload was taken for a part".into())),
             _ => Ok(()),
