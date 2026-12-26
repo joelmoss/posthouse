@@ -607,18 +607,30 @@ async fn job_queue_beat(db: &PgPool) -> Option<f64> {
     .unwrap()
 }
 
+/// The job queue's first heartbeat after `last`, waited for, since a busy machine can be slow.
+async fn beat_after(db: &PgPool, last: f64) -> f64 {
+    let beat = async {
+        loop {
+            match job_queue_beat(db).await {
+                Some(at) if at > last => return at,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), beat)
+        .await
+        .expect("the heartbeat didn't move on")
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_idle_worker_keeps_recording_the_job_queues_heartbeat(db: PgPool) {
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let kinds = Kinds::default().heartbeat_every(Duration::from_millis(50));
     let worker = tokio::spawn(jobs::work(db.clone(), Arc::new(kinds), stopping));
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let first = job_queue_beat(&db).await.expect("no heartbeat");
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let later = job_queue_beat(&db).await.unwrap();
+    let first = beat_after(&db, 0.0).await;
+    beat_after(&db, first).await;
 
-    assert!(later > first, "the heartbeat didn't move on");
     stop.send(true).unwrap();
     worker.await.unwrap();
 }
