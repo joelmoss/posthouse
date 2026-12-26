@@ -69,7 +69,8 @@ trap cleanup EXIT
 
 say "starting a guest from $base"
 tart clone "$base" "$vm" >>"$log" 2>&1
-tart run "$vm" --no-graphics "--dir=run:$run_dir" >>"$log" 2>&1 &
+# No audio: a guest that opens the host's microphone for under three seconds can panic macOS 27.3.1.
+tart run "$vm" --no-graphics --no-audio "--dir=run:$run_dir" >>"$log" 2>&1 &
 run_pid=$!
 started=$(date +%s)
 until tart exec "$vm" true >/dev/null 2>&1; do
