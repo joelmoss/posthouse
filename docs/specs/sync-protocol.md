@@ -528,6 +528,13 @@ the restore may have lost the Action's effect. So the Device forgets the result
 and sends the Action again with the same ID. It goes before any Action taken later,
 since the server takes no batch that names [another History](#sending-the-outbox).
 
+A System label can come back with another ID: a restore to before the migration that
+added Archive has it made again. A Label with the same `role` but a new `id` takes the
+old one's place, on the Device's Messages and in the outbox, or an archive that named
+the old one would [change nothing](#conflict-rules). So a Device sends none of a
+Mailbox's Actions until its copy is of the server's History, however it heard of the
+restore: it does the Resync first.
+
 ## 6. Messages and Labels
 
 Only Messages and Labels travel in a Mailbox's changes. A Thread is not an
@@ -814,7 +821,8 @@ POST /v1/mailboxes/{mailbox_id}/actions
   batch, remembers none of it, and answers `410` with the
   [`changes-expired` problem](#10-errors-and-busy-servers), as for changes. The
   Device does a [Resync](#resync), then sends its outbox again in order. A Device
-  that has not heard of a History yet sends no Actions.
+  that has not heard of a History yet sends no Actions, nor does one whose copy of
+  the Mailbox isn't of that History, as before its first sync has ended.
 - **Order:** the server applies a batch's Actions in order, each in its own
   transaction. A rejected Action doesn't stop the rest: later Actions apply to
   whatever the server's state is then.
@@ -902,7 +910,10 @@ with marking mail as Junk: until then, the server changes only the Labels.
 - **Delete beats edit.** An Action on a Message or Label that no longer exists
   is `applied` and changes nothing, so the app shows no error for mail
   someone else already deleted. Saving a draft is the one exception (see
-  [Drafts](#drafts)).
+  [Drafts](#drafts)). When only some of what an Action names is gone, the rest is
+  still changed, with one exception: a `change_labels` whose every Label to `add` is
+  gone removes none either. It would otherwise take mail out of Inbox and put it
+  nowhere.
 - **New mail arrives with Inbox,** so its Thread shows in the inbox again,
   whatever happened to the Thread's earlier Messages. If they are archived, it
   shows in both Inbox and Archive.

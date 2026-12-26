@@ -127,8 +127,9 @@ async fn change(held: &mut HeldMailbox, change: &Change) -> sqlx::Result<Result<
 
 /// Adds and removes Labels. A Message or Label that is gone is passed over, and a Message that
 /// carries them so already is left alone. When that is all of them, the Mailbox keeps its version.
-/// A Message that gains or loses Junk stays in its Thread for now: moving it comes with marking
-/// mail as Junk.
+/// When every Label to add is gone, none is removed either, or an archive could take Inbox off and
+/// leave the Message in no View. A Message that gains or loses Junk stays in its Thread for now:
+/// moving it comes with marking mail as Junk.
 async fn change_labels(
     held: &mut HeldMailbox,
     message_ids: &[Uuid],
@@ -136,14 +137,18 @@ async fn change_labels(
     remove: &[Uuid],
 ) -> sqlx::Result<()> {
     let mailbox_id = held.mailbox_id();
-    let add = sqlx::query_scalar!(
-        "SELECT id FROM labels WHERE mailbox_id = $1 AND id = ANY($2) AND id <> ALL($3)",
+    let mut known = sqlx::query_scalar!(
+        "SELECT id FROM labels WHERE mailbox_id = $1 AND id = ANY($2)",
         mailbox_id,
-        add,
-        remove
+        add
     )
     .fetch_all(&mut **held)
     .await?;
+    if known.is_empty() && !add.is_empty() {
+        return Ok(());
+    }
+    known.retain(|label| !remove.contains(label));
+    let add = known;
     let changing = sqlx::query_scalar!(
         r#"SELECT m.id FROM messages m
            CROSS JOIN LATERAL (

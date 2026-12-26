@@ -15,7 +15,9 @@ use posthouse_engine::lost_changes::{self, LostChanges};
 use posthouse_engine::store::{DropReason, LabelChange, LastMe, Row, Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::TransportError;
-use posthouse_protocol::{Action, Change, Flag, LabelRole, Message, Platform, TokenPair};
+use posthouse_protocol::{
+    Action, Change, Deleted, DeletedKind, Flag, Label, LabelRole, Message, Platform, TokenPair,
+};
 use support::{FakeServer, WallClock, problem, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -417,10 +419,10 @@ async fn a_resync_keeps_the_outbox_and_lays_it_over_the_new_state() {
     }
 }
 
-/// The Device has heard of the restore, but not resynced: its versions are the old History's, so
-/// they say nothing of a result in the new one.
+/// `/v1/me` tells the Device of the restore, but the Resync it calls for fails at first. Until it
+/// is done, an Action may name a System label the server has made again.
 #[tokio::test(start_paused = true)]
-async fn a_result_after_a_restore_isnt_settled_by_a_version_from_before_it() {
+async fn after_a_restore_nothing_is_sent_until_the_mailbox_has_resynced() {
     let d = Device::new().await;
     for _ in 0..5 {
         d.server.mark_read(d.mailbox, d.message.id);
@@ -441,9 +443,14 @@ async fn a_result_after_a_restore_isnt_settled_by_a_version_from_before_it() {
         .failure_after(|| d.engine.refresh_mailboxes())
         .await;
 
-    assert!(d.on_server().contains(&Flag::Starred));
+    assert_eq!(d.server.acted(d.mailbox), []);
     assert!(d.shown().contains(&Flag::Starred));
     assert!(!d.outbox_is_empty());
+
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    assert!(d.on_server().contains(&Flag::Starred));
+    assert!(d.shown().contains(&Flag::Starred));
+    assert!(d.outbox_is_empty());
 }
 
 /// The restored server doesn't know the Device's tokens, so the person signs in again.
@@ -1155,6 +1162,177 @@ async fn a_label_the_device_holds_can_become_the_archive() {
     let rows = store.rows(view, 0, 10).unwrap();
     let threads: Vec<_> = rows.iter().map(|row| row.thread_id).collect();
     assert_eq!(threads, [theirs.thread_id, d.message.thread_id]);
+}
+
+/// The server is restored to before the migration that made its Archives, which then makes them
+/// again under other IDs. The old one is gone or, if it was a person's Label that has since been
+/// named Archive, is only theirs again. Returns the new one.
+fn restore_and_remake_the_archive(m: &Mixed, was_a_persons: bool) -> Uuid {
+    let d = &m.device;
+    let remade = Uuid::now_v7();
+    d.server.restore();
+    d.server.edit(d.mailbox, |mailbox| {
+        mailbox.acted.clear();
+        let old = mailbox.labels.iter_mut().find(|l| l.id == m.archive);
+        let old = old.unwrap();
+        let archive = Label {
+            id: remade,
+            ..old.clone()
+        };
+        if was_a_persons {
+            (old.name, old.role) = ("Old stuff".into(), None);
+        } else {
+            mailbox.labels.retain(|label| label.id != m.archive);
+        }
+        mailbox.labels.push(archive);
+        for (message, before) in mailbox.messages.iter_mut().zip(&m.messages) {
+            message.labels = before.labels.clone();
+        }
+        for message in &mut mailbox.messages {
+            message.labels.retain(|label| *label != m.archive);
+        }
+    });
+    remade
+}
+
+/// Whether or not the server had answered the archive, which the restore undid. An undo and a redo
+/// taken with the old ID find the new one.
+#[tokio::test(start_paused = true)]
+async fn an_archive_goes_to_the_archive_a_restored_server_made_again() {
+    for (answered, was_a_persons) in [(false, false), (true, false), (false, true)] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        d.server
+            .deliver(d.mailbox, "Old", "ada@example.org", &[m.archive]);
+        d.recorder.idle_after(|| d.engine.sync_now()).await;
+        let done = if answered {
+            d.server.fail_next(to("/changes"), offline());
+            let failures = d.recorder.failures();
+            let done = m.archive().await;
+            d.recorder.until(|| d.recorder.failures() > failures).await;
+            assert_eq!(d.server.acted(d.mailbox).len(), 1);
+            done
+        } else {
+            d.server.set_offline(true);
+            d.recorder.failure_after(|| d.engine.sync_now()).await;
+            m.archive().await
+        };
+        let remade = restore_and_remake_the_archive(&m, was_a_persons);
+        d.server.set_offline(false);
+        let (arrived, release) = d.server.gate(to("/messages"));
+        let idles = d.recorder.idles();
+        d.engine.refresh_mailboxes();
+        arrived.await.unwrap();
+
+        // Part-way through the Resync, the Device knows only the new one, and shows what the old
+        // one held there.
+        let archives: Vec<_> = d.store().labels(d.mailbox).unwrap();
+        let archives = archives
+            .iter()
+            .filter(|l| l.role == Some(LabelRole::Archive));
+        assert_eq!(archives.map(|l| l.id).collect::<Vec<_>>(), [remade]);
+        let view = View {
+            mailbox_id: d.mailbox,
+            label_id: remade,
+        };
+        assert_eq!(d.store().row_count(view).unwrap(), 2);
+        assert_eq!(m.row_in(m.inbox), None);
+
+        release.send(()).unwrap();
+        d.recorder.until(|| d.recorder.idles() > idles).await;
+        let [shown, on_server] = m.labels();
+        for (at, before) in m.messages.iter().enumerate() {
+            let in_inbox = before.labels.contains(&m.inbox);
+            assert_eq!(on_server[at].contains(&remade), in_inbox, "{at}");
+            assert!(!on_server[at].contains(&m.inbox), "{at}");
+        }
+        assert_eq!(shown, on_server);
+        assert!(m.row_in(remade).is_some() && m.row_in(m.inbox).is_none());
+        assert_eq!(m.row_in(m.archive), None);
+        assert!(d.outbox_is_empty());
+
+        if was_a_persons {
+            // The old ID is that Label's, so it means that one now.
+            continue;
+        }
+        let undone = m.undo(done).await;
+        // It alone was in Archive before, and is still.
+        let kept = 3;
+        for (at, labels) in m.labels()[0].iter().enumerate() {
+            let was_in_inbox = m.messages[at].labels.contains(&m.inbox);
+            assert_eq!(labels.contains(&m.inbox), was_in_inbox, "{at}");
+            assert_eq!(labels.contains(&remade), at == kept, "{at}");
+        }
+        m.undo(undone).await;
+        assert!(m.row_in(remade).is_some() && m.row_in(m.inbox).is_none());
+        assert_eq!(m.labels()[0], shown);
+    }
+}
+
+/// Taking Inbox off alone would leave the Message in no View.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_adds_only_labels_the_device_doesnt_hold_does_nothing() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let before = m.labels();
+    let gone = Uuid::now_v7();
+    let change = |add| LabelChange {
+        message_ids: vec![d.message.id],
+        add,
+        remove: vec![m.inbox],
+    };
+
+    assert_eq!(m.change(vec![change(vec![gone])]).await, []);
+
+    assert!(d.outbox_is_empty());
+    assert_eq!(m.labels(), before);
+    // One of them is held, so the rest still happens: an undo puts back what it can.
+    let done = m.change(vec![change(vec![gone, m.archive])]).await;
+    assert_eq!(done.len(), 1);
+    let shown = &m.labels()[0][0];
+    assert!(shown.contains(&m.archive) && !shown.contains(&m.inbox));
+}
+
+/// Another Device deletes the Label while the move to it waits. The server will leave the Message
+/// in Inbox, so it shows there at once, not in no View until the move has gone.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_move_to_a_label_that_goes_shows_as_the_server_will_leave_it() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let trips = d.server.add_label(d.mailbox, "Trips");
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    d.server.set_offline(true);
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    let before = m.labels();
+    let ids: Vec<_> = m.messages.iter().map(|message| message.id).collect();
+    m.change(vec![LabelChange {
+        message_ids: ids,
+        add: vec![trips],
+        remove: vec![m.inbox],
+    }])
+    .await;
+    assert!(m.row_in(trips).is_some() && m.row_in(m.inbox).is_none());
+
+    d.server.edit(d.mailbox, |mailbox| {
+        mailbox.labels.retain(|label| label.id != trips);
+        mailbox.summary.version += 1;
+        mailbox.deleted.push(Deleted {
+            kind: DeletedKind::Label,
+            id: trips,
+            version: mailbox.summary.version,
+        });
+    });
+    d.server.set_offline(false);
+    d.server
+        .fail_next(to("/actions"), Ok(problem(500, "broken", None)));
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+
+    assert_eq!(d.store().unsent_actions().unwrap(), 1);
+    assert!(m.row_in(m.inbox).is_some());
+    assert_eq!(m.labels(), before);
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    assert_eq!(m.labels(), before);
+    assert!(d.outbox_is_empty());
 }
 
 /// Undone while the archive waits, once the server has it but the Device hasn't synced that, and

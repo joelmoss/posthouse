@@ -90,7 +90,33 @@ pub struct LabelChange {
     pub remove: Vec<Uuid>,
 }
 
-/// The changes waiting on any of the Thread's Messages, in order.
+/// What the server will make of the change, or `None` if nothing: it passes over a Label to add
+/// that is gone, and over the whole change if every one is (sync spec, section 9).
+fn as_the_server_will(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    mut change: Change,
+) -> Result<Option<Change>> {
+    if let Change::ChangeLabels { add, .. } = &mut change
+        && !add.is_empty()
+    {
+        let mut held =
+            conn.prepare_cached("SELECT 1 FROM labels WHERE mailbox_id = ?1 AND id = ?2")?;
+        let mut known = Vec::with_capacity(add.len());
+        for label in add.iter() {
+            if held.exists(params![mailbox_id, label])? {
+                known.push(*label);
+            }
+        }
+        if known.is_empty() {
+            return Ok(None);
+        }
+        *add = known;
+    }
+    Ok(Some(change))
+}
+
+/// The changes waiting on any of the Thread's Messages, in order, as the server will make them.
 pub(super) fn waiting_on_thread(
     conn: &Connection,
     mailbox_id: Uuid,
@@ -107,7 +133,13 @@ pub(super) fn waiting_on_thread(
     .query_map(params![mailbox_id, thread_id], |row| {
         row.get::<_, String>(0)
     })?
-    .map(|action| Ok(serde_json::from_str::<Action>(&action?)?.change))
+    .filter_map(|action| {
+        let change = || {
+            let action: Action = serde_json::from_str(&action?)?;
+            as_the_server_will(conn, mailbox_id, action.change)
+        };
+        change().transpose()
+    })
     .collect()
 }
 
@@ -204,6 +236,9 @@ impl Writes<'_> {
     /// Message carried already isn't among those it gained. An undo of several changes that touch
     /// the same Messages must also reverse their order, since each was made over the one before it.
     /// `now` is in seconds since 1970.
+    ///
+    /// A System label that has been made again since is found by its old ID. A change that adds only
+    /// Labels the store doesn't hold does nothing, as on the server.
     pub fn change_labels(
         &self,
         mailbox_id: Uuid,
@@ -213,6 +248,15 @@ impl Writes<'_> {
         self.require_mailbox(mailbox_id)?;
         let mut done = Vec::new();
         for change in changes {
+            let change = LabelChange {
+                message_ids: change.message_ids.clone(),
+                add: self.current_labels(mailbox_id, &change.add)?,
+                remove: self.current_labels(mailbox_id, &change.remove)?,
+            };
+            if !change.add.is_empty() && self.held_labels(mailbox_id, change.add.iter())?.is_empty()
+            {
+                continue;
+            }
             let mut altering = Vec::new();
             // One for each set of Labels that came and went.
             let mut altered: Vec<LabelChange> = Vec::new();
@@ -253,6 +297,56 @@ impl Writes<'_> {
             done.append(&mut altered);
         }
         Ok(done)
+    }
+
+    /// These Labels, each once, with any that was replaced under the ID it has now.
+    fn current_labels(&self, mailbox_id: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut replaced = self
+            .tx
+            .prepare_cached("SELECT new FROM replaced_labels WHERE mailbox_id = ?1 AND old = ?2")?;
+        let mut current = Vec::with_capacity(ids.len());
+        for id in ids {
+            let new = replaced
+                .query_row(params![mailbox_id, id], |row| row.get(0))
+                .optional()?;
+            let id = new.unwrap_or(*id);
+            if !current.contains(&id) {
+                current.push(id);
+            }
+        }
+        Ok(current)
+    }
+
+    /// Puts the Label `new` wherever the Mailbox's outbox names `old`. The Actions keep their IDs.
+    pub(super) fn replace_label_in_outbox(
+        &self,
+        mailbox_id: Uuid,
+        old: Uuid,
+        new: Uuid,
+    ) -> Result<()> {
+        let waiting = self
+            .tx
+            .prepare_cached("SELECT position, action FROM outbox WHERE mailbox_id = ?1")?
+            .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        for (position, action) in waiting {
+            let mut action: Action = serde_json::from_str(&action)?;
+            let Change::ChangeLabels { add, remove, .. } = &mut action.change else {
+                continue;
+            };
+            let mut renamed = false;
+            for label in add.iter_mut().chain(remove).filter(|label| **label == old) {
+                *label = new;
+                renamed = true;
+            }
+            if renamed {
+                self.touch_under("position = ?1", [position])?;
+                self.tx
+                    .prepare_cached("UPDATE outbox SET action = ?2 WHERE position = ?1")?
+                    .execute(params![position, serde_json::to_string(&action)?])?;
+            }
+        }
+        Ok(())
     }
 
     /// Puts an Action at the end of the outbox, under a new ID.
@@ -310,9 +404,21 @@ impl Writes<'_> {
         for action in waiting.query_map(params![mailbox_id, message_id], |row| {
             row.get::<_, String>(0)
         })? {
-            shown.replay(&serde_json::from_str::<Action>(&action?)?.change);
+            let action: Action = serde_json::from_str(&action?)?;
+            if let Some(change) = as_the_server_will(self.tx, mailbox_id, action.change)? {
+                shown.replay(&change);
+            }
         }
         Ok(Some(shown))
+    }
+
+    /// Notes the Threads under Actions that name the Label, which has come or gone: what they do
+    /// may have changed.
+    pub(super) fn touch_under_label(&self, mailbox_id: Uuid, label_id: Uuid) -> Result<()> {
+        self.touch_under(
+            "mailbox_id = ?1 AND instr(action, ?2) > 0",
+            params![mailbox_id, label_id.to_string()],
+        )
     }
 
     /// Notes the Threads that lie under the outbox's Actions `which` picks,

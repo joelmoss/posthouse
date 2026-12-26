@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use posthouse_protocol::{Deleted, DeletedKind, Flag, Label, MailboxSummary, Message, Person};
+use posthouse_protocol::{
+    Deleted, DeletedKind, Flag, Label, LabelRole, MailboxSummary, Message, Person,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
@@ -200,8 +202,70 @@ impl<'a> Writes<'a> {
                 label.role.map(role_name),
                 replace
             ])?;
-        if changed > 0 {
-            self.note_view(mailbox_id, label.id);
+        if changed == 0 {
+            return Ok(());
+        }
+        self.note_view(mailbox_id, label.id);
+        self.touch_under_label(mailbox_id, label.id)?;
+        self.tx
+            .prepare_cached("DELETE FROM replaced_labels WHERE mailbox_id = ?1 AND old = ?2")?
+            .execute(params![mailbox_id, label.id])?;
+        match label.role {
+            Some(role) => self.replace_system_label(mailbox_id, role, label.id),
+            None => Ok(()),
+        }
+    }
+
+    /// Puts the System label `new` in the place of any other the store holds with its role: on the
+    /// Messages carrying it, in the outbox, and in any change that names the old one later. A
+    /// restored server may have made it again under another ID (sync spec, section 5).
+    fn replace_system_label(&self, mailbox_id: Uuid, role: LabelRole, new: Uuid) -> Result<()> {
+        let old: Option<Uuid> = self
+            .tx
+            .prepare_cached(
+                "DELETE FROM labels WHERE mailbox_id = ?1 AND role = ?2 AND id <> ?3 RETURNING id",
+            )?
+            .query_row(params![mailbox_id, role_name(role), new], |row| row.get(0))
+            .optional()?;
+        let Some(old) = old else {
+            return Ok(());
+        };
+        self.note_view(mailbox_id, old);
+        self.tx
+            .prepare_cached(
+                "UPDATE replaced_labels SET new = ?3 WHERE mailbox_id = ?1 AND new = ?2",
+            )?
+            .execute(params![mailbox_id, old, new])?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO replaced_labels (mailbox_id, old, new) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![mailbox_id, old, new])?;
+        self.replace_label_in_outbox(mailbox_id, old, new)?;
+        self.touch_carrying(mailbox_id, old)?;
+        self.tx
+            .prepare_cached(
+                "UPDATE OR REPLACE message_labels SET label_id = ?3
+                 WHERE mailbox_id = ?1 AND label_id = ?2",
+            )?
+            .execute(params![mailbox_id, old, new])?;
+        Ok(())
+    }
+
+    /// Notes the Threads with a Message the server has put this Label on.
+    fn touch_carrying(&self, mailbox_id: Uuid, label_id: Uuid) -> Result<()> {
+        let threads = self
+            .tx
+            .prepare_cached(
+                "SELECT DISTINCT m.thread_id
+                 FROM message_labels l
+                 JOIN messages m ON m.mailbox_id = l.mailbox_id AND m.id = l.message_id
+                 WHERE l.mailbox_id = ?1 AND l.label_id = ?2",
+            )?
+            .query_map(params![mailbox_id, label_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+        for thread in threads {
+            self.touch(mailbox_id, thread);
         }
         Ok(())
     }
@@ -307,24 +371,13 @@ impl<'a> Writes<'a> {
                 // The server takes it off its Messages too (sync spec,
                 // section 6). They arrive with new versions, perhaps on a
                 // later page, so the View empties now rather than then.
-                let threads = self
-                    .tx
-                    .prepare_cached(
-                        "SELECT DISTINCT m.thread_id
-                         FROM message_labels l
-                         JOIN messages m ON m.mailbox_id = l.mailbox_id AND m.id = l.message_id
-                         WHERE l.mailbox_id = ?1 AND l.label_id = ?2",
-                    )?
-                    .query_map(params![mailbox_id, deleted.id], |row| row.get(0))?
-                    .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+                self.touch_carrying(mailbox_id, deleted.id)?;
+                self.touch_under_label(mailbox_id, deleted.id)?;
                 self.tx
                     .prepare_cached(
                         "DELETE FROM message_labels WHERE mailbox_id = ?1 AND label_id = ?2",
                     )?
                     .execute(params![mailbox_id, deleted.id])?;
-                for thread in threads {
-                    self.touch(mailbox_id, thread);
-                }
             }
             DeletedKind::Message => {
                 let thread: Option<Uuid> = self

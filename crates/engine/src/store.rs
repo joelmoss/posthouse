@@ -36,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0004_last_me.sql"),
     include_str!("store/migrations/0005_outbox.sql"),
     include_str!("store/migrations/0006_dropped_labels.sql"),
+    include_str!("store/migrations/0007_replaced_labels.sql"),
 ];
 
 /// How many read-only connections the pool keeps.
