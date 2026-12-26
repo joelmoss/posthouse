@@ -73,6 +73,7 @@ private func outline(_ nodes: [LabelNode], _ indent: String = "") -> [String] {
     #expect(LabelRefusal.empty.explanation == nil)
     #expect(LabelRefusal.gone.explanation == "This label has been deleted.")
     #expect(LabelRefusal.tooLong.explanation?.contains("255") == true)
+    #expect(LabelRefusal.tooManyNested.explanation?.contains("nested") == true)
 }
 
 // MARK: - Putting Labels on mail

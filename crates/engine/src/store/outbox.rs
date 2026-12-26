@@ -22,7 +22,7 @@ use super::{Error, Result, Store, Writes};
 
 /// The most bytes of Actions sent in one batch: the server takes 64 KiB, and
 /// this leaves room for what surrounds them. One Action always fits.
-const BATCH_BYTES: usize = 60 * 1024;
+pub(super) const BATCH_BYTES: usize = 60 * 1024;
 
 /// The version in the result of an Action `o` of the Mailbox `?1`, if it is of the History the
 /// store's copy is of.
@@ -376,10 +376,8 @@ impl Writes<'_> {
             let mut action: Action = serde_json::from_str(&action)?;
             let mut named: Vec<&mut Uuid> = match &mut action.change {
                 Change::ChangeLabels { add, remove, .. } => add.iter_mut().chain(remove).collect(),
-                Change::RenameLabel { nested, .. } => {
-                    let nested = nested.iter_mut().flatten();
-                    nested.map(|new| &mut new.label_id).collect()
-                }
+                // One that a rename lists or that is deleted later is never replaced, and System
+                // labels are neither.
                 _ => continue,
             };
             named.retain(|label| **label == old);
@@ -487,17 +485,21 @@ impl Writes<'_> {
         let changed = self
             .tx
             .prepare_cached(&format!(
-                "SELECT l.mailbox_id, l.label_id, o.action ->> 'type' = 'rename_label'
+                "SELECT l.mailbox_id, l.label_id, o.action
                  FROM outbox_labels l JOIN outbox o ON o.position = l.position
                  WHERE l.position IN (SELECT position FROM outbox WHERE {which})"
             ))?
             .query_map(params.clone(), |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
-            .collect::<rusqlite::Result<Vec<(Uuid, Uuid, bool)>>>()?;
-        for (mailbox_id, label_id, only_renames) in changed {
-            if only_renames {
-                self.note_view(mailbox_id, label_id);
+            .collect::<rusqlite::Result<Vec<(Uuid, Uuid, String)>>>()?;
+        for (mailbox_id, label_id, action) in changed {
+            let action: Action = serde_json::from_str(&action)?;
+            if let Change::RenameLabel { nested, .. } = action.change {
+                let nested = nested.into_iter().map(|new| new.label_id);
+                for label_id in nested.chain([label_id]) {
+                    self.note_view(mailbox_id, label_id);
+                }
             } else {
                 self.touch_label(mailbox_id, label_id)?;
             }
@@ -554,31 +556,26 @@ impl Writes<'_> {
     }
 
     fn reject(&self, action_id: Uuid, problem: &Problem) -> Result<bool> {
-        if problem.name() == Some("label-name-taken") {
-            let rejected = self
-                .tx
-                .prepare_cached("SELECT mailbox_id, position, action FROM outbox WHERE id = ?1")?
-                .query_row([action_id], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
-                })
-                .optional()?;
-            if let Some((mailbox_id, position, action)) = rejected {
-                match serde_json::from_str::<Action>(&action)?.change {
-                    Change::CreateLabel { label_id, name } => {
-                        return self
-                            .label_name_was_taken(mailbox_id, position, label_id, name, problem);
-                    }
-                    change @ Change::RenameLabel { .. }
-                        if self.rename_is_moot(mailbox_id, position, &change)? =>
-                    {
-                        self.touch_under("position = ?1", [position])?;
-                        self.tx
-                            .prepare_cached("DELETE FROM outbox WHERE position = ?1")?
-                            .execute([position])?;
-                        return Ok(false);
-                    }
-                    _ => {}
+        let rejected = self
+            .tx
+            .prepare_cached("SELECT mailbox_id, position, action FROM outbox WHERE id = ?1")?
+            .query_row([action_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
+            })
+            .optional()?;
+        if let Some((mailbox_id, position, action)) = rejected {
+            let change = serde_json::from_str::<Action>(&action)?.change;
+            if let Change::CreateLabel { label_id, name } = change {
+                if problem.name() == Some("label-name-taken") {
+                    return self
+                        .label_name_was_taken(mailbox_id, position, label_id, name, problem);
                 }
+            } else if self.is_superseded(mailbox_id, position, &change)? {
+                self.touch_under("position = ?1", [position])?;
+                self.tx
+                    .prepare_cached("DELETE FROM outbox WHERE position = ?1")?
+                    .execute([position])?;
+                return Ok(false);
             }
         }
         let reason = DropReason::Rejected(problem.clone());
@@ -637,6 +634,7 @@ impl Writes<'_> {
 
     /// Moves the outbox's Actions `which` picks to `dropped_actions`. With one that makes a Label go
     /// those after it that name the Label, or the server would pass over them and nobody would know.
+    /// But a rename of what it is nested under still renames the rest.
     pub(super) fn drop_actions(
         &self,
         reason: &DropReason,
@@ -701,7 +699,8 @@ impl Writes<'_> {
                 self.drop_actions(
                     reason,
                     "mailbox_id = ?1 AND position > ?2 AND instr(action, ?3) > 0
-                     AND result_version IS NULL",
+                     AND result_version IS NULL
+                     AND NOT (action ->> 'type' = 'rename_label' AND action ->> 'label_id' <> ?3)",
                     params![mailbox_id, position, label_id.to_string()],
                 )?;
             }

@@ -743,7 +743,8 @@ supports macOS 26 and later.
   that others are nested under and no Label has is a grey row, which can't be picked.
   Each row can be collapsed, and stays so until the app quits, whether its Label is renamed or
   deleted, a grey one's name becomes a Label's, or what it is under is renamed. Renaming a Label
-  moves those nested under it along, or none if one can't move. Deleting one leaves them.
+  moves along those that the sidebar shows nested under it, or none if one can't move. Deleting
+  one leaves them.
 - **Deleting asks first.** It says that the Label comes off every Message, that no mail is
   deleted, and that a Message with no other goes to the Inbox. Return and Escape both cancel. If
   its View is on show, the Inbox of the same Mailbox takes its place, and the reader keeps its

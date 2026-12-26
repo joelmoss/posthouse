@@ -88,6 +88,7 @@ extension LabelRefusal {
         case .taken(let name): "There’s already a label called “\(name)”."
         case .system: "This label can’t be renamed or deleted."
         case .gone: "This label has been deleted."
+        case .tooManyNested: "Too many labels are nested under this one to rename them all at once."
         }
     }
 }

@@ -791,7 +791,8 @@ POST /v1/mailboxes/{mailbox_id}/actions
       "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d32",
       "type": "rename_label",
       "label_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d20",
-      "name": "Everything"
+      "name": "Everything",
+      "nested": []
     }
   ],
   "some_results": true
@@ -890,7 +891,7 @@ POST /v1/mailboxes/{mailbox_id}/actions
 | `save_draft` | `message_id`, `base_raw`, `raw` | Creates or updates a draft (see [Drafts](#drafts)) |
 | `send` | `message_id`, `raw`, `answers`, `first_tried_in` | Sends a draft (see [Sending](#sending)) |
 | `create_label` | `label_id`, `name` | Creates a Label with the ID the Device chose |
-| `rename_label` | `label_id`, `name`, `nested` | Renames a Label, and moves those nested under it along ([below](#renaming-a-label)) |
+| `rename_label` | `label_id`, `name`, `nested` | Renames a Label and those listed, all or none ([below](#renaming-a-label)) |
 | `delete_label` | `label_id` | Deletes a Label and removes it from every Message |
 
 A Flag or Label in both `add` and `remove` ends up removed.
@@ -948,20 +949,9 @@ Labels, and gets the new `thread_id` with the changes.
 
 ### Renaming a Label
 
-A `rename_label` moves every Label nested under it along, so `Work/Clients` is
-`Jobs/Clients` once `Work` is `Jobs`. The server finds them by the names it has when the Action
-arrives, so one that another Device has just made moves too.
-
-It does all of it or nothing. If any of the new names is another Label's, or is too long, the
-Action is rejected and every one keeps its name. A name that one of them gives up is free to
-another of them.
-
-`nested` is normally left out. When it is there, it lists Labels as `label_id` and `name`, and those
-move and no others, whatever the names on the server say. So an empty list moves the Label alone.
-One that is gone, or is a System label, is passed over. A Device sends a list for a Label that was
-[made under a name to spare](#labels-made-on-two-devices). That name tells the server nothing: what
-was nested under the Label on the Device is still under the name that was taken, and another Device
-may have a Label of its own under the name to spare, which this one hasn't heard of.
+A `rename_label` renames a Label, and those in `nested`, each with the name it is to have. The
+Device works them out as the person renames, from what it shows: with `Work/Clients` nested under
+`Work`, renaming that to `Jobs` lists `Work/Clients` as `Jobs/Clients`.
 
 ```json
 {
@@ -974,6 +964,20 @@ may have a Label of its own under the name to spare, which this one hasn't heard
   ]
 }
 ```
+
+- **The server moves no others.** It never looks for them by name, since the names it has may not be
+  the ones the person saw: another Device may have changed some, or an earlier rename may have been
+  rejected. A Label that another Device nested there meanwhile stays where it is.
+- **All or nothing.** If any of the new names is another Label's or is too long, or any is a
+  System label's, the Action is rejected and every one keeps its name. A name that one of them
+  gives up is free to another of them, so `Work` can be renamed to `Work/A` as `Work/A` goes
+  to `Work/A/A`.
+- **One that is gone** is passed over, and the rest are renamed, even if it is the one in
+  `label_id`.
+- **Too many:** the app refuses a rename whose list wouldn't fit in a request.
+- **Rejected on the way:** since each `rename_label` says where its Labels go, wherever they were,
+  one that is rejected matters only for a Label that nothing waiting renames again or deletes. The
+  app says why if there is any such, and nothing otherwise.
 
 ### Conflict rules
 
@@ -1011,30 +1015,24 @@ A `create_label` or `rename_label` whose name another Label has is rejected with
 }
 ```
 
-For a `rename_label`, the Label keeps its name, and the app says why, unless a later one that waits
-renames it again, or deletes it when nothing nested was to move with it. For a `create_label`, which another Device got ahead of, Actions
-that name the Label may still wait:
+For a `rename_label`, see [above](#renaming-a-label). For a `create_label`, there are two cases:
 
-- If one of them renames it or deletes it, the taken name was only for a while. The Device
-  makes the Label under a name to spare, by a new Action in the place of the rejected one, and
-  leaves the rest to be sent in turn. So each finds what it needs: the mail the Label was put on
-  has it, and a name that a Label gives up in between is free by then. The app says nothing.
+- **Another Device got ahead.** The Device puts the Label in `label_id` in the place of its own, in
+  the outbox and in any later undo. So mail that was given the one gets the other, and the app says
+  so.
+- **The person has both,** and each has its own mail. That is so if the Device had the Label in
+  `label_id` when the other was made, since it then had another name here, or if anything that
+  waits renames or deletes either of them, by itself or in a list. Then the Device makes the
+  rejected one under a name to spare, by a new Action in the same place, and sends the rest in turn.
+  If nothing waiting renames or deletes it, a `rename_label` at the end of the outbox asks for its
+  own name again. So it ends with the name that the person last gave it.
   - The name to spare is the taken one with a number, as in `Work 2`, that no Label has or is
     nested under, and nothing waiting asks for. If another Device has that one too, the next
     number is tried.
-  - Labels nested under the taken name are not under this one, so each later `rename_label` of
-    the Label lists them in `nested`, and so does any the person asks for while one of
-    those waits.
-  - Other Devices may show the name to spare until the rename arrives. If the rename is
-    itself rejected, the Label keeps it, and the app says so.
-- If one of them renames or deletes the Label in `label_id`, that one is giving the name up. The
-  Device had it as free already, as when an earlier rename of it was rejected. So the new Label is
-  made under a name to spare as above, and a `rename_label` at the end of the outbox gives it its
-  own name.
-- Otherwise the Device puts the Label in `label_id` in its place, in the outbox and in any
-  later undo. So mail that was given the one gets the other, and the app says so.
-- With no `label_id`, as for a System label, the Actions that name it are dropped too, and
-  the app says what each would have done.
+  - Other Devices may show the name to spare until the rename arrives. If that is rejected too, the
+    Label keeps it, and the app says so.
+- **With no `label_id`,** as for a System label, and nothing that renames or deletes the Label, the
+  Actions that put it on mail are dropped too, and the app says what each would have done.
 
 Dropping a `create_label` for any other reason, such as its age, drops those after it the same
 way.

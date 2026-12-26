@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -2084,7 +2085,8 @@ async fn a_name_that_wont_do_is_refused_and_nothing_is_queued() {
             Some(refusal),
             "{name}"
         );
-        if name != " wORK " {
+        // It may have the name of one that moves with it, which gives that up.
+        if name != " wORK " && name != "/work//clients/" {
             assert_eq!(m.rename(m.work(), name).await, refused, "{name}");
         }
     }
@@ -2691,4 +2693,203 @@ async fn a_label_never_gives_way_to_one_that_is_giving_its_name_up() {
         assert_eq!(m.names(), [names.clone(), names]);
         assert_eq!(m.dropped(), []);
     }
+}
+
+/// What each step is done to, by the name it was first given here or had on the server.
+enum Step {
+    Make(&'static str, &'static str),
+    /// Puts it on the first Message, in place of the Inbox.
+    Mail(&'static str),
+    /// Puts the second on the first Message in place of the first.
+    Move(&'static str, &'static str),
+    Rename(&'static str, &'static str),
+}
+
+/// Renames of what a Label is under, of what is under it, and of what has its name, some of which
+/// the server refuses. Each Label ends with the name it was last given here, and so on its mail.
+#[tokio::test(start_paused = true)]
+async fn each_label_ends_with_the_name_it_was_last_given_whatever_was_refused_on_the_way() {
+    use Step::{Mail, Make, Move, Rename};
+    let of_the_parent = [
+        Rename("Work", "Jobs"),
+        Make("new", "Work/New"),
+        Mail("new"),
+        Rename("Work", "Plans"),
+    ];
+    let of_the_parent_after = [
+        Rename("Work", "Jobs"),
+        Make("new", "Jobs/New"),
+        Mail("new"),
+        Rename("Work", "Plans"),
+    ];
+    let of_the_holder = [
+        Make("new", "Trips"),
+        Make("under", "Trips/x"),
+        Mail("under"),
+        Rename("Foo", "Bar"),
+    ];
+    let of_both = [
+        Rename("Work/A", "X"),
+        Make("new", "Work/A"),
+        Mail("new"),
+        Rename("Work", "Jobs"),
+        Rename("Work/A", "Y"),
+    ];
+    let of_the_holders_parent = [
+        Rename("Work", "Jobs"),
+        Make("new", "Work/A"),
+        Mail("new"),
+        Rename("Work", "Plans"),
+    ];
+    // Told of, as the first Label keeps the name. The mail of the two isn't mixed.
+    let of_the_holder_alone = [
+        Mail("Work"),
+        Rename("Work", "Jobs"),
+        Make("new", "Work"),
+        Move("Work", "new"),
+    ];
+    type Sequence<'a> = (&'a str, &'a [&'a str], &'a [Step], &'a [&'a str]);
+    let sequences: [Sequence; 6] = [
+        (
+            "D",
+            &["Jobs"],
+            &of_the_holder_alone,
+            &["Jobs", "Work", "Work 2"],
+        ),
+        (
+            "A",
+            &["Jobs"],
+            &of_the_parent,
+            &["Jobs", "Plans", "Work/New"],
+        ),
+        (
+            "A after",
+            &["Jobs"],
+            &of_the_parent_after,
+            &["Jobs", "Plans", "Plans/New"],
+        ),
+        (
+            "A2",
+            &[],
+            &of_the_holder,
+            &["Bar", "Trips", "Trips/x", "Work"],
+        ),
+        ("B", &["X"], &of_both, &["Jobs", "Jobs/A", "X", "Y"]),
+        (
+            "C",
+            &["Jobs"],
+            &of_the_holders_parent,
+            &["Jobs", "Plans", "Plans/A", "Work/A"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (sequence, theirs, steps, names) in sequences {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        let mut labels = HashMap::from([("Work", m.work())]);
+        for there in match sequence {
+            "A2" => &["Foo"][..],
+            "B" | "C" => &["Work/A"],
+            _ => &[],
+        } {
+            labels.insert(there, d.server.add_label(d.mailbox, there));
+        }
+        d.recorder.idle_after(|| d.engine.sync_now()).await;
+        m.go_offline().await;
+        for step in steps {
+            match *step {
+                Make(label, name) => drop(labels.insert(label, m.make(name).await)),
+                Mail(label) => drop(m.relabel(&[0], &[labels[label]], &[m.inbox]).await),
+                Move(from, to) => {
+                    drop(m.relabel(&[0], &[labels[to]], &[labels[from]]).await);
+                }
+                Rename(label, name) => m.rename(labels[label], name).await.unwrap(),
+            }
+        }
+        let (shown, told) = match sequence {
+            "D" => (vec!["Work 2".to_owned()], 2),
+            _ => (m.on_mail(), 0),
+        };
+        for name in theirs {
+            d.server.add_label(d.mailbox, name);
+        }
+        if sequence == "A2" {
+            d.server.rename_label(d.mailbox, labels["Foo"], "Trips");
+        }
+
+        m.go_online().await;
+
+        let now = (m.names(), m.on_mail(), m.dropped().len());
+        let names: Vec<_> = names.iter().map(|&name| name.to_owned()).collect();
+        let right = ([names.clone(), names], shown, told);
+        if now != right {
+            wrong.push(format!("{sequence}:\n  left  {now:?}\n  right {right:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+impl Mixed {
+    /// The names of the first Message's Labels, as the Device shows them.
+    fn on_mail(&self) -> Vec<String> {
+        let d = &self.device;
+        let labels = d.store().labels(d.mailbox).unwrap();
+        let on_mail = &self.labels()[0][0];
+        let on_mail = labels.into_iter().filter(|l| on_mail.contains(&l.id));
+        on_mail.map(|label| label.name).collect()
+    }
+}
+
+/// The list of them wouldn't fit in a request, and to leave some out would split them up.
+#[tokio::test(start_paused = true)]
+async fn a_label_with_more_nested_than_a_request_holds_cant_be_renamed() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let far = "x".repeat(200);
+    for n in 0..240 {
+        d.server.add_label(d.mailbox, &format!("Work/{n}/{far}"));
+    }
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+
+    let refused = Err(EngineError::LabelRefused(LabelRefusal::TooManyNested));
+    assert_eq!(m.rename(m.work(), "Jobs").await, refused);
+    let refusal = d.store().label_refusal(d.mailbox, "Jobs", Some(m.work()));
+    assert_eq!(refusal.unwrap(), Some(LabelRefusal::TooManyNested));
+    assert!(d.outbox_is_empty());
+
+    // One Action of the most that fits is taken by the server.
+    for label in d.store().labels(d.mailbox).unwrap() {
+        if label.name.starts_with("Work/1") {
+            d.server.delete_label(d.mailbox, label.id);
+        }
+    }
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    m.rename(m.work(), "Jobs").await.unwrap();
+    m.go_online().await;
+    let [here, there] = m.names();
+    assert_eq!(here, there);
+    assert!(here.iter().all(|name| name.starts_with("Jobs")));
+}
+
+/// The other Device's came while this one's still waited, so the person saw both.
+#[tokio::test(start_paused = true)]
+async fn a_label_renamed_once_both_were_here_doesnt_take_the_others_place() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    m.go_offline().await;
+    let ours = m.make("Trips").await;
+    m.relabel(&[0], &[ours], &[m.inbox]).await;
+    let theirs = d.server.add_label(d.mailbox, "Trips");
+    d.server.set_offline(false);
+    d.server
+        .fail_next(to("/actions"), Ok(problem(500, "broken", None)));
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    m.go_offline().await;
+    m.rename(theirs, "Theirs").await.unwrap();
+
+    m.go_online().await;
+
+    assert_eq!(m.names(), [["Theirs", "Trips", "Work"]; 2]);
+    assert_eq!(m.labels().map(|labels| labels[0].clone()), [[ours], [ours]]);
+    assert_eq!(m.dropped(), []);
 }

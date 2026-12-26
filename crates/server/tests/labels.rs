@@ -104,7 +104,16 @@ fn create(label: Uuid, name: &str) -> Value {
 
 fn rename(label: Uuid, name: &str) -> Value {
     json!({ "id": Uuid::now_v7(), "type": "rename_label",
-            "label_id": label, "name": name })
+            "label_id": label, "name": name, "nested": [] })
+}
+
+/// Renames the first Label, and lists the rest.
+fn rename_all(labels: &[(Uuid, &str)]) -> Value {
+    let nested = labels[1..].iter();
+    let nested = nested.map(|(label, name)| json!({ "label_id": label, "name": name }));
+    let mut action = rename(labels[0].0, labels[0].1);
+    action["nested"] = nested.collect();
+    action
 }
 
 fn delete(label: Uuid) -> Value {
@@ -234,59 +243,49 @@ async fn a_name_that_is_taken_or_wont_do_is_refused_and_changes_nothing(db: PgPo
         .await;
 }
 
-/// `Work/B` goes to where `Work/A/B` was.
+/// Each may take the name that another gives up. A Label may even have one's ID for a name.
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_rename_takes_those_nested_under_it_along_or_changes_nothing(db: PgPool) {
+async fn a_rename_moves_all_it_lists_or_none(db: PgPool) {
     let joel = Joel::new(&db).await;
     let work = joel.label("Work").await;
-    let a = joel.label("work/B").await;
-    let b = joel.label("Work/A/B").await;
-    let other = joel.label("Workshop").await;
+    let a = joel.label("Work/A").await;
+    let theirs = joel.label("Work/Theirs").await;
+    let odd = joel.label(&work.to_string()).await;
+    let gone = joel.label("Work/Gone").await;
+    joel.act(&delete(gone)).await;
     let before = joel.version().await;
 
-    joel.applied(&rename(work, "Work/A"), before + 1).await;
+    let all = [(work, "Work/A"), (a, "Work/A/A"), (gone, "Work/A/Gone")];
+    joel.applied(&rename_all(&all), before + 1).await;
 
     let label = |id, name| json!({ "id": id, "version": before + 1, "name": name, "role": null });
-    let mut labels = [
-        label(work, "Work/A"),
-        label(a, "Work/A/B"),
-        label(b, "Work/A/A/B"),
-    ];
+    let mut labels = [label(work, "Work/A"), label(a, "Work/A/A")];
     labels.sort_by_key(|label| label["id"].to_string());
     assert_eq!(joel.changes(before).await["labels"], json!(labels));
 
     let names = joel.names().await;
-    joel.act(&rename(other, "Jobs/b")).await;
-    let refused = joel.act(&rename(work, "Jobs")).await;
-    assert_eq!(refused["problem"]["label_id"], json!(other));
-    let long = joel.act(&rename(work, &"é".repeat(255))).await;
-    let invalid = "https://posthouse.email/problems/label-name-invalid";
-    assert_eq!(long["problem"]["type"], invalid);
-    joel.act(&rename(other, "Workshop")).await;
-    assert_eq!(joel.names().await, names);
-}
-
-/// A Device that made its Label under a name to spare says which are nested under it. Another's may
-/// have come to be under that name since.
-#[sqlx::test(migrator = "MIGRATOR")]
-async fn a_rename_with_a_list_moves_those_and_no_others(db: PgPool) {
-    let joel = Joel::new(&db).await;
-    let work = joel.label("Work 2").await;
-    joel.label("Work 2/Private").await;
-    let clients = joel.label("Work/Clients").await;
-    let before = joel.version().await;
-
-    let mut action = rename(work, "Jobs");
-    action["nested"] = json!([{ "label_id": clients, "name": "Jobs/Clients" }]);
-    joel.applied(&action, before + 1).await;
-    let names = ["Jobs", "Jobs/Clients", "Work 2/Private"];
+    let long = "é".repeat(256);
+    let inbox: Uuid = sqlx::query_scalar("SELECT id FROM labels WHERE role = 'inbox'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    for (second, why, holder) in [
+        ((a, "work/THEIRS"), "label-name-taken", Some(theirs)),
+        ((a, &long), "label-name-invalid", None),
+        ((inbox, "Jobs/In"), "system-label", None),
+    ] {
+        let refused = joel.act(&rename_all(&[(work, "Jobs"), second])).await;
+        let kind = format!("https://posthouse.email/problems/{why}");
+        assert_eq!(refused["problem"]["type"], kind);
+        assert_eq!(refused["problem"]["label_id"], json!(holder));
+    }
     assert_eq!(joel.names().await, names);
 
-    let mut action = rename(work, "Posts");
-    action["nested"] = json!([]);
-    joel.applied(&action, before + 2).await;
-    let names = ["Jobs/Clients", "Posts", "Work 2/Private"];
-    assert_eq!(joel.names().await, names);
+    // The rest move though the Label itself has gone.
+    joel.act(&delete(work)).await;
+    let all = [(work, "Jobs"), (a, "Jobs/A"), (odd, "Odd")];
+    joel.act(&rename_all(&all)).await;
+    assert_eq!(joel.names().await, ["Jobs/A", "Odd", "Work/Theirs"]);
 }
 
 /// The app refuses a name by `label_name_key`, and the server by its index on `lower(name)`. Rust

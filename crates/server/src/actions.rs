@@ -139,7 +139,7 @@ async fn change(held: &mut HeldMailbox, change: &Change) -> sqlx::Result<Result<
             label_id,
             name,
             nested,
-        } => return rename_label(held, *label_id, name, nested.as_deref()).await,
+        } => return rename_label(held, *label_id, name, nested).await,
         Change::DeleteLabel { label_id } => return delete_label(held, *label_id).await,
     }
     Ok(Ok(()))
@@ -189,7 +189,7 @@ async fn rename_label(
     held: &mut HeldMailbox,
     label_id: Uuid,
     name: &str,
-    nested: Option<&[NewName]>,
+    nested: &[NewName],
 ) -> sqlx::Result<Result<(), Problem>> {
     let labels = all_labels(held).await?;
     let renames = match rename_labels(&labels, label_id, name, nested) {
@@ -205,9 +205,10 @@ async fn rename_label(
         .into_iter()
         .map(|new| (new.label_id, new.name))
         .unzip();
-    // One may take the name another is giving up, and the index checks each row as it changes.
+    // One may take the name another is giving up, and the index checks each row as it changes. No
+    // Label's name begins with a slash.
     sqlx::query!(
-        "UPDATE labels SET name = id::text WHERE mailbox_id = $1 AND id = ANY($2)",
+        "UPDATE labels SET name = '/' || id::text WHERE mailbox_id = $1 AND id = ANY($2)",
         mailbox_id,
         &ids
     )

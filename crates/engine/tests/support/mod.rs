@@ -345,6 +345,16 @@ impl FakeServer {
         id
     }
 
+    /// Another Device renames the Label.
+    pub fn rename_label(&self, mailbox: Uuid, id: Uuid, name: &str) {
+        self.edit(mailbox, |mailbox| {
+            let version = mailbox.bump();
+            let mut labels = mailbox.labels.iter_mut();
+            let label = labels.find(|label| label.id == id).unwrap();
+            (label.version, label.name) = (version, name.into());
+        });
+    }
+
     /// Another Device deletes the Label.
     pub fn delete_label(&self, mailbox: Uuid, id: Uuid) {
         self.edit(mailbox, |mailbox| {
@@ -1165,8 +1175,7 @@ fn change(
             name,
             nested,
         } => {
-            renames = rename_labels(&mailbox.labels, *label_id, name, nested.as_deref())
-                .map_err(refused)?;
+            renames = rename_labels(&mailbox.labels, *label_id, name, nested).map_err(refused)?;
         }
         Change::DeleteLabel { label_id } if held(label_id).is_some_and(|l| l.role.is_some()) => {
             return Err((422, "system-label", None));

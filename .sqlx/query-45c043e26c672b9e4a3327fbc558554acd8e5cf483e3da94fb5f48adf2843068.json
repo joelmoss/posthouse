@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE labels SET name = id::text WHERE mailbox_id = $1 AND id = ANY($2)",
+  "query": "UPDATE labels SET name = '/' || id::text WHERE mailbox_id = $1 AND id = ANY($2)",
   "describe": {
     "columns": [],
     "parameters": {
@@ -11,5 +11,5 @@
     },
     "nullable": []
   },
-  "hash": "d0987ce9559dc312d058118d4c89fd1e569983725c87b00ac49d8e684511f1a1"
+  "hash": "45c043e26c672b9e4a3327fbc558554acd8e5cf483e3da94fb5f48adf2843068"
 }

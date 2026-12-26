@@ -46,7 +46,7 @@ pub fn free_label_name<'l>(
     mut labels: impl Iterator<Item = &'l Label>,
     name: &str,
 ) -> Result<String, LabelNameRefusal<'l>> {
-    let name = kept_name(name)?;
+    let name = kept_label_name(name)?;
     let key = label_name_key(&name);
     match labels.find(|label| label_name_key(&label.name) == key) {
         Some(taken) => Err(LabelNameRefusal::Taken(taken)),
@@ -54,7 +54,8 @@ pub fn free_label_name<'l>(
     }
 }
 
-fn kept_name(name: &str) -> Result<String, LabelNameRefusal<'static>> {
+/// The name to keep for a Label called this, whoever has it.
+pub fn kept_label_name(name: &str) -> Result<String, LabelNameRefusal<'static>> {
     let name = tidy_label_name(name);
     if name.is_empty() {
         Err(LabelNameRefusal::Empty)
@@ -65,58 +66,38 @@ fn kept_name(name: &str) -> Result<String, LabelNameRefusal<'static>> {
     }
 }
 
-/// What `rename_label` does to a Mailbox's `labels`: the new name of the Label, and of those that
-/// move with it. They are the ones in `nested` that are there or, without it, each nested under the
-/// Label's name. One that can't have its new name refuses them all. Any that has it already is left
-/// out. If the Label is gone, there are none.
+/// What `rename_label` does to a Mailbox's `labels`: the new names of the Label and of those in
+/// `nested`. All of them are renamed, or none if one can't be. One may take the name that another of
+/// them gives up. One that is gone is passed over, and one that has its new name already is left out.
 pub fn rename_labels<'l>(
     labels: &'l [Label],
     label_id: Uuid,
     name: &str,
-    nested: Option<&[NewName]>,
+    nested: &[NewName],
 ) -> Result<Vec<NewName>, LabelNameRefusal<'l>> {
-    let Some(label) = labels.iter().find(|label| label.id == label_id) else {
-        return Ok(Vec::new());
-    };
-    if label.role.is_some() {
-        return Err(LabelNameRefusal::System);
-    }
-    let name = free_label_name(labels.iter().filter(|other| other.id != label_id), name)?;
-    let under = label_name_key(&label.name) + "/";
-    let length = label.name.chars().count();
-    let mut renames = Vec::new();
-    let named = |label: &Label| nested?.iter().find(|new| new.label_id == label.id);
+    let nested = nested.iter().map(|new| (new.label_id, new.name.as_str()));
+    let named: HashMap<Uuid, &str> = nested.chain([(label_id, name)]).collect();
     // The names in use once all have moved, beginning with those that stay.
     let mut taken = HashMap::with_capacity(labels.len());
-    for other in labels {
-        let key = label_name_key(&other.name);
-        let own = other.role.is_none();
-        let new = if other.id == label_id {
-            name.clone()
-        } else if let Some(new) = named(other).filter(|_| own) {
-            kept_name(&new.name)?
-        } else if nested.is_none() && own && key.starts_with(&under) {
-            let rest: String = other.name.chars().skip(length).collect();
-            kept_name(&format!("{name}{rest}"))?
-        } else {
-            taken.insert(key, other);
-            continue;
-        };
-        renames.push((other, new));
-    }
-    for (label, new) in &renames {
-        if let Some(taken) = taken.insert(label_name_key(new), label) {
-            return Err(LabelNameRefusal::Taken(taken));
+    let mut moving = Vec::with_capacity(named.len());
+    for label in labels {
+        match named.get(&label.id) {
+            Some(_) if label.role.is_some() => return Err(LabelNameRefusal::System),
+            Some(name) => moving.push((label, kept_label_name(name)?)),
+            None => drop(taken.insert(label_name_key(&label.name), label)),
         }
     }
-    let changed = renames
-        .into_iter()
-        .filter(|(label, new)| label.name != *new);
-    let renamed = changed.map(|(label, name)| NewName {
-        label_id: label.id,
-        name,
-    });
-    Ok(renamed.collect())
+    let mut renames = Vec::with_capacity(moving.len());
+    for (label, name) in moving {
+        if let Some(taken) = taken.insert(label_name_key(&name), label) {
+            return Err(LabelNameRefusal::Taken(taken));
+        }
+        if label.name != name {
+            let label_id = label.id;
+            renames.push(NewName { label_id, name });
+        }
+    }
+    Ok(renames)
 }
 
 /// What two names share when they differ only in case. No two Labels of a Mailbox have the same.
@@ -175,89 +156,62 @@ mod tests {
 
     #[test]
     fn a_name_has_a_character_and_no_more_than_the_most() {
-        assert_eq!(kept_name(" / "), Err(LabelNameRefusal::Empty));
+        assert_eq!(kept_label_name(" / "), Err(LabelNameRefusal::Empty));
         // Two bytes each.
-        assert!(kept_name(&"é".repeat(MAX_LABEL_NAME)).is_ok());
+        assert!(kept_label_name(&"é".repeat(MAX_LABEL_NAME)).is_ok());
         let long = "é".repeat(MAX_LABEL_NAME + 1);
-        assert_eq!(kept_name(&long), Err(LabelNameRefusal::TooLong));
+        assert_eq!(kept_label_name(&long), Err(LabelNameRefusal::TooLong));
     }
 
-    /// The names once the first has been renamed, or the Label in the way.
-    fn renamed(
-        names: &[&str],
-        to: &str,
-        nested: Option<&[(u128, &str)]>,
-    ) -> Result<Vec<String>, String> {
+    #[test]
+    fn a_rename_moves_all_it_lists_or_none() {
         let label = |(n, name): (u128, &&str)| Label {
             id: Uuid::from_u128(n),
             version: 1,
             name: (*name).into(),
             role: (*name == "Inbox").then_some(crate::LabelRole::Inbox),
         };
-        let mut labels: Vec<Label> = (0..).zip(names).map(label).collect();
-        let new = |(n, name): &(u128, &str)| NewName {
-            label_id: Uuid::from_u128(*n),
-            name: (*name).into(),
-        };
-        let nested: Option<Vec<_>> = nested.map(|nested| nested.iter().map(new).collect());
-        let renames = rename_labels(&labels, Uuid::nil(), to, nested.as_deref());
-        let renames = renames.map_err(|refusal| match refusal {
-            LabelNameRefusal::Taken(label) => label.name.clone(),
-            other => format!("{other:?}"),
-        })?;
-        for new in renames {
-            let mut labels = labels.iter_mut();
-            labels.find(|l| l.id == new.label_id).unwrap().name = new.name;
-        }
-        Ok(labels.into_iter().map(|label| label.name).collect())
-    }
-
-    #[test]
-    fn a_rename_moves_those_nested_under_it_or_none() {
-        let long = "é".repeat(MAX_LABEL_NAME);
-        type Nested<'a> = Option<&'a [(u128, &'a str)]>;
-        type Case<'a> = (&'a [&'a str], &'a str, Nested<'a>, &'a [&'a str]);
-        let moved: [Case; 5] = [
+        let long = "é".repeat(MAX_LABEL_NAME + 1);
+        type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str]);
+        // The names of some Labels, what the first of them are to be called, and what comes of it.
+        let cases: [Case; 9] = [
+            // Another is under its old name, and one is gone.
             (
-                &["Work", "work/A", "Work/A/B", "Workshop"],
-                "Job",
-                None,
-                &["Job", "Job/A", "Job/A/B", "Workshop"],
+                &["Work", "Work/A", "Work/B"],
+                &["Job", "Job/A"],
+                &["Job", "Job/A"],
             ),
+            (&["Work"], &["Job", "Job/A"], &["Job"]),
+            // Each may have the name that another gives up.
             (
-                &["Work", "Work/B", "Work/A/B"],
-                "Work/A",
-                None,
-                &["Work/A", "Work/A/B", "Work/A/A/B"],
+                &["Work", "Work/A"],
+                &["Work/A", "Work/A/A"],
+                &["Work/A", "Work/A/A"],
             ),
-            (&["Up/In", "Up/In/In"], "Up", None, &["Up", "Up/In"]),
-            // Only those it is told of, whatever its own name says. One is gone.
+            (&["A", "B"], &["B", "A"], &["B", "A"]),
+            (&["Work", "Work/A"], &["Work", " Work / B"], &["Work/B"]),
             (
-                &["Work 2", "Work/A", "Work/B", "Work 2/C"],
-                "Job",
-                Some(&[(1, "Job/A"), (9, "Job/D")]),
-                &["Job", "Job/A", "Work/B", "Work 2/C"],
+                &["Work", "Work/A", "JOB/a"],
+                &["Job", "Job/A"],
+                &["taken by JOB/a"],
             ),
-            (&["W", "W/A"], "Job", Some(&[]), &["Job", "W/A"]),
+            (&["A", "B"], &["C", "c"], &["taken by A"]),
+            (&["Work", "Inbox"], &["Job", "Job/In"], &["System"]),
+            (&["Work", "Work/A"], &["Job", &long], &["TooLong"]),
         ];
-        for (names, to, nested, after) in moved {
-            assert_eq!(renamed(names, to, nested).unwrap(), after);
-        }
-        type Refused<'a> = (&'a [&'a str], &'a str, Nested<'a>, &'a str);
-        let refused: [Refused; 5] = [
-            (&["Work", "Job"], "JOB", None, "Job"),
-            (&["Work", "Work/A", "Job/a"], "Job", None, "Job/a"),
-            (
-                &["W", "W/A", "Work/A"],
-                "Job",
-                Some(&[(1, "Job/A"), (2, "job/a")]),
-                "W/A",
-            ),
-            (&["Inbox"], "Post", None, "System"),
-            (&["W", "W/A"], &long, None, "TooLong"),
-        ];
-        for (names, to, nested, why) in refused {
-            assert_eq!(renamed(names, to, nested).unwrap_err(), why);
+        for (names, to, after) in cases {
+            let labels: Vec<Label> = (0..).zip(names).map(label).collect();
+            let new = |(n, name): (u128, &&str)| NewName {
+                label_id: Uuid::from_u128(n),
+                name: (*name).into(),
+            };
+            let nested: Vec<NewName> = (1..).zip(&to[1..]).map(new).collect();
+            let renamed = match rename_labels(&labels, Uuid::nil(), to[0], &nested) {
+                Ok(renames) => renames.into_iter().map(|new| new.name).collect(),
+                Err(LabelNameRefusal::Taken(label)) => vec![format!("taken by {}", label.name)],
+                Err(other) => vec![format!("{other:?}")],
+            };
+            assert_eq!(renamed, after, "{names:?} {to:?}");
         }
     }
 

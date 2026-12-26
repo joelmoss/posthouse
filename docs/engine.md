@@ -56,7 +56,7 @@ store.write(move |w| {
 | --- | --- |
 | `last_me` | What the last `/v1/me` said: the User the store belongs to, and the server's History. A sign-in records it before the first sync. It is empty in an older store until its next `/v1/me` |
 | `mailboxes` | Each Mailbox from `/v1/me`, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
-| `labels` | Each Label, as the protocol sends it |
+| `labels` | Each Label, as the protocol sends it, and after which Action it came |
 | `messages` | Each Message as the server last described it, with every field in section 6 of the sync spec |
 | `message_labels` | The Labels each Message carries |
 | `threads` | One row for a Thread's Messages in Trash and one for the rest, if it has any, with the outbox laid over them |
@@ -211,10 +211,11 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   app asked for, and what `change_labels` returns says so. The server does the same, by the
   same function (`change_labels_of` in `crates/protocol`).
 - **Making, renaming and deleting Labels.** `create_label`, `rename_label` and `delete_label`
-  queue an Action each. A rename moves those nested under the Label too, by the same function as
-  the server's (`rename_labels` in `crates/protocol`), or changes nothing. They fail with
-  `LabelRefused`, and queue nothing, if a name is taken or won't do, for a System label, or
-  if the Label has gone. An ID that another has taken the place of means that one.
+  queue an Action each. A rename lists those nested under the Label, as they are here with the
+  outbox laid over them, and the names they are to have. The overlay and the server then rename
+  just those, by the same function (`rename_labels` in `crates/protocol`), or nothing. They fail
+  with `LabelRefused`, and queue nothing, if a name is taken or won't do, for a System label, if
+  the Label has gone, or if the list wouldn't fit in a request. An ID that another has taken the place of means that one.
   `label_refusal(mailbox, name, renaming)` says so beforehand, as a name is typed. The
   `labels` table stays as the server's. `labels(mailbox)` lays these Actions over it, in
   `crates/engine/src/store/labels.rs`, and deleting a Label is laid over every Message that
@@ -224,7 +225,9 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   says](specs/sync-protocol.md#labels-made-on-two-devices). An Action that names a Label waits
   for the result of the one that makes it, so nothing is sent with an ID the server refused.
   The Label that takes the place of one made here is stored at version 0, so it is known before
-  the next pull brings it.
+  the next pull brings it. `came_after` in `labels` is the last position in the outbox when the
+  Label came, or that of the Action that made it, so an Action after it was taken by someone who
+  could see it.
 - **Showing it.** `messages` is only ever the server's state. A write that
   changes the outbox works out the rows of the Threads under it again, and
   their places in the Views, with the outbox replayed over their Messages, so

@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use label::{
-    LabelNameRefusal, change_labels_of, free_label_name, label_name_key, rename_labels,
+    LabelNameRefusal, change_labels_of, free_label_name, kept_label_name, label_name_key,
+    rename_labels,
 };
 
 /// `GET /v1/me`: what the User can open (section 3).
@@ -335,14 +336,12 @@ pub enum Change {
     },
     /// Makes a Label, with the ID the Device chose.
     CreateLabel { label_id: Uuid, name: String },
-    /// Renames a Label and those nested under it, all or none.
+    /// Renames a Label and those that the Device showed nested under it, all or none. Any other
+    /// stays where it is, whatever its name.
     RenameLabel {
         label_id: Uuid,
         name: String,
-        /// Those nested under it, when its name on the server may not say so: exactly these move
-        /// with it. Without a list, even an empty one, those nested under its name there do.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        nested: Option<Vec<NewName>>,
+        nested: Vec<NewName>,
     },
     /// Takes the Label off every Message, and removes it.
     DeleteLabel { label_id: Uuid },

@@ -203,8 +203,10 @@ impl<'a> Writes<'a> {
         let changed = self
             .tx
             .prepare_cached(
-                "INSERT INTO labels (mailbox_id, id, version, name, role)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO labels (mailbox_id, id, version, name, role, came_after)
+                 VALUES (?1, ?2, ?3, ?4, ?5, coalesce(
+                   (SELECT min(position) FROM outbox_labels WHERE mailbox_id = ?1 AND label_id = ?2),
+                   (SELECT seq FROM sqlite_sequence WHERE name = 'outbox'), 0))
                  ON CONFLICT (mailbox_id, id) DO UPDATE SET
                    version = excluded.version,
                    name = excluded.name,

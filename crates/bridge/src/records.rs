@@ -367,6 +367,8 @@ pub enum LabelRefusal {
     System,
     /// The Label to change has been deleted.
     Gone,
+    /// More are nested under the Label than can be renamed with it.
+    TooManyNested,
 }
 
 impl From<engine_store::LabelRefusal> for LabelRefusal {
@@ -377,6 +379,7 @@ impl From<engine_store::LabelRefusal> for LabelRefusal {
             engine_store::LabelRefusal::Taken { name } => LabelRefusal::Taken { name },
             engine_store::LabelRefusal::System => LabelRefusal::System,
             engine_store::LabelRefusal::Gone => LabelRefusal::Gone,
+            engine_store::LabelRefusal::TooManyNested => LabelRefusal::TooManyNested,
         }
     }
 }
@@ -933,7 +936,7 @@ mod tests {
         let rename = protocol::Change::RenameLabel {
             label_id,
             name,
-            nested: None,
+            nested: Vec::new(),
         };
         let refused = DropReason::Rejected {
             title: "Another label has that name".into(),
