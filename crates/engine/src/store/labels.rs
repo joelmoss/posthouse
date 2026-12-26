@@ -81,7 +81,8 @@ pub(super) fn labels_before(
                 nested,
             } => {
                 // The server refuses it too, if it still can't be done when it gets there.
-                let renames = rename_labels(&labels, label_id, &name, &nested).unwrap_or_default();
+                let renames = rename_labels(&labels, label_id, &name, nested.as_deref());
+                let renames = renames.unwrap_or_default();
                 for new in renames {
                     let mut labels = labels.iter_mut();
                     let label = labels.find(|label| label.id == new.label_id);
@@ -118,11 +119,12 @@ fn rename_refusal(labels: &[Label], label_id: Uuid, name: &str) -> Result<(), La
     if !labels.iter().any(|label| label.id == label_id) {
         return Err(LabelRefusal::Gone);
     }
-    rename_labels(labels, label_id, name, &[])?;
+    rename_labels(labels, label_id, name, None)?;
     Ok(())
 }
 
-/// A name like this one with a number after it, higher than any it has, whose key isn't `used`.
+/// A name like this one with a number after it, higher than any it has, whose key isn't `used`. Nor
+/// is any of those nested under it, or they would seem to be the Label's.
 fn spare_name(name: &str, used: &HashSet<String>) -> String {
     let numbered = name
         .rsplit_once(' ')
@@ -132,7 +134,12 @@ fn spare_name(name: &str, used: &HashSet<String>) -> String {
         // Short enough for the number to fit.
         let cut: String = base.chars().take(240).collect();
         let spare = format!("{} {n}", cut.trim_end_matches([' ', '/']));
-        if !used.contains(&label_name_key(&spare)) {
+        let key = label_name_key(&spare);
+        let under = format!("{key}/");
+        if !used
+            .iter()
+            .any(|used| *used == key || used.starts_with(&under))
+        {
             return spare;
         }
         n += 1;
@@ -141,6 +148,19 @@ fn spare_name(name: &str, used: &HashSet<String>) -> String {
 
 /// The most bytes of Labels that a rename names to take along, so its Action fits in a request.
 const NESTED_BYTES: usize = 48 * 1024;
+
+/// As many of the Labels a rename names as its Action has room for.
+fn that_fit(mut nested: Vec<NewName>) -> Vec<NewName> {
+    let mut bytes = 0;
+    let fit = nested.iter().take_while(|new| {
+        // A name's quotes, field names and ID take less than this, and JSON may escape it.
+        bytes += 100 + 2 * new.name.len();
+        bytes <= NESTED_BYTES
+    });
+    let fit = fit.count();
+    nested.truncate(fit);
+    nested
+}
 
 impl Store {
     /// The Mailbox's Labels by name, ignoring case, with the outbox laid over them.
@@ -199,15 +219,30 @@ impl Writes<'_> {
         let labels = labels_now(self.tx, mailbox_id)?;
         let label_id = current_label(self.tx, mailbox_id, label_id)?;
         rename_refusal(&labels, label_id, name).map_err(Error::LabelRefused)?;
-        let renames = rename_labels(&labels, label_id, name, &[]);
-        let mut renames = renames.unwrap_or_default().into_iter();
-        let Some(new) = renames.find(|new| new.label_id == label_id) else {
+        let renames = rename_labels(&labels, label_id, name, None);
+        let (own, nested): (Vec<_>, _) = renames
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|new| new.label_id == label_id);
+        let Some(new) = own.into_iter().next() else {
             return Ok(false);
+        };
+        // While one with a list waits, the Label may still be under a name to spare when this gets
+        // to the server.
+        let waiting = self.changes_after(mailbox_id, label_id, 0)?;
+        let lists = |(_, action): &(i64, Action)| {
+            matches!(
+                action.change,
+                Change::RenameLabel {
+                    nested: Some(_),
+                    ..
+                }
+            )
         };
         let change = Change::RenameLabel {
             label_id,
             name: new.name,
-            nested: Vec::new(),
+            nested: waiting.iter().any(lists).then(|| that_fit(nested)),
         };
         self.queue(mailbox_id, change, now)?;
         Ok(true)
@@ -231,8 +266,10 @@ impl Writes<'_> {
     /// person is to be told.
     ///
     /// If it is renamed or deleted later, it is made in the same place under a name to spare, and
-    /// the rest goes on as the person did it. Otherwise the other Label takes its place, so the mail
-    /// this one was put on gets that one, and the person is told.
+    /// the rest goes on as the person did it. So it is if the other Label is, as when an earlier
+    /// rename of that one was refused: then this one gets the name once that has given it up.
+    /// Otherwise the other Label takes its place, so the mail this one was put on gets that one, and
+    /// the person is told.
     pub(super) fn label_name_was_taken(
         &self,
         mailbox_id: Uuid,
@@ -242,7 +279,11 @@ impl Writes<'_> {
         problem: &Problem,
     ) -> Result<bool> {
         let later = self.changes_after(mailbox_id, label_id, position)?;
-        if later.is_empty() {
+        let given_up = match problem.label_id {
+            Some(other) => !self.changes_after(mailbox_id, other, position)?.is_empty(),
+            None => false,
+        };
+        if later.is_empty() && !given_up {
             if let Some(other) = problem.label_id {
                 // It is the server's, though the store has yet to hear of it at any version.
                 let other_label = Label {
@@ -257,23 +298,35 @@ impl Writes<'_> {
             let reason = DropReason::Rejected(problem.clone());
             return self.drop_actions(&reason, "position = ?1", [position]);
         }
-        for (position, mut action) in later {
+        for (position, mut action) in later.iter().cloned() {
+            // Under the name to spare it has none of those that were nested under it here, and may
+            // have some that aren't its own. Each rename says which, since the one before may be
+            // refused. One that does already is from a name to spare that was taken too.
             let Change::RenameLabel {
-                name: to, nested, ..
+                name: to,
+                nested: nested @ None,
+                ..
             } = &mut action.change
             else {
                 continue;
             };
-            // Under the name to spare it has none of those that were nested under it here. Each
-            // rename says so, since the one before may be refused.
-            for new in self.nested_before(mailbox_id, position, label_id, to)? {
-                if !nested.iter().any(|named| named.label_id == new.label_id) {
-                    nested.push(new);
-                }
-            }
+            *nested = Some(self.nested_before(mailbox_id, position, label_id, to)?);
             self.rewrite(position, &action)?;
         }
         let used = self.label_names_used(mailbox_id)?;
+        if later.is_empty() {
+            let queued_at = self
+                .tx
+                .prepare_cached("SELECT queued_at FROM outbox WHERE position = ?1")?
+                .query_row([position], |row| row.get(0))?;
+            let change = Change::RenameLabel {
+                label_id,
+                name: name.clone(),
+                // Those nested under it have the name already.
+                nested: Some(Vec::new()),
+            };
+            self.queue(mailbox_id, change, queued_at)?;
+        }
         let action = Action {
             // The server has given its answer under the old one.
             id: Uuid::now_v7(),
@@ -284,6 +337,34 @@ impl Writes<'_> {
         };
         self.rewrite(position, &action)?;
         Ok(false)
+    }
+
+    /// Whether nobody need hear that this rename, at `position`, was refused: the Label was only on
+    /// its way to another name, or to being deleted. But deleting it leaves those nested under it,
+    /// which were to have new names.
+    pub(super) fn rename_is_moot(
+        &self,
+        mailbox_id: Uuid,
+        position: i64,
+        change: &Change,
+    ) -> Result<bool> {
+        let Change::RenameLabel {
+            label_id,
+            name,
+            nested,
+        } = change
+        else {
+            return Ok(false);
+        };
+        let later = self.changes_after(mailbox_id, *label_id, position)?;
+        Ok(match later.first().map(|(_, action)| &action.change) {
+            Some(Change::DeleteLabel { .. }) => {
+                let labels = labels_before(self.tx, mailbox_id, position)?;
+                let renames = rename_labels(&labels, *label_id, name, nested.as_deref());
+                renames.is_ok_and(|renames| renames.iter().all(|new| new.label_id == *label_id))
+            }
+            later => later.is_some(),
+        })
     }
 
     /// The Actions waiting after `position` that rename the Label or delete it, in order.
@@ -328,16 +409,9 @@ impl Writes<'_> {
         to: &str,
     ) -> Result<Vec<NewName>> {
         let labels = labels_before(self.tx, mailbox_id, position)?;
-        let renames = rename_labels(&labels, label_id, to, &[]).unwrap_or_default();
-        let mut bytes = 0;
-        let nested = renames.into_iter().filter(|new| new.label_id != label_id);
-        Ok(nested
-            .take_while(|new| {
-                // A name's quotes, field names and ID take less than this, and JSON may escape it.
-                bytes += 100 + 2 * new.name.len();
-                bytes <= NESTED_BYTES
-            })
-            .collect())
+        let mut renames = rename_labels(&labels, label_id, to, None).unwrap_or_default();
+        renames.retain(|new| new.label_id != label_id);
+        Ok(that_fit(renames))
     }
 
     /// The key of each name that a Label has now, or has at any time as the outbox is replayed.

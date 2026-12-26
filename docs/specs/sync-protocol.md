@@ -791,10 +791,10 @@ POST /v1/mailboxes/{mailbox_id}/actions
       "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d32",
       "type": "rename_label",
       "label_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d20",
-      "name": "Everything",
-      "nested": []
+      "name": "Everything"
     }
-  ]
+  ],
+  "some_results": true
 }
 ```
 
@@ -839,9 +839,11 @@ POST /v1/mailboxes/{mailbox_id}/actions
 - **Order:** the server applies a batch's Actions in order, each in its own
   transaction. A rejected Action doesn't stop the rest: later Actions apply to
   whatever the server's state is then.
-- **If the server fails part way,** for a reason of its own, those it applied stay so, and it
-  answers `200` with their results alone. The engine keeps those, and sends the rest in the next
-  batch. If it fails at the first, there is nothing to keep, and it answers `500`.
+- **If the server fails part way,** for a reason of its own, those it applied stay so. When the
+  batch has `some_results` set, it answers `200` with their results alone, and the engine keeps
+  those and sends the rest in the next batch. If it fails at the first, or the batch doesn't
+  set that, it answers `500`. An engine from before `some_results` takes fewer results than
+  Actions for a bug, and wouldn't try again by itself.
 - **One result per Action,** in the same order:
   - `applied`, with the version it produced, or the Mailbox's current one when
     it changed nothing;
@@ -954,10 +956,24 @@ It does all of it or nothing. If any of the new names is another Label's, or is 
 Action is rejected and every one keeps its name. A name that one of them gives up is free to
 another of them.
 
-`nested` is normally empty. It names, as `label_id` and `name`, Labels to move that the server
-can't tell are nested: those of a Label that was
-[made under a name to spare](#labels-made-on-two-devices). One that is gone, or is a System label,
-is passed over.
+`nested` is normally left out. When it is there, it lists Labels as `label_id` and `name`, and those
+move and no others, whatever the names on the server say. So an empty list moves the Label alone.
+One that is gone, or is a System label, is passed over. A Device sends a list for a Label that was
+[made under a name to spare](#labels-made-on-two-devices). That name tells the server nothing: what
+was nested under the Label on the Device is still under the name that was taken, and another Device
+may have a Label of its own under the name to spare, which this one hasn't heard of.
+
+```json
+{
+  "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d37",
+  "type": "rename_label",
+  "label_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d23",
+  "name": "Jobs",
+  "nested": [
+    { "label_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d24", "name": "Jobs/Clients" }
+  ]
+}
+```
 
 ### Conflict rules
 
@@ -996,19 +1012,25 @@ A `create_label` or `rename_label` whose name another Label has is rejected with
 ```
 
 For a `rename_label`, the Label keeps its name, and the app says why, unless a later one that waits
-renames it again or deletes it. For a `create_label`, which another Device got ahead of, Actions
+renames it again, or deletes it when nothing nested was to move with it. For a `create_label`, which another Device got ahead of, Actions
 that name the Label may still wait:
 
 - If one of them renames it or deletes it, the taken name was only for a while. The Device
   makes the Label under a name to spare, by a new Action in the place of the rejected one, and
   leaves the rest to be sent in turn. So each finds what it needs: the mail the Label was put on
   has it, and a name that a Label gives up in between is free by then. The app says nothing.
-  - The name to spare is the taken one with a number, as in `Work 2`, that no Label has and
-    nothing waiting asks for. If another Device has that one too, the next number is tried.
+  - The name to spare is the taken one with a number, as in `Work 2`, that no Label has or is
+    nested under, and nothing waiting asks for. If another Device has that one too, the next
+    number is tried.
   - Labels nested under the taken name are not under this one, so each later `rename_label` of
-    the Label names them in `nested`.
+    the Label lists them in `nested`, and so does any the person asks for while one of
+    those waits.
   - Other Devices may show the name to spare until the rename arrives. If the rename is
     itself rejected, the Label keeps it, and the app says so.
+- If one of them renames or deletes the Label in `label_id`, that one is giving the name up. The
+  Device had it as free already, as when an earlier rename of it was rejected. So the new Label is
+  made under a name to spare as above, and a `rename_label` at the end of the outbox gives it its
+  own name.
 - Otherwise the Device puts the Label in `label_id` in its place, in the outbox and in any
   later undo. So mail that was given the one gets the other, and the app says so.
 - With no `label_id`, as for a System label, the Actions that name it are dropped too, and

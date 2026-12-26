@@ -933,7 +933,7 @@ mod tests {
         let rename = protocol::Change::RenameLabel {
             label_id,
             name,
-            nested: Vec::new(),
+            nested: None,
         };
         let refused = DropReason::Rejected {
             title: "Another label has that name".into(),

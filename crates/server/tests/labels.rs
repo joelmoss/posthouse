@@ -104,7 +104,7 @@ fn create(label: Uuid, name: &str) -> Value {
 
 fn rename(label: Uuid, name: &str) -> Value {
     json!({ "id": Uuid::now_v7(), "type": "rename_label",
-            "label_id": label, "name": name, "nested": [] })
+            "label_id": label, "name": name })
 }
 
 fn delete(label: Uuid) -> Value {
@@ -242,19 +242,15 @@ async fn a_rename_takes_those_nested_under_it_along_or_changes_nothing(db: PgPoo
     let a = joel.label("work/B").await;
     let b = joel.label("Work/A/B").await;
     let other = joel.label("Workshop").await;
-    let named = joel.label("Old/C").await;
     let before = joel.version().await;
 
-    let mut action = rename(work, "Work/A");
-    action["nested"] = json!([{ "label_id": named, "name": "Work/A/C" }]);
-    joel.applied(&action, before + 1).await;
+    joel.applied(&rename(work, "Work/A"), before + 1).await;
 
     let label = |id, name| json!({ "id": id, "version": before + 1, "name": name, "role": null });
     let mut labels = [
         label(work, "Work/A"),
         label(a, "Work/A/B"),
         label(b, "Work/A/A/B"),
-        label(named, "Work/A/C"),
     ];
     labels.sort_by_key(|label| label["id"].to_string());
     assert_eq!(joel.changes(before).await["labels"], json!(labels));
@@ -267,6 +263,29 @@ async fn a_rename_takes_those_nested_under_it_along_or_changes_nothing(db: PgPoo
     let invalid = "https://posthouse.email/problems/label-name-invalid";
     assert_eq!(long["problem"]["type"], invalid);
     joel.act(&rename(other, "Workshop")).await;
+    assert_eq!(joel.names().await, names);
+}
+
+/// A Device that made its Label under a name to spare says which are nested under it. Another's may
+/// have come to be under that name since.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_rename_with_a_list_moves_those_and_no_others(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let work = joel.label("Work 2").await;
+    joel.label("Work 2/Private").await;
+    let clients = joel.label("Work/Clients").await;
+    let before = joel.version().await;
+
+    let mut action = rename(work, "Jobs");
+    action["nested"] = json!([{ "label_id": clients, "name": "Jobs/Clients" }]);
+    joel.applied(&action, before + 1).await;
+    let names = ["Jobs", "Jobs/Clients", "Work 2/Private"];
+    assert_eq!(joel.names().await, names);
+
+    let mut action = rename(work, "Posts");
+    action["nested"] = json!([]);
+    joel.applied(&action, before + 2).await;
+    let names = ["Jobs/Clients", "Posts", "Work 2/Private"];
     assert_eq!(joel.names().await, names);
 }
 

@@ -478,7 +478,8 @@ async fn labels_changed_offline_show_as_the_server_will_leave_them(db: PgPool) {
 }
 
 /// Each time, another Device has taken some names meanwhile. When none of those stops a rename, each
-/// Message has Labels of the names it had, and every name is there.
+/// Message has Labels of the names it had, and every name is there. No Label has a name that nobody
+/// gave it, but for a number after it.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn labels_changed_offline_keep_their_names_and_mail_though_others_are_taken(db: PgPool) {
     let mailbox = mailbox_at(&db, ADDRESS).await;
@@ -511,12 +512,23 @@ async fn labels_changed_offline_keep_their_names_and_mail_though_others_are_take
     for round in 0..80 {
         let store = mac.0.store().unwrap();
         mac.0.stop().await;
-        change_labels_at_random(&mac.0, mailbox, &messages, &mut random).await;
+        eprintln!(
+            "START {round} agree {}",
+            labelled(&mac.0, mailbox, &messages) == labelled(&phone.0, mailbox, &messages)
+        );
+        let mut given = change_labels_at_random(&mac.0, mailbox, &messages, &mut random).await;
         let shown = named(&mac.0);
-        for _ in 0..random.usize(1..4) {
+        given.names.extend(shown.0.iter().cloned());
+        for _ in 0..random.usize(1..6) {
             let name = NAMES[random.usize(..NAMES.len())].to_owned();
-            drop(phone.0.create_label(mailbox, name).await);
+            // Often with one under the name that the Mac will find to spare.
+            let nested = random.bool().then(|| format!("{} 2/x", name.trim()));
+            for name in [Some(name), nested].into_iter().flatten() {
+                given.names.insert(label_name_key(name.trim()));
+                drop(phone.0.create_label(mailbox, name).await);
+            }
         }
+        given.move_nested();
         go_online(&phone).await;
 
         go_online(&mac).await;
@@ -534,6 +546,8 @@ async fn labels_changed_offline_keep_their_names_and_mail_though_others_are_take
             );
         }
         assert!(after.1.iter().all(|labels| !labels.is_empty()));
+        let strange: Vec<_> = after.0.iter().filter(|name| !given.has(name)).collect();
+        assert!(strange.is_empty(), "round {round}: nobody gave {strange:?}");
         let agree = || {
             let of = |engine| labelled(engine, mailbox, &messages);
             of(&mac.0) == of(&phone.0)
@@ -569,25 +583,85 @@ async fn labels_changed_offline_keep_their_names_and_mail_though_others_are_take
     phone.0.stop().await;
 }
 
-const NAMES: [&str; 8] = ["A", "a/b", "A/B/c", "D", "d/a", "E", " e ", "É"];
+/// Some are what a Label is made under when another is taken, or nested under that.
+const NAMES: [&str; 12] = [
+    "A", "a/b", "A/B/c", "A 2", "a 2/p", "D", "d/a", "D 2/q", "D 3/r", "E", " e ", "É",
+];
 
-/// Makes, renames and deletes Labels, and puts them on mail, a few times.
+/// What names Labels were given, but for case.
+#[derive(Default)]
+struct Given {
+    names: BTreeSet<String>,
+    /// Each Label renamed, from and to.
+    renamed: Vec<(String, String)>,
+}
+
+impl Given {
+    /// Whether a person gave a Label this name, or it is one to spare: a name given, with a number
+    /// after it that is another or that it hadn't.
+    fn has(&self, name: &str) -> bool {
+        let unnumbered = |name: &str| {
+            let (rest, last) = name.rsplit_once(' ')?;
+            last.parse::<u32>().ok().map(|_| rest.to_owned())
+        };
+        let mut given = self.names.iter();
+        self.names.contains(name)
+            || unnumbered(name).is_some_and(|bare| {
+                given.any(|given| *given == bare || unnumbered(given).as_ref() == Some(&bare))
+            })
+    }
+
+    /// Those another Device nested under a Label meanwhile moved with it.
+    fn move_nested(&mut self) {
+        for (from, to) in &self.renamed {
+            let under = format!("{from}/");
+            let nested = self
+                .names
+                .iter()
+                .filter_map(|name| name.strip_prefix(&under));
+            let moved: Vec<_> = nested.map(|rest| format!("{to}/{rest}")).collect();
+            self.names.extend(moved);
+        }
+    }
+}
+
+/// Makes, renames and deletes Labels, and puts them on mail, a few times. Returns the names shown.
 async fn change_labels_at_random(
     engine: &Engine,
     mailbox: Uuid,
     messages: &[Uuid],
     random: &mut fastrand::Rng,
-) {
+) -> Given {
     let store = engine.store().unwrap();
+    let mut given = Given::default();
     for _ in 0..random.usize(1..12) {
         let labels = store.labels(mailbox).unwrap();
+        let keys = labels.iter().map(|label| label_name_key(&label.name));
+        given.names.extend(keys);
         let mut one = || labels[random.usize(..labels.len())].id;
         let (label, add, remove) = (one(), one(), one());
         let name = NAMES[random.usize(..NAMES.len())].to_owned();
         // Some are refused, as for a System label, and change nothing.
         match random.usize(..7) {
-            0 | 1 => drop(engine.create_label(mailbox, name).await),
-            2 => drop(engine.rename_label(mailbox, label, name).await),
+            0 | 1 => {
+                let made = engine.create_label(mailbox, name.clone()).await;
+                // It is often renamed at once, so the name that is taken was only for a while.
+                if let Ok(label) = made
+                    && random.bool()
+                {
+                    let to = NAMES[random.usize(..NAMES.len())].to_owned();
+                    let renamed = engine.rename_label(mailbox, label, to.clone()).await;
+                    let names = (label_name_key(name.trim()), label_name_key(to.trim()));
+                    given.names.insert(names.0.clone());
+                    given.renamed.extend(renamed.is_ok().then_some(names));
+                }
+            }
+            2 => {
+                let renamed = engine.rename_label(mailbox, label, name.clone()).await;
+                let from = labels.iter().find(|l| l.id == label).unwrap();
+                let names = (label_name_key(&from.name), label_name_key(name.trim()));
+                given.renamed.extend(renamed.is_ok().then_some(names));
+            }
             3 => drop(engine.delete_label(mailbox, label).await),
             _ => {
                 let two = random.choose_multiple(messages, 2);
@@ -600,6 +674,7 @@ async fn change_labels_at_random(
             }
         }
     }
+    given
 }
 
 /// Each Device is offline while it makes a Label of the same name, puts it on the same Message and

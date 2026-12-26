@@ -36,8 +36,13 @@ pub async fn apply_all(
     State(state): State<AppState>,
     signed_in: SignedIn,
     Path(mailbox_id): Path<String>,
-    ApiJson(Actions { history, actions }): ApiJson<Actions>,
+    ApiJson(batch): ApiJson<Actions>,
 ) -> Result<Json<ActionResults>, Problem> {
+    let Actions {
+        history,
+        actions,
+        some_results,
+    } = batch;
     let mut conn = state.db.acquire().await?;
     let mailbox = sync::open(&mut conn, &signed_in, &mailbox_id).await?;
     // Here as well as with each Action: this begins the history of a database just restored, which
@@ -54,7 +59,7 @@ pub async fn apply_all(
     for action in &actions {
         match apply(&state.db, mailbox.id, history, &actor, action).await {
             Ok(result) => results.push(result),
-            Err(problem) if problem.is_ours() && !results.is_empty() => break,
+            Err(problem) if some_results && problem.is_ours() && !results.is_empty() => break,
             Err(problem) => return Err(problem),
         }
     }
@@ -134,7 +139,7 @@ async fn change(held: &mut HeldMailbox, change: &Change) -> sqlx::Result<Result<
             label_id,
             name,
             nested,
-        } => return rename_label(held, *label_id, name, nested).await,
+        } => return rename_label(held, *label_id, name, nested.as_deref()).await,
         Change::DeleteLabel { label_id } => return delete_label(held, *label_id).await,
     }
     Ok(Ok(()))
@@ -184,7 +189,7 @@ async fn rename_label(
     held: &mut HeldMailbox,
     label_id: Uuid,
     name: &str,
-    nested: &[NewName],
+    nested: Option<&[NewName]>,
 ) -> sqlx::Result<Result<(), Problem>> {
     let labels = all_labels(held).await?;
     let renames = match rename_labels(&labels, label_id, name, nested) {

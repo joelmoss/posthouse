@@ -1030,12 +1030,17 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
             let Some(mailbox) = mailbox.and_then(|id| state.mailboxes.get_mut(&id)) else {
                 return problem(404, "not-found", None);
             };
-            let Actions { history, actions } = serde_json::from_slice(body).unwrap();
+            let Actions {
+                history,
+                actions,
+                some_results,
+            } = serde_json::from_slice(body).unwrap();
             if history != state.history {
                 return problem(410, "changes-expired", None);
             }
             assert!(actions.len() <= 100, "too many Actions in one batch");
             assert!(body.len() <= 64 * 1024, "too large a batch");
+            assert!(some_results);
             let reject = &mut state.reject;
             let results = actions
                 .iter()
@@ -1160,7 +1165,8 @@ fn change(
             name,
             nested,
         } => {
-            renames = rename_labels(&mailbox.labels, *label_id, name, nested).map_err(refused)?;
+            renames = rename_labels(&mailbox.labels, *label_id, name, nested.as_deref())
+                .map_err(refused)?;
         }
         Change::DeleteLabel { label_id } if held(label_id).is_some_and(|l| l.role.is_some()) => {
             return Err((422, "system-label", None));

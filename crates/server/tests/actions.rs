@@ -478,12 +478,19 @@ async fn a_batch_the_server_fails_part_way_answers_with_the_results_it_has(db: P
     .await
     .unwrap();
 
-    let some = results(&app, &token, mailbox, &batch).await;
-    let none = act(&app, &token, mailbox, &batch[1..]).await;
+    // One from an engine that knows no such answer, which takes it for a bug.
+    let old = act(&app, &token, mailbox, &batch).await;
+    let history = &get_signed_in(&app, "/v1/me", &token).await.body["history"];
+    let take =
+        |actions: &[Value]| json!({ "history": history, "actions": actions, "some_results": true });
+    let some = act_in(&app, &token, mailbox, take(&batch)).await;
+    let none = act_in(&app, &token, mailbox, take(&batch[1..])).await;
 
+    assert_eq!(old.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let some = &some.body["results"];
     assert_eq!(some.as_array().unwrap().len(), 1);
     assert_eq!(some[0]["id"], batch[0]["id"]);
-    assert_eq!(some[0]["status"], "applied");
+    assert_eq!(some[0]["original"]["status"], "applied");
     assert_eq!(none.status, StatusCode::INTERNAL_SERVER_ERROR);
     let (flags, _) = synced(&app, &token, mailbox, message).await;
     assert_eq!(flags, json!(["read"]));

@@ -65,14 +65,15 @@ fn kept_name(name: &str) -> Result<String, LabelNameRefusal<'static>> {
     }
 }
 
-/// What `rename_label` does to a Mailbox's `labels`: the new name of the Label, of each nested under
-/// it, and of those in `nested` that are there. One that can't have its new name refuses them all.
-/// Any that has it already is left out. If the Label is gone, there are none.
+/// What `rename_label` does to a Mailbox's `labels`: the new name of the Label, and of those that
+/// move with it. They are the ones in `nested` that are there or, without it, each nested under the
+/// Label's name. One that can't have its new name refuses them all. Any that has it already is left
+/// out. If the Label is gone, there are none.
 pub fn rename_labels<'l>(
     labels: &'l [Label],
     label_id: Uuid,
     name: &str,
-    nested: &[NewName],
+    nested: Option<&[NewName]>,
 ) -> Result<Vec<NewName>, LabelNameRefusal<'l>> {
     let Some(label) = labels.iter().find(|label| label.id == label_id) else {
         return Ok(Vec::new());
@@ -84,6 +85,7 @@ pub fn rename_labels<'l>(
     let under = label_name_key(&label.name) + "/";
     let length = label.name.chars().count();
     let mut renames = Vec::new();
+    let named = |label: &Label| nested?.iter().find(|new| new.label_id == label.id);
     // The names in use once all have moved, beginning with those that stay.
     let mut taken = HashMap::with_capacity(labels.len());
     for other in labels {
@@ -91,9 +93,9 @@ pub fn rename_labels<'l>(
         let own = other.role.is_none();
         let new = if other.id == label_id {
             name.clone()
-        } else if let Some(new) = nested.iter().find(|new| own && new.label_id == other.id) {
+        } else if let Some(new) = named(other).filter(|_| own) {
             kept_name(&new.name)?
-        } else if own && key.starts_with(&under) {
+        } else if nested.is_none() && own && key.starts_with(&under) {
             let rest: String = other.name.chars().skip(length).collect();
             kept_name(&format!("{name}{rest}"))?
         } else {
@@ -181,7 +183,11 @@ mod tests {
     }
 
     /// The names once the first has been renamed, or the Label in the way.
-    fn renamed(names: &[&str], to: &str, nested: &[(u128, &str)]) -> Result<Vec<String>, String> {
+    fn renamed(
+        names: &[&str],
+        to: &str,
+        nested: Option<&[(u128, &str)]>,
+    ) -> Result<Vec<String>, String> {
         let label = |(n, name): (u128, &&str)| Label {
             id: Uuid::from_u128(n),
             version: 1,
@@ -193,8 +199,8 @@ mod tests {
             label_id: Uuid::from_u128(*n),
             name: (*name).into(),
         };
-        let nested: Vec<_> = nested.iter().map(new).collect();
-        let renames = rename_labels(&labels, Uuid::nil(), to, &nested);
+        let nested: Option<Vec<_>> = nested.map(|nested| nested.iter().map(new).collect());
+        let renames = rename_labels(&labels, Uuid::nil(), to, nested.as_deref());
         let renames = renames.map_err(|refusal| match refusal {
             LabelNameRefusal::Taken(label) => label.name.clone(),
             other => format!("{other:?}"),
@@ -209,39 +215,46 @@ mod tests {
     #[test]
     fn a_rename_moves_those_nested_under_it_or_none() {
         let long = "é".repeat(MAX_LABEL_NAME);
-        type Case<'a> = (&'a [&'a str], &'a str, &'a [(u128, &'a str)], &'a [&'a str]);
-        let moved: [Case; 4] = [
+        type Nested<'a> = Option<&'a [(u128, &'a str)]>;
+        type Case<'a> = (&'a [&'a str], &'a str, Nested<'a>, &'a [&'a str]);
+        let moved: [Case; 5] = [
             (
                 &["Work", "work/A", "Work/A/B", "Workshop"],
                 "Job",
-                &[],
+                None,
                 &["Job", "Job/A", "Job/A/B", "Workshop"],
             ),
             (
                 &["Work", "Work/B", "Work/A/B"],
                 "Work/A",
-                &[],
+                None,
                 &["Work/A", "Work/A/B", "Work/A/A/B"],
             ),
-            (&["Up/In", "Up/In/In"], "Up", &[], &["Up", "Up/In"]),
-            // Those it is told of, though its own name doesn't say so. One is gone.
+            (&["Up/In", "Up/In/In"], "Up", None, &["Up", "Up/In"]),
+            // Only those it is told of, whatever its own name says. One is gone.
             (
-                &["Work 2", "Work/A", "Work/B"],
+                &["Work 2", "Work/A", "Work/B", "Work 2/C"],
                 "Job",
-                &[(1, "Job/A"), (9, "Job/C")],
-                &["Job", "Job/A", "Work/B"],
+                Some(&[(1, "Job/A"), (9, "Job/D")]),
+                &["Job", "Job/A", "Work/B", "Work 2/C"],
             ),
+            (&["W", "W/A"], "Job", Some(&[]), &["Job", "W/A"]),
         ];
         for (names, to, nested, after) in moved {
             assert_eq!(renamed(names, to, nested).unwrap(), after);
         }
-        type Refused<'a> = (&'a [&'a str], &'a str, &'a [(u128, &'a str)], &'a str);
+        type Refused<'a> = (&'a [&'a str], &'a str, Nested<'a>, &'a str);
         let refused: [Refused; 5] = [
-            (&["Work", "Job"], "JOB", &[], "Job"),
-            (&["Work", "Work/A", "Job/a"], "Job", &[], "Job/a"),
-            (&["W", "W/A", "Work/A"], "Job", &[(2, "Job/A")], "W/A"),
-            (&["Inbox"], "Post", &[], "System"),
-            (&["W", "W/A"], &long, &[], "TooLong"),
+            (&["Work", "Job"], "JOB", None, "Job"),
+            (&["Work", "Work/A", "Job/a"], "Job", None, "Job/a"),
+            (
+                &["W", "W/A", "Work/A"],
+                "Job",
+                Some(&[(1, "Job/A"), (2, "job/a")]),
+                "W/A",
+            ),
+            (&["Inbox"], "Post", None, "System"),
+            (&["W", "W/A"], &long, None, "TooLong"),
         ];
         for (names, to, nested, why) in refused {
             assert_eq!(renamed(names, to, nested).unwrap_err(), why);

@@ -613,7 +613,12 @@ impl Session {
         actions: Vec<Action>,
     ) -> Result<ActionResults, Failure> {
         let path = format!("/v1/mailboxes/{mailbox_id}/actions");
-        let request = self.api.post(&path, &Actions { history, actions })?;
+        let batch = Actions {
+            history,
+            actions,
+            some_results: true,
+        };
+        let request = self.api.post(&path, &batch)?;
         read(&self.send(request).await?)
     }
 

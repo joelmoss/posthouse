@@ -301,6 +301,10 @@ pub struct Actions {
     /// server refuses the batch.
     pub history: Uuid,
     pub actions: Vec<Action>,
+    /// Whether the Device takes the results of only the first of them, when the server fails part
+    /// way. An engine from before that takes such an answer for a bug.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub some_results: bool,
 }
 
 /// Something a User did to mail on a Device. Its ID, which the Device
@@ -335,8 +339,10 @@ pub enum Change {
     RenameLabel {
         label_id: Uuid,
         name: String,
-        /// More to rename with it, whose names on the server don't say that they are nested in it.
-        nested: Vec<NewName>,
+        /// Those nested under it, when its name on the server may not say so: exactly these move
+        /// with it. Without a list, even an empty one, those nested under its name there do.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nested: Option<Vec<NewName>>,
     },
     /// Takes the Label off every Message, and removes it.
     DeleteLabel { label_id: Uuid },

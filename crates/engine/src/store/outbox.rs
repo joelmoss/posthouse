@@ -377,7 +377,8 @@ impl Writes<'_> {
             let mut named: Vec<&mut Uuid> = match &mut action.change {
                 Change::ChangeLabels { add, remove, .. } => add.iter_mut().chain(remove).collect(),
                 Change::RenameLabel { nested, .. } => {
-                    nested.iter_mut().map(|new| &mut new.label_id).collect()
+                    let nested = nested.iter_mut().flatten();
+                    nested.map(|new| &mut new.label_id).collect()
                 }
                 _ => continue,
             };
@@ -567,11 +568,8 @@ impl Writes<'_> {
                         return self
                             .label_name_was_taken(mailbox_id, position, label_id, name, problem);
                     }
-                    // It was only on its way to another name, or to being deleted.
-                    Change::RenameLabel { label_id, .. }
-                        if !self
-                            .changes_after(mailbox_id, label_id, position)?
-                            .is_empty() =>
+                    change @ Change::RenameLabel { .. }
+                        if self.rename_is_moot(mailbox_id, position, &change)? =>
                     {
                         self.touch_under("position = ?1", [position])?;
                         self.tx

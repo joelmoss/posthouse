@@ -2557,3 +2557,138 @@ async fn a_batch_the_server_fails_part_way_keeps_the_results_it_has() {
     let applied = d.server.acted(d.mailbox);
     assert_eq!(applied.len(), 2, "each once");
 }
+
+/// The name to spare is one that nothing is nested under, so far as the Device knows. What another
+/// has nested under it all the same isn't this Label's, and stays where it is.
+#[tokio::test(start_paused = true)]
+async fn a_label_made_under_a_name_to_spare_takes_nothing_of_anothers_along() {
+    for (known, refused) in [(true, false), (true, true), (false, false), (false, true)] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        let private = || d.server.add_label(d.mailbox, "Trips 2/Private");
+        if known {
+            private();
+            d.recorder.idle_after(|| d.engine.sync_now()).await;
+        }
+        m.go_offline().await;
+        let trips = m.make("Trips").await;
+        m.rename(trips, "Holidays").await.unwrap();
+        if !known {
+            private();
+        }
+        d.server.add_label(d.mailbox, "Trips");
+        if refused {
+            d.server.add_label(d.mailbox, "Holidays");
+        }
+
+        m.go_online().await;
+
+        let mut names = vec!["Holidays", "Trips", "Trips 2/Private", "Work"];
+        if refused {
+            names.insert(2, if known { "Trips 3" } else { "Trips 2" });
+            names.sort_unstable();
+        }
+        assert_eq!(m.names(), [names.clone(), names], "{known} {refused}");
+        assert_eq!(m.dropped().len(), usize::from(refused));
+    }
+}
+
+/// The first new name is taken too, so the second rename finds the Label under the name to spare.
+/// The person asks for that one at first, or once the Label has been refused.
+#[tokio::test(start_paused = true)]
+async fn each_later_rename_takes_along_only_what_was_nested_here() {
+    for afterwards in [false, true] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        m.go_offline().await;
+        let trips = m.make("Trips").await;
+        m.make("Trips/Clients").await;
+        m.rename(trips, "Holidays").await.unwrap();
+        for name in ["Trips", "Trips 2/Private", "Holidays"] {
+            d.server.add_label(d.mailbox, name);
+        }
+        if afterwards {
+            let made_again = |request: &Request| {
+                let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or_default());
+                to("/actions")(request) && body.contains("Trips 2")
+            };
+            d.server.set_offline(false);
+            d.server.fail_next(made_again, offline());
+            d.recorder.failure_after(|| d.engine.sync_now()).await;
+            m.go_offline().await;
+        }
+        m.rename(trips, "Journeys").await.unwrap();
+
+        m.go_online().await;
+
+        let names = [
+            "Holidays",
+            "Journeys",
+            "Journeys/Clients",
+            "Trips",
+            "Trips 2/Private",
+            "Work",
+        ];
+        assert_eq!(m.names(), [names, names], "{afterwards}");
+        assert_eq!(m.dropped(), []);
+    }
+}
+
+/// Its own name no longer matters, but what is nested under it was shown under the new one.
+#[tokio::test(start_paused = true)]
+async fn a_refused_rename_of_a_label_deleted_since_is_told_if_others_were_to_move_with_it() {
+    for nested in [false, true] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        let work = m.work();
+        if nested {
+            d.server.add_label(d.mailbox, "Work/Clients");
+            d.recorder.idle_after(|| d.engine.sync_now()).await;
+        }
+        m.go_offline().await;
+        m.rename(work, "Jobs").await.unwrap();
+        m.remove(work).await;
+        d.server.add_label(d.mailbox, "Jobs");
+
+        m.go_online().await;
+
+        let names: &[&str] = if nested {
+            &["Jobs", "Work/Clients"]
+        } else {
+            &["Jobs"]
+        };
+        assert_eq!(m.names(), [names, names]);
+        assert_eq!(m.dropped().len(), usize::from(nested));
+    }
+}
+
+/// The name was free here, as the first Label had been renamed. That was refused, so the server
+/// still has it by the old name until it is deleted. The second mustn't give way to it.
+#[tokio::test(start_paused = true)]
+async fn a_label_never_gives_way_to_one_that_is_giving_its_name_up() {
+    for deleted in [false, true] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        m.go_offline().await;
+        let first = m.make("Trips").await;
+        m.rename(first, "Holidays").await.unwrap();
+        let second = m.make("Trips").await;
+        m.relabel(&[0], &[second], &[m.inbox]).await;
+        if deleted {
+            m.remove(first).await;
+        } else {
+            m.rename(first, "Journeys").await.unwrap();
+        }
+        let shown = m.labels()[0].clone();
+        assert_eq!(shown[0], [second]);
+        d.server.add_label(d.mailbox, "Holidays");
+
+        m.go_online().await;
+
+        assert_eq!(m.labels(), [shown.clone(), shown], "{deleted}");
+        let first: &[&str] = if deleted { &[] } else { &["Journeys"] };
+        let names = [&["Holidays"], first, &["Trips", "Work"]].concat();
+        assert_eq!(m.names(), [names.clone(), names]);
+        assert_eq!(m.dropped(), []);
+    }
+}
