@@ -5,6 +5,7 @@
 //! Postgres, as the server's own tests run it (crates/server/tests/common).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use posthouse_engine::engine::{
     Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::{LabelChange, Store, View};
+use posthouse_engine::store::{DropReason, LabelChange, Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{Flag, LabelRole, NewDevice, Platform, TokenPair};
 use posthouse_server::auth::password;
@@ -391,6 +392,189 @@ async fn a_reply_after(db: PgPool, moved_to: LabelRole) {
     }
     engine.stop().await;
     assert!(recorder.warnings.lock().unwrap().is_empty());
+}
+
+/// A Device of Joel's, synced.
+async fn signed_in(server: &Server, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
+    let tokens = Auth::new(&server.url, app())
+        .unwrap()
+        .sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device())
+        .await
+        .unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let config = EngineConfig {
+        data_dir,
+        server_url: server.url.clone(),
+        app: app(),
+        signed_in: None,
+    };
+    let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
+    let engine = Engine::open(config, tokens, saves, observes, logs).unwrap();
+    engine.start();
+    recorder.wait_for(|| recorder.idle()).await;
+    (engine, recorder)
+}
+
+/// Starts the engine again, and waits until the server has all that was done meanwhile.
+async fn go_online((engine, recorder): &(Engine, Arc<Recorder>)) {
+    let store = engine.store().unwrap();
+    engine.start();
+    recorder
+        .wait_for(|| store.mailboxes_waiting().unwrap().is_empty())
+        .await;
+}
+
+/// The Mailbox's Labels, and those of each Message, as the Device shows them.
+fn labelled(engine: &Engine, mailbox: Uuid, messages: &[Uuid]) -> Labelled {
+    let store = engine.store().unwrap();
+    let labels = store.labels(mailbox).unwrap().into_iter();
+    let of = |message: &Uuid| {
+        let thread = store.thread_of(mailbox, *message).unwrap().unwrap();
+        let mut thread = store.thread(mailbox, thread).unwrap().into_iter();
+        let mut labels = thread.find(|m| m.id == *message).unwrap().labels;
+        labels.sort_unstable();
+        labels
+    };
+    (
+        labels.map(|label| (label.id, label.name)).collect(),
+        messages.iter().map(of).collect(),
+    )
+}
+
+type Labelled = (Vec<(Uuid, String)>, Vec<Vec<Uuid>>);
+
+/// Whatever is done offline, in whatever order: what shows before the Device syncs is what the
+/// server makes of it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn labels_changed_offline_show_as_the_server_will_leave_them(db: PgPool) {
+    let mailbox = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    for n in 0..4 {
+        server.deliver(&format!("Message {n}")).await;
+    }
+    let messages: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM messages")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let device = signed_in(&server, dir.path().join("mac")).await;
+    let engine = &device.0;
+    let store = engine.store().unwrap();
+    let mut random = fastrand::Rng::with_seed(75);
+    let names = ["A", "a/b", "A/B/c", "D", "d/a", "E", " e ", "É"];
+
+    for round in 0..40 {
+        engine.stop().await;
+        for _ in 0..random.usize(1..12) {
+            let labels = store.labels(mailbox).unwrap();
+            let mut one = || labels[random.usize(..labels.len())].id;
+            let (label, add, remove) = (one(), one(), one());
+            let name = names[random.usize(..names.len())].to_owned();
+            // Some are refused, as for a System label, and change nothing.
+            match random.usize(..7) {
+                0 | 1 => drop(engine.create_label(mailbox, name).await),
+                2 => drop(engine.rename_label(mailbox, label, name).await),
+                3 => drop(engine.delete_label(mailbox, label).await),
+                _ => {
+                    let change = LabelChange {
+                        message_ids: random
+                            .choose_multiple(&messages, 2)
+                            .into_iter()
+                            .copied()
+                            .collect(),
+                        add: if random.bool() { vec![add] } else { vec![] },
+                        remove: vec![remove, label],
+                    };
+                    engine.change_labels(mailbox, vec![change]).await.unwrap();
+                }
+            }
+        }
+        let shown = labelled(engine, mailbox, &messages);
+        assert!(shown.1.iter().all(|labels| !labels.is_empty()));
+
+        go_online(&device).await;
+
+        assert_eq!(labelled(engine, mailbox, &messages), shown, "round {round}");
+        assert!(store.dropped_actions().unwrap().is_empty());
+    }
+    engine.stop().await;
+}
+
+/// Each Device is offline while it makes a Label of the same name, puts it on the same Message and
+/// takes the Message's last other Label off. The second to come back hears that the name has gone.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn two_devices_that_change_labels_offline_agree_once_both_are_back(db: PgPool) {
+    let mailbox = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    server.deliver("Lunch on Friday?").await;
+    let message: Uuid = sqlx::query_scalar("SELECT id FROM messages")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let devices = [
+        signed_in(&server, dir.path().join("mac")).await,
+        signed_in(&server, dir.path().join("phone")).await,
+    ];
+    let change = |add: Vec<Uuid>, remove: Vec<Uuid>| {
+        vec![LabelChange {
+            message_ids: vec![message],
+            add,
+            remove,
+        }]
+    };
+    let mut made = Vec::new();
+    for ((engine, _), name) in devices.iter().zip(["Trips", "TRIPS"]) {
+        engine.stop().await;
+        let label = engine.create_label(mailbox, name.into()).await.unwrap();
+        let added = change(vec![label], vec![]);
+        engine.change_labels(mailbox, added).await.unwrap();
+        made.push(label);
+    }
+
+    for device in &devices {
+        go_online(device).await;
+    }
+
+    let (engine, recorder) = &devices[1];
+    let inbox = {
+        let labels = engine.store().unwrap().labels(mailbox).unwrap();
+        let mut labels = labels.iter();
+        labels
+            .find(|l| l.role == Some(LabelRole::Inbox))
+            .unwrap()
+            .id
+    };
+    let mut both = vec![inbox, made[0]];
+    both.sort_unstable();
+    for (engine, _) in &devices {
+        let (labels, on_message) = labelled(engine, mailbox, &[message]);
+        assert!(labels.contains(&(made[0], "Trips".into())));
+        assert!(!labels.iter().any(|(id, _)| *id == made[1]));
+        assert_eq!(on_message, [both.clone()]);
+    }
+    let dropped = engine.store().unwrap().dropped_actions().unwrap();
+    assert_eq!(dropped.len(), 1);
+    let DropReason::Rejected(why) = &dropped[0].reason else {
+        panic!("{dropped:?}")
+    };
+    assert_eq!(why.label_id, Some(made[0]));
+    assert!(recorder.warnings.lock().unwrap().len() == 1, "it is logged");
+
+    // Now each takes one off, not knowing of the other.
+    for ((engine, _), label) in devices.iter().zip([inbox, made[0]]) {
+        engine.stop().await;
+        let taken_off = change(vec![], vec![label]);
+        engine.change_labels(mailbox, taken_off).await.unwrap();
+    }
+    for device in &devices {
+        go_online(device).await;
+    }
+    for (engine, recorder) in &devices {
+        let in_inbox = || labelled(engine, mailbox, &[message]).1 == [vec![inbox]];
+        recorder.wait_for(in_inbox).await;
+        engine.stop().await;
+    }
 }
 
 fn app() -> AppVersion {

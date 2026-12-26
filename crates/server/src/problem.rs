@@ -9,6 +9,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use posthouse_protocol::PROBLEM_PREFIX;
 use serde::de::DeserializeOwned;
+use uuid::Uuid;
 
 #[derive(Debug)]
 pub struct Problem {
@@ -19,6 +20,8 @@ pub struct Problem {
     title: &'static str,
     /// What happened in this case, for people and logs.
     detail: Option<String>,
+    /// The Label that has the name asked for.
+    label_id: Option<Uuid>,
     retry_after_seconds: Option<u64>,
 }
 
@@ -49,6 +52,7 @@ impl Problem {
             kind: Some(kind),
             title,
             detail: None,
+            label_id: None,
             retry_after_seconds: None,
         }
     }
@@ -123,6 +127,7 @@ impl Problem {
             kind: None,
             title: "Method not allowed",
             detail: None,
+            label_id: None,
             retry_after_seconds: None,
         }
     }
@@ -135,6 +140,7 @@ impl Problem {
             kind: None,
             title: "Range not satisfiable",
             detail: None,
+            label_id: None,
             retry_after_seconds: None,
         }
     }
@@ -156,6 +162,33 @@ impl Problem {
         )
     }
 
+    /// An Action's rejection: another Label has the name. A person's own is named, so the Device
+    /// can use it in place of the one it made.
+    pub fn label_name_taken(label_id: Option<Uuid>) -> Self {
+        Self {
+            label_id,
+            ..Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "label-name-taken",
+                "Another label has that name",
+            )
+        }
+    }
+
+    /// An Action's rejection. The app refuses such a name first.
+    pub const fn label_name_invalid() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "label-name-invalid",
+            "A label's name can't be empty, or longer than 255 characters",
+        )
+    }
+
+    /// An Action's rejection, titled with what it would have done.
+    pub const fn system_label(title: &'static str) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "system-label", title)
+    }
+
     pub fn rate_limited(retry_after_seconds: u64) -> Self {
         Self {
             retry_after_seconds: Some(retry_after_seconds),
@@ -175,6 +208,7 @@ impl Problem {
             kind: None,
             title: "Something went wrong",
             detail: None,
+            label_id: None,
             retry_after_seconds: None,
         }
     }
@@ -197,6 +231,7 @@ impl From<Problem> for posthouse_protocol::Problem {
             title: problem.title.into(),
             status: problem.status.as_u16(),
             detail: problem.detail,
+            label_id: problem.label_id,
         }
     }
 }

@@ -4,8 +4,12 @@
 //! Times are RFC 3339 strings in UTC, such as `"2026-12-02T09:14:07Z"`, and
 //! versions are whole numbers below 2⁵³.
 
+mod label;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+pub use label::{MAX_LABEL_NAME, change_labels_of, is_label_name, label_name_key, tidy_label_name};
 
 /// `GET /v1/me`: what the User can open (section 3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,8 +310,7 @@ pub struct Action {
     pub change: Change,
 }
 
-/// What an Action does. It names no more than it changes, so applying it
-/// depends only on the state it is applied to.
+/// What an Action does. Applying it depends only on the state it is applied to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
@@ -324,6 +327,33 @@ pub enum Change {
         add: Vec<Flag>,
         remove: Vec<Flag>,
     },
+    /// Makes a Label, with the ID the Device chose.
+    CreateLabel {
+        label_id: Uuid,
+        name: String,
+    },
+    RenameLabel {
+        label_id: Uuid,
+        name: String,
+    },
+    /// Takes the Label off every Message, and removes it.
+    DeleteLabel {
+        label_id: Uuid,
+    },
+}
+
+impl Change {
+    /// The Messages it names. Deleting a Label names none, whatever carries it.
+    pub fn message_ids(&self) -> &[Uuid] {
+        match self {
+            Change::ChangeLabels { message_ids, .. } | Change::ChangeFlags { message_ids, .. } => {
+                message_ids
+            }
+            Change::CreateLabel { .. }
+            | Change::RenameLabel { .. }
+            | Change::DeleteLabel { .. } => &[],
+        }
+    }
 }
 
 /// What became of each Action in a batch, in the same order.
@@ -366,6 +396,9 @@ pub struct Problem {
     /// For people and logs; often left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// With `label-name-taken`, the person's Label that has the name; left out for a System label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_id: Option<Uuid>,
 }
 
 impl Problem {

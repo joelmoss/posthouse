@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
-use crate::store::{self, LabelChange, LastMe, Store, View, Writes};
+use crate::store::{self, LabelChange, LabelRefusal, LastMe, Store, View, Writes};
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
 use crate::sync::mailbox::{self, Context};
@@ -144,6 +144,9 @@ pub enum EngineError {
     /// it can't be read, or is another's. Nothing was deleted.
     #[error("the store isn't known to be this User's")]
     StoreNotConfirmed,
+    /// A Label can't have that name, or can't change. Nothing was queued.
+    #[error("the Label was refused")]
+    LabelRefused(LabelRefusal),
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -162,6 +165,7 @@ impl From<store::Error> for EngineError {
         match error {
             store::Error::TooNew { .. } => EngineError::StoreTooNew,
             store::Error::UnknownMailbox(_) => EngineError::NotFound,
+            store::Error::LabelRefused(refusal) => EngineError::LabelRefused(refusal),
             error => EngineError::bug(error),
         }
     }
@@ -505,6 +509,43 @@ impl Engine {
             w.change_labels(mailbox_id, &changes, now)
         })
         .await
+    }
+
+    /// Makes a Label, and returns its ID, which can be put on mail at once. It is kept, shown and
+    /// sent as [`Engine::set_flag`]'s Actions are. If the server finds that another Device has
+    /// since taken the name, that Label takes this one's place, and `actions_dropped` says so.
+    pub async fn create_label(&self, mailbox_id: Uuid, name: String) -> Result<Uuid, EngineError> {
+        let made = self
+            .queue(mailbox_id, move |w, now| {
+                Ok(vec![w.create_label(mailbox_id, &name, now)?])
+            })
+            .await?;
+        Ok(made[0])
+    }
+
+    /// Renames a Label, and each nested under it.
+    pub async fn rename_label(
+        &self,
+        mailbox_id: Uuid,
+        label_id: Uuid,
+        name: String,
+    ) -> Result<(), EngineError> {
+        self.queue(mailbox_id, move |w, now| {
+            w.rename_label(mailbox_id, label_id, &name, now)
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Deletes a Label, which takes it off every Message and deletes none. Those nested under it
+    /// stay.
+    pub async fn delete_label(&self, mailbox_id: Uuid, label_id: Uuid) -> Result<(), EngineError> {
+        self.queue(mailbox_id, move |w, now| {
+            let deleted = w.delete_label(mailbox_id, label_id, now)?;
+            Ok(if deleted { vec![label_id] } else { vec![] })
+        })
+        .await?;
+        Ok(())
     }
 
     /// Runs a write that queues Actions, given the time in seconds since 1970, and returns what it

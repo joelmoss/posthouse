@@ -14,7 +14,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use posthouse_protocol::{
     ACTION_DAYS, Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Flag,
-    MAX_ACTION_MESSAGES, MAX_ACTIONS,
+    MAX_ACTION_MESSAGES, MAX_ACTIONS, change_labels_of, is_label_name, tidy_label_name,
 };
 use sqlx::PgPool;
 use sqlx::types::Json as Jsonb;
@@ -110,27 +110,202 @@ async fn apply(
 /// Makes the change, or says why it can't be made. A rejection comes before
 /// anything is written, since its result is committed all the same.
 async fn change(held: &mut HeldMailbox, change: &Change) -> sqlx::Result<Result<(), Problem>> {
-    let (Change::ChangeLabels { message_ids, .. } | Change::ChangeFlags { message_ids, .. }) =
-        change;
-    if message_ids.len() > MAX_ACTION_MESSAGES {
+    if change.message_ids().len() > MAX_ACTION_MESSAGES {
         return Ok(Err(Problem::too_many_messages()));
     }
     match change {
-        Change::ChangeLabels { add, remove, .. } => {
-            change_labels(held, message_ids, add, remove).await?;
-        }
-        Change::ChangeFlags { add, remove, .. } => {
-            change_flags(held, message_ids, add, remove).await?;
-        }
+        Change::ChangeLabels {
+            message_ids,
+            add,
+            remove,
+        } => change_labels(held, message_ids, add, remove).await?,
+        Change::ChangeFlags {
+            message_ids,
+            add,
+            remove,
+        } => change_flags(held, message_ids, add, remove).await?,
+        Change::CreateLabel { label_id, name } => return create_label(held, *label_id, name).await,
+        Change::RenameLabel { label_id, name } => return rename_label(held, *label_id, name).await,
+        Change::DeleteLabel { label_id } => return delete_label(held, *label_id).await,
     }
+    Ok(Ok(()))
+}
+
+/// Makes a Label with the ID the Device chose. One that is there already, or has been deleted, is
+/// left as it is.
+async fn create_label(
+    held: &mut HeldMailbox,
+    label_id: Uuid,
+    name: &str,
+) -> sqlx::Result<Result<(), Problem>> {
+    let mailbox_id = held.mailbox_id();
+    let known = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM labels WHERE mailbox_id = $1 AND id = $2)
+               OR EXISTS (SELECT 1 FROM deletion_markers
+                          WHERE mailbox_id = $1 AND kind = 'label' AND id = $2) AS "known!""#,
+        mailbox_id,
+        label_id
+    )
+    .fetch_one(&mut **held)
+    .await?;
+    if known {
+        return Ok(Ok(()));
+    }
+    let name = match free_name(held, label_id, name).await? {
+        Ok(name) => name,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    let version = held.take_version().await?;
+    sqlx::query!(
+        "INSERT INTO labels (mailbox_id, id, version, name) VALUES ($1, $2, $3, $4)",
+        mailbox_id,
+        label_id,
+        version,
+        name
+    )
+    .execute(&mut **held)
+    .await?;
+    Ok(Ok(()))
+}
+
+/// Renames a Label. One that is gone, or has the name already, is left alone.
+async fn rename_label(
+    held: &mut HeldMailbox,
+    label_id: Uuid,
+    name: &str,
+) -> sqlx::Result<Result<(), Problem>> {
+    let mailbox_id = held.mailbox_id();
+    let label = sqlx::query!(
+        "SELECT name, role FROM labels WHERE mailbox_id = $1 AND id = $2",
+        mailbox_id,
+        label_id
+    )
+    .fetch_optional(&mut **held)
+    .await?;
+    let Some(label) = label else {
+        return Ok(Ok(()));
+    };
+    if label.role.is_some() {
+        let title = "System labels can't be renamed";
+        return Ok(Err(Problem::system_label(title)));
+    }
+    let name = match free_name(held, label_id, name).await? {
+        Ok(name) => name,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    if name == label.name {
+        return Ok(Ok(()));
+    }
+    let version = held.take_version().await?;
+    sqlx::query!(
+        "UPDATE labels SET name = $3, version = $4 WHERE mailbox_id = $1 AND id = $2",
+        mailbox_id,
+        label_id,
+        name,
+        version
+    )
+    .execute(&mut **held)
+    .await?;
+    Ok(Ok(()))
+}
+
+/// The name, tidied, if the Label can have it: no other in the Mailbox does, ignoring case.
+async fn free_name(
+    held: &mut HeldMailbox,
+    label_id: Uuid,
+    name: &str,
+) -> sqlx::Result<Result<String, Problem>> {
+    let name = tidy_label_name(name);
+    if !is_label_name(&name) {
+        return Ok(Err(Problem::label_name_invalid()));
+    }
+    let mailbox_id = held.mailbox_id();
+    let taken = sqlx::query!(
+        "SELECT id, role FROM labels
+         WHERE mailbox_id = $1 AND lower(name) = lower($2) AND id <> $3",
+        mailbox_id,
+        name,
+        label_id
+    )
+    .fetch_optional(&mut **held)
+    .await?;
+    Ok(match taken {
+        Some(label) => Err(Problem::label_name_taken(
+            label.role.is_none().then_some(label.id),
+        )),
+        None => Ok(name),
+    })
+}
+
+/// Deletes a Label, taking it off every Message, and leaves a deletion marker. A Message it was the
+/// last Label of goes to the Inbox. One that is gone is passed over.
+async fn delete_label(held: &mut HeldMailbox, label_id: Uuid) -> sqlx::Result<Result<(), Problem>> {
+    let mailbox_id = held.mailbox_id();
+    let system = sqlx::query_scalar!(
+        r#"SELECT role IS NOT NULL AS "system!" FROM labels WHERE mailbox_id = $1 AND id = $2"#,
+        mailbox_id,
+        label_id
+    )
+    .fetch_optional(&mut **held)
+    .await?;
+    match system {
+        None => return Ok(Ok(())),
+        Some(true) => {
+            let title = "System labels can't be deleted";
+            return Ok(Err(Problem::system_label(title)));
+        }
+        Some(false) => {}
+    }
+    let version = held.take_version().await?;
+    // The Inbox goes on before the Label comes off, while its Messages can still be found.
+    sqlx::query!(
+        "INSERT INTO message_labels (mailbox_id, message_id, label_id)
+         SELECT c.mailbox_id, c.message_id, inbox.id
+         FROM message_labels c
+         JOIN labels inbox ON inbox.mailbox_id = c.mailbox_id AND inbox.role = 'inbox'
+         WHERE c.mailbox_id = $1 AND c.label_id = $2
+           AND NOT EXISTS (SELECT 1 FROM message_labels o
+                           WHERE o.mailbox_id = c.mailbox_id AND o.message_id = c.message_id
+                             AND o.label_id <> $2)",
+        mailbox_id,
+        label_id
+    )
+    .execute(&mut **held)
+    .await?;
+    sqlx::query!(
+        "UPDATE messages m SET version = $3 FROM message_labels c
+         WHERE c.mailbox_id = $1 AND c.label_id = $2
+           AND m.mailbox_id = c.mailbox_id AND m.id = c.message_id",
+        mailbox_id,
+        label_id,
+        version
+    )
+    .execute(&mut **held)
+    .await?;
+    // It comes off its Messages with it.
+    sqlx::query!(
+        "DELETE FROM labels WHERE mailbox_id = $1 AND id = $2",
+        mailbox_id,
+        label_id
+    )
+    .execute(&mut **held)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO deletion_markers (mailbox_id, kind, id, version) VALUES ($1, 'label', $2, $3)",
+        mailbox_id,
+        label_id,
+        version
+    )
+    .execute(&mut **held)
+    .await?;
     Ok(Ok(()))
 }
 
 /// Adds and removes Labels. A Message or Label that is gone is passed over, and a Message that
 /// carries them so already is left alone. When that is all of them, the Mailbox keeps its version.
-/// When every Label to add is gone, none is removed either, or an archive could take Inbox off and
-/// leave the Message in no View. A Message that gains Junk leaves its Thread for one of its own,
-/// and one that loses it is threaded as if it had just arrived.
+/// A Message left with no Label goes to the Inbox, whatever took the last one off. One that gains
+/// Junk leaves its Thread for one of its own, and one that loses it is threaded as if it had just
+/// arrived.
 async fn change_labels(
     held: &mut HeldMailbox,
     message_ids: &[Uuid],
@@ -139,45 +314,61 @@ async fn change_labels(
 ) -> sqlx::Result<()> {
     let mailbox_id = held.mailbox_id();
     let known = sqlx::query!(
-        r#"SELECT id, role IS NOT DISTINCT FROM 'junk' AS "junk!" FROM labels
-           WHERE mailbox_id = $1 AND (id = ANY($2) OR id = ANY($3))"#,
+        "SELECT id, role FROM labels
+         WHERE mailbox_id = $1 AND (id = ANY($2) OR id = ANY($3) OR role = 'inbox')",
         mailbox_id,
         add,
         remove
     )
     .fetch_all(&mut **held)
     .await?;
-    let junk = known.iter().find(|label| label.junk).map(|label| label.id);
-    let known: Vec<Uuid> = known
-        .iter()
-        .map(|label| label.id)
-        .filter(|label| add.contains(label))
-        .collect();
-    if known.is_empty() && !add.is_empty() {
-        return Ok(());
-    }
-    let mut add = known;
-    add.retain(|label| !remove.contains(label));
+    let with_role = |role| {
+        let mut known = known.iter();
+        known
+            .find(|l| l.role.as_deref() == Some(role))
+            .map(|l| l.id)
+    };
+    let (inbox, junk) = (with_role("inbox"), with_role("junk"));
+    let known = known.iter().map(|label| label.id);
+    let add: Vec<Uuid> = known.filter(|label| add.contains(label)).collect();
     let messages = sqlx::query!(
-        r#"SELECT m.id, coalesce($5 = ANY(carried.ids), false) AS "junk!" FROM messages m
-           CROSS JOIN LATERAL (
-               SELECT coalesce(array_agg(label_id), '{}') AS ids FROM message_labels
-               WHERE mailbox_id = m.mailbox_id AND message_id = m.id
-           ) AS carried
-           WHERE m.mailbox_id = $1 AND m.id = ANY($2)
-             AND (carried.ids && $4 OR NOT carried.ids @> $3)"#,
+        r#"SELECT m.id, ARRAY(SELECT c.label_id FROM message_labels c
+                              WHERE c.mailbox_id = m.mailbox_id AND c.message_id = m.id
+                             ) AS "labels!"
+           FROM messages m WHERE m.mailbox_id = $1 AND m.id = ANY($2)"#,
         mailbox_id,
-        message_ids,
-        &add,
-        remove,
-        junk
+        message_ids
     )
     .fetch_all(&mut **held)
     .await?;
-    if messages.is_empty() {
+    let mut changing = Vec::new();
+    // A Message and a Label it gains, at the same place in each.
+    let (mut gaining, mut gained) = (Vec::new(), Vec::new());
+    // Those that go into Junk or come out of it, which are all named by the one change.
+    let mut threading = Vec::new();
+    let mut to_junk = false;
+    for message in messages {
+        let mut labels = message.labels.clone();
+        change_labels_of(&mut labels, &add, remove, inbox);
+        if labels == message.labels {
+            continue;
+        }
+        changing.push(message.id);
+        for label in &labels {
+            if !message.labels.contains(label) || remove.contains(label) {
+                gaining.push(message.id);
+                gained.push(*label);
+            }
+        }
+        let is_junk = |labels: &[Uuid]| junk.is_some_and(|junk| labels.contains(&junk));
+        if is_junk(&labels) != is_junk(&message.labels) {
+            threading.push(message.id);
+            to_junk = is_junk(&labels);
+        }
+    }
+    if changing.is_empty() {
         return Ok(());
     }
-    let changing: Vec<Uuid> = messages.iter().map(|message| message.id).collect();
     let version = held.take_version().await?;
     sqlx::query!(
         "DELETE FROM message_labels
@@ -191,11 +382,10 @@ async fn change_labels(
     sqlx::query!(
         "INSERT INTO message_labels (mailbox_id, message_id, label_id)
          SELECT $1, message_id, label_id
-         FROM unnest($2::uuid[]) AS message_id CROSS JOIN unnest($3::uuid[]) AS label_id
-         ON CONFLICT DO NOTHING",
+         FROM unnest($2::uuid[], $3::uuid[]) AS gains (message_id, label_id)",
         mailbox_id,
-        &changing,
-        &add
+        &gaining,
+        &gained
     )
     .execute(&mut **held)
     .await?;
@@ -207,16 +397,6 @@ async fn change_labels(
     )
     .execute(&mut **held)
     .await?;
-    let Some(junk) = junk else {
-        return Ok(());
-    };
-    // It is either among those to add or those to remove, since one in both is only removed.
-    let to_junk = add.contains(&junk);
-    let threading: Vec<Uuid> = messages
-        .iter()
-        .filter(|message| message.junk != to_junk)
-        .map(|message| message.id)
-        .collect();
     if threading.is_empty() {
         return Ok(());
     }

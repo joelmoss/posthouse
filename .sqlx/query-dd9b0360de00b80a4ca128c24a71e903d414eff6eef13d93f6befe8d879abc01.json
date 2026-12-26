@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE messages m SET version = $3 FROM message_labels c\n         WHERE c.mailbox_id = $1 AND c.label_id = $2\n           AND m.mailbox_id = c.mailbox_id AND m.id = c.message_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dd9b0360de00b80a4ca128c24a71e903d414eff6eef13d93f6befe8d879abc01"
+}

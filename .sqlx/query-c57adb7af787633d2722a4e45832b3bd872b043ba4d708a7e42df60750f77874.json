@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO message_labels (mailbox_id, message_id, label_id)\n         SELECT c.mailbox_id, c.message_id, inbox.id\n         FROM message_labels c\n         JOIN labels inbox ON inbox.mailbox_id = c.mailbox_id AND inbox.role = 'inbox'\n         WHERE c.mailbox_id = $1 AND c.label_id = $2\n           AND NOT EXISTS (SELECT 1 FROM message_labels o\n                           WHERE o.mailbox_id = c.mailbox_id AND o.message_id = c.message_id\n                             AND o.label_id <> $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c57adb7af787633d2722a4e45832b3bd872b043ba4d708a7e42df60750f77874"
+}

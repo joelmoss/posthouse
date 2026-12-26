@@ -16,7 +16,7 @@ use posthouse_protocol::{
     Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Changes, Deleted,
     DeletedKind, Flag, Label, LabelRole, Labels, MailboxSummary, Me, Message, Messages, Nudge,
     PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions, Refresh, TokenPair,
-    UserSummary, WorkspaceSummary,
+    UserSummary, WorkspaceSummary, change_labels_of, label_name_key,
 };
 use serde::Serialize;
 use tokio::sync::{Barrier, Notify, mpsc, oneshot};
@@ -117,6 +117,26 @@ impl FakeMailbox {
     fn bump(&mut self) -> i64 {
         self.summary.version += 1;
         self.summary.version
+    }
+
+    /// Deletes a Label at the version the Mailbox has reached, as the server does.
+    fn remove_label(&mut self, id: Uuid) {
+        let version = self.summary.version;
+        let mut labels = self.labels.iter();
+        let inbox = labels.find(|label| label.role == Some(LabelRole::Inbox));
+        let inbox = inbox.map(|label| label.id);
+        for message in &mut self.messages {
+            if message.labels.contains(&id) {
+                change_labels_of(&mut message.labels, &[], &[id], inbox);
+                message.version = version;
+            }
+        }
+        self.labels.retain(|label| label.id != id);
+        self.deleted.push(Deleted {
+            kind: DeletedKind::Label,
+            id,
+            version,
+        });
     }
 }
 
@@ -319,6 +339,14 @@ impl FakeServer {
             role: None,
         });
         id
+    }
+
+    /// Another Device deletes the Label.
+    pub fn delete_label(&self, mailbox: Uuid, id: Uuid) {
+        self.edit(mailbox, |mailbox| {
+            mailbox.bump();
+            mailbox.remove_label(id);
+        });
     }
 
     /// New mail, each later than the last, carrying `labels`.
@@ -668,6 +696,7 @@ pub fn problem(status: u16, name: &str, retry_after: Option<u64>) -> Response {
         title: name.into(),
         status,
         detail: None,
+        label_id: None,
     };
     let mut headers = vec![(
         "content-type".to_owned(),
@@ -1072,65 +1101,112 @@ fn act(mailbox: &mut FakeMailbox, action: &Action, reject: Option<&str>) -> Acti
         mailbox.acted.push((action.clone(), result.clone()));
         return result;
     }
-    let (Change::ChangeFlags { message_ids, .. } | Change::ChangeLabels { message_ids, .. }) =
-        &action.change;
-    if message_ids.len() > 1000 {
-        let result = ActionResult {
-            id,
-            outcome: ActionOutcome::Rejected {
-                problem: serde_json::from_slice(&problem(413, "too-large", None).body).unwrap(),
-            },
-        };
-        mailbox.acted.push((action.clone(), result.clone()));
-        return result;
-    }
-    fn change<T: Copy + PartialEq>(held: &mut Vec<T>, add: &[T], remove: &[T]) {
-        held.retain(|one| !add.contains(one));
-        held.extend(add);
-        held.retain(|one| !remove.contains(one));
-    }
-    let version = mailbox.bump();
-    let known: Vec<Uuid> = mailbox.labels.iter().map(|label| label.id).collect();
-    let mut labels = mailbox.labels.iter();
-    let junk = labels.find(|label| label.role == Some(LabelRole::Junk));
-    let junk = junk.map(|label| label.id);
-    for message in &mut mailbox.messages {
-        if message_ids.contains(&message.id) {
-            match &action.change {
-                Change::ChangeFlags { add, remove, .. } => {
-                    change(&mut message.flags, add, remove);
-                }
-                Change::ChangeLabels { add, remove, .. } => {
-                    // One that is gone is passed over. When that is all it adds, so is the rest.
-                    let held: Vec<_> = add.iter().copied().filter(|l| known.contains(l)).collect();
-                    if add.is_empty() || !held.is_empty() {
-                        let in_junk = |m: &Message| junk.is_some_and(|j| m.labels.contains(&j));
-                        let was = in_junk(message);
-                        change(&mut message.labels, &held, remove);
-                        // Which Thread it joins is for the server's own tests.
-                        match (was, in_junk(message)) {
-                            (false, true) => {
-                                mailbox.left.insert(message.id, message.thread_id);
-                                message.thread_id = Uuid::now_v7();
-                            }
-                            (true, false) => {
-                                let left = mailbox.left.remove(&message.id);
-                                message.thread_id = left.unwrap_or_else(Uuid::now_v7);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            message.version = version;
+    let outcome = match change(mailbox, &action.change) {
+        Ok(()) => ActionOutcome::Applied {
+            version: mailbox.summary.version,
+        },
+        Err((status, name, label_id)) => {
+            let body = problem(status, name, None).body;
+            let mut problem: Problem = serde_json::from_slice(&body).unwrap();
+            problem.label_id = label_id;
+            ActionOutcome::Rejected { problem }
         }
-    }
-    let result = ActionResult {
-        id,
-        outcome: ActionOutcome::Applied { version },
     };
+    let result = ActionResult { id, outcome };
     mailbox.acted.push((action.clone(), result.clone()));
     result
+}
+
+/// Makes the change, or says with which status and problem it is refused, and the Label that has
+/// the name asked for.
+fn change(
+    mailbox: &mut FakeMailbox,
+    change: &Change,
+) -> Result<(), (u16, &'static str, Option<Uuid>)> {
+    let role = |id: Uuid| {
+        let mut labels = mailbox.labels.iter();
+        labels.find(|label| label.id == id).map(|label| label.role)
+    };
+    let with_role = |role| {
+        let mut labels = mailbox.labels.iter();
+        labels
+            .find(|label| label.role == Some(role))
+            .map(|label| label.id)
+    };
+    if let Change::CreateLabel { label_id, name } | Change::RenameLabel { label_id, name } = change
+    {
+        let key = label_name_key(name);
+        let mut others = mailbox.labels.iter().filter(|label| label.id != *label_id);
+        if let Some(taken) = others.find(|label| label_name_key(&label.name) == key) {
+            let label_id = taken.role.is_none().then_some(taken.id);
+            return Err((422, "label-name-taken", label_id));
+        }
+    }
+    if let Change::RenameLabel { label_id, .. } | Change::DeleteLabel { label_id } = change
+        && matches!(role(*label_id), Some(Some(_)))
+    {
+        return Err((422, "system-label", None));
+    }
+    let message_ids = change.message_ids();
+    if message_ids.len() > 1000 {
+        return Err((413, "too-large", None));
+    }
+    let known: Vec<Uuid> = mailbox.labels.iter().map(|label| label.id).collect();
+    let (inbox, junk) = (with_role(LabelRole::Inbox), with_role(LabelRole::Junk));
+    let version = mailbox.bump();
+    match change {
+        Change::ChangeFlags { add, remove, .. } => {
+            for message in &mut mailbox.messages {
+                if message_ids.contains(&message.id) {
+                    message.flags.retain(|flag| !add.contains(flag));
+                    message.flags.extend(add);
+                    message.flags.retain(|flag| !remove.contains(flag));
+                    message.version = version;
+                }
+            }
+        }
+        Change::ChangeLabels { add, remove, .. } => {
+            let add: Vec<_> = add.iter().copied().filter(|l| known.contains(l)).collect();
+            let in_junk = |m: &Message| junk.is_some_and(|junk| m.labels.contains(&junk));
+            for message in &mut mailbox.messages {
+                if !message_ids.contains(&message.id) {
+                    continue;
+                }
+                let was = in_junk(message);
+                change_labels_of(&mut message.labels, &add, remove, inbox);
+                message.version = version;
+                // Which Thread it joins is for the server's own tests.
+                match (was, in_junk(message)) {
+                    (false, true) => {
+                        mailbox.left.insert(message.id, message.thread_id);
+                        message.thread_id = Uuid::now_v7();
+                    }
+                    (true, false) => {
+                        let left = mailbox.left.remove(&message.id);
+                        message.thread_id = left.unwrap_or_else(Uuid::now_v7);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Change::CreateLabel { label_id, name } => mailbox.labels.push(Label {
+            id: *label_id,
+            version,
+            name: name.clone(),
+            role: None,
+        }),
+        Change::RenameLabel { label_id, name } => {
+            if let Some(label) = mailbox.labels.iter_mut().find(|l| l.id == *label_id) {
+                (label.name, label.version) = (name.clone(), version);
+            }
+        }
+        Change::DeleteLabel { label_id } => {
+            if known.contains(label_id) {
+                mailbox.remove_label(*label_id);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A raw message, whole or from the byte a `Range` asks for, as the

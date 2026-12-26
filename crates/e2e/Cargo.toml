@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dev-dependencies]
+fastrand = "2.5.0"
 axum = "0.8.9"
 bytes = "1.12.2"
 posthouse-engine = { path = "../engine" }

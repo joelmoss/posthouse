@@ -6,7 +6,7 @@ use posthouse_protocol::{Label, LabelRole, MailboxSummary, Message};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
 use uuid::Uuid;
 
-use super::outbox::{Shown, lay_over, waiting_on_thread};
+use super::outbox::{Shown, waiting_on_thread};
 use super::{LastMe, Result, Row, Store, View, Writes, role_from_name, role_name};
 
 /// A row of `id, version, name, role` from `labels`.
@@ -36,15 +36,17 @@ pub(super) fn labels_of(
         .collect()
 }
 
-/// The Mailbox's Trash, once the store holds it.
-pub(super) fn trash(conn: &Connection, mailbox_id: Uuid) -> Result<Option<Uuid>> {
-    let trash = conn
+/// The Mailbox's System label with this role, once the store holds it.
+pub(super) fn system_label(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    role: LabelRole,
+) -> Result<Option<Uuid>> {
+    let label = conn
         .prepare_cached("SELECT id FROM labels WHERE mailbox_id = ?1 AND role = ?2")?
-        .query_row(params![mailbox_id, role_name(LabelRole::Trash)], |row| {
-            row.get(0)
-        })
+        .query_row(params![mailbox_id, role_name(role)], |row| row.get(0))
         .optional()?;
-    Ok(trash)
+    Ok(label)
 }
 
 fn last_me(conn: &Connection) -> Result<Option<LastMe>> {
@@ -127,20 +129,6 @@ impl Store {
         })
     }
 
-    /// The Mailbox's Labels, by name.
-    pub fn labels(&self, mailbox_id: Uuid) -> Result<Vec<Label>> {
-        self.readers.read(|conn| {
-            let labels = conn
-                .prepare_cached(
-                    "SELECT id, version, name, role FROM labels WHERE mailbox_id = ?1
-                     ORDER BY name COLLATE NOCASE, id",
-                )?
-                .query_map([mailbox_id], label_from)?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(labels)
-        })
-    }
-
     /// The IDs of the Labels whose Views list the Thread, with the outbox laid over it: those of
     /// its Messages, but only Trash for one in Trash.
     pub fn thread_labels(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Uuid>> {
@@ -191,11 +179,8 @@ impl Store {
                 });
             }
             let waiting = waiting_on_thread(&conn, mailbox_id, thread_id)?;
-            lay_over(
-                &waiting,
-                &mut newest.iter().copied().zip(&mut shown).collect(),
-            );
-            let trash = trash(&conn, mailbox_id)?;
+            waiting.lay_over(&mut newest.iter().copied().zip(&mut shown).collect());
+            let trash = system_label(&conn, mailbox_id, LabelRole::Trash)?;
             let mut shown = newest.iter().zip(&shown);
             let listed = shown.find(|(_, shown)| shown.is_listed_under(label_id, trash));
             Ok(listed.map(|(id, _)| *id))
@@ -340,7 +325,7 @@ impl Store {
             if !waiting.is_empty() {
                 let ids = thread.iter().map(|message| message.id);
                 let mut shown: HashMap<_, _> = ids.zip(&mut shown).collect();
-                lay_over(&waiting, &mut shown);
+                waiting.lay_over(&mut shown);
             }
             for (message, mut shown) in thread.iter_mut().zip(shown) {
                 message.labels = std::mem::take(&mut shown.labels);

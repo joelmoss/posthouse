@@ -437,8 +437,6 @@ async fn labels_that_change_nothing_or_have_gone_are_passed_over(db: PgPool) {
     let batch = [
         change_labels(&[archived, gone], &[archive], &[inbox]),
         change_labels(&[archived], &[gone, theirs], &[gone]),
-        // It would only take it out of Archive.
-        change_labels(&[archived], &[gone, theirs], &[archive]),
         // In both lists, it ends up removed.
         change_labels(&[archived], &[inbox], &[inbox]),
     ];

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, role IS NOT DISTINCT FROM 'junk' AS \"junk!\" FROM labels\n           WHERE mailbox_id = $1 AND (id = ANY($2) OR id = ANY($3))",
+  "query": "SELECT id, role FROM labels\n         WHERE mailbox_id = $1 AND lower(name) = lower($2) AND id <> $3",
   "describe": {
     "columns": [
       {
@@ -16,22 +16,27 @@
       },
       {
         "ordinal": 1,
-        "name": "junk!",
-        "type_info": "Bool",
-        "origin": "Expression"
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "labels",
+            "name": "role"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "UuidArray",
-        "UuidArray"
+        "Text",
+        "Uuid"
       ]
     },
     "nullable": [
       false,
-      null
+      true
     ]
   },
-  "hash": "2c463e56e7d849050642cbc48bcfdf4dc97ce734400ad5839547fb212018575e"
+  "hash": "75518c64a078a678b55312178e8542639e302d0e89790650fcc4a152afd9b117"
 }

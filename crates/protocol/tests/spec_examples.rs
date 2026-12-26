@@ -18,19 +18,10 @@ enum Example {
     /// A type that isn't built yet, and why. No shared type may read it and know any field of it
     /// but `id`.
     NotBuilt(&'static str),
-    /// A list, at the first JSON pointer, that the shared type of this name doesn't read yet, and
-    /// why. The items at these places in it are read as the second type, and no other is.
-    Partly {
-        whole: &'static str,
-        list: &'static str,
-        item: &'static str,
-        read: &'static [usize],
-        why: &'static str,
-    },
     /// The shared type of this name, but for these fields, which it doesn't know yet, and why.
     IsBut(&'static str, &'static [&'static str], &'static str),
 }
-use Example::{Holds, Is, IsBut, NotBuilt, Partly};
+use Example::{Holds, Is, IsBut, NotBuilt};
 
 /// Each example in the spec, in order, under the heading it follows.
 const EXAMPLES: &[(&str, Example)] = &[
@@ -47,16 +38,7 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("The live connection", Is("Nudge")),
     ("The live connection", Is("Nudge")),
     ("Silent push", Holds("/posthouse", "Nudge")),
-    (
-        "Sending the outbox",
-        Partly {
-            whole: "Actions",
-            list: "/actions",
-            item: "Action",
-            read: &[0, 1],
-            why: "`rename_label` comes in #137",
-        },
-    ),
+    ("Sending the outbox", Is("Actions")),
     ("Sending the outbox", Is("ActionResults")),
     ("The Actions", Is("Action")),
     ("Drafts", NotBuilt("`save_draft` comes in #140")),
@@ -227,30 +209,6 @@ fn every_example_in_the_spec_reads_into_its_type_and_back() {
                 let held = found.json.pointer(pointer).unwrap_or(&Value::Null);
                 if let Err(why) = reads_as(name, held) {
                     wrong.push(format!("{at}: no {name} at {pointer}: {why}"));
-                }
-            }
-            Partly {
-                whole,
-                list,
-                item,
-                read,
-                why,
-            } => {
-                if reads_as(whole, &found.json).is_ok() {
-                    wrong.push(format!(
-                        "{at}: listed as read in part ({why}), but {whole} reads it all now; list \
-                         it as Is(\"{whole}\")"
-                    ));
-                }
-                let items = found.json.pointer(list).and_then(Value::as_array);
-                for (place, json) in items.expect("a list").iter().enumerate() {
-                    match (read.contains(&place), reads_as(item, json)) {
-                        (true, Err(e)) => wrong.push(format!("{at}: {place} isn't a {item}: {e}")),
-                        (false, Ok(())) => {
-                            wrong.push(format!("{at}: {item} reads {place} now; list it as read"));
-                        }
-                        _ => {}
-                    }
                 }
             }
             IsBut(name, missing, why) => {

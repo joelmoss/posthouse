@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO message_labels (mailbox_id, message_id, label_id)\n         SELECT $1, message_id, label_id\n         FROM unnest($2::uuid[], $3::uuid[]) AS gains (message_id, label_id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "deba4bfdd00ee87cbb85cb48f4893a4f85f515a01cf1b43fc833af26154a19e6"
+}

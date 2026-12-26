@@ -42,6 +42,9 @@ pub enum EngineError {
     /// it can't be read, or is another's. Nothing was deleted.
     #[error("the store isn't known to be this User's")]
     StoreNotConfirmed,
+    /// A Label can't have that name, or can't change. Nothing has.
+    #[error("the Label was refused")]
+    LabelRefused { refusal: LabelRefusal },
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -56,6 +59,9 @@ impl From<eng::EngineError> for EngineError {
             eng::EngineError::TryLater { retry_at } => EngineError::TryLater { retry_at },
             eng::EngineError::StoreTooNew => EngineError::StoreTooNew,
             eng::EngineError::StoreNotConfirmed => EngineError::StoreNotConfirmed,
+            eng::EngineError::LabelRefused(refusal) => EngineError::LabelRefused {
+                refusal: refusal.into(),
+            },
             eng::EngineError::Bug { reason } => EngineError::Bug { reason },
         }
     }
@@ -347,6 +353,31 @@ impl From<protocol::Label> for MailLabel {
     }
 }
 
+/// Why a Label can't have a name, or can't change at all.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum LabelRefusal {
+    /// Nothing is left of the name without its spaces and slashes.
+    Empty,
+    TooLong,
+    /// Another Label has it, ignoring case. This is its name as that one writes it.
+    Taken {
+        name: String,
+    },
+    /// System labels can't be renamed or deleted.
+    System,
+}
+
+impl From<engine_store::LabelRefusal> for LabelRefusal {
+    fn from(refusal: engine_store::LabelRefusal) -> LabelRefusal {
+        match refusal {
+            engine_store::LabelRefusal::Empty => LabelRefusal::Empty,
+            engine_store::LabelRefusal::TooLong => LabelRefusal::TooLong,
+            engine_store::LabelRefusal::Taken { name } => LabelRefusal::Taken { name },
+            engine_store::LabelRefusal::System => LabelRefusal::System,
+        }
+    }
+}
+
 /// A View: one Label of one Mailbox, as the app lists it. Named
 /// `MailView` so it doesn't clash with SwiftUI's `View`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
@@ -498,30 +529,59 @@ pub struct DroppedAction {
     /// The Labels it added and removed, but for any that had gone.
     pub add_labels: Vec<MailLabel>,
     pub remove_labels: Vec<MailLabel>,
+    /// What it did to a Label itself, if that is what it was for.
+    pub label_change: Option<DroppedLabelChange>,
     pub message_count: u32,
     /// The subject of the first of them, if the store held it.
     pub subject: Option<String>,
     pub reason: DropReason,
 }
 
+/// Making, renaming or deleting a Label. A name is `None` if the Label had gone.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DroppedLabelChange {
+    Make { name: String },
+    Rename { from: Option<String>, to: String },
+    Delete { name: Option<String> },
+}
+
 impl From<engine_store::DroppedAction> for DroppedAction {
     fn from(dropped: engine_store::DroppedAction) -> DroppedAction {
         let (mut add, mut remove) = (Vec::new(), Vec::new());
         let (mut add_labels, mut remove_labels) = (Vec::new(), Vec::new());
-        let message_ids = match dropped.change {
+        let mut label_change = None;
+        let message_count = u32::try_from(dropped.change.message_ids().len()).unwrap_or(u32::MAX);
+        // The server names the Label that has the name only if this one can give way to it.
+        let other_used = matches!(
+            &dropped.reason,
+            engine_store::DropReason::Rejected(why) if why.label_id.is_some()
+        );
+        let mut reason = dropped.reason.into();
+        let own_name = || dropped.labels.first().map(|label| label.name.clone());
+        match dropped.change {
             protocol::Change::ChangeFlags {
-                message_ids,
                 add: set,
                 remove: cleared,
+                ..
             } => {
                 add = set.into_iter().map(Into::into).collect();
                 remove = cleared.into_iter().map(Into::into).collect();
-                message_ids
+            }
+            protocol::Change::CreateLabel { name, .. } => {
+                label_change = Some(DroppedLabelChange::Make { name });
+                if other_used {
+                    reason = DropReason::OtherLabelUsed;
+                }
+            }
+            protocol::Change::RenameLabel { name: to, .. } => {
+                let from = own_name();
+                label_change = Some(DroppedLabelChange::Rename { from, to });
+            }
+            protocol::Change::DeleteLabel { .. } => {
+                label_change = Some(DroppedLabelChange::Delete { name: own_name() });
             }
             protocol::Change::ChangeLabels {
-                message_ids,
-                remove: taken_off,
-                ..
+                remove: taken_off, ..
             } => {
                 for label in dropped.labels {
                     let removed = taken_off.contains(&label.id);
@@ -532,18 +592,18 @@ impl From<engine_store::DroppedAction> for DroppedAction {
                     };
                     list.push(label.into());
                 }
-                message_ids
             }
-        };
+        }
         DroppedAction {
             position: dropped.position,
             add,
             remove,
             add_labels,
             remove_labels,
-            message_count: u32::try_from(message_ids.len()).unwrap_or(u32::MAX),
+            label_change,
+            message_count,
             subject: dropped.subject,
-            reason: dropped.reason.into(),
+            reason,
         }
     }
 }
@@ -553,6 +613,9 @@ impl From<engine_store::DroppedAction> for DroppedAction {
 pub enum DropReason {
     /// The server rejected it, and says why, for people.
     Rejected { title: String },
+    /// Another Device had given a Label the name of the one it made. That Label is used in its
+    /// place, on the mail this one was put on too.
+    OtherLabelUsed,
     /// Its Mailbox was deleted, or this User can't open it any more.
     MailboxGone,
     /// It waited over 90 days, longer than the server remembers Actions.

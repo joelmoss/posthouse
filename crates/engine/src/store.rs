@@ -6,6 +6,7 @@
 //! never wait on a write.
 
 mod bodies;
+mod labels;
 mod outbox;
 mod reads;
 mod writes;
@@ -24,6 +25,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use uuid::Uuid;
 
 pub use bodies::BodySource;
+pub use labels::LabelRefusal;
 pub use outbox::{DropReason, DroppedAction, LabelChange};
 pub use writes::Writes;
 
@@ -38,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0006_dropped_labels.sql"),
     include_str!("store/migrations/0007_replaced_labels.sql"),
     include_str!("store/migrations/0008_trash.sql"),
+    include_str!("store/migrations/0009_outbox_labels.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -65,6 +68,9 @@ pub enum Error {
     UnknownMailbox(Uuid),
     #[error("the store holds a dropped Action with no reason it knows")]
     UnknownDropReason,
+    /// The person is told why, so it holds the name another Label has. That is never logged.
+    #[error("a Label can't have that name, or can't change")]
+    LabelRefused(LabelRefusal),
     #[error("the store's writer has stopped")]
     WriterStopped,
     /// `Store::write` was called from inside a write, where it would wait

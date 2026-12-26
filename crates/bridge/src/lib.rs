@@ -4,6 +4,7 @@
 //! **Async.** UniFFI polls a Rust future from Swift's side, on no tokio
 //! runtime. Every async call here goes straight to an engine call that
 //! already runs where tokio is: `body`, `part`, `set_flag`, `change_labels`,
+//! `create_label`, `rename_label`, `delete_label`,
 //! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
 //! onto the engine's own runtime and await its `JoinHandle`, which any executor
 //! can poll, and `stop` only sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio feature nor
@@ -205,10 +206,21 @@ impl Engine {
         Ok(self.store()?.synced_version(mailbox_id)?.is_some())
     }
 
-    /// The Mailbox's Labels, by name.
+    /// The Mailbox's Labels, by name, as they are with what has been done to them here.
     pub fn labels(&self, mailbox_id: Uuid) -> Result<Vec<MailLabel>, EngineError> {
         let labels = self.store()?.labels(mailbox_id)?;
         Ok(labels.into_iter().map(Into::into).collect())
+    }
+
+    /// Why a new Label can't be called this, or `renaming` can't, or `None` if it can.
+    pub fn label_refusal(
+        &self,
+        mailbox_id: Uuid,
+        name: String,
+        renaming: Option<Uuid>,
+    ) -> Result<Option<LabelRefusal>, EngineError> {
+        let refusal = self.store()?.label_refusal(mailbox_id, &name, renaming)?;
+        Ok(refusal.map(Into::into))
     }
 
     /// The IDs of the Labels whose Views list the Thread: those of its Messages, but only Trash for
@@ -298,6 +310,29 @@ impl Engine {
         let changes = changes.into_iter().map(Into::into).collect();
         let done = self.inner.change_labels(mailbox_id, changes).await?;
         Ok(done.into_iter().map(Into::into).collect())
+    }
+
+    /// Makes a Label, and returns its ID, which can be put on mail at once. Fails with
+    /// `LabelRefused` if it can't have the name. It is kept, shown and sent as `set_flag`'s is.
+    pub async fn create_label(&self, mailbox_id: Uuid, name: String) -> Result<Uuid, EngineError> {
+        Ok(self.inner.create_label(mailbox_id, name).await?)
+    }
+
+    /// Renames a Label and each nested under it, all or none. Fails with `LabelRefused` if one of
+    /// them can't have its new name.
+    pub async fn rename_label(
+        &self,
+        mailbox_id: Uuid,
+        label_id: Uuid,
+        name: String,
+    ) -> Result<(), EngineError> {
+        Ok(self.inner.rename_label(mailbox_id, label_id, name).await?)
+    }
+
+    /// Deletes a Label, which takes it off every Message and deletes none. Those nested under it
+    /// stay.
+    pub async fn delete_label(&self, mailbox_id: Uuid, label_id: Uuid) -> Result<(), EngineError> {
+        Ok(self.inner.delete_label(mailbox_id, label_id).await?)
     }
 
     /// How many Actions the server hasn't answered: what signing out would

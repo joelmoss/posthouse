@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deletion_markers (mailbox_id, kind, id, version) VALUES ($1, 'label', $2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "83070be9e140318fe4708755f43f00839b83591dee078d535211e5b0247d1732"
+}

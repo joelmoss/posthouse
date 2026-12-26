@@ -10,8 +10,8 @@ use posthouse_protocol::{
 use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
-use super::outbox::{Shown, lay_over, waiting_on_thread};
-use super::reads::{LABELS_OF, labels_of, trash};
+use super::outbox::{Shown, waiting_on_thread};
+use super::reads::{LABELS_OF, labels_of, system_label};
 use super::{Error, LastMe, Result, View, role_name};
 
 /// The writes allowed inside one transaction of [`Store::write`].
@@ -43,7 +43,7 @@ impl<'a> Writes<'a> {
         self.views.take().into_iter().collect()
     }
 
-    fn note_view(&self, mailbox_id: Uuid, label_id: Uuid) {
+    pub(super) fn note_view(&self, mailbox_id: Uuid, label_id: Uuid) {
         self.views.borrow_mut().insert(View {
             mailbox_id,
             label_id,
@@ -252,17 +252,7 @@ impl<'a> Writes<'a> {
             return Ok(());
         };
         self.note_view(mailbox_id, old);
-        self.tx
-            .prepare_cached(
-                "UPDATE replaced_labels SET new = ?3 WHERE mailbox_id = ?1 AND new = ?2",
-            )?
-            .execute(params![mailbox_id, old, new])?;
-        self.tx
-            .prepare_cached(
-                "INSERT INTO replaced_labels (mailbox_id, old, new) VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![mailbox_id, old, new])?;
-        self.replace_label_in_outbox(mailbox_id, old, new)?;
+        self.replace_label_id(mailbox_id, old, new)?;
         self.touch_carrying(mailbox_id, old)?;
         self.tx
             .prepare_cached(
@@ -274,7 +264,7 @@ impl<'a> Writes<'a> {
     }
 
     /// Notes the Threads with a Message the server has put this Label on.
-    fn touch_carrying(&self, mailbox_id: Uuid, label_id: Uuid) -> Result<()> {
+    pub(super) fn touch_carrying(&self, mailbox_id: Uuid, label_id: Uuid) -> Result<()> {
         let threads = self
             .tx
             .prepare_cached(
@@ -394,6 +384,20 @@ impl<'a> Writes<'a> {
                 // later page, so the View empties now rather than then.
                 self.touch_carrying(mailbox_id, deleted.id)?;
                 self.touch_under_label(mailbox_id, deleted.id)?;
+                // Nor is any left in no View until then: the server puts it in the Inbox.
+                self.tx
+                    .prepare_cached(
+                        "INSERT INTO message_labels (mailbox_id, message_id, label_id, position)
+                         SELECT c.mailbox_id, c.message_id, inbox.id, 0
+                         FROM message_labels c
+                         JOIN labels inbox ON inbox.mailbox_id = c.mailbox_id AND inbox.role = ?3
+                         WHERE c.mailbox_id = ?1 AND c.label_id = ?2
+                           AND NOT EXISTS (
+                             SELECT 1 FROM message_labels o
+                             WHERE o.mailbox_id = c.mailbox_id AND o.message_id = c.message_id
+                               AND o.label_id <> ?2)",
+                    )?
+                    .execute(params![mailbox_id, deleted.id, role_name(LabelRole::Inbox)])?;
                 self.tx
                     .prepare_cached(
                         "DELETE FROM message_labels WHERE mailbox_id = ?1 AND label_id = ?2",
@@ -503,7 +507,7 @@ impl<'a> Writes<'a> {
         let waiting = waiting_on_thread(self.tx, mailbox_id, thread_id)?;
         if !waiting.is_empty() {
             let mut shown: HashMap<_, _> = parts.iter_mut().map(|p| (p.id, &mut p.shown)).collect();
-            lay_over(&waiting, &mut shown);
+            waiting.lay_over(&mut shown);
         }
 
         self.note_thread_views(mailbox_id, thread_id)?;
@@ -517,7 +521,7 @@ impl<'a> Writes<'a> {
         self.tx
             .prepare_cached("DELETE FROM threads WHERE mailbox_id = ?1 AND id = ?2")?
             .execute(params![mailbox_id, thread_id])?;
-        let trash = trash(self.tx, mailbox_id)?;
+        let trash = system_label(self.tx, mailbox_id, LabelRole::Trash)?;
         let (mut trashed, rest): (Vec<_>, Vec<_>) = parts
             .into_iter()
             .partition(|part| trash.is_some_and(|trash| part.shown.labels.contains(&trash)));
