@@ -115,7 +115,7 @@ pub struct FakeMailbox {
 }
 
 impl FakeMailbox {
-    fn bump(&mut self) -> i64 {
+    pub fn bump(&mut self) -> i64 {
         self.summary.version += 1;
         self.summary.version
     }

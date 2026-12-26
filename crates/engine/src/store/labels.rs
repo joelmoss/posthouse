@@ -273,8 +273,8 @@ impl Writes<'_> {
     ///
     /// Another Device's takes its place, so the mail this one was put on gets that one, and the
     /// person is told. But the person may have both, and mean each to have its own mail: that one
-    /// was here, by another name, when this one was made, or something waiting renames or deletes
-    /// either. Then this one is made in the same place under a name to spare, and ends with the name
+    /// was here, by another name, when this one was made, or something waiting names it, or renames
+    /// or deletes this one. Then this one is made in the same place under a name to spare, and ends with the name
     /// it was last given here.
     pub(super) fn label_name_was_taken(
         &self,
@@ -285,10 +285,9 @@ impl Writes<'_> {
         problem: &Problem,
     ) -> Result<bool> {
         let later = self.label_changes_after(mailbox_id, position)?;
-        let changes = |id| later.iter().any(|change| changes_label(change, id));
-        let changed = changes(label_id);
+        let changed = later.iter().any(|change| changes_label(change, label_id));
         let both = match problem.label_id {
-            Some(other) => changes(other) || self.label_was_here(mailbox_id, other, position)?,
+            Some(other) => self.has_both(mailbox_id, other, position)?,
             None => false,
         };
         if !changed && !both {
@@ -337,19 +336,19 @@ impl Writes<'_> {
         Ok(false)
     }
 
-    /// Whether the Label was here, from the server or made here, when the Action at `position` was
-    /// taken.
-    fn label_was_here(&self, mailbox_id: Uuid, id: Uuid, position: i64) -> Result<bool> {
-        let was_here = self
+    /// Whether the person has had the Label and the one that the Action at `position` makes at once:
+    /// it was here when that was taken, or something else that waits names it.
+    fn has_both(&self, mailbox_id: Uuid, id: Uuid, position: i64) -> Result<bool> {
+        let both = self
             .tx
             .prepare_cached(
                 "SELECT 1 FROM labels WHERE mailbox_id = ?1 AND id = ?2 AND came_after < ?3
                  UNION ALL
-                 SELECT 1 FROM outbox_labels
-                 WHERE mailbox_id = ?1 AND label_id = ?2 AND position < ?3",
+                 SELECT 1 FROM outbox
+                 WHERE mailbox_id = ?1 AND position <> ?3 AND instr(action, ?4) > 0",
             )?
-            .exists(params![mailbox_id, id, position])?;
-        Ok(was_here)
+            .exists(params![mailbox_id, id, position, id.to_string()])?;
+        Ok(both)
     }
 
     /// Whether every Label that this change at `position` renames is renamed again later, or

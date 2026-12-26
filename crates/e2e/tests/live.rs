@@ -535,8 +535,11 @@ async fn labels_changed_offline_keep_their_names_and_mail_though_others_are_take
             match &dropped.change {
                 Change::CreateLabel { label_id, .. } => {
                     let name = label_name_key(&shown[label_id]);
-                    let mut after = after.iter();
-                    let other = after.find(|(_, other)| label_name_key(other) == name);
+                    // Only to one that the Mac had yet to hear of.
+                    let mut new = after
+                        .iter()
+                        .filter(|(id, _)| !before.contains_key(id) && !shown.contains_key(id));
+                    let other = new.find(|(_, other)| label_name_key(other) == name);
                     gave_way.insert(*label_id, *other.unwrap().0);
                 }
                 Change::RenameLabel {

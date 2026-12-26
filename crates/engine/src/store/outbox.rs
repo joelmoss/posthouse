@@ -485,21 +485,17 @@ impl Writes<'_> {
         let changed = self
             .tx
             .prepare_cached(&format!(
-                "SELECT l.mailbox_id, l.label_id, o.action
+                "SELECT l.mailbox_id, l.label_id, o.action ->> 'type' = 'rename_label'
                  FROM outbox_labels l JOIN outbox o ON o.position = l.position
                  WHERE l.position IN (SELECT position FROM outbox WHERE {which})"
             ))?
             .query_map(params.clone(), |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
-            .collect::<rusqlite::Result<Vec<(Uuid, Uuid, String)>>>()?;
-        for (mailbox_id, label_id, action) in changed {
-            let action: Action = serde_json::from_str(&action)?;
-            if let Change::RenameLabel { nested, .. } = action.change {
-                let nested = nested.into_iter().map(|new| new.label_id);
-                for label_id in nested.chain([label_id]) {
-                    self.note_view(mailbox_id, label_id);
-                }
+            .collect::<rusqlite::Result<Vec<(Uuid, Uuid, bool)>>>()?;
+        for (mailbox_id, label_id, only_renames) in changed {
+            if only_renames {
+                self.note_view(mailbox_id, label_id);
             } else {
                 self.touch_label(mailbox_id, label_id)?;
             }

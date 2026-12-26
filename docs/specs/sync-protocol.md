@@ -1022,8 +1022,8 @@ For a `rename_label`, see [above](#renaming-a-label). For a `create_label`, ther
   so.
 - **The person has both,** and each has its own mail. That is so if the Device had the Label in
   `label_id` when the other was made, since it then had another name here, or if anything that
-  waits renames or deletes either of them, by itself or in a list. Then the Device makes the
-  rejected one under a name to spare, by a new Action in the same place, and sends the rest in turn.
+  waits names it, as to take it off mail. It is taken to be so too if anything that waits renames
+  or deletes the rejected one, by itself or in a list. Then the Device makes the rejected one under a name to spare, by a new Action in the same place, and sends the rest in turn.
   If nothing waiting renames or deletes it, a `rename_label` at the end of the outbox asks for its
   own name again. So it ends with the name that the person last gave it.
   - The name to spare is the taken one with a number, as in `Work 2`, that no Label has or is
@@ -1035,7 +1035,7 @@ For a `rename_label`, see [above](#renaming-a-label). For a `create_label`, ther
   Actions that put it on mail are dropped too, and the app says what each would have done.
 
 Dropping a `create_label` for any other reason, such as its age, drops those after it the same
-way.
+way. But a `rename_label` of another Label, which only lists this one, stays and renames the rest.
 
 ### Drafts
 

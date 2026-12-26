@@ -2893,3 +2893,99 @@ async fn a_label_renamed_once_both_were_here_doesnt_take_the_others_place() {
     assert_eq!(m.labels().map(|labels| labels[0].clone()), [[ours], [ours]]);
     assert_eq!(m.dropped(), []);
 }
+
+/// The other Device's came while this one's still waited, and the person moved mail from it.
+#[tokio::test(start_paused = true)]
+async fn mail_moved_between_two_labels_of_one_name_keeps_the_one_it_was_moved_to() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    m.go_offline().await;
+    let ours = m.make("Trips").await;
+    let theirs = d.server.add_label(d.mailbox, "Trips");
+    d.server.edit(d.mailbox, |mailbox| {
+        let version = mailbox.bump();
+        let mut messages = mailbox.messages.iter_mut();
+        let message = messages.find(|x| x.id == m.messages[0].id).unwrap();
+        (message.version, message.labels) = (version, vec![theirs]);
+    });
+    d.server.set_offline(false);
+    d.server
+        .fail_next(to("/actions"), Ok(problem(500, "broken", None)));
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    m.go_offline().await;
+    assert_eq!(m.labels()[0][0], [theirs]);
+    m.relabel(&[0], &[ours], &[theirs]).await;
+
+    m.go_online().await;
+
+    assert_eq!(m.labels().map(|labels| labels[0].clone()), [[ours], [ours]]);
+    assert_eq!(m.names(), [["Trips", "Trips 2", "Work"]; 2]);
+    assert_eq!(m.dropped().len(), 1, "it can't have the name it was given");
+}
+
+/// The first kept the name after all, as the server refused its rename. It was made here too, and
+/// may have come back from the server while the second waited.
+#[tokio::test(start_paused = true)]
+async fn a_second_label_doesnt_give_way_to_the_first_of_that_name_made_here() {
+    for came_back in [false, true] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        if !came_back {
+            m.go_offline().await;
+        }
+        let first = if came_back {
+            d.server.fail_next(to("/changes"), offline());
+            let failures = d.recorder.failures();
+            let first = m.make("Trips").await;
+            d.recorder.until(|| d.recorder.failures() > failures).await;
+            m.go_offline().await;
+            first
+        } else {
+            m.make("Trips").await
+        };
+        m.rename(first, "Holidays").await.unwrap();
+        let second = m.make("Trips").await;
+        m.relabel(&[0], &[second], &[m.inbox]).await;
+        d.server.add_label(d.mailbox, "Holidays");
+        if came_back {
+            d.server.set_offline(false);
+            d.server
+                .fail_next(to("/actions"), Ok(problem(500, "broken", None)));
+            d.recorder.failure_after(|| d.engine.sync_now()).await;
+        }
+
+        m.go_online().await;
+
+        let on_mail = m.labels().map(|labels| labels[0].clone());
+        assert_eq!(on_mail, [[second], [second]], "{came_back}");
+        let names = ["Holidays", "Trips", "Trips 2", "Work"];
+        assert_eq!(m.names(), [names, names]);
+        assert_eq!(m.dropped().len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rename_goes_on_without_a_nested_label_that_couldnt_be_made() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    m.go_offline().await;
+    let clients = m.make("Work/Clients").await;
+    m.relabel(&[0], &[clients], &[]).await;
+    m.rename(m.work(), "Jobs").await.unwrap();
+    d.server.reject_next("label-name-invalid");
+
+    m.go_online().await;
+
+    assert_eq!(m.names(), [["Jobs"], ["Jobs"]]);
+    let dropped = m.dropped().into_iter().map(|(change, _)| change);
+    let of_clients = |change: &Change| {
+        matches!(
+            change,
+            Change::CreateLabel { .. } | Change::ChangeLabels { .. }
+        )
+    };
+    assert_eq!(
+        dropped.map(|c| of_clients(&c)).collect::<Vec<_>>(),
+        [true; 2]
+    );
+}
