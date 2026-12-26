@@ -1,6 +1,9 @@
 # 0037. A Message with no Label goes to the Inbox
 
-Accepted, 2026-12-26.
+Accepted, 2026-12-26. It supersedes one part of
+[ADR 0035](0035-deleting-adds-trash-and-keeps-the-other-labels.md): that whoever takes a Message
+out of Trash adds Inbox if it has no other Label. The server does that now. The rest of ADR 0035
+stands.
 
 A View is one Label of one Mailbox, so a Message with no Label shows nowhere. Whenever a
 change would leave a Message with none, the server puts it in the Inbox. That covers taking the last
@@ -12,6 +15,11 @@ The server decides, by what the Message carries when the change arrives. Two Dev
 take off what the other left, and neither knows. The engine applies the same rule as it lays
 the outbox over what it holds, through the one function in `crates/protocol`, so a Device shows
 the outcome before it syncs.
+
+The rule is written in four places, and a change to it is made in each: `change_labels_of` in
+`crates/protocol`, for one Message; `delete_label` in the server's `actions.rs` and `apply_deleted`
+in the engine's `store/writes.rs`, in SQL, since a Label can be on very many; and `FakeEngine` in
+the apps' tests.
 
 ## Considered options
 
