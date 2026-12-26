@@ -459,7 +459,8 @@ async fn a_badly_laid_out_header_is_taken_out_too(db: PgPool) {
             "{start:?}"
         );
         let message = &handed.message;
-        for hidden in ["example.net", "Bcc", &Uuid::nil().to_string()] {
+        // With its colon, since the DKIM signature's base64 can hold the letters by chance.
+        for hidden in ["example.net", "Bcc:", &Uuid::nil().to_string()] {
             assert!(!message.contains(hidden), "{start:?} became {message:?}");
         }
     }
