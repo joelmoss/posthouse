@@ -393,7 +393,8 @@ fn people(people: Vec<protocol::Person>) -> Vec<Person> {
     people.into_iter().map(Into::into).collect()
 }
 
-/// A Thread as a View lists it.
+/// A Thread as a View lists it. In the Trash View it describes the Thread's Messages in Trash, and in
+/// any other the rest: "its Messages" below.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Row {
     pub thread_id: Uuid,
@@ -404,12 +405,12 @@ pub struct Row {
     pub received_at: SystemTime,
     pub subject: String,
     pub snippet: String,
-    /// Everyone in `from`, `to` and `cc` of any Message, each address once.
+    /// Everyone in `from`, `to` and `cc` of its Messages, each address once.
     pub people: Vec<Person>,
     pub message_count: i64,
-    /// Whether any Message lacks the Read Flag.
+    /// Whether any of its Messages lacks the Read Flag.
     pub unread: bool,
-    /// Whether any Message is Starred.
+    /// Whether any of its Messages is Starred.
     pub starred: bool,
 }
 

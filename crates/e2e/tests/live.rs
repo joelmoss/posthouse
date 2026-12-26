@@ -212,6 +212,17 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
 /// The server threads the reply with the archived Message and files it in Inbox.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_reply_to_an_archived_thread_shows_it_in_inbox_and_archive(db: PgPool) {
+    a_reply_after(db, LabelRole::Archive).await;
+}
+
+/// The Message deleted keeps Inbox, and the server threads the reply with it all the same.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_reply_to_a_deleted_thread_shows_alone_in_inbox(db: PgPool) {
+    a_reply_after(db, LabelRole::Trash).await;
+}
+
+/// A Message comes, is archived or deleted, and is answered.
+async fn a_reply_after(db: PgPool, moved_to: LabelRole) {
     let mailbox = mailbox_at(&db, ADDRESS).await;
     let server = serve(&db).await;
     let auth = Auth::new(&server.url, app()).unwrap();
@@ -237,7 +248,8 @@ async fn a_reply_to_an_archived_thread_shows_it_in_inbox_and_archive(db: PgPool)
         let mut labels = store.labels(mailbox).unwrap().into_iter();
         labels.find(|label| label.role == Some(role)).unwrap().id
     };
-    let (inbox, archive) = (label(LabelRole::Inbox), label(LabelRole::Archive));
+    let (inbox, moved_to_id) = (label(LabelRole::Inbox), label(moved_to));
+    let deleted = moved_to == LabelRole::Trash;
     let (thread, message_id): (Uuid, String) =
         sqlx::query_as("SELECT thread_id, message_id_header FROM messages")
             .fetch_one(&db)
@@ -250,26 +262,33 @@ async fn a_reply_to_an_archived_thread_shows_it_in_inbox_and_archive(db: PgPool)
     let settled = || store.mailboxes_waiting().unwrap().is_empty();
     let change = LabelChange {
         message_ids: vec![store.thread(mailbox, thread).unwrap()[0].id],
-        add: vec![archive],
-        remove: vec![inbox],
+        add: vec![moved_to_id],
+        remove: if deleted { vec![] } else { vec![inbox] },
     };
+    let mut moved = vec![moved_to_id];
+    if deleted {
+        moved.push(inbox);
+        moved.sort_unstable();
+    }
 
     engine.change_labels(mailbox, vec![change]).await.unwrap();
     recorder.wait_for(settled).await;
-    assert_eq!(labels(), [[archive]]);
+    assert_eq!(labels(), [moved.clone()]);
     server
         .deliver_reply("Re: Lunch on Friday?", Some(&message_id))
         .await;
 
     recorder.wait_for(|| labels().len() == 2).await;
-    assert_eq!(labels(), [[archive], [inbox]]);
-    for label in [inbox, archive] {
-        assert!(
-            store
-                .thread_labels(mailbox, thread)
-                .unwrap()
-                .contains(&label)
-        );
+    assert_eq!(labels(), [moved, vec![inbox]]);
+    // Each View's row counts the reply alone if the first Message is in Trash.
+    for label_id in [inbox, moved_to_id] {
+        let view = View {
+            mailbox_id: mailbox,
+            label_id,
+        };
+        let rows = store.rows(view, 0, 10).unwrap();
+        let counts: Vec<_> = rows.iter().map(|row| row.message_count).collect();
+        assert_eq!(counts, [if deleted { 1 } else { 2 }]);
     }
     engine.stop().await;
     assert!(recorder.warnings.lock().unwrap().is_empty());
@@ -505,7 +524,12 @@ async fn mailbox_at(db: &PgPool, address: &str) -> Uuid {
     .execute(&mut *conn)
     .await
     .unwrap();
-    for (name, role) in [("Inbox", "inbox"), ("Archive", "archive"), ("Junk", "junk")] {
+    for (name, role) in [
+        ("Inbox", "inbox"),
+        ("Archive", "archive"),
+        ("Junk", "junk"),
+        ("Trash", "trash"),
+    ] {
         // Each Label takes the Mailbox's next version, as a `MailboxWrite`
         // would give it.
         sqlx::query(

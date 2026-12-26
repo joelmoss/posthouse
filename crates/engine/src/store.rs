@@ -37,7 +37,12 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0005_outbox.sql"),
     include_str!("store/migrations/0006_dropped_labels.sql"),
     include_str!("store/migrations/0007_replaced_labels.sql"),
+    include_str!("store/migrations/0008_trash.sql"),
 ];
+
+/// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
+/// the rows of an older store again, so [`migrate`] does.
+const TRASH_APART: i64 = 8;
 
 /// How many read-only connections the pool keeps.
 const READERS: usize = 4;
@@ -110,8 +115,8 @@ pub struct LastMe {
     pub history: Uuid,
 }
 
-/// A Thread as a View lists it. Everything but `sorted_at` describes the
-/// whole Thread.
+/// A Thread as a View lists it. In the Trash View it describes the Thread's
+/// Messages in Trash, and in any other the rest: "its Messages" below.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub thread_id: Uuid,
@@ -124,13 +129,13 @@ pub struct Row {
     pub subject: String,
     /// The newest Message's snippet.
     pub snippet: String,
-    /// Everyone in `from`, `to` and `cc` of any Message, oldest Message
+    /// Everyone in `from`, `to` and `cc` of its Messages, oldest Message
     /// first, each address once.
     pub people: Vec<Person>,
     pub message_count: i64,
-    /// Whether any Message lacks the Read Flag.
+    /// Whether any of its Messages lacks the Read Flag.
     pub unread: bool,
-    /// Whether any Message is Starred.
+    /// Whether any of its Messages is Starred.
     pub starred: bool,
 }
 
@@ -323,6 +328,9 @@ fn migrate<'c>(conn: &'c mut Connection, migrations: &[&str]) -> Result<Transact
         if version > done {
             tx.execute_batch(sql)?;
         }
+    }
+    if (done..known).contains(&(TRASH_APART - 1)) {
+        Writes::new(&tx).work_out_trash()?;
     }
     if done < known {
         tx.pragma_update(None, "user_version", known)?;
@@ -726,6 +734,86 @@ mod tests {
             .map(|row| (row.thread_id, row.starred))
             .collect();
         assert_eq!(starred, [(other, false), (THREAD, true)]);
+    }
+
+    /// Another Device deleted two Messages, while this one had an engine that counted them towards
+    /// every View.
+    #[test]
+    fn a_store_from_before_trash_was_apart_is_worked_out_again_from_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let (inbox, trash) = (Uuid::from_u128(0xb1), Uuid::from_u128(0xb2));
+        let whole = Uuid::from_u128(0xb3);
+        drop(Store::open_at(&path, &MIGRATIONS[..7]).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO mailboxes (id, workspace_id, version, synced_version) VALUES (?1, ?1, 9, 9)",
+            [MAILBOX],
+        )
+        .unwrap();
+        for (label, role) in [(inbox, "inbox"), (trash, "trash")] {
+            conn.execute(
+                "INSERT INTO labels (mailbox_id, id, version, name, role) VALUES (?1, ?2, 1, ?3, ?3)",
+                rusqlite::params![MAILBOX, label, role],
+            )
+            .unwrap();
+        }
+        // The first Thread keeps its older Message, and the other is all in Trash.
+        let messages = [(1, THREAD, false), (2, THREAD, true), (3, whole, true)];
+        for (n, thread, deleted) in messages {
+            let id = Uuid::from_u128(0xc0 + n);
+            let at = format!("2026-12-0{n}T09:00:00Z");
+            conn.execute(
+                r#"INSERT INTO messages (mailbox_id, id, thread_id, version, raw, size, received_at,
+                     "from", "to", cc, reply_to, subject, snippet, attachments, read, starred, answered)
+                   VALUES (?1, ?2, ?3, 1, '', 1, ?4, '[]', '[]', '[]', '[]', ?4, '', '[]', ?5, 0, 0)"#,
+                rusqlite::params![MAILBOX, id, thread, at, !deleted],
+            )
+            .unwrap();
+            let labels = if deleted {
+                vec![inbox, trash]
+            } else {
+                vec![inbox]
+            };
+            for label in labels {
+                conn.execute(
+                    "INSERT INTO message_labels VALUES (?1, ?2, ?3, 0)",
+                    [MAILBOX, id, label],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO view_threads VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![MAILBOX, label, thread, at],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO threads VALUES (?1, ?2, ?3, ?3, '', '[]', 2, 1, 0)",
+                rusqlite::params![MAILBOX, thread, at],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+
+        let rows = |label_id| -> Vec<_> {
+            let mailbox_id = MAILBOX;
+            let view = View {
+                mailbox_id,
+                label_id,
+            };
+            let rows = store.rows(view, 0, 10).unwrap().into_iter();
+            rows.map(|row| (row.thread_id, row.subject, row.message_count, row.unread))
+                .collect()
+        };
+        let at = |n| format!("2026-12-0{n}T09:00:00Z");
+        assert_eq!(rows(inbox), [(THREAD, at(1), 1, false)]);
+        assert_eq!(
+            rows(trash),
+            [(whole, at(3), 1, true), (THREAD, at(2), 1, true)]
+        );
+        assert_eq!(store.synced_version(MAILBOX).unwrap(), Some(9));
     }
 
     /// Opens the store as an engine that knows these migrations does, reading who it belongs to.

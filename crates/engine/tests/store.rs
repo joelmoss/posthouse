@@ -227,6 +227,39 @@ fn thread_shows_in_a_view_by_its_messages_carrying_that_label() {
     assert_eq!(f.store.row_count(f.view(WORK)).unwrap(), 1);
 }
 
+/// As when a Label the store holds becomes the Trash.
+#[test]
+fn a_label_that_becomes_the_trash_takes_its_messages_out_of_every_other_view() {
+    const TRASH: Uuid = Uuid::from_u128(0x3);
+    let f = fixture();
+    let mailbox = f.mailbox;
+    let thread = Uuid::now_v7();
+    f.apply(&message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]));
+    f.apply(&message(thread, 2, "2026-12-02T09:00:00Z", &[INBOX, TRASH]));
+    assert_eq!(f.rows(INBOX)[0].message_count, 2);
+
+    let trash = Label {
+        id: TRASH,
+        version: 3,
+        name: "Trash".into(),
+        role: Some(LabelRole::Trash),
+    };
+    f.store
+        .write(move |w| w.apply_label(mailbox, &trash))
+        .unwrap();
+
+    for (label, received_at) in [
+        (INBOX, "2026-12-01T09:00:00Z"),
+        (TRASH, "2026-12-02T09:00:00Z"),
+    ] {
+        let rows = f.rows(label);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message_count, 1);
+        assert_eq!(rows[0].received_at, received_at);
+        assert_eq!(rows[0].snippet, format!("Sent at {received_at}"));
+    }
+}
+
 #[test]
 fn rows_page_newest_first() {
     let f = fixture();

@@ -130,7 +130,8 @@ impl Store {
         })
     }
 
-    /// The IDs of the Thread's Labels, which are its Messages', with the outbox laid over them.
+    /// The IDs of the Labels whose Views list the Thread, with the outbox laid over it: those of its
+    /// Messages, but only Trash for one in Trash.
     pub fn thread_labels(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Uuid>> {
         self.readers.read(|conn| {
             let labels = conn
@@ -187,6 +188,7 @@ impl Store {
                        t.people, t.message_count, t.unread, t.starred
                      FROM view_threads v
                      JOIN threads t ON t.mailbox_id = v.mailbox_id AND t.id = v.thread_id
+                       AND t.in_trash = v.in_trash
                      WHERE v.mailbox_id = ?1 AND v.label_id = ?2
                      ORDER BY v.sorted_at DESC, v.thread_id DESC
                      LIMIT ?3 OFFSET ?4",
@@ -220,7 +222,7 @@ impl Store {
         })
     }
 
-    /// The Thread's Messages, oldest first, with the outbox laid over them.
+    /// The Thread's Messages, those in Trash included, oldest first, with the outbox laid over them.
     pub fn thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>> {
         self.readers.read(|conn| {
             // One snapshot, so an Action never leaves the outbox between the two reads.

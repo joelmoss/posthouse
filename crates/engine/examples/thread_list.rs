@@ -113,7 +113,7 @@ fn main() {
         mailbox_id,
         label_id,
     } = view;
-    let archive = Uuid::from_u128(3);
+    let (archive, trash) = (Uuid::from_u128(3), Uuid::from_u128(4));
     store
         .write(move |w| {
             w.put_mailbox(&MailboxSummary {
@@ -122,15 +122,20 @@ fn main() {
                 primary_address: None,
                 version: 1,
             })?;
-            w.apply_label(
-                mailbox_id,
-                &Label {
-                    id: label_id,
+            for (id, name, role) in [
+                (label_id, "Inbox", LabelRole::Inbox),
+                (archive, "Archive", LabelRole::Archive),
+                (trash, "Trash", LabelRole::Trash),
+            ] {
+                let label = Label {
+                    id,
                     version: 1,
-                    name: "Inbox".into(),
-                    role: Some(LabelRole::Inbox),
-                },
-            )
+                    name: name.into(),
+                    role: Some(role),
+                };
+                w.apply_label(mailbox_id, &label)?;
+            }
+            Ok(())
         })
         .unwrap();
     let began = Instant::now();

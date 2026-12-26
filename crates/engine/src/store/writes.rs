@@ -65,6 +65,23 @@ impl<'a> Writes<'a> {
         Ok(())
     }
 
+    /// Works out again each Thread with a Message in Trash, whose rows are from an engine that
+    /// counted it towards every View.
+    pub(super) fn work_out_trash(&self) -> Result<()> {
+        let trash = self
+            .tx
+            .prepare_cached("SELECT mailbox_id, id FROM labels WHERE role = ?1")?
+            .query_map([role_name(LabelRole::Trash)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(Uuid, Uuid)>>>()?;
+        for (mailbox_id, label_id) in trash {
+            self.touch_carrying(mailbox_id, label_id)?;
+            self.touch_under_label(mailbox_id, label_id)?;
+        }
+        self.refresh_touched_threads()
+    }
+
     /// Works out each touched Thread again, once.
     pub(super) fn refresh_touched_threads(&self) -> Result<()> {
         let touched = self.touched.take();
@@ -207,6 +224,10 @@ impl<'a> Writes<'a> {
         }
         self.note_view(mailbox_id, label.id);
         self.touch_under_label(mailbox_id, label.id)?;
+        if label.role == Some(LabelRole::Trash) {
+            // It may not have been the Trash until now.
+            self.touch_carrying(mailbox_id, label.id)?;
+        }
         self.tx
             .prepare_cached("DELETE FROM replaced_labels WHERE mailbox_id = ?1 AND old = ?2")?
             .execute(params![mailbox_id, label.id])?;
@@ -447,17 +468,22 @@ impl<'a> Writes<'a> {
         }
     }
 
-    /// Works out a Thread's row and its place in each View again from its
-    /// Messages, with the outbox laid over them, and removes both if it has none left.
+    /// The Mailbox's Trash, once the store holds it.
+    fn trash(&self, mailbox_id: Uuid) -> Result<Option<Uuid>> {
+        let trash = self
+            .tx
+            .prepare_cached("SELECT id FROM labels WHERE mailbox_id = ?1 AND role = ?2")?
+            .query_row(params![mailbox_id, role_name(LabelRole::Trash)], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(trash)
+    }
+
+    /// Works out a Thread's rows and its place in each View again from its Messages, with the outbox
+    /// laid over them, and removes them if it has none left. Its Messages in Trash have a row of
+    /// their own, which only the Trash View lists.
     fn refresh_thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<()> {
-        struct Part {
-            id: Uuid,
-            received_at: String,
-            subject: String,
-            snippet: String,
-            people: [String; 3],
-            shown: Shown,
-        }
         let mut parts = self
             .tx
             .prepare_cached(
@@ -500,15 +526,35 @@ impl<'a> Writes<'a> {
                  WHERE mailbox_id = ?1 AND thread_id = ?2",
             )?
             .execute(params![mailbox_id, thread_id])?;
+        self.tx
+            .prepare_cached("DELETE FROM threads WHERE mailbox_id = ?1 AND id = ?2")?
+            .execute(params![mailbox_id, thread_id])?;
+        let trash = self.trash(mailbox_id)?;
+        let (mut trashed, rest): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .partition(|part| trash.is_some_and(|trash| part.shown.labels.contains(&trash)));
+        for part in &mut trashed {
+            part.shown.labels.retain(|label| Some(*label) == trash);
+        }
+        self.list_thread(mailbox_id, thread_id, false, &rest)?;
+        self.list_thread(mailbox_id, thread_id, true, &trashed)?;
+        self.note_thread_views(mailbox_id, thread_id)
+    }
+
+    /// Writes the row that describes these of the Thread's Messages, oldest first, and lists it in
+    /// the View of each Label they carry. None have no row.
+    fn list_thread(
+        &self,
+        mailbox_id: Uuid,
+        thread_id: Uuid,
+        in_trash: bool,
+        parts: &[Part],
+    ) -> Result<()> {
         let Some(newest) = parts.last() else {
-            self.tx
-                .prepare_cached("DELETE FROM threads WHERE mailbox_id = ?1 AND id = ?2")?
-                .execute(params![mailbox_id, thread_id])?;
             return Ok(());
         };
-
         let mut people: Vec<Person> = Vec::new();
-        for part in &parts {
+        for part in parts {
             for list in &part.people {
                 for person in serde_json::from_str::<Vec<Person>>(list)? {
                     match people
@@ -528,14 +574,15 @@ impl<'a> Writes<'a> {
 
         self.tx
             .prepare_cached(
-                "INSERT OR REPLACE INTO threads (
-                   mailbox_id, id, received_at, subject, snippet, people, message_count, unread,
-                   starred)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO threads (
+                   mailbox_id, id, in_trash, received_at, subject, snippet, people, message_count,
+                   unread, starred)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?
             .execute(params![
                 mailbox_id,
                 thread_id,
+                in_trash,
                 newest.received_at,
                 newest.subject,
                 newest.snippet,
@@ -550,13 +597,24 @@ impl<'a> Writes<'a> {
             .flat_map(|part| part.shown.labels.iter().map(|l| (l, &*part.received_at)))
             .collect();
         let mut list = self.tx.prepare_cached(
-            "INSERT INTO view_threads (mailbox_id, label_id, thread_id, sorted_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO view_threads (mailbox_id, label_id, thread_id, sorted_at, in_trash)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         for (label_id, sorted_at) in newest_with {
-            list.execute(params![mailbox_id, label_id, thread_id, sorted_at])?;
+            list.execute(params![
+                mailbox_id, label_id, thread_id, sorted_at, in_trash
+            ])?;
         }
-        self.note_thread_views(mailbox_id, thread_id)?;
         Ok(())
     }
+}
+
+/// What a Thread's row takes from one of its Messages.
+struct Part {
+    id: Uuid,
+    received_at: String,
+    subject: String,
+    snippet: String,
+    people: [String; 3],
+    shown: Shown,
 }
