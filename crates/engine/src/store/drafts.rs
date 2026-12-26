@@ -824,13 +824,37 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Saves again each draft written here whose text a restore of the server has lost: the draft
-    /// has gone, or it is there with an older text, and then the server keeps both. Called as a
-    /// Resync into another History ends, with the Messages the server lists, before those it doesn't
-    /// go.
+    /// Keeps the text of each draft written here that a restore of the server has lost, for a server
+    /// that has the draft with an older text: it is saved beside that one. Called in a Resync into
+    /// another History with each page of Messages, in the write that puts them in place of the
+    /// store's and before it does. After that nothing else would say that this text is the newer.
     ///
-    /// Another Device may have saved one after this one did. Then the draft is for that Device to
-    /// bring back, and what this one has is kept as another, only if the draft has gone.
+    /// A Resync that is cut off begins again. The save waiting by then says that the text is kept.
+    pub(crate) fn keep_overtaken_drafts(
+        &self,
+        mailbox_id: Uuid,
+        history: Uuid,
+        page: &[Message],
+        now: i64,
+    ) -> Result<()> {
+        for written in self.saved_before(mailbox_id, history)? {
+            let listed = page.iter().find(|m| m.id == written.message_id);
+            // Of a draft another Device has saved since, that Device has the newer text.
+            if listed.is_some_and(|m| written.raw.as_ref() != Some(&m.raw)) && !written.outdated {
+                // With a base, the server never puts this in the draft itself.
+                let base = written.raw.clone();
+                self.save_once_more(&written, base, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves again each draft written here that a restore of the server has lost altogether. Called
+    /// as a Resync into another History ends, with the Messages the server lists, before those it
+    /// doesn't go.
+    ///
+    /// If another Device had saved one after this one did, the draft is for that Device to bring
+    /// back, and what this one has is kept as another.
     pub(crate) fn keep_lost_drafts(
         &self,
         mailbox_id: Uuid,
@@ -838,14 +862,26 @@ impl Writes<'_> {
         listed: &[Uuid],
         now: i64,
     ) -> Result<()> {
+        for written in self.saved_before(mailbox_id, history)? {
+            if !listed.contains(&written.message_id) {
+                let base = written.raw.clone().filter(|_| written.outdated);
+                self.save_once_more(&written, base, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The drafts with nothing waiting to be saved, if the store's copy is of another History than
+    /// this.
+    fn saved_before(&self, mailbox_id: Uuid, history: Uuid) -> Result<Vec<Written>> {
         let same = self
             .tx
             .prepare_cached("SELECT 1 FROM mailboxes WHERE id = ?1 AND synced_history = ?2")?
             .exists(params![mailbox_id, history])?;
         if same {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let written = self
+        Ok(self
             .tx
             .prepare_cached(&format!(
                 "{WRITTEN} d WHERE mailbox_id = ?1 AND NOT edited AND raw IS NOT NULL
@@ -853,30 +889,23 @@ impl Writes<'_> {
                                    WHERE o.mailbox_id = ?1 AND o.message_id = d.message_id)"
             ))?
             .query_map([mailbox_id], Written::read)?
-            .collect::<rusqlite::Result<Vec<Written>>>()?;
-        let mut has_it = self.tx.prepare_cached(
-            "SELECT 1 FROM messages WHERE mailbox_id = ?1 AND id = ?2 AND raw = ?3",
-        )?;
-        for written in written {
-            let (message_id, Some(hash)) = (written.message_id, written.raw) else {
-                continue;
-            };
-            let is_listed = listed.contains(&message_id);
-            if is_listed
-                && (written.outdated || has_it.exists(params![mailbox_id, message_id, hash])?)
-                || !is_open_draft(self.tx, mailbox_id, message_id)?
-            {
-                continue;
-            }
-            let Some(raw) = self.raw_built_here(&hash)? else {
-                continue;
-            };
-            let message = message_of(&raw, &hash, message_id, now);
-            // With a base, the server never makes this the draft of that ID again.
-            let base = (is_listed || written.outdated).then_some(hash);
-            self.queue_save_change(mailbox_id, base, &message, now)?;
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Queues what was last saved of the draft once more, unless it was deleted here.
+    fn save_once_more(&self, written: &Written, base_raw: Option<String>, now: i64) -> Result<()> {
+        let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
+        let Some(hash) = &written.raw else {
+            return Ok(());
+        };
+        if !is_open_draft(self.tx, mailbox_id, message_id)? {
+            return Ok(());
         }
-        Ok(())
+        let Some(raw) = self.raw_built_here(hash)? else {
+            return Ok(());
+        };
+        let message = message_of(&raw, hash, message_id, now);
+        self.queue_save_change(mailbox_id, base_raw, &message, now)
     }
 
     /// What a launch does with the drafts the last one left: saves what was typed and never saved,

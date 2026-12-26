@@ -1163,3 +1163,117 @@ async fn a_draft_sent_elsewhere_is_gone_on_with_as_another() {
     assert_eq!(mac.on_server(), ["typed since"]);
     assert_eq!(mac.listed(LabelRole::Drafts), ["About typed since"]);
 }
+
+/// A restore the Mac learns of in two pages, with this draft on the first or on neither, and the
+/// second held.
+struct HalfRestored {
+    mac: Mac,
+    draft: Uuid,
+    original: Uuid,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl HalfRestored {
+    async fn new(is_listed: bool) -> HalfRestored {
+        let mac = Mac::new().await;
+        let inbox = mac.server.label(mac.mailbox, LabelRole::Inbox);
+        for subject in ["Older", "Oldest"] {
+            mac.server
+                .deliver(mac.mailbox, subject, "ann@example.org", &[inbox]);
+        }
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "first").await;
+        let original = mac.message(draft);
+        let mut backup = Vec::new();
+        mac.server
+            .edit(mac.mailbox, |mailbox| backup = mailbox.messages.clone());
+        backup.retain(|message| is_listed || message.id != original);
+        for message in &mut backup {
+            // The draft is the newest, so it comes first.
+            if message.id != original {
+                message.received_at = "2020-01-01T00:00:00Z".into();
+            }
+        }
+        mac.write_and_save(draft, "second").await;
+        mac.server.page_size(1);
+        let (arrived, release) = mac.hold_page_two();
+        mac.server.restore();
+        mac.server.edit(mac.mailbox, |mailbox| {
+            mailbox.messages = backup;
+            mailbox.acted.clear();
+            mailbox.uploads.clear();
+            mailbox.summary.version = 2;
+        });
+        mac.engine.refresh_mailboxes();
+        arrived.await.unwrap();
+        HalfRestored {
+            mac,
+            draft,
+            original,
+            release,
+        }
+    }
+
+    async fn assert_opens_the_newer(&self) {
+        // Its Message is the copy's once the server has that.
+        let message = self.mac.message(self.draft);
+        let opened = self.mac.engine.open_draft(self.mac.mailbox, message).await;
+        let opened = opened.unwrap();
+        assert_eq!((opened.id, &*opened.content.text), (self.draft, "second"));
+    }
+}
+
+impl Mac {
+    fn hold_page_two(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.server.gate(|request| {
+            request.path.ends_with("/messages") && request.query.iter().any(|(k, _)| k == "cursor")
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draft_opened_part_way_through_a_restore_keeps_its_newer_text() {
+    for (is_listed, texts) in [(true, vec!["first", "second"]), (false, vec!["second"])] {
+        let half = HalfRestored::new(is_listed).await;
+        half.assert_opens_the_newer().await;
+        let HalfRestored { mac, release, .. } = half;
+        mac.idle_after(|| release.send(()).unwrap()).await;
+
+        assert_eq!(mac.on_server(), texts);
+        assert_eq!(mac.unsent(), 0);
+    }
+}
+
+/// The Resync starts again from its first page, and what that found is kept once.
+#[tokio::test(start_paused = true)]
+async fn a_restore_cut_off_by_a_quit_keeps_a_drafts_newer_text_once() {
+    for (is_listed, texts) in [(true, vec!["first", "second"]), (false, vec!["second"])] {
+        for opens_between in [true, false] {
+            let mut half = HalfRestored::new(is_listed).await;
+            half.mac.killed().await;
+            let (arrived, release) = half.mac.hold_page_two();
+            half.mac.engine.start();
+            arrived.await.unwrap();
+            if opens_between {
+                half.assert_opens_the_newer().await;
+            }
+            half.mac.idle_after(|| release.send(()).unwrap()).await;
+
+            half.assert_opens_the_newer().await;
+            assert_eq!(half.mac.on_server(), texts);
+            assert_eq!(half.mac.unsent(), 0);
+            let drafts = half.mac.server.drafts(half.mac.mailbox);
+            let first = drafts.get(&half.original).map(|raw| read(raw).text);
+            assert_eq!(
+                first.as_deref(),
+                Some(texts[0]),
+                "the one there keeps its ID"
+            );
+        }
+    }
+}

@@ -325,7 +325,9 @@ it back.
   the Mac is offline. If the server rejects one, or its Mailbox goes, the person is told, and the text
   stays in `drafts` to be saved again. A draft over 25 MB fails with `DraftTooLarge` and stays here.
 - **After a restore of the server,** a draft written or opened here that it lost is saved again as the
-  Resync ends, under the ID it had. If the server has it with an older text, both are kept. If another
+  Resync ends, under the ID it had. If the server has it with an older text, both are kept: the save is
+  queued in the write that puts the older Message in the store, so the newer text is safe even if the
+  Resync is cut off there. If another
   Device had saved it since, it is for that Device to bring back. What this one has is then kept as
   another draft, and only if the server lost it.
 - **Its raw message** is plain text in UTF-8, in ASCII lines that end in CRLF. They are at most 78

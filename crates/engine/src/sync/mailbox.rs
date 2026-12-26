@@ -310,6 +310,7 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
         cursor = page.next_cursor;
         let now = unix_seconds((cx.clock)());
         cx.write(move |w| {
+            w.keep_overtaken_drafts(mailbox_id, history, &page.messages, now)?;
             for message in &page.messages {
                 w.replace_message(mailbox_id, message)?;
             }

@@ -33,5 +33,7 @@ in Trash, and it can't be edited there until it is moved out.
 ## Consequences
 
 - Signing out counts drafts that the server hasn't got among the changes that would be lost.
-- A restore of the server can bring back a draft that was deleted for good after the backup.
+- A draft that a restore of the server lost is brought back by a Device that has it, even if it had
+  been deleted for good after the backup. That is on purpose: the Device can't tell the two apart,
+  and a draft that comes back can be deleted again, while lost text can't be had back.
 - Each save leaves a raw message behind on the server, until the clean-up job of POST-77.
