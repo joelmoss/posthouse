@@ -207,18 +207,16 @@ async fn a_part_of_an_upload_is_answered_with_where_to_go_on_from(db: PgPool) {
         assert_eq!(part.status, StatusCode::ACCEPTED);
         assert_eq!(part.headers["upload-offset"], "0");
     }
-    for range in [
-        format!("bytes 0-9/{len}"),
-        "bytes 0-9/5".into(),
-        "bytes 9-0/10".into(),
-        "bytes */10".into(),
-        "lines 0-9/10".into(),
+    let ten = raw[..10].to_vec();
+    for (range, body) in [
+        (format!("bytes 0-9/{len}"), &raw),
+        ("bytes 0-9/5".into(), &ten),
+        ("bytes 9-0/10".into(), &ten),
+        ("bytes */10".into(), &ten),
+        ("lines 0-9/10".into(), &ten),
     ] {
-        assert_eq!(
-            put(range.clone(), raw.clone()).await.problem(),
-            "bad-request",
-            "{range}"
-        );
+        let answer = put(range.clone(), body.clone()).await;
+        assert_eq!(answer.problem(), "bad-request", "{range}");
     }
     let whole = put(format!("bytes 0-{}/{len}", len - 1), raw.clone()).await;
     assert_eq!(whole.status, StatusCode::NO_CONTENT);
@@ -529,4 +527,65 @@ async fn what_was_uploaded_and_when_is_kept_for_the_clean_up(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(kept, 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_save_never_writes_over_mail_that_is_no_draft(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let id = Uuid::now_v7();
+    let (first, second) = (raw("One", "1"), raw("Two", "2"));
+    saved(&joel.save(id, None, &first).await);
+    let undraft = json!({ "type": "change_labels", "message_ids": [id], "add": [],
+                          "remove": [joel.drafts] });
+    saved(&joel.act(undraft).await);
+
+    let copy = saved_as(&joel.save(id, Some(&first), &second).await, "changed");
+
+    assert_eq!(joel.message(id).await["raw"], json!(hash(&first)));
+    assert_eq!(joel.message(copy).await["raw"], json!(hash(&second)));
+}
+
+/// The clean-up job hears only of what has a row, so there is one before there is an object.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_upload_is_noted_before_it_is_stored(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let raw = raw("One", "1");
+    let hash = hash(&raw);
+    joel.stand_ins.blobs.refuse_puts(true);
+    let failed = joel
+        .raw("PUT", joel.mailbox, &hash, None, raw.clone())
+        .await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(joel.stand_ins.blobs.objects().is_empty());
+
+    assert_eq!(uploads(&db).await, [storage::hash(&raw)]);
+    assert_eq!(joel.is_held(&hash).await, StatusCode::NOT_FOUND);
+    joel.stand_ins.blobs.refuse_puts(false);
+    joel.upload(&raw).await;
+    assert_eq!(joel.is_held(&hash).await, StatusCode::OK);
+}
+
+/// The hashes noted for the clean-up job in the last day.
+async fn uploads(db: &PgPool) -> Vec<storage::Hash> {
+    let new = "SELECT raw_hash FROM uploads WHERE held_at > now() - interval '1 day'";
+    let hashes: Vec<Vec<u8>> = sqlx::query_scalar(new).fetch_all(db).await.unwrap();
+    let hashes = hashes.into_iter().map(|hash| hash.try_into().unwrap());
+    hashes.collect()
+}
+
+/// Days after an upload its row has gone, though the draft still needed the object then.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_save_notes_what_it_replaces_however_old_that_is(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let id = Uuid::now_v7();
+    let (first, second) = (raw("One", "1"), raw("Two", "2"));
+    saved(&joel.save(id, None, &first).await);
+    sqlx::query("DELETE FROM uploads")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    saved(&joel.save(id, Some(&first), &second).await);
+
+    assert!(uploads(&db).await.contains(&storage::hash(&first)));
 }

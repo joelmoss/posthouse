@@ -21,6 +21,7 @@ use crate::delivery_report;
 use crate::jobs;
 use crate::mailbox::{HeldMailbox, MailboxWrite};
 use crate::storage::{Hash, Storage};
+use crate::uploads::Upload;
 
 /// How long one Mailbox's delivery may take before it is rolled back and
 /// Postfix is told to try again.
@@ -471,9 +472,7 @@ pub(crate) async fn replace_raw(
     mailbox_id: Uuid,
     message_id: Uuid,
     version: i64,
-    parsed: &ParsedMessage,
-    hash: &Hash,
-    size: usize,
+    Upload { hash, size, parsed }: &Upload,
 ) -> sqlx::Result<()> {
     sqlx::query!(
         "UPDATE messages
@@ -486,7 +485,7 @@ pub(crate) async fn replace_raw(
         message_id,
         version,
         &hash[..],
-        i64::try_from(size).unwrap_or(i64::MAX),
+        i64::try_from(*size).unwrap_or(i64::MAX),
         date(parsed.date.as_deref()),
         json!(parsed.from),
         json!(parsed.to),

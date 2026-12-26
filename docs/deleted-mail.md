@@ -15,7 +15,8 @@ stack's bucket has no such settings: there, a deleted object goes at once.
 Each save of a draft is a message of its own, and leaves the one before it with no Message to
 name it. The clean-up job that removes those, and uploads that nothing named, is POST-77's,
 and isn't built yet, so for now they stay. `uploads` is what it will go by: a row for each
-raw message a Device uploaded, or was told the server has, and when. The object is needed
+raw message a Device uploaded, or was told the server has, or that a save has replaced, and when.
+It is written before the object is stored, so no object is there without one. The object is needed
 for 24 hours after that, and for as long as a Message in the Workspace, or a Delivery that is
 waiting, handing over or uncertain, names it. The job deletes the row before the object, so a
 Device that asks meanwhile is told to upload it again.

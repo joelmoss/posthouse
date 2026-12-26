@@ -182,6 +182,7 @@ pub struct Memory {
     read: AtomicU64,
     puts: AtomicU64,
     refusing_deletes: AtomicBool,
+    refusing_puts: AtomicBool,
 }
 
 impl Memory {
@@ -198,6 +199,11 @@ impl Memory {
     /// Makes every delete fail, as an outage would, or work again.
     pub fn refuse_deletes(&self, refuse: bool) {
         self.refusing_deletes.store(refuse, Ordering::Relaxed);
+    }
+
+    /// Makes every put fail, as an outage would, or work again.
+    pub fn refuse_puts(&self, refuse: bool) {
+        self.refusing_puts.store(refuse, Ordering::Relaxed);
     }
 
     /// How many objects have been stored, by [`Blobs::put`].
@@ -218,6 +224,9 @@ impl Blobs for Memory {
     }
 
     fn put<'a>(&'a self, name: &'a str, bytes: Bytes) -> BoxFuture<'a, Result<(), BlobError>> {
+        if self.refusing_puts.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(BlobError("puts are refused".into())) });
+        }
         self.puts.fetch_add(1, Ordering::Relaxed);
         self.objects.lock().unwrap().insert(name.to_owned(), bytes);
         Box::pin(async { Ok(()) })

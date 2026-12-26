@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use http_body_util::LengthLimitError;
 use posthouse_mime::ParsedMessage;
 use posthouse_protocol::MAX_RAW_BYTES;
+use sqlx::PgExecutor;
 use std::error::Error;
 use uuid::Uuid;
 
@@ -116,20 +117,32 @@ pub async fn upload(
         .key_for_delivery(&state.db, &actor, workspace_id)
         .await
         .map_err(Problem::internal)?;
+    // First, so that the clean-up job hears of the object even if this stops part-way.
+    note(&state.db, mailbox_id, &hash).await?;
     state
         .storage
         .store(&state.db, &key, raw)
         .await
         .map_err(Problem::internal)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Notes that the Mailbox needs the raw message for 24 hours more, after which the clean-up job may
+/// remove it if no Message has it.
+pub(crate) async fn note(
+    db: impl PgExecutor<'_>,
+    mailbox_id: Uuid,
+    hash: &Hash,
+) -> sqlx::Result<()> {
     sqlx::query!(
         "INSERT INTO uploads (mailbox_id, raw_hash) VALUES ($1, $2)
          ON CONFLICT (mailbox_id, raw_hash) DO UPDATE SET held_at = now()",
         mailbox_id,
         &hash[..]
     )
-    .execute(&state.db)
+    .execute(db)
     .await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    Ok(())
 }
 
 /// What a `Content-Range` says a body is: `len` bytes, of `of` in all.

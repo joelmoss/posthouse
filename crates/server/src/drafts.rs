@@ -10,7 +10,7 @@ use crate::ingest::{self, NewMessage};
 use crate::mailbox::HeldMailbox;
 use crate::problem::Problem;
 use crate::storage;
-use crate::uploads::Upload;
+use crate::uploads::{self, Upload};
 
 /// Saves `upload` as the draft `message_id`, written from the raw message `base_raw`, or from
 /// nothing. Returns where else it was kept, if it couldn't go there.
@@ -75,16 +75,11 @@ pub(crate) async fn save(
     let version = held.take_version().await?;
     match (there, because) {
         (Some(there), None) => {
-            ingest::replace_raw(
-                held,
-                mailbox_id,
-                message_id,
-                version,
-                &upload.parsed,
-                &upload.hash,
-                upload.size,
-            )
-            .await?;
+            ingest::replace_raw(held, mailbox_id, message_id, version, upload).await?;
+            // Its row may have gone long ago, and no Message names it now.
+            if let Ok(replaced) = there.raw_hash.as_slice().try_into() {
+                uploads::note(&mut **held, mailbox_id, replaced).await?;
+            }
             // What replies to it are threaded by, unless it is in a Thread with other mail.
             sqlx::query!(
                 "UPDATE threads t SET subject_key = $3
