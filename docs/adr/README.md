@@ -41,3 +41,4 @@ record instead.
 | [0034](0034-reports-come-by-a-path-of-their-own.md) | The outbound Postfix's reports come by a path of their own, tied to their Delivery by the envelope's ID |
 | [0035](0035-deleting-adds-trash-and-keeps-the-other-labels.md) | Deleting adds Trash and keeps the other Labels, and mail in Trash counts only towards the Trash View, superseding part of 0008 |
 | [0036](0036-junk-keeps-no-other-label-but-sent.md) | Marking mail as Junk takes off every other Label but Sent |
+| [0037](0037-a-message-with-no-label-goes-to-the-inbox.md) | A Message that a change would leave with no Label goes to the Inbox, and the server decides |

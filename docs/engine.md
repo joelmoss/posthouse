@@ -63,6 +63,8 @@ store.write(move |w| {
 | `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages, and which of the Thread's rows the View lists. A Message in Trash counts only towards Trash |
 | `outbox` | The Actions taken here, in order, until each one's result has synced, with that result |
 | `outbox_messages` | The Messages each Action in the outbox names |
+| `outbox_labels` | The Actions in the outbox that make, rename or delete a Label, and which |
+| `replaced_labels` | The IDs that Labels were known by here before the server's took their place |
 | `dropped_actions` | The Actions given up, with the Labels they named, and why, until the person has been told |
 
 Objects in a Mailbox are keyed by Mailbox and ID, as on the server
@@ -82,8 +84,9 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
   the marker's version is higher. A marker for something the store doesn't
   hold does nothing.
 - **Deleted Labels.** A removed Label also comes off every Message carrying
-  it, as on the server (sync spec, section 6). Its View empties at once,
-  before those Messages arrive with their new versions.
+  it, as on the server (sync spec, section 6), and a Message left with none goes
+  to the Inbox. Its View empties at once, before those Messages arrive with their
+  new versions.
 - **Unknown Mailboxes.** Writing to a Mailbox the store doesn't hold fails.
   The whole write rolls back.
 - **Threads.** A write notes each Thread whose Messages it changed. When a
@@ -203,8 +206,21 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   same Messages must also reverse their order. Archiving is the app's to ask for: it
   names the Messages in Inbox that aren't in Trash, by the Labels' roles. So is deleting,
   which adds Trash and takes nothing off, and moving out of Trash, which takes only that
-  off, and adds Inbox to a Message with no other Label. Marking a Message as Junk adds
-  Junk and takes off the rest but Sent, and marking it as not Junk swaps Junk for Inbox.
+  off. Marking a Message as Junk adds Junk and takes off the rest but Sent, and marking it
+  as not Junk swaps Junk for Inbox. A Message left with no Label gains Inbox, whatever the
+  app asked for, and what `change_labels` returns says so. The server does the same, by the
+  same function (`change_labels_of` in `crates/protocol`).
+- **Making, renaming and deleting Labels.** `create_label`, `rename_label` and `delete_label`
+  queue an Action each, or for a rename one for each Label nested under it too. They fail with
+  `LabelRefused`, and queue nothing, if a name is taken or won't do, or for a System label.
+  `label_refusal(mailbox, name, renaming)` says so beforehand, as a name is typed. The
+  `labels` table stays as the server's. `labels(mailbox)` lays these Actions over it, in
+  `crates/engine/src/store/labels.rs`, and deleting a Label is laid over every Message that
+  carries it.
+- **A name another Device took** comes back as `label-name-taken`, and
+  `label_name_was_taken` does what [the spec
+  says](specs/sync-protocol.md#labels-made-on-two-devices). An Action that names a Label waits
+  for the result of the one that makes it, so nothing is sent with an ID the server refused.
 - **Showing it.** `messages` is only ever the server's state. A write that
   changes the outbox works out the rows of the Threads under it again, and
   their places in the Views, with the outbox replayed over their Messages, so
@@ -233,16 +249,16 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   Actions that wait. A restore to before the migration that added Archive does this.
   `replaced_labels` keeps the old ID, so an undo or a redo from before that finds the
   new one.
-- **A Label that is gone** is passed over, as on the server. A change that adds only
-  such Labels does nothing at all. One already waiting when its Label goes stops
-  showing, so its mail is back where the server will leave it.
+- **A Label that is gone** is passed over, as on the server. A move already waiting
+  when its Label goes shows as the server will leave it: out of where it was, and in the
+  Inbox if it has nothing else.
 - **Given up.** An Action the server rejects, one that has waited over 90 days, and
   one for a Mailbox the User can't open any more move to `dropped_actions`, and
   their effect goes. The observer hears `actions_dropped`. The app says which and
   why, then calls `forget_dropped_actions`. A store that becomes another User's
   forgets them.
-- **An older engine** can't read a `change_labels`, so the store's version went up
-  with it. An older app then says to update, and nothing waiting is lost.
+- **An older engine** can't read an Action added since, so the store's version went up with
+  `change_labels`, and again with those that change a Label. An older app then says to update, and nothing waiting is lost.
 - **Deleting the store** loses what hasn't been sent. `unsent_actions()` says how
   many, so the app can warn before a sign-out. A `device-revoked` still deletes it
   ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)), and
@@ -1005,7 +1021,9 @@ reading:
   undo, and has VoiceOver say what it did. `move` archives a Thread, deletes it or
   one of its Messages, takes either out of Trash, or marks a Message as Junk or as not
   Junk. A command on a Thread is for one part of it, those in Trash, those in Junk or
-  the rest, and `part` says which for a View. `canMove` says whether it can,
+  the rest, and `part` says which for a View. A move also puts one of the person's Labels
+  on or takes it off, and `labelChoices` says which the part has. `makeLabel`,
+  `renameLabel` and `deleteLabel` are for a Label itself. `canMove` says whether it can,
   and `isLeaving` whether a Thread is out of a View or about to be: a list still shows
   one that is being moved until it reloads. Both replay the moves asked for, undos
   included, over what the store holds. A Message that became Read by itself

@@ -232,7 +232,9 @@ with Archive on the Messages that carry it, except any in Trash
 other Labels, and a Message in Trash shows in no other View
 ([ADR 0035](adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)). Marking a
 Message as Junk takes off every other Label but Sent
-([ADR 0036](adr/0036-junk-keeps-no-other-label-but-sent.md)).
+([ADR 0036](adr/0036-junk-keeps-no-other-label-but-sent.md)). A Message that would be left
+with no Label goes to the Inbox
+([ADR 0037](adr/0037-a-message-with-no-label-goes-to-the-inbox.md)).
 
 **Threads.** Within one Mailbox, Messages are grouped by their `References`
 and `In-Reply-To` headers. A reply whose subject, with "Re:" and "Fwd:"
@@ -632,8 +634,8 @@ supports macOS 26 and later.
 | Search | `NSSearchField` + engine | Local results as you type; server results fill in |
 
 - **Keyboard first.**
-  - `j`/`k` move, `e` archives, `#` deletes, `!` marks as Junk, `r` replies, `/` searches, `⌘K`
-    opens a command palette.
+  - `j`/`k` move, `e` archives, `#` deletes, `!` marks as Junk, `l` chooses a Label, `r`
+    replies, `/` searches, `⌘K` opens a command palette.
   - Keys travel the normal responder chain. Keys the email view doesn't use
     reach the list (shown in the spike).
 - **Windows.** One main window; drafts open in their own window or tab.
@@ -682,7 +684,7 @@ supports macOS 26 and later.
 - **In the Trash View** a Thread shows its Messages in Trash, and the line counts those
   that aren't. The menu's and toolbar's Delete become Move Out of Trash, and a Message's
   button too. That goes on to the next Thread as well. A Message with no Label but Trash
-  comes out to the Inbox. `#` does nothing there, and nothing there can be archived.
+  comes out to the Inbox ([ADR 0037](adr/0037-a-message-with-no-label-goes-to-the-inbox.md)). `#` does nothing there, and nothing there can be archived.
 - **A Thread deleted elsewhere** stays in the reader, marked as in Trash, as one that
   leaves its View does. A reply to it then joins what is on screen.
 - **Without a Trash** in the Mailbox, the commands are off.
@@ -722,6 +724,39 @@ supports macOS 26 and later.
 - **In Trash** nothing is marked. A Message in Junk and Trash both shows in Trash, and goes
   back to Junk when it comes out.
 - **Without a Junk** in the Mailbox, the commands are off.
+
+### Labels
+
+- **Making one:** the `+` at the foot of the sidebar, New Label in the Mailbox menu, or the menu
+  on any row of the sidebar. On a Label's row, New Label Under starts the name with that
+  Label's. The place it goes to is expanded, so it shows.
+- **Renaming and deleting:** the menu on the Label's row, or the Mailbox menu for the Label
+  whose View is on show. System labels have neither.
+- **A name** that won't do is refused as it is typed, with why, and the button is off until
+  it will: one taken, in any case, or too long. The rule is
+  [the spec's](specs/sync-protocol.md#6-messages-and-labels). One taken by another Device
+  while this one was offline is explained below the Thread list, and its mail
+  [gets the other's Label](specs/sync-protocol.md#labels-made-on-two-devices).
+- **Nesting:** a `/` in a name nests a Label under another in the sidebar, at any depth. A name
+  that others are nested under and no Label has is a grey row, which can't be picked.
+  Each row can be collapsed, and stays so through a sync or a rename, until the app quits.
+  Renaming a Label moves those nested under it along. Deleting one leaves them.
+- **Deleting asks first.** It says that the Label comes off every Message, that no mail is
+  deleted, and that a Message with no other goes to the Inbox. Return cancels. If its View is on
+  show, the Inbox takes its place, and the reader keeps its Thread.
+- **Putting one on a Thread:** `l`, in the Thread list and the reader, opens a list of the
+  person's Labels. Typing narrows it to those whose names hold each word, the arrows move,
+  Return puts the one highlighted on the Thread or takes it off, and Escape closes. A name
+  that no Label has can be made there and put on. The keyboard stays in the field, so VoiceOver is
+  told which is highlighted, and whether the Thread has it. The Message menu (`⌃⌘L`) and the
+  toolbar open it too, and the menu's Labels lists them all.
+- **Which Messages:** those that [the other commands](#junk) on the Thread are for. A Label
+  that only some of them have shows a dash, and choosing it puts it on the rest. Mail in Trash
+  or Junk takes none, so there the commands are off.
+- **Taking one off** in that Label's own View goes on to the next Thread, as archiving does.
+  A Message with no other goes to the Inbox.
+- **Undo** takes a Label off the Messages it was put on, or puts it back. Making, renaming and
+  deleting a Label aren't undone.
 
 ### Read and Starred
 
@@ -782,7 +817,7 @@ arrive in M2.
   for Reply.
 - **The sidebar** heads each Mailbox with its primary address ("Mailbox"
   without one), then lists its System labels in a fixed order (Inbox,
-  Archive, Sent, Drafts, Junk, Trash) and its Labels A–Z, with no counts.
+  Archive, Sent, Drafts, Junk, Trash) and its Labels A–Z, [nested](#labels), with no counts.
 - **Empty Views** say "Getting your mail…" until first sync is done, then
   "No Mail in Junk" and so on.
 - **Live changes** keep the selection on the same Thread and hold the

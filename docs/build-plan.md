@@ -828,6 +828,14 @@ Outlook blocks us, we want to know early.
      Label but Sent ([ADR 0036](adr/0036-junk-keeps-no-other-label-but-sent.md)).
      The server is deployed before the app that offers it, since the build before
      changes only the Labels.
+   - **Labels.** Making, renaming and deleting one are Actions, so they work offline
+     and in order. A name taken by another Device meanwhile is refused, and that
+     Device's Label is used in its place
+     ([the spec](specs/sync-protocol.md#labels-made-on-two-devices)). A Message left
+     with no Label goes to the Inbox
+     ([ADR 0037](adr/0037-a-message-with-no-label-goes-to-the-inbox.md)). The server is
+     deployed before the app that offers them: the build before refuses any batch with
+     such an Action in it, so nothing after it would be sent either.
    - **Deleting.** Deleting a Thread moves every Message in it to Trash, sent
      ones included. Deleting one Message is a separate command in the reader.
      Deleting adds Trash and leaves the Message's other Labels, so taking it

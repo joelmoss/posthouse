@@ -588,10 +588,21 @@ downloading a body. A draft is a Message carrying the Drafts label.
   becomes the system label: it keeps its ID and its Messages, and gains the
   `role`. So a Device must take a Label's `role` changing as it takes its name
   changing.
-- **Nesting** comes from `/` in the name: `Work/Clients` sits under `Work`.
-  There is no parent field. Folders from imported providers arrive this way.
+- **Nesting** comes from `/` in the name: `Work/Clients` sits under `Work`,
+  whether or not there is a Label called that. There is no parent field.
+  Folders from imported providers arrive this way.
+- **A name** is tidied before it is kept. Each part between slashes loses the
+  spaces around it, a run of spaces or control characters inside one becomes a
+  single space, and a part with nothing in it goes: `/Work//Clients /` is
+  `Work/Clients`. Letters are composed (NFC). What is left has 1 to 255
+  characters. No two Labels of a Mailbox, System labels included, have names that
+  differ only in case, as Postgres's `lower` compares them. `crates/protocol` has
+  the one copy of this rule, which the server applies and the app checks first.
 - **Deleting a Label** removes it from every Message that carries it, in the
-  same transaction, so each of those Messages gets the new version.
+  same transaction, so each of those Messages gets the new version. Those nested
+  under it stay.
+- **A Message always has a Label.** One that would be left with none goes to the
+  Inbox instead ([ADR 0037](../adr/0037-a-message-with-no-label-goes-to-the-inbox.md)).
 
 ### Flags
 
@@ -832,6 +843,10 @@ POST /v1/mailboxes/{mailbox_id}/actions
   - `duplicate`: the server had already seen this ID, and `original` is the
     result it gave then;
   - `rejected`, with a [problem](#10-errors-and-busy-servers) saying why.
+- **After its Label is made:** the engine sends an Action that names a Label it has
+  just made only once it has the result of the `create_label`, so never in the same
+  batch. A rejected one doesn't stop the Actions after it, and its result says what
+  they should name instead ([Labels made on two Devices](#labels-made-on-two-devices)).
 - **Batches** hold up to 100 Actions, in a request of up to 64 KiB. One Action
   names up to 1,000 Messages; one that names more is rejected with `too-large`.
   The engine splits what is larger.
@@ -873,6 +888,12 @@ POST /v1/mailboxes/{mailbox_id}/actions
 
 A Flag or Label in both `add` and `remove` ends up removed.
 
+A Message that a `change_labels` or a `delete_label` leaves with no Label gains Inbox.
+The server decides that when it applies the Action, by what the Message carries then. So
+it holds when two Devices each take one off, or one deletes a Label and the other takes
+the Message out of Trash. A Message left with only Trash stays there, and goes to the Inbox
+when it comes out. A Device shows the same as it replays its outbox.
+
 **Archiving** a Thread is a `change_labels` that removes Inbox and adds Archive,
 the System label with the `role` `archive`
 ([ADR 0025](../adr/0025-archive-is-a-system-label.md)). It names only the
@@ -896,8 +917,7 @@ Action of its own.
 
 **Deleting** is a `change_labels` that adds Trash and removes nothing, and taking mail
 out of Trash is one that removes only Trash
-([ADR 0035](../adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)). A Message
-with no other Label also gains Inbox as it comes out, or it would show nowhere. Deleting a
+([ADR 0035](../adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)). Deleting a
 Thread names each of its Messages that isn't in Trash already, sent ones included. A
 Message in Trash keeps its other Labels, and a Device shows it in no View but Trash.
 
@@ -906,7 +926,12 @@ Snooze and send-later arrive in M5.
 **Marking as Junk** is a `change_labels` that adds Junk and removes Inbox, Archive and
 every Label a person made that the Message carries
 ([ADR 0036](../adr/0036-junk-keeps-no-other-label-but-sent.md)). Marking as not Junk removes
-Junk and adds Inbox. The app does either to one Message at a time, and to none in Trash.
+Junk and adds Inbox. The app does either to one Message at a time, and to none in Trash. It
+puts no Label on a Message in Junk or Trash. If another Device does so before it hears, the
+Message has both.
+
+**Renaming a Label** changes only that one. The app sends a `rename_label` for each nested
+under it too, in an order in which none asks for a name that another still has.
 
 **Junk changes Threads.** A Message that gains Junk moves to a Thread of its own,
 which no later Message joins, and one that loses it is threaded as if it had just
@@ -927,14 +952,46 @@ Labels, and gets the new `thread_id` with the changes.
   is `applied` and changes nothing, so the app shows no error for mail
   someone else already deleted. Saving a draft is the one exception (see
   [Drafts](#drafts)). When only some of what an Action names is gone, the rest is
-  still changed, with one exception: a `change_labels` whose every Label to `add` is
-  gone removes none either. It would otherwise take mail out of Inbox and put it
-  nowhere.
+  still changed. So a `change_labels` whose Labels to `add` are all gone still takes off
+  those to `remove`, and a Message it leaves with none goes to the Inbox.
 - **New mail arrives with Inbox,** so its Thread shows in the inbox again,
   whatever happened to the Thread's earlier Messages. If they are archived, it
   shows in both Inbox and Archive. If they are in Trash, they stay there.
 - **Drafts:** if two Devices edit one draft, both copies are kept (see
   [Drafts](#drafts)).
+
+### Labels made on two Devices
+
+A `create_label` or `rename_label` whose name another Label has is rejected with
+`label-name-taken`. If a person made that Label, the problem gives its ID in `label_id`:
+
+```json
+{
+  "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d36",
+  "status": "rejected",
+  "problem": {
+    "type": "https://posthouse.email/problems/label-name-taken",
+    "title": "Another label has that name",
+    "status": 422,
+    "label_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d23"
+  }
+}
+```
+
+For a `rename_label`, the Label keeps its name, and the app says why. For a `create_label`,
+which another Device got ahead of, Actions that name the Label may still wait:
+
+- If one of them deletes it, all that was done to it is forgotten. The person wants
+  neither.
+- If one renames it, it is made under that name instead, by a new Action in the place of
+  the rejected one.
+- Otherwise the Device puts the Label in `label_id` in its place, in the outbox and in any
+  later undo. So mail that was given the one gets the other, and the app says so.
+- With no `label_id`, as for a System label, the Actions that name it are dropped too, and
+  the app says what each would have done.
+
+Dropping a `create_label` for any other reason, such as its age, drops those after it the same
+way.
 
 ### Drafts
 
@@ -1058,7 +1115,8 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 | 503 | `unavailable` | The server is busy or down for maintenance. Wait for `Retry-After`. |
 
 **Action rejections** carry a problem with one of these types:
-`label-name-taken`, `system-label`, `raw-not-uploaded`, `draft-changed`,
+`label-name-taken`, `label-name-invalid` (nothing is left of it once tidied, or it is
+too long), `system-label`, `raw-not-uploaded`, `draft-changed`,
 `already-sent`, `sending-not-allowed` (the Workspace can't send, for example
 during the receive-only trial) and `too-large`.
 
