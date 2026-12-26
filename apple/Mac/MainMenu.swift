@@ -112,7 +112,8 @@ enum MainMenu {
         return menu
     }
 
-    /// The window says which of each pair applies to the Thread it acts on, or the Message. `e`, `#`,
+    /// The window says which of each pair applies to the Thread it acts on, or the Message. `e`,
+    /// `#`,
     /// `u` and `s` do the same in the Thread list and the reader.
     private static func messageMenu() -> NSMenu {
         let menu = NSMenu(title: "Message")

@@ -61,7 +61,8 @@ public final class Reader {
     private var thread: [Message] = []
     /// The Mailbox's Trash, if it has one.
     private var trash: Uuid?
-    private var openedFromTrash = false
+    /// Whether it was opened from the Trash View. `inTrash` can change while the Thread is read.
+    public private(set) var openedFromTrash = false
     /// Waits for as long as a body must be on screen. Tests end it when they like.
     private let readingTime: @Sendable () async throws -> Void
     /// The unread Messages on screen, each waiting to become Read, or whose wait is over. One that
@@ -140,8 +141,8 @@ public final class Reader {
         onReload?()
     }
 
-    /// Shows the Messages on the other side of Trash among the rest, or hides them again. Where they
-    /// are doesn't change.
+    /// Shows the Messages on the other side of Trash among the rest, or hides them again. Where
+    /// they are doesn't change.
     public func toggleOthers() {
         guard otherCount > 0 else { return }
         showsOthers.toggle()
@@ -330,7 +331,7 @@ public final class Reader {
         let wasInTrash = inTrash
         (thread, trash) = read
         arrange()
-        if inTrash != wasInTrash, inTrash == openedFromTrash, otherCount > 0 {
+        if !before.isEmpty, inTrash != wasInTrash, inTrash == openedFromTrash, otherCount > 0 {
             // It had only mail from the other side to show. New mail joins that, rather than take
             // what is being read off the screen.
             showsOthers = true
@@ -342,8 +343,11 @@ public final class Reader {
             remoteAllowed.remove(gone)
             requests[gone] = nil
         }
-        for message in messages where !before.contains(message.id) {
-            openMessage(message.id)
+        // After a read that came back empty, as a busy store's can, none of it is new.
+        if !before.isEmpty {
+            for message in messages where !before.contains(message.id) {
+                openMessage(message.id)
+            }
         }
         openNewestIfNoneIs()
         onReload?()

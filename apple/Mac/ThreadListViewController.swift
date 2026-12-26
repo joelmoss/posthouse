@@ -259,9 +259,8 @@ struct ScrollAnchor {
     var offset: CGFloat
 }
 
-/// The table, with `j` and `k` moving down and up as the arrow keys do,
-/// Return or Space opening the selected Thread, `e` archiving it, `#` deleting
-/// it, and `u` and `s` marking it.
+/// The table, with `j` and `k` moving down and up as the arrow keys do, Return or Space opening the
+/// selected Thread, `e` archiving it, `#` deleting it, and `u` and `s` marking it.
 @MainActor
 final class ThreadTableView: NSTableView, ChangesMail {
     var onMark: (MarkedFlag) -> Void = { _ in }

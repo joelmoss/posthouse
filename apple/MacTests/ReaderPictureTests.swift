@@ -4,8 +4,8 @@ import PosthouseTestSupport
 import Testing
 
 /// The reader at its narrowest, with long names and a long subject. Above, a Thread with two of its
-/// four Messages in Trash, and below, the same with those on show. The bodies haven't downloaded, so
-/// no web view is drawn.
+/// four Messages in Trash, and below, the same with those on show. The bodies haven't downloaded,
+/// so no web view is drawn.
 @MainActor
 @Test(
     .disabled(
@@ -52,7 +52,7 @@ func aThreadPartlyInTrashLooksRight(appearance: NSAppearance.Name) async throws 
                 $0, primaryAddress: $1, now: now, calendar: calendar,
                 locale: Locale(identifier: "en_GB"))
         }
-        view.canMove = { _, _ in true }
+        view.movable = { [reader = view.reader] in Set(reader.messages.map(\.id)) }
         view.view.frame = NSRect(
             origin: NSPoint(x: 0, y: shown ? 0 : size.height), size: size)
         both.addSubview(view.view)
@@ -63,7 +63,8 @@ func aThreadPartlyInTrashLooksRight(appearance: NSAppearance.Name) async throws 
             reader.toggle(reader.messages[2].id)
         }
         try await until {
-            reader.messages.allSatisfy { !reader.isOpen($0.id) || reader.body(of: $0.id) != .loading }
+            let open = reader.messages.filter { reader.isOpen($0.id) }
+            return open.allSatisfy { reader.body(of: $0.id) != .loading }
         }
     }
 

@@ -403,6 +403,20 @@ private struct PartlyInTrash {
 }
 
 @MainActor
+@Test func aThreadWhoseFirstReadCameBackEmptyOpensAsItWouldHave() async throws {
+    let mail = try PartlyInTrash(4, trashed: [0, 1])
+    mail.engine.threadMessages[mail.thread] = []
+    mail.open(fromTrash: true)
+    #expect(mail.reader.messages.isEmpty)
+
+    mail.engine.threadMessages[mail.thread] = mail.messages
+    await mail.reloaded()
+
+    #expect(mail.shown == [0, 1] && mail.open == [1])
+    #expect(!mail.reader.showsOthers && mail.reader.othersText == "2 messages not in Trash")
+}
+
+@MainActor
 @Test func aMessageDeletedLeavesTheReaderAndComesBackAsItWas() async throws {
     let mail = try PartlyInTrash(3, trashed: [])
     mail.open()

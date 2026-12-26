@@ -154,7 +154,11 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         mailboxId == mailbox.id && firstSyncDone
     }
 
+    /// How many times the Labels were read.
+    public private(set) var labelReads = 0
+
     public override func labels(mailboxId: Uuid) throws -> [MailLabel] {
+        labelReads += 1
         if failNextLabels {
             failNextLabels = false
             throw EngineError.Bug(reason: "the store is busy")

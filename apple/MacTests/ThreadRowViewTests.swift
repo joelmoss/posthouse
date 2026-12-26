@@ -4,8 +4,9 @@ import SnapshotTesting
 import Testing
 
 // Snapshots of a Thread list row in each of its states, in light and dark
-// mode, and what other tests need to take theirs. A difference shows in the failure's image; after a change meant to
-// alter the look, record them afresh with bin/test-mac-vm --record.
+// mode, and what other tests need to take theirs. A difference shows in the
+// failure's image; after a change meant to alter the look, record them afresh
+// with bin/test-mac-vm --record.
 //
 // Text draws a little differently from one macOS to the next, so the
 // snapshots are compared only on the macOS they were recorded on: this Mac,
