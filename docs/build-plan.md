@@ -824,7 +824,10 @@ Outlook blocks us, we want to know early.
    - **Junk.** Marking a Message as Junk moves it alone into a Thread of its
      own, as if it had arrived as Junk. Taking it out of Junk threads it as if
      it had just arrived, by ingest's rules. Both happen on the server, so the
-     Device shows the new Thread once the change has synced.
+     Device shows the new Thread once the change has synced. It keeps no other
+     Label but Sent ([ADR 0036](adr/0036-junk-keeps-no-other-label-but-sent.md)).
+     The server is deployed before the app that offers it, since the build before
+     changes only the Labels.
    - **Deleting.** Deleting a Thread moves every Message in it to Trash, sent
      ones included. Deleting one Message is a separate command in the reader.
      Deleting adds Trash and leaves the Message's other Labels, so taking it

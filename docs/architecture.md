@@ -230,7 +230,9 @@ reply as Junk doesn't move the whole conversation
 with Archive on the Messages that carry it, except any in Trash
 ([ADR 0025](adr/0025-archive-is-a-system-label.md)). Deleting adds Trash and keeps the
 other Labels, and a Message in Trash shows in no other View
-([ADR 0035](adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)).
+([ADR 0035](adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)). Marking a
+Message as Junk takes off every other Label but Sent
+([ADR 0036](adr/0036-junk-keeps-no-other-label-but-sent.md)).
 
 **Threads.** Within one Mailbox, Messages are grouped by their `References`
 and `In-Reply-To` headers. A reply whose subject, with "Re:" and "Fwd:"
@@ -238,7 +240,10 @@ stripped, differs from the thread's starts a new Thread, so replying to an old
 message to raise something new doesn't bury it in an old conversation. The
 cost is that a reply whose subject was edited on purpose splits off. A
 message that arrives after its reply joins the reply's Thread, and when it
-links two Threads they merge.
+links two Threads they merge. A Message in Junk is alone in a Thread that nothing
+joins, whether it arrived there or was marked. Taken out, it is threaded as if it had
+just arrived. The server does the threading, so a Device offline shows the Message in
+its old Thread until it reconnects.
 
 ## Server
 
@@ -627,7 +632,7 @@ supports macOS 26 and later.
 | Search | `NSSearchField` + engine | Local results as you type; server results fill in |
 
 - **Keyboard first.**
-  - `j`/`k` move, `e` archives, `#` deletes, `r` replies, `/` searches, `⌘K`
+  - `j`/`k` move, `e` archives, `#` deletes, `!` marks as Junk, `r` replies, `/` searches, `⌘K`
     opens a command palette.
   - Keys travel the normal responder chain. Keys the email view doesn't use
     reach the list (shown in the spike).
@@ -683,6 +688,31 @@ supports macOS 26 and later.
 - **Without a Trash** in the Mailbox, the commands are off.
 - **Not `⌘⌫`,** Finder's key: a menu takes its keys before a text field does, even while
   the item is off, and there it deletes to the start of the line.
+
+### Junk
+
+- **One Message** is marked, never a whole Thread. In the reader it is the one that Delete
+  Message is for, and each open Message has a button. In the list it is the selected
+  Thread's only Message, not counting any in Trash. For a Thread of several the commands are
+  off there, since it doesn't say which is meant.
+- **Keys:** `!` marks as Junk, in the Thread list and the reader. The Message menu (`⇧⌘J`,
+  as Mail's Move to Junk) and the toolbar do the same. For a Message in Junk those two and
+  its button become Mark as Not Junk, and `!` does nothing.
+- **Marking as Junk** takes off every Label but Sent. When that leaves nothing more of the
+  Thread to mark, the next Thread, the reader and held keys work as for archiving, in every
+  View that the Message leaves. Otherwise the reader stays on the rest.
+- **Marking as not Junk** puts the Message in the Inbox, and goes on to the next Thread in
+  the Junk View.
+- **Its Thread** changes once the server has heard. Until then the Message is among the rest
+  of its old Thread, with a mark, and the Junk View lists that Thread. The selection then
+  goes with the Message to its new Thread, and so does the reader if it showed the same
+  Thread, or one with nothing left in it. The Message stays open, with its images, where it
+  was on screen, and those it joins are closed. A reader opened from another View stays on
+  the rest of the Thread.
+- **Undo** puts back the Labels the Message had, and the server threads it again.
+- **In Trash** nothing is marked. A Message in Junk and Trash both shows in Trash, and goes
+  back to Junk when it comes out.
+- **Without a Junk** in the Mailbox, the commands are off.
 
 ### Read and Starred
 
@@ -747,8 +777,8 @@ arrive in M2.
   "No Mail in Junk" and so on.
 - **Live changes** keep the selection on the same Thread and hold the
   scroll position. A Thread that leaves the View stays in the reader until
-  another is picked, unless it was [archived](#archiving), or
-  [deleted or moved out of Trash](#deleting) here.
+  another is picked, unless it was [archived](#archiving), [marked as Junk or as not
+  Junk](#junk), or [deleted or moved out of Trash](#deleting) here.
 - **Dark mode** applies everywhere but mail bodies, which keep a white page.
 - **Sync status** sits at the foot of the sidebar, never as an alert. A
   revoked Device returns to the sign-in screen with a line saying why.

@@ -350,8 +350,8 @@ only their codes, such as `550 5.1.1`. Postfix's own log is
 ## Telling the sender
 
 When a message can't be delivered, its sender finds a report in their Inbox, in
-the Thread of that message. If the message has been deleted, the report starts a
-Thread. It is an unread Message like any other. The code is in
+the Thread of that message. If the message has been deleted, or is in Junk, the report
+starts a Thread. It is an unread Message like any other. The code is in
 `crates/server/src/delivery_report.rs`. There are two kinds:
 
 - **Postfix's own.** Once Postfix has a message, it reports each recipient it

@@ -135,7 +135,8 @@ says nothing about where the Message shows.
 _Avoid_: Label (for these), status
 
 **Junk**:
-The system label for mail judged to be spam.
+The system label for mail judged to be spam, by us as it arrives or by a person
+later. A Message in Junk is alone in its Thread.
 _Avoid_: Spam folder
 
 **Delivery**:
@@ -148,7 +149,7 @@ _Avoid_: Send (that is the Action), dispatch
 A Message we put in the sender's Inbox when a Delivery fails, or when our own mail
 server gives up on some of the recipients of one it was handed, saying who didn't
 get the message. It is in the Thread of the message it is about, or starts one if
-that has been deleted. One that another server sends, or that someone forges, is
+that has been deleted or is in Junk. One that another server sends, or that someone forges, is
 ordinary mail.
 _Avoid_: Bounce (for ours), notification, failure notice
 

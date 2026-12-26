@@ -120,6 +120,10 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
 - `thread(mailbox, thread_id)` returns all the Thread's Messages, those in Trash
   included, oldest first.
 - Both show the outbox's Actions as if the server had applied them.
+- `listed_message(view, thread_id)` returns the Message that puts the Thread in the
+  View, and `thread_of(mailbox, message_id)` the Thread that a Message is in now. The
+  server moves a Message to another as it gains Junk or loses it, or when Threads merge,
+  so with these an app can follow it.
 
 Times sort as text. This works because the server sends every time in one
 form, in UTC to the second.
@@ -199,7 +203,8 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   same Messages must also reverse their order. Archiving is the app's to ask for: it
   names the Messages in Inbox that aren't in Trash, by the Labels' roles. So is deleting,
   which adds Trash and takes nothing off, and moving out of Trash, which takes only that
-  off, and adds Inbox to a Message with no other Label.
+  off, and adds Inbox to a Message with no other Label. Marking a Message as Junk adds
+  Junk and takes off the rest but Sent, and marking it as not Junk swaps Junk for Inbox.
 - **Showing it.** `messages` is only ever the server's state. A write that
   changes the outbox works out the rows of the Threads under it again, and
   their places in the Views, with the outbox replayed over their Messages, so
@@ -998,7 +1003,8 @@ reading:
 - **Actions.** `actions` is a `MailActions`, which every change goes through. It
   makes them one at a time, in order, offers each one the person asked for to
   undo, and has VoiceOver say what it did. `move` archives a Thread, deletes it or
-  one of its Messages, or takes either out of Trash. `canMove` says whether it can,
+  one of its Messages, takes either out of Trash, or marks a Message as Junk or as not
+  Junk. `canMove` says whether it can,
   and `isLeaving` whether a Thread is out of a View or about to be: a list still shows
   one that is being moved until it reloads. Both replay the moves asked for, undos
   included, over what the store holds. A Message that became Read by itself

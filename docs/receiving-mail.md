@@ -154,8 +154,9 @@ Mailbox:
   earliest, each at the new version, as the sync spec describes, and the
   emptied Threads go.
 - **Junk is never threaded with other mail.** A Message filed as Junk starts
-  a Thread of its own, which no later Message joins. What happens when a
-  Message is moved out of Junk waits for M2's Actions.
+  a Thread of its own, which no later Message joins. So does one that is marked
+  as Junk later. One taken out of Junk is threaded by these same rules, as if it
+  had just arrived (`thread_again` in `crates/server/src/ingest.rs`).
 
 Each Message's linked Message-IDs are kept in `message_references`, as their
 hashes, so a parent arriving late finds its replies.
