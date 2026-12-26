@@ -1,0 +1,463 @@
+//! Drafts as raw messages: what a person has typed, built into a message, and read back.
+//!
+//! A built message is one that no mail server on its way needs to change, since a change would break
+//! its signature: every line is ASCII, ends in CRLF, and is well within the 78 characters that mail
+//! asks for, but for an address that is longer. The same draft always gives the same bytes, so its
+//! content hash says whether it has been saved.
+
+use mail_parser::{DateTime, MessageParser, PartKind};
+use std::fmt::Write;
+
+/// How long a line of a header is before it goes on to the next.
+const HEADER_LINE: usize = 76;
+/// The longest line of an encoded body, without its line ending.
+const BODY_LINE: usize = 76;
+/// The most bytes an encoded word holds, so that one fits on the line of a header with its name.
+const ENCODED_WORD_BYTES: usize = 42;
+/// A longer word of a header is encoded, since one can't go on to the next line.
+const LONGEST_WORD: usize = 60;
+/// The longest address mail can go to.
+const LONGEST_ADDRESS: usize = 254;
+
+/// A plain-text message as it is being written.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    /// Who it is from, as `ann@example.org` or `Ann <ann@example.org>`; empty if nobody yet.
+    pub from: String,
+    /// Who it is to, as typed: people between commas, semicolons or line breaks. One that isn't
+    /// finished, such as `ann`, is kept as it is.
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    /// Its lines end in `\n`.
+    pub text: String,
+    /// Its `Date`, in seconds since 1970.
+    pub date: i64,
+    /// Its `Message-ID`, without angle brackets.
+    pub message_id: String,
+}
+
+/// Someone typed into a list of recipients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Recipient {
+    Person {
+        name: Option<String>,
+        address: String,
+    },
+    /// Not an address yet, or not one a message can hold.
+    Unfinished(String),
+}
+
+/// Every header [`build_draft`] writes. A message with any other holds something a [`Draft`] can't.
+const HEADERS: [&str; 10] = [
+    "Date",
+    "From",
+    "To",
+    "Cc",
+    "Bcc",
+    "Subject",
+    "Message-ID",
+    "MIME-Version",
+    "Content-Type",
+    "Content-Transfer-Encoding",
+];
+
+/// Builds the raw message, with its `Bcc`, which whoever sends it takes out first.
+pub fn build_draft(draft: &Draft) -> Vec<u8> {
+    let mut head = String::new();
+    header(
+        &mut head,
+        "Date",
+        &[DateTime::from_timestamp(draft.date).to_rfc822()],
+    );
+    for (name, list) in [
+        ("From", &draft.from),
+        ("To", &draft.to),
+        ("Cc", &draft.cc),
+        ("Bcc", &draft.bcc),
+    ] {
+        header(&mut head, name, &people_words(&recipients(list)));
+    }
+    header(&mut head, "Subject", &text_words(&one_line(&draft.subject)));
+    let id: String = draft
+        .message_id
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && !matches!(c, '<' | '>'))
+        .collect();
+    if !id.is_empty() {
+        header(&mut head, "Message-ID", &[format!("<{id}>")]);
+    }
+    let (encoding, body) = encode_text(&settled(&draft.text));
+    head.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n");
+    let _ = write!(head, "Content-Transfer-Encoding: {encoding}\r\n\r\n");
+    head.push_str(&body);
+    head.into_bytes()
+}
+
+/// Reads a draft's raw message back. `None` if it holds anything a [`Draft`] doesn't, such as HTML,
+/// an attachment or what it replies to: it would be lost if the draft were saved again.
+pub fn read_draft(raw: &[u8]) -> Option<Draft> {
+    let message = MessageParser::new().parse(raw)?;
+    let root = message.root();
+    let part = root.root_part();
+    let known = |name: &str| HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name));
+    let plain = matches!(part.kind(), PartKind::Text)
+        && super::content_type(&part) == "text/plain"
+        && root.headers().iter().all(|header| known(header.raw_name()));
+    if !plain {
+        return None;
+    }
+    let text = part.text().unwrap_or_default().replace("\r\n", "\n");
+    let list = |people: Vec<Recipient>| {
+        let people: Vec<String> = people.iter().map(shown).collect();
+        people.join(", ")
+    };
+    Some(Draft {
+        from: list(root.all_from().flat_map(read_people).collect()),
+        to: list(root.all_to().flat_map(read_people).collect()),
+        cc: list(root.all_cc().flat_map(read_people).collect()),
+        bcc: list(root.all_bcc().flat_map(read_people).collect()),
+        subject: root.subject().unwrap_or_default().to_owned(),
+        // The line ending that every body has at its end.
+        text: text.strip_suffix('\n').unwrap_or(&text).to_owned(),
+        date: root.date().map_or(0, |date| date.to_timestamp()),
+        message_id: root.message_id().unwrap_or_default().to_owned(),
+    })
+}
+
+fn read_people(list: mail_parser::AddressList<'_>) -> Vec<Recipient> {
+    list.mailboxes()
+        .filter_map(|mailbox| {
+            let name = mailbox
+                .name()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            match super::address(&mailbox) {
+                Some(address) => Some(Recipient::Person {
+                    name: name.map(str::to_owned),
+                    address: address.to_owned(),
+                }),
+                None => name.map(|name| Recipient::Unfinished(name.to_owned())),
+            }
+        })
+        .collect()
+}
+
+/// A recipient as a person would type it.
+fn shown(recipient: &Recipient) -> String {
+    match recipient {
+        Recipient::Unfinished(text) => text.clone(),
+        Recipient::Person {
+            name: None,
+            address,
+        } => address.clone(),
+        Recipient::Person {
+            name: Some(name),
+            address,
+        } if name.contains([',', ';', '<', '>', '"', '\\']) => {
+            format!("{} <{address}>", quoted(name))
+        }
+        Recipient::Person {
+            name: Some(name),
+            address,
+        } => format!("{name} <{address}>"),
+    }
+}
+
+/// The people in a list, in order.
+fn recipients(list: &str) -> Vec<Recipient> {
+    let (mut found, mut start) = (Vec::new(), 0);
+    let (mut in_quotes, mut in_brackets, mut escaped) = (false, false, false);
+    // A quote that is never closed is a character like any other, or it would swallow the rest.
+    let quotes = list.matches('"').count() - list.matches("\\\"").count();
+    for (at, c) in list.char_indices() {
+        let ends = match c {
+            _ if std::mem::take(&mut escaped) => false,
+            '\\' if in_quotes => {
+                escaped = true;
+                false
+            }
+            '"' if quotes.is_multiple_of(2) => {
+                in_quotes = !in_quotes;
+                false
+            }
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => true,
+            '<' if !in_quotes => {
+                in_brackets = list[at..].contains('>');
+                false
+            }
+            '>' if !in_quotes => {
+                in_brackets = false;
+                false
+            }
+            ',' | ';' => !in_quotes && !in_brackets,
+            _ => false,
+        };
+        if ends {
+            found.extend(recipient(&list[start..at]));
+            start = at + c.len_utf8();
+            if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                (in_quotes, in_brackets) = (false, false);
+            }
+        }
+    }
+    found.extend(recipient(&list[start..]));
+    found
+}
+
+fn recipient(text: &str) -> Option<Recipient> {
+    let text = one_line(text);
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (name, address) = match text.strip_suffix('>').and_then(|t| t.rsplit_once('<')) {
+        Some((name, address)) => (name.trim(), address.trim()),
+        None => ("", text),
+    };
+    if !is_address(address) {
+        return Some(Recipient::Unfinished(text.to_owned()));
+    }
+    let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(quoted) => unescaped(quoted),
+        None => name.to_owned(),
+    };
+    let name = name.trim();
+    Some(Recipient::Person {
+        name: (!name.is_empty()).then(|| name.to_owned()),
+        address: address.to_owned(),
+    })
+}
+
+fn unescaped(quoted: &str) -> String {
+    let mut out = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        });
+    }
+    out
+}
+
+fn quoted(name: &str) -> String {
+    let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{name}\"")
+}
+
+/// Whether a header can hold this as an address with no quoting, in ASCII.
+fn is_address(text: &str) -> bool {
+    let dotted = |text: &str, allowed: &dyn Fn(u8) -> bool| {
+        text.split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(allowed))
+    };
+    let atom = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b);
+    let host = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    text.len() <= LONGEST_ADDRESS
+        && text
+            .split_once('@')
+            .is_some_and(|(local, domain)| dotted(local, &atom) && dotted(domain, &host))
+}
+
+/// Text for one line of a header, with every control character and line break a space, so that
+/// nothing pasted can begin another header.
+fn one_line(text: &str) -> String {
+    text.replace("\r\n", " ").replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    )
+}
+
+/// The words of a list of people, each of which stays on one line.
+fn people_words(people: &[Recipient]) -> Vec<String> {
+    let mut words = Vec::new();
+    for (index, person) in people.iter().enumerate() {
+        match person {
+            Recipient::Person { name, address } => {
+                match name {
+                    Some(name) => {
+                        words.extend(name_words(name));
+                        words.push(format!("<{address}>"));
+                    }
+                    None => words.push(address.clone()),
+                };
+            }
+            // Encoded even when it is plain, so that nobody takes it for an address.
+            Recipient::Unfinished(text) => words.extend(encoded_words(text)),
+        }
+        if index + 1 < people.len()
+            && let Some(last) = words.last_mut()
+        {
+            last.push(',');
+        }
+    }
+    words
+}
+
+fn name_words(name: &str) -> Vec<String> {
+    let atoms = |c: char| c.is_ascii_alphanumeric() || " !#$%&'*+-/=?^_`{|}~".contains(c);
+    if !is_plain(name) || name.len() > LONGEST_WORD {
+        encoded_words(name)
+    } else if name.chars().all(atoms) {
+        name.split(' ').map(str::to_owned).collect()
+    } else {
+        vec![quoted(name)]
+    }
+}
+
+fn text_words(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        Vec::new()
+    } else if is_plain(text) {
+        text.split(' ').map(str::to_owned).collect()
+    } else {
+        encoded_words(text)
+    }
+}
+
+/// Whether a header can hold the text as it is, and give it back the same however it is folded.
+fn is_plain(text: &str) -> bool {
+    text.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+        && !text.contains("=?")
+        && text
+            .split(' ')
+            .all(|word| !word.is_empty() && word.len() <= LONGEST_WORD)
+}
+
+fn encoded_words(text: &str) -> Vec<String> {
+    let (mut words, mut start) = (Vec::new(), 0);
+    let mut push = |part: &str| words.push(format!("=?utf-8?B?{}?=", base64(part.as_bytes())));
+    for (at, c) in text.char_indices() {
+        if at + c.len_utf8() - start > ENCODED_WORD_BYTES {
+            push(&text[start..at]);
+            start = at;
+        }
+    }
+    push(&text[start..]);
+    words
+}
+
+/// Writes a header, going on to a new line between words. One with none is left out.
+fn header(out: &mut String, name: &str, words: &[String]) {
+    if words.is_empty() {
+        return;
+    }
+    out.push_str(name);
+    out.push(':');
+    let mut line = name.len() + 1;
+    for (index, word) in words.iter().enumerate() {
+        // The first word stays with the name: some servers refuse a header that starts empty.
+        if index > 0 && line + 1 + word.len() > HEADER_LINE {
+            out.push_str("\r\n");
+            line = 0;
+        }
+        out.push(' ');
+        out.push_str(word);
+        line += 1 + word.len();
+    }
+    out.push_str("\r\n");
+}
+
+/// The text with every line ending `\n`, one at its end, and no NUL, which mail can't hold.
+fn settled(text: &str) -> String {
+    let mut text = text
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
+        .replace('\0', "");
+    text.push('\n');
+    text
+}
+
+/// The body's transfer encoding, and the body in it. Text that mail can hold as it is stays
+/// readable; any other is in whichever encoding makes it shorter.
+fn encode_text(text: &str) -> (&'static str, String) {
+    let safe = text.lines().all(|line| {
+        line.len() <= BODY_LINE
+            && line
+                .bytes()
+                .all(|b| b == b' ' || b == b'\t' || b.is_ascii_graphic())
+            && !line.ends_with([' ', '\t'])
+            && !starts_badly(line)
+    });
+    if safe {
+        return ("7bit", text.replace('\n', "\r\n"));
+    }
+    let quoted = quoted_printable(text);
+    let crlf = text.replace('\n', "\r\n");
+    // With a line ending every 76 characters.
+    if quoted.len() <= crlf.len().div_ceil(3) * 4 * 78 / 76 {
+        return ("quoted-printable", quoted);
+    }
+    let encoded = base64(crlf.as_bytes());
+    let mut body = String::with_capacity(encoded.len() + encoded.len() / 38 + 2);
+    let mut rest = encoded.as_str();
+    while !rest.is_empty() {
+        let (line, after) = rest.split_at(rest.len().min(BODY_LINE));
+        body.push_str(line);
+        body.push_str("\r\n");
+        rest = after;
+    }
+    ("base64", body)
+}
+
+/// Whether some mail server may change a line for how it starts: one puts `>` before `From `, and
+/// another takes a dot off.
+fn starts_badly(line: &str) -> bool {
+    line.starts_with('.') || line.starts_with("From ")
+}
+
+fn quoted_printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 3 / 2);
+    for line in text.lines() {
+        let mut written = 0;
+        for (at, c) in line.char_indices() {
+            let rest = &line[at..];
+            let last = rest.len() == c.len_utf8();
+            let plain = |starting: bool| {
+                (c.is_ascii_graphic() && c != '=' && !(starting && starts_badly(rest)))
+                    || (matches!(c, ' ' | '\t') && !last)
+            };
+            let width = if plain(written == 0) {
+                1
+            } else {
+                c.len_utf8() * 3
+            };
+            // Room for the `=` that says the line goes on. A character's bytes stay together.
+            if written + width > BODY_LINE - 1 {
+                out.push_str("=\r\n");
+                written = 0;
+            }
+            if plain(written == 0) {
+                out.push(c);
+                written += 1;
+            } else {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    let _ = write!(out, "={byte:02X}");
+                    written += 3;
+                }
+            }
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let byte = |at: usize| u32::from(chunk.get(at).copied().unwrap_or(0));
+        let group = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for digit in 0..4 {
+            if digit <= chunk.len() {
+                out.push(DIGITS[(group >> (18 - 6 * digit) & 63) as usize].into());
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}

@@ -3,9 +3,12 @@
 //! Plain library, no I/O, shared by the engine and the server. The rules it
 //! follows are in docs/receiving-mail.md.
 
+mod draft;
+
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
+pub use draft::{Draft, build_draft, read_draft};
 use mail_parser::{DateTime, Encoding, Header, MessageParser, MessagePart, MessageRef, PartKind};
 pub use posthouse_protocol::{Attachment, Person};
 use serde::{Deserialize, Serialize};
