@@ -324,12 +324,14 @@ impl ReqwestTransport {
     }
 }
 
-/// How much of a body is handed over at a time.
-const CHUNK: usize = 16 * 1024;
+/// How much of a body is handed over at a time. hyper takes about 16 of these at once, so a link
+/// that carries that many in a stall's time, about 1 KB a second, still counts as moving.
+const CHUNK: usize = 4 * 1024;
 
-/// How long the answer may take once the last of a body is handed over. The network still holds
-/// some of it then, which nothing here can see move.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// The most of a body that the network may still hold once the last of it is handed over, and the
+/// slowest that may leave, in bytes a second. Nothing here can see it move.
+const BUFFERED: usize = 4 * 1024 * 1024;
+const SLOWEST: usize = 16 * 1024;
 
 /// Longer than any upload, in place of the client's limit on a whole request.
 const NO_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -344,6 +346,8 @@ impl ReqwestTransport {
         let raw = request.body.take().unwrap_or_default();
         let length = raw.len().to_string();
         request.headers.push(("content-length".into(), length));
+        let still_held = raw.len().min(BUFFERED) / SLOWEST;
+        let last = stall + Duration::from_secs(still_held as u64);
         request.timeout = Some(NO_TIMEOUT);
         // Closed with the last chunk.
         let (moved, mut moving) = tokio::sync::watch::channel(());
@@ -360,16 +364,19 @@ impl ReqwestTransport {
         Box::pin(async move {
             tokio::pin!(sending);
             let mut limit = stall;
+            let mut is_sent = false;
             loop {
                 tokio::select! {
                     response = &mut sending => {
                         let response =
                             response.map_err(|e| TransportError(e.without_url().to_string()))?;
-                        return answer(response).await;
+                        return tokio::time::timeout(stall, answer(response))
+                            .await
+                            .map_err(|_| TransportError("the answer stopped moving".into()))?;
                     }
-                    moved = moving.changed(), if limit == stall => {
+                    moved = moving.changed(), if !is_sent => {
                         if moved.is_err() {
-                            limit = ANSWER_TIMEOUT;
+                            (limit, is_sent) = (last, true);
                         }
                     }
                     () = tokio::time::sleep(limit) => {
@@ -661,6 +668,38 @@ mod tests {
             .await;
         server.abort();
         sent.map(|response| response.status)
+    }
+
+    /// The whole of a small body is handed over at once, to a server that never says a word, or that
+    /// stops part-way through its answer.
+    #[tokio::test]
+    async fn a_small_upload_is_given_up_as_soon_as_a_large_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for begins in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 4096]).await;
+                if begins {
+                    let head = b"HTTP/1.1 422 No\r\ncontent-length: 10\r\n\r\n{";
+                    stream.write_all(head).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let sending = ReqwestTransport::new(&url).unwrap().send(Request {
+                method: Method::Put,
+                path: "/v1/raw".into(),
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: Some(b"small".to_vec()),
+                timeout: None,
+                stall: Some(Duration::from_millis(300)),
+            });
+            let sent = tokio::time::timeout(Duration::from_secs(5), sending).await;
+            assert!(sent.expect("it waits for good").is_err());
+            server.abort();
+        }
     }
 
     #[tokio::test]

@@ -790,6 +790,13 @@ impl From<engine_store::OpenDraft> for OpenDraft {
     }
 }
 
+/// A draft that shows in no Mailbox, for its window to be opened again.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct StrandedDraft {
+    pub mailbox_id: Uuid,
+    pub draft: OpenDraft,
+}
+
 /// How far a draft has got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DraftState {
@@ -811,6 +818,8 @@ pub enum DraftPlace {
     /// Here alone, until it is saved: it was never saved, it is too large, the server rejected the
     /// save, or its Mailbox has gone.
     Here,
+    /// Here alone too, but the server had it once, and another Device has replaced or deleted it.
+    Replaced,
 }
 
 impl From<engine_store::DraftState> for DraftState {
@@ -821,6 +830,7 @@ impl From<engine_store::DraftState> for DraftState {
                 engine_store::DraftPlace::Server => DraftPlace::Server,
                 engine_store::DraftPlace::Waiting => DraftPlace::Waiting,
                 engine_store::DraftPlace::Here => DraftPlace::Here,
+                engine_store::DraftPlace::Replaced => DraftPlace::Replaced,
             },
             is_listed: state.is_listed,
             in_trash: state.in_trash,

@@ -680,8 +680,9 @@ an Action that names one is rejected as if nobody had it.
 A finished upload that no Action has named yet is kept for at least 24 hours
 after its last byte arrived or a `HEAD` last answered `200` for it. If it has
 gone by the time an Action names it, that Action is rejected with
-`raw-not-uploaded`. The raw message that a draft's save replaces is kept for 24 hours from then too. The engine then uploads it again and queues the same Action
+`raw-not-uploaded`. The engine then uploads it again and queues the same Action
 under a new ID, because the server remembers the rejection under the old one.
+The raw message that a draft's save replaces is kept for 24 hours from then too.
 
 Removing uploads and the raw messages that nothing names any more is a clean-up job's
 work (POST-77), which isn't built yet. Until it is, they stay.
@@ -1121,10 +1122,11 @@ new raw message first, then names it:
 
 - **After a restore that lost a draft,** the Device saves it again, with the same ID and
   `base_raw` `null`, if it was written or opened there and isn't in Trash. A Resync into another
-  History finds that out. If the draft is there with an older text, or another Device had saved it
-  since this one did, `base_raw` is the `raw` this Device has, so the server keeps it as a new
-  draft and the ID stays with the newer text. It may bring back one that another Device had deleted for good, which is
-  better than losing one that nobody had.
+  History finds that out. If the draft is there with an older text, `base_raw` is the `raw` this
+  Device has, so the server keeps both. If another Device had saved the draft over this one's text
+  before the restore, that Device brings back what it typed, and this one does nothing. It may bring
+  back a draft that another Device had deleted for good, which is better than losing one that nobody
+  had.
 
 What the raw message of a draft holds, and what makes the same draft give the same one, is in
 [the engine's page](../engine.md#drafts).

@@ -1,7 +1,7 @@
 //! Which raw messages the device holds, by content hash, and which it
 //! wants (docs/engine.md, "Bodies").
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use super::drafts::waiting_for;
@@ -17,6 +17,31 @@ pub struct BodySource {
     pub size: i64,
 }
 
+/// [`Store::body_source`], in a transaction.
+pub(super) fn body_source(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+) -> Result<Option<BodySource>> {
+    if let Some(draft) = waiting_for(conn, mailbox_id, message_id)? {
+        return Ok(Some(BodySource {
+            mailbox_id,
+            hash: draft.raw,
+            size: draft.size,
+        }));
+    }
+    Ok(conn
+        .prepare_cached("SELECT raw, size FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
+        .query_row(params![mailbox_id, message_id], |row| {
+            Ok(BodySource {
+                mailbox_id,
+                hash: row.get(0)?,
+                size: row.get(1)?,
+            })
+        })
+        .optional()?)
+}
+
 impl Store {
     /// Where the Message's raw message comes from, or `None` if the Mailbox has no Message with this
     /// ID. A Device chooses the ID of a draft, so another Mailbox may have one too. For a draft with
@@ -24,26 +49,7 @@ impl Store {
     pub fn body_source(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<BodySource>> {
         self.readers.read(|conn| {
             let conn = conn.unchecked_transaction()?;
-            if let Some(draft) = waiting_for(&conn, mailbox_id, message_id)? {
-                return Ok(Some(BodySource {
-                    mailbox_id,
-                    hash: draft.raw,
-                    size: draft.size,
-                }));
-            }
-            let source = conn
-                .prepare_cached(
-                    "SELECT mailbox_id, raw, size FROM messages WHERE mailbox_id = ?1 AND id = ?2",
-                )?
-                .query_row(params![mailbox_id, message_id], |row| {
-                    Ok(BodySource {
-                        mailbox_id: row.get(0)?,
-                        hash: row.get(1)?,
-                        size: row.get(2)?,
-                    })
-                })
-                .optional()?;
-            Ok(source)
+            body_source(&conn, mailbox_id, message_id)
         })
     }
 

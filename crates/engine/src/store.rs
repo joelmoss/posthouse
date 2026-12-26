@@ -44,7 +44,6 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0008_trash.sql"),
     include_str!("store/migrations/0009_outbox_labels.sql"),
     include_str!("store/migrations/0010_drafts.sql"),
-    include_str!("store/migrations/0011_outdated_drafts.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -80,6 +79,9 @@ pub enum Error {
     DraftTooLarge,
     #[error("the draft has gone")]
     DraftGone,
+    /// The draft says something else than the raw message it was to be opened from.
+    #[error("the draft has changed")]
+    DraftChanged,
     #[error("the store's writer has stopped")]
     WriterStopped,
     /// `Store::write` was called from inside a write, where it would wait

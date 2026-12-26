@@ -851,20 +851,15 @@ impl Store {
     }
 
     /// How many changes the server hasn't answered, in every Mailbox: what deleting the store would
-    /// lose. They are the outbox's Actions, and each draft with something typed since its last save,
-    /// unless one still waits, which would count it twice.
+    /// lose. They are the outbox's Actions, and each draft with text the server may not have, unless
+    /// a save of it still waits, which would count it twice.
     pub fn unsent_actions(&self) -> Result<u32> {
         self.readers.read(|conn| {
-            let count = conn
-                .prepare_cached(
-                    "SELECT (SELECT count(*) FROM outbox WHERE result_version IS NULL)
-                          + (SELECT count(*) FROM drafts d WHERE edited AND NOT EXISTS (
-                               SELECT 1 FROM outbox_drafts s JOIN outbox o ON o.position = s.position
-                               WHERE s.mailbox_id = d.mailbox_id AND s.message_id = d.message_id
-                                 AND o.result_version IS NULL))",
-                )?
+            let conn = conn.unchecked_transaction()?;
+            let actions: u32 = conn
+                .prepare_cached("SELECT count(*) FROM outbox WHERE result_version IS NULL")?
                 .query_row([], |row| row.get(0))?;
-            Ok(count)
+            Ok(actions + Store::unsaved_drafts(&conn)?)
         })
     }
 

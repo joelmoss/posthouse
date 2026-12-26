@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use posthouse_protocol::{ACTION_DAYS, ActionOutcome, Change, Changes};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::client::{Failure, Session};
@@ -19,6 +20,8 @@ pub(crate) struct Context {
     pub(crate) observer: Arc<dyn Observer>,
     /// Set by `stop()`, checked between pages, and what cuts an upload off.
     pub(crate) stop: Arc<Stop>,
+    /// Told as the server's answers to Actions are kept.
+    pub(crate) answered: Arc<Notify>,
     /// The wall clock, which the age of an outbox is read against.
     pub(crate) clock: Clock,
 }
@@ -95,12 +98,16 @@ const LONGEST_WAIT: Duration = Duration::from_secs(ACTION_DAYS as u64 * 24 * 60 
 /// server's history is brought up to date first.
 pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let mut pulled = false;
+    // An upload may stall or be refused each time, though the rest works.
+    let mut upload_failed = None;
     loop {
         // An older engine's store may not name one yet. Its Actions wait until `/v1/me` does.
         let history = last_history(cx).await?;
         let synced = read(&cx.store, move |s| s.synced_history(mailbox_id)).await?;
         let sent = match history {
-            Some(history) if synced == Some(history) => send(cx, mailbox_id, history).await,
+            Some(history) if synced == Some(history) => {
+                send(cx, mailbox_id, history, &mut upload_failed).await
+            }
             // The store's copy isn't of this history yet, so an Action may name a System label by
             // an ID the server has replaced. The pull puts that right before any goes.
             Some(_) if !pulled => {
@@ -124,11 +131,7 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
                 continue;
             }
             // The server can't take this batch. That mustn't stop mail arriving.
-            Err(
-                failure @ (Failure::Bug(_)
-                | Failure::HashMismatch
-                | Failure::Busy { status: 500, .. }),
-            ) => {
+            Err(failure @ (Failure::Bug(_) | Failure::Busy { status: 500, .. })) => {
                 pull(cx, mailbox_id).await?;
                 return Err(failure);
             }
@@ -137,6 +140,9 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
         if sent || !pulled {
             pull(cx, mailbox_id).await?;
             pulled = true;
+        }
+        if let Some(failure) = upload_failed {
+            return Err(failure);
         }
         // Again, since a Resync into another history forgot the results from before it, and those
         // Actions wait to be sent.
@@ -155,7 +161,15 @@ async fn last_history(cx: &Context) -> Result<Option<Uuid>, Failure> {
 /// Sends what the Mailbox's outbox holds, a batch at a time, each once the
 /// one before has its results. The server takes them only while it is in
 /// `history`. Returns whether anything was sent.
-async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Failure> {
+///
+/// If an upload fails for a reason of its own, that is `upload_failed`, and what was queued before it
+/// has gone.
+async fn send(
+    cx: &Context,
+    mailbox_id: Uuid,
+    history: Uuid,
+    upload_failed: &mut Option<Failure>,
+) -> Result<bool, Failure> {
     let too_old = unix_seconds((cx.clock)() - LONGEST_WAIT);
     let oldest = read(&cx.store, move |s| s.oldest_unsent(mailbox_id)).await?;
     if oldest.is_some_and(|queued| queued < too_old) {
@@ -181,8 +195,19 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
         if let Change::SaveDraft { raw, .. } = &batch[0].change
             && !uploaded.contains(raw)
         {
-            upload(cx, mailbox_id, raw.clone()).await?;
-            uploaded.insert(raw.clone());
+            match upload(cx, mailbox_id, raw.clone()).await {
+                Ok(()) => uploaded.insert(raw.clone()),
+                Err(
+                    failure @ (Failure::Offline(_)
+                    | Failure::Busy { .. }
+                    | Failure::HashMismatch
+                    | Failure::Bug(_)),
+                ) => {
+                    *upload_failed = Some(failure);
+                    return Ok(sent);
+                }
+                Err(failure) => return Err(failure),
+            };
         }
         // Read again as it is marked, since a later save may have taken the place of one while that
         // was uploaded.
@@ -219,6 +244,7 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
         let rejected = cx
             .write(move |w| w.record_results(mailbox_id, history, &results))
             .await?;
+        cx.answered.notify_waiters();
         if rejected {
             tracing::warn!(%mailbox_id, "the server rejected an Action");
             cx.observer.actions_dropped();
@@ -310,12 +336,9 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
         cursor = page.next_cursor;
         let now = unix_seconds((cx.clock)());
         cx.write(move |w| {
-            w.keep_overtaken_drafts(mailbox_id, history, &page.messages, now)?;
-            for message in &page.messages {
-                w.replace_message(mailbox_id, message)?;
-            }
+            w.take_page(mailbox_id, history, &page.messages, true, now)?;
             if let Some((labels, messages)) = keep {
-                w.keep_lost_drafts(mailbox_id, history, &messages, now)?;
+                w.keep_unlisted_drafts(mailbox_id, history, &messages, now)?;
                 w.remove_absent(mailbox_id, &labels, &messages)?;
                 w.set_synced_version(mailbox_id, version)?;
                 w.set_synced_history(mailbox_id, history)?;
@@ -345,20 +368,18 @@ async fn changes(cx: &Context, mailbox_id: Uuid, since: i64, history: Uuid) -> R
             .await?;
         let version = page.version;
         cursor = page.next_cursor.clone();
+        let now = unix_seconds((cx.clock)());
         cx.write(move |w| {
             for label in &page.labels {
                 w.apply_label(mailbox_id, label)?;
             }
-            for message in &page.messages {
-                w.apply_message(mailbox_id, message)?;
-            }
+            w.take_page(mailbox_id, history, &page.messages, false, now)?;
             for deleted in &page.deleted {
                 w.apply_deleted(mailbox_id, deleted)?;
             }
             if let Some(version) = page.version {
                 w.set_synced_version(mailbox_id, version)?;
                 w.settle_outbox(mailbox_id)?;
-                w.note_outdated_drafts(mailbox_id)?;
             }
             Ok(())
         })

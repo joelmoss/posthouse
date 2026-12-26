@@ -395,6 +395,17 @@ impl Engine {
         Ok(self.store()?.draft_of(mailbox_id, message_id)?)
     }
 
+    /// The drafts with text to be saved that show nowhere, as one too large for the server does, or
+    /// one whose Mailbox has gone. Nobody can find them, so the app opens their windows.
+    pub fn stranded_drafts(&self) -> Result<Vec<StrandedDraft>, EngineError> {
+        let stranded = self.store()?.stranded_drafts()?.into_iter();
+        let named = stranded.map(|(mailbox_id, draft)| StrandedDraft {
+            mailbox_id,
+            draft: draft.into(),
+        });
+        Ok(named.collect())
+    }
+
     /// How far the draft has got, or `None` if nothing of it has been kept.
     pub fn draft_state(
         &self,

@@ -299,6 +299,29 @@ impl<'a> Writes<'a> {
         self.put_message(mailbox_id, message, true)
     }
 
+    /// Keeps a page of Messages from the server in this History, at `now`, and whatever text a draft
+    /// here has that they show the server to have lost. With `replace`, whatever version the store
+    /// holds, as [`Writes::replace_message`] does.
+    pub(crate) fn take_page(
+        &self,
+        mailbox_id: Uuid,
+        history: Uuid,
+        messages: &[Message],
+        replace: bool,
+        now: i64,
+    ) -> Result<()> {
+        let mut note = self
+            .tx
+            .prepare_cached("UPDATE messages SET history = ?3 WHERE mailbox_id = ?1 AND id = ?2")?;
+        for message in messages {
+            let raw = Some(message.raw.as_str());
+            self.keep_lost_draft(mailbox_id, message.id, history, raw, now)?;
+            self.put_message(mailbox_id, message, replace)?;
+            note.execute(params![mailbox_id, message.id, history])?;
+        }
+        Ok(())
+    }
+
     fn put_message(&self, mailbox_id: Uuid, message: &Message, replace: bool) -> Result<()> {
         self.require_mailbox(mailbox_id)?;
         let held: Option<(i64, Uuid)> = self

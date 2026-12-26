@@ -101,6 +101,7 @@ impl Seen {
 /// A log shared by the server and the test's callbacks, to check order.
 pub type Events = Arc<Mutex<Vec<String>>>;
 
+#[derive(Clone)]
 pub struct FakeMailbox {
     pub summary: MailboxSummary,
     pub labels: Vec<Label>,
@@ -181,6 +182,8 @@ struct State {
     cuts: Vec<Cut>,
     /// Every request goes unanswered.
     offline: bool,
+    /// How many requests are answered before it goes offline, if a test asked.
+    answers_left: Option<usize>,
     lose_results: bool,
     reject: Option<&'static str>,
     /// How many Actions of the next batch are applied before the server fails.
@@ -238,6 +241,7 @@ impl FakeServer {
                 raws: BTreeMap::new(),
                 cuts: Vec::new(),
                 offline: false,
+                answers_left: None,
                 lose_results: false,
                 reject: None,
                 fail_after: None,
@@ -476,7 +480,9 @@ impl FakeServer {
 
     /// Every request from now on goes unanswered, or answered again.
     pub fn set_offline(&self, offline: bool) {
-        self.state().offline = offline;
+        let mut state = self.state();
+        state.offline = offline;
+        state.answers_left = None;
     }
 
     /// Cuts the next matching download off after `after` bytes of its body.
@@ -548,6 +554,11 @@ impl FakeServer {
         let state = self.state();
         let mut messages = state.mailboxes[&mailbox].messages.iter();
         messages.find(|m| m.id == id).unwrap().labels.clone()
+    }
+
+    /// Answers this many requests more, then none until `set_offline(false)`.
+    pub fn cut_off_after(&self, requests: usize) {
+        self.state().answers_left = Some(requests);
     }
 
     /// The next Actions sent are applied, but their answer is lost.
@@ -745,6 +756,15 @@ pub fn to(suffix: &'static str) -> impl Fn(&Request) -> bool + Send + 'static {
     move |request: &Request| request.path.ends_with(suffix)
 }
 
+/// Matches the `n`th request, from 1, whose path ends so, as when the `n`th page is asked for.
+pub fn nth_to(n: usize, suffix: &'static str) -> impl Fn(&Request) -> bool + Send + 'static {
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    move |request| {
+        request.path.ends_with(suffix)
+            && asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == n
+    }
+}
+
 /// An answer with a problem document.
 pub fn problem(status: u16, name: &str, retry_after: Option<u64>) -> Response {
     let body = Problem {
@@ -876,6 +896,11 @@ impl Transport for FakeServer {
             // Let other requests in before answering, as a network would.
             tokio::task::yield_now().await;
             let mut state = server.state();
+            match &mut state.answers_left {
+                Some(0) => state.offline = true,
+                Some(left) => *left -= 1,
+                None => {}
+            }
             if state.offline {
                 return Err(TransportError("offline".into()));
             }
@@ -1113,12 +1138,18 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                 }),
                 "messages" => {
                     let mut messages = mailbox.messages.clone();
-                    messages.sort_by(|a, b| b.received_at.cmp(&a.received_at));
-                    let offset: usize = query("cursor").map_or(0, |c| c.parse().unwrap());
-                    let end = (offset + page_size).min(messages.len());
+                    // The cursor names the last one listed, as the server's does.
+                    let place = |m: &Message| format!("{} {}", m.received_at, m.id);
+                    messages.sort_by_key(|m| std::cmp::Reverse(place(m)));
+                    if let Some(last) = query("cursor") {
+                        messages.retain(|m| place(m) < last);
+                    }
+                    let more = messages.len() > page_size;
+                    messages.truncate(page_size);
+                    let next_cursor = messages.last().filter(|_| more).map(place);
                     json(&Messages {
-                        messages: messages[offset..end].to_vec(),
-                        next_cursor: (end < messages.len()).then(|| end.to_string()),
+                        messages,
+                        next_cursor,
                     })
                 }
                 "changes" if query("history") != Some(state.history.to_string()) => {
@@ -1454,13 +1485,14 @@ fn changes(
     if since < mailbox.oldest || since > mailbox.summary.version {
         return problem(410, "changes-expired", None);
     }
-    // The cursor is `offset:V`; the first page fixes V.
-    let (offset, upto) = match cursor {
+    // The cursor is `V:last`, where `last` is what the page before ended with; the first page fixes
+    // V. Labels come first.
+    let (upto, last) = match &cursor {
         Some(c) => {
-            let (o, v) = c.split_once(':').unwrap();
-            (o.parse::<usize>().unwrap(), v.parse::<i64>().unwrap())
+            let (v, last) = c.split_once(':').unwrap();
+            (v.parse::<i64>().unwrap(), last)
         }
-        None => (0, mailbox.summary.version),
+        None => (mailbox.summary.version, ""),
     };
     let mut labels: Vec<&Label> = mailbox
         .labels
@@ -1482,13 +1514,23 @@ fn changes(
         )
         .collect();
     rest.sort_by_key(|(v, id, _)| (*v, *id));
-    let items: Vec<Item> = labels
+    let mut items: Vec<(String, Item)> = labels
         .into_iter()
-        .map(|l| Item::Label(l.clone()))
-        .chain(rest.into_iter().map(|(_, _, item)| item))
+        .map(|l| {
+            (
+                format!("0 {:012} {}", l.version, l.id),
+                Item::Label(l.clone()),
+            )
+        })
+        .chain(
+            rest.into_iter()
+                .map(|(v, id, item)| (format!("1 {v:012} {id}"), item)),
+        )
+        .filter(|(place, _)| place.as_str() > last)
         .collect();
-    let total = items.len();
-    let end = (offset + page_size).min(total);
+    let more = items.len() > page_size;
+    items.truncate(page_size);
+    let last = items.last().map(|(place, _)| place.clone());
     let mut page = Changes {
         labels: vec![],
         messages: vec![],
@@ -1496,17 +1538,16 @@ fn changes(
         next_cursor: None,
         version: None,
     };
-    for item in items.into_iter().take(end).skip(offset) {
+    for (_, item) in items {
         match item {
             Item::Label(l) => page.labels.push(l),
             Item::Message(m) => page.messages.push(*m),
             Item::Deleted(d) => page.deleted.push(d),
         }
     }
-    if end < total {
-        page.next_cursor = Some(format!("{end}:{upto}"));
-    } else {
-        page.version = Some(upto);
+    match last.filter(|_| more) {
+        Some(last) => page.next_cursor = Some(format!("{upto}:{last}")),
+        None => page.version = Some(upto),
     }
     json(&page)
 }

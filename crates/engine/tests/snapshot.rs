@@ -14,7 +14,7 @@ use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{Flag, LabelRole, Platform, TokenPair};
-use support::{FakeServer, problem, to};
+use support::{FakeServer, nth_to, problem, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -310,8 +310,9 @@ async fn an_interrupted_first_sync_drops_a_message_deleted_before_it_restarts() 
         newest = Some(server.deliver(mailbox, &subject, "ann@example.org", &[inbox]));
     }
     server.page_size(2);
+    // The third page.
     server.fail_next(
-        |r| r.path.ends_with("/messages") && r.query.iter().any(|(_, v)| v == "4"),
+        nth_to(3, "/messages"),
         Ok(problem(503, "unavailable", Some(30))),
     );
     let h = Harness::new(server);

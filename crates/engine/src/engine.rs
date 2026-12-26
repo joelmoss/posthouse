@@ -338,7 +338,7 @@ impl Engine {
             wake: Notify::new(),
             wakes: AtomicU64::new(0),
             queued: Notify::new(),
-            passed: Notify::new(),
+            answered: Arc::new(Notify::new()),
             is_waiting: AtomicBool::new(false),
             live_retry: Notify::new(),
             woken: Notify::new(),
@@ -636,18 +636,32 @@ impl Engine {
         let core = Arc::clone(&self.core);
         self.core
             .on_runtime(async move {
-                let store = core.store().ok_or(EngineError::SignedOut)?;
-                let kept = mailbox::read(&store, move |s| s.kept_draft(mailbox_id, message_id));
-                if let Some(draft) = kept.await? {
-                    return Ok(draft);
+                loop {
+                    // Not held while it downloads.
+                    let store = core.store().ok_or(EngineError::SignedOut)?;
+                    let kept = mailbox::read(&store, move |s| s.kept_draft(mailbox_id, message_id));
+                    if let Some(draft) = kept.await? {
+                        return Ok(draft);
+                    }
+                    let source = async |store: &Arc<Store>| {
+                        mailbox::read(store, move |s| s.body_source(mailbox_id, message_id)).await
+                    };
+                    let before = source(&store).await?;
+                    let raw = core.bodies.raw(store, mailbox_id, message_id).await;
+                    let store = core.store().ok_or(EngineError::SignedOut)?;
+                    // Whatever became of the old text, the draft says something else now.
+                    if source(&store).await? != before {
+                        continue;
+                    }
+                    let raw = raw?;
+                    let open =
+                        move || store.write(move |w| w.open_draft(mailbox_id, message_id, &raw));
+                    let opened = tokio::task::spawn_blocking(open).await;
+                    match opened.map_err(|_| EngineError::bug("the store's write panicked"))? {
+                        Err(store::Error::DraftChanged) => {}
+                        opened => return opened?.ok_or(EngineError::DraftNotPlain),
+                    }
                 }
-                let bodies = &core.bodies;
-                let raw = bodies.raw(store, mailbox_id, message_id).await?;
-                // Not held while it downloads.
-                let store = core.store().ok_or(EngineError::SignedOut)?;
-                let opened =
-                    mailbox::write(&store, move |w| w.open_draft(mailbox_id, message_id, &raw));
-                opened.await?.0.ok_or(EngineError::DraftNotPlain)
             })
             .await
     }
@@ -956,9 +970,9 @@ struct Core {
     /// An Action joined the outbox. Unlike `wake`, it doesn't cut short a wait after a failure,
     /// or each Action taken offline would try again.
     queued: Notify,
-    /// The loop has ended a pass.
-    passed: Notify,
-    /// The last pass failed, and nothing goes until the next.
+    /// The server has answered some Actions, or the loop began to wait after a failure.
+    answered: Arc<Notify>,
+    /// The loop is waiting after a failure, and nothing goes until it is over.
     is_waiting: AtomicBool,
     /// Cuts short a wait to reconnect the live connection has under way.
     live_retry: Notify,
@@ -1089,7 +1103,7 @@ impl Core {
     /// Returns once no save of a draft waits, or none can go for now.
     async fn saves_sent(&self) {
         while self.running() && !self.is_waiting.load(Ordering::SeqCst) {
-            let passed = self.passed.notified();
+            let answered = self.answered.notified();
             let Some(store) = self.store() else { return };
             if !matches!(
                 mailbox::read(&store, |s| s.has_unsent_saves()).await,
@@ -1098,7 +1112,7 @@ impl Core {
                 return;
             }
             drop(store);
-            passed.await;
+            answered.await;
         }
     }
 
@@ -1157,10 +1171,7 @@ impl Core {
                 return work.signed_out;
             }
             self.observer.status(SyncStatus::Syncing);
-            self.is_waiting.store(false, Ordering::SeqCst);
             let outcome = self.pass(&stop, work).await;
-            self.is_waiting.store(outcome.is_err(), Ordering::SeqCst);
-            self.passed.notify_waiters();
             if let Err(failure) = &outcome
                 && let Some(reason) = failure.signs_out()
             {
@@ -1208,6 +1219,8 @@ impl Core {
                 }
             };
             let mut deadline = wait.map(|(wait, _)| tokio::time::Instant::now() + wait);
+            self.is_waiting.store(wait.is_some(), Ordering::SeqCst);
+            self.answered.notify_waiters();
             loop {
                 tokio::select! {
                     () = stop.notify.notified() => break,
@@ -1238,6 +1251,7 @@ impl Core {
                     () = sleep_until(deadline) => break,
                 }
             }
+            self.is_waiting.store(false, Ordering::SeqCst);
         }
         self.bodies.stop_prefetch();
         None
@@ -1268,6 +1282,7 @@ impl Core {
             store,
             observer: Arc::clone(&self.observer),
             stop: Arc::clone(stop),
+            answered: Arc::clone(&self.answered),
             clock: Arc::clone(&self.clock),
         };
         let mut targets = BTreeSet::new();

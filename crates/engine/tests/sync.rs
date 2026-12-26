@@ -16,7 +16,7 @@ use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{LabelRole, Platform, TokenPair};
-use support::{APP, Events, FakeServer, WallClock, problem, to};
+use support::{APP, Events, FakeServer, WallClock, nth_to, problem, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -357,7 +357,7 @@ async fn a_first_sync_interrupted_after_two_pages_restarts_and_ends_with_every_m
     }
     server.page_size(2);
     server.fail_next(
-        |r| r.path.ends_with("/messages") && r.query.iter().any(|(_, v)| v == "4"),
+        nth_to(3, "/messages"),
         Ok(problem(503, "unavailable", None)),
     );
     let h = harness(server);
@@ -379,11 +379,11 @@ async fn a_first_sync_interrupted_after_two_pages_restarts_and_ends_with_every_m
         .iter()
         .map(|r| r.query("cursor").map(str::to_owned))
         .collect();
-    let page = |c: &str| Some(c.to_owned());
-    assert_eq!(
-        cursors,
-        [None, page("2"), page("4"), None, page("2"), page("4")]
-    );
+    // Three pages, then the same three.
+    assert_eq!(cursors.len(), 6);
+    assert_eq!(cursors[0], None);
+    assert!(cursors[1].is_some() && cursors[2].is_some() && cursors[1] != cursors[2]);
+    assert_eq!(cursors[..3], cursors[3..]);
     subjects.sort();
     assert_eq!(h.subjects(mailbox), subjects);
     assert_eq!(
@@ -406,8 +406,7 @@ async fn stop_stops_between_pages_and_start_begins_again() {
         );
     }
     server.page_size(2);
-    let (arrived, release) =
-        server.gate(|r| r.path.ends_with("/messages") && r.query.iter().any(|(_, v)| v == "2"));
+    let (arrived, release) = server.gate(nth_to(2, "/messages"));
     let h = harness(server);
 
     h.engine.start();

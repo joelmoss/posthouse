@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,13 +14,13 @@ use posthouse_engine::engine::{
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
-    DraftContent, DraftPlace, DropReason, LabelChange, Row, Store, View,
+    DraftContent, DraftPlace, DropReason, LabelChange, OpenDraft, Row, Store, View,
 };
 use posthouse_engine::sync::AppVersion;
-use posthouse_engine::sync::transport::{Method, Request};
+use posthouse_engine::sync::transport::{Method, Request, TransportError};
 use posthouse_mime::{Draft, build_draft, read_draft};
 use posthouse_protocol::{Change, Flag, LabelRole, Message, Platform, TokenPair};
-use support::{FakeServer, WallClock, problem, to};
+use support::{FakeMailbox, FakeServer, WallClock, problem, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -167,19 +168,37 @@ impl Mac {
     }
 
     async fn on(server: &FakeServer, mailbox: Uuid) -> Mac {
+        let mac = Mac::signed_in(server, mailbox);
+        mac.idle_after(|| mac.engine.start()).await;
+        mac
+    }
+
+    /// A Mac that has yet to sync.
+    fn signed_in(server: &FakeServer, mailbox: Uuid) -> Mac {
         let dir = tempfile::tempdir().unwrap();
         let clock = WallClock::new();
         let (engine, recorder) = open(server, dir.path(), &clock);
-        let mac = Mac {
+        Mac {
             server: server.clone(),
             engine,
             recorder,
             clock,
             dir,
             mailbox,
-        };
-        mac.idle_after(|| mac.engine.start()).await;
-        mac
+        }
+    }
+
+    /// What the server holds now, for a backup.
+    fn backup(&self) -> Vec<Message> {
+        let mut backup = Vec::new();
+        self.server
+            .edit(self.mailbox, |mailbox| backup = mailbox.messages.clone());
+        backup
+    }
+
+    async fn open(&self, message: Uuid) -> OpenDraft {
+        let opened = self.engine.open_draft(self.mailbox, message).await;
+        opened.unwrap()
     }
 
     async fn after(&self, idle: bool, act: impl FnOnce()) {
@@ -927,8 +946,8 @@ async fn an_outdated_copy_never_takes_a_drafts_id_after_a_restore() {
     let drafts = mac.server.drafts(mac.mailbox);
     assert!(!drafts.contains_key(&original), "left for the other Mac");
     assert_eq!(read(&drafts[&other]).text, "theirs");
-    assert_eq!(mac.on_server(), ["mine", "theirs"], "one of each kept");
-    assert_eq!(mac.saves().len(), 1, "nothing for the one that is there");
+    assert_eq!(mac.on_server(), ["theirs"], "which typed over this one");
+    assert!(mac.saves().is_empty());
 }
 
 /// The save after the one that conflicts was built before anyone knew of the copy.
@@ -1276,4 +1295,512 @@ async fn a_restore_cut_off_by_a_quit_keeps_a_drafts_newer_text_once() {
             );
         }
     }
+}
+
+/// The save that keeps the newer text beside the older is itself given up.
+#[tokio::test(start_paused = true)]
+async fn a_text_a_restore_lost_is_kept_though_its_save_is_rejected() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "first").await;
+    let (original, backup) = (mac.message(draft), mac.backup());
+    mac.write_and_save(draft, "second").await;
+    mac.server.reject_next("too-large");
+
+    mac.restored_with(backup).await;
+
+    assert_eq!(mac.place(draft).0, DraftPlace::Here);
+    let opened = mac.open(original).await;
+    assert_eq!((opened.id, &*opened.content.text), (draft, "second"));
+    let idles = mac.recorder.count(true);
+    mac.save(draft).await;
+    let recorder = &mac.recorder;
+    recorder.until(|| recorder.count(true) > idles).await;
+    assert_eq!(mac.on_server(), ["first", "second"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draft_opened_in_a_first_sync_that_is_cut_off_is_not_copied() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    let inbox = mac.server.label(mac.mailbox, LabelRole::Inbox);
+    let old = mac
+        .server
+        .deliver(mac.mailbox, "Old", "ann@example.org", &[inbox]);
+    mac.server.change(mac.mailbox, old.id, |message| {
+        message.received_at = "2020-01-01T00:00:00Z".into();
+    });
+    mac.write_and_save(draft, "first").await;
+    let original = mac.message(draft);
+    mac.server.page_size(1);
+    let new = Mac::signed_in(&mac.server, mac.mailbox);
+    let (arrived, release) = new.hold_page_two();
+    new.engine.start();
+    arrived.await.unwrap();
+    assert_eq!(new.open(original).await.content.text, "first");
+    new.after(false, || {
+        new.server.set_offline(true);
+        release.send(()).unwrap();
+    })
+    .await;
+    mac.save_elsewhere(original, "theirs");
+
+    new.go_online().await;
+
+    assert_eq!(new.on_server(), ["theirs"]);
+    assert_eq!(new.unsent(), 0);
+}
+
+/// This Mac's text was replaced from another, until a restore made it the draft's again.
+#[tokio::test(start_paused = true)]
+async fn a_second_restore_loses_nothing_the_first_brought_back() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    let before = mac.backup();
+    mac.write_and_save(draft, "mine").await;
+    let (original, backup) = (mac.message(draft), mac.backup());
+    mac.save_elsewhere(original, "theirs");
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    mac.restored_with(backup).await;
+    assert_eq!(mac.place(draft), (DraftPlace::Server, true));
+
+    mac.restored_with(before).await;
+
+    assert_eq!(mac.on_server(), ["mine"]);
+    assert!(mac.server.drafts(mac.mailbox).contains_key(&original));
+}
+
+/// The first page of changes says that another Mac has saved it, and the second never comes.
+#[tokio::test(start_paused = true)]
+async fn what_another_mac_replaced_is_known_from_the_page_that_says_so() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "older").await;
+    let (original, backup) = (mac.message(draft), mac.backup());
+    mac.write_and_save(draft, "mine").await;
+    mac.save_elsewhere(original, "theirs");
+    let inbox = mac.server.label(mac.mailbox, LabelRole::Inbox);
+    mac.server
+        .deliver(mac.mailbox, "News", "ann@example.org", &[inbox]);
+    mac.server.page_size(1);
+    let (arrived, release) = mac.server.gate(|request| {
+        request.path.ends_with("/changes") && request.query.iter().any(|(k, _)| k == "cursor")
+    });
+    mac.engine.sync_now();
+    arrived.await.unwrap();
+    mac.after(false, || {
+        mac.server.set_offline(true);
+        release.send(()).unwrap();
+    })
+    .await;
+    mac.server.set_offline(false);
+
+    mac.restored_with(backup).await;
+
+    // The other Mac brings back what it typed over this.
+    assert_eq!(mac.on_server(), ["older"]);
+    assert_eq!(mac.place(draft).0, DraftPlace::Replaced);
+}
+
+/// Its text was read, then a restore put an older one in its place.
+#[tokio::test(start_paused = true)]
+async fn a_draft_replaced_as_it_opens_opens_as_it_is_now() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "first").await;
+    let (original, backup) = (mac.message(draft), mac.backup());
+    mac.save_elsewhere(original, "theirs");
+    // The prefetch asks for it too, and the two share one download.
+    let (arrived, release) = mac
+        .server
+        .gate(|r| r.method == Method::Get && r.path.contains("/raw/"));
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    arrived.await.unwrap();
+    let open = mac.engine.open_draft(mac.mailbox, original);
+    let restore = async {
+        mac.restored_with(backup).await;
+        release.send(()).unwrap();
+    };
+    let (opened, ()) = tokio::join!(open, restore);
+
+    assert_eq!(opened.unwrap().content.text, "first");
+    assert_eq!(mac.on_server(), ["first"]);
+}
+
+/// Nobody could find it in the Mailbox again, so the app shows it.
+#[tokio::test(start_paused = true)]
+async fn a_draft_that_shows_nowhere_is_named_until_it_is_let_go() {
+    let mut mac = Mac::new().await;
+    let (deleted, new) = (Uuid::now_v7(), Uuid::now_v7());
+    mac.write_and_save(deleted, "small").await;
+    let huge = "x".repeat(25 * 1024 * 1024);
+    for id in [deleted, new] {
+        mac.write(id, &huge).await;
+        assert!(mac.engine.save_draft(mac.mailbox, id).await.is_err());
+    }
+    let stranded = |mac: &Mac| {
+        let mut ids: Vec<Uuid> = mac
+            .store()
+            .stranded_drafts()
+            .unwrap()
+            .iter()
+            .map(|(_, d)| d.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(stranded(&mac), [new]);
+    mac.server.delete(mac.mailbox, mac.message(deleted));
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    mac.killed().await;
+    mac.idle_after(|| mac.engine.start()).await;
+
+    assert_eq!(stranded(&mac), [deleted, new]);
+    assert_eq!(mac.unsent(), 2);
+    for id in [deleted, new] {
+        mac.engine.discard_draft(mac.mailbox, id).await.unwrap();
+    }
+    assert_eq!((stranded(&mac).len(), mac.unsent()), (0, 0));
+}
+
+/// A draft a person has open on one of the Macs, or had.
+struct Desk {
+    mac: usize,
+    id: Uuid,
+    /// What it says there. Each text is typed once.
+    text: String,
+    is_typed: bool,
+    is_open: bool,
+    /// It was in Trash at some point, from where nothing is brought back.
+    was_deleted: bool,
+}
+
+/// Says which run failed, to be run again.
+struct Seed(u64);
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "failed with POSTHOUSE_DRAFT_SEEDS={}..{}",
+                self.0,
+                self.0 + 1
+            );
+        }
+    }
+}
+
+/// People write on two or three Macs while syncs are cut off, answers are lost, apps are killed and
+/// the server is restored. Once all have synced, no text is lost.
+#[tokio::test(start_paused = true)]
+async fn no_text_is_lost_whatever_happens() {
+    let seeds = std::env::var("POSTHOUSE_DRAFT_SEEDS").unwrap_or("0..40".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    for seed in from.parse().unwrap()..to.parse().unwrap() {
+        let _seed = Seed(seed);
+        write_at_random(fastrand::Rng::with_seed(seed)).await;
+    }
+}
+
+async fn write_at_random(mut random: fastrand::Rng) {
+    let (server, mailbox) = server();
+    server.page_size(random.usize(1..4));
+    let mut macs = Vec::new();
+    for _ in 0..random.usize(2..4) {
+        macs.push(Mac::on(&server, mailbox).await);
+    }
+    let copy = || {
+        let mut copy: Option<FakeMailbox> = None;
+        server.edit(mailbox, |mailbox| copy = Some(mailbox.clone()));
+        copy.unwrap()
+    };
+    let mut backups = vec![copy()];
+    let mut desks: Vec<Desk> = Vec::new();
+    // What each text was typed over.
+    let mut over: HashMap<String, String> = HashMap::new();
+    let (mut texts, mut restores) = (0, 0);
+    for _ in 0..random.usize(10..45) {
+        let at = random.usize(..macs.len());
+        let mut open: Vec<usize> = (0..desks.len())
+            .filter(|&n| desks[n].mac == at && desks[n].is_open)
+            .collect();
+        random.shuffle(&mut open);
+        let mac = &macs[at];
+        let what = (random.u8(..20), open.first().copied());
+        // Shown only if the run fails.
+        println!(
+            "Mac {at}: {what:?}, text {:?}, drafts {:?}",
+            what.1.map(|n| &desks[n].text),
+            server
+                .drafts(mailbox)
+                .values()
+                .map(|raw| read(raw).text)
+                .collect::<Vec<_>>()
+        );
+        match what {
+            (0..=1, _) => {
+                texts += 1;
+                let (id, text) = (Uuid::now_v7(), format!("text {texts}"));
+                mac.write(id, &text).await;
+                desks.push(Desk {
+                    mac: at,
+                    id,
+                    text,
+                    is_typed: true,
+                    is_open: true,
+                    was_deleted: false,
+                });
+            }
+            (2..=5, Some(n)) => {
+                texts += 1;
+                let text = format!("text {texts}");
+                mac.write(desks[n].id, &text).await;
+                over.insert(text.clone(), std::mem::replace(&mut desks[n].text, text));
+                desks[n].is_typed = true;
+            }
+            (6..=8, Some(n)) => mac.save(desks[n].id).await,
+            (9, Some(n)) => {
+                mac.save(desks[n].id).await;
+                desks[n].is_open = false;
+            }
+            (2..=6, None) | (10..=11, _) => {
+                let view = mac.view(LabelRole::Drafts);
+                let rows = mac.rows(LabelRole::Drafts);
+                let Some(row) = random.choice(&rows) else {
+                    continue;
+                };
+                let message = mac.store().listed_message(view, row.thread_id).unwrap();
+                // A sync may have changed the list since.
+                let Some(message) = message else { continue };
+                let opening = mac.engine.open_draft(mailbox, message);
+                let Ok(opened) = opening.await else { continue };
+                let text = opened.content.text;
+                match desks.iter_mut().find(|d| d.mac == at && d.id == opened.id) {
+                    Some(desk) => {
+                        assert_eq!(text, desk.text, "its own text, as it was left");
+                        desk.is_open = true;
+                    }
+                    None => desks.push(Desk {
+                        mac: at,
+                        id: opened.id,
+                        text,
+                        is_typed: false,
+                        is_open: true,
+                        was_deleted: false,
+                    }),
+                }
+            }
+            (12, _) => {
+                let view = mac.view(LabelRole::Drafts);
+                let rows = mac.rows(LabelRole::Drafts);
+                let Some(row) = random.choice(&rows) else {
+                    continue;
+                };
+                let message = mac.store().listed_message(view, row.thread_id).unwrap();
+                let change = LabelChange {
+                    message_ids: message.into_iter().collect(),
+                    add: vec![server.label(mailbox, LabelRole::Trash)],
+                    remove: vec![],
+                };
+                let deleted = mac.engine.change_labels(mailbox, vec![change]);
+                deleted.await.unwrap();
+            }
+            (13, _) => server.cut_off_after(random.usize(..8)),
+            (14, _) => server.lose_next_results(),
+            (15, _) => server.reject_next("too-large"),
+            (16, _) => {
+                if random.bool() {
+                    macs[at].engine.stop().await;
+                }
+                macs[at].killed().await;
+                macs[at].engine.start();
+                // Its windows went with it.
+                for desk in desks.iter_mut().filter(|desk| desk.mac == at) {
+                    desk.is_open = false;
+                }
+            }
+            (17, _) => backups.push(copy()),
+            (18, _) if random.bool() => {
+                let point = random.usize(..backups.len());
+                backups.truncate(point + 1);
+                server.restore();
+                server.edit(mailbox, |mailbox| *mailbox = backups[point].clone());
+                restores += 1;
+            }
+            _ => {
+                server.set_offline(false);
+                mac.engine.sync_now();
+            }
+        }
+        let trash = server.label(mailbox, LabelRole::Trash);
+        for desk in &mut desks {
+            let store = macs[desk.mac].store();
+            let state = store.draft_state(mailbox, desk.id).unwrap();
+            desk.was_deleted |= state.is_some_and(|state| {
+                let messages = |list: &FakeMailbox| {
+                    let mut messages = list.messages.iter();
+                    messages.any(|m| m.id == state.message_id && m.labels.contains(&trash))
+                };
+                state.in_trash || messages(&copy())
+            });
+        }
+        // Often part-way through what that began.
+        let wait = [0, 0, 3, 200, 30_000][random.usize(..5)];
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+
+    // Twice, since a save that is rejected waits for the next launch. Short of an hour in all, since
+    // the server signs in only one of them again.
+    server.set_offline(false);
+    for _ in 0..2 {
+        for mac in &mut macs {
+            mac.killed().await;
+            mac.engine.start();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        for _ in 0..2 {
+            for mac in &macs {
+                mac.engine.refresh_mailboxes();
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+        }
+    }
+
+    let mut held: Vec<String> = Vec::new();
+    for raw in server.drafts(mailbox).values() {
+        held.push(read(raw).text);
+    }
+    // Whoever typed over a text knew what it said, so that one asks for no copy of its own.
+    let superseded: Vec<&String> = over.values().collect();
+    for desk in &desks {
+        let Desk { mac, text, .. } = desk;
+        if desk.is_typed && !desk.was_deleted && !superseded.contains(&text) {
+            let copies = held.iter().filter(|held| *held == text).count();
+            assert_eq!(copies, 1, "{text} of Mac {mac}: {held:?}");
+        }
+        let store = macs[*mac].store();
+        let Some(state) = store.draft_state(mailbox, desk.id).unwrap() else {
+            continue;
+        };
+        match state.place {
+            DraftPlace::Server => {
+                let raw = &server.drafts(mailbox)[&state.message_id];
+                assert_eq!(
+                    read(raw).text,
+                    *text,
+                    "Mac {mac} says that the server has it"
+                );
+            }
+            DraftPlace::Replaced => {}
+            place => panic!("{text} of Mac {mac} is still {place:?}"),
+        }
+    }
+    for mac in &macs {
+        assert_eq!(mac.unsent(), 0);
+        assert_eq!(
+            mac.listed(LabelRole::Drafts),
+            macs[0].listed(LabelRole::Drafts)
+        );
+    }
+    if restores == 0 {
+        // Nor does one stay beside what was typed over it.
+        for text in &held {
+            let copies = held.iter().filter(|held| *held == text).count();
+            assert!(
+                copies == 1 && !superseded.contains(&text),
+                "{text}: {held:?}"
+            );
+        }
+    }
+}
+
+/// Not a conflict: the second Mac typed over what it had read.
+#[tokio::test(start_paused = true)]
+async fn a_draft_gone_on_with_on_another_mac_stays_one() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "begun here").await;
+    let message = mac.message(draft);
+    let other = Mac::on(&mac.server, mac.mailbox).await;
+    let opened = other.open(message).await;
+    other.write_and_save(opened.id, "finished there").await;
+    mac.idle_after(|| mac.engine.sync_now()).await;
+
+    assert_eq!(mac.on_server(), ["finished there"]);
+    assert!(mac.server.drafts(mac.mailbox).contains_key(&message));
+    for mac in [&mac, &other] {
+        assert_eq!(mac.listed(LabelRole::Drafts), ["About finished there"]);
+        assert_eq!(mac.unsent(), 0);
+    }
+    assert_eq!(mac.place(draft), (DraftPlace::Replaced, true));
+    assert_eq!(mac.open(message).await.content.text, "finished there");
+}
+
+/// Each upload stalls or meets a gateway's error, though everything else works.
+#[tokio::test(start_paused = true)]
+async fn new_mail_comes_though_every_upload_fails() {
+    let gateway = || Ok(problem(502, "bad-gateway", None));
+    let stalled = || Err(TransportError("the upload stopped moving".into()));
+    for failure in [gateway(), stalled()] {
+        let mac = Mac::new().await;
+        let inbox = mac.server.label(mac.mailbox, LabelRole::Inbox);
+        mac.server
+            .deliver(mac.mailbox, "News", "ann@example.org", &[inbox]);
+        mac.server.fail_next(is_put, failure);
+        let draft = Uuid::now_v7();
+        mac.write(draft, "text").await;
+        let failed = mac.recorder.count(false);
+        mac.save(draft).await;
+        let recorder = &mac.recorder;
+        recorder.until(|| recorder.count(false) > failed).await;
+
+        assert_eq!(mac.listed(LabelRole::Inbox), ["News"]);
+        assert_eq!(mac.on_server(), [""; 0]);
+    }
+}
+
+/// The rest of the pass, such as pulling what else is new, is no reason to hold up a quit.
+#[tokio::test(start_paused = true)]
+async fn a_quit_waits_only_until_the_last_save_has_gone() {
+    let mac = Mac::new().await;
+    let (_arrived, _release) = mac.server.gate(to("/changes"));
+    mac.write_and_save_offline("last words").await;
+    let began = tokio::time::Instant::now();
+    mac.engine.finish_saves().await;
+    assert_eq!(began.elapsed().as_secs(), 0);
+    assert_eq!(mac.on_server(), ["last words"]);
+}
+
+/// The last pass failed for a reason that waiting doesn't help, so the next save goes at once.
+#[tokio::test(start_paused = true)]
+async fn a_quit_waits_for_a_save_that_is_about_to_go() {
+    let mac = Mac::new().await;
+    let gone = || Ok(problem(400, "bad-request", None));
+    mac.server.fail_next(to("/changes"), gone());
+    mac.after(false, || mac.engine.sync_now()).await;
+    mac.write_and_save_offline("last words").await;
+    mac.engine.finish_saves().await;
+    assert_eq!(mac.on_server(), ["last words"]);
+}
+
+/// The save after the rejected one was already waiting, written from it.
+#[tokio::test(start_paused = true)]
+async fn a_save_behind_one_the_server_rejects_is_no_conflict() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "first").await;
+    let (arrived, release) = mac.server.gate(to("/actions"));
+    mac.server.reject_next("too-large");
+    for text in ["second", "third"] {
+        mac.write(draft, text).await;
+        mac.save(draft).await;
+        if text == "second" {
+            // On its way, so the next doesn't take its place.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    arrived.await.unwrap();
+    mac.idle_after(|| release.send(()).unwrap()).await;
+
+    assert_eq!(mac.on_server(), ["third"]);
 }

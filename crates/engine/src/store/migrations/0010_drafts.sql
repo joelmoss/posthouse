@@ -21,11 +21,11 @@ CREATE TABLE drafts (
     -- message, so building it again gives the same bytes.
     date INTEGER NOT NULL,
     message_id_header TEXT NOT NULL,
-    -- The hash of the raw message last saved or opened, which the next save is written from. NULL
-    -- until the first.
+    -- The hash of the raw message that holds all of this, once a save was queued with it or it was
+    -- opened from it. NULL when it has changed since, or that save was given up: it is to be saved.
     raw TEXT,
-    -- Whether it has changed since then.
-    edited INTEGER NOT NULL
+    -- The hash of the one it was written from, which is the next save's `base_raw`. NULL if none.
+    base_raw TEXT
 ) STRICT;
 
 CREATE INDEX drafts_by_message ON drafts (mailbox_id, message_id);
@@ -44,7 +44,13 @@ CREATE TABLE outbox_drafts (
 
 CREATE INDEX outbox_drafts_by_message ON outbox_drafts (mailbox_id, message_id);
 
--- The raw messages built here, by content hash, while a save in the outbox or a draft names them.
+-- The History that the server's copy of a Message is of, if it is known. While a Resync runs, some
+-- are of the one before. Whether the server lost a draft's text or another Device replaced it is the
+-- difference between the two.
+ALTER TABLE messages ADD COLUMN history BLOB;
+
+-- The raw messages built or opened here, by content hash, while a save in the outbox or a draft names
+-- them.
 CREATE TABLE draft_raws (
     hash TEXT PRIMARY KEY,
     raw BLOB NOT NULL
