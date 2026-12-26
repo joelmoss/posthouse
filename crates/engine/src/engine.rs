@@ -531,7 +531,8 @@ impl Engine {
         name: String,
     ) -> Result<(), EngineError> {
         self.queue(mailbox_id, move |w, now| {
-            w.rename_label(mailbox_id, label_id, &name, now)
+            let renamed = w.rename_label(mailbox_id, label_id, &name, now)?;
+            Ok(if renamed { vec![label_id] } else { vec![] })
         })
         .await?;
         Ok(())
@@ -541,8 +542,8 @@ impl Engine {
     /// stay.
     pub async fn delete_label(&self, mailbox_id: Uuid, label_id: Uuid) -> Result<(), EngineError> {
         self.queue(mailbox_id, move |w, now| {
-            let deleted = w.delete_label(mailbox_id, label_id, now)?;
-            Ok(if deleted { vec![label_id] } else { vec![] })
+            w.delete_label(mailbox_id, label_id, now)?;
+            Ok(vec![label_id])
         })
         .await?;
         Ok(())

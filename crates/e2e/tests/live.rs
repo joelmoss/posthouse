@@ -4,6 +4,7 @@
 //! The server runs in-process on a loopback port, against the local
 //! Postgres, as the server's own tests run it (crates/server/tests/common).
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ use posthouse_engine::engine::{
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{DropReason, LabelChange, Store, View};
 use posthouse_engine::sync::AppVersion;
-use posthouse_protocol::{Flag, LabelRole, NewDevice, Platform, TokenPair};
+use posthouse_protocol::{Change, Flag, LabelRole, NewDevice, Platform, TokenPair, label_name_key};
 use posthouse_server::auth::password;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::http::router;
@@ -461,34 +462,10 @@ async fn labels_changed_offline_show_as_the_server_will_leave_them(db: PgPool) {
     let engine = &device.0;
     let store = engine.store().unwrap();
     let mut random = fastrand::Rng::with_seed(75);
-    let names = ["A", "a/b", "A/B/c", "D", "d/a", "E", " e ", "É"];
 
     for round in 0..40 {
         engine.stop().await;
-        for _ in 0..random.usize(1..12) {
-            let labels = store.labels(mailbox).unwrap();
-            let mut one = || labels[random.usize(..labels.len())].id;
-            let (label, add, remove) = (one(), one(), one());
-            let name = names[random.usize(..names.len())].to_owned();
-            // Some are refused, as for a System label, and change nothing.
-            match random.usize(..7) {
-                0 | 1 => drop(engine.create_label(mailbox, name).await),
-                2 => drop(engine.rename_label(mailbox, label, name).await),
-                3 => drop(engine.delete_label(mailbox, label).await),
-                _ => {
-                    let change = LabelChange {
-                        message_ids: random
-                            .choose_multiple(&messages, 2)
-                            .into_iter()
-                            .copied()
-                            .collect(),
-                        add: if random.bool() { vec![add] } else { vec![] },
-                        remove: vec![remove, label],
-                    };
-                    engine.change_labels(mailbox, vec![change]).await.unwrap();
-                }
-            }
-        }
+        change_labels_at_random(engine, mailbox, &messages, &mut random).await;
         let shown = labelled(engine, mailbox, &messages);
         assert!(shown.1.iter().all(|labels| !labels.is_empty()));
 
@@ -498,6 +475,131 @@ async fn labels_changed_offline_show_as_the_server_will_leave_them(db: PgPool) {
         assert!(store.dropped_actions().unwrap().is_empty());
     }
     engine.stop().await;
+}
+
+/// Each time, another Device has taken some names meanwhile. When none of those stops a rename, each
+/// Message has Labels of the names it had, and every name is there.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn labels_changed_offline_keep_their_names_and_mail_though_others_are_taken(db: PgPool) {
+    let mailbox = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    for n in 0..4 {
+        server.deliver(&format!("Message {n}")).await;
+    }
+    let messages: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM messages")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mac = signed_in(&server, dir.path().join("mac")).await;
+    let phone = signed_in(&server, dir.path().join("phone")).await;
+    let mut random = fastrand::Rng::with_seed(137);
+    // The names of the Mailbox's Labels, then of each Message's, but for case.
+    let named = |engine: &Engine| {
+        let (labels, on_messages) = labelled(engine, mailbox, &messages);
+        let name = |id: &Uuid| label_name_key(&labels.iter().find(|l| l.0 == *id).unwrap().1);
+        let on_messages = on_messages.iter();
+        let on_messages: Vec<BTreeSet<_>> = on_messages
+            .map(|labels| labels.iter().map(name).collect())
+            .collect();
+        let labels: BTreeSet<_> = labels.iter().map(|label| name(&label.0)).collect();
+        (labels, on_messages)
+    };
+    // Some clashes are told of, and some come to nothing.
+    let mut told = 0;
+
+    for round in 0..80 {
+        let store = mac.0.store().unwrap();
+        mac.0.stop().await;
+        change_labels_at_random(&mac.0, mailbox, &messages, &mut random).await;
+        let shown = named(&mac.0);
+        for _ in 0..random.usize(1..4) {
+            let name = NAMES[random.usize(..NAMES.len())].to_owned();
+            drop(phone.0.create_label(mailbox, name).await);
+        }
+        go_online(&phone).await;
+
+        go_online(&mac).await;
+
+        let after = named(&mac.0);
+        let dropped = store.dropped_actions().unwrap();
+        if dropped
+            .iter()
+            .all(|d| matches!(d.change, Change::CreateLabel { .. }))
+        {
+            assert_eq!(after.1, shown.1, "round {round}");
+            assert!(
+                after.0.is_superset(&shown.0),
+                "round {round}: {shown:?} {after:?}"
+            );
+        }
+        assert!(after.1.iter().all(|labels| !labels.is_empty()));
+        let agree = || {
+            let of = |engine| labelled(engine, mailbox, &messages);
+            of(&mac.0) == of(&phone.0)
+        };
+        // Either may be the last to hear, and neither says so to the other.
+        let agreed = async {
+            while !agree() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let agreed = tokio::time::timeout(PATIENCE, agreed).await;
+        assert!(agreed.is_ok(), "round {round}");
+        // Names must be free for both to take them.
+        for (label, _) in labelled(&phone.0, mailbox, &messages).0 {
+            if random.u8(..3) > 0 {
+                drop(phone.0.delete_label(mailbox, label).await);
+            }
+        }
+        go_online(&phone).await;
+        told += dropped.len();
+        if let Some(last) = dropped.last() {
+            mac.0.forget_dropped_actions(last.position).await.unwrap();
+        }
+    }
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM action_results WHERE result ->> 'status' = 'rejected'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(told > 0 && refused > told as i64, "{told} {refused}");
+    mac.0.stop().await;
+    phone.0.stop().await;
+}
+
+const NAMES: [&str; 8] = ["A", "a/b", "A/B/c", "D", "d/a", "E", " e ", "É"];
+
+/// Makes, renames and deletes Labels, and puts them on mail, a few times.
+async fn change_labels_at_random(
+    engine: &Engine,
+    mailbox: Uuid,
+    messages: &[Uuid],
+    random: &mut fastrand::Rng,
+) {
+    let store = engine.store().unwrap();
+    for _ in 0..random.usize(1..12) {
+        let labels = store.labels(mailbox).unwrap();
+        let mut one = || labels[random.usize(..labels.len())].id;
+        let (label, add, remove) = (one(), one(), one());
+        let name = NAMES[random.usize(..NAMES.len())].to_owned();
+        // Some are refused, as for a System label, and change nothing.
+        match random.usize(..7) {
+            0 | 1 => drop(engine.create_label(mailbox, name).await),
+            2 => drop(engine.rename_label(mailbox, label, name).await),
+            3 => drop(engine.delete_label(mailbox, label).await),
+            _ => {
+                let two = random.choose_multiple(messages, 2);
+                let change = LabelChange {
+                    message_ids: two.into_iter().copied().collect(),
+                    add: if random.bool() { vec![add] } else { vec![] },
+                    remove: vec![remove, label],
+                };
+                engine.change_labels(mailbox, vec![change]).await.unwrap();
+            }
+        }
+    }
 }
 
 /// Each Device is offline while it makes a Label of the same name, puts it on the same Message and

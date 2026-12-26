@@ -72,20 +72,6 @@ async fn synced(app: &Router, token: &str, mailbox: Uuid, message: Uuid) -> (Val
     )
 }
 
-/// Waits until this many requests are waiting for a lock.
-async fn until_blocked(db: &PgPool, requests: i64) {
-    let waiting = "SELECT count(*) FROM pg_stat_activity
-                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
-    while sqlx::query_scalar::<_, i64>(waiting)
-        .fetch_one(db)
-        .await
-        .unwrap()
-        < requests
-    {
-        tokio::task::yield_now().await;
-    }
-}
-
 async fn one_message(db: &PgPool, mailbox: Uuid) -> Uuid {
     message(db, mailbox, "Lunch", "2026-12-01T08:00:00Z", &[]).await
 }
@@ -469,4 +455,36 @@ async fn a_change_of_labels_names_no_more_messages_than_a_change_of_flags(db: Pg
     assert_eq!(rejected[0]["status"], "rejected");
     let (labels, _) = labelled(&app, &token, mailbox, message).await;
     assert!(labels.is_empty());
+}
+
+/// The results it has are worth keeping: without them, the Device can't tell what was applied.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_batch_the_server_fails_part_way_answers_with_the_results_it_has(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let message = one_message(&db, mailbox).await;
+    let batch = [
+        change_flags(&[message], &["read"], &[]),
+        change_flags(&[message], &["starred"], &[]),
+        change_flags(&[message], &["answered"], &[]),
+    ];
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'broken'; END $$;
+         CREATE TRIGGER fail BEFORE UPDATE ON messages
+           FOR EACH ROW WHEN (NEW.starred) EXECUTE FUNCTION fail();",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let some = results(&app, &token, mailbox, &batch).await;
+    let none = act(&app, &token, mailbox, &batch[1..]).await;
+
+    assert_eq!(some.as_array().unwrap().len(), 1);
+    assert_eq!(some[0]["id"], batch[0]["id"]);
+    assert_eq!(some[0]["status"], "applied");
+    assert_eq!(none.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (flags, _) = synced(&app, &token, mailbox, message).await;
+    assert_eq!(flags, json!(["read"]));
 }

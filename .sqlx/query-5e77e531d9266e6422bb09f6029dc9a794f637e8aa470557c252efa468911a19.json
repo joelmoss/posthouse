@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE labels l SET name = renamed.name, version = $4\n         FROM unnest($2::uuid[], $3::text[]) AS renamed (id, name)\n         WHERE l.mailbox_id = $1 AND l.id = renamed.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5e77e531d9266e6422bb09f6029dc9a794f637e8aa470557c252efa468911a19"
+}

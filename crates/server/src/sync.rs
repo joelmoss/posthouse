@@ -112,7 +112,7 @@ fn deleted_kind(kind: &str) -> Result<DeletedKind, Problem> {
     }
 }
 
-fn label_role(role: Option<&str>) -> Result<Option<LabelRole>, Problem> {
+pub(crate) fn label_role(role: Option<&str>) -> Result<Option<LabelRole>, Problem> {
     Ok(match role {
         None => None,
         Some("inbox") => Some(LabelRole::Inbox),

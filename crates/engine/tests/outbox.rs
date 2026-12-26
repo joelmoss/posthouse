@@ -15,7 +15,7 @@ use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::lost_changes::{self, LostChanges};
 use posthouse_engine::store::{DropReason, LabelChange, LabelRefusal, LastMe, Row, Store, View};
 use posthouse_engine::sync::AppVersion;
-use posthouse_engine::sync::transport::TransportError;
+use posthouse_engine::sync::transport::{Request, TransportError};
 use posthouse_protocol::{Action, Change, Flag, Label, LabelRole, Message, Platform, TokenPair};
 use support::{FakeServer, WallClock, problem, to};
 use tempfile::TempDir;
@@ -1993,7 +1993,7 @@ async fn a_taken_name_that_was_given_up_since_is_no_news() {
         if deleted {
             m.remove(label).await;
         }
-        for taken in ["Trips", "Holidays"] {
+        for taken in ["Trips", "Trips 2", "Holidays"] {
             d.server.add_label(d.mailbox, taken);
         }
 
@@ -2349,4 +2349,211 @@ async fn undoing_junk_after_its_label_was_deleted_here_shows_it_in_the_inbox() {
     m.go_online().await;
     assert_eq!(m.labels()[0][1], [m.inbox]);
     assert_eq!(m.labels()[1][1], [m.inbox]);
+}
+
+/// The name it is given at last is one that a Label here gives up first, so it can't be made under
+/// that. The mail keeps the Label it was given, and nobody else's.
+#[tokio::test(start_paused = true)]
+async fn a_label_renamed_to_a_name_given_up_here_keeps_its_mail_though_its_first_was_taken() {
+    for (deleted, on_mail) in [(true, true), (false, true), (true, false), (false, false)] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        let home = d.server.add_label(d.mailbox, "Home");
+        d.recorder.idle_after(|| d.engine.sync_now()).await;
+        m.go_offline().await;
+        let ours = m.make("Trips").await;
+        if on_mail {
+            m.relabel(&[0], &[ours], &[m.inbox]).await;
+        }
+        if deleted {
+            m.remove(home).await;
+        } else {
+            m.rename(home, "Old home").await.unwrap();
+        }
+        m.rename(ours, "Home").await.unwrap();
+        let shown = m.labels()[0].clone();
+        assert_eq!(shown[0].contains(&ours), on_mail);
+        d.server.add_label(d.mailbox, "Trips");
+
+        m.go_online().await;
+
+        assert_eq!(m.labels(), [shown.clone(), shown], "{deleted}");
+        let old: &[&str] = if deleted { &[] } else { &["Old home"] };
+        let names = [&["Home"], old, &["Trips", "Work"]].concat();
+        assert_eq!(m.names(), [names.clone(), names]);
+        assert_eq!(m.dropped(), []);
+    }
+}
+
+/// While it waited, the mail lost its only other Label and got it back.
+#[tokio::test(start_paused = true)]
+async fn mail_a_deleted_label_was_on_isnt_left_in_the_inbox_when_its_name_was_taken() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let work = m.work();
+    m.relabel(&[1], &[], &[m.inbox]).await;
+    m.go_online().await;
+    m.go_offline().await;
+    let trips = m.make("Trips").await;
+    m.relabel(&[1], &[trips], &[]).await;
+    m.relabel(&[1], &[], &[work]).await;
+    m.relabel(&[1], &[work], &[]).await;
+    m.remove(trips).await;
+    assert_eq!(m.labels()[0][1], [work]);
+    d.server.add_label(d.mailbox, "Trips");
+
+    m.go_online().await;
+
+    assert_eq!(m.labels().map(|labels| labels[1].clone()), [[work], [work]]);
+    assert_eq!(m.dropped(), []);
+}
+
+/// One was there before, and one was made here since. The other Device's own stay where they are.
+#[tokio::test(start_paused = true)]
+async fn what_was_nested_under_a_label_whose_name_was_taken_still_moves_with_it() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    d.server.add_label(d.mailbox, "Trips/Before");
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    m.go_offline().await;
+    let trips = m.make("Trips").await;
+    m.make("Trips/Since").await;
+    m.rename(trips, "Holidays").await.unwrap();
+    m.rename(trips, "Journeys").await.unwrap();
+    let mut names = m.names()[0].clone();
+    for name in ["Trips", "Trips/Theirs", "Holidays"] {
+        d.server.add_label(d.mailbox, name);
+        names.push(name.into());
+    }
+    names.sort_unstable();
+
+    m.go_online().await;
+
+    assert_eq!(m.names(), [names.clone(), names]);
+    assert_eq!(m.dropped(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rename_moves_all_that_is_nested_or_nothing() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    m.make("Work/A").await;
+    m.make("Work/B").await;
+    m.go_online().await;
+    m.go_offline().await;
+    m.rename(m.work(), "Jobs").await.unwrap();
+    assert_eq!(m.names()[0], ["Jobs", "Jobs/A", "Jobs/B"]);
+    d.server.add_label(d.mailbox, "jobs/b");
+
+    m.go_online().await;
+
+    let names = ["Work", "Work/A", "Work/B", "jobs/b"];
+    assert_eq!(m.names(), [names, names]);
+    assert_eq!(m.dropped().len(), 1);
+}
+
+/// The server has answered, but the other Device's Label hasn't come yet.
+#[tokio::test(start_paused = true)]
+async fn a_label_that_gave_way_can_be_changed_and_undone_at_once_by_its_old_id() {
+    for change in ["undo", "rename", "delete"] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        m.go_offline().await;
+        let ours = m.make("Trips").await;
+        let done = m.relabel(&[0], &[ours], &[]).await;
+        let theirs = d.server.add_label(d.mailbox, "TRIPS");
+        d.server.set_offline(false);
+        d.server.fail_next(to("/changes"), offline());
+        d.recorder.failure_after(|| d.engine.sync_now()).await;
+        assert!(m.labels()[0][0].contains(&theirs), "{change}");
+
+        match change {
+            "undo" => assert_eq!(m.undo(done).await.len(), 1),
+            "rename" => m.rename(ours, "Journeys").await.unwrap(),
+            _ => m.remove(ours).await,
+        }
+
+        let renamed = change == "rename";
+        let has = |labels: &[Vec<Vec<Uuid>>; 2]| [0, 1].map(|at| labels[at][0].contains(&theirs));
+        assert_eq!(has(&m.labels())[0], renamed, "{change}");
+        m.go_online().await;
+        assert_eq!(has(&m.labels()), [renamed, renamed], "{change}");
+        let names: &[&str] = match change {
+            "undo" => &["TRIPS", "Work"],
+            "rename" => &["Journeys", "Work"],
+            _ => &["Work"],
+        };
+        assert_eq!(m.names(), [names, names]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn changing_a_label_that_has_gone_says_so() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let work = m.work();
+    d.server.delete_label(d.mailbox, work);
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+
+    let gone = Err(EngineError::LabelRefused(LabelRefusal::Gone));
+    assert_eq!(m.rename(work, "Jobs").await, gone);
+    assert_eq!(d.engine.delete_label(d.mailbox, work).await, gone);
+    let refusal = d.store().label_refusal(d.mailbox, "Jobs", Some(work));
+    assert_eq!(refusal.unwrap(), Some(LabelRefusal::Gone));
+    assert!(d.outbox_is_empty());
+}
+
+/// The Message comes on the first page, as the server left it after both changes. The rest hasn't
+/// come, so they still wait. The first made again would take its last Label off, and the second
+/// would leave it in the Inbox too.
+#[tokio::test(start_paused = true)]
+async fn a_change_the_message_already_has_isnt_made_again_over_it() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let work = m.work();
+    let home = d.server.add_label(d.mailbox, "Home");
+    m.relabel(&[1], &[home], &[m.inbox]).await;
+    m.go_online().await;
+    m.go_offline().await;
+    m.relabel(&[1], &[], &[work]).await;
+    m.relabel(&[1], &[work], &[home]).await;
+    d.server.set_offline(false);
+    d.server.fail_next(to("/changes"), offline());
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+    // It comes on a page after the Message, and that one fails.
+    let (from, labels) = ("ada@example.org", [m.inbox]);
+    d.server.deliver(d.mailbox, "Later", from, &labels);
+    d.server.page_size(1);
+    let next_page = |request: &Request| {
+        to("/changes")(request) && request.query.iter().any(|(name, _)| *name == "cursor")
+    };
+    d.server.fail_next(next_page, offline());
+    d.recorder.failure_after(|| d.engine.sync_now()).await;
+
+    assert!(!d.outbox_is_empty());
+    assert_eq!(m.labels().map(|labels| labels[1].clone()), [[work], [work]]);
+    assert_eq!(m.relabel(&[1], &[work], &[]).await, []);
+    m.go_online().await;
+    assert_eq!(m.labels().map(|labels| labels[1].clone()), [[work], [work]]);
+}
+
+/// It answers with the results it has, so nothing it applied waits as if it hadn't been.
+#[tokio::test(start_paused = true)]
+async fn a_batch_the_server_fails_part_way_keeps_the_results_it_has() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    m.go_offline().await;
+    let (starred, read) = (Flag::Starred, Flag::Read);
+    d.set(starred, true).await;
+    d.set(read, true).await;
+    d.server.fail_after(1);
+    let failures = d.recorder.failures();
+
+    m.go_online().await;
+
+    assert_eq!(d.recorder.failures(), failures);
+
+    assert_eq!(d.on_server(), [starred, read]);
+    let applied = d.server.acted(d.mailbox);
+    assert_eq!(applied.len(), 2, "each once");
 }

@@ -13,8 +13,8 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use posthouse_protocol::{
-    ACTION_DAYS, Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Flag,
-    MAX_ACTION_MESSAGES, MAX_ACTIONS, change_labels_of, is_label_name, tidy_label_name,
+    ACTION_DAYS, Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Flag, Label,
+    MAX_ACTION_MESSAGES, MAX_ACTIONS, NewName, change_labels_of, free_label_name, rename_labels,
 };
 use sqlx::PgPool;
 use sqlx::types::Json as Jsonb;
@@ -30,7 +30,8 @@ use crate::state::AppState;
 use crate::sync;
 
 /// Applies a batch, in order. When one fails for a reason of the server's own,
-/// the ones before it stay applied, and the Device sends the batch again.
+/// the ones before it stay applied, and their results are the answer: the
+/// Device sends the rest again. With none before it, the failure is.
 pub async fn apply_all(
     State(state): State<AppState>,
     signed_in: SignedIn,
@@ -51,7 +52,11 @@ pub async fn apply_all(
     let actor = Actor::device(signed_in.user_id, signed_in.device_id);
     let mut results = Vec::with_capacity(actions.len());
     for action in &actions {
-        results.push(apply(&state.db, mailbox.id, history, &actor, action).await?);
+        match apply(&state.db, mailbox.id, history, &actor, action).await {
+            Ok(result) => results.push(result),
+            Err(problem) if problem.is_ours() && !results.is_empty() => break,
+            Err(problem) => return Err(problem),
+        }
     }
     Ok(Json(ActionResults { results }))
 }
@@ -125,7 +130,11 @@ async fn change(held: &mut HeldMailbox, change: &Change) -> sqlx::Result<Result<
             remove,
         } => change_flags(held, message_ids, add, remove).await?,
         Change::CreateLabel { label_id, name } => return create_label(held, *label_id, name).await,
-        Change::RenameLabel { label_id, name } => return rename_label(held, *label_id, name).await,
+        Change::RenameLabel {
+            label_id,
+            name,
+            nested,
+        } => return rename_label(held, *label_id, name, nested).await,
         Change::DeleteLabel { label_id } => return delete_label(held, *label_id).await,
     }
     Ok(Ok(()))
@@ -151,9 +160,10 @@ async fn create_label(
     if known {
         return Ok(Ok(()));
     }
-    let name = match free_name(held, label_id, name).await? {
+    let labels = all_labels(held).await?;
+    let name = match free_label_name(labels.iter(), name) {
         Ok(name) => name,
-        Err(refused) => return Ok(Err(refused)),
+        Err(refusal) => return Ok(Err(Problem::label_name(refusal))),
     };
     let version = held.take_version().await?;
     sqlx::query!(
@@ -168,40 +178,43 @@ async fn create_label(
     Ok(Ok(()))
 }
 
-/// Renames a Label. One that is gone, or has the name already, is left alone.
+/// Renames a Label and those nested under it, or none of them. One that is gone, or has the name
+/// already, is left alone.
 async fn rename_label(
     held: &mut HeldMailbox,
     label_id: Uuid,
     name: &str,
+    nested: &[NewName],
 ) -> sqlx::Result<Result<(), Problem>> {
+    let labels = all_labels(held).await?;
+    let renames = match rename_labels(&labels, label_id, name, nested) {
+        Ok(renames) => renames,
+        Err(refusal) => return Ok(Err(Problem::label_name(refusal))),
+    };
+    if renames.is_empty() {
+        return Ok(Ok(()));
+    }
     let mailbox_id = held.mailbox_id();
-    let label = sqlx::query!(
-        "SELECT name, role FROM labels WHERE mailbox_id = $1 AND id = $2",
-        mailbox_id,
-        label_id
-    )
-    .fetch_optional(&mut **held)
-    .await?;
-    let Some(label) = label else {
-        return Ok(Ok(()));
-    };
-    if label.role.is_some() {
-        let title = "System labels can't be renamed";
-        return Ok(Err(Problem::system_label(title)));
-    }
-    let name = match free_name(held, label_id, name).await? {
-        Ok(name) => name,
-        Err(refused) => return Ok(Err(refused)),
-    };
-    if name == label.name {
-        return Ok(Ok(()));
-    }
     let version = held.take_version().await?;
+    let (ids, names): (Vec<Uuid>, Vec<String>) = renames
+        .into_iter()
+        .map(|new| (new.label_id, new.name))
+        .unzip();
+    // One may take the name another is giving up, and the index checks each row as it changes.
     sqlx::query!(
-        "UPDATE labels SET name = $3, version = $4 WHERE mailbox_id = $1 AND id = $2",
+        "UPDATE labels SET name = id::text WHERE mailbox_id = $1 AND id = ANY($2)",
         mailbox_id,
-        label_id,
-        name,
+        &ids
+    )
+    .execute(&mut **held)
+    .await?;
+    sqlx::query!(
+        "UPDATE labels l SET name = renamed.name, version = $4
+         FROM unnest($2::uuid[], $3::text[]) AS renamed (id, name)
+         WHERE l.mailbox_id = $1 AND l.id = renamed.id",
+        mailbox_id,
+        &ids,
+        &names,
         version
     )
     .execute(&mut **held)
@@ -209,32 +222,27 @@ async fn rename_label(
     Ok(Ok(()))
 }
 
-/// The name, tidied, if the Label can have it: no other in the Mailbox does, ignoring case.
-async fn free_name(
-    held: &mut HeldMailbox,
-    label_id: Uuid,
-    name: &str,
-) -> sqlx::Result<Result<String, Problem>> {
-    let name = tidy_label_name(name);
-    if !is_label_name(&name) {
-        return Ok(Err(Problem::label_name_invalid()));
-    }
+async fn all_labels(held: &mut HeldMailbox) -> sqlx::Result<Vec<Label>> {
     let mailbox_id = held.mailbox_id();
-    let taken = sqlx::query!(
-        "SELECT id, role FROM labels
-         WHERE mailbox_id = $1 AND lower(name) = lower($2) AND id <> $3",
-        mailbox_id,
-        name,
-        label_id
+    let rows = sqlx::query!(
+        "SELECT id, version, name, role FROM labels WHERE mailbox_id = $1",
+        mailbox_id
     )
-    .fetch_optional(&mut **held)
+    .fetch_all(&mut **held)
     .await?;
-    Ok(match taken {
-        Some(label) => Err(Problem::label_name_taken(
-            label.role.is_none().then_some(label.id),
-        )),
-        None => Ok(name),
-    })
+    let role = |role: Option<&str>| {
+        sync::label_role(role).map_err(|_| sqlx::Error::Decode("an unknown role".into()))
+    };
+    rows.into_iter()
+        .map(|row| {
+            Ok(Label {
+                id: row.id,
+                version: row.version,
+                role: role(row.role.as_deref())?,
+                name: row.name,
+            })
+        })
+        .collect()
 }
 
 /// Deletes a Label, taking it off every Message, and leaves a deletion marker. A Message it was the

@@ -480,7 +480,7 @@ impl<'a> Writes<'a> {
             .tx
             .prepare_cached(
                 r#"SELECT received_at, subject, snippet, "from", "to", cc, read,
-                     starred, answered, id
+                     starred, answered, id, version
                    FROM messages WHERE mailbox_id = ?1 AND thread_id = ?2
                    ORDER BY received_at, id"#,
             )?
@@ -491,6 +491,7 @@ impl<'a> Writes<'a> {
                     snippet: row.get(2)?,
                     people: [row.get(3)?, row.get(4)?, row.get(5)?],
                     shown: Shown {
+                        version: row.get(10)?,
                         read: row.get(6)?,
                         starred: row.get(7)?,
                         answered: row.get(8)?,

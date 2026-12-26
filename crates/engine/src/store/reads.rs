@@ -157,21 +157,24 @@ impl Store {
             // Several can have come in the same second, and only some carry the Label.
             let newest = conn
                 .prepare_cached(
-                    "SELECT m.id FROM view_threads v
+                    "SELECT m.id, m.version FROM view_threads v
                      JOIN messages m ON m.mailbox_id = v.mailbox_id AND m.thread_id = v.thread_id
                        AND m.received_at = v.sorted_at
                      WHERE v.mailbox_id = ?1 AND v.label_id = ?2 AND v.thread_id = ?3
                      ORDER BY m.id DESC",
                 )?
-                .query_map(params![mailbox_id, label_id, thread_id], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+                .query_map(params![mailbox_id, label_id, thread_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(Uuid, i64)>>>()?;
             if newest.len() < 2 {
-                return Ok(newest.first().copied());
+                return Ok(newest.first().map(|(id, _)| *id));
             }
             let mut labels = conn.prepare_cached(LABELS_OF)?;
             let mut shown = Vec::with_capacity(newest.len());
-            for id in &newest {
+            for (id, version) in &newest {
                 shown.push(Shown {
+                    version: *version,
                     read: false,
                     starred: false,
                     answered: false,
@@ -179,11 +182,11 @@ impl Store {
                 });
             }
             let waiting = waiting_on_thread(&conn, mailbox_id, thread_id)?;
-            waiting.lay_over(&mut newest.iter().copied().zip(&mut shown).collect());
+            waiting.lay_over(&mut newest.iter().map(|(id, _)| *id).zip(&mut shown).collect());
             let trash = system_label(&conn, mailbox_id, LabelRole::Trash)?;
             let mut shown = newest.iter().zip(&shown);
             let listed = shown.find(|(_, shown)| shown.is_listed_under(label_id, trash));
-            Ok(listed.map(|(id, _)| *id))
+            Ok(listed.map(|((id, _), _)| *id))
         })
     }
 
@@ -296,6 +299,7 @@ impl Store {
             while let Some(row) = rows.next()? {
                 let id: Uuid = row.get(0)?;
                 shown.push(Shown {
+                    version: row.get(2)?,
                     read: row.get(15)?,
                     starred: row.get(16)?,
                     answered: row.get(17)?,

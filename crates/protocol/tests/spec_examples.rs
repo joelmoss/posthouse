@@ -86,6 +86,7 @@ const TYPES: &[(&str, Rewrite)] = types![
     Message,
     Messages,
     NewDevice,
+    NewName,
     Nudge,
     PasskeyOptions,
     PasskeySignIn,
@@ -271,13 +272,18 @@ fn a_type_that_loses_a_field_is_still_noticed() {
     assert!(fields_known(rewrite::<UserSummary>, &result).is_empty());
 }
 
-/// Without this, a type built for an example listed as not built could go unnoticed.
+/// Without this, a type built for an example listed as not built could go unnoticed. `label.rs` has
+/// only rules, which nothing sends.
 #[test]
 fn every_shared_type_is_listed() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut declared: Vec<String> = Vec::new();
     for file in std::fs::read_dir(folder).unwrap() {
-        let source = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        let path = file.unwrap().path();
+        if path.ends_with("label.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(path).unwrap();
         declared.extend(source.lines().filter_map(|line| {
             let rest = line
                 .strip_prefix("pub struct ")

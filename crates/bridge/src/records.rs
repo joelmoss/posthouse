@@ -365,6 +365,8 @@ pub enum LabelRefusal {
     },
     /// System labels can't be renamed or deleted.
     System,
+    /// The Label to change has been deleted.
+    Gone,
 }
 
 impl From<engine_store::LabelRefusal> for LabelRefusal {
@@ -374,6 +376,7 @@ impl From<engine_store::LabelRefusal> for LabelRefusal {
             engine_store::LabelRefusal::TooLong => LabelRefusal::TooLong,
             engine_store::LabelRefusal::Taken { name } => LabelRefusal::Taken { name },
             engine_store::LabelRefusal::System => LabelRefusal::System,
+            engine_store::LabelRefusal::Gone => LabelRefusal::Gone,
         }
     }
 }
@@ -927,7 +930,11 @@ mod tests {
             label_id,
             name: name.clone(),
         };
-        let rename = protocol::Change::RenameLabel { label_id, name };
+        let rename = protocol::Change::RenameLabel {
+            label_id,
+            name,
+            nested: Vec::new(),
+        };
         let refused = DropReason::Rejected {
             title: "Another label has that name".into(),
         };

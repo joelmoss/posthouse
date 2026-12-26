@@ -597,7 +597,8 @@ downloading a body. A draft is a Message carrying the Drafts label.
   `Work/Clients`. Letters are composed (NFC). What is left has 1 to 255
   characters. No two Labels of a Mailbox, System labels included, have names that
   differ only in case, as Postgres's `lower` compares them. `crates/protocol` has
-  the one copy of this rule, which the server applies and the app checks first.
+  the rule, which the server applies and the app checks first. The server's index has the
+  part about case too, and a test keeps the two in step.
 - **Deleting a Label** removes it from every Message that carries it, in the
   same transaction, so each of those Messages gets the new version. Those nested
   under it stay.
@@ -790,7 +791,8 @@ POST /v1/mailboxes/{mailbox_id}/actions
       "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d32",
       "type": "rename_label",
       "label_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d20",
-      "name": "Everything"
+      "name": "Everything",
+      "nested": []
     }
   ]
 }
@@ -837,6 +839,9 @@ POST /v1/mailboxes/{mailbox_id}/actions
 - **Order:** the server applies a batch's Actions in order, each in its own
   transaction. A rejected Action doesn't stop the rest: later Actions apply to
   whatever the server's state is then.
+- **If the server fails part way,** for a reason of its own, those it applied stay so, and it
+  answers `200` with their results alone. The engine keeps those, and sends the rest in the next
+  batch. If it fails at the first, there is nothing to keep, and it answers `500`.
 - **One result per Action,** in the same order:
   - `applied`, with the version it produced, or the Mailbox's current one when
     it changed nothing;
@@ -883,7 +888,7 @@ POST /v1/mailboxes/{mailbox_id}/actions
 | `save_draft` | `message_id`, `base_raw`, `raw` | Creates or updates a draft (see [Drafts](#drafts)) |
 | `send` | `message_id`, `raw`, `answers`, `first_tried_in` | Sends a draft (see [Sending](#sending)) |
 | `create_label` | `label_id`, `name` | Creates a Label with the ID the Device chose |
-| `rename_label` | `label_id`, `name` | Renames a Label |
+| `rename_label` | `label_id`, `name`, `nested` | Renames a Label, and moves those nested under it along ([below](#renaming-a-label)) |
 | `delete_label` | `label_id` | Deletes a Label and removes it from every Message |
 
 A Flag or Label in both `add` and `remove` ends up removed.
@@ -930,9 +935,6 @@ Junk and adds Inbox. The app does either to one Message at a time, and to none i
 puts no Label on a Message in Junk or Trash. If another Device does so before it hears, the
 Message has both.
 
-**Renaming a Label** changes only that one. The app sends a `rename_label` for each nested
-under it too, in an order in which none asks for a name that another still has.
-
 **Junk changes Threads.** A Message that gains Junk moves to a Thread of its own,
 which no later Message joins, and one that loses it is threaded as if it had just
 arrived, or as it was filed if it is a report of ours that a Delivery failed. When
@@ -941,6 +943,21 @@ applies the `change_labels`, whatever other Labels the Message carries, Trash
 included. A Thread left with no Messages is gone. A Message that carries Junk
 already stays in its Thread. A Device replaying the Action changes only the
 Labels, and gets the new `thread_id` with the changes.
+
+### Renaming a Label
+
+A `rename_label` moves every Label nested under it along, so `Work/Clients` is
+`Jobs/Clients` once `Work` is `Jobs`. The server finds them by the names it has when the Action
+arrives, so one that another Device has just made moves too.
+
+It does all of it or nothing. If any of the new names is another Label's, or is too long, the
+Action is rejected and every one keeps its name. A name that one of them gives up is free to
+another of them.
+
+`nested` is normally empty. It names, as `label_id` and `name`, Labels to move that the server
+can't tell are nested: those of a Label that was
+[made under a name to spare](#labels-made-on-two-devices). One that is gone, or is a System label,
+is passed over.
 
 ### Conflict rules
 
@@ -978,13 +995,20 @@ A `create_label` or `rename_label` whose name another Label has is rejected with
 }
 ```
 
-For a `rename_label`, the Label keeps its name, and the app says why. For a `create_label`,
-which another Device got ahead of, Actions that name the Label may still wait:
+For a `rename_label`, the Label keeps its name, and the app says why, unless a later one that waits
+renames it again or deletes it. For a `create_label`, which another Device got ahead of, Actions
+that name the Label may still wait:
 
-- If one of them deletes it, all that was done to it is forgotten. The person wants
-  neither.
-- If one renames it, it is made under that name instead, by a new Action in the place of
-  the rejected one.
+- If one of them renames it or deletes it, the taken name was only for a while. The Device
+  makes the Label under a name to spare, by a new Action in the place of the rejected one, and
+  leaves the rest to be sent in turn. So each finds what it needs: the mail the Label was put on
+  has it, and a name that a Label gives up in between is free by then. The app says nothing.
+  - The name to spare is the taken one with a number, as in `Work 2`, that no Label has and
+    nothing waiting asks for. If another Device has that one too, the next number is tried.
+  - Labels nested under the taken name are not under this one, so each later `rename_label` of
+    the Label names them in `nested`.
+  - Other Devices may show the name to spare until the rename arrives. If the rename is
+    itself rejected, the Label keeps it, and the app says so.
 - Otherwise the Device puts the Label in `label_id` in its place, in the outbox and in any
   later undo. So mail that was given the one gets the other, and the app says so.
 - With no `label_id`, as for a System label, the Actions that name it are dropped too, and

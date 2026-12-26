@@ -4,9 +4,8 @@
 //! The `messages` table is only ever the server's state. What the apps read is
 //! that with the outbox replayed over it: [`waiting_on_thread`] finds the
 //! changes that lie over a Thread, and [`Shown::replay`] applies one. `labels.rs` does the same for
-//! the Labels themselves. A write
-//! to the outbox works out the rows of the Threads it touches again, so listing
-//! a View costs the same however many Actions wait.
+//! the Labels themselves. A write to the outbox works out the rows of the Threads it touches again,
+//! so listing a View costs the same however many Actions wait.
 
 use std::collections::HashMap;
 
@@ -17,7 +16,7 @@ use posthouse_protocol::{
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use super::labels::{labels_before, labels_now};
+use super::labels::{current_label, labels_before, labels_now};
 use super::reads::{LABELS_OF, labels_of, system_label};
 use super::{Error, Result, Store, Writes};
 
@@ -25,9 +24,16 @@ use super::{Error, Result, Store, Writes};
 /// this leaves room for what surrounds them. One Action always fits.
 const BATCH_BYTES: usize = 60 * 1024;
 
+/// The version in the result of an Action `o` of the Mailbox `?1`, if it is of the History the
+/// store's copy is of.
+pub(super) const RESULT_HERE: &str = "CASE WHEN o.result_history =
+    (SELECT synced_history FROM mailboxes WHERE id = ?1) THEN o.result_version END";
+
 /// What a Message shows of what Actions change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Shown {
+    /// The version of the server's copy that the changes are laid over.
+    pub(super) version: i64,
     pub(super) read: bool,
     pub(super) starred: bool,
     pub(super) answered: bool,
@@ -92,7 +98,8 @@ pub struct LabelChange {
 
 /// The changes waiting on some Messages, in order, as the server will make them.
 pub(super) struct Waiting {
-    changes: Vec<Change>,
+    /// Each with the version in its result, once the server has applied it.
+    changes: Vec<(Change, Option<i64>)>,
     /// Where a Message goes that one of them leaves with no Label.
     inbox: Option<Uuid>,
 }
@@ -103,14 +110,15 @@ impl Waiting {
     fn read(
         conn: &Connection,
         mailbox_id: Uuid,
-        actions: impl Iterator<Item = rusqlite::Result<String>>,
+        actions: impl Iterator<Item = rusqlite::Result<(String, Option<i64>)>>,
     ) -> Result<Waiting> {
         let mut held =
             conn.prepare_cached("SELECT 1 FROM labels WHERE mailbox_id = ?1 AND id = ?2")?;
         let (mut made, mut deleted) = (Vec::new(), Vec::new());
         let mut changes = Vec::new();
         for action in actions {
-            let mut change = serde_json::from_str::<Action>(&action?)?.change;
+            let (action, result) = action?;
+            let mut change = serde_json::from_str::<Action>(&action)?.change;
             match &mut change {
                 Change::ChangeLabels { add, .. } => {
                     let mut known = Vec::with_capacity(add.len());
@@ -131,7 +139,7 @@ impl Waiting {
                 Change::RenameLabel { .. } => continue,
                 Change::DeleteLabel { label_id } => deleted.push(*label_id),
             }
-            changes.push(change);
+            changes.push((change, result));
         }
         let inbox = if changes.is_empty() {
             None
@@ -145,17 +153,22 @@ impl Waiting {
         self.changes.is_empty()
     }
 
-    /// Lays the changes over the Messages, in order. Deleting a Label is for any that carry it.
+    /// Lays the changes over the Messages, in order. Deleting a Label is for any that carry it. One
+    /// the server applied before it sent the Message is in that already, with whatever came after,
+    /// so making it again could leave the Message as the server never had it.
     pub(super) fn lay_over(&self, messages: &mut HashMap<Uuid, &mut Shown>) {
-        for change in &self.changes {
-            if let Change::DeleteLabel { .. } = change {
-                for shown in messages.values_mut() {
+        for (change, result) in &self.changes {
+            let replay = |shown: &mut Shown| {
+                if result.is_none_or(|version| shown.version < version) {
                     shown.replay(change, self.inbox);
                 }
+            };
+            if let Change::DeleteLabel { .. } = change {
+                messages.values_mut().for_each(|shown| replay(shown));
             }
             for message_id in change.message_ids() {
                 if let Some(shown) = messages.get_mut(message_id) {
-                    shown.replay(change, self.inbox);
+                    replay(shown);
                 }
             }
         }
@@ -169,15 +182,17 @@ pub(super) fn waiting_on_thread(
     thread_id: Uuid,
 ) -> Result<Waiting> {
     // A `CROSS JOIN` keeps the order written, or SQLite starts from everything waiting.
-    let mut waiting = conn.prepare_cached(
-        "SELECT action FROM outbox WHERE position IN (
+    let mut waiting = conn.prepare_cached(&format!(
+        "SELECT o.action, {RESULT_HERE} FROM outbox o WHERE o.position IN (
            SELECT o.position FROM messages m
            CROSS JOIN outbox_messages o ON o.mailbox_id = m.mailbox_id AND o.message_id = m.id
            WHERE m.mailbox_id = ?1 AND m.thread_id = ?2
            UNION ALL SELECT position FROM outbox_labels WHERE mailbox_id = ?1)
-         ORDER BY position",
-    )?;
-    let actions = waiting.query_map(params![mailbox_id, thread_id], |row| row.get(0))?;
+         ORDER BY o.position"
+    ))?;
+    let actions = waiting.query_map(params![mailbox_id, thread_id], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
     Waiting::read(conn, mailbox_id, actions)
 }
 
@@ -335,15 +350,9 @@ impl Writes<'_> {
 
     /// These Labels, each once, with any that was replaced under the ID it has now.
     fn current_labels(&self, mailbox_id: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
-        let mut replaced = self
-            .tx
-            .prepare_cached("SELECT new FROM replaced_labels WHERE mailbox_id = ?1 AND old = ?2")?;
         let mut current = Vec::with_capacity(ids.len());
         for id in ids {
-            let new = replaced
-                .query_row(params![mailbox_id, id], |row| row.get(0))
-                .optional()?;
-            let id = new.unwrap_or(*id);
+            let id = current_label(self.tx, mailbox_id, *id)?;
             if !current.contains(&id) {
                 current.push(id);
             }
@@ -365,13 +374,17 @@ impl Writes<'_> {
             .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
         for (position, action) in waiting {
             let mut action: Action = serde_json::from_str(&action)?;
-            let Change::ChangeLabels { add, remove, .. } = &mut action.change else {
-                continue;
+            let mut named: Vec<&mut Uuid> = match &mut action.change {
+                Change::ChangeLabels { add, remove, .. } => add.iter_mut().chain(remove).collect(),
+                Change::RenameLabel { nested, .. } => {
+                    nested.iter_mut().map(|new| &mut new.label_id).collect()
+                }
+                _ => continue,
             };
-            let mut renamed = false;
-            for label in add.iter_mut().chain(remove).filter(|label| **label == old) {
+            named.retain(|label| **label == old);
+            let renamed = !named.is_empty();
+            for label in named {
                 *label = new;
-                renamed = true;
             }
             if renamed {
                 self.touch_under("position = ?1", [position])?;
@@ -426,13 +439,15 @@ impl Writes<'_> {
         let held = self
             .tx
             .prepare_cached(
-                "SELECT read, starred, answered FROM messages WHERE mailbox_id = ?1 AND id = ?2",
+                "SELECT read, starred, answered, version FROM messages
+                 WHERE mailbox_id = ?1 AND id = ?2",
             )?
             .query_row(params![mailbox_id, message_id], |row| {
                 Ok(Shown {
                     read: row.get(0)?,
                     starred: row.get(1)?,
                     answered: row.get(2)?,
+                    version: row.get(3)?,
                     labels: Vec::new(),
                 })
             })
@@ -442,13 +457,15 @@ impl Writes<'_> {
         };
         let mut labels = self.tx.prepare_cached(LABELS_OF)?;
         shown.labels = labels_of(&mut labels, mailbox_id, message_id)?;
-        let mut waiting = self.tx.prepare_cached(
-            "SELECT action FROM outbox WHERE position IN (
+        let mut waiting = self.tx.prepare_cached(&format!(
+            "SELECT o.action, {RESULT_HERE} FROM outbox o WHERE o.position IN (
                SELECT position FROM outbox_messages WHERE mailbox_id = ?1 AND message_id = ?2
                UNION ALL SELECT position FROM outbox_labels WHERE mailbox_id = ?1)
-             ORDER BY position",
-        )?;
-        let actions = waiting.query_map(params![mailbox_id, message_id], |row| row.get(0))?;
+             ORDER BY o.position"
+        ))?;
+        let actions = waiting.query_map(params![mailbox_id, message_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
         Waiting::read(self.tx, mailbox_id, actions)?
             .lay_over(&mut HashMap::from([(message_id, &mut shown)]));
         Ok(Some(shown))
@@ -504,15 +521,6 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Takes one Action out of the outbox, and tells nobody.
-    pub(super) fn take_out(&self, position: i64) -> Result<()> {
-        self.touch_under("position = ?1", [position])?;
-        self.tx
-            .prepare_cached("DELETE FROM outbox WHERE position = ?1")?
-            .execute([position])?;
-        Ok(())
-    }
-
     /// Keeps the results the server gave a batch while it was in `history`. A
     /// rejected Action leaves the outbox for [`Store::dropped_actions`], but for a Label whose name
     /// another has, when [`Writes::label_name_was_taken`] says what to do.
@@ -553,11 +561,26 @@ impl Writes<'_> {
                     Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
                 })
                 .optional()?;
-            if let Some((mailbox_id, position, action)) = rejected
-                && let Change::CreateLabel { label_id, .. } =
-                    serde_json::from_str::<Action>(&action)?.change
-            {
-                return self.label_name_was_taken(mailbox_id, position, label_id, problem);
+            if let Some((mailbox_id, position, action)) = rejected {
+                match serde_json::from_str::<Action>(&action)?.change {
+                    Change::CreateLabel { label_id, name } => {
+                        return self
+                            .label_name_was_taken(mailbox_id, position, label_id, name, problem);
+                    }
+                    // It was only on its way to another name, or to being deleted.
+                    Change::RenameLabel { label_id, .. }
+                        if !self
+                            .changes_after(mailbox_id, label_id, position)?
+                            .is_empty() =>
+                    {
+                        self.touch_under("position = ?1", [position])?;
+                        self.tx
+                            .prepare_cached("DELETE FROM outbox WHERE position = ?1")?
+                            .execute([position])?;
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
             }
         }
         let reason = DropReason::Rejected(problem.clone());
@@ -583,7 +606,7 @@ impl Writes<'_> {
     /// in: a restore may have undone those Actions, so they are sent again
     /// (sync spec, section 5). It happens as soon as the store hears of the
     /// restore, so they go before any Action taken since.
-    pub(super) fn forget_results_before(&self, history: Uuid) -> Result<()> {
+    pub(crate) fn forget_results_before(&self, history: Uuid) -> Result<()> {
         self.tx
             .prepare_cached(
                 "UPDATE outbox SET result_version = NULL, result_history = NULL

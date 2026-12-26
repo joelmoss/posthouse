@@ -14,9 +14,10 @@ use posthouse_engine::sync::transport::{
 };
 use posthouse_protocol::{
     Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Changes, Deleted,
-    DeletedKind, Flag, Label, LabelRole, Labels, MailboxSummary, Me, Message, Messages, Nudge,
-    PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions, Refresh, TokenPair,
-    UserSummary, WorkspaceSummary, change_labels_of, label_name_key,
+    DeletedKind, Flag, Label, LabelNameRefusal, LabelRole, Labels, MailboxSummary, Me, Message,
+    Messages, NewName, Nudge, PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions,
+    Refresh, TokenPair, UserSummary, WorkspaceSummary, change_labels_of, free_label_name,
+    rename_labels,
 };
 use serde::Serialize;
 use tokio::sync::{Barrier, Notify, mpsc, oneshot};
@@ -178,6 +179,8 @@ struct State {
     offline: bool,
     lose_results: bool,
     reject: Option<&'static str>,
+    /// How many Actions of the next batch are applied before the server fails.
+    fail_after: Option<usize>,
     live: LiveState,
 }
 
@@ -233,6 +236,7 @@ impl FakeServer {
                 offline: false,
                 lose_results: false,
                 reject: None,
+                fail_after: None,
                 live: LiveState::default(),
             })),
             events: Arc::new(Mutex::new(Vec::new())),
@@ -502,6 +506,11 @@ impl FakeServer {
     /// The next Actions sent are applied, but their answer is lost.
     pub fn lose_next_results(&self) {
         self.state().lose_results = true;
+    }
+
+    /// The server fails once it has applied this many Actions of the next batch.
+    pub fn fail_after(&self, actions: usize) {
+        self.state().fail_after = Some(actions);
     }
 
     /// The next Action the Device sends is rejected.
@@ -1030,6 +1039,7 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
             let reject = &mut state.reject;
             let results = actions
                 .iter()
+                .take(state.fail_after.take().unwrap_or(actions.len()))
                 .map(|action| act(mailbox, action, reject.take()))
                 .collect();
             json(&ActionResults { results })
@@ -1123,29 +1133,39 @@ fn change(
     mailbox: &mut FakeMailbox,
     change: &Change,
 ) -> Result<(), (u16, &'static str, Option<Uuid>)> {
-    let role = |id: Uuid| {
-        let mut labels = mailbox.labels.iter();
-        labels.find(|label| label.id == id).map(|label| label.role)
-    };
     let with_role = |role| {
         let mut labels = mailbox.labels.iter();
         labels
             .find(|label| label.role == Some(role))
             .map(|label| label.id)
     };
-    if let Change::CreateLabel { label_id, name } | Change::RenameLabel { label_id, name } = change
-    {
-        let key = label_name_key(name);
-        let mut others = mailbox.labels.iter().filter(|label| label.id != *label_id);
-        if let Some(taken) = others.find(|label| label_name_key(&label.name) == key) {
-            let label_id = taken.role.is_none().then_some(taken.id);
-            return Err((422, "label-name-taken", label_id));
+    let refused = |refusal| match refusal {
+        LabelNameRefusal::Empty | LabelNameRefusal::TooLong => (422, "label-name-invalid", None),
+        LabelNameRefusal::Taken(label) => {
+            let label_id = label.role.is_none().then_some(label.id);
+            (422, "label-name-taken", label_id)
         }
-    }
-    if let Change::RenameLabel { label_id, .. } | Change::DeleteLabel { label_id } = change
-        && matches!(role(*label_id), Some(Some(_)))
-    {
-        return Err((422, "system-label", None));
+        LabelNameRefusal::System => (422, "system-label", None),
+    };
+    let held = |id: &Uuid| mailbox.labels.iter().find(|label| label.id == *id);
+    let mut renames = Vec::new();
+    match change {
+        Change::CreateLabel { label_id, name } if held(label_id).is_none() => {
+            let name = free_label_name(mailbox.labels.iter(), name).map_err(refused)?;
+            let label_id = *label_id;
+            renames.push(NewName { label_id, name });
+        }
+        Change::RenameLabel {
+            label_id,
+            name,
+            nested,
+        } => {
+            renames = rename_labels(&mailbox.labels, *label_id, name, nested).map_err(refused)?;
+        }
+        Change::DeleteLabel { label_id } if held(label_id).is_some_and(|l| l.role.is_some()) => {
+            return Err((422, "system-label", None));
+        }
+        _ => {}
     }
     let message_ids = change.message_ids();
     if message_ids.len() > 1000 {
@@ -1189,15 +1209,15 @@ fn change(
                 }
             }
         }
-        Change::CreateLabel { label_id, name } => mailbox.labels.push(Label {
-            id: *label_id,
-            version,
-            name: name.clone(),
-            role: None,
-        }),
-        Change::RenameLabel { label_id, name } => {
-            if let Some(label) = mailbox.labels.iter_mut().find(|l| l.id == *label_id) {
-                (label.name, label.version) = (name.clone(), version);
+        Change::CreateLabel { .. } | Change::RenameLabel { .. } => {
+            for NewName { label_id, name } in renames {
+                mailbox.labels.retain(|label| label.id != label_id);
+                mailbox.labels.push(Label {
+                    id: label_id,
+                    version,
+                    name,
+                    role: None,
+                });
             }
         }
         Change::DeleteLabel { label_id } => {

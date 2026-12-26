@@ -279,3 +279,17 @@ pub async fn many_labels(db: &PgPool, mailbox: Uuid, count: i32) -> Vec<Uuid> {
     write.commit().await.unwrap();
     ids
 }
+
+/// Waits until this many requests are waiting for a lock.
+pub async fn until_blocked(db: &PgPool, requests: i64) {
+    let waiting = "SELECT count(*) FROM pg_stat_activity
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while sqlx::query_scalar::<_, i64>(waiting)
+        .fetch_one(db)
+        .await
+        .unwrap()
+        < requests
+    {
+        tokio::task::yield_now().await;
+    }
+}

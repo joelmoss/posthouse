@@ -211,8 +211,10 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   app asked for, and what `change_labels` returns says so. The server does the same, by the
   same function (`change_labels_of` in `crates/protocol`).
 - **Making, renaming and deleting Labels.** `create_label`, `rename_label` and `delete_label`
-  queue an Action each, or for a rename one for each Label nested under it too. They fail with
-  `LabelRefused`, and queue nothing, if a name is taken or won't do, or for a System label.
+  queue an Action each. A rename moves those nested under the Label too, by the same function as
+  the server's (`rename_labels` in `crates/protocol`), or changes nothing. They fail with
+  `LabelRefused`, and queue nothing, if a name is taken or won't do, for a System label, or
+  if the Label has gone. An ID that another has taken the place of means that one.
   `label_refusal(mailbox, name, renaming)` says so beforehand, as a name is typed. The
   `labels` table stays as the server's. `labels(mailbox)` lays these Actions over it, in
   `crates/engine/src/store/labels.rs`, and deleting a Label is laid over every Message that
@@ -221,24 +223,29 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   `label_name_was_taken` does what [the spec
   says](specs/sync-protocol.md#labels-made-on-two-devices). An Action that names a Label waits
   for the result of the one that makes it, so nothing is sent with an ID the server refused.
+  The Label that takes the place of one made here is stored at version 0, so it is known before
+  the next pull brings it.
 - **Showing it.** `messages` is only ever the server's state. A write that
   changes the outbox works out the rows of the Threads under it again, and
   their places in the Views, with the outbox replayed over their Messages, so
   listing a View costs the same however many Actions wait. `thread()` replays
   it as it reads. `Shown::replay` is the one place that says what an Action
-  does to a Message on the Device.
+  does to a Message on the Device. It passes over a Message whose stored version is the one in
+  the Action's result or later, in the same History: that copy has the change already, and may
+  have later ones that the Action would undo.
 - **Sending.** A Mailbox's sync sends its outbox first, in order, a batch at a
   time, then pulls changes. It pulls first if the store's copy isn't of the History
   the server is in, as before a first sync has ended or after a restore. An Action
   taken while the loop is idle wakes it. One taken while the loop waits after a
   failure doesn't cut that wait short. When the server can't take a batch (a `400`
   or a `500`), the Mailbox still pulls changes, so mail keeps arriving, and the
-  batch is tried again on the next pass.
+  batch is tried again on the next pass. When it answers for only the first of them, those
+  results are kept and the rest go in the next batch.
 - **Leaving.** An Action leaves once the store has synced the version in its
   result, in the same History, in the write that brings that version in.
 - **A Resync** keeps the outbox.
 - **After a restore,** the results from another History are forgotten in the write
-  that records the new one, whether `/v1/me` or a first sync brought it, and
+  that records the new one, whether `/v1/me` or the start of a first sync brought it, and
   those Actions go again under the same IDs, in the order they were taken. Each
   batch names the History in `last_me`, and the server refuses one that names
   another, with `410 changes-expired`. So no later Action goes ahead of them: the
@@ -258,7 +265,8 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   why, then calls `forget_dropped_actions`. A store that becomes another User's
   forgets them.
 - **An older engine** can't read an Action added since, so the store's version went up with
-  `change_labels`, and again with those that change a Label. An older app then says to update, and nothing waiting is lost.
+  `change_labels`, and again with those that change a Label. An older app then says to update,
+  and nothing waiting is lost.
 - **Deleting the store** loses what hasn't been sent. `unsent_actions()` says how
   many, so the app can warn before a sign-out. A `device-revoked` still deletes it
   ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)), and

@@ -4,11 +4,11 @@
 //! **Async.** UniFFI polls a Rust future from Swift's side, on no tokio
 //! runtime. Every async call here goes straight to an engine call that
 //! already runs where tokio is: `body`, `part`, `set_flag`, `change_labels`,
-//! `create_label`, `rename_label`, `delete_label`,
-//! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
-//! onto the engine's own runtime and await its `JoinHandle`, which any executor
-//! can poll, and `stop` only sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio feature nor
-//! a runtime of its own, and it must never call tokio itself.
+//! `create_label`, `rename_label`, `delete_label`, `forget_dropped_actions`,
+//! `sign_out` and `Auth`'s calls spawn their work onto the engine's own runtime
+//! and await its `JoinHandle`, which any executor can poll, and `stop` only
+//! sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio
+//! feature nor a runtime of its own, and it must never call tokio itself.
 
 mod callbacks;
 mod records;
@@ -26,6 +26,12 @@ pub use callbacks::{EngineLogger, Observer, TokenSaveError, TokenStore};
 pub use records::*;
 
 uniffi::setup_scaffolding!();
+
+/// What two Labels' names share when they differ only in case, as the server compares them.
+#[uniffi::export]
+pub fn label_name_key(name: String) -> String {
+    posthouse_protocol::label_name_key(&name)
+}
 
 /// What went with a store in `data_dir` since the last sign-in, or `None` if nothing did. The
 /// engine keeps it as it deletes the store.

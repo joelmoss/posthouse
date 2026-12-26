@@ -7,7 +7,7 @@ use axum::extract::{FromRequest, FromRequestParts, Query, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use posthouse_protocol::PROBLEM_PREFIX;
+use posthouse_protocol::{LabelNameRefusal, PROBLEM_PREFIX};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
@@ -164,7 +164,7 @@ impl Problem {
 
     /// An Action's rejection: another Label has the name. A person's own is named, so the Device
     /// can use it in place of the one it made.
-    pub fn label_name_taken(label_id: Option<Uuid>) -> Self {
+    fn label_name_taken(label_id: Option<Uuid>) -> Self {
         Self {
             label_id,
             ..Self::new(
@@ -175,8 +175,19 @@ impl Problem {
         }
     }
 
+    /// An Action's rejection: the name won't do, or the server can't take it.
+    pub fn label_name(refusal: LabelNameRefusal<'_>) -> Self {
+        match refusal {
+            LabelNameRefusal::Empty | LabelNameRefusal::TooLong => Self::label_name_invalid(),
+            LabelNameRefusal::Taken(label) => {
+                Self::label_name_taken(label.role.is_none().then_some(label.id))
+            }
+            LabelNameRefusal::System => Self::system_label("System labels can't be renamed"),
+        }
+    }
+
     /// An Action's rejection. The app refuses such a name first.
-    pub const fn label_name_invalid() -> Self {
+    const fn label_name_invalid() -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "label-name-invalid",
@@ -198,6 +209,11 @@ impl Problem {
                 "Too many attempts",
             )
         }
+    }
+
+    /// Whether something went wrong on our side, so it may work next time.
+    pub fn is_ours(&self) -> bool {
+        self.status == StatusCode::INTERNAL_SERVER_ERROR
     }
 
     /// Something went wrong on our side. The details go to the log, not the caller.

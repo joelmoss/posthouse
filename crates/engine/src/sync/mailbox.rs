@@ -168,7 +168,9 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
         }
         let ids: Vec<Uuid> = batch.iter().map(|action| action.id).collect();
         let results = cx.session.act(mailbox_id, history, batch).await?.results;
-        if !results.iter().map(|result| &result.id).eq(&ids) {
+        // There are fewer when the server failed part way. The rest are the next batch.
+        let answered = results.iter().map(|result| result.id);
+        if results.is_empty() || !answered.eq(ids.into_iter().take(results.len())) {
             return Err(Failure::Bug("results for other Actions than sent".into()));
         }
         sent = true;
@@ -229,6 +231,8 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let (version, history) = (labels.version, labels.history);
     let label_ids: Vec<Uuid> = labels.labels.iter().map(|l| l.id).collect();
     cx.write(move |w| {
+        // A result of another history says nothing of the versions that come now.
+        w.forget_results_before(history)?;
         for label in &labels.labels {
             w.replace_label(mailbox_id, label)?;
         }

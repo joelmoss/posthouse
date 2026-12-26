@@ -2,17 +2,20 @@
 //! before it syncs is what the server will make of it (docs/specs/sync-protocol.md, section 9).
 
 use icu_normalizer::ComposingNormalizerBorrowed;
+use std::collections::HashMap;
 use uuid::Uuid;
 
+use crate::{Label, NewName};
+
 /// The most characters a Label's name has.
-pub const MAX_LABEL_NAME: usize = 255;
+const MAX_LABEL_NAME: usize = 255;
 
 /// The name to keep for a Label that a person called this. Each part between slashes loses the
 /// spaces around it, a run of spaces inside one becomes a single space, and a part with nothing in
 /// it goes, so `/Work//Clients /` is `Work/Clients`. Empty if nothing is left. Control characters
 /// count as spaces: Postgres can't store some of them, and no list can show any. Letters are
 /// composed (NFC), or two names that look the same could both be taken.
-pub fn tidy_label_name(name: &str) -> String {
+fn tidy_label_name(name: &str) -> String {
     let composed = ComposingNormalizerBorrowed::new_nfc().normalize(name);
     let parts = composed.split('/').map(|part| {
         part.split(|c: char| c.is_whitespace() || c.is_control())
@@ -26,9 +29,92 @@ pub fn tidy_label_name(name: &str) -> String {
         .join("/")
 }
 
-/// Whether a tidied name is one a Label can have.
-pub fn is_label_name(tidied: &str) -> bool {
-    !tidied.is_empty() && tidied.chars().count() <= MAX_LABEL_NAME
+/// Why a Label can't have a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelNameRefusal<'l> {
+    /// Nothing is left of it once it is tidied.
+    Empty,
+    TooLong,
+    /// This Label has it, ignoring case.
+    Taken(&'l Label),
+    /// It would rename a System label.
+    System,
+}
+
+/// The name to keep for a Label called this, if none of `labels` has it.
+pub fn free_label_name<'l>(
+    mut labels: impl Iterator<Item = &'l Label>,
+    name: &str,
+) -> Result<String, LabelNameRefusal<'l>> {
+    let name = kept_name(name)?;
+    let key = label_name_key(&name);
+    match labels.find(|label| label_name_key(&label.name) == key) {
+        Some(taken) => Err(LabelNameRefusal::Taken(taken)),
+        None => Ok(name),
+    }
+}
+
+fn kept_name(name: &str) -> Result<String, LabelNameRefusal<'static>> {
+    let name = tidy_label_name(name);
+    if name.is_empty() {
+        Err(LabelNameRefusal::Empty)
+    } else if name.chars().count() > MAX_LABEL_NAME {
+        Err(LabelNameRefusal::TooLong)
+    } else {
+        Ok(name)
+    }
+}
+
+/// What `rename_label` does to a Mailbox's `labels`: the new name of the Label, of each nested under
+/// it, and of those in `nested` that are there. One that can't have its new name refuses them all.
+/// Any that has it already is left out. If the Label is gone, there are none.
+pub fn rename_labels<'l>(
+    labels: &'l [Label],
+    label_id: Uuid,
+    name: &str,
+    nested: &[NewName],
+) -> Result<Vec<NewName>, LabelNameRefusal<'l>> {
+    let Some(label) = labels.iter().find(|label| label.id == label_id) else {
+        return Ok(Vec::new());
+    };
+    if label.role.is_some() {
+        return Err(LabelNameRefusal::System);
+    }
+    let name = free_label_name(labels.iter().filter(|other| other.id != label_id), name)?;
+    let under = label_name_key(&label.name) + "/";
+    let length = label.name.chars().count();
+    let mut renames = Vec::new();
+    // The names in use once all have moved, beginning with those that stay.
+    let mut taken = HashMap::with_capacity(labels.len());
+    for other in labels {
+        let key = label_name_key(&other.name);
+        let own = other.role.is_none();
+        let new = if other.id == label_id {
+            name.clone()
+        } else if let Some(new) = nested.iter().find(|new| own && new.label_id == other.id) {
+            kept_name(&new.name)?
+        } else if own && key.starts_with(&under) {
+            let rest: String = other.name.chars().skip(length).collect();
+            kept_name(&format!("{name}{rest}"))?
+        } else {
+            taken.insert(key, other);
+            continue;
+        };
+        renames.push((other, new));
+    }
+    for (label, new) in &renames {
+        if let Some(taken) = taken.insert(label_name_key(new), label) {
+            return Err(LabelNameRefusal::Taken(taken));
+        }
+    }
+    let changed = renames
+        .into_iter()
+        .filter(|(label, new)| label.name != *new);
+    let renamed = changed.map(|(label, name)| NewName {
+        label_id: label.id,
+        name,
+    });
+    Ok(renamed.collect())
 }
 
 /// What two names share when they differ only in case. No two Labels of a Mailbox have the same.
@@ -87,10 +173,79 @@ mod tests {
 
     #[test]
     fn a_name_has_a_character_and_no_more_than_the_most() {
-        assert!(!is_label_name(""));
+        assert_eq!(kept_name(" / "), Err(LabelNameRefusal::Empty));
         // Two bytes each.
-        assert!(is_label_name(&"é".repeat(MAX_LABEL_NAME)));
-        assert!(!is_label_name(&"é".repeat(MAX_LABEL_NAME + 1)));
+        assert!(kept_name(&"é".repeat(MAX_LABEL_NAME)).is_ok());
+        let long = "é".repeat(MAX_LABEL_NAME + 1);
+        assert_eq!(kept_name(&long), Err(LabelNameRefusal::TooLong));
+    }
+
+    /// The names once the first has been renamed, or the Label in the way.
+    fn renamed(names: &[&str], to: &str, nested: &[(u128, &str)]) -> Result<Vec<String>, String> {
+        let label = |(n, name): (u128, &&str)| Label {
+            id: Uuid::from_u128(n),
+            version: 1,
+            name: (*name).into(),
+            role: (*name == "Inbox").then_some(crate::LabelRole::Inbox),
+        };
+        let mut labels: Vec<Label> = (0..).zip(names).map(label).collect();
+        let new = |(n, name): &(u128, &str)| NewName {
+            label_id: Uuid::from_u128(*n),
+            name: (*name).into(),
+        };
+        let nested: Vec<_> = nested.iter().map(new).collect();
+        let renames = rename_labels(&labels, Uuid::nil(), to, &nested);
+        let renames = renames.map_err(|refusal| match refusal {
+            LabelNameRefusal::Taken(label) => label.name.clone(),
+            other => format!("{other:?}"),
+        })?;
+        for new in renames {
+            let mut labels = labels.iter_mut();
+            labels.find(|l| l.id == new.label_id).unwrap().name = new.name;
+        }
+        Ok(labels.into_iter().map(|label| label.name).collect())
+    }
+
+    #[test]
+    fn a_rename_moves_those_nested_under_it_or_none() {
+        let long = "é".repeat(MAX_LABEL_NAME);
+        type Case<'a> = (&'a [&'a str], &'a str, &'a [(u128, &'a str)], &'a [&'a str]);
+        let moved: [Case; 4] = [
+            (
+                &["Work", "work/A", "Work/A/B", "Workshop"],
+                "Job",
+                &[],
+                &["Job", "Job/A", "Job/A/B", "Workshop"],
+            ),
+            (
+                &["Work", "Work/B", "Work/A/B"],
+                "Work/A",
+                &[],
+                &["Work/A", "Work/A/B", "Work/A/A/B"],
+            ),
+            (&["Up/In", "Up/In/In"], "Up", &[], &["Up", "Up/In"]),
+            // Those it is told of, though its own name doesn't say so. One is gone.
+            (
+                &["Work 2", "Work/A", "Work/B"],
+                "Job",
+                &[(1, "Job/A"), (9, "Job/C")],
+                &["Job", "Job/A", "Work/B"],
+            ),
+        ];
+        for (names, to, nested, after) in moved {
+            assert_eq!(renamed(names, to, nested).unwrap(), after);
+        }
+        type Refused<'a> = (&'a [&'a str], &'a str, &'a [(u128, &'a str)], &'a str);
+        let refused: [Refused; 5] = [
+            (&["Work", "Job"], "JOB", &[], "Job"),
+            (&["Work", "Work/A", "Job/a"], "Job", &[], "Job/a"),
+            (&["W", "W/A", "Work/A"], "Job", &[(2, "Job/A")], "W/A"),
+            (&["Inbox"], "Post", &[], "System"),
+            (&["W", "W/A"], &long, &[], "TooLong"),
+        ];
+        for (names, to, nested, why) in refused {
+            assert_eq!(renamed(names, to, nested).unwrap_err(), why);
+        }
     }
 
     #[test]

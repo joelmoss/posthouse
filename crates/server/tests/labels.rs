@@ -103,7 +103,8 @@ fn create(label: Uuid, name: &str) -> Value {
 }
 
 fn rename(label: Uuid, name: &str) -> Value {
-    json!({ "id": Uuid::now_v7(), "type": "rename_label", "label_id": label, "name": name })
+    json!({ "id": Uuid::now_v7(), "type": "rename_label",
+            "label_id": label, "name": name, "nested": [] })
 }
 
 fn delete(label: Uuid) -> Value {
@@ -134,6 +135,7 @@ async fn a_label_is_made_put_on_mail_renamed_and_deleted(db: PgPool) {
 
     let made = create(work, " Work / Clients/");
     joel.applied(&made, start + 1).await;
+    assert_eq!(joel.names().await, ["Work/Clients"], "it is tidied");
     joel.applied(&change(named, &[work], &[]), start + 2).await;
     joel.applied(&rename(work, "Jobs"), start + 3).await;
 
@@ -232,6 +234,42 @@ async fn a_name_that_is_taken_or_wont_do_is_refused_and_changes_nothing(db: PgPo
         .await;
 }
 
+/// `Work/B` goes to where `Work/A/B` was.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_rename_takes_those_nested_under_it_along_or_changes_nothing(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let work = joel.label("Work").await;
+    let a = joel.label("work/B").await;
+    let b = joel.label("Work/A/B").await;
+    let other = joel.label("Workshop").await;
+    let named = joel.label("Old/C").await;
+    let before = joel.version().await;
+
+    let mut action = rename(work, "Work/A");
+    action["nested"] = json!([{ "label_id": named, "name": "Work/A/C" }]);
+    joel.applied(&action, before + 1).await;
+
+    let label = |id, name| json!({ "id": id, "version": before + 1, "name": name, "role": null });
+    let mut labels = [
+        label(work, "Work/A"),
+        label(a, "Work/A/B"),
+        label(b, "Work/A/A/B"),
+        label(named, "Work/A/C"),
+    ];
+    labels.sort_by_key(|label| label["id"].to_string());
+    assert_eq!(joel.changes(before).await["labels"], json!(labels));
+
+    let names = joel.names().await;
+    joel.act(&rename(other, "Jobs/b")).await;
+    let refused = joel.act(&rename(work, "Jobs")).await;
+    assert_eq!(refused["problem"]["label_id"], json!(other));
+    let long = joel.act(&rename(work, &"é".repeat(255))).await;
+    let invalid = "https://posthouse.email/problems/label-name-invalid";
+    assert_eq!(long["problem"]["type"], invalid);
+    joel.act(&rename(other, "Workshop")).await;
+    assert_eq!(joel.names().await, names);
+}
+
 /// The app refuses a name by `label_name_key`, and the server by its index on `lower(name)`. Rust
 /// may know letters of a newer Unicode, which Postgres takes for no letter yet. There the app is the
 /// stricter.
@@ -314,7 +352,14 @@ async fn two_devices_that_make_the_same_label_at_once_leave_one(db: PgPool) {
         create(Uuid::now_v7(), "WORK"),
     ];
 
-    let (one, other) = tokio::join!(joel.act(&made[0]), joel.act(&made[1]));
+    // Holds the Mailbox until both are waiting for it.
+    let held = begin(&db, joel.mailbox).await;
+    let release = async {
+        until_blocked(&db, 2).await;
+        drop(held);
+    };
+
+    let (one, other, ()) = tokio::join!(joel.act(&made[0]), joel.act(&made[1]), release);
 
     let first = usize::from(other["status"] == "applied");
     let results = [one, other];

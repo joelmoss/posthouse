@@ -9,7 +9,9 @@ mod label;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use label::{MAX_LABEL_NAME, change_labels_of, is_label_name, label_name_key, tidy_label_name};
+pub use label::{
+    LabelNameRefusal, change_labels_of, free_label_name, label_name_key, rename_labels,
+};
 
 /// `GET /v1/me`: what the User can open (section 3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,18 +330,16 @@ pub enum Change {
         remove: Vec<Flag>,
     },
     /// Makes a Label, with the ID the Device chose.
-    CreateLabel {
-        label_id: Uuid,
-        name: String,
-    },
+    CreateLabel { label_id: Uuid, name: String },
+    /// Renames a Label and those nested under it, all or none.
     RenameLabel {
         label_id: Uuid,
         name: String,
+        /// More to rename with it, whose names on the server don't say that they are nested in it.
+        nested: Vec<NewName>,
     },
     /// Takes the Label off every Message, and removes it.
-    DeleteLabel {
-        label_id: Uuid,
-    },
+    DeleteLabel { label_id: Uuid },
 }
 
 impl Change {
@@ -356,7 +356,15 @@ impl Change {
     }
 }
 
-/// What became of each Action in a batch, in the same order.
+/// A Label's new name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewName {
+    pub label_id: Uuid,
+    pub name: String,
+}
+
+/// What became of each Action in a batch, in the same order. If the server failed part way, only
+/// those before that are here, and the Device sends the rest again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionResults {
     pub results: Vec<ActionResult>,
