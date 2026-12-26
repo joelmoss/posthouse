@@ -1503,3 +1503,198 @@ fn names(action: &Action) -> usize {
         &action.change;
     message_ids.len()
 }
+
+// Deleting
+
+impl Mixed {
+    fn trash(&self) -> Uuid {
+        self.device
+            .server
+            .label(self.device.mailbox, LabelRole::Trash)
+    }
+
+    /// As the app does: Trash is added, and the other Labels stay.
+    async fn delete(&self, messages: &[Message]) -> Vec<LabelChange> {
+        self.change(vec![LabelChange {
+            message_ids: messages.iter().map(|m| m.id).collect(),
+            add: vec![self.trash()],
+            remove: vec![],
+        }])
+        .await
+    }
+
+    /// These Labels, one list for each Message, with Trash on the Messages at `places` too.
+    fn trashed(&self, mut labels: Vec<Vec<Uuid>>, places: &[usize]) -> Vec<Vec<Uuid>> {
+        for &place in places {
+            labels[place].push(self.trash());
+            labels[place].sort_unstable();
+        }
+        labels
+    }
+
+    /// How many Messages the Thread's row in each View counts, for those that list it.
+    fn counts(&self) -> Vec<(String, i64)> {
+        let labels = self.device.store().labels(self.device.mailbox).unwrap();
+        let count = |label: Label| Some((label.name, self.row_in(label.id)?.message_count));
+        labels.into_iter().filter_map(count).collect()
+    }
+
+    async fn go_offline(&self) {
+        let d = &self.device;
+        d.server.set_offline(true);
+        d.recorder.failure_after(|| d.engine.sync_now()).await;
+    }
+
+    async fn go_online(&self) {
+        let d = &self.device;
+        d.server.set_offline(false);
+        d.recorder.idle_after(|| d.engine.sync_now()).await;
+        assert!(d.outbox_is_empty());
+    }
+}
+
+fn counted(counts: &[(&str, i64)]) -> Vec<(String, i64)> {
+    counts
+        .iter()
+        .map(|(name, n)| ((*name).into(), *n))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_thread_deleted_offline_is_only_in_trash_and_undo_puts_each_message_back() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let before = m.counts();
+    assert_eq!(
+        before,
+        counted(&[("Archive", 5), ("Inbox", 5), ("Sent", 5), ("Work", 5)])
+    );
+    m.go_offline().await;
+
+    let deleted = m.delete(&m.messages).await;
+
+    let trashed = m.trashed(m.before(), &[0, 1, 2, 3, 4]);
+    assert_eq!(m.labels(), [trashed.clone(), m.before()]);
+    assert_eq!(m.counts(), counted(&[("Trash", 5)]));
+    let labels = d.store().thread_labels(d.mailbox, d.message.thread_id);
+    assert_eq!(labels.unwrap(), [m.trash()]);
+    m.go_online().await;
+    assert_eq!(m.labels(), [trashed.clone(), trashed]);
+    assert_eq!(m.counts(), counted(&[("Trash", 5)]));
+
+    m.go_offline().await;
+    m.undo(deleted).await;
+    assert_eq!(m.labels()[0], m.before());
+    assert_eq!(m.counts(), before);
+    m.go_online().await;
+    assert_eq!(m.labels(), [m.before(), m.before()]);
+    assert_eq!(m.counts(), before);
+}
+
+/// The Message deleted is the only one Starred, the only one unread, and the newest in Inbox.
+#[tokio::test(start_paused = true)]
+async fn deleting_one_message_takes_it_out_of_its_threads_other_rows() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    let gone = &m.messages[3];
+    let rest: Vec<_> = m
+        .messages
+        .iter()
+        .map(|m| m.id)
+        .filter(|id| *id != gone.id)
+        .collect();
+    for (messages, flag) in [(rest, Flag::Read), (vec![gone.id], Flag::Starred)] {
+        let set = d.engine.set_flag(d.mailbox, messages, flag, true).await;
+        assert!(!set.unwrap().is_empty());
+    }
+    let row = m.row_in(m.inbox).unwrap();
+    assert!(row.unread && row.starred);
+
+    m.delete(std::slice::from_ref(gone)).await;
+
+    // It was the only one in Archive.
+    assert_eq!(
+        m.counts(),
+        counted(&[("Inbox", 4), ("Sent", 4), ("Trash", 1), ("Work", 4)])
+    );
+    let row = m.row_in(m.inbox).unwrap();
+    assert_eq!(row.sorted_at, m.messages[1].received_at);
+    assert_eq!(row.received_at, m.messages[4].received_at);
+    assert!(!row.unread && !row.starred);
+    let row = m.row_in(m.trash()).unwrap();
+    assert_eq!(row.sorted_at, gone.received_at);
+    assert_eq!(row.received_at, gone.received_at);
+    assert!(row.unread && row.starred);
+}
+
+/// One of its Messages was in Trash already, so it stays there.
+#[tokio::test(start_paused = true)]
+async fn undoing_the_delete_of_a_thread_partly_in_trash_leaves_what_was_there() {
+    let m = Mixed::new().await;
+    m.go_offline().await;
+    let first = m.delete(&m.messages[1..2]).await;
+    let deleted = m.delete(&m.messages).await;
+    assert_eq!(m.counts(), counted(&[("Trash", 5)]));
+
+    m.undo(deleted).await;
+    assert_eq!(m.labels()[0], m.trashed(m.before(), &[1]));
+    m.undo(first).await;
+    assert_eq!(m.labels()[0], m.before());
+    m.go_online().await;
+    assert_eq!(m.labels(), [m.before(), m.before()]);
+}
+
+/// The reply comes while the delete waits, or after it has synced.
+#[tokio::test(start_paused = true)]
+async fn a_reply_to_a_deleted_thread_shows_alone_and_the_rest_stay_in_trash() {
+    for waiting in [true, false] {
+        let m = Mixed::new().await;
+        let d = &m.device;
+        m.go_offline().await;
+        let deleted = m.delete(&m.messages).await;
+        if !waiting {
+            m.go_online().await;
+        }
+        let new = reply(d, d.message.thread_id, &[m.inbox]);
+        m.go_online().await;
+
+        assert_eq!(m.counts(), counted(&[("Inbox", 1), ("Trash", 5)]));
+        let row = m.row_in(m.inbox).unwrap();
+        assert_eq!(row.sorted_at, new.received_at);
+        assert_eq!(row.people, [new.from.clone(), new.to.clone()].concat());
+        let row = m.row_in(m.trash()).unwrap();
+        assert_eq!(row.received_at, m.messages[4].received_at);
+        let mut labels = m.trashed(m.before(), &[0, 1, 2, 3, 4]);
+        labels.push(vec![m.inbox]);
+        assert_eq!(m.labels()[0], labels);
+
+        // Undoing the delete brings the rest back beside it.
+        m.undo(deleted).await;
+        assert_eq!(m.row_in(m.trash()), None);
+        assert_eq!(m.row_in(m.inbox).unwrap().message_count, 6);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_archive_then_a_delete_are_undone_in_order() {
+    for offline in [true, false] {
+        let m = Mixed::new().await;
+        m.go_offline().await;
+        let archived = m.archive().await;
+        let deleted = m.delete(&m.messages).await;
+        assert_eq!(m.counts(), counted(&[("Trash", 5)]));
+        if !offline {
+            m.go_online().await;
+        }
+
+        m.undo(deleted).await;
+        assert_eq!(m.labels()[0], m.archived());
+        assert_eq!(m.row_in(m.trash()), None);
+        assert!(m.row_in(m.archive).is_some() && m.row_in(m.inbox).is_none());
+        m.undo(archived).await;
+        assert_eq!(m.labels()[0], m.before());
+
+        m.go_online().await;
+        assert_eq!(m.labels(), [m.before(), m.before()]);
+    }
+}

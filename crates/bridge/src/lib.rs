@@ -211,7 +211,8 @@ impl Engine {
         Ok(labels.into_iter().map(Into::into).collect())
     }
 
-    /// The IDs of the Thread's Labels, which are its Messages'.
+    /// The IDs of the Labels whose Views list the Thread: those of its Messages, but only Trash for
+    /// one in Trash.
     pub fn thread_labels(
         &self,
         mailbox_id: Uuid,
@@ -242,7 +243,7 @@ impl Engine {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    /// The Thread's Messages, oldest first.
+    /// The Thread's Messages, those in Trash included, oldest first.
     pub fn thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>, EngineError> {
         let messages = self.store()?.thread(mailbox_id, thread_id)?;
         messages.into_iter().map(TryInto::try_into).collect()

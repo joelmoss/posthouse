@@ -275,6 +275,7 @@ impl FakeServer {
             ("Inbox", LabelRole::Inbox),
             ("Archive", LabelRole::Archive),
             ("Sent", LabelRole::Sent),
+            ("Trash", LabelRole::Trash),
         ] {
             mailbox.labels.push(Label {
                 id: Uuid::now_v7(),
