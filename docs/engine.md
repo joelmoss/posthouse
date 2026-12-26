@@ -120,10 +120,10 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
 - `thread(mailbox, thread_id)` returns all the Thread's Messages, those in Trash
   included, oldest first.
 - Both show the outbox's Actions as if the server had applied them.
-- `listed_message(view, thread_id)` returns the Message that puts the Thread in the
-  View, and `thread_of(mailbox, message_id)` the Thread that a Message is in now. The
-  server moves a Message to another as it gains Junk or loses it, or when Threads merge,
-  so with these an app can follow it.
+- `listed_message(view, thread_id)` returns the newest Message that puts the Thread in
+  the View, with the outbox laid over it, and `thread_of(mailbox, message_id)` the
+  Thread that a Message is in now. The server moves a Message to another as it gains
+  Junk or loses it, or when Threads merge, so with these an app can follow it.
 
 Times sort as text. This works because the server sends every time in one
 form, in UTC to the second.
@@ -1004,7 +1004,8 @@ reading:
   makes them one at a time, in order, offers each one the person asked for to
   undo, and has VoiceOver say what it did. `move` archives a Thread, deletes it or
   one of its Messages, takes either out of Trash, or marks a Message as Junk or as not
-  Junk. `canMove` says whether it can,
+  Junk. A command on a Thread is for one part of it, those in Trash, those in Junk or
+  the rest, and `part` says which for a View. `canMove` says whether it can,
   and `isLeaving` whether a Thread is out of a View or about to be: a list still shows
   one that is being moved until it reloads. Both replay the moves asked for, undos
   included, over what the store holds. A Message that became Read by itself

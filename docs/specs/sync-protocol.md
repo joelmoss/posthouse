@@ -908,13 +908,14 @@ every Label a person made that the Message carries
 ([ADR 0036](../adr/0036-junk-keeps-no-other-label-but-sent.md)). Marking as not Junk removes
 Junk and adds Inbox. The app does either to one Message at a time, and to none in Trash.
 
-**Junk changes Threads.** A Message that gains Junk moves to a Thread of its
-own, which no later Message joins, and one that loses it is threaded as if it had
-just arrived. When several gain it in one Action, each gets its own. The server
-does this when it applies the `change_labels`, whatever other Labels the Message
-carries, Trash included. A Thread left with no Messages is gone. A Message that
-carries Junk already stays in its Thread. A Device replaying the Action
-changes only the Labels, and gets the new `thread_id` with the changes.
+**Junk changes Threads.** A Message that gains Junk moves to a Thread of its own,
+which no later Message joins, and one that loses it is threaded as if it had just
+arrived, or as it was filed if it is a report of ours that a Delivery failed. When
+several gain it in one Action, each gets its own. The server does this when it
+applies the `change_labels`, whatever other Labels the Message carries, Trash
+included. A Thread left with no Messages is gone. A Message that carries Junk
+already stays in its Thread. A Device replaying the Action changes only the
+Labels, and gets the new `thread_id` with the changes.
 
 ### Conflict rules
 

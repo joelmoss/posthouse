@@ -156,7 +156,9 @@ Mailbox:
 - **Junk is never threaded with other mail.** A Message filed as Junk starts
   a Thread of its own, which no later Message joins. So does one that is marked
   as Junk later. One taken out of Junk is threaded by these same rules, as if it
-  had just arrived (`thread_again` in `crates/server/src/ingest.rs`).
+  had just arrived (`thread_again` in `crates/server/src/ingest.rs`), except that a
+  [report of ours](sending-mail.md#telling-the-sender) goes back to the Thread of the
+  message it is about.
 
 Each Message's linked Message-IDs are kept in `message_references`, as their
 hashes, so a parent arriving late finds its replies.

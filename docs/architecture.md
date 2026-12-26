@@ -669,7 +669,7 @@ supports macOS 26 and later.
   The next Thread, held keys and undo work as for archiving, but in every View, since a
   deleted Thread leaves them all. It leaves the reader whatever View is on show. As with
   archiving, the Thread goes as it is when the change is made, a reply that has just come
-  included.
+  included, but for any of it in Junk ([below](#junk)).
 - **One Message:** each open Message has a button for it, and the Message menu has
   Delete Message (`⌥⌃⌘⌫`), for the Message with the keyboard. While the keyboard is in the
   reader but in none of them, it is for the reader's only Message, if it has one. Only that
@@ -693,8 +693,9 @@ supports macOS 26 and later.
 
 - **One Message** is marked, never a whole Thread. In the reader it is the one that Delete
   Message is for, and each open Message has a button. In the list it is the selected
-  Thread's only Message, not counting any in Trash. For a Thread of several the commands are
-  off there, since it doesn't say which is meant.
+  Thread's only Message, or in the Junk View its only one in Junk, not counting any in
+  Trash. For a Thread of several the commands are off there, since it doesn't say which is
+  meant.
 - **Keys:** `!` marks as Junk, in the Thread list and the reader. The Message menu (`⇧⌘J`,
   as Mail's Move to Junk) and the toolbar do the same. For a Message in Junk those two and
   its button become Mark as Not Junk, and `!` does nothing.
@@ -705,11 +706,17 @@ supports macOS 26 and later.
   the Junk View.
 - **Its Thread** changes once the server has heard. Until then the Message is among the rest
   of its old Thread, with a mark, and the Junk View lists that Thread. The selection then
-  goes with the Message to its new Thread, and so does the reader if it showed the same
-  Thread, or one with nothing left in it. The Message stays open, with its images, where it
-  was on screen, and those it joins are closed. A reader opened from another View stays on
-  the rest of the Thread.
-- **Undo** puts back the Labels the Message had, and the server threads it again.
+  goes with the Message to its new Thread. So does the reader if it showed the same Thread,
+  opened from the View on show, or a Thread with nothing left in it. The Message stays open,
+  with its images, where it was on screen, and those it joins are closed. A reader opened
+  from another View stays on the rest of the Thread.
+- **Commands on such a Thread** (archiving, deleting, marking as read and starring) are for
+  its Messages in Junk alone from the Junk View, or in a reader opened from there. From any
+  other View they are for the rest alone. A Thread whose mail is all in Junk is for all of
+  it from any View. Mail in Trash is apart, as [above](#deleting).
+- **Undo** puts back the Labels the Message had, and the server threads it again. An undo or
+  a redo that puts it back in Junk also takes it out of Inbox and Archive, wherever another
+  Device has moved it since.
 - **In Trash** nothing is marked. A Message in Junk and Trash both shows in Trash, and goes
   back to Junk when it comes out.
 - **Without a Junk** in the Mailbox, the commands are off.
@@ -727,7 +734,8 @@ supports macOS 26 and later.
   selected in the list.
 - **Which Messages:** marking a Thread as read, or taking its star off, is for all
   of its Messages. Marking it as unread, or starring it, is for the newest. Those in
-  Trash count only in the Trash View, and there they alone do.
+  Trash count only in the Trash View, and there they alone do. A Message in Junk that is
+  still among others counts [as for the other commands](#junk).
 - **Undo** makes the opposite change to the Messages that changed. A Message that
   became Read by itself has nothing to undo.
 - **A change the outbox gave up** is explained below the Thread list until the
