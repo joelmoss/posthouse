@@ -221,7 +221,9 @@ public final class MailActions {
         }
     }
 
-    /// The Messages that marking this part of the Thread is for.
+    /// The Messages that marking this part of the Thread is for. When a change asked for has just
+    /// left none in it, that is the others out of Trash. But when none are in Junk and no change is
+    /// on its way, the server has moved those that were, and the others are genuine.
     private func markable(_ part: ThreadPart, of threadID: Uuid, in mailboxID: Uuid) -> [Uuid] {
         guard let engine = session?.engine,
             let labels = try? engine.systemLabels(of: mailboxID),
@@ -229,7 +231,8 @@ public final class MailActions {
         else { return [] }
         let after = afterPending(thread, of: threadID, labels: labels)
         let held = after.filter { part.holds($0, labels) }
-        if part == .trash || !held.isEmpty { return held.map(\.id) }
+        let moved = part == .junk && !isPending(threadID)
+        if part == .trash || moved || !held.isEmpty { return held.map(\.id) }
         return after.filter { !ThreadPart.trash.holds($0, labels) }.map(\.id)
     }
 
@@ -247,9 +250,10 @@ public final class MailActions {
     }
 
     /// The part of a Thread in the list that a command on it is for, in the View of the Label with
-    /// this role: in Trash its Messages there, in Junk those there, and in any other the rest. A
-    /// Thread whose Messages out of Trash are all in Junk is for those from any View. The Messages
-    /// are given too when the Thread's row describes others with them.
+    /// this role: in Trash its Messages there, in Junk those there, and in any other the rest. In
+    /// Junk that holds when none are left there, since the list may not have read yet that the
+    /// server moved them. A Thread whose Messages out of Trash are all in Junk is for those from
+    /// any View. The Messages are given too when the Thread's row describes others with them.
     public func part(
         of threadID: Uuid, in mailboxID: Uuid, role: LabelRole?
     ) -> (part: ThreadPart, messages: [Message]?) {
@@ -259,12 +263,12 @@ public final class MailActions {
             let carried = try? engine.threadLabels(mailboxId: mailboxID, threadId: threadID),
             carried.contains(junk),
             let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
-        else { return (.rest, nil) }
+        else { return (role == .junk ? .junk : .rest, nil) }
         let inJunk = thread.filter { ThreadPart.junk.holds($0, labels) }
         let rest = thread.filter { ThreadPart.rest.holds($0, labels) }
         if rest.isEmpty { return (.junk, nil) }
-        if inJunk.isEmpty { return (.rest, nil) }
-        return role == .junk ? (.junk, inJunk) : (.rest, rest)
+        if role == .junk { return (.junk, inJunk) }
+        return (.rest, inJunk.isEmpty ? nil : rest)
     }
 
     /// Whether there is anything to move so in the part of the Thread, or in the one Message, once

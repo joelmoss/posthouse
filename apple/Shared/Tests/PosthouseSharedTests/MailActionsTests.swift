@@ -679,7 +679,9 @@ private struct Junkable {
     }
     #expect(part(.sent).part == .junk && part(.sent).messages == nil)
     engine.threadMessages[mail.thread] = around
-    #expect(part(.junk).part == .rest && part(.inbox).messages == nil)
+    #expect(part(.inbox).part == .rest && part(.inbox).messages == nil)
+    // The Junk View may not know yet that the server has moved the last of its mail elsewhere.
+    #expect(part(.junk).part == .junk)
 }
 
 /// Another Device may have archived it since, which this one hasn't heard.

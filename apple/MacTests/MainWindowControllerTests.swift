@@ -1538,6 +1538,35 @@ private final class JunkWindow {
     }
 }
 
+/// The server has moved the Message in Junk to a Thread of its own, and the list and the reader
+/// haven't read that yet. What is left of the old Thread is genuine.
+@MainActor
+@Test func aCommandInTheJunkViewLeavesAThreadTheMessageHasJustLeftAlone() async throws {
+    for inReader in [false, true] {
+        for (character, code) in [("#", 42), ("e", 14), ("u", 32), ("s", 1)] as [(String, UInt16)] {
+            let window = try JunkWindow()
+            defer { window.controller.close() }
+            try window.select(messageAt: 2)
+            try window.messageView(2).junkButton.performClick(nil)
+            try await window.settle()
+            window.list.show(window.junkView)
+            try window.select(messageAt: 2, opening: inReader)
+            let pane: any ChangesMail = inReader ? window.pane.documentView : window.table
+            window.window.makeFirstResponder(pane)
+
+            window.thread(2, in: UUID())
+            let genuine = window.engine.threadMessages[window.threads[0]]!
+            #expect(window.list.selectedThreadID == window.threads[0] && genuine.count == 2)
+            pane.keyDown(with: try key(character, code: code))
+            await window.session.actions.finish()
+
+            let after = window.engine.threadMessages[window.threads[0]]!
+            #expect(after.map(\.labels) == genuine.map(\.labels), "\(character)")
+            #expect(after.map(\.flags) == genuine.map(\.flags), "\(character)")
+        }
+    }
+}
+
 /// The first Thread is in Sent for a Message in Junk too, which deleting the rest leaves there.
 @MainActor
 @Test func aThreadThatOtherMailKeepsInTheViewStaysSelected() async throws {
