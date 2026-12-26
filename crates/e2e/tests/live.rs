@@ -430,9 +430,14 @@ fn labelled(engine: &Engine, mailbox: Uuid, messages: &[Uuid]) -> Labelled {
     let store = engine.store().unwrap();
     let labels = store.labels(mailbox).unwrap().into_iter();
     let of = |message: &Uuid| {
-        let thread = store.thread_of(mailbox, *message).unwrap().unwrap();
-        let mut thread = store.thread(mailbox, thread).unwrap().into_iter();
-        let mut labels = thread.find(|m| m.id == *message).unwrap().labels;
+        // A sync can move it to another Thread between the two reads, as one that has gained Junk.
+        let mut labels = loop {
+            let thread = store.thread_of(mailbox, *message).unwrap().unwrap();
+            let mut thread = store.thread(mailbox, thread).unwrap().into_iter();
+            if let Some(message) = thread.find(|m| m.id == *message) {
+                break message.labels;
+            }
+        };
         labels.sort_unstable();
         labels
     };
