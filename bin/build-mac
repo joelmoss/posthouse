@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Builds the Mac app from this checkout, engine included, as a signed Release
+# build in apple/DerivedData. Run it again after a pull to update the app.
+#
+#   bin/build-mac         build it, and say where it is
+#   bin/build-mac --open  open it too, once it's built
+#
+# Quit the copy built here first: the build replaces it. Needs xcodegen on
+# PATH, and Xcode signed in to an Apple ID on Posthouse's team.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+derived="$root/apple/DerivedData"
+app="$derived/Build/Products/Release/Posthouse.app"
+say() { echo "build-mac: $*" >&2; }
+
+open=
+case "$#:${1:-}" in
+  0:) ;;
+  1:--open) open=1 ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+command -v xcodegen >/dev/null || { say "xcodegen isn't installed: brew install xcodegen"; exit 1; }
+
+# Compared as text, not with pgrep -f, which would read the path as a pattern.
+check_quit() {
+  local running
+  running="$(ps -axo comm=)"
+  if grep -qxF "$app/Contents/MacOS/Posthouse" <<<"$running"; then
+    say "Posthouse is running from this checkout. Quit it, then run this again."
+    exit 1
+  fi
+}
+
+check_quit
+"$root/bin/build-bridge"
+
+say "building the app"
+(cd "$root/apple" && xcodegen -q)
+# Again, since the engine can take minutes to compile.
+check_quit
+# Xcode adds the Mac tests' packages to the shared package's lockfile, which is
+# committed without them. Put back as it was, so a build changes no tracked file.
+lock="$root/apple/Shared/Package.resolved"
+kept="$(mktemp)"
+cp "$lock" "$kept"
+trap 'cp "$kept" "$lock"; rm -f "$kept"' EXIT
+xcodebuild build -quiet \
+  -project "$root/apple/Posthouse.xcodeproj" -scheme Posthouse \
+  -configuration Release -destination 'platform=macOS,arch=arm64' \
+  -derivedDataPath "$derived" -allowProvisioningUpdates
+
+say "built $(git -C "$root" rev-parse --short HEAD): $app"
+if [ -n "$open" ]; then open "$app"; fi
