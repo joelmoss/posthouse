@@ -1,7 +1,6 @@
 //! Syncing one Mailbox: its outbox, first sync, changes and Resync (sync
 //! spec, sections 4, 5 and 9).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +9,8 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::client::{Failure, Session};
-use crate::engine::{Clock, Observer, Stop, unix_seconds};
+use super::uploads::Uploads;
+use crate::engine::{Clock, Jitter, Observer, Stop, unix_seconds};
 use crate::store::{self, Store, View, Writes};
 
 /// What one Mailbox's sync needs.
@@ -18,12 +18,14 @@ pub(crate) struct Context {
     pub(crate) session: Arc<Session>,
     pub(crate) store: Arc<Store>,
     pub(crate) observer: Arc<dyn Observer>,
-    /// Set by `stop()`, checked between pages, and what cuts an upload off.
+    /// Set by `stop()`, checked between pages, and what cuts a request off.
     pub(crate) stop: Arc<Stop>,
     /// Told as the server's answers to Actions are kept.
     pub(crate) answered: Arc<Notify>,
+    pub(crate) uploads: Arc<Uploads>,
     /// The wall clock, which the age of an outbox is read against.
     pub(crate) clock: Clock,
+    pub(crate) jitter: Jitter,
 }
 
 impl Context {
@@ -98,16 +100,12 @@ const LONGEST_WAIT: Duration = Duration::from_secs(ACTION_DAYS as u64 * 24 * 60 
 /// server's history is brought up to date first.
 pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let mut pulled = false;
-    // An upload may stall or be refused each time, though the rest works.
-    let mut upload_failed = None;
     loop {
         // An older engine's store may not name one yet. Its Actions wait until `/v1/me` does.
         let history = last_history(cx).await?;
         let synced = read(&cx.store, move |s| s.synced_history(mailbox_id)).await?;
         let sent = match history {
-            Some(history) if synced == Some(history) => {
-                send(cx, mailbox_id, history, &mut upload_failed).await
-            }
+            Some(history) if synced == Some(history) => send(cx, mailbox_id, history).await,
             // The store's copy isn't of this history yet, so an Action may name a System label by
             // an ID the server has replaced. The pull puts that right before any goes.
             Some(_) if !pulled => {
@@ -130,7 +128,8 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
                 }
                 continue;
             }
-            // The server can't take this batch. That mustn't stop mail arriving.
+            // The server can't take this batch, or applying a save took it too long to say. That mustn't
+            // stop mail arriving.
             Err(failure @ (Failure::Bug(_) | Failure::Busy { status: 500, .. })) => {
                 pull(cx, mailbox_id).await?;
                 return Err(failure);
@@ -140,9 +139,6 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
         if sent || !pulled {
             pull(cx, mailbox_id).await?;
             pulled = true;
-        }
-        if let Some(failure) = upload_failed {
-            return Err(failure);
         }
         // Again, since a Resync into another history forgot the results from before it, and those
         // Actions wait to be sent.
@@ -162,14 +158,9 @@ async fn last_history(cx: &Context) -> Result<Option<Uuid>, Failure> {
 /// one before has its results. The server takes them only while it is in
 /// `history`. Returns whether anything was sent.
 ///
-/// If an upload fails for a reason of its own, that is `upload_failed`, and what was queued before it
-/// has gone.
-async fn send(
-    cx: &Context,
-    mailbox_id: Uuid,
-    history: Uuid,
-    upload_failed: &mut Option<Failure>,
-) -> Result<bool, Failure> {
+/// A save whose raw message the server hasn't got stays, with what names the same draft, while that
+/// is uploaded beside this.
+async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Failure> {
     let too_old = unix_seconds((cx.clock)() - LONGEST_WAIT);
     let oldest = read(&cx.store, move |s| s.oldest_unsent(mailbox_id)).await?;
     if oldest.is_some_and(|queued| queued < too_old) {
@@ -183,62 +174,61 @@ async fn send(
         }
     }
     let mut sent = false;
-    // The raw messages the server has said it has, and those it then said it hadn't.
-    let (mut uploaded, mut refused) = (HashSet::new(), HashSet::new());
     loop {
         cx.check_stop()?;
-        let batch = read(&cx.store, move |s| s.next_batch(mailbox_id)).await?;
+        let (ready, held) = cx.uploads.state(mailbox_id);
+        let (batch, uploads_wait) = read(&cx.store, move |s| {
+            Ok((
+                s.ready_batch(mailbox_id, &ready)?,
+                s.has_upload(mailbox_id, &ready, &held)?,
+            ))
+        })
+        .await?;
+        if uploads_wait {
+            cx.uploads.start(mailbox_id);
+        }
         if batch.is_empty() {
             return Ok(sent);
         }
-        // Only once what was queued before it has gone, which a failed upload would hold back.
-        if let Change::SaveDraft { raw, .. } = &batch[0].change
-            && !uploaded.contains(raw)
-        {
-            match upload(cx, mailbox_id, raw.clone()).await {
-                Ok(()) => uploaded.insert(raw.clone()),
-                Err(
-                    failure @ (Failure::Offline(_)
-                    | Failure::Busy { .. }
-                    | Failure::HashMismatch
-                    | Failure::Bug(_)),
-                ) => {
-                    *upload_failed = Some(failure);
-                    return Ok(sent);
-                }
-                Err(failure) => return Err(failure),
-            };
-        }
-        // Read again as it is marked, since a later save may have taken the place of one while that
-        // was uploaded.
-        let ready = uploaded.clone();
-        let batch = cx.write(move |w| w.take_batch(mailbox_id, &ready)).await?;
-        if batch.is_empty() {
-            continue;
-        }
-        let raws: Vec<Option<String>> = batch
+        let saves: Vec<Option<(Uuid, String)>> = batch
             .iter()
             .map(|action| match &action.change {
-                Change::SaveDraft { raw, .. } => Some(raw.clone()),
+                Change::SaveDraft {
+                    message_id, raw, ..
+                } => Some((*message_id, raw.clone())),
                 _ => None,
             })
             .collect();
         let ids: Vec<Uuid> = batch.iter().map(|action| action.id).collect();
-        let results = cx.session.act(mailbox_id, history, batch).await?.results;
+        let results = match cx.session.act(mailbox_id, history, batch, &cx.stop).await {
+            Ok(answer) => answer.results,
+            // Applying a save takes the server longest, so its answer may be late each time. That
+            // mustn't stop mail arriving.
+            Err(failure @ (Failure::Offline(_) | Failure::Busy { .. }))
+                if saves.iter().any(Option::is_some) =>
+            {
+                if !matches!(failure, Failure::Busy { status: 500, .. }) {
+                    pull(cx, mailbox_id).await?;
+                }
+                return Err(failure);
+            }
+            Err(failure) => return Err(failure),
+        };
         // There are fewer when the server failed part way. The rest are the next batch.
         let answered = results.iter().map(|result| result.id);
         if results.is_empty() || !answered.eq(ids.into_iter().take(results.len())) {
             return Err(Failure::Bug("results for other Actions than sent".into()));
         }
         sent = true;
-        let mut again = false;
-        for (result, raw) in results.iter().zip(raws) {
-            if let ActionOutcome::Rejected { problem } = &result.outcome
-                && problem.name() == Some("raw-not-uploaded")
-                && let Some(raw) = raw
-            {
-                uploaded.remove(&raw);
-                again |= !refused.insert(raw);
+        for (result, save) in results.iter().zip(saves) {
+            let Some((draft, raw)) = save else { continue };
+            match &result.outcome {
+                ActionOutcome::Rejected { problem }
+                    if problem.name() == Some("raw-not-uploaded") =>
+                {
+                    cx.uploads.refused(cx, mailbox_id, draft, raw);
+                }
+                _ => cx.uploads.answered(mailbox_id, &raw),
             }
         }
         let rejected = cx
@@ -249,23 +239,6 @@ async fn send(
             tracing::warn!(%mailbox_id, "the server rejected an Action");
             cx.observer.actions_dropped();
         }
-        if again {
-            // It says so of what it has just taken. Waiting may help, and sending at once won't.
-            return Err(Failure::Bug(
-                "an upload is refused though it was taken".into(),
-            ));
-        }
-    }
-}
-
-/// Uploads the raw message of a save, which the store holds while the save waits.
-async fn upload(cx: &Context, mailbox_id: Uuid, hash: String) -> Result<(), Failure> {
-    let wanted = hash.clone();
-    let raw = read(&cx.store, move |s| s.draft_raw(&wanted)).await?;
-    match raw {
-        Some(raw) => cx.session.upload(mailbox_id, &hash, raw, &cx.stop).await,
-        // A later save has taken its place, which `take_batch` will find.
-        None => Ok(()),
     }
 }
 
@@ -309,7 +282,7 @@ async fn pull(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
 /// be trusted. The last page also removes whatever the listing didn't
 /// return. The outbox is kept, and lies over the new state.
 async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
-    let mut labels = cx.session.labels(mailbox_id).await?;
+    let mut labels = cx.session.labels(mailbox_id, &cx.stop).await?;
     // System labels first. One may take over from a Label that comes back with no role, which the
     // store can only tell while it still holds the role.
     labels.labels.sort_by_key(|label| label.role.is_none());
@@ -329,7 +302,11 @@ async fn first_sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
     let mut cursor = None;
     loop {
         cx.check_stop()?;
-        let page = cx.session.messages(mailbox_id, cursor).await?;
+        let page = cx.session.messages(mailbox_id, cursor, &cx.stop).await?;
+        if page.history != history {
+            // The server was restored since it gave the Labels.
+            return Err(Failure::ChangesExpired);
+        }
         let last = page.next_cursor.is_none();
         message_ids.extend(page.messages.iter().map(|m| m.id));
         let keep = last.then(|| (label_ids.clone(), std::mem::take(&mut message_ids)));
@@ -364,7 +341,7 @@ async fn changes(cx: &Context, mailbox_id: Uuid, since: i64, history: Uuid) -> R
         cx.check_stop()?;
         let page: Changes = cx
             .session
-            .changes(mailbox_id, since, history, cursor)
+            .changes(mailbox_id, since, history, cursor, &cx.stop)
             .await?;
         let version = page.version;
         cursor = page.next_cursor.clone();

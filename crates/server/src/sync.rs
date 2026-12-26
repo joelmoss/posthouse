@@ -326,6 +326,7 @@ pub async fn messages(
     Ok(Json(Messages {
         messages: load_messages(&mut tx, mailbox.id, &ids).await?,
         next_cursor,
+        history: history::current(&mut tx, &state.db).await?,
     }))
 }
 

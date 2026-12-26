@@ -523,17 +523,37 @@ impl Session {
     /// Sends a signed-in request, refreshing first if the access token is
     /// about to expire, and again, then retrying once, after a `401`.
     async fn send(&self, request: Request) -> Result<Response, Failure> {
+        self.send_with(request, None).await
+    }
+
+    /// As [`Session::send`], for a sync run: cut off as soon as that is to stop.
+    async fn send_until(&self, request: Request, stop: &Stop) -> Result<Response, Failure> {
+        self.send_with(request, Some(stop)).await
+    }
+
+    async fn send_with(&self, request: Request, stop: Option<&Stop>) -> Result<Response, Failure> {
+        // Only the request itself: a refresh cut off could lose the next refresh token.
+        let send = async |request: Request, token: &str| {
+            let answer = self.api.send(signed(request, token));
+            let Some(stop) = stop else {
+                return answer.await;
+            };
+            tokio::select! {
+                answer = answer => answer,
+                () = stop.stopped() => Err(Failure::Stopped),
+            }
+        };
         self.retry_save_before_sending();
         let (mut token, expires) = self.current();
         if Instant::now() + REFRESH_MARGIN >= expires {
             self.refresh(&token).await?;
             token = self.current().0;
         }
-        match self.api.send(signed(request.clone(), &token)).await {
+        match send(request.clone(), &token).await {
             Err(Failure::Unauthorized) => {
                 self.refresh(&token).await?;
                 let token = self.current().0;
-                self.api.send(signed(request, &token)).await
+                send(request, &token).await
             }
             answer => answer,
         }
@@ -569,30 +589,36 @@ impl Session {
         &self,
         path: String,
         query: Vec<(String, String)>,
+        stop: &Stop,
     ) -> Result<T, Failure> {
         let mut request = self.api.request(Method::Get, path);
         request.query = query;
-        read(&self.send(request).await?)
+        read(&self.send_until(request, stop).await?)
     }
 
-    pub(crate) async fn me(&self) -> Result<Me, Failure> {
-        let me: Me = self.get("/v1/me".into(), Vec::new()).await?;
+    pub(crate) async fn me(&self, stop: &Stop) -> Result<Me, Failure> {
+        let me: Me = self.get("/v1/me".into(), Vec::new(), stop).await?;
         *self.history.lock().unwrap_or_else(|e| e.into_inner()) = Some(me.history);
         Ok(me)
     }
 
-    pub(crate) async fn labels(&self, mailbox_id: Uuid) -> Result<Labels, Failure> {
-        self.get(format!("/v1/mailboxes/{mailbox_id}/labels"), Vec::new())
-            .await
+    pub(crate) async fn labels(&self, mailbox_id: Uuid, stop: &Stop) -> Result<Labels, Failure> {
+        self.get(
+            format!("/v1/mailboxes/{mailbox_id}/labels"),
+            Vec::new(),
+            stop,
+        )
+        .await
     }
 
     pub(crate) async fn messages(
         &self,
         mailbox_id: Uuid,
         cursor: Option<String>,
+        stop: &Stop,
     ) -> Result<Messages, Failure> {
         let query = cursor.map(|c| ("cursor".into(), c)).into_iter().collect();
-        self.get(format!("/v1/mailboxes/{mailbox_id}/messages"), query)
+        self.get(format!("/v1/mailboxes/{mailbox_id}/messages"), query, stop)
             .await
     }
 
@@ -602,13 +628,14 @@ impl Session {
         since: i64,
         history: Uuid,
         cursor: Option<String>,
+        stop: &Stop,
     ) -> Result<Changes, Failure> {
         let mut query = vec![
             ("since".into(), since.to_string()),
             ("history".into(), history.to_string()),
         ];
         query.extend(cursor.map(|c| ("cursor".into(), c)));
-        self.get(format!("/v1/mailboxes/{mailbox_id}/changes"), query)
+        self.get(format!("/v1/mailboxes/{mailbox_id}/changes"), query, stop)
             .await
     }
 
@@ -619,6 +646,7 @@ impl Session {
         mailbox_id: Uuid,
         history: Uuid,
         actions: Vec<Action>,
+        stop: &Stop,
     ) -> Result<ActionResults, Failure> {
         let path = format!("/v1/mailboxes/{mailbox_id}/actions");
         let batch = Actions {
@@ -627,7 +655,7 @@ impl Session {
             some_results: true,
         };
         let request = self.api.post(&path, &batch)?;
-        read(&self.send(request).await?)
+        read(&self.send_until(request, stop).await?)
     }
 
     /// Uploads a raw message, unless the Mailbox has it already. `stop` cuts it off.
@@ -640,7 +668,7 @@ impl Session {
     ) -> Result<(), Failure> {
         let path = format!("/v1/mailboxes/{mailbox_id}/raw/{hash}");
         let held = self.api.request(Method::Head, path.clone());
-        if self.send(held).await?.status == 200 {
+        if self.send_until(held, stop).await?.status == 200 {
             return Ok(());
         }
         let mut request = self.api.request(Method::Put, path);
@@ -651,22 +679,7 @@ impl Session {
             ("content-range".into(), whole),
         ]);
         request.body = Some(raw);
-        // Only the upload itself: a refresh cut off could lose the next refresh token.
-        let put = async |token: &str| {
-            tokio::select! {
-                answer = self.api.send(signed(request.clone(), token)) => answer,
-                () = stop.stopped() => Err(Failure::Stopped),
-            }
-        };
-        let token = self.fresh_token().await?;
-        let answer = match put(&token).await {
-            Err(Failure::Unauthorized) => {
-                self.refresh(&token).await?;
-                put(&self.current().0).await
-            }
-            answer => answer,
-        };
-        match answer?.status {
+        match self.send_until(request, stop).await?.status {
             // It has part of it, and that was all there is.
             202 => Err(Failure::Bug("a whole upload was taken for a part".into())),
             _ => Ok(()),

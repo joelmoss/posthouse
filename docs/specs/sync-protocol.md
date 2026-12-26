@@ -495,13 +495,18 @@ iPhone keeps is decided in M4.)
    ```json
    {
      "messages": [],
-     "next_cursor": "cjE3MzMxMzA4NDc6MDE5M2E0ZjI"
+     "next_cursor": "cjE3MzMxMzA4NDc6MDE5M2E0ZjI",
+     "history": "5f0c8d1e-3b7a-4c52-9e64-d1a2b3c4d5e6"
    }
    ```
 
    Pages of up to 500 Messages, newest `received_at` first, with the same
    Message fields as changes. The inbox is usable after the first page. Bodies
    follow in the background. `next_cursor` is `null` on the last page.
+
+   `history` is the History the page was read in. If it isn't the one the Labels
+   came with, the server was restored in between, and the Device starts first
+   sync again. It keeps nothing of that page.
 
 3. **Changes since `V`.** Once the last page is in, the Device pulls
    [changes](#asking-for-changes) since `V` and from then on syncs as normal.
@@ -644,7 +649,8 @@ Both support `Range` requests, so a broken download resumes.
 
 Before a send or a draft save, the Device uploads the raw message it built,
 then the Action refers to it only by hash. Action batches stay small, a large
-attachment never holds up other Actions, and a retried upload is harmless.
+attachment never holds up other Actions, and a retried upload is harmless. Only the
+Actions that share a Message or a Label with one that waits for its upload wait with it.
 
 ```
 HEAD /v1/mailboxes/{mailbox_id}/raw/{hash}

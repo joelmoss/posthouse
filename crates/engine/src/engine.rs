@@ -25,6 +25,7 @@ use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
 use crate::sync::mailbox::{self, Context};
 use crate::sync::transport::{ReqwestTransport, Transport};
+use crate::sync::uploads::{Progress, Uploads};
 use crate::sync::{AppVersion, backoff};
 
 /// The folder, inside the data directory, that bodies are kept in.
@@ -340,6 +341,7 @@ impl Engine {
             queued: Notify::new(),
             answered: Arc::new(Notify::new()),
             is_waiting: AtomicBool::new(false),
+            uploads: Arc::default(),
             live_retry: Notify::new(),
             woken: Notify::new(),
             live_woken: Notify::new(),
@@ -401,6 +403,7 @@ impl Engine {
     /// Syncs every Mailbox now, cutting short any wait, including one the
     /// live connection is in.
     pub fn sync_now(&self) {
+        self.core.uploads.retry_now();
         self.core.want(Wanted::all());
         // Only a wait under way: a later one keeps its full length.
         self.core.live_retry.notify_waiters();
@@ -424,6 +427,7 @@ impl Engine {
         // rechecks.
         self.core.woken.notify_one();
         self.core.live_woken.notify_one();
+        self.core.uploads.retry_now();
         self.core.bodies.woke();
     }
 
@@ -910,11 +914,11 @@ impl Observer for Guarded {
 }
 
 /// Asks a run to stop: a flag checked between pages, and a wake for its
-/// wait, for its uploads and for its live connection.
+/// wait, for its requests and for its live connection.
 #[derive(Default)]
 pub(crate) struct Stop {
     stopping: AtomicBool,
-    uploads: Notify,
+    requests: Notify,
     notify: Notify,
     live: Notify,
     /// The live connection's first try to open has ended.
@@ -926,7 +930,7 @@ pub(crate) struct Stop {
 impl Stop {
     fn set(&self) {
         self.stopping.store(true, Ordering::SeqCst);
-        self.uploads.notify_waiters();
+        self.requests.notify_waiters();
         self.notify.notify_one();
         self.live.notify_one();
         self.saving.notify_one();
@@ -939,7 +943,7 @@ impl Stop {
     /// Returns once it is set.
     pub(crate) async fn stopped(&self) {
         // Made before the flag is read, so that it hears of one set in between.
-        let told = self.uploads.notified();
+        let told = self.requests.notified();
         if !self.is_set() {
             told.await;
         }
@@ -974,6 +978,8 @@ struct Core {
     answered: Arc<Notify>,
     /// The loop is waiting after a failure, and nothing goes until it is over.
     is_waiting: AtomicBool,
+    /// What goes on beside the loop, and outlasts a run.
+    uploads: Arc<Uploads>,
     /// Cuts short a wait to reconnect the live connection has under way.
     live_retry: Notify,
     /// The Mac woke: a wait for a retry checks the wall clock again.
@@ -1066,7 +1072,8 @@ impl Core {
                 first_try: &looping.first_try,
             };
             let saving = core.session.keep_saving(&looping.saving);
-            let (ended, (), ()) = tokio::join!(sync, live.run(), saving);
+            let uploading = core.run_uploads(&looping);
+            let (ended, (), (), ()) = tokio::join!(sync, live.run(), saving, uploading);
             // Only now, with the live connection closed, does nothing else
             // hold the store.
             if let Some(reason) = ended {
@@ -1104,6 +1111,9 @@ impl Core {
     async fn saves_sent(&self) {
         while self.running() && !self.is_waiting.load(Ordering::SeqCst) {
             let answered = self.answered.notified();
+            if self.uploads.is_waiting() {
+                return;
+            }
             let Some(store) = self.store() else { return };
             if !matches!(
                 mailbox::read(&store, |s| s.has_unsent_saves()).await,
@@ -1180,7 +1190,16 @@ impl Core {
             let wait = match outcome {
                 Ok(()) => {
                     attempt = 0;
-                    self.observer.status(SyncStatus::Idle);
+                    match self.uploads.progress() {
+                        Progress::Done if lock(&self.wanted).is_empty() => {
+                            self.observer.status(SyncStatus::Idle);
+                        }
+                        // A pass follows, which says when all is done.
+                        Progress::Done | Progress::Uploading => {}
+                        Progress::Failed(failure, retry_at) => {
+                            self.observer.status(status_of(&failure, retry_at));
+                        }
+                    }
                     None
                 }
                 Err(Failure::Stopped) => break,
@@ -1206,15 +1225,7 @@ impl Core {
                     tracing::warn!(?failure, wait_secs = wait.as_secs(), "sync failed; waiting");
                     self.bodies.pause();
                     let retry_at = time_after((self.clock)(), wait);
-                    let status = match failure {
-                        Failure::Offline(_) | Failure::Busy { .. } => {
-                            SyncStatus::Offline { retry_at }
-                        }
-                        other => SyncStatus::Failing {
-                            reason: describe(&other),
-                        },
-                    };
-                    self.observer.status(status);
+                    self.observer.status(status_of(&failure, retry_at));
                     Some((wait, retry_at))
                 }
             };
@@ -1257,6 +1268,34 @@ impl Core {
         None
     }
 
+    /// Uploads what saves wait for until the run stops, waking the loop as each is done.
+    async fn run_uploads(&self, stop: &Arc<Stop>) {
+        let Some(store) = self.store() else { return };
+        self.uploads.retry_now();
+        let cx = self.context(store, stop);
+        let wake = |mailbox_id, me| {
+            self.want_again(Wanted {
+                me,
+                ..Wanted::mailbox(mailbox_id)
+            });
+            self.queued.notify_one();
+        };
+        self.uploads.run(&cx, wake).await;
+    }
+
+    fn context(&self, store: Arc<Store>, stop: &Arc<Stop>) -> Context {
+        Context {
+            session: Arc::clone(&self.session),
+            store,
+            observer: Arc::clone(&self.observer),
+            stop: Arc::clone(stop),
+            answered: Arc::clone(&self.answered),
+            uploads: Arc::clone(&self.uploads),
+            clock: Arc::clone(&self.clock),
+            jitter: Arc::clone(&self.jitter),
+        }
+    }
+
     /// Queues what was typed into drafts and never saved, as when the app was killed. The first
     /// pass sends it. If it can't, it stays in the store for the next launch.
     async fn recover_drafts(&self) {
@@ -1277,14 +1316,7 @@ impl Core {
             self.want_again(work);
             return Err(Failure::Stopped);
         };
-        let cx = Context {
-            session: Arc::clone(&self.session),
-            store,
-            observer: Arc::clone(&self.observer),
-            stop: Arc::clone(stop),
-            answered: Arc::clone(&self.answered),
-            clock: Arc::clone(&self.clock),
-        };
+        let cx = self.context(store, stop);
         let mut targets = BTreeSet::new();
         if work.me {
             match self.sync_me(&cx).await {
@@ -1343,7 +1375,7 @@ impl Core {
     /// someone other than the store's User writes nothing, and ends the
     /// sign-in.
     async fn sync_me(&self, cx: &Context) -> Result<Vec<Uuid>, Failure> {
-        let me = cx.session.me().await?;
+        let me = cx.session.me(&cx.stop).await?;
         let (last, stored) =
             mailbox::read(&cx.store, |s| Ok((s.last_me()?, s.mailboxes()?))).await?;
         if last.is_some_and(|last| last.user_id != me.user.id) {
@@ -1381,6 +1413,7 @@ impl Core {
         .await?;
         for mailbox_id in gone {
             tracing::info!(%mailbox_id, "mailbox gone from /v1/me; removed");
+            self.uploads.forget(mailbox_id);
         }
         if !gone_views.is_empty() {
             self.observer.views_changed(gone_views);
@@ -1638,6 +1671,15 @@ fn worse(held: Failure, new: Failure) -> Failure {
     }
 }
 
+fn status_of(failure: &Failure, retry_at: SystemTime) -> SyncStatus {
+    match failure {
+        Failure::Offline(_) | Failure::Busy { .. } => SyncStatus::Offline { retry_at },
+        other => SyncStatus::Failing {
+            reason: describe(other),
+        },
+    }
+}
+
 /// A failure as a status reason: what kind it is, nothing more.
 fn describe(failure: &Failure) -> String {
     match failure {
@@ -1657,7 +1699,7 @@ fn describe(failure: &Failure) -> String {
 }
 
 /// Waits until `deadline`, or for ever with none.
-async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+pub(crate) async fn sleep_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,

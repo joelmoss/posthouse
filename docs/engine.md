@@ -64,7 +64,7 @@ store.write(move |w| {
 | `outbox` | The Actions taken here, in order, until each one's result has synced, with that result |
 | `outbox_messages` | The Messages each Action in the outbox names |
 | `outbox_drafts` | The `save_draft`s in the outbox, with what each one's Message says, and whether it has been tried |
-| `drafts` | Each draft being written here, as typed, the hash of the raw message that holds all of it, if one was queued or opened, and that of the one it was written from |
+| `drafts` | Each draft being written here, as typed, the hash of the raw message that holds all of it, if one was queued or opened, that of the one it was written from, and the History the server had it in, if its Mailbox has gone |
 | `draft_raws` | The raw messages of the drafts written or opened here, while a draft or a save names them |
 | `outbox_labels` | The Actions in the outbox that make, rename or delete a Label, and which |
 | `replaced_labels` | The IDs that Labels were known by here before the server's took their place |
@@ -240,7 +240,7 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   the Action's result or later, in the same History: that copy has the change already, and may
   have later ones that the Action would undo.
 - **Sending.** A Mailbox's sync sends its outbox first, in order, a batch at a
-  time, then pulls changes. It pulls first if the store's copy isn't of the History
+  time, then pulls changes. A [draft's save](#drafts) stays until its raw message is uploaded. It pulls first if the store's copy isn't of the History
   the server is in, as before a first sync has ended or after a restore. An Action
   taken while the loop is idle wakes it. One taken while the loop waits after a
   failure doesn't cut that wait short. When the server can't take a batch (a `400`
@@ -297,25 +297,34 @@ it back.
 - **Saving.** `save_draft(mailbox, id)` builds the raw message and queues a `save_draft`, if anything
   has changed since the last one. The app calls it after a pause and as the window closes. Until the
   save is tried, the next one takes its place in the outbox, with the same ID and `base_raw`. A save is
-  marked as tried in the write that reads its batch, so none can change as it is sent. If one was
-  replaced while its raw message was uploading, the new one is uploaded first. What was queued before
-  a save goes before its upload, so an upload that fails holds back nothing older, and new mail still
-  comes if the server refuses one.
-- **Uploading** ends once a minute passes with none of it sent, however long the whole takes. Once the
-  last of it is handed over, the answer has a minute, and up to four more for a large one, which the
-  network may still be sending. `stop()` cuts it off at once. If one fails, for whatever reason, the
-  Mailbox still gets its new mail in that pass. `finish_saves()` is for an app that is quitting: it
-  gives the saves waiting up to three seconds to go before `stop()`, and none if the server can't be
-  reached.
+  marked as tried in the write that begins its upload, so one that is on its way always gets there,
+  even if the person goes on typing for longer than an upload takes. What is typed meanwhile is one
+  more save, behind it. A save only ever takes the place of one of the same open draft: two windows
+  can come to write one Message, when the server kept a save of the first as the draft the second has.
+- **Uploading** is in `crates/engine/src/sync/uploads.rs`. Each Mailbox has one upload at a time, beside
+  the passes that send Actions and fetch mail, and neither waits for the other. A pass sends
+  everything but the saves that aren't uploaded, and what shares a Message or a Label with one, so
+  what is done to each Message keeps its order. When an upload ends, it wakes the loop, and the next
+  pass sends the save. The status stays `Syncing` until then. If one fails, for whatever reason, that
+  draft alone waits, longer each time, and the status says why. `sync_now()`, `network_changed()` and
+  `woke()` end the wait.
+- **How long an upload takes** doesn't matter, but it ends once a minute passes with none of it sent.
+  Once the last of it is handed over, the answer has a minute, and up to four more for a large one,
+  which the network may still be sending. If the answer to a batch with a save in it is late too, that
+  pass still pulls.
+- **Quitting.** `finish_saves()` is for an app that is quitting: it gives the saves waiting up to three
+  seconds to go before `stop()`, and none if nothing can go for now.
 - **Where its text is** is never noted, only worked out, by one question that everything else asks
   before it forgets a draft, saves it or says that it is safe. A draft with no `raw` has text to be
   saved, and is here alone, as when it is too large, was rejected or has lost its Mailbox. Otherwise
   it is on the server if the server's Message has that very `raw`, or the server has answered a save
   of it. It is on its way if a save waits. If none of these is so, another Device has replaced or
-  deleted it since, which `draft_state` says too.
+  deleted it since, which `draft_state` says too. A copy from before a restore says only that the next
+  sync will tell, or that the text is here alone if the Mailbox has gone.
 - **One that shows nowhere,** such as a new one too large to save, can't be found again. The app asks
   before its window closes, and `discard_draft` then forgets it. `stranded_drafts` names any left when
-  the app was killed, or whose draft was deleted elsewhere, and the app opens their windows.
+  the app was killed, whose draft was deleted elsewhere, or that a restore lost with its Mailbox, and
+  the app opens their windows.
 - **Showing it.** What the last save says is laid over the server's copy, as the rest of the outbox
   is. One the server has yet to hear of shows in a Thread with its own ID, under Drafts, and is Read.
   Every other Action works on it as on any Message.
@@ -337,7 +346,8 @@ it back.
   Resync ends, under the ID it had. If the server has it with an older text, both are kept. A
   Message's row says which History it came from. So as it is replaced or goes, in that same write, the
   store can tell a restore from another Device's save: if the History is the same, it was the other
-  Device, and there is nothing to keep.
+  Device, and there is nothing to keep. When a whole Mailbox goes, each draft notes its Message's
+  History first, so the same question has its answer should the Mailbox return.
 - **Its raw message** is plain text in UTF-8, in ASCII lines that end in CRLF. They are at most 78
   characters, but for an address or a quoted name that is longer. So no mail server on the way has a
   reason to change it, which would break its signature. A name or a
@@ -514,7 +524,10 @@ tests use.
 - `refresh_mailboxes()` fetches `/v1/me` again, then syncs every Mailbox.
 - A Mailbox whose sync fails is synced again on the next pass, after the
   backoff.
-- `stop()` stops the loop between pages, and returns once it has. A second
+- `stop()` cuts off every request that syncing has under way, and returns once the
+  loop has ended. Only a refresh of the tokens is waited for, since losing its answer could
+  sign the Device out. That is safe for Actions too: the server answers one sent again
+  with its first result. A second
   `stop()` meanwhile waits too. A `start()` meanwhile starts a new loop once
   the old one has exited, so two loops never share the store.
 

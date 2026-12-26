@@ -182,6 +182,13 @@ struct State {
     cuts: Vec<Cut>,
     /// Every request goes unanswered.
     offline: bool,
+    /// The Mailboxes the User can't open for now.
+    hidden: BTreeMap<Uuid, FakeMailbox>,
+    upload_time: Duration,
+    refuse_uploads: Option<u16>,
+    past: Past,
+    /// The restore to make once this many more requests have come.
+    restoring: Option<(usize, Uuid, FakeMailbox)>,
     /// How many requests are answered before it goes offline, if a test asked.
     answers_left: Option<usize>,
     lose_results: bool,
@@ -189,6 +196,54 @@ struct State {
     /// How many Actions of the next batch are applied before the server fails.
     fail_after: Option<usize>,
     live: LiveState,
+}
+
+/// Which raw messages the Mailboxes have held, by hash.
+#[derive(Clone, Default)]
+pub struct Past {
+    /// Each with a History it was held in.
+    pub held: BTreeSet<(Uuid, String)>,
+    /// Those another took the place of, or that were deleted. A restore is neither.
+    pub gone: BTreeSet<String>,
+    /// Those that were in Trash.
+    pub trashed: BTreeSet<String>,
+    now: BTreeSet<String>,
+    history: Uuid,
+}
+
+impl State {
+    fn mailbox(&mut self, id: Uuid) -> &mut FakeMailbox {
+        let mailbox = self.mailboxes.get_mut(&id).or(self.hidden.get_mut(&id));
+        mailbox.unwrap()
+    }
+
+    fn note_past(&mut self) {
+        let mut now = BTreeSet::new();
+        for mailbox in self.mailboxes.values().chain(self.hidden.values()) {
+            let trash = |l: &&Label| l.role == Some(LabelRole::Trash);
+            let trash = mailbox.labels.iter().find(trash).map(|l| l.id);
+            for message in &mailbox.messages {
+                now.insert(message.raw.clone());
+                if trash.is_some_and(|trash| message.labels.contains(&trash)) {
+                    self.past.trashed.insert(message.raw.clone());
+                }
+            }
+        }
+        let past = &mut self.past;
+        if past.history == self.history {
+            past.gone.extend(past.now.difference(&now).cloned());
+        }
+        past.history = self.history;
+        past.held
+            .extend(now.iter().map(|raw| (self.history, raw.clone())));
+        past.now = now;
+    }
+
+    fn restore_to(&mut self, id: Uuid, held: FakeMailbox) {
+        self.history = Uuid::now_v7();
+        *self.mailbox(id) = held;
+        self.note_past();
+    }
 }
 
 /// The fake live endpoint. Off until a test calls `accept_live`: until then
@@ -241,6 +296,11 @@ impl FakeServer {
                 raws: BTreeMap::new(),
                 cuts: Vec::new(),
                 offline: false,
+                hidden: BTreeMap::new(),
+                upload_time: Duration::ZERO,
+                refuse_uploads: None,
+                past: Past::default(),
+                restoring: None,
                 answers_left: None,
                 lose_results: false,
                 reject: None,
@@ -326,13 +386,37 @@ impl FakeServer {
         id
     }
 
+    /// Takes the Mailbox from the User, until `return_mailbox`. Nothing in it changes.
+    pub fn hide_mailbox(&self, id: Uuid) {
+        let mut state = self.state();
+        let hidden = state.mailboxes.remove(&id).unwrap();
+        state.hidden.insert(id, hidden);
+    }
+
+    pub fn return_mailbox(&self, id: Uuid) {
+        let mut state = self.state();
+        let hidden = state.hidden.remove(&id).unwrap();
+        state.mailboxes.insert(id, hidden);
+    }
+
+    /// Each upload takes this long, from now on.
+    pub fn slow_uploads(&self, long: Duration) {
+        self.state().upload_time = long;
+    }
+
+    /// Every upload is refused with this status, from now on, or none is.
+    pub fn refuse_uploads(&self, status: Option<u16>) {
+        self.state().refuse_uploads = status;
+    }
+
     pub fn remove_mailbox(&self, id: Uuid) {
         self.state().mailboxes.remove(&id);
     }
 
     /// The ID of the Mailbox's Label with this role.
     pub fn label(&self, mailbox: Uuid, role: LabelRole) -> Uuid {
-        self.state().mailboxes[&mailbox]
+        self.state()
+            .mailbox(mailbox)
             .labels
             .iter()
             .find(|l| l.role == Some(role))
@@ -353,9 +437,10 @@ impl FakeServer {
     /// The raw messages of the Mailbox's drafts, by ID.
     pub fn drafts(&self, mailbox: Uuid) -> BTreeMap<Uuid, String> {
         let drafts = self.label(mailbox, LabelRole::Drafts);
-        let state = self.state();
-        let messages = state.mailboxes[&mailbox].messages.iter();
+        let mut state = self.state();
+        let messages = state.mailbox(mailbox).messages.clone();
         messages
+            .iter()
             .filter(|m| m.labels.contains(&drafts))
             .map(|m| (m.id, String::from_utf8(state.raws[&m.raw].clone()).unwrap()))
             .collect()
@@ -518,13 +603,36 @@ impl FakeServer {
             id,
             version,
         });
+        state.note_past();
+    }
+
+    /// The server is restored from a backup in which the Mailbox was as `held` says.
+    pub fn restore_to(&self, mailbox: Uuid, held: FakeMailbox) {
+        self.state().restore_to(mailbox, held);
+    }
+
+    /// The same, once `requests` more have come.
+    pub fn restore_after(&self, requests: usize, mailbox: Uuid, held: FakeMailbox) {
+        self.state().restoring = Some((requests, mailbox, held));
+    }
+
+    pub fn is_restoring(&self) -> bool {
+        self.state().restoring.is_some()
+    }
+
+    pub fn past(&self) -> Past {
+        self.state().past.clone()
+    }
+
+    pub fn raw(&self, hash: &str) -> Vec<u8> {
+        self.state().raws[hash].clone()
     }
 
     /// Drops every deletion marker, so changes since an older version answer
     /// `410 changes-expired`.
     pub fn expire_changes(&self, mailbox: Uuid) {
         let mut state = self.state();
-        let mailbox = state.mailboxes.get_mut(&mailbox).unwrap();
+        let mailbox = state.mailbox(mailbox);
         mailbox.deleted.clear();
         mailbox.oldest = mailbox.summary.version;
     }
@@ -532,7 +640,7 @@ impl FakeServer {
     /// Changes the Mailbox as the test likes, such as a server restore that
     /// takes its versions back.
     pub fn edit(&self, mailbox: Uuid, f: impl FnOnce(&mut FakeMailbox)) {
-        f(self.state().mailboxes.get_mut(&mailbox).unwrap());
+        f(self.state().mailbox(mailbox));
     }
 
     /// The Actions the server applied or rejected, in order.
@@ -893,6 +1001,10 @@ impl Transport for FakeServer {
                 let _ = gate.arrived.take().unwrap().send(());
                 let _ = gate.release.take().unwrap().await;
             }
+            if request.method == Method::Put {
+                let long = server.state().upload_time;
+                tokio::time::sleep(long).await;
+            }
             // Let other requests in before answering, as a network would.
             tokio::task::yield_now().await;
             let mut state = server.state();
@@ -907,7 +1019,15 @@ impl Transport for FakeServer {
             if let Some(i) = state.scripted.iter().position(|s| (s.matches)(&request)) {
                 return state.scripted.remove(i).answer;
             }
+            match state.restoring.take() {
+                Some((0, mailbox, held)) => state.restore_to(mailbox, held),
+                Some((left, mailbox, held)) => state.restoring = Some((left - 1, mailbox, held)),
+                None => {}
+            }
             let answer = answer(&mut state, &request, bearer.as_deref());
+            if to("/actions")(&request) {
+                state.note_past();
+            }
             if to("/actions")(&request) && std::mem::take(&mut state.lose_results) {
                 return Err(TransportError("the answer was lost".into()));
             }
@@ -1113,11 +1233,14 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
             assert!(actions.len() <= 100, "too many Actions in one batch");
             assert!(body.len() <= 64 * 1024, "too large a batch");
             assert!(some_results);
+            // Each batch a second later than the last, so a save moves its draft up the pages.
+            state.clock += 1;
+            let now = SystemTime::now() + Duration::from_secs(state.clock.into());
             let reject = &mut state.reject;
             let results = actions
                 .iter()
                 .take(state.fail_after.take().unwrap_or(actions.len()))
-                .map(|action| act(mailbox, &state.raws, action, reject.take()))
+                .map(|action| act(mailbox, &state.raws, action, reject.take(), now))
                 .collect();
             json(&ActionResults { results })
         }
@@ -1150,6 +1273,7 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                     json(&Messages {
                         messages,
                         next_cursor,
+                        history: state.history,
                     })
                 }
                 "changes" if query("history") != Some(state.history.to_string()) => {
@@ -1178,6 +1302,9 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                 headers: vec![("upload-offset".into(), "0".into())],
                 body: Vec::new(),
             }
+        }
+        (Method::Put, ["v1", "mailboxes", _, "raw", _]) if state.refuse_uploads.is_some() => {
+            problem(state.refuse_uploads.unwrap(), "unavailable", None)
         }
         (Method::Put, ["v1", "mailboxes", id, "raw", hash]) => {
             let raw = request.body.clone().unwrap();
@@ -1216,6 +1343,7 @@ fn act(
     raws: &BTreeMap<String, Vec<u8>>,
     action: &Action,
     reject: Option<&str>,
+    now: SystemTime,
 ) -> ActionResult {
     let id = action.id;
     if let Some((_, original)) = mailbox.acted.iter().find(|(seen, _)| seen.id == id) {
@@ -1243,7 +1371,7 @@ fn act(
             message_id,
             base_raw,
             raw,
-        } => save_draft(mailbox, raws, *message_id, base_raw.as_ref(), raw),
+        } => save_draft(mailbox, raws, *message_id, base_raw.as_ref(), raw, now),
         other => change(mailbox, other).map(|()| None),
     };
     let outcome = match changed {
@@ -1270,6 +1398,7 @@ fn save_draft(
     id: Uuid,
     base: Option<&String>,
     raw: &String,
+    now: SystemTime,
 ) -> Result<Option<SavedAs>, (u16, &'static str, Option<Uuid>)> {
     if !mailbox.uploads.contains(raw) {
         return Err((422, "raw-not-uploaded", None));
@@ -1313,7 +1442,7 @@ fn save_draft(
         version,
         raw: raw.clone(),
         size: bytes.len() as i64,
-        received_at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+        received_at: humantime::format_rfc3339_seconds(now).to_string(),
         date: parsed.date,
         from: parsed.from,
         to: parsed.to,

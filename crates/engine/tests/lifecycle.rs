@@ -408,7 +408,9 @@ async fn start_during_a_stop_waits_for_the_old_loop_to_exit() {
     let h = harness(server);
     h.engine.start();
     h.recorder.idle(1).await;
-    let (arrived, release) = h.server.gate(to("/changes"));
+    // Only a refresh is waited for: the rest is cut off.
+    h.server.expire_access_tokens();
+    let (arrived, release) = h.server.gate(to("/auth/refresh"));
     h.engine.sync_now();
     arrived.await.unwrap();
 
@@ -419,7 +421,7 @@ async fn start_during_a_stop_waits_for_the_old_loop_to_exit() {
     let me_while_stopping = h.server.requests_to("/v1/me").len();
     release.send(()).unwrap();
     stop.await;
-    h.recorder.idle(3).await;
+    h.recorder.idle(2).await;
 
     assert_eq!(me_while_stopping, 1);
     assert_eq!(h.server.requests_to("/v1/me").len(), 2);
@@ -432,7 +434,9 @@ async fn every_stop_waits_for_the_loop_to_exit() {
     let h = harness(server);
     h.engine.start();
     h.recorder.idle(1).await;
-    let (arrived, release) = h.server.gate(to("/changes"));
+    // Only a refresh is waited for: the rest is cut off.
+    h.server.expire_access_tokens();
+    let (arrived, release) = h.server.gate(to("/auth/refresh"));
     h.engine.sync_now();
     arrived.await.unwrap();
 
@@ -456,11 +460,12 @@ async fn a_dropped_engines_loop_deletes_nothing_and_calls_nothing() {
     } = harness(server);
     engine.start();
     recorder.idle(1).await;
-    let (arrived, release) = server.gate(to("/changes"));
+    // Only a refresh is waited for: the rest is cut off.
+    server.revoke();
+    let (arrived, release) = server.gate(to("/auth/refresh"));
     engine.sync_now();
     arrived.await.unwrap();
 
-    server.revoke();
     let heard = recorder.heard().len();
     drop(engine);
     release.send(()).unwrap();
@@ -953,7 +958,9 @@ async fn sign_out_during_a_sync_is_heard_as_signed_out_not_revoked() {
     let h = harness(server);
     h.engine.start();
     h.recorder.idle(1).await;
-    let (arrived, release) = h.server.gate(to("/changes"));
+    // Only a refresh is waited for: the rest is cut off.
+    h.server.expire_access_tokens();
+    let (arrived, release) = h.server.gate(to("/auth/refresh"));
     h.engine.sync_now();
     arrived.await.unwrap();
 

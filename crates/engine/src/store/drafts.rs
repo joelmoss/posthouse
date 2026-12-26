@@ -152,10 +152,12 @@ struct Written {
     raw: Option<String>,
     /// What it was written from.
     base_raw: Option<String>,
+    /// The History the server had `raw` in as its Mailbox went, until a sync says what it has now.
+    history: Option<Uuid>,
 }
 
 const WRITTEN: &str = r#"SELECT id, mailbox_id, message_id, "from", "to", cc, bcc, subject, text,
-    date, message_id_header, raw, base_raw FROM drafts"#;
+    date, message_id_header, raw, base_raw, history FROM drafts"#;
 
 impl Written {
     fn read(row: &Row<'_>) -> rusqlite::Result<Written> {
@@ -175,6 +177,7 @@ impl Written {
             },
             raw: row.get(11)?,
             base_raw: row.get(12)?,
+            history: row.get(13)?,
         })
     }
 
@@ -195,6 +198,30 @@ impl Written {
             .optional()?)
     }
 
+    fn all(conn: &Connection) -> Result<Vec<Written>> {
+        Ok(conn
+            .prepare_cached(&format!("{WRITTEN} ORDER BY rowid"))?
+            .query_map([], Written::read)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn all_in(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Written>> {
+        Ok(conn
+            .prepare_cached(&format!("{WRITTEN} WHERE mailbox_id = ?1"))?
+            .query_map([mailbox_id], Written::read)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Two may be of one Message, when the server kept a save of one as the draft the other is.
+    fn all_of_message(conn: &Connection, mailbox_id: Uuid, id: Uuid) -> Result<Vec<Written>> {
+        Ok(conn
+            .prepare_cached(&format!(
+                "{WRITTEN} WHERE mailbox_id = ?1 AND message_id = ?2"
+            ))?
+            .query_map(params![mailbox_id, id], Written::read)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Those whose text is to be saved.
     fn to_save(conn: &Connection) -> Result<Vec<Written>> {
         Ok(conn
@@ -212,35 +239,75 @@ impl Written {
         let Some(raw) = &self.raw else {
             return Ok(DraftPlace::Here);
         };
-        if let Some(save) = waiting_for(conn, self.mailbox_id, self.message_id)?
-            && save.raw == *raw
-        {
-            let is_answered = save.version > 0;
-            return Ok(if is_answered {
-                DraftPlace::Server
-            } else {
-                DraftPlace::Waiting
-            });
-        }
-        // A copy from before a restore of the server doesn't say what it has now. The next sync does,
-        // and saves the text again if it must.
-        let is_of_now: Option<bool> = conn
+        let answered: Option<bool> = conn
             .prepare_cached(
-                "SELECT coalesce(m.history, b.synced_history) IS NULL OR NOT EXISTS (
-                   SELECT 1 FROM last_me
-                   WHERE history <> coalesce(m.history, b.synced_history))
-                 FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
-                 WHERE m.mailbox_id = ?1 AND m.id = ?2 AND m.raw = ?3",
+                "SELECT o.result_version IS NOT NULL FROM outbox_drafts d
+                 JOIN outbox o ON o.position = d.position
+                 WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.raw = ?3
+                 ORDER BY d.position DESC LIMIT 1",
             )?
             .query_row(params![self.mailbox_id, self.message_id, raw], |row| {
                 row.get(0)
             })
             .optional()?;
-        Ok(match is_of_now {
-            Some(true) => DraftPlace::Server,
-            Some(false) => DraftPlace::Waiting,
-            None => DraftPlace::Replaced,
+        if answered == Some(false) {
+            return Ok(DraftPlace::Waiting);
+        }
+        let Some(history) = self.held_in(conn)? else {
+            return Ok(DraftPlace::Replaced);
+        };
+        let (is_of_now, has_mailbox): (bool, bool) = conn
+            .prepare_cached(
+                "SELECT ?1 IS NULL OR NOT EXISTS (SELECT 1 FROM last_me WHERE history <> ?1),
+                        EXISTS (SELECT 1 FROM mailboxes WHERE id = ?2)",
+            )?
+            .query_row(params![history, self.mailbox_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        Ok(if is_of_now {
+            DraftPlace::Server
+        } else if has_mailbox {
+            // A copy from before a restore of the server doesn't say what it has now. The next sync
+            // does, and saves the text again if it must.
+            DraftPlace::Waiting
+        } else {
+            DraftPlace::Here
         })
+    }
+
+    /// The History the server was last known to hold the text in, or `None` if it holds something
+    /// else by now, or nothing. The inner one is `None` if nobody noted which it was.
+    fn held_in(&self, conn: &Connection) -> Result<Option<Option<Uuid>>> {
+        let message = params![self.mailbox_id, self.message_id, self.raw];
+        let of_message: Option<(bool, Option<i64>, Option<Uuid>)> = conn
+            .prepare_cached(
+                "SELECT m.raw = ?3, m.version, coalesce(m.history, b.synced_history)
+                 FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+                 WHERE m.mailbox_id = ?1 AND m.id = ?2",
+            )?
+            .query_row(message, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        if let Some((true, _, history)) = of_message {
+            return Ok(Some(history));
+        }
+        // The server has said that it took the save, and the store's copy is from before it did.
+        let version = of_message.and_then(|(_, version, _)| version);
+        let of_save: Option<Option<Uuid>> = conn
+            .prepare_cached(
+                "SELECT o.result_history FROM outbox_drafts d JOIN outbox o ON o.position = d.position
+                 WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.raw = ?3
+                   AND (?4 IS NULL OR o.result_version > ?4)",
+            )?
+            .query_row(
+                params![self.mailbox_id, self.message_id, self.raw, version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let of_mailbox = || {
+            let history = self.history.filter(|_| of_message.is_none());
+            history.map(Some)
+        };
+        Ok(of_save.or_else(of_mailbox))
     }
 }
 
@@ -364,12 +431,15 @@ impl Store {
         })
     }
 
-    /// The drafts with text to be saved that show nowhere, each with its Mailbox.
+    /// The drafts whose text is here alone and that show nowhere, each with its Mailbox.
     pub fn stranded_drafts(&self) -> Result<Vec<(Uuid, OpenDraft)>> {
         self.readers.read(|conn| {
             let conn = conn.unchecked_transaction()?;
             let mut stranded = Vec::new();
-            for written in Written::to_save(&conn)? {
+            for written in Written::all(&conn)? {
+                if written.place(&conn)? != DraftPlace::Here {
+                    continue;
+                }
                 let shown = super::outbox::shown(&conn, written.mailbox_id, written.message_id)?;
                 if shown.is_none() {
                     let (id, content) = (written.id, written.content());
@@ -384,11 +454,7 @@ impl Store {
     /// in their place.
     pub(super) fn unsaved_drafts(conn: &Connection) -> Result<u32> {
         let mut unsaved = 0;
-        let all = conn
-            .prepare_cached(WRITTEN)?
-            .query_map([], Written::read)?
-            .collect::<rusqlite::Result<Vec<Written>>>()?;
-        for written in all {
+        for written in Written::all(conn)? {
             let is_safe = matches!(
                 written.place(conn)?,
                 DraftPlace::Server | DraftPlace::Replaced
@@ -437,7 +503,7 @@ impl Writes<'_> {
         self.tx
             .prepare_cached(
                 r#"UPDATE drafts SET "to" = ?2, cc = ?3, bcc = ?4, subject = ?5, text = ?6,
-                     date = ?7, raw = NULL
+                     date = ?7, raw = NULL, history = NULL
                    WHERE id = ?1"#,
             )?
             .execute(params![
@@ -553,7 +619,9 @@ impl Writes<'_> {
         let hash = hash_of(&raw);
         self.queue_save(&written, &raw, &hash, now)?;
         self.tx
-            .prepare_cached("UPDATE drafts SET raw = ?2, base_raw = ?2 WHERE id = ?1")?
+            .prepare_cached(
+                "UPDATE drafts SET raw = ?2, base_raw = ?2, history = NULL WHERE id = ?1",
+            )?
             .execute(params![id, hash])?;
         self.forget_raws()?;
         Ok(true)
@@ -563,7 +631,7 @@ impl Writes<'_> {
         let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
         let message = message_of(raw, hash, message_id, now);
         self.keep_raw(hash, raw)?;
-        if let Some((position, _)) = self.untried_save(mailbox_id, message_id)? {
+        if let Some((position, _)) = self.untried_save(written)? {
             // In its place, since what was done to the draft since waits for it to be there.
             self.tx
                 .prepare_cached("UPDATE outbox SET queued_at = ?2 WHERE position = ?1")?
@@ -574,19 +642,22 @@ impl Writes<'_> {
         self.queue_save_change(mailbox_id, written.base_raw.clone(), &message, now)
     }
 
-    /// The last save of the draft, with what its Message says, if it hasn't been tried.
-    fn untried_save(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<(i64, Message)>> {
-        let last: Option<(i64, String, bool)> = self
+    /// The last save of what was written, with what its Message says, if it hasn't been tried. A
+    /// save of the same Message may be another window's.
+    fn untried_save(&self, written: &Written) -> Result<Option<(i64, Message)>> {
+        let last: Option<(i64, String)> = self
             .tx
             .prepare_cached(
-                "SELECT position, message, tried FROM outbox_drafts
-                 WHERE mailbox_id = ?1 AND message_id = ?2 ORDER BY position DESC LIMIT 1",
+                "SELECT position, message FROM outbox_drafts
+                 WHERE mailbox_id = ?1 AND message_id = ?2 AND raw = ?3 AND tried = 0
+                 ORDER BY position DESC LIMIT 1",
             )?
-            .query_row(params![mailbox_id, message_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
+            .query_row(
+                params![written.mailbox_id, written.message_id, written.base_raw],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .optional()?;
-        let Some((position, message, false)) = last else {
+        let Some((position, message)) = last else {
             return Ok(None);
         };
         Ok(Some((position, serde_json::from_str(&message)?)))
@@ -686,20 +757,6 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Marks these saves as tried: from now on the server may have them.
-    pub(super) fn mark_tried(&self, actions: &[Action]) -> Result<()> {
-        let mut mark = self.tx.prepare_cached(
-            "UPDATE outbox_drafts SET tried = 1
-             WHERE position = (SELECT position FROM outbox WHERE id = ?1)",
-        )?;
-        for action in actions {
-            if let Change::SaveDraft { .. } = action.change {
-                mark.execute([action.id])?;
-            }
-        }
-        Ok(())
-    }
-
     /// Gives the Action at `position` a new ID, as if it had just been taken: the server either has
     /// answered under the old one, or may have forgotten it. Only for a save, which is safe to apply
     /// twice: the server knows the draft has it by its hash.
@@ -761,7 +818,7 @@ impl Writes<'_> {
         // So is what has been typed since, if no save has it yet.
         self.tx
             .prepare_cached(
-                "UPDATE drafts SET raw = NULL, base_raw = ?3
+                "UPDATE drafts SET raw = NULL, base_raw = ?3, history = NULL
                  WHERE mailbox_id = ?1 AND message_id = ?2 AND base_raw = ?4",
             )?
             .execute(params![mailbox_id, message_id, base_raw, raw])?;
@@ -772,17 +829,17 @@ impl Writes<'_> {
     /// names the old one after it is for that: the later Actions, and the draft being written.
     pub(super) fn draft_saved_as(&self, action_id: Uuid, saved: SavedAs) -> Result<()> {
         let new = saved.saved_as;
-        let found: Option<(i64, Uuid, Uuid)> = self
+        let found: Option<(i64, Uuid, Uuid, String)> = self
             .tx
             .prepare_cached(
-                "SELECT d.position, d.mailbox_id, d.message_id FROM outbox_drafts d
+                "SELECT d.position, d.mailbox_id, d.message_id, d.raw FROM outbox_drafts d
                  JOIN outbox o ON o.position = d.position WHERE o.id = ?1",
             )?
             .query_row([action_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .optional()?;
-        let Some((first, mailbox_id, old)) = found.filter(|(_, _, old)| *old != new) else {
+        let Some((first, mailbox_id, old, raw)) = found.filter(|(_, _, old, _)| *old != new) else {
             return Ok(());
         };
         self.touch_draft(mailbox_id, old)?;
@@ -797,8 +854,18 @@ impl Writes<'_> {
                 Ok((row.get(0)?, row.get(1)?))
             })?
             .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        // This save and those written from it, one from the other. Another window's stay.
+        let mut raws = vec![raw];
         for (position, action) in named {
             let mut action: Action = serde_json::from_str(&action)?;
+            if let Change::SaveDraft { base_raw, raw, .. } = &action.change
+                && position != first
+            {
+                if !base_raw.as_ref().is_some_and(|base| raws.contains(base)) {
+                    continue;
+                }
+                raws.push(raw.clone());
+            }
             match &mut action.change {
                 Change::SaveDraft {
                     message_id,
@@ -824,17 +891,24 @@ impl Writes<'_> {
             self.tx
                 .prepare_cached("UPDATE outbox SET action = ?2 WHERE position = ?1")?
                 .execute(params![position, serde_json::to_string(&action)?])?;
+            for table in ["outbox_messages", "outbox_drafts"] {
+                self.tx
+                    .prepare_cached(&format!(
+                        "UPDATE OR REPLACE {table} SET message_id = ?3
+                         WHERE position = ?1 AND message_id = ?2"
+                    ))?
+                    .execute(params![position, old, new])?;
+            }
         }
-        for table in ["outbox_messages", "outbox_drafts"] {
-            self.tx
-                .prepare_cached(&format!(
-                    "UPDATE OR REPLACE {table} SET message_id = ?3
-                     WHERE mailbox_id = ?1 AND message_id = ?2 AND position >= ?4"
-                ))?
-                .execute(params![mailbox_id, old, new, first])?;
-        }
-        let written = Written::by_message(self.tx, mailbox_id, old)?;
-        if let Some(written) = written {
+        let all = Written::all_of_message(self.tx, mailbox_id, old)?;
+        for written in all {
+            if !written
+                .base_raw
+                .as_ref()
+                .is_some_and(|base| raws.contains(base))
+            {
+                continue;
+            }
             // Its next save is of another message, not a second one with this Message-ID.
             let header = new_header(&written.draft.from);
             self.tx
@@ -842,40 +916,36 @@ impl Writes<'_> {
                     "UPDATE drafts SET message_id = ?2, message_id_header = ?3 WHERE id = ?1",
                 )?
                 .execute(params![written.id, new, header])?;
-            self.rebuild_untried_save(mailbox_id, new, header)?;
+            if let Some(written) = Written::by_id(self.tx, mailbox_id, written.id)? {
+                self.rebuild_untried_save(&written)?;
+            }
         }
         self.touch_draft(mailbox_id, new)
     }
 
-    /// Gives a save built before its draft became another this `Message-ID` too.
-    fn rebuild_untried_save(
-        &self,
-        mailbox_id: Uuid,
-        message_id: Uuid,
-        header: String,
-    ) -> Result<()> {
-        let Some((position, before)) = self.untried_save(mailbox_id, message_id)? else {
+    /// Gives a save built before its draft became another the draft's `Message-ID` too.
+    fn rebuild_untried_save(&self, written: &Written) -> Result<()> {
+        let Some((position, before)) = self.untried_save(written)? else {
             return Ok(());
         };
         let raw = self.raw_built_here(&before.raw)?;
         let Some(mut draft) = raw.and_then(|raw| read_draft(&raw)) else {
             return Ok(());
         };
-        draft.message_id = header;
+        draft.message_id.clone_from(&written.draft.message_id);
         let raw = build_draft(&draft);
         let hash = hash_of(&raw);
         self.keep_raw(&hash, &raw)?;
         let after = Message {
             received_at: before.received_at,
-            ..message_of(&raw, &hash, message_id, 0)
+            ..message_of(&raw, &hash, written.message_id, 0)
         };
         self.replace_save(position, &after)?;
         self.tx
             .prepare_cached(
-                "UPDATE drafts SET raw = iif(raw IS NULL, NULL, ?4), base_raw = ?4
-                 WHERE mailbox_id = ?1 AND message_id = ?2 AND base_raw = ?3",
+                "UPDATE drafts SET raw = iif(raw IS NULL, NULL, ?2), base_raw = ?2 WHERE id = ?1",
             )?
-            .execute(params![mailbox_id, message_id, before.raw, hash])?;
+            .execute(params![written.id, hash])?;
         Ok(())
     }
 
@@ -903,32 +973,44 @@ impl Writes<'_> {
         raw: Option<&str>,
         now: i64,
     ) -> Result<()> {
-        let Some(written) = Written::by_message(self.tx, mailbox_id, message_id)? else {
+        for written in Written::all_of_message(self.tx, mailbox_id, message_id)? {
+            self.keep_if_lost(&written, history, raw, now)?;
+        }
+        // From here on the Message says, or that there is none does.
+        self.tx
+            .prepare_cached(
+                "UPDATE drafts SET history = NULL
+                 WHERE mailbox_id = ?1 AND message_id = ?2 AND history IS NOT NULL",
+            )?
+            .execute(params![mailbox_id, message_id])?;
+        Ok(())
+    }
+
+    fn keep_if_lost(
+        &self,
+        written: &Written,
+        history: Uuid,
+        raw: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
+        // With no hash it is to be saved, whatever the server has.
+        let Some(hash) = written.raw.as_deref().filter(|hash| raw != Some(hash)) else {
             return Ok(());
         };
-        let Some(hash) = &written.raw else {
-            // It is to be saved, whatever the server has.
+        let Some(Some(before)) = written.held_in(self.tx)? else {
             return Ok(());
         };
-        let held: Option<(String, Option<Uuid>)> = self
+        let is_saved_again = self
             .tx
             .prepare_cached(
-                "SELECT m.raw, coalesce(m.history, b.synced_history)
-                 FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
-                 WHERE m.mailbox_id = ?1 AND m.id = ?2",
+                "SELECT 1 FROM outbox_drafts WHERE mailbox_id = ?1 AND message_id = ?2 AND raw = ?3",
             )?
-            .query_row(params![mailbox_id, message_id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()?;
-        let Some((held, Some(before))) = held else {
-            return Ok(());
-        };
+            .exists(params![mailbox_id, message_id, hash])?;
+        // `history` is noted only of one that could be written on.
         if before == history
-            || held != *hash
-            || raw == Some(hash)
-            || waiting_for(self.tx, mailbox_id, message_id)?.is_some()
-            || !is_open_draft(self.tx, mailbox_id, message_id)?
+            || is_saved_again
+            || (written.history.is_none() && !is_open_draft(self.tx, mailbox_id, message_id)?)
         {
             return Ok(());
         }
@@ -937,8 +1019,24 @@ impl Writes<'_> {
         };
         let message = message_of(&bytes, hash, message_id, now);
         // With a base, the server never puts this in the draft of that ID.
-        let base = raw.map(|_| hash.clone());
+        let base = raw.map(|_| hash.to_owned());
         self.queue_save_change(mailbox_id, base, &message, now)
+    }
+
+    /// Notes which History the server had each draft in, as the Mailbox goes with its Messages.
+    /// Should it return, that tells what a restore lost from what another Device did.
+    pub(super) fn note_histories(&self, mailbox_id: Uuid) -> Result<()> {
+        for written in Written::all_in(self.tx, mailbox_id)? {
+            if written.raw.is_some()
+                && let Some(Some(history)) = written.held_in(self.tx)?
+                && is_open_draft(self.tx, mailbox_id, written.message_id)?
+            {
+                self.tx
+                    .prepare_cached("UPDATE drafts SET history = ?2 WHERE id = ?1")?
+                    .execute(params![written.id, history])?;
+            }
+        }
+        Ok(())
     }
 
     /// [`Writes::keep_lost_draft`], for each draft written here that a Resync, as it ends, has not
@@ -976,7 +1074,7 @@ impl Writes<'_> {
         self.tx
             .prepare_cached(
                 "DELETE FROM drafts AS d
-                 WHERE raw IS NOT NULL
+                 WHERE raw IS NOT NULL AND history IS NULL
                    AND NOT EXISTS (SELECT 1 FROM outbox_drafts o
                                    WHERE o.mailbox_id = d.mailbox_id AND o.message_id = d.message_id)
                    AND NOT EXISTS (

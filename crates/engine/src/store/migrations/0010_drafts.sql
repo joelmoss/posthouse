@@ -25,7 +25,10 @@ CREATE TABLE drafts (
     -- opened from it. NULL when it has changed since, or that save was given up: it is to be saved.
     raw TEXT,
     -- The hash of the one it was written from, which is the next save's `base_raw`. NULL if none.
-    base_raw TEXT
+    base_raw TEXT,
+    -- The History the server had `raw` in when the Mailbox went from here, with its Messages. NULL
+    -- otherwise, and again once a sync says what the server has.
+    history BLOB
 ) STRICT;
 
 CREATE INDEX drafts_by_message ON drafts (mailbox_id, message_id);

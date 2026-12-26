@@ -242,25 +242,48 @@ fn original(result: &ActionResult) -> &ActionOutcome {
     }
 }
 
-fn next_batch(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Action>> {
+/// The next Actions to send. A save `can_go` turns down is passed over, with everything that shares a
+/// Message or a Label with it, so what is done to each of those keeps its order.
+fn next_batch(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    can_go: impl Fn(&str, bool) -> bool,
+) -> Result<Vec<Action>> {
     let mut unsent = conn.prepare_cached(
-        "SELECT action FROM outbox WHERE mailbox_id = ?1 AND result_version IS NULL
-         ORDER BY position LIMIT ?2",
+        "SELECT o.action, d.raw, d.tried FROM outbox o
+         LEFT JOIN outbox_drafts d ON d.position = o.position
+         WHERE o.mailbox_id = ?1 AND o.result_version IS NULL
+         ORDER BY o.position",
     )?;
-    let mut rows = unsent.query(params![mailbox_id, MAX_ACTIONS as i64])?;
+    let mut rows = unsent.query(params![mailbox_id])?;
     let (mut batch, mut bytes) = (Vec::new(), 0);
     // The Labels being made, and the drafts being saved.
     let mut unsettled: Vec<String> = Vec::new();
-    while let Some(row) = rows.next()? {
-        let action: String = row.get(0)?;
-        bytes += action.len() + 1;
+    // The Messages and Labels that what is passed over names.
+    let mut held: Vec<String> = Vec::new();
+    let names = |action: &str, ids: &[String]| ids.iter().any(|id| action.contains(id));
+    while batch.len() < MAX_ACTIONS
+        && let Some(row) = rows.next()?
+    {
+        let json: String = row.get(0)?;
+        let raw: Option<String> = row.get(1)?;
+        let action: Action = serde_json::from_str(&json)?;
+        let is_ready = match raw {
+            Some(raw) => can_go(&raw, row.get(2)?),
+            None => true,
+        };
+        if !is_ready || names(&json, &held) {
+            held.extend(action.change.message_ids().iter().map(Uuid::to_string));
+            held.extend(labels_named(&action.change).iter().map(|id| id.to_string()));
+            continue;
+        }
+        bytes += json.len() + 1;
         if bytes > BATCH_BYTES && !batch.is_empty() {
             break;
         }
-        if unsettled.iter().any(|id| action.contains(id)) {
+        if names(&json, &unsettled) {
             break;
         }
-        let action: Action = serde_json::from_str(&action)?;
         match &action.change {
             Change::CreateLabel { label_id: id, .. } | Change::SaveDraft { message_id: id, .. } => {
                 unsettled.push(id.to_string());
@@ -270,6 +293,41 @@ fn next_batch(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Action>> {
         batch.push(action);
     }
     Ok(batch)
+}
+
+/// The Labels that a change adds, takes off, renames or deletes.
+fn labels_named(change: &Change) -> Vec<&Uuid> {
+    match change {
+        Change::ChangeLabels { add, remove, .. } => add.iter().chain(remove).collect(),
+        Change::ChangeFlags { .. } | Change::CreateLabel { .. } | Change::SaveDraft { .. } => {
+            Vec::new()
+        }
+        Change::RenameLabel { label_id, .. } | Change::DeleteLabel { label_id } => vec![label_id],
+    }
+}
+
+/// The next save whose raw message is to be uploaded: its position, its draft and the hash. One
+/// behind another of the same draft waits for that one's result, which may change what it says.
+fn next_upload(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    ready: &HashSet<String>,
+    held: &HashSet<Uuid>,
+) -> Result<Option<(i64, Uuid, String)>> {
+    let mut saves = conn.prepare_cached(
+        "SELECT d.position, d.message_id, d.raw, d.tried FROM outbox_drafts d
+         JOIN outbox o ON o.position = d.position
+         WHERE d.mailbox_id = ?1 AND o.result_version IS NULL ORDER BY d.position",
+    )?;
+    let mut rows = saves.query([mailbox_id])?;
+    let mut seen = held.clone();
+    while let Some(row) = rows.next()? {
+        let (draft, raw): (Uuid, String) = (row.get(1)?, row.get(2)?);
+        if seen.insert(draft) && !(row.get(3)? && ready.contains(&raw)) {
+            return Ok(Some((row.get(0)?, draft, raw)));
+        }
+    }
+    Ok(None)
 }
 
 /// What the Message shows, or `None` if the store doesn't hold it.
@@ -319,18 +377,26 @@ pub(super) fn shown(
 }
 
 impl Writes<'_> {
-    /// Takes the Mailbox's next batch to send, as [`Store::next_batch`] gives it, but only up to the
-    /// first save whose raw message isn't among those `uploaded`. The saves in it are tried from now
-    /// on.
-    pub fn take_batch(&self, mailbox_id: Uuid, uploaded: &HashSet<String>) -> Result<Vec<Action>> {
-        let mut batch = next_batch(self.tx, mailbox_id)?;
-        let waits = batch.iter().position(|action| match &action.change {
-            Change::SaveDraft { raw, .. } => !uploaded.contains(raw),
-            _ => false,
-        });
-        batch.truncate(waits.unwrap_or(batch.len()));
-        self.mark_tried(&batch)?;
-        Ok(batch)
+    /// Takes the next raw message to upload, with its draft and its hash. The server may have it from
+    /// now on, so what is typed next is another save: one that is on its way always gets there,
+    /// however slow it is. `ready` has been uploaded, and the drafts `held` wait.
+    pub(crate) fn begin_upload(
+        &self,
+        mailbox_id: Uuid,
+        ready: &HashSet<String>,
+        held: &HashSet<Uuid>,
+    ) -> Result<Option<(Uuid, String, Vec<u8>)>> {
+        let Some((position, draft, hash)) = next_upload(self.tx, mailbox_id, ready, held)? else {
+            return Ok(None);
+        };
+        self.tx
+            .prepare_cached("UPDATE outbox_drafts SET tried = 1 WHERE position = ?1")?
+            .execute([position])?;
+        let raw = self
+            .tx
+            .prepare_cached("SELECT raw FROM draft_raws WHERE hash = ?1")?
+            .query_row([&hash], |row| row.get(0))?;
+        Ok(Some((draft, hash, raw)))
     }
 
     /// Sets or clears the Flag on each of these Messages that doesn't show it
@@ -722,32 +788,26 @@ impl Writes<'_> {
         let dropped = self
             .tx
             .prepare_cached(&format!(
-                "SELECT position, mailbox_id, action FROM outbox WHERE {which} ORDER BY position"
+                "SELECT position, mailbox_id FROM outbox WHERE {which} ORDER BY position"
             ))?
-            .query_map(params, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<rusqlite::Result<Vec<(i64, Uuid, String)>>>()?;
+            .query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, Uuid)>>>()?;
         let mut waits = self
             .tx
-            .prepare("SELECT 1 FROM outbox WHERE position = ?1")?;
+            .prepare("SELECT action FROM outbox WHERE position = ?1")?;
         let problem = match reason {
             DropReason::Rejected(problem) => Some(serde_json::to_string(problem)?),
             _ => None,
         };
-        for (position, mailbox_id, action) in &dropped {
-            // It may have gone with the Label it names.
-            if !waits.exists([position])? {
+        for (position, mailbox_id) in &dropped {
+            // It may have gone with the Label it names. And giving up a save changes the next one.
+            let action: Option<String> =
+                waits.query_row([position], |row| row.get(0)).optional()?;
+            let Some(action) = action else {
                 continue;
-            }
-            let change = serde_json::from_str::<Action>(action)?.change;
-            let named: Vec<&Uuid> = match &change {
-                Change::ChangeLabels { add, remove, .. } => add.iter().chain(remove).collect(),
-                Change::ChangeFlags { .. }
-                | Change::CreateLabel { .. }
-                | Change::SaveDraft { .. } => Vec::new(),
-                Change::RenameLabel { label_id, .. } | Change::DeleteLabel { label_id } => {
-                    vec![label_id]
-                }
             };
+            let change = serde_json::from_str::<Action>(&action)?.change;
+            let named = labels_named(&change);
             // As they were called when it was taken.
             let mut labels = Vec::with_capacity(named.len());
             if !named.is_empty() {
@@ -868,7 +928,30 @@ impl Store {
     /// that another Label has the name. One that names a draft waits for the result of the save
     /// before it, which may be that the server kept that as another draft.
     pub fn next_batch(&self, mailbox_id: Uuid) -> Result<Vec<Action>> {
-        self.readers.read(|conn| next_batch(conn, mailbox_id))
+        self.readers
+            .read(|conn| next_batch(conn, mailbox_id, |_, _| true))
+    }
+
+    /// [`Store::next_batch`] without the saves whose raw message isn't `ready` on the server, nor
+    /// what must stay behind those.
+    pub(crate) fn ready_batch(
+        &self,
+        mailbox_id: Uuid,
+        ready: &HashSet<String>,
+    ) -> Result<Vec<Action>> {
+        self.readers
+            .read(|conn| next_batch(conn, mailbox_id, |raw, tried| tried && ready.contains(raw)))
+    }
+
+    /// Whether [`Writes::begin_upload`] would find anything.
+    pub(crate) fn has_upload(
+        &self,
+        mailbox_id: Uuid,
+        ready: &HashSet<String>,
+        held: &HashSet<Uuid>,
+    ) -> Result<bool> {
+        self.readers
+            .read(|conn| Ok(next_upload(conn, mailbox_id, ready, held)?.is_some()))
     }
 
     /// The Actions given up that the person hasn't been told of, oldest first.

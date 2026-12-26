@@ -151,6 +151,7 @@ impl<'a> Writes<'a> {
     /// any Action the server hadn't answered.
     pub fn remove_mailbox(&self, mailbox_id: Uuid) -> Result<bool> {
         let dropped = self.drop_actions_of_gone(mailbox_id)?;
+        self.note_histories(mailbox_id)?;
         self.tx
             .prepare_cached("DELETE FROM mailboxes WHERE id = ?1")?
             .execute([mailbox_id])?;

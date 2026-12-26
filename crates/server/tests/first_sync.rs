@@ -92,6 +92,7 @@ async fn a_message_comes_with_every_field(db: PgPool) {
                 "flags": ["read", "starred"],
             }],
             "next_cursor": null,
+            "history": history(&db).await,
         })
     );
 }

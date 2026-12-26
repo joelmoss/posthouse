@@ -5,6 +5,7 @@ pub(crate) mod client;
 pub(crate) mod live;
 pub(crate) mod mailbox;
 pub mod transport;
+pub(crate) mod uploads;
 
 use std::time::Duration;
 

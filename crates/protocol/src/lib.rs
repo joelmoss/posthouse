@@ -150,6 +150,8 @@ pub struct Messages {
     pub messages: Vec<Message>,
     /// `None` on the last page.
     pub next_cursor: Option<String>,
+    /// The history the page was read in (section 5).
+    pub history: Uuid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
