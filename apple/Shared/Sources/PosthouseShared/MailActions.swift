@@ -54,9 +54,18 @@ public enum ThreadPart: Sendable {
     /// Those in neither.
     case rest
 
+    /// The one that holds the Message.
+    fileprivate init(of message: Message, _ labels: SystemLabels) {
+        self =
+            if message.isIn(labels.trash) {
+                .trash
+            } else {
+                message.isIn(labels.junk) ? .junk : .rest
+            }
+    }
+
     fileprivate func holds(_ message: Message, _ labels: SystemLabels) -> Bool {
-        if message.isIn(labels.trash) { return self == .trash }
-        return self == (message.isIn(labels.junk) ? .junk : .rest)
+        self == ThreadPart(of: message, labels)
     }
 }
 
@@ -93,18 +102,6 @@ public enum MailMove: Sendable {
 
     /// Whether it is for mail in Trash. The others leave that alone.
     public var isForTrash: Bool { self == .takeOutOfTrash }
-
-    /// Whether a Thread moved whole leaves the View of the Label with this role, or of one a person
-    /// made.
-    public func leaves(_ role: LabelRole?) -> Bool {
-        switch self {
-        case .archive: role == .inbox
-        case .delete: role != .trash
-        case .takeOutOfTrash: role == .trash
-        case .junk: ![.junk, .sent, .trash].contains(role)
-        case .notJunk: role == .junk
-        }
-    }
 
     /// What it does to those of the Messages it would alter. Nothing, if the Mailbox lacks a Label
     /// it needs. Archiving takes Inbox off those that carry it, and leaves what is in Trash alone.
@@ -199,16 +196,20 @@ public final class MailActions {
     }
 
     /// Sets or clears a Flag on a Thread, or switches it when `set` is nil. It can be undone. It is
-    /// for this part of the Thread.
+    /// for this part of the Thread as it is once what has been asked for is done. If that leaves
+    /// none of it, it is for the Thread's other mail out of Trash, as the Thread then shows.
     public func mark(
         _ flag: MarkedFlag, set: Bool?, mailboxID: Uuid, threadID: Uuid, part: ThreadPart = .rest,
         undo: UndoManager?
     ) {
+        // Settled now, since a change on its way can move them to another part, or the server to
+        // another Thread.
+        let targets = markable(part, of: threadID, in: mailboxID)
         enqueue(byPerson: true) { actions, engine in
-            // Read once the changes before this one show.
-            let labels = try engine.systemLabels(of: mailboxID)
+            // Their Flags are read once the changes before this one show.
+            let threadID = try engine.thread(of: targets.first, in: mailboxID) ?? threadID
             let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
-                .filter { part.holds($0, labels) }
+                .filter { targets.contains($0.id) }
             let set = set ?? !thread.shows(flag)
             let change = Change(
                 mailboxID: mailboxID,
@@ -218,6 +219,31 @@ public final class MailActions {
                 actions.offer(toUndo: changed, called: flag.title(set: set), in: undo)
             }
         }
+    }
+
+    /// The Messages that marking this part of the Thread is for.
+    private func markable(_ part: ThreadPart, of threadID: Uuid, in mailboxID: Uuid) -> [Uuid] {
+        guard let engine = session?.engine,
+            let labels = try? engine.systemLabels(of: mailboxID),
+            let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
+        else { return [] }
+        let after = afterPending(thread, of: threadID, labels: labels)
+        let held = after.filter { part.holds($0, labels) }
+        if part == .trash || !held.isEmpty { return held.map(\.id) }
+        return after.filter { !ThreadPart.trash.holds($0, labels) }.map(\.id)
+    }
+
+    /// The part of the Thread that this Message is in, once what has been asked for is done.
+    public func part(
+        holding messageID: Uuid, of threadID: Uuid, in mailboxID: Uuid
+    ) -> ThreadPart? {
+        guard let engine = session?.engine,
+            let labels = try? engine.systemLabels(of: mailboxID),
+            let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
+        else { return nil }
+        return afterPending(thread, of: threadID, labels: labels)
+            .first { $0.id == messageID }
+            .map { ThreadPart(of: $0, labels) }
     }
 
     /// The part of a Thread in the list that a command on it is for, in the View of the Label with

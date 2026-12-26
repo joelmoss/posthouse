@@ -712,8 +712,10 @@ supports macOS 26 and later.
   from another View stays on the rest of the Thread.
 - **Commands on such a Thread** (archiving, deleting, marking as read and starring) are for
   its Messages in Junk alone from the Junk View, or in a reader opened from there. From any
-  other View they are for the rest alone. A Thread whose mail is all in Junk is for all of
-  it from any View. Mail in Trash is apart, as [above](#deleting).
+  other View they are for the rest alone. The list goes on to the next Thread only if this
+  one leaves the View, so not while other mail keeps it there. A delete takes it out of the
+  reader once nothing is left of what the reader has it for. A Thread whose mail is all in
+  Junk is for all of it from any View. Mail in Trash is apart, as [above](#deleting).
 - **Undo** puts back the Labels the Message had, and the server threads it again. An undo or
   a redo that puts it back in Junk also takes it out of Inbox and Archive, wherever another
   Device has moved it since.

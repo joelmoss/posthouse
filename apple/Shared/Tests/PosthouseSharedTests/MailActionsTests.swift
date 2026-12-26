@@ -623,6 +623,8 @@ private struct Junkable {
     await mail.move(.junk)
 
     #expect(mail.labels == [mail.junk.id])
+    let view = MailView(mailboxId: mail.mailbox, labelId: drafts.id)
+    #expect(mail.actions.isLeaving(view, threadID: mail.thread))
 }
 
 /// A Message in Junk that the server has yet to hear of, between two in the Inbox, and one in
@@ -717,12 +719,34 @@ private struct Junkable {
     #expect(deleted.labels == [deleted.inbox, deleted.trash.id])
 }
 
-/// So the list goes on to the next Thread only where the one marked won't stay.
+/// The key is pressed before the change to Junk is made.
 @MainActor
-@Test func aMessageMarkedAsJunkLeavesEveryViewButJunkAndSent() {
-    let roles: [LabelRole?] = [.inbox, .archive, .drafts, .sent, .junk, .trash, nil]
-    #expect(roles.map(MailMove.junk.leaves) == [true, true, true, false, false, false, true])
-    #expect(roles.map(MailMove.notJunk.leaves) == [false, false, false, false, true, false, false])
+@Test func markingAThreadWhoseMessageIsOnItsWayToAnotherPartStillMarks() async throws {
+    for (from, move, part) in [
+        (\Junkable.inbox, MailMove.junk, ThreadPart.rest), (\.junk.id, .notJunk, .junk),
+    ] {
+        let mail = try Junkable { [$0[keyPath: from]] }
+        func flags() -> [Flag] { mail.mail.engine.threadMessages[mail.thread]![0].flags }
+
+        mail.ask(move)
+        mail.actions.mark(
+            .starred, set: nil, mailboxID: mail.mailbox, threadID: mail.thread, part: part,
+            undo: mail.mail.undo)
+        await mail.actions.finish()
+        #expect(flags() == [.starred])
+        #expect(mail.mail.undo.undoActionName == "Star")
+
+        // Among others, it has left the part, and only the rest of that is marked.
+        let other = aMessage(threadID: mail.thread, labels: [mail[keyPath: from]])
+        mail.mail.engine.threadMessages[mail.thread]![0].labels = [mail[keyPath: from]]
+        mail.mail.engine.threadMessages[mail.thread]!.append(other)
+        mail.ask(move)
+        mail.actions.mark(
+            .read, set: true, mailboxID: mail.mailbox, threadID: mail.thread, part: part,
+            undo: nil)
+        await mail.actions.finish()
+        #expect(mail.mail.engine.threadMessages[mail.thread]!.map(\.flags) == [[.starred], [.read]])
+    }
 }
 
 @MainActor

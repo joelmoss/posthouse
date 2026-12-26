@@ -736,6 +736,16 @@ private final class DeletingWindow {
     #expect(window.pane.reader.shown?.threadID == window.threads[2])
     await window.session.actions.finish()
     #expect(window.trashed == [3])
+
+    // With no one Message to delete, it says so once, and not on every repeat.
+    var beeps = 0
+    window.controller.beep = { beeps += 1 }
+    window.window.makeFirstResponder(window.table)
+    window.controller.trashMessage(window.messageItem)
+    #expect(beeps == 0)
+    window.controller.currentEvent = { nil }
+    window.controller.trashMessage(window.messageItem)
+    #expect(beeps == 1)
 }
 
 /// The reader showed it from the Inbox, which is no longer on show.
@@ -1106,6 +1116,7 @@ private final class JunkWindow {
     var pane: ReaderViewController { controller.readerController }
     var window: NSWindow { controller.window! }
     var junkView: MailView { MailView(mailboxId: engine.mailbox.id, labelId: junk.id) }
+    var sentView: MailView { MailView(mailboxId: engine.mailbox.id, labelId: sent.id) }
     let menuItem = NSMenuItem(
         title: "", action: #selector(MainWindowController.junkMessage(_:)), keyEquivalent: "")
 
@@ -1150,6 +1161,36 @@ private final class JunkWindow {
         }
     }
 
+    /// Gives each Message its Labels, and shows the list this View with the first Thread selected.
+    func show(_ view: MailView, labels: [[MailLabel]]) throws {
+        for (message, labels) in zip(messages, labels) {
+            let place = engine.threadMessages[message.threadId]!.firstIndex { $0.id == message.id }!
+            engine.threadMessages[message.threadId]![place].labels = labels.map(\.id)
+        }
+        workOutRows()
+        list.show(view)
+        try select(messageAt: 0, opening: false)
+    }
+
+    /// Opens the first Thread in the reader from this View, whatever the list shows, with every
+    /// Message open and the keyboard.
+    func open(from view: MailView, _ role: LabelRole) {
+        pane.reader.open(
+            mailboxID: view.mailboxId, threadID: threads[0], view: view, role: role)
+        for message in pane.reader.messages where !pane.reader.isOpen(message.id) {
+            pane.reader.toggle(message.id)
+        }
+        window.makeFirstResponder(pane.documentView)
+    }
+
+    /// Where the Messages in Trash are among `messages`.
+    var inTrash: [Int] {
+        let all = engine.threadMessages.values.joined()
+        return messages.indices.filter { index in
+            all.first { $0.id == messages[index].id }!.labels.contains(trash.id)
+        }
+    }
+
     /// Moves a Message to a Thread, as the server does once it hears.
     func thread(_ index: Int, in thread: Uuid) {
         let id = messages[index].id
@@ -1167,7 +1208,7 @@ private final class JunkWindow {
     func settle() async throws {
         await session.actions.finish()
         workOutRows()
-        events.yield(.viewsChanged([engine.inbox, junkView]))
+        events.yield(.viewsChanged([engine.inbox, junkView, sentView]))
         try await until {
             let reader = self.pane.reader
             let shown = reader.shown.map { self.engine.threadMessages[$0.threadID] ?? [] }?
@@ -1494,6 +1535,70 @@ private final class JunkWindow {
         #expect(window.list.selectedThreadID != window.threads[0])
         try await window.settle()
         #expect(inTrash() == [0, 1])
+    }
+}
+
+/// The first Thread is in Sent for a Message in Junk too, which deleting the rest leaves there.
+@MainActor
+@Test func aThreadThatOtherMailKeepsInTheViewStaysSelected() async throws {
+    let window = try JunkWindow()
+    defer { window.controller.close() }
+    let (sent, junk) = (window.sent, window.junk)
+    try window.show(window.sentView, labels: [[sent, junk], [sent], [sent], [sent]])
+    window.controller.listController.openSelected()
+
+    window.table.keyDown(with: try key("#", code: 42))
+
+    #expect(window.list.selectedThreadID == window.threads[0])
+    #expect(window.pane.reader.shown == nil)
+    try await window.settle()
+    #expect(window.inTrash == [1, 2])
+    #expect(window.list.selectedThreadID == window.threads[0])
+}
+
+/// The list shows the Inbox, and the reader the same Thread from the Junk View.
+@MainActor
+@Test func deletingTheReadersPartLeavesTheListOnTheRest() async throws {
+    let window = try JunkWindow()
+    defer { window.controller.close() }
+    let inbox = window.engine.inboxLabel
+    try window.show(window.engine.inbox, labels: [[inbox], [inbox], [window.junk]])
+    window.open(from: window.junkView, .junk)
+
+    window.pane.documentView.keyDown(with: try key("#", code: 42))
+
+    #expect(window.pane.reader.shown == nil)
+    #expect(window.window.firstResponder === window.table)
+    #expect(window.list.selectedThreadID == window.threads[0])
+    try await window.settle()
+    #expect(window.inTrash == [2] && window.list.selectedThreadID == window.threads[0])
+}
+
+/// Each way, the reader has the Thread from one View and the list from the other. The list goes on
+/// only with the last Message of its part, and the reader stays on its own.
+@MainActor
+@Test func markingAMessageOutsideTheReadersPartGoesOnOnlyWithTheLast() async throws {
+    for toJunk in [true, false] {
+        let window = try JunkWindow()
+        defer { window.controller.close() }
+        let (inbox, junk) = (window.engine.inboxLabel, window.junk)
+        let (moving, staying) = toJunk ? (inbox, junk) : (junk, inbox)
+        let views = [window.engine.inbox, window.junkView]
+        try window.show(
+            views[toJunk ? 0 : 1], labels: [[moving], [moving], [staying], [moving], [inbox]])
+        window.open(from: views[toJunk ? 1 : 0], toJunk ? .junk : .inbox)
+
+        try window.messageView(0).junkButton.performClick(nil)
+        #expect(window.list.selectedThreadID == window.threads[0])
+        #expect(window.pane.reader.shown?.threadID == window.threads[0])
+        try window.messageView(1).junkButton.performClick(nil)
+        #expect(window.list.selectedThreadID == window.threads[1])
+        #expect(window.pane.reader.shown?.threadID == window.threads[0])
+
+        try await window.settle()
+        #expect(window.inJunk == (toJunk ? [0, 1, 2] : [3]))
+        #expect(window.list.selectedThreadID == window.threads[1])
+        #expect(window.pane.reader.shown?.threadID == window.threads[0])
     }
 }
 

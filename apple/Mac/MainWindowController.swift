@@ -176,6 +176,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     /// As `trashThread`, for the one Message in the reader that has the keyboard.
     @objc func trashMessage(_ sender: Any?) {
+        guard !keyIsHeld else { return }
         guard let message = readerController.messageWithKeyboard else {
             beep()
             return
@@ -230,41 +231,46 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         showMarks()
     }
 
-    /// Moves one of the Thread's Messages, and nothing else. When that leaves nothing of what the
-    /// Thread is shown for, it goes on to the next as moving the Thread does.
+    /// Moves one of the Thread's Messages, and nothing else. When that leaves nothing of the part
+    /// of the Thread it was in, it goes on to the next as moving that part does.
     private func move(_ move: MailMove, message messageID: Uuid, of target: Target?) {
         guard !keyIsHeld else { return }
-        guard let target, canMove(move, message: messageID, of: target) else {
+        guard var target, canMove(move, message: messageID, of: target) else {
             beep()
             return
+        }
+        // The Message may be in another part than the one the Thread is shown for.
+        if let part = session.actions.part(
+            holding: messageID, of: target.threadID, in: target.mailboxID)
+        {
+            target.part = part
         }
         session.actions.move(
             move, mailboxID: target.mailboxID, threadID: target.threadID, messageID: messageID,
             undo: window?.undoManager)
-        if (target.part == .trash) == move.isForTrash, !canMove(move, target) {
-            moveOn(from: target, after: move)
-        }
+        if !canMove(move, target) { moveOn(from: target, after: move) }
         showMarks()
     }
 
     /// Selects the Thread next to one that is leaving the View on show, at once, so the next key
-    /// acts on that. If the reader showed the one leaving, it opens the next, or empties when there
-    /// is none. The keyboard stays in its pane. A deleted Thread leaves the reader whatever View is
-    /// on show.
+    /// acts on that. One that other mail keeps there stays selected. If the reader showed the same
+    /// part of the one leaving, it opens the next, or empties when there is none. The keyboard
+    /// stays in its pane. What is deleted leaves the reader whatever View is on show.
     private func moveOn(from target: Target, after move: MailMove) {
-        let (list, reader) = (listController.list, readerController.reader)
+        let (list, reader, actions) = (
+            listController.list, readerController.reader, session.actions
+        )
         let wasOpen =
             reader.shown.map { $0 == (target.mailboxID, target.threadID) } ?? false
             && reader.part == target.part
         let view = list.view.flatMap {
-            $0.mailboxId == target.mailboxID && move.leaves(list.labelRole) ? $0 : nil
+            $0.mailboxId == target.mailboxID && list.index(of: target.threadID) != nil
+                && actions.isLeaving($0, threadID: target.threadID) ? $0 : nil
         }
         let wasSelected = view != nil && list.selectedThreadID == target.threadID
         guard wasSelected || wasOpen && (view != nil || move == .delete) else { return }
         let next = view.flatMap { view in
-            list.neighbour(of: target.threadID) { [actions = session.actions] in
-                actions.isLeaving(view, threadID: $0)
-            }
+            list.neighbour(of: target.threadID) { actions.isLeaving(view, threadID: $0) }
         }
         if let next { listController.select(row: next) }
         guard wasOpen else { return }
