@@ -224,10 +224,10 @@ website and Mac app allow one Workspace, one Domain and one Mailbox.
 **Labels, not folders.** Mail is organised with labels only. Every Mailbox has
 the system labels Inbox, Archive, Sent, Drafts, Junk and Trash, which nobody
 can rename or delete; users add their own. Labels sit on individual Messages,
-and a Thread shows the labels of all its Messages, so marking one reply as Junk
-doesn't move the whole conversation
+and a Thread shows the labels of all its Messages but those in Trash, so marking one
+reply as Junk doesn't move the whole conversation
 ([ADR 0008](adr/0008-labels-on-messages.md)). Archiving a Thread replaces Inbox
-with Archive on the Messages that carry it
+with Archive on the Messages that carry it, except any in Trash
 ([ADR 0025](adr/0025-archive-is-a-system-label.md)). Deleting adds Trash and keeps the
 other Labels, and a Message in Trash shows in no other View
 ([ADR 0035](adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)).
@@ -662,17 +662,22 @@ supports macOS 26 and later.
 - **A Thread:** `#` deletes it, in the Thread list and the reader. The Message menu
   (`⌃⌘⌫`) and the toolbar do the same. Every Message goes to Trash, sent ones included.
   The next Thread, held keys and undo work as for archiving, but in every View, since a
-  deleted Thread leaves them all. It leaves the reader whatever View is on show.
+  deleted Thread leaves them all. It leaves the reader whatever View is on show. As with
+  archiving, the Thread goes as it is when the change is made, a reply that has just come
+  included.
 - **One Message:** each open Message has a button for it, and the Message menu has
-  Delete Message (`⌥⌃⌘⌫`), for the Message with the keyboard, or the reader's only one.
-  The rest of the Thread stays. Deleting the last one left deletes the Thread.
+  Delete Message (`⌥⌃⌘⌫`), for the Message with the keyboard. While the keyboard is in the
+  reader but in none of them, it is for the reader's only Message, if it has one. Only that
+  Message goes, even if a reply has come that the reader has yet to show. When it was the
+  last one left, the next Thread is selected as after deleting the Thread.
 - **A Thread partly in Trash** shows the rest, and one line above them, such as "3
   messages in Trash". A click, Return or Space shows those among the rest, each with a
   mark, and hides them again. They stay in Trash. Commands on the Thread leave them
   alone.
 - **In the Trash View** a Thread shows its Messages in Trash, and the line counts those
   that aren't. The menu's and toolbar's Delete become Move Out of Trash, and a Message's
-  button too. `#` does nothing there, and nothing there can be archived.
+  button too. That goes on to the next Thread as well. A Message with no Label but Trash
+  comes out to the Inbox. `#` does nothing there, and nothing there can be archived.
 - **A Thread deleted elsewhere** stays in the reader, marked as in Trash, as one that
   leaves its View does. A reply to it then joins what is on screen.
 - **Without a Trash** in the Mailbox, the commands are off.
@@ -742,8 +747,8 @@ arrive in M2.
   "No Mail in Junk" and so on.
 - **Live changes** keep the selection on the same Thread and hold the
   scroll position. A Thread that leaves the View stays in the reader until
-  another is picked, unless it was [archived](#archiving) or
-  [deleted](#deleting) here.
+  another is picked, unless it was [archived](#archiving), or
+  [deleted or moved out of Trash](#deleting) here.
 - **Dark mode** applies everywhere but mail bodies, which keep a white page.
 - **Sync status** sits at the foot of the sidebar, never as an alert. A
   revoked Device returns to the sign-in screen with a line saying why.

@@ -197,8 +197,9 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   Labels it had. A Message that was in Inbox and Archive both comes back to both,
   since archiving it only took Inbox off. An undo of several changes that touch the
   same Messages must also reverse their order. Archiving is the app's to ask for: it
-  names the Messages in Inbox, by the Labels' roles. So is deleting, which adds Trash
-  and takes nothing off, and moving out of Trash, which takes only that off.
+  names the Messages in Inbox that aren't in Trash, by the Labels' roles. So is deleting,
+  which adds Trash and takes nothing off, and moving out of Trash, which takes only that
+  off, and adds Inbox to a Message with no other Label.
 - **Showing it.** `messages` is only ever the server's state. A write that
   changes the outbox works out the rows of the Threads under it again, and
   their places in the Views, with the outbox replayed over their Messages, so
@@ -999,7 +1000,8 @@ reading:
   undo, and has VoiceOver say what it did. `move` archives a Thread, deletes it or
   one of its Messages, or takes either out of Trash. `canMove` says whether it can,
   and `isLeaving` whether a Thread is out of a View or about to be: a list still shows
-  one that is being moved until it reloads. A Message that became Read by itself
+  one that is being moved until it reloads. Both replay the moves asked for, undos
+  included, over what the store holds. A Message that became Read by itself
   has nothing to undo. It takes none while signing out. Before quitting, stop the
   engine, then wait for its `finish()`. `droppedActions` are the
   changes given up, which `DroppedActionsView` explains.

@@ -1,5 +1,5 @@
--- A Message in Trash counts only towards the Trash View. So a Thread has up to two rows: one for its
--- Messages in Trash, which that View lists, and one for the rest, which every other View does.
+-- A Message in Trash counts only towards the Trash View. So a Thread has up to two rows: one for
+-- its Messages in Trash, which that View lists, and one for the rest, which every other View does.
 -- `Writes::work_out_trash` then works out again each Thread with a Message in Trash, from what the
 -- store holds.
 CREATE TABLE new_threads (

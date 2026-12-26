@@ -1547,9 +1547,12 @@ impl Mixed {
 
     async fn go_online(&self) {
         let d = &self.device;
+        let idles = d.recorder.idles();
         d.server.set_offline(false);
-        d.recorder.idle_after(|| d.engine.sync_now()).await;
-        assert!(d.outbox_is_empty());
+        d.engine.sync_now();
+        // The first Idle can be of a pass that began before the last Action was taken.
+        let done = || d.recorder.idles() > idles && d.outbox_is_empty();
+        d.recorder.until(done).await;
     }
 }
 

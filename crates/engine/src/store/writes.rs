@@ -480,9 +480,9 @@ impl<'a> Writes<'a> {
         Ok(trash)
     }
 
-    /// Works out a Thread's rows and its place in each View again from its Messages, with the outbox
-    /// laid over them, and removes them if it has none left. Its Messages in Trash have a row of
-    /// their own, which only the Trash View lists.
+    /// Works out a Thread's rows and its place in each View again from its Messages, with the
+    /// outbox laid over them, and removes them if it has none left. Its Messages in Trash have a
+    /// row of their own, which only the Trash View lists.
     fn refresh_thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<()> {
         let mut parts = self
             .tx

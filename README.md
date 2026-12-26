@@ -69,22 +69,22 @@ a window or read the Keychain. You can also run them on your own Mac, in
 Xcode or with `xcodebuild test -scheme Posthouse
 -only-testing:PosthouseMacTests`.
 
-They include snapshots of the Thread list's rows, compared with pictures in
-`apple/MacTests/__Snapshots__`. The comparison allows only a tiny difference. Text draws a little differently
+They include snapshots of the Thread list's rows and of the reader, compared
+with pictures in `apple/MacTests/__Snapshots__`. The comparison allows only a tiny difference. Text draws a little differently
 from one macOS to the next, so:
 
 - The pictures are recorded on macOS 27, the `snapshotMacOS` in
   `ThreadRowViewTests.swift`.
 - CI runs on macOS 27 too, so it compares them. If its runner's macOS changes, it
   skips them, and every other test still runs there.
-- On any other macOS, outside CI, the snapshot test fails and says what to
-  do, so an upgrade can't quietly stop it.
+- On any other macOS, outside CI, the snapshot tests fail and say what to
+  do, so an upgrade can't quietly stop them.
 - `bin/test-mac-vm` runs the view tests in a throwaway [Tart](https://tart.run)
   guest on macOS 27, cloned from
   `ghcr.io/cirruslabs/macos-golden-gate-xcode:27.2` (or `VM_BASE`), whose Xcode
   must match yours. Nothing draws on your screen, and the guest is deleted
   after. Results go to `apple/DerivedData/TestVM/`.
-- After a change meant to alter how a row looks, run `bin/test-mac-vm
+- After a change meant to alter how a row or the reader looks, run `bin/test-mac-vm
   --record` to record the pictures afresh, look at them, and commit them. When
   moving to a new macOS, record them on it and update `snapshotMacOS`.
 
