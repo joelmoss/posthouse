@@ -12,7 +12,7 @@ use posthouse_engine::engine::{
     TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::View;
+use posthouse_engine::store::{Unwanted, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{LabelRole, Message, Platform, TokenPair};
 use support::{FakeServer, problem, to};
@@ -516,4 +516,51 @@ async fn a_file_no_message_refers_to_is_deleted_once_synced_and_a_partial_one_in
 /// A `'static` copy of a path, for `to`.
 fn leak(path: String) -> &'static str {
     Box::leak(path.into_boxed_str())
+}
+
+/// What the server passes over is shown again, and its body with it.
+#[tokio::test(start_paused = true)]
+async fn a_message_deleted_for_good_here_has_no_body_until_the_server_passes_it_over() {
+    let h = harness();
+    let trash = h.server.label(h.mailbox, LabelRole::Trash);
+    let ago = SystemTime::now() - DAY;
+    let raw = with_logo();
+    let message = h.server.deliver_raw(h.mailbox, &raw, ago, &[trash]);
+    h.start().await;
+    let body = || h.engine.body(h.mailbox, message.id, false);
+    let part = || h.engine.part(h.mailbox, message.id, "2".into());
+    body().await.unwrap();
+    part().await.unwrap();
+    h.server.set_offline(true);
+
+    let unwanted = Unwanted {
+        message_id: message.id,
+        draft: None,
+    };
+    let deleted = h
+        .engine
+        .delete_forever(h.mailbox, vec![unwanted], vec![])
+        .await;
+
+    assert_eq!(deleted.unwrap(), [message.id]);
+    assert!(matches!(body().await, Err(EngineError::NotFound)));
+    assert!(matches!(part().await, Err(EngineError::NotFound)));
+    // Another Device takes it out of Trash first.
+    h.server.edit(h.mailbox, |mailbox| {
+        let version = mailbox.bump();
+        let mut messages = mailbox.messages.iter_mut();
+        let message = messages.find(|held| held.id == message.id).unwrap();
+        message.labels = vec![h.inbox];
+        message.version = version;
+    });
+    h.server.set_offline(false);
+    h.engine.sync_now();
+    let store = h.engine.store().unwrap();
+    until("the delete is answered", || {
+        store.mailboxes_waiting().unwrap().is_empty()
+    })
+    .await;
+    body().await.unwrap();
+    part().await.unwrap();
+    assert_eq!(h.downloads(&message), 1, "its file was kept");
 }

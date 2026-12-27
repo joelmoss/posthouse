@@ -214,8 +214,8 @@ impl Store {
     }
 
     /// The Thread the Message is in now, or `None` if the store doesn't hold it, or it was deleted
-    /// for good here. The server moves a
-    /// Message to another as it gains Junk or loses it, and when mail that comes links two.
+    /// for good here. The server moves a Message to another as it gains Junk or loses it, and when
+    /// mail that comes links two.
     pub fn thread_of(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<Uuid>> {
         self.readers.read(|conn| {
             // So that a draft the server gets between the two reads is in one of them.

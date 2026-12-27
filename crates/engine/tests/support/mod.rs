@@ -117,9 +117,15 @@ pub struct FakeMailbox {
     pub uploads: BTreeSet<String>,
     /// The Messages that have been sent.
     pub sent: BTreeSet<Uuid>,
-    /// The hashes of the raw messages that an Action has moved to Trash.
+    /// What Actions have done to its Messages, which a restore doesn't undo here, or a test could
+    /// never see what was done just before one.
+    pub done: Done,
+}
+
+/// The raw messages, by hash, of the Messages that Actions have moved to Trash or deleted for good.
+#[derive(Clone, Default)]
+pub struct Done {
     pub binned: BTreeSet<String>,
-    /// The raw messages of those that an Action deleted for good.
     pub destroyed: BTreeSet<String>,
 }
 
@@ -266,7 +272,10 @@ impl State {
                 self.past.gone.remove(&message.raw);
                 self.past.trashed.remove(&message.raw);
             }
-            *self.mailbox(id) = held;
+            let mailbox = self.mailbox(id);
+            let done = std::mem::take(&mut mailbox.done);
+            *mailbox = held;
+            mailbox.done = done;
         }
         self.note_past();
     }
@@ -395,8 +404,7 @@ impl FakeServer {
             left: BTreeMap::new(),
             uploads: BTreeSet::new(),
             sent: BTreeSet::new(),
-            binned: BTreeSet::new(),
-            destroyed: BTreeSet::new(),
+            done: Done::default(),
         };
         for (name, role) in [
             ("Inbox", LabelRole::Inbox),
@@ -1646,7 +1654,7 @@ fn change(
                 let was_in_trash = in_trash(message);
                 change_labels_of(&mut message.labels, &add, remove, inbox);
                 if in_trash(message) && !was_in_trash {
-                    mailbox.binned.insert(message.raw.clone());
+                    mailbox.done.binned.insert(message.raw.clone());
                 }
                 message.version = version;
                 // Which Thread it joins is for the server's own tests.
@@ -1677,7 +1685,7 @@ fn change(
                     && is_to_be_deleted(meant, &message.raw, &message.labels, roles)
             };
             for message in mailbox.messages.extract_if(.., is_deleted) {
-                mailbox.destroyed.insert(message.raw);
+                mailbox.done.destroyed.insert(message.raw);
                 mailbox.deleted.push(Deleted {
                     kind: DeletedKind::Message,
                     id: message.id,

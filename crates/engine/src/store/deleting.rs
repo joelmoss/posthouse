@@ -24,9 +24,9 @@ pub struct Unwanted {
 
 impl Writes<'_> {
     /// Deletes for good, by queueing Actions, those of the Messages that are still in Trash and
-    /// still what the person saw, and returns them. What was typed into a draft among them goes
-    /// too, unless it is one of `writing`, which a window is open on, or it has changed since it was
-    /// last saved. `now` is in seconds since 1970.
+    /// still what the person saw, and returns them. What was typed into a draft among them goes too,
+    /// unless it is one of `writing`, which a window is open on, or it has changed since it was last
+    /// saved. `now` is in seconds since 1970.
     pub fn delete_forever(
         &self,
         mailbox_id: Uuid,
@@ -92,9 +92,11 @@ impl Writes<'_> {
     /// Deletes the draft for good, which was begun here and has nothing in it now, and forgets what
     /// was typed. Returns whether that changed the outbox.
     ///
-    /// Saves that haven't been tried are withdrawn, so the server may never hear of it. If the
-    /// server has a save or may have, that goes to Trash and is deleted from there, as only what is
-    /// in Trash can be. Both are for the text last saved here, so another Device's stays.
+    /// Saves that haven't been tried are withdrawn, so the server may never hear of it. One that a
+    /// delete for good waits behind stays: that delete names its text, and without the save would
+    /// leave the server's older one. If the server has a save or may have, that goes to Trash and
+    /// is deleted from there, as only what is in Trash can be. Both are for the text last saved
+    /// here, so another Device's stays.
     pub fn delete_emptied_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<bool> {
         let mut is_changed = false;
         while let Some(written) = Written::by_id(self.tx, mailbox_id, id)?
@@ -125,17 +127,20 @@ impl Writes<'_> {
         Ok(is_changed)
     }
 
-    /// Takes the last save of what was written out of the outbox, unless the server may have it.
-    /// Returns whether there was one.
+    /// Takes the last save of what was written out of the outbox, unless the server may have it or
+    /// it is to be deleted for good. Returns whether there was one.
     fn withdraw_save(&self, written: &Written) -> Result<bool> {
         let Some((position, save)) = self.untried_save(written)? else {
             return Ok(false);
         };
+        let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
+        if self.is_deleted_after(mailbox_id, message_id, position)? {
+            return Ok(false);
+        }
         let base: Option<String> = self
             .tx
             .prepare_cached("SELECT action ->> 'base_raw' FROM outbox WHERE position = ?1")?
             .query_row([position], |row| row.get(0))?;
-        let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
         self.touch_draft(mailbox_id, message_id)?;
         self.unsave_draft(mailbox_id, message_id, position, base.as_deref(), &save.raw)?;
         self.tx

@@ -340,9 +340,8 @@ impl Engine {
 
     /// Deletes Messages for good, once the person has agreed to that, and returns those it deleted.
     /// Any that has left Trash since they were asked stays, as does a draft that says something
-    /// else.
-    /// It is kept, shown and sent as `set_flag`'s is, and can't be undone. `writing` is what the
-    /// drafts open in a window are called: what those say stays there, to be gone on with.
+    /// else. It is kept, shown and sent as `set_flag`'s is, and can't be undone. `writing` is what
+    /// the drafts open in a window are called: what those say stays there, to be gone on with.
     pub async fn delete_forever(
         &self,
         mailbox_id: Uuid,

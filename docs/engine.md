@@ -302,20 +302,22 @@ spec](specs/sync-protocol.md#deleting-for-good) says what goes, and `is_to_be_de
   the question was put. So there is no `as_of`. What was saved here since isn't what they agreed to
   lose, and neither is what a sync brought. The store passes over those, and says which went.
 - **Showing it.** The Message's row stays, as the server's, until its deletion marker comes. The
-  outbox laid over it says that it `is_deleted`, and then no Thread, View or read has it, and no
-  change finds it. So a Message that the server keeps shows again by itself, as does one whose
-  Action is given up. An undo of what was done to it before does nothing.
+  outbox laid over it says that it `is_deleted`, and then no Thread, View or read has it, no change
+  finds it, and `body` and `part` answer `NotFound`. So a Message that the server keeps shows again
+  by itself, as does one whose Action is given up. An undo of what was done to it before does
+  nothing.
 - **A window open on the draft** is told that it has gone: `draft_state` says that it is replaced
   and listed nowhere. Its text stays, and what is typed next is saved as a new draft. `writing`
   names the drafts with a window. Any other's row in `drafts` goes at once, unless something was
   typed since its last save. On another Device, and for one with a window, the row goes at the next
   launch, as for [any draft that has gone](#drafts).
-- **A save waiting before it** isn't replaced by the next one, and isn't withdrawn. Both go, in
-  order.
+- **A save waiting before it** isn't replaced by the next one, and isn't withdrawn, not even when
+  the draft is emptied. Both go, in order. What is saved after the delete is a new draft, and can be
+  withdrawn.
 - **An emptied draft** is `delete_emptied_draft(mailbox, id)`, for one begun in a window that closes
-  with nothing in it. It takes each save that hasn't been tried out of the outbox, then moves what
-  was last saved here to Trash and deletes it from there. If another Device's text is there instead,
-  that stays. Either way what was typed is forgotten.
+  with nothing in it. It takes each save that hasn't been tried out of the outbox, back to one with a
+  delete behind it, then moves what was last saved here to Trash and deletes it from there. If
+  another Device's text is there instead, that stays. Either way what was typed is forgotten.
 - **Its body** goes from `bodies/` [after the pass](#bodies) that brings the marker.
 
 `crates/engine/tests/outbox.rs` and `drafts.rs` test it. The tests that do things at random delete
@@ -1250,6 +1252,8 @@ reading:
   was put. `stillInTrash` says which are still so at the answer, and the engine has the last word:
   the app hears how many went, and says so if that isn't all. Each change that can be undone is a
   target of its own in the undo manager, so those for nothing but mail that has gone are taken out.
+  The undo manager holds the target, so that a change is forgotten once it can't be undone. The app
+  hears as each move or deletion settles, even one that changed nothing.
   `deleteEmptied` is for the window of a draft that was begun in it and closes empty.
 - **Deleting an open draft** from the list or the reader goes by the draft, as from its window, and
   not by its Message: what was last typed is saved first. The other Messages of its Thread are moved

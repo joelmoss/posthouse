@@ -558,8 +558,8 @@ impl Engine {
     ///
     /// Only what they saw goes: a Message that is still in Trash, and a draft that still says the
     /// same. The server decides that again as it applies it. `writing` is the drafts open in a
-    /// window, which keep what they say there. What was typed into any other goes too, unless some of
-    /// it has yet to be saved.
+    /// window, which keep what they say there. What was typed into any other goes too, unless some
+    /// of it has yet to be saved.
     pub async fn delete_forever(
         &self,
         mailbox_id: Uuid,

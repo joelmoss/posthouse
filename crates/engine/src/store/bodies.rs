@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use super::drafts::waiting_for;
+use super::outbox::is_deleted;
 use super::{Result, Store, Writes};
 
 /// Where a Message's raw message comes from.
@@ -30,6 +31,9 @@ pub(super) fn body_source(
             size: draft.size,
         }));
     }
+    if is_deleted(conn, mailbox_id, message_id, None)? {
+        return Ok(None);
+    }
     Ok(conn
         .prepare_cached("SELECT raw, size FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
         .query_row(params![mailbox_id, message_id], |row| {
@@ -44,8 +48,9 @@ pub(super) fn body_source(
 
 impl Store {
     /// Where the Message's raw message comes from, or `None` if the Mailbox has no Message with
-    /// this ID. A Device chooses the ID of a draft, so another Mailbox may have one too. For a
-    /// draft with a save waiting, that is the save's, which [`Store::draft_raw`] holds.
+    /// this ID, or it was deleted for good here. A Device chooses the ID of a draft, so another
+    /// Mailbox may have one too. For a draft with a save waiting, that is the save's, which
+    /// [`Store::draft_raw`] holds.
     pub fn body_source(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<BodySource>> {
         self.readers.read(|conn| {
             let conn = conn.unchecked_transaction()?;
