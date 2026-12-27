@@ -20,19 +20,17 @@ final class Composers {
     /// Where deleting a draft can be undone.
     var undoManager: () -> UndoManager? = { nil }
     var pauses = DraftKeeper.Pauses()
+    /// Whether it opens no more for now, as the app is about to quit.
+    var isStopped = false
 
     private let session: Session
     /// The drafts on their way to being opened, by Mailbox and Message.
     private var opening: [[Uuid]: OpeningDraftWindowController] = [:]
     private var cascade = NSPoint.zero
-    private var isStopped = false
 
     init(session: Session) {
         self.session = session
     }
-
-    /// Opens no more, as the app is about to quit.
-    func stop() { isStopped = true }
 
     // MARK: - Opening
 

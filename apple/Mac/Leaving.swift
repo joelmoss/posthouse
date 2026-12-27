@@ -72,24 +72,32 @@ final class Leaving {
     func quit() async -> Bool {
         isQuitting = true
         let attempt = Attempt()
+        let quits = await finishToQuit(attempt)
+        if !quits {
+            attempt.end()
+            composers.isStopped = false
+            isQuitting = false
+        }
+        return quits
+    }
+
+    /// Returns whether the person agrees to lose what can't be kept, if anything can't.
+    private func finishToQuit(_ attempt: Attempt) async -> Bool {
         repeat {
             await attempt.finish(composers.windows)
             // A draft that couldn't be opened again counts too.
-            guard await attempt.ask(about: [.text, .wayBack]) else {
-                attempt.end()
-                isQuitting = false
-                return false
-            }
+            guard await attempt.ask(about: [.text, .wayBack]) else { return false }
             // The last saves get a moment to reach the server.
             await session.engine?.finishSaves()
             // Another draft may have been opened meanwhile, or the sign-in may have ended.
         } while !attempt.covers(composers.windows)
-        composers.stop()
+        composers.isStopped = true
         for window in attempt.windows { await window.forgetIfUnreachable() }
         // So that no request is cut off halfway, and every change is kept.
         await session.engine?.stop()
         await session.actions.finish()
-        return true
+        // Only a sign-in that has ended meanwhile, and taken the store with it, leaves more to ask.
+        return await attempt.ask(about: [.text])
     }
 
     // MARK: - Signing out

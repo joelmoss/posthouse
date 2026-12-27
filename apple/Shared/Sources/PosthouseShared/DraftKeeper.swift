@@ -102,6 +102,9 @@ public final class DraftKeeper {
     private var written: DraftContent
     /// Where it said that is, unless it has been given something since and hasn't said.
     private var state: State = .unknown
+    /// The engine has said that the sign-in is over, which the session hears some time later: the
+    /// store closes before the engine deletes its data, and that can take a while.
+    private var isRefused = false
     /// What the last write or save failed with, if it did.
     private var problem: Problem?
     private var keeping: Task<Void, Never>?
@@ -145,7 +148,13 @@ public final class DraftKeeper {
         case wayBack
     }
 
+    /// It asks the engine afresh, since the sign-in can have ended since it last did.
     public var loss: Loss {
+        readState()
+        return lossNow
+    }
+
+    private var lossNow: Loss {
         guard content() == written else { return .text }
         switch state {
         case .unknown: return written == Self.nothing ? .nothing : .text
@@ -158,7 +167,7 @@ public final class DraftKeeper {
     }
 
     private var hasEnded: Bool {
-        guard let engine else { return true }
+        guard let engine, !isRefused else { return true }
         return session?.engine !== engine
     }
 
@@ -296,6 +305,8 @@ public final class DraftKeeper {
         do {
             let kept = try engine.draftState(mailboxId: mailboxID, id: id)
             state = kept.map { .kept($0) } ?? .none
+        } catch EngineError.SignedOut {
+            isRefused = true
         } catch {
             session?.report(.warn, "couldn't read how far a draft has got: \(error)")
         }
@@ -313,7 +324,7 @@ public final class DraftKeeper {
         if hasEnded { return .ended }
         switch problem {
         // Not once the text is back to what is kept.
-        case .failed where loss == .text: return .failed
+        case .failed where lossNow == .text: return .failed
         case .tooLarge where content() == written: return .tooLarge
         case .failed, .tooLarge, nil: break
         }

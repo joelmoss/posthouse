@@ -317,3 +317,18 @@ private final class Writing {
     writing.type("Hello again")
     #expect(writing.keeper.status == .edited)
 }
+
+/// The store closes a while before the session hears that the sign-in is over.
+@MainActor
+@Test func aStoreThatHasGoneWithTheSignInLosesTheText() async throws {
+    let writing = try Writing()
+    writing.engine.savesReachServer = false
+    writing.type("Hello")
+    await writing.keeper.finish()
+    #expect(writing.keeper.loss == .nothing)
+
+    writing.engine.isStoreClosed = true
+    #expect(writing.keeper.loss == .text)
+    await writing.keeper.finish()
+    #expect(writing.keeper.status == .ended)
+}

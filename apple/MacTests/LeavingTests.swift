@@ -72,6 +72,7 @@ final class Office {
 
     /// The server ends the sign-in, or answers that the person has signed out.
     func endSignIn(_ reason: SignedOutReason = .deviceRevoked(lost: nil)) {
+        engine.isStoreClosed = true
         events.yield(.signedOut(reason))
     }
 
@@ -289,23 +290,76 @@ func signingOutAsksWhereItCanBeSeen(isMinimised: Bool) async throws {
     #expect(office.shown.isEmpty, "it isn't shown again")
 }
 
-/// As when the sign-in ends just before the window goes, with the last save still on its way.
+/// The sign-in ends just before the window goes, with the last save still on its way. The app hears of
+/// that only once the engine has deleted its data.
 @MainActor
 @Test func aWindowStaysIfItWouldLoseTextAfterAll() async throws {
     let office = try Office()
+    office.engine.savesReachServer = false
     let controller = try office.begin()
     typeIn("Hello", into: controller.composer.textView)
-    let content = controller.keeper.content
 
     let closing = Work {
-        await controller.finishAndClose { controller.keeper.content = { DraftKeeper.nothing } }
+        await controller.finishAndClose { office.engine.isStoreClosed = true }
     }
 
     #expect(try await !closing.end())
     #expect(office.composers.windows.count == 1)
-    #expect(controller.composer.isEditable)
-    controller.keeper.content = content
-    #expect(try await Work { await controller.finishAndClose() }.end(), "it can be closed again")
+    let again = Work { await controller.finishAndClose() }
+    try await office.answer(true)
+    #expect(try await again.end(), "it can be closed again")
+}
+
+@MainActor
+@Test func closingAsksOnceTheStoreHasGoneWithTheSignIn() async throws {
+    let office = try Office()
+    office.engine.savesReachServer = false
+    let controller = try office.begin()
+    typeIn("Hello", into: controller.composer.textView)
+    await controller.keeper.finish()
+    #expect(controller.loss == .nothing)
+    office.engine.isStoreClosed = true
+
+    let closing = Work { await controller.finishAndClose() }
+    try await office.answer(false)
+
+    #expect(try await !closing.end())
+    #expect(!controller.composer.isEditable)
+    #expect(controller.composer.textView.string == "Hello")
+}
+
+/// The engine stops only once it has deleted its data, which goes with a sign-in that ends meanwhile.
+/// The app can hear of that before the engine has stopped, or after.
+@MainActor
+@Test(arguments: [true, false], [true, false])
+func aSignInThatEndsAsTheEngineStopsIsAskedAbout(isHeardFirst: Bool, agrees: Bool) async throws {
+    let office = try Office()
+    office.engine.savesReachServer = false
+    let controller = try office.begin()
+    typeIn("Hello", into: controller.composer.textView)
+    let stop = ManualPause()
+    office.engine.onStop = { try? await stop.wait() }
+    let quitting = Work { await office.leaving.quit() }
+    try await until { stop.count == 1 }
+    #expect(office.asked.isEmpty)
+
+    if isHeardFirst {
+        office.endSignIn()
+        try await until { office.session.engine == nil }
+    } else {
+        office.engine.isStoreClosed = true
+    }
+    stop.end()
+    try await office.answer(agrees)
+
+    #expect(try await quitting.end() == agrees)
+    #expect(controller.composer.textView.string == "Hello")
+    guard !agrees else { return }
+    office.endSignIn()
+    try await until { office.windows.small != nil }
+    try await office.signInAgain()
+    #expect(office.composers.canCompose(in: nil), "drafts open again")
+    #expect(!office.leaving.isQuitting)
 }
 
 /// All that a quit held is let go, whoever was asked before the person said no.
@@ -419,6 +473,26 @@ func whatHappensAsTheLastSavesGoIsAskedAbout(signInEnds: Bool) async throws {
 
 // MARK: - The window for the session's state
 
+/// As by a click in the Dock, while the person writes a draft and the mail is minimised.
+@MainActor
+@Test(.enabled(if: windowsMayShow))
+func reopeningLeavesTheMailInTheDock() async throws {
+    let office = try Office(isReal: true)
+    let main = try #require(office.windows.main?.window)
+    let draft = try #require(office.begin().window)
+    main.miniaturize(nil)
+    try await until { main.isMiniaturized }
+
+    office.windows.reopen()
+    #expect(main.isMiniaturized)
+    main.close()
+    try await until { !main.isMiniaturized }
+    office.windows.reopen()
+    #expect(main.isVisible)
+    main.close()
+    draft.close()
+}
+
 @MainActor
 @Test func signInComesBackWhileADraftIsOpen() async throws {
     let office = try Office()
@@ -429,9 +503,8 @@ func whatHappensAsTheLastSavesGoIsAskedAbout(signInEnds: Bool) async throws {
     #expect(office.windows.main == nil)
     let signIn = try #require(office.windows.small)
     signIn.close()
-    #expect(!office.windows.isCurrentVisible)
 
-    office.windows.showCurrent()
+    office.windows.reopen()
     #expect(office.shown.last === signIn)
 
     try await office.signInAgain()

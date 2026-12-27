@@ -360,7 +360,15 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     /// Whether `unsentActions` counts the drafts the server hasn't got too, as the store does.
     public var countsDrafts = false
 
+    /// The store has closed, as it does a while before the engine says that the sign-in is over.
+    public var isStoreClosed: Bool {
+        get { lock.withLock { _isStoreClosed } }
+        set { lock.withLock { _isStoreClosed = newValue } }
+    }
+    private var _isStoreClosed = false
+
     public override func unsentActions() throws -> UInt32 {
+        if isStoreClosed { throw EngineError.SignedOut }
         let drafts = draftStates.values.filter { $0.place == .here || $0.place == .waiting }.count
         return try unsent.get() + (countsDrafts ? UInt32(drafts) : 0)
     }
@@ -430,6 +438,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     ) async throws {
         await onWrite()
         try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
             if let writeError { throw writeError }
             _draftCalls.append("write \(content.text)")
             _drafts[id] = content
@@ -443,6 +452,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public override func saveDraft(mailboxId: Uuid, id: Uuid) async throws {
         await onSave()
         try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
             _draftCalls.append("save")
             if let saveError { throw saveError }
             _draftStates[id]?.place = savesReachServer ? .server : .waiting
@@ -471,6 +481,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     public override func draftState(mailboxId: Uuid, id: Uuid) throws -> DraftState? {
         try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
             if failDraftStates { throw EngineError.Bug(reason: "the store is busy") }
             return _draftStates[id]
         }
@@ -482,7 +493,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public override func strandedDrafts() throws -> [StrandedDraft] { stranded }
 
     public override func discardDraft(mailboxId: Uuid, id: Uuid) async throws {
-        lock.withLock {
+        try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
             _draftCalls.append("discard")
             _draftStates[id] = nil
         }

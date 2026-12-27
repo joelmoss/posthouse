@@ -108,6 +108,7 @@ private final class Leaver {
     private var quit: Work<Bool>?
     /// The one whose sign-in the server has ended, which the session may not have heard yet.
     private var ending: FakeEngine?
+    private var hasStopped = false
     /// The person agreed to sign out, and lose what hasn't reached the server.
     private var agreedToSignOut = false
     private var steps: [String] = []
@@ -134,11 +135,37 @@ private final class Leaver {
 
     private func setUp(_ engine: FakeEngine) {
         engine.countsDrafts = true
+        engine.savesReachServer = chance(60)
         engine.onWrite = { [slow] in await slow.wait() }
         engine.onSave = { [slow] in await slow.wait() }
         engine.onFinishSaves = { [slow] in await slow.wait() }
-        engine.onStop = { [slow] in await slow.wait() }
+        // Stopping waits for the delete that goes with a sign-in's end, and what the app is told then.
+        engine.onStop = { [weak self, slow] in
+            try? await Task.sleep(for: .milliseconds(3))
+            await slow.wait()
+            await self?.engineHasStopped()
+        }
         engine.onSignOut = { [slow] in await slow.wait() }
+    }
+
+    private func engineHasStopped() {
+        sayWhatEnded()
+        hasStopped = true
+    }
+
+    /// The server ends the sign-in, and the store closes at once. Nothing does once the engine has
+    /// stopped.
+    private func endSignIn() {
+        guard !hasStopped, let engine else { return }
+        steps.append("sign-in ends")
+        ending = engine
+        engine.isStoreClosed = true
+    }
+
+    /// The engine tells the app that the sign-in is over, some time after its store closed.
+    private func sayWhatEnded() {
+        guard let ending, engine === ending else { return }
+        office.endSignIn()
     }
 
     private func fail(_ what: String) {
@@ -176,7 +203,7 @@ private final class Leaver {
         guard draft.engine.drafts[id]?.text == text, let state = draft.engine.draftStates[id]
         else { return false }
         if state.place == .server || agreedToSignOut { return true }
-        return state.isListed && engine === draft.engine
+        return state.isListed && engine === draft.engine && !draft.engine.isStoreClosed
     }
 
     /// Agreeing is for one attempt, which is over once the text can be changed.
@@ -243,7 +270,9 @@ private final class Leaver {
     private func step() async throws {
         let editable = open.filter { $0.controller.composer.isEditable }
         let engine = office.engine
-        switch Int.random(in: 0..<100, using: &dice) {
+        // The rarest moment, and one that loses text if nobody looks again.
+        if quit?.isDone == false, chance(20) { return endSignIn() }
+        switch Int.random(in: 0..<105, using: &dice) {
         case ..<8:
             guard open.count < 3, office.composers.canCompose(in: nil) else { return }
             steps.append("begin")
@@ -283,34 +312,33 @@ private final class Leaver {
             steps.append("sign out")
             beginToSignOut()
         case ..<59:
-            // Once the engine stops, it says nothing more.
-            guard quit == nil || !office.questions.isEmpty else { return }
-            steps.append("sign-in ends")
-            ending = office.engine
-            office.endSignIn()
-        case ..<63:
+            endSignIn()
+        case ..<61:
+            steps.append("app hears")
+            sayWhatEnded()
+        case ..<65:
             steps.append("sign in")
             try await signInAgain()
-        case ..<67:
+        case ..<69:
             steps.append("disk")
             engine.writeError = engine.writeError == nil ? .Bug(reason: "the disk is full") : nil
-        case ..<70:
+        case ..<72:
             steps.append("save")
             engine.saveError = pick([nil, .DraftTooLarge, .NotFound, .Bug(reason: "busy")])!
-        case ..<72:
+        case ..<74:
             steps.append("states")
             engine.failDraftStates.toggle()
-        case ..<74:
+        case ..<76:
             steps.append("offline")
             engine.savesReachServer.toggle()
             engine.signOutError = chance(50) ? .Offline : nil
-        case ..<77:
+        case ..<79:
             steps.append("slow")
             slow.isOn.toggle()
-        case ..<80:
+        case ..<82:
             steps.append("slow ends")
             slow.end()
-        case ..<84:
+        case ..<85:
             steps.append("pauses end")
             keep.end()
             if chance(50) { save.end() }
@@ -320,6 +348,10 @@ private final class Leaver {
         case ..<90:
             steps.append("server answers")
             serverAnswers()
+        case ..<96:
+            guard let draft = pick(open) else { return }
+            steps.append("⌘S")
+            draft.controller.saveDraft(nil)
         default:
             guard let question = pick(office.questions) else { return }
             let agrees = chance(60)
@@ -359,6 +391,7 @@ private final class Leaver {
         while !isDone() {
             guard ContinuousClock.now < deadline, failure == nil else { return false }
             if let question = office.questions.first { answer(question, agrees()) }
+            sayWhatEnded()
             serverAnswers()
             try await Task.sleep(for: .milliseconds(1))
         }
