@@ -881,8 +881,10 @@ POST /v1/mailboxes/{mailbox_id}/actions
 - **Batches** hold up to 100 Actions, in a request of up to 64 KiB. One Action
   names up to 1,000 Messages; one that names more is rejected with `too-large`.
   The engine splits what is larger.
-- **One batch at a time per Mailbox.** The engine sends each Mailbox's outbox
-  in order and waits for a batch's results before sending the next.
+- **One batch at a time per Mailbox,** and beside it one save of a draft. The engine sends each
+  Mailbox's outbox in order and waits for a batch's results before sending the next. A `save_draft`
+  goes in a batch of its own, after its upload, while the others go on.
+  What [depends on one that waits](#uploading-m2) waits with it, and the rest go ahead.
   Mailboxes are sent independently, so one failing doesn't hold up another.
 - **If the request fails** (no connection, a timeout, `5xx`), the engine sends
   the same Actions again with the same IDs. The server applies each ID once.

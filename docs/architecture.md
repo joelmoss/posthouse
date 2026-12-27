@@ -159,7 +159,8 @@ The wire-level detail is in the
    New changes from the server update that copy, and the outbox replays over
    it.
 3. When online, the engine posts each Mailbox's outbox in order
-   (`POST /v1/mailboxes/{id}/actions`), one batch at a time. The server applies
+   (`POST /v1/mailboxes/{id}/actions`), one batch at a time, and saves its
+   drafts beside that, one at a time. The server applies
    each action once, even if it arrives twice, and returns a result per
    action with the new version. It remembers action IDs for 90 days.
 4. A rejected action is dropped from the outbox, so its effect disappears at
@@ -648,48 +649,48 @@ supports macOS 26 and later.
   from the Mailbox on show, whose primary address is on a line of its own below the subject. It has
   To, Cc, Bcc, a subject and plain text. Nothing sends yet.
 - **It is kept** in the engine's store within a second of a change, and saved to the server four
-  seconds after the last one, on `⌘S`, and when its window closes or the app quits
-  ([ADR 0038](adr/0038-a-draft-is-kept-where-it-is-written.md)). Quitting waits up to three seconds
-  for the last saves to reach the server, if it can be reached. The rest go at the next launch. The
-  line at the foot says how far the draft has got, and why it waits. VoiceOver hears that line only
-  when there is something to do. Signing out waits the same three seconds, before it counts what would
-  be lost.
+  seconds after the last one, on `⌘S`, and when its window closes or the app quits ([ADR
+  0038](adr/0038-a-draft-is-kept-where-it-is-written.md)). Quitting waits up to three seconds for
+  the last saves to reach the server, if it can be reached. The rest go at the next launch. The line
+  at the foot says how far the draft has got, and why it waits. VoiceOver hears that line only when
+  there is something to do. Signing out waits the same three seconds, before it counts what would be
+  lost.
 - **One begun and then emptied** goes as its window closes, as if it had never been begun. If it had
-  already been saved, an empty draft goes to Trash, since the server can't be asked to forget it. One
-  opened from Drafts and emptied stays, and so does what another Device has made of it.
+  already been saved, an empty draft goes to Trash, since the server can't be asked to forget it.
+  One opened from Drafts and emptied stays, and so does what another Device has made of it.
 - **Nothing that syncs changes an open draft.** Its text is set once, as the window opens.
-- **An input method's unfinished word** is left alone. It is kept on this Mac as it shows, within the
-  same second as other typing. Nothing is saved to the server until it is done, and until then the
-  line at the foot says "Edited". Closing the window takes it as it shows.
+- **An input method's unfinished word** is left alone. It is kept on this Mac as it shows, within
+  the same second as other typing. Nothing is saved to the server until it is done, and until then
+  the line at the foot says "Edited". Closing the window takes it as it shows.
 - **macOS writes nothing into a draft by itself.** Its grey guess at the next words, or at a sum, is
   off: it goes into the text as an unfinished word does, with no mark to tell it by, so it would be
   kept, and would hold up saving. Writing Tools show what they would write in a panel, and aren't
   offered in To, Cc and Bcc. Spelling, quotes and dashes are corrected as the person has set.
-- **In To, Cc and Bcc** nothing is corrected or replaced as it is typed: a curly quote isn't one that a
-  header reads. Each field undoes only its own typing.
+- **In To, Cc and Bcc** nothing is corrected or replaced as it is typed: a curly quote isn't one
+  that a header reads. Each field undoes only its own typing.
 - **The keyboard stays with the draft.** After a question on another window, such as whether to sign
   out, the window and the field that had the keyboard have it again. If the server ends the sign-in,
   the sign-in window comes up behind the draft.
-- **Each line above the text** grows to three lines, then scrolls a whole line at a time. A line break pasted between people
-  stays, at the end of a paste too, and parts them as a comma does. In the subject it becomes a space.
-  Tab and Return go on to the next, and `⇧Tab` back.
+- **Each line above the text** grows to three lines, then scrolls a whole line at a time. A line
+  break pasted between people stays, at the end of a paste too, and parts them as a comma does. In
+  the subject it becomes a space. Tab and Return go on to the next, and `⇧Tab` back.
 - **The Drafts View:** a double-click, Return or File > Edit Draft (`⌘O`) opens the draft to be
   written, and a click or Space shows it in the reader, which has a button to edit it. Opening one
-  that has a window brings that forward. One that is still downloading says so in a small window, and
-  closing that gives up on it. One with formatting, attachments or a quoted message
-  can't be edited yet, and says so.
+  that has a window brings that forward. One that is still downloading says so in a small window,
+  and closing that gives up on it. One with formatting, attachments or a quoted message can't be
+  edited yet, and says so.
 - **Commands:** a draft can be starred, labelled, marked as read and deleted. It can't be archived
   or marked as Junk. Deleting one, from its window (`⌃⌘⌫`), the list or the reader, keeps what was
   typed, closes the window and puts the draft in Trash. There it can't be edited until it is moved
   out.
-- **If the text can't be kept,** as when the disk is full, closing the window, quitting or signing out
-  asks first. So does closing or quitting with a new draft that can't be saved, such as one over
-  25 MB: it shows nowhere, so it can't be opened again. Nothing can be typed while a window closes. If
-  the server ends the sign-in, the window stays, so that the text can be copied, and
-  nothing in it goes to whoever signs in next. The person agrees for that one attempt: if they then
-  cancel, or a quit is called off, the next asks again. A window has one question up at most.
-- **A draft that shows nowhere,** as when the app was killed with one over 25 MB open, has its window
-  opened again at launch.
+- **If the text can't be kept,** as when the disk is full, closing the window, quitting or signing
+  out asks first. So does closing or quitting with a new draft that can't be saved, such as one over
+  25 MB: it shows nowhere, so it can't be opened again. Nothing can be typed while a window closes.
+  If the server ends the sign-in, the window stays, so that the text can be copied, and nothing in
+  it goes to whoever signs in next. The person agrees for that one attempt: if they then cancel, or
+  a quit is called off, the next asks again. A window has one question up at most.
+- **A draft that shows nowhere,** as when the app was killed with one over 25 MB open, has its
+  window opened again at launch.
 - **Not yet:** attachments ([POST-79](build-plan.md)), and a word when another Device's version was
   kept as a second draft (POST-80).
 
