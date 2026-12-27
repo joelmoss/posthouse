@@ -289,6 +289,25 @@ func signingOutAsksWhereItCanBeSeen(isMinimised: Bool) async throws {
     #expect(office.shown.isEmpty, "it isn't shown again")
 }
 
+/// As when the sign-in ends just before the window goes, with the last save still on its way.
+@MainActor
+@Test func aWindowStaysIfItWouldLoseTextAfterAll() async throws {
+    let office = try Office()
+    let controller = try office.begin()
+    typeIn("Hello", into: controller.composer.textView)
+    let content = controller.keeper.content
+
+    let closing = Work {
+        await controller.finishAndClose { controller.keeper.content = { DraftKeeper.nothing } }
+    }
+
+    #expect(try await !closing.end())
+    #expect(office.composers.windows.count == 1)
+    #expect(controller.composer.isEditable)
+    controller.keeper.content = content
+    #expect(try await Work { await controller.finishAndClose() }.end(), "it can be closed again")
+}
+
 /// All that a quit held is let go, whoever was asked before the person said no.
 @MainActor
 @Test func aQuitGivenUpLetsWritingGoOn() async throws {
