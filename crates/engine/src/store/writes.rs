@@ -345,6 +345,12 @@ impl<'a> Writes<'a> {
             return Ok(());
         }
         let raw_since = match held {
+            // What showed until now was the save, which waits for this copy to leave the outbox.
+            None if self.has_saved(mailbox_id, message.id)?
+                && !self.is_own_text(mailbox_id, message)? =>
+            {
+                self.take_position()?
+            }
             None => Position::START,
             Some((_, _, true, since)) => since,
             Some((.., since)) if self.is_own_text(mailbox_id, message)? => since,

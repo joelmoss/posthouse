@@ -867,16 +867,20 @@ impl Writes<'_> {
 
     /// Notes the Thread that a draft with a save waiting has here, as its Message comes or goes.
     pub(super) fn touch_if_waiting(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<()> {
-        let waits = self
+        if self.has_saved(mailbox_id, message_id)? {
+            self.touch(mailbox_id, message_id);
+        }
+        Ok(())
+    }
+
+    /// Whether the outbox has a save of the draft, answered or not.
+    pub(super) fn has_saved(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<bool> {
+        Ok(self
             .tx
             .prepare_cached(
                 "SELECT 1 FROM outbox_drafts WHERE mailbox_id = ?1 AND message_id = ?2",
             )?
-            .exists(params![mailbox_id, message_id])?;
-        if waits {
-            self.touch(mailbox_id, message_id);
-        }
-        Ok(())
+            .exists(params![mailbox_id, message_id])?)
     }
 
     fn keep_raw(&self, hash: &str, raw: &[u8]) -> Result<()> {

@@ -3837,6 +3837,98 @@ async fn a_draft_replaced_since_it_was_chosen_is_not_deleted() {
     assert!(mac.is_in_trash(original));
 }
 
+/// The store has yet to get this Mac's text from the server, and gets the other Mac's first. It is
+/// so for a new draft, and for the copy that the server made of one.
+#[tokio::test(start_paused = true)]
+async fn a_draft_whose_first_copy_is_another_macs_text_is_not_deleted() {
+    for is_copy in [false, true] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        if is_copy {
+            mac.write_and_save(draft, "start").await;
+            mac.save_elsewhere(mac.message(draft), "theirs first");
+        }
+        let (arrived, release) = mac.server.gate(to("/changes"));
+        mac.write_and_save_as(draft, "mine").await;
+        arrived.await.unwrap();
+        mac.settle().await;
+        let message = mac.message(draft);
+        assert_eq!(message, mac.saying("mine"), "the save is answered");
+        assert_eq!(mac.shown(message).snippet, "mine");
+        let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+        let change = LabelChange {
+            message_ids: vec![message],
+            add: vec![trash],
+            remove: vec![],
+        };
+        let before = Some(mac.position());
+        mac.save_elsewhere(message, "theirs");
+        mac.idle_after(|| release.send(()).unwrap()).await;
+        mac.settle().await;
+        assert_eq!(mac.shown(message).subject, "About theirs");
+        let theirs = mac.held(message);
+
+        let deleted = mac.change(vec![change.clone()], before).await;
+        assert_eq!(deleted, LabelsDone::default(), "a copy: {is_copy}");
+        mac.settle().await;
+        assert_eq!(mac.held(message), theirs);
+
+        let after = Some(mac.position());
+        mac.change(vec![change], after).await;
+        mac.settle().await;
+        assert!(mac.is_in_trash(message));
+    }
+}
+
+/// Nobody can have chosen anything before there is mail.
+#[tokio::test(start_paused = true)]
+async fn a_first_sync_takes_no_place_in_the_outbox() {
+    let (server, mailbox) = server();
+    let drafts = server.label(mailbox, LabelRole::Drafts);
+    server.deliver(mailbox, "Lunch", "ann@example.org", &[]);
+    server.deliver(mailbox, "A draft", "joel@example.com", &[drafts]);
+
+    let mac = Mac::on(&server, mailbox).await;
+
+    assert_eq!(mac.listed(LabelRole::Drafts), ["A draft"]);
+    assert_eq!(mac.position(), Position::from(0));
+}
+
+/// Each names the text of every draft in it, which takes more room than a Message alone.
+#[tokio::test(start_paused = true)]
+async fn a_change_to_many_drafts_goes_100_to_an_action_and_is_undone_whole() {
+    let (server, mailbox) = server();
+    let drafts = server.label(mailbox, LabelRole::Drafts);
+    let deliver = |n| server.deliver(mailbox, &format!("{n}"), "joel@example.com", &[drafts]);
+    let all: Vec<Uuid> = (0..250).map(|n| deliver(n).id).collect();
+    let mac = Mac::on(&server, mailbox).await;
+
+    let deleted = mac.delete(all.clone()).await;
+    mac.settle().await;
+
+    let sizes: Vec<(usize, usize)> = server
+        .acted(mailbox)
+        .iter()
+        .map(|action| match &action.change {
+            Change::ChangeLabels {
+                message_ids,
+                drafts,
+                ..
+            } => (message_ids.len(), drafts.len()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(sizes, [(100, 100), (100, 100), (50, 50)]);
+    let trash = server.label(mailbox, LabelRole::Trash);
+    let in_trash = || {
+        let held = copy_of(&server, mailbox).messages.into_iter();
+        held.filter(|held| held.labels.contains(&trash)).count()
+    };
+    assert_eq!(in_trash(), 250);
+    mac.undo(&deleted).await;
+    assert_eq!(in_trash(), 0);
+}
+
 /// Text of this Mac's own that the server has since taken is still the same draft.
 #[tokio::test(start_paused = true)]
 async fn an_undo_after_a_later_save_is_for_the_same_draft() {

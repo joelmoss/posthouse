@@ -528,7 +528,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use posthouse_protocol::{Flag, MailboxSummary, Message, SavedAs, SavedBecause};
+    use posthouse_protocol::{Flag, Label, MailboxSummary, Message, SavedAs, SavedBecause};
     use tempfile::TempDir;
 
     use super::*;
@@ -1019,6 +1019,56 @@ mod tests {
         // What was done since is remembered still.
         let undone = star(&later.message_ids, true, later.at);
         assert_eq!(undone.message_ids, [ids(1000)]);
+    }
+
+    /// Which text the oldest change of a draft's Labels was for is forgotten after 1,000 more.
+    #[test]
+    fn an_undo_does_nothing_once_which_text_it_is_for_is_forgotten() {
+        let (_dir, store) = store_of(Uuid::from_u128(0xe1));
+        let work = Uuid::from_u128(0x2);
+        let (_, message) = store
+            .write(move |w| {
+                for (id, name, role) in [
+                    (Uuid::from_u128(0x1), "Drafts", Some(LabelRole::Drafts)),
+                    (work, "Work", None),
+                ] {
+                    let name = name.into();
+                    let label = Label {
+                        id,
+                        version: 1,
+                        name,
+                        role,
+                    };
+                    w.apply_label(MAILBOX, &label)?;
+                }
+                saved_draft(w)
+            })
+            .unwrap();
+        let change = move |w: &Writes<'_>, add: Vec<Uuid>, remove: Vec<Uuid>, as_of| {
+            let change = LabelChange {
+                message_ids: vec![message],
+                add,
+                remove,
+            };
+            w.change_labels(MAILBOX, &[change], as_of, 0)
+        };
+        let done = store.write(move |w| {
+            let label = |_| {
+                // As if the one before had synced, and the Label had come off again since.
+                let changes = "DELETE FROM outbox WHERE action ->> 'type' = 'change_labels'";
+                w.tx.execute(changes, [])?;
+                change(w, vec![work], vec![], None)
+            };
+            (0..1001).map(label).collect()
+        });
+        let done: Vec<LabelsDone> = done.unwrap();
+        let undo = |at| {
+            let undone = store.write(move |w| change(w, vec![], vec![work], at));
+            undone.unwrap()
+        };
+
+        assert_eq!(undo(done[0].at), LabelsDone::default());
+        assert_eq!(undo(done[1].at).changes[0].message_ids, [message]);
     }
 
     #[test]
