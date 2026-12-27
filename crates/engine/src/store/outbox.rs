@@ -17,10 +17,11 @@ use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use super::drafts::{messages_now, shown_new, waiting_for};
+use super::drafts::{OpenDraft, Written, messages_now, shown_new, waiting_for};
 use super::labels::{current_label, labels_before, labels_now};
 use super::meant::{Meant, Texts, meant_by, messages_meant};
 use super::reads::{LABELS_OF, labels_of, mailbox_roles, system_label};
+use super::sending::Sending;
 use super::{Error, Result, Store, Writes};
 
 /// The most bytes of Actions sent in one batch: the server takes 64 KiB, and
@@ -228,8 +229,10 @@ impl Waiting {
             true => None,
             false => system_label(conn, mailbox_id, LabelRole::Inbox)?,
         };
-        let asks =
-            |change: &Change| names_text(change) || matches!(change, Change::DeleteForever { .. });
+        let asks = |change: &Change| {
+            names_text(change)
+                || matches!(change, Change::DeleteForever { .. } | Change::Send { .. })
+        };
         let roles = match changes.iter().any(|(change, _)| asks(change)) {
             true => mailbox_roles(conn, mailbox_id)?,
             false => MailboxRoles::default(),
@@ -269,6 +272,18 @@ impl Waiting {
                     shown.is_deleted = false;
                     shown.labels = self.roles.drafts.into_iter().collect();
                     (shown.read, shown.starred, shown.answered) = (true, false, false);
+                }
+                continue;
+            }
+            if let Change::Send { message_id, .. } = change {
+                // It is a draft until the server has taken it, which may be never.
+                if let Some(shown) = messages.get_mut(message_id)
+                    && result.is_some_and(|version| shown.version < version)
+                {
+                    let MailboxRoles { drafts, sent, .. } = self.roles;
+                    let (sent, drafts) = (sent.as_slice(), drafts.as_slice());
+                    change_labels_of(&mut shown.labels, sent, drafts, self.inbox);
+                    shown.read = true;
                 }
                 continue;
             }
@@ -386,11 +401,15 @@ pub struct DroppedAction {
     /// Which one, for [`Writes::forget_dropped`]. It is no [`Position`]: these have their own
     /// order.
     pub position: i64,
+    /// `None` for one from an engine that didn't note it.
+    pub mailbox_id: Option<Uuid>,
     pub change: Change,
     /// The Labels it names that the store held.
     pub labels: Vec<Label>,
     /// The subject of the first Message it names, if the store held it.
     pub subject: Option<String>,
+    /// For a `send`, the draft that has its text now, unless that has gone since.
+    pub draft: Option<OpenDraft>,
     pub reason: DropReason,
 }
 
@@ -402,6 +421,9 @@ pub enum DropReason {
     MailboxGone,
     /// It waited longer than the server remembers Actions.
     TooOld,
+    /// Of a `send`: the server kept the save before it as another draft, since another Device had
+    /// sent this one.
+    SentElsewhere,
 }
 
 impl DropReason {
@@ -410,6 +432,7 @@ impl DropReason {
             DropReason::Rejected(_) => "rejected",
             DropReason::MailboxGone => "mailbox_gone",
             DropReason::TooOld => "too_old",
+            DropReason::SentElsewhere => "sent_elsewhere",
         }
     }
 }
@@ -493,7 +516,7 @@ fn labels_changed(change: &Change) -> Vec<Uuid> {
     }
 }
 
-/// The next Actions to send. Saves of drafts aren't among them, nor what must come after one that
+/// The next Actions to send. Neither saves nor sends of drafts are among them, nor what must come after one that
 /// waits ([`Held::stops`]).
 fn next_batch(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Action>> {
     let mut unsent = conn.prepare_cached(
@@ -510,7 +533,11 @@ fn next_batch(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Action>> {
     {
         let json: String = row.get(0)?;
         let action: Action = serde_json::from_str(&json)?;
-        if matches!(action.change, Change::SaveDraft { .. }) || held.stops(&action.change) {
+        let goes_alone = matches!(
+            action.change,
+            Change::SaveDraft { .. } | Change::Send { .. }
+        );
+        if goes_alone || held.stops(&action.change) {
             held.add(&action.change);
             continue;
         }
@@ -542,15 +569,16 @@ fn labels_named(change: &Change) -> Vec<&Uuid> {
     }
 }
 
-/// A save of a draft to send, with the raw message it names.
+/// A save or a send of a draft that is next to go, with the raw message it names.
 pub(crate) struct NextSave {
+    pub(crate) position: Position,
     pub(crate) draft: Uuid,
     pub(crate) hash: String,
     pub(crate) raw: Vec<u8>,
     pub(crate) action: Action,
 }
 
-/// The position of the next save to send, and its draft, but for the drafts `waiting`. One behind
+/// The position of the next save or `send` of a draft to go, and its draft, but for the drafts `waiting`. One behind
 /// anything else done to the same draft goes after that, and the result may change what it says.
 fn next_save(
     conn: &Connection,
@@ -686,9 +714,9 @@ fn outbox_position(conn: &Connection) -> Result<Position> {
 }
 
 impl Writes<'_> {
-    /// Takes the next save to send, but for the drafts `waiting`. The server may have it from now
-    /// on, so what is typed next is another save: one that is on its way always gets there, however
-    /// slow its upload is.
+    /// Takes the next save or `send` to go, but for the drafts `waiting`. The server may have a save
+    /// from now on, so what is typed next is another: one that is on its way always gets there,
+    /// however slow its upload is. A `send` can still be withdrawn, until [`Writes::begin_send`].
     pub(crate) fn begin_save(
         &self,
         mailbox_id: Uuid,
@@ -712,6 +740,7 @@ impl Writes<'_> {
             })?;
         let action = serde_json::from_str(&action)?;
         Ok(Some(NextSave {
+            position,
             draft,
             hash,
             raw,
@@ -833,6 +862,16 @@ impl Writes<'_> {
                 change_labels_of(&mut after, &adding, &remove, inbox);
                 if after == before {
                     continue;
+                }
+                // One that waits to be sent is only moved to Trash, which calls the sending off.
+                let sends = Sending::waiting(self.tx, mailbox_id, message_id)?;
+                if !sends.is_empty() {
+                    let send = sends.iter().find(|send| raw.as_ref() == Some(&send.raw));
+                    let is_deleted = roles.trash.is_some_and(|trash| adding.contains(&trash));
+                    match send.filter(|send| is_deleted && !send.is_tried) {
+                        Some(send) => self.withdraw_send(mailbox_id, message_id, send.position)?,
+                        None => continue,
+                    }
                 }
                 altering.push((message_id, raw));
                 let only_in = |these: &[Uuid], those: &[Uuid]| -> Vec<Uuid> {
@@ -1114,8 +1153,10 @@ impl Writes<'_> {
                     rejected |= self.reject(result.id, problem)?;
                 }
                 ActionOutcome::Applied { version, saved } => {
-                    if let Some(saved) = saved {
-                        self.draft_saved_as(result.id, *saved)?;
+                    if !self.note_sent(result.id, *saved)?
+                        && let Some(saved) = saved
+                    {
+                        rejected |= self.draft_saved_as(result.id, *saved)?;
                     }
                     self.tx
                         .prepare_cached(
@@ -1146,10 +1187,11 @@ impl Writes<'_> {
                     return self
                         .label_name_was_taken(mailbox_id, position, label_id, name, problem);
                 }
-            } else if let Change::SaveDraft { .. } = change
+            } else if let Change::SaveDraft { .. } | Change::Send { .. } = change
                 && problem.name() == Some("raw-not-uploaded")
             {
-                // It is uploaded again, and named by a new Action.
+                // It is uploaded again, and named by a new Action. A `send` keeps when it was first
+                // tried.
                 self.queue_save_again(position, None)?;
                 self.tx
                     .prepare_cached("UPDATE outbox_drafts SET tried = 0 WHERE position = ?1")?
@@ -1176,6 +1218,7 @@ impl Writes<'_> {
             WHERE m.id = ?1 AND outbox.result_version <= m.synced_version
               AND outbox.result_history = m.synced_history)";
         self.touch_under(settled, [mailbox_id])?;
+        self.forget_sent(settled, mailbox_id)?;
         self.tx
             .prepare_cached(&format!("DELETE FROM outbox WHERE {settled}"))?
             .execute([mailbox_id])?;
@@ -1211,6 +1254,7 @@ impl Writes<'_> {
     /// Gives up what waits for a Mailbox that is going. What has a result was
     /// applied, so it isn't lost.
     pub(super) fn drop_actions_of_gone(&self, mailbox_id: Uuid) -> Result<bool> {
+        self.forget_sent("mailbox_id = ?1 AND result_version IS NOT NULL", mailbox_id)?;
         self.drop_actions(
             &DropReason::MailboxGone,
             "mailbox_id = ?1 AND result_version IS NULL",
@@ -1270,27 +1314,41 @@ impl Writes<'_> {
                     |row| row.get(0),
                 )
                 .optional()?;
-            if let Change::SaveDraft {
-                message_id,
-                base_raw,
-                raw,
-            } = &change
-            {
-                let base_raw = base_raw.as_deref();
-                self.unsave_draft(*mailbox_id, *message_id, *position, base_raw, raw)?;
+            let mut draft = None;
+            let mut is_told = false;
+            match &change {
+                Change::SaveDraft {
+                    message_id,
+                    base_raw,
+                    raw,
+                } => {
+                    let base_raw = base_raw.as_deref();
+                    self.unsave_draft(*mailbox_id, *message_id, *position, base_raw, raw)?;
+                    // What the person hears is that it wasn't sent.
+                    is_told = self.drop_sends_of(*mailbox_id, *message_id, raw, reason)?;
+                }
+                Change::Send { message_id, .. } => {
+                    draft = self.keep_unsent(*mailbox_id, *message_id, *position, reason)?;
+                }
+                _ => {}
             }
-            self.tx
-                .prepare_cached(
-                    "INSERT INTO dropped_actions (action, labels, subject, reason, problem)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?
-                .execute(params![
-                    action,
-                    serde_json::to_string(&labels)?,
-                    subject,
-                    reason.name(),
-                    problem
-                ])?;
+            if !is_told {
+                self.tx
+                    .prepare_cached(
+                        "INSERT INTO dropped_actions
+                           (action, labels, subject, reason, problem, draft, mailbox_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )?
+                    .execute(params![
+                        action,
+                        serde_json::to_string(&labels)?,
+                        subject,
+                        reason.name(),
+                        problem,
+                        draft,
+                        mailbox_id
+                    ])?;
+            }
             if let Change::CreateLabel { label_id, .. } = &change {
                 self.drop_actions(
                     reason,
@@ -1352,7 +1410,7 @@ impl Store {
         })
     }
 
-    /// The Mailbox and the draft of each save that has yet to be answered.
+    /// The Mailbox and the draft of each save and each `send` that has yet to be answered.
     pub(crate) fn unsent_saves(&self) -> Result<Vec<(Uuid, Uuid)>> {
         self.readers.read(|conn| {
             let saves = conn
@@ -1413,8 +1471,8 @@ impl Store {
     pub fn dropped_actions(&self) -> Result<Vec<DroppedAction>> {
         self.readers.read(|conn| {
             conn.prepare_cached(
-                "SELECT position, action, subject, reason, problem, labels FROM dropped_actions
-                 ORDER BY position",
+                "SELECT position, action, subject, reason, problem, labels, mailbox_id, draft
+                 FROM dropped_actions ORDER BY position",
             )?
             .query_map([], |row| {
                 Ok((
@@ -1424,11 +1482,19 @@ impl Store {
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<Uuid>>(6)?,
+                    row.get::<_, Option<Uuid>>(7)?,
                 ))
             })?
             .map(|row| {
-                let (position, action, subject, reason, problem, labels) = row?;
+                let (position, action, subject, reason, problem, labels, mailbox_id, draft) = row?;
+                let draft = match mailbox_id.zip(draft) {
+                    Some((mailbox_id, draft)) => Written::by_id(conn, mailbox_id, draft)?,
+                    None => None,
+                };
                 Ok(DroppedAction {
+                    mailbox_id,
+                    draft: draft.map(Written::open),
                     position,
                     change: serde_json::from_str::<Action>(&action)?.change,
                     labels: serde_json::from_str(&labels)?,
@@ -1439,6 +1505,7 @@ impl Store {
                         }
                         ("mailbox_gone", _) => DropReason::MailboxGone,
                         ("too_old", _) => DropReason::TooOld,
+                        ("sent_elsewhere", _) => DropReason::SentElsewhere,
                         _ => return Err(Error::UnknownDropReason),
                     },
                 })

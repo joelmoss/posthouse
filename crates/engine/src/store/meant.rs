@@ -52,7 +52,7 @@ impl Texts {
                 "SELECT d.position, o.action ->> 'base_raw', d.raw
                  FROM outbox_drafts d JOIN outbox o ON o.position = d.position
                  LEFT JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.id = d.message_id
-                 WHERE d.mailbox_id = ?1 AND d.message_id = ?2
+                 WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.draft IS NULL
                    AND coalesce({RESULT_HERE} > m.version, 1)
                  ORDER BY d.position"
             ))?

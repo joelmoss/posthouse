@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::drafts::{shown_new, waiting_for, waiting_in_thread};
 use super::outbox::{Shown, is_deleted, waiting_on_thread};
+use super::sending::sending_in;
 use super::{LastMe, Result, Row, Store, View, Writes, role_from_name, role_name};
 
 /// A row of `id, version, name, role` from `labels`.
@@ -272,6 +273,9 @@ impl Store {
     /// `offset`.
     pub fn rows(&self, view: View, offset: u32, limit: u32) -> Result<Vec<Row>> {
         self.readers.read(|conn| {
+            // One snapshot, so that a row never says it waits once it is under Sent.
+            let conn = conn.unchecked_transaction()?;
+            let sending = sending_in(&conn, view.mailbox_id)?;
             let rows = conn
                 .prepare_cached(
                     "SELECT v.thread_id, v.sorted_at, t.received_at, t.subject, t.snippet,
@@ -297,6 +301,7 @@ impl Store {
                                 message_count: row.get(6)?,
                                 unread: row.get(7)?,
                                 starred: row.get(8)?,
+                                is_sending: false,
                             },
                             row.get::<_, String>(5)?,
                         ))
@@ -305,6 +310,7 @@ impl Store {
                 .map(|row| {
                     let (mut row, people) = row?;
                     row.people = serde_json::from_str(&people)?;
+                    row.is_sending = sending.iter().any(|(_, thread)| *thread == row.thread_id);
                     Ok(row)
                 })
                 .collect::<Result<_>>()?;
@@ -315,10 +321,25 @@ impl Store {
     /// The Thread's Messages, those in Trash included, oldest first, with the outbox laid over
     /// them.
     pub fn thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>> {
+        Ok(self.thread_and_sending(mailbox_id, thread_id)?.0)
+    }
+
+    /// [`Store::thread`], with the IDs of the Mailbox's Messages that wait to be sent, as of the
+    /// same moment.
+    pub fn thread_and_sending(
+        &self,
+        mailbox_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<(Vec<Message>, Vec<Uuid>)> {
         self.readers.read(|conn| {
             // One snapshot, so an Action never leaves the outbox between the reads.
             let conn = conn.unchecked_transaction()?;
-            thread(&conn, mailbox_id, thread_id)
+            let messages = thread(&conn, mailbox_id, thread_id)?;
+            let sending = sending_in(&conn, mailbox_id)?.into_iter();
+            Ok((
+                messages,
+                sending.map(|(message_id, _)| message_id).collect(),
+            ))
         })
     }
 }

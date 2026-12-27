@@ -20,7 +20,7 @@ use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
 use crate::store::{
     self, DraftContent, FlagDone, LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft,
-    Position, Store, Unwanted, View, Writes,
+    Position, SendRefusal, Store, Unwanted, View, Writes,
 };
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
@@ -161,6 +161,12 @@ pub enum EngineError {
     /// The draft holds more than plain text, such as an attachment, which this version would lose.
     #[error("this version can't edit the draft")]
     DraftNotPlain,
+    /// The draft waits to be sent, so it can't be written on.
+    #[error("the draft is being sent")]
+    DraftSending,
+    /// The draft can't be sent as it is. Nothing was queued.
+    #[error("the draft can't be sent as it is")]
+    SendRefused(SendRefusal),
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -180,6 +186,8 @@ impl From<store::Error> for EngineError {
             store::Error::TooNew { .. } => EngineError::StoreTooNew,
             store::Error::UnknownMailbox(_) | store::Error::DraftGone => EngineError::NotFound,
             store::Error::DraftTooLarge => EngineError::DraftTooLarge,
+            store::Error::DraftSending => EngineError::DraftSending,
+            store::Error::SendRefused(refusal) => EngineError::SendRefused(refusal),
             store::Error::LabelRefused(refusal) => EngineError::LabelRefused(refusal),
             error => EngineError::bug(error),
         }
@@ -395,7 +403,7 @@ impl Engine {
         let _ = self.core.handle.spawn_blocking(finishing).await;
     }
 
-    /// Gives the saves of drafts still waiting a moment to reach the server, before `stop()`. It
+    /// Gives the drafts still to be saved or sent a moment to reach the server, before `stop()`. It
     /// waits for nothing if the server can't be reached.
     pub async fn finish_saves(&self) {
         let core = Arc::clone(&self.core);
@@ -684,6 +692,26 @@ impl Engine {
         Ok(())
     }
 
+    /// Sends a draft, with what was last typed into it. It is in the outbox before this returns, and
+    /// goes once the server has its last save. From then on it shows as waiting to be sent, and
+    /// what is typed into it is a new draft. Asked again for the same text, it does nothing.
+    ///
+    /// Fails with `SendRefused` if it can be told here that the server wouldn't take it, and then
+    /// nothing has changed. If the server refuses it later, `actions_dropped` says so, and the text
+    /// is a draft.
+    pub async fn send_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
+        let queued = self
+            .queue(mailbox_id, move |w, now| {
+                let is_queued = w.send_draft(mailbox_id, id, now)?;
+                Ok(if is_queued { vec![id] } else { vec![] })
+            })
+            .await?;
+        if !queued.is_empty() {
+            self.start_saving(mailbox_id);
+        }
+        Ok(())
+    }
+
     /// Moves a draft being written to Trash, with what was last typed into it, whatever its Message
     /// has become. Returns what that did, as [`Engine::change_labels`] does.
     ///
@@ -717,7 +745,7 @@ impl Engine {
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if this Device
     /// hasn't got it. What was last typed here is there, saved or not. Fails with `DraftNotPlain`
-    /// if it holds more than plain text.
+    /// if it holds more than plain text, and with `DraftSending` if it waits to be sent.
     pub async fn open_draft(
         &self,
         mailbox_id: Uuid,
@@ -729,8 +757,13 @@ impl Engine {
                 loop {
                     // Not held while it downloads.
                     let store = core.store().ok_or(EngineError::SignedOut)?;
-                    let kept = mailbox::read(&store, move |s| s.kept_draft(mailbox_id, message_id));
-                    if let Some(draft) = kept.await? {
+                    let kept = mailbox::read(&store, move |s| {
+                        match s.kept_draft(mailbox_id, message_id) {
+                            Err(store::Error::DraftSending) => Ok(Err(EngineError::DraftSending)),
+                            kept => Ok(Ok(kept?)),
+                        }
+                    });
+                    if let Some(draft) = kept.await?? {
                         return Ok(draft);
                     }
                     let source = async |store: &Arc<Store>| {
@@ -1197,7 +1230,7 @@ impl Core {
         }
     }
 
-    /// Returns once no save of a draft waits, but for those that can't go for now.
+    /// Returns once no save or `send` of a draft waits, but for those that can't go for now.
     async fn saves_sent(&self) {
         let mut is_started = false;
         while self.running() {

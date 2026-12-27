@@ -1,0 +1,624 @@
+//! Sending drafts (docs/engine.md, "Sending").
+//!
+//! A `send` waits in the outbox behind the last save of its draft, and goes once that is answered.
+//! Until its own answer has synced, a row of `drafts` holds what it sends. So whatever becomes of
+//! it, the text is either sent or a draft.
+
+use posthouse_mime::{named_in, read_draft};
+use posthouse_protocol::{Action, Change, LabelRole, SavedAs, SavedBecause};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::collections::HashSet;
+use uuid::Uuid;
+
+use super::drafts::{Written, draft_raw, message_of, new_header, waiting_for};
+use super::meant::Texts;
+use super::outbox::{DropReason, Position};
+use super::reads::system_label;
+use super::{Error, Result, Store, Writes};
+
+/// The most people one message may be sent to, as on the server.
+const MAX_RECIPIENTS: usize = 1000;
+
+/// How many seconds ago a draft can have been changed for its `Date` to do as when it was sent.
+const JUST_NOW: i64 = 60;
+
+/// Why a draft can't be sent, found here before anything is queued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendRefusal {
+    /// There is nobody in To, Cc or Bcc.
+    NobodyNamed,
+    /// This isn't an address, or not one that mail can be sent to: as it was typed, and where.
+    BadRecipient { field: RecipientField, text: String },
+    /// It names this many people, and one message may be sent to 1,000.
+    TooManyRecipients { count: usize },
+    /// It is larger than the server takes.
+    TooLarge,
+    /// It is in Trash.
+    InTrash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipientField {
+    To,
+    Cc,
+    Bcc,
+}
+
+/// A `send` in the outbox.
+pub(super) struct Sending {
+    pub(super) position: Position,
+    /// The row of `drafts` that holds what it sends.
+    pub(super) draft: Uuid,
+    pub(super) raw: String,
+    /// Whether the server may have it.
+    pub(super) is_tried: bool,
+    pub(super) is_answered: bool,
+    queued_at: i64,
+}
+
+impl Sending {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Sending> {
+        Ok(Sending {
+            position: row.get(0)?,
+            draft: row.get(1)?,
+            raw: row.get(2)?,
+            is_tried: row.get(3)?,
+            is_answered: row.get(4)?,
+            queued_at: row.get(5)?,
+        })
+    }
+
+    /// Those of the Message, in order. There is more than one only when two windows came to write
+    /// one Message, each with a text of its own.
+    pub(super) fn all_of(
+        conn: &Connection,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<Vec<Sending>> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT d.position, d.draft, d.raw, d.first_tried_in IS NOT NULL,
+                   o.result_version IS NOT NULL, o.queued_at
+                 FROM outbox_drafts d JOIN outbox o ON o.position = d.position
+                 WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.draft IS NOT NULL
+                 ORDER BY d.position",
+            )?
+            .query_map(params![mailbox_id, message_id], Sending::read)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Those of the Message that the server has yet to answer.
+    pub(super) fn waiting(
+        conn: &Connection,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<Vec<Sending>> {
+        let mut sends = Sending::all_of(conn, mailbox_id, message_id)?;
+        sends.retain(|send| !send.is_answered);
+        Ok(sends)
+    }
+}
+
+/// The Messages that wait to be sent, each with the Thread it shows in.
+pub(super) fn sending_in(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT d.message_id, coalesce(m.thread_id, d.message_id)
+             FROM outbox_drafts d JOIN outbox o ON o.position = d.position
+             LEFT JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.id = d.message_id
+             WHERE d.mailbox_id = ?1 AND d.draft IS NOT NULL AND o.result_version IS NULL",
+        )?
+        .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether the draft can go to everyone it names, as the server will ask.
+fn check_recipients(written: &Written) -> Result<(), SendRefusal> {
+    let draft = &written.draft;
+    let mut people = HashSet::new();
+    for (field, list) in [
+        (RecipientField::To, &draft.to),
+        (RecipientField::Cc, &draft.cc),
+        (RecipientField::Bcc, &draft.bcc),
+    ] {
+        for named in named_in(list) {
+            match named {
+                Ok(address) => people.insert(address.to_lowercase()),
+                Err(text) => return Err(SendRefusal::BadRecipient { field, text }),
+            };
+        }
+    }
+    match people.len() {
+        0 => Err(SendRefusal::NobodyNamed),
+        count if count > MAX_RECIPIENTS => Err(SendRefusal::TooManyRecipients { count }),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the server refused a `send` since the draft isn't the one to send any more. Then its
+/// text is to be a draft of its own.
+fn has_parted(reason: &DropReason) -> bool {
+    matches!(reason, DropReason::Rejected(problem)
+        if matches!(problem.name(), Some("already-sent" | "draft-changed")))
+}
+
+impl Store {
+    /// The Messages of the Mailbox that wait to be sent.
+    pub fn sending(&self, mailbox_id: Uuid) -> Result<Vec<Uuid>> {
+        self.readers.read(|conn| {
+            let sending = sending_in(conn, mailbox_id)?.into_iter();
+            Ok(sending.map(|(message_id, _)| message_id).collect())
+        })
+    }
+}
+
+impl Writes<'_> {
+    /// Queues the sending of the draft, with its last save if that is needed, or fails with
+    /// [`Error::SendRefused`] and changes nothing. Returns whether that changed the outbox: a draft
+    /// that waits to be sent already isn't sent again. `now` is in seconds since 1970.
+    ///
+    /// A message is dated when the person sends it. So a draft last changed a while ago is saved
+    /// again with that `Date`, though it says the same.
+    pub fn send_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<bool> {
+        self.require_mailbox(mailbox_id)?;
+        let Some(written) = Written::by_id(self.tx, mailbox_id, id)? else {
+            // Nothing was typed into it.
+            return Err(Error::SendRefused(SendRefusal::NobodyNamed));
+        };
+        let sends = Sending::all_of(self.tx, mailbox_id, written.message_id)?;
+        if sends.iter().any(|s| written.raw.as_ref() == Some(&s.raw)) {
+            return Ok(false);
+        }
+        check_recipients(&written).map_err(Error::SendRefused)?;
+        let trash = system_label(self.tx, mailbox_id, LabelRole::Trash)?;
+        let shown = self.shown(mailbox_id, written.message_id)?;
+        if trash
+            .zip(shown)
+            .is_some_and(|(trash, shown)| shown.labels.contains(&trash))
+            && !written.is_replaced(self.tx)?
+        {
+            return Err(Error::SendRefused(SendRefusal::InTrash));
+        }
+        let has_header = match &written.raw {
+            Some(raw) => self.has_own_header(&written, raw)?,
+            None => true,
+        };
+        let is_dated = (0..=JUST_NOW).contains(&(now - written.draft.date));
+        if !is_dated {
+            self.tx
+                .prepare_cached("UPDATE drafts SET date = ?2 WHERE id = ?1")?
+                .execute(params![id, now])?;
+        }
+        if !is_dated || !has_header {
+            self.unsave(id)?;
+        }
+        match self.save_draft(mailbox_id, id, now) {
+            Err(Error::DraftTooLarge) => return Err(Error::SendRefused(SendRefusal::TooLarge)),
+            saved => saved?,
+        };
+        self.queue_send(mailbox_id, id, now)?;
+        Ok(true)
+    }
+
+    /// Whether the raw message has the `Message-ID` the draft is to be sent with. One that the
+    /// server kept as another draft has that of the first until it is saved again, and two messages
+    /// with one `Message-ID` can be taken for one by whoever gets both.
+    fn has_own_header(&self, written: &Written, raw: &str) -> Result<bool> {
+        let draft = draft_raw(self.tx, raw)?.and_then(|raw| read_draft(&raw));
+        Ok(draft.is_some_and(|draft| draft.message_id == written.draft.message_id))
+    }
+
+    /// The draft is to be saved again, from what it was saved as last.
+    fn unsave(&self, id: Uuid) -> Result<()> {
+        self.tx
+            .prepare_cached("UPDATE drafts SET raw = NULL, history = NULL WHERE id = ?1")?
+            .execute([id])?;
+        Ok(())
+    }
+
+    /// Puts a `send` of what the draft was last saved as at the end of the outbox.
+    fn queue_send(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<()> {
+        let written = Written::by_id(self.tx, mailbox_id, id)?.ok_or(Error::DraftGone)?;
+        let message_id = written.message_id;
+        let hash = written.raw.ok_or(Error::DraftGone)?;
+        let raw = draft_raw(self.tx, &hash)?.ok_or(Error::DraftGone)?;
+        let mut message = message_of(&raw, &hash, message_id, now);
+        // Sending it moves it nowhere in a list, as on the server.
+        let held: Option<String> = self
+            .tx
+            .prepare_cached("SELECT received_at FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
+            .query_row([mailbox_id, message_id], |row| row.get(0))
+            .optional()?;
+        let saved = waiting_for(self.tx, mailbox_id, message_id)?.map(|saved| saved.received_at);
+        if let Some(received_at) = saved.or(held) {
+            message.received_at = received_at;
+        }
+        let change = Change::Send {
+            message_id,
+            raw: hash,
+            // Nothing written here is a reply yet.
+            answers: None,
+            // Said as it is first tried.
+            first_tried_in: Uuid::nil(),
+        };
+        let position = self.queue(mailbox_id, change, now)?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO outbox_drafts (position, mailbox_id, message_id, raw, message, draft)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                position,
+                mailbox_id,
+                message_id,
+                message.raw,
+                serde_json::to_string(&message)?,
+                id
+            ])?;
+        self.touch_draft(mailbox_id, message_id)
+    }
+
+    /// Notes that the send at `position` is about to be tried, with the server in `history`, if
+    /// nobody noted a first try before. Returns the Action, or `None` if it has been withdrawn, or
+    /// is for another raw message than `raw` by now.
+    pub(crate) fn begin_send(
+        &self,
+        position: Position,
+        raw: &str,
+        history: Uuid,
+    ) -> Result<Option<Action>> {
+        let noted = self
+            .tx
+            .prepare_cached(
+                "UPDATE outbox_drafts SET first_tried_in = coalesce(first_tried_in, ?3)
+                 WHERE position = ?1 AND raw = ?2 RETURNING first_tried_in",
+            )?
+            .query_row(params![position, raw, history], |row| row.get::<_, Uuid>(0))
+            .optional()?;
+        let Some(first) = noted else {
+            return Ok(None);
+        };
+        let action: String = self
+            .tx
+            .prepare_cached("SELECT action FROM outbox WHERE position = ?1")?
+            .query_row([position], |row| row.get(0))?;
+        let mut action: Action = serde_json::from_str(&action)?;
+        if let Change::Send { first_tried_in, .. } = &mut action.change {
+            *first_tried_in = first;
+        }
+        self.tx
+            .prepare_cached("UPDATE outbox SET action = ?2 WHERE position = ?1")?
+            .execute(params![position, serde_json::to_string(&action)?])?;
+        Ok(Some(action))
+    }
+
+    /// Takes a send out of the outbox that the server can't have. Its draft is a draft again.
+    pub(super) fn withdraw_send(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        at: Position,
+    ) -> Result<()> {
+        self.touch_draft(mailbox_id, message_id)?;
+        self.tx
+            .prepare_cached("DELETE FROM outbox WHERE position = ?1")?
+            .execute([at])?;
+        Ok(())
+    }
+
+    /// What is typed into a draft once it is being sent is a draft of its own, as it is once it has
+    /// been sent. So it can't change what goes out, and isn't lost. What was sent stays in a row of
+    /// its own. A window whose own save of the same Message waits keeps to that save.
+    pub(super) fn part_from_sent(&self, written: &Written) -> Result<bool> {
+        let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
+        let sends = Sending::all_of(self.tx, mailbox_id, message_id)?;
+        if sends.is_empty() {
+            return Ok(false);
+        }
+        let is_sent = |send: &Sending| written.base_raw.as_ref() == Some(&send.raw);
+        if !sends.iter().any(is_sent) && self.untried_or_waiting(written)? {
+            return Ok(false);
+        }
+        if sends.iter().any(|send| send.draft == written.id) {
+            let spare = Uuid::now_v7();
+            self.begin_draft(
+                spare,
+                mailbox_id,
+                message_id,
+                &written.draft,
+                written.base_raw.as_deref(),
+            )?;
+            self.tx
+                .prepare_cached("UPDATE outbox_drafts SET draft = ?2 WHERE draft = ?1")?
+                .execute([written.id, spare])?;
+        }
+        self.begin_again(written)?;
+        Ok(true)
+    }
+
+    /// Whether the last save of what was written has yet to be answered.
+    fn untried_or_waiting(&self, written: &Written) -> Result<bool> {
+        Ok(self
+            .tx
+            .prepare_cached(
+                "SELECT 1 FROM outbox_drafts d JOIN outbox o ON o.position = d.position
+                 WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.raw = ?3 AND d.draft IS NULL
+                   AND o.result_version IS NULL",
+            )?
+            .exists(params![
+                written.mailbox_id,
+                written.message_id,
+                written.base_raw
+            ])?)
+    }
+
+    /// Makes what was written a new draft, to be saved, which nobody has heard of.
+    fn begin_again(&self, written: &Written) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "UPDATE drafts SET message_id = ?2, message_id_header = ?3, raw = NULL,
+                   base_raw = NULL, history = NULL
+                 WHERE id = ?1",
+            )?
+            .execute(params![
+                written.id,
+                Uuid::now_v7(),
+                new_header(&written.draft.from)
+            ])?;
+        Ok(())
+    }
+
+    /// Sees that the text of the send at `position`, which is being given up, is a draft. It stays
+    /// the draft it was, unless that isn't one to send any more, or isn't there. Returns what the
+    /// draft is called by.
+    pub(super) fn keep_unsent(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        position: Position,
+        reason: &DropReason,
+    ) -> Result<Option<Uuid>> {
+        let sends = Sending::all_of(self.tx, mailbox_id, message_id)?;
+        let Some(send) = sends.into_iter().find(|send| send.position == position) else {
+            return Ok(None);
+        };
+        let Some(written) = Written::by_id(self.tx, mailbox_id, send.draft)? else {
+            return Ok(None);
+        };
+        // Otherwise its save was given up too, and it is to be saved.
+        if written.raw.as_ref() == Some(&send.raw)
+            && (has_parted(reason) || !self.is_kept_as(&written, &send.raw)?)
+        {
+            self.begin_again(&written)?;
+            if *reason != DropReason::MailboxGone {
+                match self.save_text(mailbox_id, written.id, send.queued_at) {
+                    // It stays here, for when it can be saved.
+                    Ok(_) | Err(Error::DraftTooLarge) => {}
+                    Err(error) => return Err(error),
+                }
+                let now = Written::by_id(self.tx, mailbox_id, written.id)?;
+                if let Some(now) = now {
+                    let at = send.queued_at;
+                    self.move_flags(mailbox_id, message_id, now.message_id, position, at)?;
+                }
+            }
+        }
+        Ok(Some(written.id))
+    }
+
+    /// Whether the Message is a draft with this text, here or once a save that waits is there.
+    fn is_kept_as(&self, written: &Written, raw: &str) -> Result<bool> {
+        let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
+        let drafts = system_label(self.tx, mailbox_id, LabelRole::Drafts)?;
+        let shown = self.shown(mailbox_id, message_id)?;
+        Ok(Texts::of(self.tx, mailbox_id, message_id)?.has(raw)
+            && drafts
+                .zip(shown)
+                .is_some_and(|(drafts, shown)| shown.labels.contains(&drafts)))
+    }
+
+    /// What was done to the Message `old` from this position on, with the text of a send showing,
+    /// is for `new`, which has that now. Only its Flags can have been changed.
+    fn move_flags(
+        &self,
+        mailbox_id: Uuid,
+        old: Uuid,
+        new: Uuid,
+        from: Position,
+        queued_at: i64,
+    ) -> Result<()> {
+        let later = self
+            .tx
+            .prepare_cached(
+                "SELECT o.position, o.action
+                 FROM outbox_messages n JOIN outbox o ON o.position = n.position
+                 WHERE n.mailbox_id = ?1 AND n.message_id = ?2
+                   AND coalesce(o.aimed_at, o.position) > ?3
+                   AND o.action ->> 'type' = 'change_flags'",
+            )?
+            .query_map(params![mailbox_id, old, from], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(Position, String)>>>()?;
+        for (position, action) in later {
+            let mut action: Action = serde_json::from_str(&action)?;
+            let Change::ChangeFlags {
+                message_ids,
+                add,
+                remove,
+            } = &mut action.change
+            else {
+                continue;
+            };
+            message_ids.retain(|id| *id != old);
+            let change = Change::ChangeFlags {
+                message_ids: vec![new],
+                add: add.clone(),
+                remove: remove.clone(),
+            };
+            if message_ids.is_empty() {
+                self.tx
+                    .prepare_cached("DELETE FROM outbox WHERE position = ?1")?
+                    .execute([position])?;
+            } else {
+                self.tx
+                    .prepare_cached("UPDATE outbox SET action = ?2 WHERE position = ?1")?
+                    .execute(params![position, serde_json::to_string(&action)?])?;
+                self.tx
+                    .prepare_cached(
+                        "DELETE FROM outbox_messages WHERE position = ?1 AND message_id = ?2",
+                    )?
+                    .execute(params![position, old])?;
+            }
+            // Behind the save that makes the draft.
+            self.queue(mailbox_id, change, queued_at)?;
+        }
+        self.note_saved_as(mailbox_id, old, new, vec![(from, Position::END)])
+    }
+
+    /// The sends of one Mailbox behind a save of `raw` that is given up are given up with it.
+    /// Returns whether there were any.
+    pub(super) fn drop_sends_of(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        raw: &str,
+        reason: &DropReason,
+    ) -> Result<bool> {
+        let mut any = false;
+        for send in Sending::waiting(self.tx, mailbox_id, message_id)? {
+            if send.raw == raw {
+                any |= self.drop_actions(reason, "position = ?1", [send.position])?;
+            }
+        }
+        Ok(any)
+    }
+
+    /// The server kept a save as the draft `message_id`, and these sends were behind it. If it did
+    /// since the draft had been sent, they aren't to go: the message would go out twice. Otherwise
+    /// they go for that draft, once it has a `Message-ID` of its own, unless the server may have
+    /// one of them already.
+    pub(super) fn follow_saved_as(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        moved: &[Position],
+        because: SavedBecause,
+    ) -> Result<bool> {
+        let mut any = false;
+        for send in Sending::waiting(self.tx, mailbox_id, message_id)? {
+            if !moved.contains(&send.position) {
+                continue;
+            }
+            let written = Written::by_id(self.tx, mailbox_id, send.draft)?;
+            let has_header = match written {
+                Some(written) => self.has_own_header(&written, &send.raw)?,
+                None => true,
+            };
+            if because == SavedBecause::Sent {
+                any |= self.drop_actions(
+                    &DropReason::SentElsewhere,
+                    "position = ?1",
+                    [send.position],
+                )?;
+            }
+            if has_header || (send.is_tried && because != SavedBecause::Sent) {
+                continue;
+            }
+            self.unsave(send.draft)?;
+            match self.save_text(mailbox_id, send.draft, send.queued_at) {
+                Err(Error::DraftTooLarge) => continue,
+                saved => saved?,
+            };
+            if because != SavedBecause::Sent {
+                self.send_later(mailbox_id, message_id, &send)?;
+            }
+        }
+        Ok(any)
+    }
+
+    /// Puts a send that hasn't been tried at the end of the outbox, behind a save just queued of
+    /// its draft, for what that says.
+    fn send_later(&self, mailbox_id: Uuid, message_id: Uuid, send: &Sending) -> Result<()> {
+        self.withdraw_send(mailbox_id, message_id, send.position)?;
+        self.queue_send(mailbox_id, send.draft, send.queued_at)
+    }
+
+    /// [`Writes::send_later`], for a draft that a restore lost and that was saved again as `raw`.
+    pub(super) fn send_once_saved_again(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        raw: &str,
+    ) -> Result<()> {
+        for send in Sending::waiting(self.tx, mailbox_id, message_id)? {
+            if send.raw == raw && !send.is_tried {
+                self.send_later(mailbox_id, message_id, &send)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets the rows of `drafts` that hold what the sends `which` picks have sent, given the
+    /// Mailbox: that is a sent Message now.
+    pub(super) fn forget_sent(&self, which: &str, mailbox_id: Uuid) -> Result<()> {
+        self.tx
+            .prepare_cached(&format!(
+                "DELETE FROM drafts WHERE id IN (
+                   SELECT draft FROM outbox_drafts
+                   WHERE position IN (SELECT position FROM outbox WHERE {which}))"
+            ))?
+            .execute([mailbox_id])?;
+        Ok(())
+    }
+
+    /// The server took the send with this Action ID, if it is one, and may have made another
+    /// Message of it after a restore: the draft had another text by then, which stays, or was gone.
+    /// Returns whether it is one.
+    pub(super) fn note_sent(&self, action_id: Uuid, saved: Option<SavedAs>) -> Result<bool> {
+        let send: Option<(Position, Uuid, Uuid, Uuid, i64)> = self
+            .tx
+            .prepare_cached(
+                "SELECT d.position, d.mailbox_id, d.message_id, d.draft, o.queued_at
+                 FROM outbox_drafts d
+                 JOIN outbox o ON o.position = d.position
+                 WHERE o.id = ?1 AND d.draft IS NOT NULL",
+            )?
+            .query_row([action_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((position, mailbox_id, old, draft, queued_at)) = send else {
+            return Ok(false);
+        };
+        self.touch_draft(mailbox_id, old)?;
+        let Some(new) = saved.map(|saved| saved.saved_as).filter(|new| *new != old) else {
+            return Ok(true);
+        };
+        self.tx
+            .prepare_cached(
+                "UPDATE outbox SET action = json_set(action, '$.message_id', ?2)
+                 WHERE position = ?1",
+            )?
+            .execute(params![position, new.to_string()])?;
+        for table in ["outbox_messages", "outbox_drafts"] {
+            self.tx
+                .prepare_cached(&format!(
+                    "UPDATE {table} SET message_id = ?2 WHERE position = ?1"
+                ))?
+                .execute(params![position, new])?;
+        }
+        self.tx
+            .prepare_cached("UPDATE drafts SET message_id = ?2 WHERE id = ?1")?
+            .execute([draft, new])?;
+        self.move_flags(mailbox_id, old, new, position, queued_at)?;
+        self.touch_draft(mailbox_id, new)?;
+        Ok(true)
+    }
+}

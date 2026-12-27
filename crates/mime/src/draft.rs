@@ -123,6 +123,24 @@ pub fn read_draft(raw: &[u8]) -> Option<Draft> {
     })
 }
 
+/// The address of each person in a list as typed, or the text of one that mail can't be sent to: it
+/// isn't finished, or its domain has no dot, which nothing outside one network has.
+pub fn named_in(list: &str) -> Vec<Result<String, String>> {
+    let named = recipients(list).into_iter();
+    named
+        .map(|recipient| match recipient {
+            Recipient::Person { address, .. }
+                if address
+                    .split_once('@')
+                    .is_some_and(|(_, d)| d.contains('.')) =>
+            {
+                Ok(address)
+            }
+            other => Err(shown(&other)),
+        })
+        .collect()
+}
+
 fn read_people(list: mail_parser::AddressList<'_>) -> Vec<Recipient> {
     list.mailboxes()
         .filter_map(|mailbox| {

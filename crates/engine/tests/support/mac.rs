@@ -1,0 +1,429 @@
+//! A Mac with one Mailbox, whose engine syncs with the fake server, for the tests of drafts and of
+//! sending them.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use posthouse_engine::engine::{
+    Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
+};
+use posthouse_engine::log::{LogLevel, Logger};
+use posthouse_engine::store::{DraftContent, DraftPlace, LabelChange, OpenDraft, Row, Store, View};
+use posthouse_engine::sync::AppVersion;
+use posthouse_engine::sync::transport::{Method, Request, TransportError};
+use posthouse_mime::{Draft, build_draft, read_draft};
+use posthouse_protocol::{Change, LabelRole, Message, Platform, TokenPair};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use super::{FakeServer, WallClock, problem};
+
+#[derive(Default)]
+pub struct Recorder {
+    pub statuses: Mutex<Vec<SyncStatus>>,
+    pub dropped: Mutex<usize>,
+    pub signed_out: Mutex<Option<SignedOutReason>>,
+    pub logs: Mutex<Vec<String>>,
+    pub changed: Notify,
+}
+
+impl Recorder {
+    pub async fn until(&self, done: impl Fn() -> bool) {
+        let wait = async {
+            loop {
+                let changed = self.changed.notified();
+                if done() {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(86_400), wait).await;
+        assert!(waited.is_ok(), "heard {:?}", self.statuses.lock().unwrap());
+    }
+
+    pub fn count(&self, idle: bool) -> usize {
+        let statuses = self.statuses.lock().unwrap();
+        let settled = statuses.iter().filter(|s| **s != SyncStatus::Syncing);
+        settled
+            .filter(|s| (**s == SyncStatus::Idle) == idle)
+            .count()
+    }
+}
+
+impl Observer for Recorder {
+    fn views_changed(&self, _views: Vec<View>) {
+        self.changed.notify_waiters();
+    }
+    fn status(&self, status: SyncStatus) {
+        self.statuses.lock().unwrap().push(status);
+        self.changed.notify_waiters();
+    }
+    fn actions_dropped(&self) {
+        *self.dropped.lock().unwrap() += 1;
+    }
+    fn signed_out(&self, reason: SignedOutReason) {
+        *self.signed_out.lock().unwrap() = Some(reason);
+        self.changed.notify_waiters();
+    }
+}
+
+impl TokenStore for Recorder {
+    fn save(&self, _tokens: TokenPair) -> Result<(), TokenSaveError> {
+        Ok(())
+    }
+}
+
+impl Logger for Recorder {
+    fn log(&self, _level: LogLevel, message: String) {
+        self.logs.lock().unwrap().push(message);
+    }
+}
+
+/// A Mac with one Mailbox, signed in and synced.
+pub struct Mac {
+    pub server: FakeServer,
+    pub engine: Engine,
+    pub recorder: Arc<Recorder>,
+    pub clock: WallClock,
+    pub dir: TempDir,
+    pub mailbox: Uuid,
+}
+
+pub fn open(server: &FakeServer, dir: &Path, clock: &WallClock) -> (Engine, Arc<Recorder>) {
+    let recorder = Arc::new(Recorder::default());
+    let config = EngineConfig {
+        data_dir: dir.join("engine"),
+        server_url: "https://posthouse.test".into(),
+        app: AppVersion {
+            platform: Platform::Mac,
+            version: "1.4.0".into(),
+            build: "212".into(),
+        },
+        signed_in: None,
+    };
+    let seams = Seams {
+        transport: Arc::new(server.clone()),
+        runtime: tokio::runtime::Handle::current(),
+        jitter: Arc::new(|| 0.0),
+        clock: clock.seam(),
+        log_level: LogLevel::Trace,
+    };
+    let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
+    let engine = Engine::open_with(config, server.sign_in(), saves, observes, logs, seams).unwrap();
+    (engine, recorder)
+}
+
+/// A server with one Mailbox.
+pub fn server() -> (FakeServer, Uuid) {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    server.add_drafts(mailbox);
+    (server, mailbox)
+}
+
+pub fn typed(text: &str) -> DraftContent {
+    DraftContent {
+        to: "Ada <ada@example.org>, bob".into(),
+        bcc: "secret@example.org".into(),
+        subject: format!("About {text}"),
+        text: text.into(),
+        ..DraftContent::default()
+    }
+}
+
+pub fn is_put(request: &Request) -> bool {
+    request.method == Method::Put
+}
+
+pub fn read(raw: &str) -> Draft {
+    read_draft(raw.as_bytes()).unwrap()
+}
+
+/// A raw message another Mac saved.
+pub fn elsewhere(text: &str) -> Vec<u8> {
+    let content = typed(text);
+    build_draft(&Draft {
+        from: "joel@example.com".into(),
+        to: content.to,
+        bcc: content.bcc,
+        subject: content.subject,
+        text: content.text,
+        message_id: "elsewhere@example.com".into(),
+        ..Draft::default()
+    })
+}
+
+impl Mac {
+    pub async fn new() -> Mac {
+        let (server, mailbox) = server();
+        Mac::on(&server, mailbox).await
+    }
+
+    pub async fn on(server: &FakeServer, mailbox: Uuid) -> Mac {
+        let mac = Mac::signed_in(server, mailbox);
+        mac.idle_after(|| mac.engine.start()).await;
+        mac
+    }
+
+    /// A Mac that has yet to sync.
+    pub fn signed_in(server: &FakeServer, mailbox: Uuid) -> Mac {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = WallClock::new();
+        let (engine, recorder) = open(server, dir.path(), &clock);
+        Mac {
+            server: server.clone(),
+            engine,
+            recorder,
+            clock,
+            dir,
+            mailbox,
+        }
+    }
+
+    /// What the server holds now, for a backup.
+    pub fn backup(&self) -> Vec<Message> {
+        let mut backup = Vec::new();
+        self.server
+            .edit(self.mailbox, |mailbox| backup = mailbox.messages.clone());
+        backup
+    }
+
+    pub async fn open(&self, message: Uuid) -> OpenDraft {
+        let opened = self.engine.open_draft(self.mailbox, message).await;
+        opened.unwrap()
+    }
+
+    pub async fn after(&self, idle: bool, act: impl FnOnce()) {
+        let before = self.recorder.count(idle);
+        act();
+        let recorder = &self.recorder;
+        recorder.until(|| recorder.count(idle) > before).await;
+    }
+
+    pub async fn idle_after(&self, act: impl FnOnce()) {
+        self.after(true, act).await;
+    }
+
+    pub async fn go_offline(&self) {
+        self.server.set_offline(true);
+        self.after(false, || self.engine.sync_now()).await;
+    }
+
+    pub async fn go_online(&self) {
+        self.server.set_offline(false);
+        self.idle_after(|| self.engine.network_changed()).await;
+    }
+
+    /// The app is killed: nothing stops or finishes first. Then it is opened again, and not
+    /// started.
+    pub async fn killed(&mut self) {
+        let elsewhere = tempfile::tempdir().unwrap();
+        self.engine = open(&self.server, elsewhere.path(), &self.clock).0;
+        (self.engine, self.recorder) = open(&self.server, self.dir.path(), &self.clock);
+    }
+
+    pub fn store(&self) -> Arc<Store> {
+        self.engine.store().unwrap()
+    }
+
+    pub async fn write(&self, id: Uuid, text: &str) {
+        let content = typed(text);
+        self.engine
+            .write_draft(self.mailbox, id, content)
+            .await
+            .unwrap();
+    }
+
+    pub async fn save(&self, id: Uuid) {
+        self.engine.save_draft(self.mailbox, id).await.unwrap();
+    }
+
+    /// Types into the draft, and saves it once the server can be told.
+    pub async fn write_and_save(&self, id: Uuid, text: &str) {
+        self.write(id, text).await;
+        let idles = self.recorder.count(true);
+        self.save(id).await;
+        let recorder = &self.recorder;
+        recorder.until(|| recorder.count(true) > idles).await;
+    }
+
+    /// Types into the draft and saves it, and waits for nothing.
+    pub async fn write_and_save_as(&self, id: Uuid, text: &str) {
+        self.write(id, text).await;
+        self.save(id).await;
+    }
+
+    /// Types into a new draft and saves it, with nobody to tell.
+    pub async fn write_and_save_offline(&self, text: &str) {
+        self.write_and_save_as(Uuid::now_v7(), text).await;
+    }
+
+    pub fn view(&self, role: LabelRole) -> View {
+        View {
+            mailbox_id: self.mailbox,
+            label_id: self.server.label(self.mailbox, role),
+        }
+    }
+
+    /// The subjects a View lists.
+    pub fn listed(&self, role: LabelRole) -> Vec<String> {
+        let mut subjects: Vec<String> = self.rows(role).into_iter().map(|r| r.subject).collect();
+        subjects.sort();
+        subjects
+    }
+
+    pub fn rows(&self, role: LabelRole) -> Vec<Row> {
+        self.store().rows(self.view(role), 0, 10).unwrap()
+    }
+
+    /// The Message the draft is now.
+    pub fn message(&self, id: Uuid) -> Uuid {
+        let state = self.store().draft_state(self.mailbox, id).unwrap();
+        state.unwrap().message_id
+    }
+
+    pub fn shown(&self, message: Uuid) -> Message {
+        let store = self.store();
+        let thread = store.thread_of(self.mailbox, message).unwrap().unwrap();
+        let mut messages = store.thread(self.mailbox, thread).unwrap().into_iter();
+        messages.find(|m| m.id == message).unwrap()
+    }
+
+    /// The text of each draft on the server.
+    pub fn on_server(&self) -> Vec<String> {
+        let mut texts: Vec<String> = self
+            .server
+            .drafts(self.mailbox)
+            .values()
+            .map(|raw| read_draft(raw.as_bytes()).unwrap().text)
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    pub async fn label(&self, message: Uuid, add: LabelRole) {
+        let change = LabelChange {
+            message_ids: vec![message],
+            add: vec![self.server.label(self.mailbox, add)],
+            remove: vec![],
+        };
+        let done = self
+            .engine
+            .change_labels(self.mailbox, vec![change], None)
+            .await;
+        assert_eq!(done.unwrap().changes.len(), 1);
+    }
+
+    /// The saves the server has answered, as (draft, base, raw).
+    pub fn saves(&self) -> Vec<(Uuid, Option<String>, String)> {
+        let acted = self.server.acted(self.mailbox).into_iter();
+        acted
+            .filter_map(|action| match action.change {
+                Change::SaveDraft {
+                    message_id,
+                    base_raw,
+                    raw,
+                } => Some((message_id, base_raw, raw)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Another Mac opens this draft and saves it, with the `Message-ID` it had.
+    pub fn save_elsewhere(&self, message: Uuid, text: &str) {
+        let held = read(&self.server.drafts(self.mailbox)[&message]);
+        let theirs = Draft {
+            message_id: held.message_id,
+            ..read_draft(&elsewhere(text)).unwrap()
+        };
+        let raw = build_draft(&theirs);
+        self.server.save_elsewhere(self.mailbox, message, &raw);
+    }
+
+    /// The `Message-ID` of each draft on the server.
+    pub fn headers(&self) -> Vec<String> {
+        let drafts = self.server.drafts(self.mailbox);
+        let headers = drafts.values().map(|raw| read(raw).message_id);
+        headers.collect()
+    }
+
+    /// The server is restored from a backup in which the Mailbox held these Messages.
+    pub async fn restored_with(&self, messages: Vec<Message>) {
+        self.server.restore();
+        self.server.edit(self.mailbox, |mailbox| {
+            mailbox.messages = messages;
+            for message in &mut mailbox.messages {
+                message.version = 1;
+            }
+            mailbox.acted.clear();
+            mailbox.uploads.clear();
+            mailbox.summary.version = 2;
+            mailbox.oldest = 0;
+        });
+        self.idle_after(|| self.engine.refresh_mailboxes()).await;
+    }
+
+    pub fn place(&self, id: Uuid) -> (DraftPlace, bool) {
+        let state = self.store().draft_state(self.mailbox, id).unwrap();
+        let state = state.unwrap();
+        (state.place, state.is_listed)
+    }
+
+    pub fn uploads(&self, method: Method) -> usize {
+        let seen = self.server.requests().into_iter();
+        seen.filter(|s| s.method == method && s.path.contains("/raw/"))
+            .count()
+    }
+
+    pub fn unsent(&self) -> u32 {
+        self.store().unsent_actions().unwrap()
+    }
+}
+
+/// The connection goes before an answer comes.
+pub fn cut() -> TransportError {
+    TransportError("cut".into())
+}
+
+impl Mac {
+    /// Two windows that came to write the same draft, since the server kept the first one's text as
+    /// it and the second was opened from that. Returns both, and that Message. The Mac is offline.
+    pub async fn two_windows(&self) -> (Uuid, Uuid, Uuid) {
+        let draft = Uuid::now_v7();
+        self.write_and_save(draft, "start").await;
+        let original = self.message(draft);
+        self.save_elsewhere(original, "theirs");
+        self.server.lose_next_results();
+        // The answer is lost, and the save doesn't go again until a pull has brought the copy.
+        let asked = AtomicUsize::new(0);
+        let second = move |r: &Request| {
+            r.method == Method::Head && asked.fetch_add(1, Ordering::SeqCst) == 1
+        };
+        self.server
+            .fail_next(second, Ok(problem(502, "bad-gateway", None)));
+        self.write(draft, "mine").await;
+        let failed = self.recorder.count(false);
+        self.save(draft).await;
+        let recorder = &self.recorder;
+        recorder.until(|| recorder.count(false) > failed).await;
+        self.engine.sync_now();
+        let copy = || {
+            let drafts = self.server.drafts(self.mailbox);
+            let mut copies = drafts.iter().filter(|(_, raw)| read(raw).text == "mine");
+            copies.next().map(|(id, _)| *id)
+        };
+        let shows =
+            || copy().is_some_and(|id| self.store().thread(self.mailbox, id).unwrap().len() == 1);
+        self.recorder.until(shows).await;
+        let copy = copy().unwrap();
+        let second = self.open(copy).await.id;
+        assert_ne!(second, draft);
+        self.recorder.until(|| self.message(draft) == copy).await;
+        self.go_offline().await;
+        (draft, second, copy)
+    }
+}

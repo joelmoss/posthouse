@@ -290,8 +290,14 @@ impl Engine {
 
     /// The Thread's Messages, those in Trash included, oldest first.
     pub fn thread(&self, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Message>, EngineError> {
-        let messages = self.store()?.thread(mailbox_id, thread_id)?;
-        messages.into_iter().map(TryInto::try_into).collect()
+        let (messages, sending) = self.store()?.thread_and_sending(mailbox_id, thread_id)?;
+        let messages = messages.into_iter().map(|message| {
+            Ok(Message {
+                is_sending: sending.contains(&message.id),
+                ..message.try_into()?
+            })
+        });
+        messages.collect()
     }
 
     /// Sets or clears a Flag on each of these Messages that doesn't show it so
@@ -428,8 +434,19 @@ impl Engine {
         Ok(self.inner.save_draft(mailbox_id, id).await?)
     }
 
+    /// Sends a draft, with what was last typed into it. Once this returns it is certain to go, or
+    /// to be told of in `dropped_actions` with its text kept, whatever becomes of the app or the
+    /// network. It shows as waiting to be sent until the server has taken it, and what is typed
+    /// into it from now on is a new draft. Asked again for the same text, it does nothing.
+    ///
+    /// Fails with `SendRefused` if it can't be sent as it is, and then nothing has changed.
+    pub async fn send_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
+        Ok(self.inner.send_draft(mailbox_id, id).await?)
+    }
+
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if it isn't here.
-    /// Fails with `DraftNotPlain` if it holds more than plain text.
+    /// Fails with `DraftNotPlain` if it holds more than plain text, and with `DraftSending` if it
+    /// waits to be sent.
     pub async fn open_draft(
         &self,
         mailbox_id: Uuid,

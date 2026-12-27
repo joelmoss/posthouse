@@ -1,0 +1,1160 @@
+//! Sending drafts: each goes out once, and whatever stops one leaves its text a draft
+//! (docs/engine.md, "Sending").
+
+mod support;
+
+use std::time::Duration;
+
+use posthouse_engine::engine::EngineError;
+use posthouse_engine::store::{
+    DraftContent, DropReason, DroppedAction, LabelChange, LabelsDone, RecipientField, SendRefusal,
+};
+use posthouse_engine::sync::transport::{Method, Request};
+use posthouse_mime::{Draft, build_draft, read_draft};
+use posthouse_protocol::{Change, Flag, LabelRole, Message};
+use support::mac::{Mac, read};
+use support::{problem, sends, sha256, to};
+use uuid::Uuid;
+
+/// Something that can be sent.
+fn letter(text: &str) -> DraftContent {
+    DraftContent {
+        to: "Ada <ada@example.org>".into(),
+        bcc: "secret@example.org".into(),
+        subject: format!("About {text}"),
+        text: text.into(),
+        ..DraftContent::default()
+    }
+}
+
+/// The same, as another Mac saves it.
+fn letter_elsewhere(text: &str) -> Vec<u8> {
+    let content = letter(text);
+    build_draft(&Draft {
+        from: "joel@example.com".into(),
+        to: content.to,
+        bcc: content.bcc,
+        subject: content.subject,
+        text: content.text,
+        message_id: "elsewhere@example.com".into(),
+        ..Draft::default()
+    })
+}
+
+trait Sends {
+    async fn type_letter(&self, id: Uuid, text: &str);
+    async fn send(&self, id: Uuid) -> Result<(), EngineError>;
+    async fn write_and_send(&self, id: Uuid, text: &str);
+    fn went_out(&self) -> Vec<String>;
+    fn uncertain(&self) -> Vec<String>;
+    fn waits(&self) -> Vec<Uuid>;
+    fn dropped(&self) -> Vec<DroppedAction>;
+    fn sent_actions(&self) -> Vec<(Uuid, String, Uuid)>;
+    async fn trash(&self, message: Uuid) -> LabelsDone;
+    async fn settle(&self);
+    fn assert_kept_as_draft(&self, text: &str);
+}
+
+impl Sends for Mac {
+    async fn type_letter(&self, id: Uuid, text: &str) {
+        let written = self.engine.write_draft(self.mailbox, id, letter(text));
+        written.await.unwrap();
+    }
+
+    async fn send(&self, id: Uuid) -> Result<(), EngineError> {
+        self.engine.send_draft(self.mailbox, id).await
+    }
+
+    async fn write_and_send(&self, id: Uuid, text: &str) {
+        self.type_letter(id, text).await;
+        self.send(id).await.unwrap();
+    }
+
+    /// The text of each message the server has let go out.
+    fn went_out(&self) -> Vec<String> {
+        let mut raws = Vec::new();
+        self.server.edit(self.mailbox, |mailbox| {
+            raws = mailbox.done.delivered.clone()
+        });
+        raws.iter().map(|raw| self.text_of(raw)).collect()
+    }
+
+    /// And of each whose Delivery is uncertain.
+    fn uncertain(&self) -> Vec<String> {
+        let mut raws = Vec::new();
+        self.server.edit(self.mailbox, |mailbox| {
+            raws = mailbox.done.uncertain.clone()
+        });
+        raws.iter().map(|raw| self.text_of(raw)).collect()
+    }
+
+    fn waits(&self) -> Vec<Uuid> {
+        self.store().sending(self.mailbox).unwrap()
+    }
+
+    fn dropped(&self) -> Vec<DroppedAction> {
+        self.store().dropped_actions().unwrap()
+    }
+
+    /// The sends the server has answered: which draft, its raw message and `first_tried_in`.
+    fn sent_actions(&self) -> Vec<(Uuid, String, Uuid)> {
+        let acted = self.server.acted(self.mailbox).into_iter();
+        acted
+            .filter_map(|action| match action.change {
+                Change::Send {
+                    message_id,
+                    raw,
+                    first_tried_in,
+                    ..
+                } => Some((message_id, raw, first_tried_in)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn trash(&self, message: Uuid) -> LabelsDone {
+        let change = LabelChange {
+            message_ids: vec![message],
+            add: vec![self.server.label(self.mailbox, LabelRole::Trash)],
+            remove: vec![],
+        };
+        let changing = self.engine.change_labels(self.mailbox, vec![change], None);
+        changing.await.unwrap()
+    }
+
+    /// Syncs until nothing waits.
+    async fn settle(&self) {
+        for _ in 0..20 {
+            self.engine.sync_now();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if self.unsent() == 0 {
+                break;
+            }
+        }
+        self.engine.sync_now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    /// Nothing waits, the text is one draft, here and on the server, and it can be written on.
+    fn assert_kept_as_draft(&self, text: &str) {
+        assert_eq!(self.unsent(), 0);
+        assert_eq!(self.waits(), [] as [Uuid; 0]);
+        let on_server = self.on_server();
+        assert_eq!(on_server.iter().filter(|t| *t == text).count(), 1);
+        let subject = format!("About {text}");
+        let listed = self.listed(LabelRole::Drafts);
+        assert_eq!(listed.iter().filter(|s| **s == subject).count(), 1);
+    }
+}
+
+trait Texts {
+    fn text_of(&self, raw: &str) -> String;
+}
+
+impl Texts for Mac {
+    fn text_of(&self, raw: &str) -> String {
+        read_draft(&self.server.raw(raw)).unwrap().text
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draft_is_sent_once_its_last_save_is_answered_and_never_in_one_batch() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_send(draft, "hello").await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), ["hello"]);
+    let acted = mac.server.acted(mac.mailbox);
+    let [save, send] = acted.as_slice() else {
+        panic!("{acted:?}")
+    };
+    let Change::SaveDraft {
+        message_id, raw, ..
+    } = &save.change
+    else {
+        panic!("{save:?}")
+    };
+    let expected = Change::Send {
+        message_id: *message_id,
+        raw: raw.clone(),
+        answers: None,
+        first_tried_in: mac.server.history(),
+    };
+    assert_eq!(send.change, expected);
+    let batches = mac.server.requests_to("/actions").len();
+    assert_eq!(batches, 2);
+    assert_eq!(mac.listed(LabelRole::Sent), ["About hello"]);
+    assert_eq!(mac.listed(LabelRole::Drafts), [""; 0]);
+    assert_eq!(mac.unsent(), 0);
+    assert_eq!(mac.store().draft_state(mac.mailbox, draft).unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_cant_be_sent_says_why_and_stays_open() {
+    let mac = Mac::new().await;
+    let many = |n: usize| {
+        let people: Vec<String> = (0..n).map(|n| format!("p{n}@example.org")).collect();
+        people.join(", ")
+    };
+    let bad = |field, text: &str| SendRefusal::BadRecipient {
+        field,
+        text: text.into(),
+    };
+    let with = |to: &str, cc: &str, bcc: &str| DraftContent {
+        to: to.into(),
+        cc: cc.into(),
+        bcc: bcc.into(),
+        text: "text".into(),
+        ..DraftContent::default()
+    };
+    let too_large = DraftContent {
+        text: "é".repeat(20 * 1024 * 1024),
+        ..letter("")
+    };
+    let cases = [
+        (with("", "", ""), SendRefusal::NobodyNamed),
+        (
+            with("ada@example.org, bob", "", ""),
+            bad(RecipientField::To, "bob"),
+        ),
+        (
+            with("ada@example.org", "ann@home", ""),
+            bad(RecipientField::Cc, "ann@home"),
+        ),
+        (
+            with("", "", "Ann <ann@example.org> Bob <bob@example.org>"),
+            bad(
+                RecipientField::Bcc,
+                "Ann <ann@example.org> Bob <bob@example.org>",
+            ),
+        ),
+        (
+            with(&many(1001), "", ""),
+            SendRefusal::TooManyRecipients { count: 1001 },
+        ),
+        (too_large, SendRefusal::TooLarge),
+    ];
+    for (content, refusal) in cases {
+        let id = Uuid::now_v7();
+        let written = mac.engine.write_draft(mac.mailbox, id, content.clone());
+        written.await.unwrap();
+        assert_eq!(mac.send(id).await, Err(EngineError::SendRefused(refusal)));
+        assert_eq!(mac.waits(), [] as [Uuid; 0]);
+        assert!(!mac.place(id).1, "nothing was queued");
+    }
+    let nobody = EngineError::SendRefused(SendRefusal::NobodyNamed);
+    assert_eq!(
+        mac.send(Uuid::now_v7()).await,
+        Err(nobody),
+        "never typed into"
+    );
+
+    // As many as may be, one of them twice.
+    let id = Uuid::now_v7();
+    let content = with(&many(1000), "P1@example.org", "");
+    mac.engine
+        .write_draft(mac.mailbox, id, content)
+        .await
+        .unwrap();
+    mac.send(id).await.unwrap();
+}
+
+/// The person reads what they typed in what is said, so it never reaches the log.
+#[tokio::test(start_paused = true)]
+async fn nothing_of_a_refused_send_is_logged() {
+    let mac = Mac::new().await;
+    let id = Uuid::now_v7();
+    let content = DraftContent {
+        to: "hush-hush".into(),
+        ..letter("private")
+    };
+    mac.engine
+        .write_draft(mac.mailbox, id, content)
+        .await
+        .unwrap();
+    let refused = mac.send(id).await.unwrap_err();
+    assert!(!refused.to_string().contains("hush"));
+    mac.server.reject_next("from-not-allowed");
+    mac.write_and_send(Uuid::now_v7(), "private").await;
+    mac.settle().await;
+
+    for line in mac.recorder.logs.lock().unwrap().iter() {
+        for secret in ["hush", "private", "ada@", "secret@"] {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_in_trash_isnt_sent() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "binned").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    mac.trash(mac.message(draft)).await;
+
+    let refused = Err(EngineError::SendRefused(SendRefusal::InTrash));
+    assert_eq!(mac.send(draft).await, refused);
+    mac.type_letter(draft, "more").await;
+    assert_eq!(
+        mac.send(draft).await,
+        refused,
+        "nor is what was typed saved in it"
+    );
+    assert_eq!(mac.waits(), [] as [Uuid; 0]);
+}
+
+/// It shows in Drafts, marked, until the server has taken it, and then under Sent, though the sync
+/// that says so has yet to come. It is never in both, nor in neither.
+#[tokio::test(start_paused = true)]
+async fn it_waits_in_drafts_and_then_is_under_sent() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.go_offline().await;
+    mac.write_and_send(draft, "hello").await;
+    let message = mac.message(draft);
+
+    assert_eq!(mac.waits(), [message]);
+    assert!(mac.rows(LabelRole::Drafts)[0].is_sending);
+    assert_eq!(mac.listed(LabelRole::Sent), [""; 0]);
+    let (_, sending) = mac
+        .store()
+        .thread_and_sending(mac.mailbox, message)
+        .unwrap();
+    assert_eq!(sending, [message]);
+
+    // The answer comes, and no sync after it.
+    let (asked, go_on) = mac.server.gate(|r: &Request| {
+        r.path.ends_with("/changes") && r.query.iter().any(|(name, _)| name == "since")
+    });
+    let store = mac.store();
+    let look = async {
+        for _ in 0..2_000 {
+            let (drafts, sent) = (mac.listed(LabelRole::Drafts), mac.listed(LabelRole::Sent));
+            // The two reads may fall either side of the answer.
+            if drafts.len() + sent.len() != 1 {
+                let again = (mac.listed(LabelRole::Drafts), mac.listed(LabelRole::Sent));
+                assert_eq!(again.0.len() + again.1.len(), 1, "{again:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    mac.server.set_offline(false);
+    mac.engine.network_changed();
+    asked.await.unwrap();
+    go_on.send(()).unwrap();
+    look.await;
+
+    assert_eq!(mac.listed(LabelRole::Sent), ["About hello"]);
+    assert_eq!(store.sending(mac.mailbox).unwrap(), [] as [Uuid; 0]);
+    assert!(!mac.rows(LabelRole::Sent)[0].is_sending);
+}
+
+/// Nothing has been pulled since the answer, so only that says it was sent.
+#[tokio::test(start_paused = true)]
+async fn the_answer_alone_puts_it_under_sent() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "hello").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    mac.server.fail_always(to("/changes"), Duration::ZERO, None);
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    assert_eq!(mac.went_out(), ["hello"]);
+    assert_eq!(mac.listed(LabelRole::Drafts), [""; 0]);
+    assert_eq!(mac.listed(LabelRole::Sent), ["About hello"]);
+    assert_eq!(mac.waits(), [] as [Uuid; 0]);
+    assert_eq!(mac.unsent(), 0);
+
+    mac.server.recover();
+    mac.settle().await;
+    assert_eq!(mac.listed(LabelRole::Sent), ["About hello"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn asked_twice_it_goes_once() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_send(draft, "hello").await;
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let _ = mac.send(draft).await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), ["hello"]);
+    assert_eq!(mac.dropped(), []);
+}
+
+/// The app is killed at every request, and goes on after. It goes out once, however far it got.
+#[tokio::test(start_paused = true)]
+async fn killed_at_any_moment_it_goes_once() {
+    for requests in 0..12 {
+        for loses in [false, true] {
+            let mut mac = Mac::new().await;
+            let draft = Uuid::now_v7();
+            mac.type_letter(draft, "hello").await;
+            mac.server.cut_off_after(requests);
+            if loses {
+                mac.server.lose_next_results();
+            }
+            mac.send(draft).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            mac.killed().await;
+            let waits = mac.waits().len();
+            let sent = mac.listed(LabelRole::Sent).len();
+            assert_eq!(waits + sent, 1, "{requests}: it waits or was sent");
+            mac.server.set_offline(false);
+            mac.idle_after(|| mac.engine.start()).await;
+            mac.settle().await;
+
+            assert_eq!(mac.went_out(), ["hello"], "{requests} {loses}");
+            assert_eq!(mac.listed(LabelRole::Sent), ["About hello"]);
+            assert_eq!(mac.listed(LabelRole::Drafts), [""; 0]);
+            assert_eq!(mac.unsent(), 0);
+        }
+    }
+}
+
+/// Before the write that sends it, it is a draft with all its text, and nothing goes.
+#[tokio::test(start_paused = true)]
+async fn killed_before_it_is_queued_it_is_still_a_draft() {
+    let mut mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "hello").await;
+    mac.killed().await;
+    mac.idle_after(|| mac.engine.start()).await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0]);
+    mac.assert_kept_as_draft("hello");
+    assert_eq!(mac.open(mac.message(draft)).await.content, letter("hello"));
+}
+
+/// The connection goes with the send, which the server may have applied. The same Action goes again.
+#[tokio::test(start_paused = true)]
+async fn a_send_whose_answer_was_lost_goes_again_under_the_same_id() {
+    for applied in [true, false] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.type_letter(draft, "hello").await;
+        mac.save(draft).await;
+        mac.settle().await;
+        let lost = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lost.clone();
+        let note = move |r: &Request| {
+            if sends(r) {
+                seen.lock().unwrap().push(r.body.clone().unwrap());
+            }
+            false
+        };
+        mac.server.fail_always(note, Duration::ZERO, None);
+        if applied {
+            mac.server.lose_next_results();
+        } else {
+            let gone = support::mac::cut();
+            mac.server.fail_next(sends, Err(gone));
+        }
+        mac.send(draft).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(mac.went_out().len(), usize::from(applied));
+        assert_eq!(mac.waits().len(), 1, "nobody here knows");
+        // It may have gone, so nothing calls it off.
+        assert_eq!(mac.trash(mac.message(draft)).await, LabelsDone::default());
+        mac.settle().await;
+
+        assert_eq!(mac.went_out(), ["hello"]);
+        let bodies = lost.lock().unwrap();
+        assert!(bodies.len() >= 2);
+        assert!(bodies.iter().all(|body| *body == bodies[0]));
+        assert_eq!(mac.dropped(), []);
+    }
+}
+
+/// Every rejection, and one that a later server may have. The draft is where it was, unless it isn't
+/// the one to send any more.
+#[tokio::test(start_paused = true)]
+async fn a_refused_send_leaves_the_text_a_draft() {
+    for name in [
+        "sending-not-allowed",
+        "from-not-allowed",
+        "domain-not-ready",
+        "no-recipients",
+        "bad-recipients",
+        "too-many-recipients",
+        "bad-message",
+        "over-the-moon",
+        "already-sent",
+        "draft-changed",
+    ] {
+        let mut mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.type_letter(draft, "hello").await;
+        mac.save(draft).await;
+        mac.settle().await;
+        let before = mac.message(draft);
+        let header = mac.headers();
+        mac.server.reject_next(name);
+        mac.send(draft).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(*mac.recorder.dropped.lock().unwrap(), 1, "{name}");
+        // Until the person has seen it, a restart included.
+        mac.killed().await;
+        let dropped = mac.dropped();
+        let [dropped] = dropped.as_slice() else {
+            panic!("{name}: {dropped:?}")
+        };
+        assert!(matches!(&dropped.reason, DropReason::Rejected(why) if why.name() == Some(name)));
+        assert_eq!(dropped.subject.as_deref(), Some("About hello"));
+        assert_eq!(dropped.mailbox_id, Some(mac.mailbox));
+        let open = dropped.draft.clone().unwrap();
+        assert_eq!(open.content, letter("hello"));
+        mac.idle_after(|| mac.engine.start()).await;
+        mac.settle().await;
+
+        assert_eq!(mac.went_out(), [""; 0], "{name}");
+        let now = mac.message(open.id);
+        assert_eq!(mac.open(now).await.content, letter("hello"));
+        if ["already-sent", "draft-changed"].contains(&name) {
+            assert_ne!(now, before, "{name}");
+            // The first is still here, since this server only said that it had changed.
+            assert_eq!(mac.on_server(), ["hello", "hello"]);
+            let headers = mac.headers();
+            assert_ne!(headers[0], headers[1]);
+        } else {
+            assert_eq!(now, before, "{name}");
+            mac.assert_kept_as_draft("hello");
+            assert_eq!(mac.headers(), header);
+        }
+        // And can be sent.
+        mac.send(open.id).await.unwrap();
+        mac.settle().await;
+        assert_eq!(mac.went_out(), ["hello"], "{name}");
+    }
+}
+
+/// The server had no such upload: it goes again as a new Action, first tried when it was.
+#[tokio::test(start_paused = true)]
+async fn a_send_the_server_has_no_upload_for_is_uploaded_again() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "hello").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    let puts = mac.uploads(Method::Put);
+    mac.server.reject_next("raw-not-uploaded");
+    mac.send(draft).await.unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), ["hello"]);
+    assert_eq!(mac.uploads(Method::Put), puts + 1);
+    let acted = mac.server.acted(mac.mailbox);
+    let [.., refused, sent] = acted.as_slice() else {
+        panic!("{acted:?}")
+    };
+    assert_ne!(refused.id, sent.id);
+    assert_eq!(refused.change, sent.change);
+    assert_eq!(mac.dropped(), []);
+}
+
+/// Another Mac saved the draft before the last save came, so the server kept that as another, and
+/// that is what goes, as a message of its own.
+#[tokio::test(start_paused = true)]
+async fn after_a_conflict_the_copy_is_what_is_sent() {
+    for deleted in [false, true] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.type_letter(draft, "first").await;
+        mac.save(draft).await;
+        mac.settle().await;
+        let original = mac.message(draft);
+        let first = mac.headers();
+        if deleted {
+            mac.server.delete(mac.mailbox, original);
+        } else {
+            mac.save_elsewhere(original, "theirs");
+        }
+        mac.write_and_send(draft, "mine").await;
+        mac.settle().await;
+
+        assert_eq!(mac.went_out(), ["mine"]);
+        let theirs: &[&str] = if deleted { &[] } else { &["theirs"] };
+        assert_eq!(mac.on_server(), theirs);
+        assert_eq!(mac.dropped(), []);
+        let sent = mac.sent_actions();
+        assert_eq!(sent.len(), 1);
+        assert_ne!(sent[0].0, original);
+        let header = read(&String::from_utf8(mac.server.raw(&sent[0].1)).unwrap()).message_id;
+        assert_ne!(
+            [header].as_slice(),
+            first,
+            "whoever gets both can tell them apart"
+        );
+        assert_eq!(mac.listed(LabelRole::Sent), ["About mine"]);
+    }
+}
+
+/// Another Mac sent the draft while this one's last save was on its way. It goes no second time.
+#[tokio::test(start_paused = true)]
+async fn a_draft_sent_elsewhere_before_its_last_save_isnt_sent_again() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "first").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    let original = mac.message(draft);
+    send_elsewhere(&mac, original);
+    mac.write_and_send(draft, "typed since").await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0], "not from here");
+    mac.assert_kept_as_draft("typed since");
+    assert_eq!(mac.listed(LabelRole::Sent), ["About first"]);
+    let dropped = mac.dropped();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].reason, DropReason::SentElsewhere);
+    let open = dropped[0].draft.clone().unwrap();
+    assert_eq!((open.id, open.content), (draft, letter("typed since")));
+    assert_eq!(*mac.recorder.dropped.lock().unwrap(), 1);
+
+    // Sent after all, it is another message than the first.
+    mac.send(draft).await.unwrap();
+    mac.settle().await;
+    assert_eq!(mac.went_out(), ["typed since"]);
+}
+
+/// Another Mac sends the draft, as the server and any other Device then has it.
+fn send_elsewhere(mac: &Mac, message: Uuid) {
+    let sent = mac.server.label(mac.mailbox, LabelRole::Sent);
+    let raw = sha256(mac.server.drafts(mac.mailbox)[&message].as_bytes());
+    mac.server.edit(mac.mailbox, |mailbox| {
+        mailbox.sent.insert(message, raw);
+    });
+    let send = |m: &mut Message| m.labels = vec![sent];
+    mac.server.change(mac.mailbox, message, send);
+}
+
+/// The same draft, sent from two Macs: the second is refused, and its text kept.
+#[tokio::test(start_paused = true)]
+async fn a_draft_sent_from_two_macs_goes_once() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "hello").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    let other = Mac::on(&mac.server, mac.mailbox).await;
+    let theirs = other.open(mac.message(draft)).await;
+    mac.send(draft).await.unwrap();
+    other.send(theirs.id).await.unwrap();
+    mac.settle().await;
+    other.settle().await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), ["hello"]);
+    let told = mac.dropped().len() + other.dropped().len();
+    assert_eq!(told, 1);
+    assert_eq!(mac.on_server(), ["hello"], "the second's text");
+}
+
+/// Another Mac saved the draft after this one's last save, so this one's text isn't the draft's.
+#[tokio::test(start_paused = true)]
+async fn a_draft_changed_elsewhere_keeps_both_and_sends_neither() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "mine").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    let original = mac.message(draft);
+    mac.save_elsewhere(original, "theirs");
+    mac.send(draft).await.unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0]);
+    assert_eq!(mac.on_server(), ["mine", "theirs"]);
+    assert_ne!(mac.message(draft), original);
+    let headers = mac.headers();
+    assert_ne!(headers[0], headers[1]);
+    assert_eq!(mac.dropped().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_whose_save_is_rejected_isnt_posted_and_the_person_hears_once() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.server.reject_next("too-large");
+    mac.write_and_send(draft, "hello").await;
+    mac.settle().await;
+
+    assert_eq!(mac.sent_actions(), []);
+    assert_eq!(mac.waits(), [] as [Uuid; 0]);
+    let dropped = mac.dropped();
+    assert_eq!(dropped.len(), 1);
+    assert!(matches!(dropped[0].change, Change::Send { .. }));
+    let open = dropped[0].draft.clone().unwrap();
+    assert_eq!((open.id, open.content), (draft, letter("hello")));
+    assert_eq!(mac.unsent(), 1, "what a sign-out would lose");
+
+    mac.send(draft).await.unwrap();
+    mac.settle().await;
+    assert_eq!(mac.went_out(), ["hello"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_that_waited_over_90_days_is_told_of_and_kept() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.go_offline().await;
+    mac.write_and_send(draft, "hello").await;
+    mac.clock.sleep_through(Duration::from_secs(91 * 86_400));
+    mac.go_online().await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0]);
+    mac.assert_kept_as_draft("hello");
+    let dropped = mac.dropped();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].reason, DropReason::TooOld);
+    assert_eq!(dropped[0].draft.as_ref().unwrap().id, draft);
+}
+
+/// Whether the server had the draft or not.
+#[tokio::test(start_paused = true)]
+async fn a_send_whose_mailbox_goes_leaves_its_text_here() {
+    for saved in [true, false] {
+        let mut mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.type_letter(draft, "hello").await;
+        if saved {
+            mac.save(draft).await;
+            mac.settle().await;
+        }
+        mac.go_offline().await;
+        mac.send(draft).await.unwrap();
+        mac.server.hide_mailbox(mac.mailbox);
+        mac.server.set_offline(false);
+        mac.idle_after(|| mac.engine.refresh_mailboxes()).await;
+
+        let dropped = mac.dropped();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].reason, DropReason::MailboxGone);
+        assert_eq!(dropped[0].draft.as_ref().unwrap().content, letter("hello"));
+        mac.killed().await;
+        assert_eq!(mac.dropped()[0].draft.as_ref().unwrap().id, draft);
+        mac.server.return_mailbox(mac.mailbox);
+        mac.idle_after(|| mac.engine.start()).await;
+        mac.settle().await;
+        assert_eq!(mac.went_out(), [""; 0]);
+        if saved {
+            mac.assert_kept_as_draft("hello");
+        }
+    }
+}
+
+/// Offline, the person thinks better of it.
+#[tokio::test(start_paused = true)]
+async fn deleting_one_that_waits_calls_it_off() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.go_offline().await;
+    mac.write_and_send(draft, "hello").await;
+    let message = mac.message(draft);
+    let done = mac.trash(message).await;
+
+    assert_eq!(done.changes.len(), 1);
+    assert_eq!(mac.waits(), [] as [Uuid; 0]);
+    assert_eq!(mac.listed(LabelRole::Trash), ["About hello"]);
+    mac.go_online().await;
+    mac.settle().await;
+    assert_eq!(mac.went_out(), [""; 0]);
+    assert_eq!(mac.listed(LabelRole::Trash), ["About hello"]);
+
+    // Taken out again, it is a draft like any other.
+    let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+    let back = LabelChange {
+        message_ids: vec![message],
+        add: vec![],
+        remove: vec![trash],
+    };
+    let undone = mac.engine.change_labels(mac.mailbox, vec![back], done.at);
+    undone.await.unwrap();
+    mac.settle().await;
+    mac.assert_kept_as_draft("hello");
+}
+
+/// While it waits, no Label changes, and a star is for what is sent.
+#[tokio::test(start_paused = true)]
+async fn one_that_waits_takes_a_star_and_no_label() {
+    let mac = Mac::new().await;
+    let work = mac.server.add_label(mac.mailbox, "Work");
+    mac.settle().await;
+    let draft = Uuid::now_v7();
+    mac.go_offline().await;
+    mac.write_and_send(draft, "hello").await;
+    let message = mac.message(draft);
+    let change = LabelChange {
+        message_ids: vec![message],
+        add: vec![work],
+        remove: vec![],
+    };
+    let changed = mac.engine.change_labels(mac.mailbox, vec![change], None);
+    assert_eq!(changed.await.unwrap(), LabelsDone::default());
+    let flagging = mac
+        .engine
+        .set_flag(mac.mailbox, vec![message], Flag::Starred, true, None);
+    assert_eq!(flagging.await.unwrap().message_ids, [message]);
+    mac.go_online().await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), ["hello"]);
+    let sent = mac.shown(message);
+    assert!(sent.flags.contains(&Flag::Starred));
+    assert_eq!(
+        sent.labels,
+        [mac.server.label(mac.mailbox, LabelRole::Sent)]
+    );
+}
+
+/// A star chosen as the send waited goes with its text, not to what another Mac made of the draft.
+#[tokio::test(start_paused = true)]
+async fn a_star_follows_the_text_of_a_refused_send() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "mine").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    let original = mac.message(draft);
+    mac.go_offline().await;
+    mac.send(draft).await.unwrap();
+    let flagging = mac
+        .engine
+        .set_flag(mac.mailbox, vec![original], Flag::Starred, true, None);
+    flagging.await.unwrap();
+    mac.save_elsewhere(original, "theirs");
+    mac.go_online().await;
+    mac.settle().await;
+
+    let starred = |id: Uuid| mac.shown(id).flags.contains(&Flag::Starred);
+    assert!(starred(mac.message(draft)));
+    assert!(!starred(original));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_waits_isnt_opened_to_be_written() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.go_offline().await;
+    mac.write_and_send(draft, "hello").await;
+    let message = mac.message(draft);
+    let opened = mac.engine.open_draft(mac.mailbox, message).await;
+    assert_eq!(opened, Err(EngineError::DraftSending));
+    let body = mac.engine.body(mac.mailbox, message, false).await.unwrap();
+    assert!(body.html.contains("hello"), "it can be read");
+}
+
+/// Whatever is typed into a window of it from then on is another draft, and what goes is what was
+/// there as it was sent.
+#[tokio::test(start_paused = true)]
+async fn what_is_typed_once_it_is_sent_is_a_new_draft() {
+    for online in [true, false] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        if !online {
+            mac.go_offline().await;
+        }
+        mac.write_and_send(draft, "hello").await;
+        let sent = mac.message(draft);
+        mac.type_letter(draft, "one more thing").await;
+        mac.save(draft).await;
+        assert_ne!(mac.message(draft), sent);
+        assert_eq!(mac.waits(), [sent]);
+        mac.engine
+            .discard_draft(mac.mailbox, Uuid::now_v7())
+            .await
+            .unwrap();
+        mac.server.set_offline(false);
+        mac.settle().await;
+
+        assert_eq!(mac.went_out(), ["hello"]);
+        mac.assert_kept_as_draft("one more thing");
+        assert_eq!(mac.listed(LabelRole::Sent), ["About hello"]);
+    }
+}
+
+/// Should it then be refused, both texts are here.
+#[tokio::test(start_paused = true)]
+async fn a_send_refused_after_more_was_typed_keeps_both() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.go_offline().await;
+    mac.write_and_send(draft, "hello").await;
+    mac.type_letter(draft, "one more thing").await;
+    mac.save(draft).await;
+    mac.server.set_offline(false);
+    mac.server.fail_next(sends, Err(support::mac::cut()));
+    mac.engine.network_changed();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    mac.server.reject_next("sending-not-allowed");
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0]);
+    assert_eq!(mac.on_server(), ["hello", "one more thing"]);
+    let refused = &mac.dropped()[0];
+    assert_eq!(refused.draft.as_ref().unwrap().content, letter("hello"));
+}
+
+/// Two windows of one Message, the second opened on what the first saved.
+#[tokio::test(start_paused = true)]
+async fn a_second_window_never_changes_or_repeats_what_the_first_sends() {
+    let mac = Mac::new().await;
+    let (first, second, copy) = mac.two_windows().await;
+    let write = |id, text: &'static str| mac.engine.write_draft(mac.mailbox, id, letter(text));
+    write(first, "from the first").await.unwrap();
+    mac.send(first).await.unwrap();
+    write(second, "from the second").await.unwrap();
+    mac.save(second).await;
+    mac.go_online().await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), ["from the first"]);
+    assert_eq!(mac.on_server(), ["from the second", "theirs"]);
+    assert_ne!(mac.message(second), copy);
+}
+
+/// A restore between the send's first try and its answer: the message may have gone, so the server
+/// asks a person. The Device says when it first tried, on every retry.
+#[tokio::test(start_paused = true)]
+async fn a_send_tried_before_a_restore_never_goes_by_itself() {
+    // The backup has the draft, an older text of it, or neither.
+    for backup_at in ["saved", "older", "none"] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        let none = mac.backup();
+        mac.type_letter(draft, "older").await;
+        mac.save(draft).await;
+        mac.settle().await;
+        let older = mac.backup();
+        mac.type_letter(draft, "hello").await;
+        mac.save(draft).await;
+        mac.settle().await;
+        let backup = match backup_at {
+            "saved" => mac.backup(),
+            "older" => older,
+            _ => none,
+        };
+        let history = mac.server.history();
+        mac.server.lose_next_results();
+        mac.send(draft).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        mac.server.set_offline(true);
+        assert_eq!(mac.went_out(), ["hello"]);
+        assert_eq!(mac.waits().len(), 1);
+        mac.server.set_offline(false);
+        mac.server.edit(mac.mailbox, |mailbox| mailbox.sent.clear());
+        mac.restored_with(backup).await;
+        mac.settle().await;
+
+        assert_eq!(mac.went_out(), ["hello"], "{backup_at}: not again");
+        assert_eq!(mac.uncertain(), ["hello"], "{backup_at}");
+        let tries = mac.sent_actions();
+        assert!(tries.iter().all(|(.., first)| *first == history));
+        assert_eq!(mac.dropped(), []);
+        assert_eq!(mac.listed(LabelRole::Sent), ["About hello"]);
+        let kept: &[&str] = if backup_at == "older" {
+            &["older"]
+        } else {
+            &[]
+        };
+        assert_eq!(mac.on_server(), kept, "{backup_at}: no other draft of it");
+        assert_eq!(mac.unsent(), 0);
+    }
+}
+
+/// One that was never tried can't have gone. The draft is saved again if need be, and then sent.
+#[tokio::test(start_paused = true)]
+async fn a_send_not_tried_before_a_restore_goes() {
+    for backup_at in ["saved", "older", "none"] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        let none = mac.backup();
+        mac.type_letter(draft, "older").await;
+        mac.save(draft).await;
+        mac.settle().await;
+        let older = mac.backup();
+        mac.type_letter(draft, "hello").await;
+        mac.save(draft).await;
+        mac.settle().await;
+        let backup = match backup_at {
+            "saved" => mac.backup(),
+            "older" => older,
+            _ => none,
+        };
+        mac.go_offline().await;
+        mac.send(draft).await.unwrap();
+        mac.server.set_offline(false);
+        // The app starts by asking who it is, so it hears of the restore first.
+        mac.engine.stop().await;
+        mac.server.restore();
+        mac.server.edit(mac.mailbox, |mailbox| {
+            mailbox.messages = backup;
+            for message in &mut mailbox.messages {
+                message.version = 1;
+            }
+            mailbox.acted.clear();
+            mailbox.uploads.clear();
+            mailbox.summary.version = 2;
+        });
+        mac.idle_after(|| mac.engine.start()).await;
+        mac.settle().await;
+
+        assert_eq!(mac.went_out(), ["hello"], "{backup_at}");
+        assert_eq!(mac.uncertain(), [""; 0], "{backup_at}");
+        assert_eq!(mac.dropped(), [], "{backup_at}");
+        let kept: &[&str] = if backup_at == "older" {
+            &["older"]
+        } else {
+            &[]
+        };
+        assert_eq!(mac.on_server(), kept, "{backup_at}");
+    }
+}
+
+/// The restore lost the draft, and the server then refuses the message itself. The text is only
+/// here, and becomes a draft again.
+#[tokio::test(start_paused = true)]
+async fn a_send_refused_after_a_restore_that_lost_the_draft_brings_it_back() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    let none = mac.backup();
+    mac.type_letter(draft, "hello").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    mac.server.fail_next(sends, Err(support::mac::cut()));
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(mac.sent_actions(), []);
+    mac.server.set_offline(true);
+    mac.server.set_offline(false);
+    mac.server.reject_next("from-not-allowed");
+    mac.restored_with(none).await;
+    mac.settle().await;
+
+    assert_eq!(mac.dropped().len(), 1);
+    mac.assert_kept_as_draft("hello");
+    assert_eq!(mac.went_out(), [""; 0]);
+}
+
+/// The wait the server asks for holds a send too, and a quit gives it a moment to go.
+#[tokio::test(start_paused = true)]
+async fn a_send_waits_as_a_save_does() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "hello").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    mac.server
+        .fail_next(sends, Ok(problem(503, "unavailable", Some(120))));
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    assert_eq!(mac.went_out(), [""; 0]);
+    assert_eq!(mac.unsent(), 1);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(mac.went_out(), ["hello"]);
+
+    let next = Uuid::now_v7();
+    mac.write_and_send(next, "last words").await;
+    mac.engine.finish_saves().await;
+    mac.engine.stop().await;
+    assert_eq!(mac.went_out(), ["hello", "last words"]);
+}
+
+/// Called off while its upload is asked after, it isn't sent.
+#[tokio::test(start_paused = true)]
+async fn one_deleted_just_before_it_is_tried_isnt_sent() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.type_letter(draft, "hello").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    let is_head = |r: &Request| r.method == Method::Head;
+    let (asked, go_on) = mac.server.gate(is_head);
+    mac.send(draft).await.unwrap();
+    asked.await.unwrap();
+    assert_eq!(mac.trash(mac.message(draft)).await.changes.len(), 1);
+    go_on.send(()).unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0]);
+    assert_eq!(mac.listed(LabelRole::Trash), ["About hello"]);
+}
+
+/// A draft from another Mac goes with all it says, and its `Message-ID`.
+#[tokio::test(start_paused = true)]
+async fn a_draft_begun_on_another_mac_is_sent_whole() {
+    let mac = Mac::new().await;
+    let raw = letter_elsewhere("from afar");
+    let drafts = mac.server.label(mac.mailbox, LabelRole::Drafts);
+    let now = std::time::SystemTime::now();
+    let message = mac.server.deliver_raw(mac.mailbox, &raw, now, &[drafts]);
+    mac.server.edit(mac.mailbox, |mailbox| {
+        mailbox.uploads.insert(message.raw.clone());
+    });
+    mac.settle().await;
+    let opened = mac.open(message.id).await;
+    mac.send(opened.id).await.unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), ["from afar"]);
+    let (sent, raw, _) = &mac.sent_actions()[0];
+    assert_eq!(*sent, message.id);
+    let raw = read(&String::from_utf8(mac.server.raw(raw)).unwrap());
+    assert_eq!(raw.message_id, "elsewhere@example.com");
+    assert_eq!(raw.bcc, "secret@example.org");
+}
+
+/// It was last changed a week ago. It goes dated when the person sends it, and is as new under
+/// Sent, though it says the same and has the same `Message-ID`.
+#[tokio::test(start_paused = true)]
+async fn an_old_draft_is_dated_when_it_is_sent() {
+    for online in [true, false] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.type_letter(draft, "hello").await;
+        mac.save(draft).await;
+        mac.settle().await;
+        let (message, header) = (mac.message(draft), mac.headers());
+        mac.clock.sleep_through(Duration::from_secs(7 * 86_400));
+        if !online {
+            mac.go_offline().await;
+        }
+        let since = |time: std::time::SystemTime| {
+            let since = time.duration_since(std::time::SystemTime::UNIX_EPOCH);
+            i64::try_from(since.unwrap().as_secs()).unwrap()
+        };
+        let pressed = since(mac.clock.now());
+        mac.send(draft).await.unwrap();
+        let shown = mac.shown(message).received_at;
+        let shown = since(humantime::parse_rfc3339(&shown).unwrap());
+        assert!(
+            (pressed..=pressed + 2).contains(&shown),
+            "{shown} {pressed}"
+        );
+        if !online {
+            mac.clock.sleep_through(Duration::from_secs(3 * 86_400));
+            mac.go_online().await;
+        }
+        mac.settle().await;
+
+        assert_eq!(mac.went_out(), ["hello"]);
+        let sent = mac.sent_actions();
+        assert_eq!((sent.len(), sent[0].0), (1, message));
+        let raw = read(&String::from_utf8(mac.server.raw(&sent[0].1)).unwrap());
+        assert_eq!([raw.message_id].as_slice(), header);
+        let date = raw.date;
+        assert!((pressed..=pressed + 2).contains(&date), "{date} {pressed}");
+        assert_eq!(mac.dropped(), []);
+    }
+}

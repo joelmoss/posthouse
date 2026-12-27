@@ -1,5 +1,5 @@
-//! Saving drafts on the server: uploading each one's raw message, then sending its Action. This
-//! goes on beside the passes that send every other Action and fetch mail, so neither waits for the
+//! Saving and sending drafts: uploading each one's raw message, then having the server take its
+//! `save_draft` or its `send`, one at a time and each by itself. This goes on beside the passes that send every other Action and fetch mail, so neither waits for the
 //! other.
 
 use std::collections::{HashMap, HashSet};
@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use posthouse_protocol::{Action, ActionOutcome};
+use posthouse_protocol::{Action, ActionOutcome, Change};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -354,7 +354,7 @@ impl Uploads {
         tell(Ended::Failed);
     }
 
-    /// Uploads the draft's raw message, and has the server save it. Returns whether it answered
+    /// Uploads the draft's raw message, and has the server save or send it. Returns whether it answered
     /// that: it may say that it hasn't got the raw message after all.
     async fn save(
         &self,
@@ -364,10 +364,20 @@ impl Uploads {
         next: NextSave,
     ) -> Result<bool, Failure> {
         let session = &cx.session;
+        // A `send` too, though its save was uploaded: a restore may have lost that.
         session
             .upload(mailbox_id, &next.hash, next.raw, &cx.stop)
             .await?;
-        let action: Action = next.action;
+        let mut action: Action = next.action;
+        if let Change::Send { .. } = action.change {
+            // Only now may the server have it, so a Mac that is offline can still call it off.
+            let (position, hash) = (next.position, next.hash.clone());
+            let begin = cx.write(move |w| w.begin_send(position, &hash, history));
+            match begin.await? {
+                Some(begun) => action = begun,
+                None => return Ok(true),
+            }
+        }
         let results = mailbox::act(cx, mailbox_id, history, vec![action]).await?;
         let is_missing = results.iter().any(|result| {
             matches!(&result.outcome, ActionOutcome::Rejected { problem }

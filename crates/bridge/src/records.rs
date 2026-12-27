@@ -51,6 +51,12 @@ pub enum EngineError {
     /// The draft holds more than plain text, such as an attachment, which this version would lose.
     #[error("this version can't edit the draft")]
     DraftNotPlain,
+    /// The draft waits to be sent, so it can't be written on.
+    #[error("the draft is being sent")]
+    DraftSending,
+    /// The draft can't be sent as it is. Nothing has changed.
+    #[error("the draft can't be sent as it is")]
+    SendRefused { refusal: SendRefusal },
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -70,6 +76,10 @@ impl From<eng::EngineError> for EngineError {
             },
             eng::EngineError::DraftTooLarge => EngineError::DraftTooLarge,
             eng::EngineError::DraftNotPlain => EngineError::DraftNotPlain,
+            eng::EngineError::DraftSending => EngineError::DraftSending,
+            eng::EngineError::SendRefused(refusal) => EngineError::SendRefused {
+                refusal: refusal.into(),
+            },
             eng::EngineError::Bug { reason } => EngineError::Bug { reason },
         }
     }
@@ -457,6 +467,9 @@ pub struct Row {
     pub unread: bool,
     /// Whether any of its Messages is Starred.
     pub starred: bool,
+    /// Whether any of its Messages waits to be sent.
+    #[uniffi(default = false)]
+    pub is_sending: bool,
 }
 
 impl TryFrom<engine_store::Row> for Row {
@@ -473,6 +486,7 @@ impl TryFrom<engine_store::Row> for Row {
             message_count: r.message_count,
             unread: r.unread,
             starred: r.starred,
+            is_sending: r.is_sending,
         })
     }
 }
@@ -608,6 +622,126 @@ pub struct DroppedAction {
     #[uniffi(default = false)]
     pub deletes_forever: bool,
     pub reason: DropReason,
+    /// What became of a message that wasn't sent, if it was to send one.
+    #[uniffi(default = None)]
+    pub unsent: Option<Unsent>,
+}
+
+/// A message that wasn't sent.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Unsent {
+    pub why: UnsentReason,
+    /// The draft that has its text now, for its window to be opened again. `None` if that has gone
+    /// since.
+    pub draft: Option<StrandedDraft>,
+}
+
+/// Why a message wasn't sent.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum UnsentReason {
+    /// Another Device had sent the draft.
+    AlreadySent,
+    /// Another Device had changed or deleted the draft.
+    DraftChanged,
+    /// Another Device had moved the draft to Trash.
+    DraftInTrash,
+    /// The Workspace may not send.
+    SendingNotAllowed,
+    /// The address it is from doesn't belong to its Mailbox.
+    FromNotAllowed,
+    /// The Domain it is from isn't set up to send.
+    DomainNotReady,
+    NoRecipients,
+    /// Somebody it is to has no address, or not one that mail can be sent to.
+    BadRecipients,
+    TooManyRecipients,
+    TooLarge,
+    /// The User can't open its Mailbox any more.
+    MailboxGone,
+    /// It waited over 90 days. It may have been sent all the same, if an answer was lost.
+    TooOld,
+    /// For another reason, which the server gives for people.
+    Other {
+        title: String,
+    },
+}
+
+impl From<&engine_store::DropReason> for UnsentReason {
+    fn from(reason: &engine_store::DropReason) -> UnsentReason {
+        let problem = match reason {
+            engine_store::DropReason::Rejected(problem) => problem,
+            engine_store::DropReason::MailboxGone => return UnsentReason::MailboxGone,
+            engine_store::DropReason::TooOld => return UnsentReason::TooOld,
+            engine_store::DropReason::SentElsewhere => return UnsentReason::AlreadySent,
+        };
+        match problem.name() {
+            Some("already-sent") => UnsentReason::AlreadySent,
+            Some("draft-changed") => UnsentReason::DraftChanged,
+            Some("draft-in-trash") => UnsentReason::DraftInTrash,
+            Some("sending-not-allowed") => UnsentReason::SendingNotAllowed,
+            Some("from-not-allowed") => UnsentReason::FromNotAllowed,
+            Some("domain-not-ready") => UnsentReason::DomainNotReady,
+            Some("no-recipients") => UnsentReason::NoRecipients,
+            Some("bad-recipients") => UnsentReason::BadRecipients,
+            Some("too-many-recipients") => UnsentReason::TooManyRecipients,
+            Some("too-large") => UnsentReason::TooLarge,
+            // `bad-message` too, which only a bug here brings.
+            _ => UnsentReason::Other {
+                title: problem.title.clone(),
+            },
+        }
+    }
+}
+
+/// Why a draft can't be sent as it is, found on this Device.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SendRefusal {
+    /// There is nobody in To, Cc or Bcc.
+    NobodyNamed,
+    /// This isn't an address, or not one that mail can be sent to: as it was typed, and where.
+    BadRecipient { field: RecipientField, text: String },
+    /// It names this many people, and one message may be sent to 1,000.
+    TooManyRecipients { count: u32 },
+    /// It is larger than the server takes.
+    TooLarge,
+    /// It is in Trash.
+    InTrash,
+}
+
+impl From<engine_store::SendRefusal> for SendRefusal {
+    fn from(refusal: engine_store::SendRefusal) -> SendRefusal {
+        match refusal {
+            engine_store::SendRefusal::NobodyNamed => SendRefusal::NobodyNamed,
+            engine_store::SendRefusal::BadRecipient { field, text } => SendRefusal::BadRecipient {
+                field: field.into(),
+                text,
+            },
+            engine_store::SendRefusal::TooManyRecipients { count } => {
+                SendRefusal::TooManyRecipients {
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                }
+            }
+            engine_store::SendRefusal::TooLarge => SendRefusal::TooLarge,
+            engine_store::SendRefusal::InTrash => SendRefusal::InTrash,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RecipientField {
+    To,
+    Cc,
+    Bcc,
+}
+
+impl From<engine_store::RecipientField> for RecipientField {
+    fn from(field: engine_store::RecipientField) -> RecipientField {
+        match field {
+            engine_store::RecipientField::To => RecipientField::To,
+            engine_store::RecipientField::Cc => RecipientField::Cc,
+            engine_store::RecipientField::Bcc => RecipientField::Bcc,
+        }
+    }
 }
 
 /// Making, renaming or deleting a Label. A name is `None` if the Label had gone.
@@ -631,6 +765,16 @@ impl From<engine_store::DroppedAction> for DroppedAction {
             &dropped.reason,
             engine_store::DropReason::Rejected(why) if why.label_id.is_some()
         );
+        let unsent = matches!(&dropped.change, protocol::Change::Send { .. }).then(|| Unsent {
+            why: UnsentReason::from(&dropped.reason),
+            draft: dropped
+                .mailbox_id
+                .zip(dropped.draft)
+                .map(|(mailbox_id, draft)| StrandedDraft {
+                    mailbox_id,
+                    draft: draft.into(),
+                }),
+        });
         let mut reason = dropped.reason.into();
         let own_name = || dropped.labels.first().map(|label| label.name.clone());
         match dropped.change {
@@ -684,6 +828,7 @@ impl From<engine_store::DroppedAction> for DroppedAction {
             saves_draft,
             deletes_forever,
             reason,
+            unsent,
         }
     }
 }
@@ -708,6 +853,9 @@ impl From<engine_store::DropReason> for DropReason {
             engine_store::DropReason::Rejected(why) => DropReason::Rejected { title: why.title },
             engine_store::DropReason::MailboxGone => DropReason::MailboxGone,
             engine_store::DropReason::TooOld => DropReason::TooOld,
+            engine_store::DropReason::SentElsewhere => DropReason::Rejected {
+                title: "The draft had been sent from another device".into(),
+            },
         }
     }
 }
@@ -757,6 +905,9 @@ pub struct Message {
     /// The IDs of the Labels it carries.
     pub labels: Vec<Uuid>,
     pub flags: Vec<Flag>,
+    /// Whether it is a draft that waits to be sent.
+    #[uniffi(default = false)]
+    pub is_sending: bool,
 }
 
 impl TryFrom<protocol::Message> for Message {
@@ -781,6 +932,7 @@ impl TryFrom<protocol::Message> for Message {
             attachments: m.attachments.into_iter().map(Into::into).collect(),
             labels: m.labels,
             flags: m.flags.into_iter().map(Into::into).collect(),
+            is_sending: false,
         })
     }
 }
@@ -1095,6 +1247,7 @@ mod tests {
         let dropped = |change, label_id| {
             DroppedAction::from(engine_store::DroppedAction {
                 position: 1,
+                mailbox_id: None,
                 change,
                 labels: vec![protocol::Label {
                     id: Uuid::nil(),
@@ -1103,6 +1256,7 @@ mod tests {
                     role: None,
                 }],
                 subject: None,
+                draft: None,
                 reason: engine_store::DropReason::Rejected(protocol::Problem {
                     kind: "https://posthouse.email/problems/label-name-taken".into(),
                     title: "Another label has that name".into(),
@@ -1140,6 +1294,58 @@ mod tests {
             to: "Jobs".into(),
         };
         assert_eq!(renamed.label_change, Some(rename_jobs));
+    }
+
+    /// Whoever sent it hears why, whichever version of the server refuses it.
+    #[test]
+    fn each_reason_a_message_wasnt_sent_is_told_apart() {
+        let why = |name: &str| {
+            let dropped = DroppedAction::from(engine_store::DroppedAction {
+                position: 1,
+                mailbox_id: Some(Uuid::max()),
+                change: protocol::Change::Send {
+                    message_id: Uuid::nil(),
+                    raw: String::new(),
+                    answers: None,
+                    first_tried_in: Uuid::nil(),
+                },
+                labels: Vec::new(),
+                subject: None,
+                draft: Some(engine_store::OpenDraft {
+                    id: Uuid::nil(),
+                    content: engine_store::DraftContent::default(),
+                }),
+                reason: engine_store::DropReason::Rejected(protocol::Problem {
+                    kind: format!("{}{name}", protocol::PROBLEM_PREFIX),
+                    title: "Because".into(),
+                    status: 422,
+                    detail: None,
+                    label_id: None,
+                }),
+            });
+            let unsent = dropped.unsent.unwrap();
+            assert_eq!(unsent.draft.unwrap().mailbox_id, Uuid::max());
+            unsent.why
+        };
+        let known = [
+            ("already-sent", UnsentReason::AlreadySent),
+            ("draft-changed", UnsentReason::DraftChanged),
+            ("draft-in-trash", UnsentReason::DraftInTrash),
+            ("sending-not-allowed", UnsentReason::SendingNotAllowed),
+            ("from-not-allowed", UnsentReason::FromNotAllowed),
+            ("domain-not-ready", UnsentReason::DomainNotReady),
+            ("no-recipients", UnsentReason::NoRecipients),
+            ("bad-recipients", UnsentReason::BadRecipients),
+            ("too-many-recipients", UnsentReason::TooManyRecipients),
+            ("too-large", UnsentReason::TooLarge),
+        ];
+        for (name, reason) in known {
+            assert_eq!(why(name), reason);
+        }
+        for name in ["bad-message", "suppressed-address"] {
+            let title = "Because".into();
+            assert_eq!(why(name), UnsentReason::Other { title });
+        }
     }
 
     #[test]

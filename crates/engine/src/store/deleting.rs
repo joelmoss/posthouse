@@ -12,6 +12,7 @@ use super::drafts::Written;
 use super::meant::Meant;
 use super::outbox::batches;
 use super::reads::{mailbox_roles, system_label};
+use super::sending::Sending;
 use super::{Result, Writes};
 
 /// A Message to delete for good, as the person saw it when they were asked.
@@ -62,6 +63,10 @@ impl Writes<'_> {
         let roles = mailbox_roles(self.tx, mailbox_id)?;
         let mut deleting = Vec::with_capacity(messages.len());
         for Meant { message_id, raw } in messages {
+            // One that waits to be sent stays until that is known.
+            if !Sending::waiting(self.tx, mailbox_id, message_id)?.is_empty() {
+                continue;
+            }
             let labels = match &raw {
                 Some(_) => {
                     let raw = raw.clone();

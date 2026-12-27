@@ -435,7 +435,8 @@ pub enum ActionOutcome {
     /// The Mailbox's version once it was applied.
     Applied {
         version: i64,
-        /// Where a `save_draft` was kept, if not in the draft it names.
+        /// Where a `save_draft` was kept, or a `send` from before a restore, if not in the draft
+        /// it names.
         #[serde(flatten)]
         saved: Option<SavedAs>,
     },

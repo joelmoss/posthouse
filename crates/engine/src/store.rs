@@ -12,6 +12,7 @@ mod labels;
 mod meant;
 mod outbox;
 mod reads;
+mod sending;
 mod writes;
 
 use std::ffi::OsString;
@@ -33,6 +34,7 @@ pub use drafts::{DraftContent, DraftPlace, DraftState, OpenDraft};
 pub use labels::LabelRefusal;
 pub(crate) use outbox::NextSave;
 pub use outbox::{DropReason, DroppedAction, FlagDone, LabelChange, LabelsDone, Position};
+pub use sending::{RecipientField, SendRefusal};
 pub use writes::Writes;
 
 /// The migrations, in order. A store's `user_version` is how many of them it
@@ -51,6 +53,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0011_undos.sql"),
     include_str!("store/migrations/0012_meant.sql"),
     include_str!("store/migrations/0013_deleting.sql"),
+    include_str!("store/migrations/0014_sending.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -86,6 +89,12 @@ pub enum Error {
     DraftTooLarge,
     #[error("the draft has gone")]
     DraftGone,
+    /// It waits to be sent, so it can't be written on.
+    #[error("the draft is being sent")]
+    DraftSending,
+    /// The person is told why, so it holds what they typed. That is never logged.
+    #[error("the draft can't be sent as it is")]
+    SendRefused(SendRefusal),
     /// The draft says something else than the raw message it was to be opened from.
     #[error("the draft has changed")]
     DraftChanged,
@@ -161,6 +170,8 @@ pub struct Row {
     pub unread: bool,
     /// Whether any of its Messages is Starred.
     pub starred: bool,
+    /// Whether any of its Messages waits to be sent.
+    pub is_sending: bool,
 }
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;

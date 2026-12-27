@@ -18,6 +18,7 @@ use super::bodies::body_source;
 use super::meant::{Meant, Texts};
 use super::outbox::{LabelsDone, Position, RESULT_HERE, Shown};
 use super::reads::system_label;
+use super::sending::Sending;
 use super::{Error, Result, Store, Writes, role_name};
 
 /// How many times the server kept a save as another draft are remembered, for an undo. One from
@@ -169,7 +170,7 @@ pub(super) struct Written {
     pub(super) id: Uuid,
     pub(super) mailbox_id: Uuid,
     pub(super) message_id: Uuid,
-    draft: Draft,
+    pub(super) draft: Draft,
     /// What holds all of it. `None` if it is to be saved.
     pub(super) raw: Option<String>,
     /// What it was written from.
@@ -260,6 +261,13 @@ impl Written {
         content(&self.draft)
     }
 
+    pub(super) fn open(self) -> OpenDraft {
+        OpenDraft {
+            id: self.id,
+            content: content(&self.draft),
+        }
+    }
+
     /// Where its text is. Everything that would forget it, save it or say that it is safe asks
     /// this.
     fn place(&self, conn: &Connection) -> Result<DraftPlace> {
@@ -320,7 +328,7 @@ impl Written {
     /// Whether its Message is what another Device or another window made of the draft, or has gone.
     /// Then what is done to that isn't for this one. It asks for what this was written from, so
     /// that text typed since changes nothing until it is saved.
-    fn is_replaced(&self, conn: &Connection) -> Result<bool> {
+    pub(super) fn is_replaced(&self, conn: &Connection) -> Result<bool> {
         let Some(base) = self.base_raw.as_ref().filter(|_| self.history.is_none()) else {
             return Ok(false);
         };
@@ -430,7 +438,7 @@ fn hash_of(raw: &[u8]) -> String {
 }
 
 /// A new `Message-ID`, at the sender's domain.
-fn new_header(from: &str) -> String {
+pub(super) fn new_header(from: &str) -> String {
     let domain = from.rsplit_once('@').map(|(_, domain)| domain);
     let domain = domain.unwrap_or("posthouse.email").trim_end_matches('>');
     // Random: every recipient sees it, and it says nothing of when the draft was begun.
@@ -438,7 +446,7 @@ fn new_header(from: &str) -> String {
 }
 
 /// What the server will say of the raw message.
-fn message_of(raw: &[u8], hash: &str, message_id: Uuid, now: i64) -> Message {
+pub(super) fn message_of(raw: &[u8], hash: &str, message_id: Uuid, now: i64) -> Message {
     let parsed = posthouse_mime::parse(raw);
     let now = std::time::Duration::from_secs(u64::try_from(now).unwrap_or(0));
     let received_at = humantime::format_rfc3339_seconds(std::time::SystemTime::UNIX_EPOCH + now);
@@ -464,7 +472,7 @@ fn message_of(raw: &[u8], hash: &str, message_id: Uuid, now: i64) -> Message {
 }
 
 /// As [`Store::draft_raw`].
-fn draft_raw(conn: &Connection, hash: &str) -> Result<Option<Vec<u8>>> {
+pub(super) fn draft_raw(conn: &Connection, hash: &str) -> Result<Option<Vec<u8>>> {
     Ok(conn
         .prepare_cached("SELECT raw FROM draft_raws WHERE hash = ?1")?
         .query_row([hash], |row| row.get(0))
@@ -481,7 +489,7 @@ impl Store {
 
     /// The draft as it was last written here, or `None` if it wasn't, or if another Device has
     /// changed it since. Fails with [`Error::DraftGone`] if it can't be written on, as
-    /// [`Writes::open_draft`] does.
+    /// [`Writes::open_draft`] does, and with [`Error::DraftSending`] if it waits to be sent.
     pub(crate) fn kept_draft(
         &self,
         mailbox_id: Uuid,
@@ -489,6 +497,9 @@ impl Store {
     ) -> Result<Option<OpenDraft>> {
         self.readers.read(|conn| {
             let conn = conn.unchecked_transaction()?;
+            if !Sending::waiting(&conn, mailbox_id, message_id)?.is_empty() {
+                return Err(Error::DraftSending);
+            }
             let Some(written) = Written::by_message(&conn, mailbox_id, message_id)? else {
                 return Ok(None);
             };
@@ -573,7 +584,8 @@ impl Writes<'_> {
     /// Keeps what has been typed into the draft the app calls `id`, a new one if there is none.
     /// One with nothing in it isn't begun. Returns whether that changed it.
     ///
-    /// It asks nothing of the Mailbox, which may have gone while the person was typing.
+    /// It asks nothing of the Mailbox, which may have gone while the person was typing. If the draft
+    /// has been sent from here, what is typed is a new one from then on.
     pub fn write_draft(
         &self,
         mailbox_id: Uuid,
@@ -584,7 +596,9 @@ impl Writes<'_> {
         match Written::by_id(self.tx, mailbox_id, id)? {
             Some(written) if written.content() == *content => return Ok(false),
             None if content.is_empty() => return Ok(false),
-            Some(_) => {}
+            Some(written) => {
+                self.part_from_sent(&written)?;
+            }
             None => {
                 let from: Option<String> = self
                     .tx
@@ -662,15 +676,19 @@ impl Writes<'_> {
         Ok((is_saved, moved))
     }
 
-    /// Forgets what was typed into the draft here. What the server has of it stays.
+    /// Forgets what was typed into the draft here, unless it is being sent. What the server has of
+    /// it stays.
     pub fn discard_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<()> {
         self.tx
-            .prepare_cached("DELETE FROM drafts WHERE id = ?1 AND mailbox_id = ?2")?
+            .prepare_cached(
+                "DELETE FROM drafts WHERE id = ?1 AND mailbox_id = ?2
+                   AND id NOT IN (SELECT draft FROM outbox_drafts WHERE draft IS NOT NULL)",
+            )?
             .execute([id, mailbox_id])?;
         self.forget_raws()
     }
 
-    fn begin_draft(
+    pub(super) fn begin_draft(
         &self,
         id: Uuid,
         mailbox_id: Uuid,
@@ -710,6 +728,9 @@ impl Writes<'_> {
         message_id: Uuid,
         raw: &[u8],
     ) -> Result<Option<OpenDraft>> {
+        if !Sending::waiting(self.tx, mailbox_id, message_id)?.is_empty() {
+            return Err(Error::DraftSending);
+        }
         if !is_open_draft(self.tx, mailbox_id, message_id)? {
             return Err(Error::DraftGone);
         }
@@ -750,6 +771,16 @@ impl Writes<'_> {
     /// was anything to save. Fails with [`Error::DraftTooLarge`], and changes nothing, if the
     /// server wouldn't take it. `now` is in seconds since 1970.
     pub fn save_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<bool> {
+        if let Some(written) = Written::by_id(self.tx, mailbox_id, id)?
+            && written.raw.is_none()
+        {
+            self.part_from_sent(&written)?;
+        }
+        self.save_text(mailbox_id, id, now)
+    }
+
+    /// [`Writes::save_draft`], in the Message that the draft is, though that is being sent.
+    pub(super) fn save_text(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<bool> {
         let Some(written) =
             Written::by_id(self.tx, mailbox_id, id)?.filter(|written| written.raw.is_none())
         else {
@@ -797,6 +828,7 @@ impl Writes<'_> {
             .prepare_cached(
                 "SELECT position, message FROM outbox_drafts
                  WHERE mailbox_id = ?1 AND message_id = ?2 AND raw = ?3 AND tried = 0
+                   AND draft IS NULL
                  ORDER BY position DESC LIMIT 1",
             )?
             .query_row(
@@ -811,7 +843,7 @@ impl Writes<'_> {
     }
 
     /// Makes the save at `position` one of what `message` says instead. What was done to the draft
-    /// since is for that.
+    /// since is for that, and so is a `send` of it.
     fn replace_save(&self, position: Position, message: &Message) -> Result<()> {
         let (mailbox_id, before): (Uuid, String) = self
             .tx
@@ -831,8 +863,29 @@ impl Writes<'_> {
             )?
             .execute(params![position, message.raw])?;
         self.tx
-            .prepare_cached("UPDATE outbox_drafts SET raw = ?2, message = ?3 WHERE position = ?1")?
+            .prepare_cached(
+                "UPDATE outbox SET action = json_set(action, '$.raw', ?5)
+                 WHERE position IN (SELECT position FROM outbox_drafts
+                                    WHERE mailbox_id = ?1 AND message_id = ?2 AND raw = ?3
+                                      AND position > ?4 AND draft IS NOT NULL)",
+            )?
             .execute(params![
+                mailbox_id,
+                message.id,
+                before,
+                position,
+                message.raw
+            ])?;
+        self.tx
+            .prepare_cached(
+                "UPDATE outbox_drafts SET raw = ?5, message = ?6
+                 WHERE position = ?4 OR (mailbox_id = ?1 AND message_id = ?2 AND raw = ?3
+                                         AND position > ?4 AND draft IS NOT NULL)",
+            )?
+            .execute(params![
+                mailbox_id,
+                message.id,
+                before,
                 position,
                 message.raw,
                 serde_json::to_string(message)?
@@ -951,7 +1004,8 @@ impl Writes<'_> {
 
     /// Gives the Action at `position` a new ID, as if it had just been taken: the server either has
     /// answered under the old one, or may have forgotten it. Only for a save, which is safe to
-    /// apply twice: the server knows the draft has it by its hash.
+    /// apply twice, since the server knows the draft has it by its hash, and for a `send` that the
+    /// server has said it did nothing with.
     pub(super) fn queue_save_again(&self, position: Position, now: Option<i64>) -> Result<()> {
         let action: String = self
             .tx
@@ -980,7 +1034,8 @@ impl Writes<'_> {
             .tx
             .prepare_cached(
                 "SELECT o.position FROM outbox_drafts d JOIN outbox o ON o.position = d.position
-                 WHERE o.mailbox_id = ?1 AND o.queued_at < ?2 AND o.result_version IS NULL",
+                 WHERE o.mailbox_id = ?1 AND o.queued_at < ?2 AND o.result_version IS NULL
+                   AND d.draft IS NULL",
             )?
             .query_map(params![mailbox_id, then], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<Position>>>()?;
@@ -1025,12 +1080,13 @@ impl Writes<'_> {
 
     /// The server kept the save with this Action ID as a draft of its own. All that is for the text
     /// of that save, or of one written from it, is for that draft now: the later saves, the changes
-    /// of Labels meant for it, and the draft being written. Another window's stay with the old one.
+    /// of Labels meant for it, a `send`, and the draft being written. Another window's stay with the
+    /// old one. Returns whether there is a `send` given up, to tell the person of.
     ///
     /// A change of Flags names no text. It is for what the draft showed when it was chosen, which
     /// is what was saved last by then. `drafts_saved_as` keeps when that was one of these, for an
     /// undo.
-    pub(super) fn draft_saved_as(&self, action_id: Uuid, saved: SavedAs) -> Result<()> {
+    pub(super) fn draft_saved_as(&self, action_id: Uuid, saved: SavedAs) -> Result<bool> {
         let new = saved.saved_as;
         let found: Option<(Position, Uuid, Uuid)> = self
             .tx
@@ -1043,7 +1099,7 @@ impl Writes<'_> {
             })
             .optional()?;
         let Some((first, mailbox_id, old)) = found.filter(|(.., old)| *old != new) else {
-            return Ok(());
+            return Ok(false);
         };
         self.touch_draft(mailbox_id, old)?;
         let named = self
@@ -1062,6 +1118,7 @@ impl Writes<'_> {
         let mut raws: Vec<String> = Vec::new();
         // From where to where in the outbox the last save of `old` was one of those.
         let mut runs = vec![(first, Position::END)];
+        let mut sends = Vec::new();
         for (position, chosen, action) in named {
             let mut action: Action = serde_json::from_str(&action)?;
             let is_for_new = match &action.change {
@@ -1076,6 +1133,13 @@ impl Writes<'_> {
                     }
                     if is_own {
                         raws.push(raw.clone());
+                    }
+                    is_own
+                }
+                Change::Send { raw, .. } => {
+                    let is_own = raws.contains(raw);
+                    if is_own {
+                        sends.push(position);
                     }
                     is_own
                 }
@@ -1125,8 +1189,8 @@ impl Writes<'_> {
                     }
                 }
                 Change::ChangeFlags { message_ids, .. } => rename(message_ids),
-                Change::Send { .. }
-                | Change::CreateLabel { .. }
+                Change::Send { message_id, .. } => *message_id = new,
+                Change::CreateLabel { .. }
                 | Change::RenameLabel { .. }
                 | Change::DeleteLabel { .. } => {}
             }
@@ -1143,18 +1207,7 @@ impl Writes<'_> {
             }
         }
         self.move_texts(mailbox_id, old, new, &raws)?;
-        // The answer takes a position of its own, so what is chosen next is after it.
-        let answer = self.take_position()?;
-        let mut note = self.tx.prepare_cached(
-            "INSERT INTO drafts_saved_as (mailbox_id, old, new, first_position, last_position)
-             VALUES (?1, ?2, ?3, ?4, min(?5, ?6))",
-        )?;
-        for (from, to) in runs {
-            note.execute(params![mailbox_id, old, new, from, to, answer.before()])?;
-        }
-        let last = self.tx.last_insert_rowid();
-        let oldest = [last - SAVED_AS_KEPT];
-        self.forget_undos("drafts_saved_as", "last_position", "id <= ?1", oldest)?;
+        self.note_saved_as(mailbox_id, old, new, runs)?;
         let all = Written::all_of_message(self.tx, mailbox_id, old)?;
         for written in all {
             if !written
@@ -1175,7 +1228,31 @@ impl Writes<'_> {
                 self.rebuild_untried_save(&written)?;
             }
         }
-        self.touch_draft(mailbox_id, new)
+        let is_dropped = self.follow_saved_as(mailbox_id, new, &sends, saved.saved_because)?;
+        self.touch_draft(mailbox_id, new)?;
+        Ok(is_dropped)
+    }
+
+    /// Notes that what was done to `old` in these runs of the outbox is for `new` now, for an undo.
+    pub(super) fn note_saved_as(
+        &self,
+        mailbox_id: Uuid,
+        old: Uuid,
+        new: Uuid,
+        runs: Vec<(Position, Position)>,
+    ) -> Result<()> {
+        // The answer takes a position of its own, so what is chosen next is after it.
+        let answer = self.take_position()?;
+        let mut note = self.tx.prepare_cached(
+            "INSERT INTO drafts_saved_as (mailbox_id, old, new, first_position, last_position)
+             VALUES (?1, ?2, ?3, ?4, min(?5, ?6))",
+        )?;
+        for (from, to) in runs {
+            note.execute(params![mailbox_id, old, new, from, to, answer.before()])?;
+        }
+        let last = self.tx.last_insert_rowid();
+        let oldest = [last - SAVED_AS_KEPT];
+        self.forget_undos("drafts_saved_as", "last_position", "id <= ?1", oldest)
     }
 
     /// Forgets the rows of `drafts_saved_as` or `drafts_meant` that `which` picks, and notes how
@@ -1273,10 +1350,13 @@ impl Writes<'_> {
         let Some(Some(before)) = written.held_in(self.tx, hash)? else {
             return Ok(());
         };
+        // With a `send` that may have been tried before the restore, the server makes the sent
+        // Message from the raw message. One that wasn't goes once the draft is saved again.
         let is_saved_again = self
             .tx
             .prepare_cached(
-                "SELECT 1 FROM outbox_drafts WHERE mailbox_id = ?1 AND message_id = ?2 AND raw = ?3",
+                "SELECT 1 FROM outbox_drafts WHERE mailbox_id = ?1 AND message_id = ?2 AND raw = ?3
+                   AND (draft IS NULL OR first_tried_in IS NOT NULL)",
             )?
             .exists(params![mailbox_id, message_id, hash])?;
         // `history` is noted only of one that could be written on.
@@ -1292,7 +1372,8 @@ impl Writes<'_> {
         let message = message_of(&bytes, hash, message_id, now);
         // With a base, the server never puts this in the draft of that ID.
         let base = raw.map(|_| hash.to_owned());
-        self.queue_save_change(mailbox_id, base, &message, now)
+        self.queue_save_change(mailbox_id, base, &message, now)?;
+        self.send_once_saved_again(mailbox_id, message_id, hash)
     }
 
     /// Notes which History the server had each draft in, as the Mailbox goes with its Messages.

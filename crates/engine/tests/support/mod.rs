@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+pub mod mac;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -115,18 +117,23 @@ pub struct FakeMailbox {
     pub left: BTreeMap<Uuid, Uuid>,
     /// The hashes of the raw messages uploaded.
     pub uploads: BTreeSet<String>,
-    /// The Messages that have been sent.
-    pub sent: BTreeSet<Uuid>,
+    /// The Messages that have been sent, each with its raw message.
+    pub sent: BTreeMap<Uuid, String>,
     /// What Actions have done to its Messages, which a restore doesn't undo here, or a test could
     /// never see what was done just before one.
     pub done: Done,
 }
 
-/// The raw messages, by hash, of the Messages that Actions have moved to Trash or deleted for good.
+/// The raw messages, by hash, of the Messages that Actions have moved to Trash, deleted for good or
+/// sent.
 #[derive(Clone, Default)]
 pub struct Done {
     pub binned: BTreeSet<String>,
     pub destroyed: BTreeSet<String>,
+    /// The raw message of each Delivery made, in order: those that go out, and those that a person
+    /// must look into, since they may have gone before a restore.
+    pub delivered: Vec<String>,
+    pub uncertain: Vec<String>,
 }
 
 impl FakeMailbox {
@@ -403,7 +410,7 @@ impl FakeServer {
             acted: Vec::new(),
             left: BTreeMap::new(),
             uploads: BTreeSet::new(),
-            sent: BTreeSet::new(),
+            sent: BTreeMap::new(),
             done: Done::default(),
         };
         for (name, role) in [
@@ -957,6 +964,12 @@ pub fn nth_to(n: usize, suffix: &'static str) -> impl Fn(&Request) -> bool + Sen
     }
 }
 
+/// Whether the request has the server send a draft.
+pub fn sends(request: &Request) -> bool {
+    let body = request.body.as_deref().unwrap_or_default();
+    to("/actions")(request) && String::from_utf8_lossy(body).contains("first_tried_in")
+}
+
 /// Whether the request has the server save a draft.
 pub fn saves(request: &Request) -> bool {
     let body = request.body.as_deref().unwrap_or_default();
@@ -1350,7 +1363,7 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
             let results = actions
                 .iter()
                 .take(state.fail_after.take().unwrap_or(actions.len()))
-                .map(|action| act(mailbox, &state.raws, action, reject.take(), now))
+                .map(|action| act(mailbox, &state.raws, history, action, reject.take(), now))
                 .collect();
             json(&ActionResults { results })
         }
@@ -1453,6 +1466,7 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
 fn act(
     mailbox: &mut FakeMailbox,
     raws: &BTreeMap<String, Vec<u8>>,
+    history: Uuid,
     action: &Action,
     reject: Option<&str>,
     now: SystemTime,
@@ -1466,7 +1480,9 @@ fn act(
         };
     }
     if let Some(name) = reject {
-        if let (Change::SaveDraft { raw, .. }, "raw-not-uploaded") = (&action.change, name) {
+        if let (Change::SaveDraft { raw, .. } | Change::Send { raw, .. }, "raw-not-uploaded") =
+            (&action.change, name)
+        {
             mailbox.uploads.remove(raw);
         }
         let result = ActionResult {
@@ -1484,6 +1500,16 @@ fn act(
             base_raw,
             raw,
         } => save_draft(mailbox, raws, *message_id, base_raw.as_ref(), raw, now),
+        Change::Send {
+            message_id,
+            raw,
+            answers,
+            first_tried_in,
+        } => {
+            assert_eq!(*answers, None, "no reply is written here yet");
+            let may_have_gone = *first_tried_in != history;
+            send_draft(mailbox, raws, *message_id, raw, may_have_gone, now)
+        }
         other => change(mailbox, other).map(|()| None),
     };
     let outcome = match changed {
@@ -1526,7 +1552,7 @@ fn save_draft(
         return Ok(None);
     }
     let because = match there {
-        _ if mailbox.sent.contains(&id) => Some(SavedBecause::Sent),
+        _ if mailbox.sent.contains_key(&id) => Some(SavedBecause::Sent),
         Some(there) if !there.labels.contains(&drafts) => Some(SavedBecause::Deleted),
         Some(there) => (Some(&there.raw) != base).then_some(SavedBecause::Changed),
         None => (base.is_some() || mailbox.deleted.iter().any(|d| d.id == id))
@@ -1568,6 +1594,113 @@ fn save_draft(
         flags: old.map_or(vec![Flag::Read], |old| old.flags),
     });
     Ok(saved)
+}
+
+/// Sends a draft by the spec's rules.
+fn send_draft(
+    mailbox: &mut FakeMailbox,
+    raws: &BTreeMap<String, Vec<u8>>,
+    id: Uuid,
+    raw: &String,
+    may_have_gone: bool,
+    now: SystemTime,
+) -> Result<Option<SavedAs>, (u16, &'static str, Option<Uuid>)> {
+    let refused = |name| Err((422, name, None));
+    let is_sent = mailbox.sent.contains_key(&id);
+    if is_sent || (may_have_gone && mailbox.sent.values().any(|sent| sent == raw)) {
+        return refused("already-sent");
+    }
+    let with_role = |role| {
+        let mut labels = mailbox.labels.iter();
+        labels.find(|l| l.role == Some(role)).unwrap().id
+    };
+    let (drafts, sent) = (with_role(LabelRole::Drafts), with_role(LabelRole::Sent));
+    let trash = with_role(LabelRole::Trash);
+    let is_draft = |m: &&Message| m.raw == *raw && m.labels.contains(&drafts);
+    let there = mailbox.messages.iter().find(|m| m.id == id);
+    let draft = there.filter(is_draft);
+    let draft = draft.or(mailbox
+        .messages
+        .iter()
+        .find(is_draft)
+        .filter(|_| may_have_gone));
+    if !may_have_gone {
+        match draft {
+            None => return refused("draft-changed"),
+            Some(draft) if draft.labels.contains(&trash) => return refused("draft-in-trash"),
+            Some(_) => {}
+        }
+    }
+    if !mailbox.uploads.contains(raw) {
+        return refused("raw-not-uploaded");
+    }
+    let parsed = posthouse_mime::parse(&raws[raw]);
+    let people = || parsed.to.iter().chain(&parsed.cc).chain(&parsed.bcc);
+    let own = mailbox.summary.primary_address.as_deref();
+    let is_own =
+        |from: &Person| Some(from.address.as_str()) == own || from.address == "joel@example.com";
+    if !matches!(parsed.from.as_slice(), [from] if is_own(from)) {
+        return refused("from-not-allowed");
+    } else if !parsed.without_address.is_empty() || people().any(|p| !p.address.contains('.')) {
+        return refused("bad-recipients");
+    } else if people().next().is_none() {
+        return refused("no-recipients");
+    }
+    let is_gone = there.is_some() || mailbox.deleted.iter().any(|d| d.id == id);
+    let because = there.map_or(SavedBecause::Deleted, |there| {
+        let is_draft = there.labels.contains(&drafts);
+        if is_draft {
+            SavedBecause::Changed
+        } else {
+            SavedBecause::Deleted
+        }
+    });
+    let sent_id = match draft {
+        Some(draft) => draft.id,
+        None if is_gone => Uuid::now_v7(),
+        None => id,
+    };
+    let is_there = draft.is_some();
+    let version = mailbox.bump();
+    if !is_there {
+        mailbox.messages.push(Message {
+            id: sent_id,
+            thread_id: sent_id,
+            version,
+            raw: raw.clone(),
+            size: raws[raw].len() as i64,
+            received_at: humantime::format_rfc3339_seconds(now).to_string(),
+            date: parsed.date.clone(),
+            from: parsed.from.clone(),
+            to: parsed.to.clone(),
+            cc: parsed.cc.clone(),
+            reply_to: Vec::new(),
+            subject: parsed.subject.clone(),
+            message_id: parsed.message_id.clone(),
+            snippet: parsed.snippet.clone(),
+            attachments: Vec::new(),
+            labels: vec![],
+            flags: vec![],
+        });
+    }
+    let mut messages = mailbox.messages.iter_mut();
+    let message = messages.find(|m| m.id == sent_id).unwrap();
+    message.version = version;
+    message.labels.retain(|label| *label != drafts);
+    message.labels.push(sent);
+    if !message.flags.contains(&Flag::Read) {
+        message.flags.push(Flag::Read);
+    }
+    mailbox.sent.insert(sent_id, raw.clone());
+    let list = match may_have_gone {
+        true => &mut mailbox.done.uncertain,
+        false => &mut mailbox.done.delivered,
+    };
+    list.push(raw.clone());
+    Ok((sent_id != id).then_some(SavedAs {
+        saved_as: sent_id,
+        saved_because: because,
+    }))
 }
 
 /// Makes the change, or says with which status and problem it is refused, and the Label that has
@@ -1643,7 +1776,7 @@ fn change(
                     continue;
                 }
                 let is_for = |meant: &String| {
-                    !mailbox.sent.contains(&message.id)
+                    !mailbox.sent.contains_key(&message.id)
                         && is_meant_for(meant, &message.raw, &message.labels, drafts_label, sent)
                 };
                 if !drafts.get(&message.id).is_none_or(is_for) {
@@ -1681,7 +1814,7 @@ fn change(
             let is_deleted = |message: &mut Message| {
                 let meant = drafts.get(&message.id).map(String::as_str);
                 message_ids.contains(&message.id)
-                    && !(meant.is_some() && sent.contains(&message.id))
+                    && !(meant.is_some() && sent.contains_key(&message.id))
                     && is_to_be_deleted(meant, &message.raw, &message.labels, roles)
             };
             for message in mailbox.messages.extract_if(.., is_deleted) {
@@ -1705,7 +1838,7 @@ fn change(
             }
         }
         Change::SaveDraft { .. } => unreachable!("save_draft makes it"),
-        Change::Send { .. } => unreachable!("the engine doesn't send one yet"),
+        Change::Send { .. } => unreachable!("send_draft makes it"),
         Change::DeleteLabel { label_id } => {
             if known.contains(label_id) {
                 mailbox.remove_label(*label_id);
