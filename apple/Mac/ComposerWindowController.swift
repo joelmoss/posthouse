@@ -94,19 +94,22 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     /// Closes it once all that has been typed is kept, or the person agrees to lose what can't be.
     /// Returns whether it closed. `beforeClosing` runs after the answer, and only for whoever began
-    /// to close it.
+    /// to close it. If that is to delete the draft, text too large to save is lost too.
     @discardableResult
-    func finishAndClose(beforeClosing: @escaping @MainActor () -> Void = {}) async -> Bool {
+    func finishAndClose(
+        deleting: Bool = false, beforeClosing: @escaping @MainActor () -> Void = {}
+    ) async -> Bool {
         if let closing { return await closing.value }
         let task = Task {
             hold()
             await keeper.finishToLeave()
-            if await answer() {
+            // Read before the question, since what comes later wasn't agreed to.
+            let agreed = loss != .nothing
+            if await answer(deleting: deleting) {
                 // Signing out can have closed it meanwhile.
                 guard !hasClosed else { return true }
-                let agreed = loss != .nothing
                 beforeClosing()
-                await forgetIfUnreachable()
+                if agreed { await forgetIfUnreachable() }
                 // If the sign-in has just ended, text that was on its way may be lost after all.
                 let closes = await window?.closeFromRunLoop { agreed || self.loss == .nothing }
                 if closes != false { return true }
@@ -136,36 +139,46 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         return await answer()
     }
 
-    private func answer() async -> Bool {
-        guard loss != .nothing else { return true }
+    private func answer(deleting: Bool = false) async -> Bool {
+        guard loss != .nothing || deleting && keeper.status == .tooLarge else { return true }
         if let question { return await question.value }
         let task = Task {
             defer { question = nil }
             // Closing it ends the question, and leaves nothing to lose.
-            return await ask() || hasClosed
+            return await ask(deleting: deleting) || hasClosed
         }
         question = task
         return await task.value
     }
 
-    private func ask() async -> Bool {
+    private func ask(deleting: Bool) async -> Bool {
         // It can have closed since it was to be asked.
         guard let window, !hasClosed else { return true }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        if keeper.loss == .wayBack {
+        var action = "Close Without Saving"
+        switch keeper.loss {
+        case .nothing:
+            guard deleting else { return true }
+            alert.messageText = "Delete this draft without its latest text?"
+            alert.informativeText =
+                "The latest text is too large to save, so it will be lost. What was saved before "
+                + "goes to Trash. To keep your text, cancel, and make it shorter or copy it "
+                + "somewhere safe."
+            action = "Delete Draft"
+        case .wayBack:
             alert.messageText = "Close this draft for good?"
             alert.informativeText =
                 "It couldn’t be saved to Drafts, so you can’t open it again once it’s closed. To "
                 + "keep your text, cancel, and make it shorter or copy it somewhere safe."
-        } else {
+        case .text:
             alert.messageText = "Close this draft without saving it?"
             alert.informativeText =
                 "Posthouse couldn’t save all of it. To keep your text, cancel, and copy it "
                 + "somewhere safe."
         }
         alert.cancelByDefault(alert.addButton(withTitle: "Cancel"))
-        let button = alert.addButton(withTitle: "Close Without Saving")
+        let button = alert.addButton(withTitle: action)
         button.hasDestructiveAction = true
         button.tag = Self.agreed
         return await ask(alert, window).rawValue == Self.agreed

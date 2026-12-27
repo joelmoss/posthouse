@@ -200,24 +200,38 @@ final class Composers {
 
     // MARK: - Closing
 
-    /// Deletes a draft from its own window. All of it is kept first, so taking it out of Trash gives
-    /// it back whole. If some of it can't be, that is asked about first, and what Drafts has goes.
-    private func delete(_ controller: ComposerWindowController) {
+    /// Deletes a draft that has a window, which closes. All of it is kept first, so taking it out
+    /// of Trash gives it back whole. If some of it can't be, that is asked about first, and what
+    /// Drafts has goes. `then` runs once it is on its way to Trash.
+    func delete(_ controller: ComposerWindowController, then: @escaping () -> Void = {}) {
         let keeper = controller.keeper
+        var isDeleted = false
+        func trash(forgettingText: Bool) {
+            session.actions.trash(
+                draft: keeper.id, mailboxID: keeper.mailboxID, forgettingText: forgettingText,
+                undo: undoManager())
+            isDeleted = true
+            then()
+        }
         Task {
-            await controller.finishAndClose { [session, undoManager] in
-                session.actions.trash(
-                    draft: keeper.id, mailboxID: keeper.mailboxID, undo: undoManager())
+            let hasClosed = await controller.finishAndClose(deleting: true) {
+                trash(forgettingText: keeper.status == .tooLarge)
             }
+            // It was closing already, and nobody was asked about losing any of it.
+            if hasClosed, !isDeleted { trash(forgettingText: false) }
         }
     }
 
-    /// Closes the windows of drafts among these Messages, which are being deleted. What was typed
-    /// goes to Trash with them: a save never takes one out.
-    func close(_ messageIDs: [Uuid], in mailboxID: Uuid) {
+    /// The windows of the drafts among these Messages, by Message. Not one whose Message is what
+    /// another Device made of the draft, since that isn't what the window has, nor one in Trash.
+    func windows(for messageIDs: [Uuid], in mailboxID: Uuid) -> [Uuid: ComposerWindowController] {
+        var found: [Uuid: ComposerWindowController] = [:]
         for id in messageIDs {
-            guard let window = window(for: id, in: mailboxID) else { continue }
-            Task { await window.finishAndClose() }
+            guard let window = window(for: id, in: mailboxID), !window.keeper.isReplaced,
+                !window.keeper.isInTrash
+            else { continue }
+            found[id] = window
         }
+        return found
     }
 }

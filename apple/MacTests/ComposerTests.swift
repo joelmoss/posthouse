@@ -941,7 +941,8 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
     #expect(
         desk.engine.threadMessages[draft.threadId]?[0].labels.contains(desk.trash.id) == true)
     // What was typed goes with it.
-    #expect(desk.engine.draftCalls.last == "save")
+    #expect(desk.engine.draftCalls.suffix(2) == ["save", "trash"])
+    #expect(desk.text(of: desk.shown[0])?.contains("More. ") == true)
 }
 
 @MainActor
@@ -964,6 +965,140 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
     #expect(desk.text(of: composer)?.contains("More. ") == true)
     #expect(
         desk.engine.threadMessages[draft.threadId]?[0].labels.contains(desk.trash.id) == true)
+}
+
+/// Another Mac has saved the draft, which this one hasn't heard. What is deleted is what this Mac's
+/// window has, which the server keeps as another Message.
+@MainActor
+@Test func deletingAnOpenDraftFromTheListLeavesWhatAnotherMacWrote() async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    let engine = desk.engine
+    desk.composers.open(draft: draft.id, in: engine.mailbox.id)
+    try await until { desk.shown.count == 1 }
+    typeIn("More. ", into: desk.shown[0].composer.textView)
+    var ours = aMessage(labels: [desk.drafts.id])
+    ours.threadId = ours.id
+    let (id, copy) = (desk.shown[0].keeper.id, ours)
+    engine.onSave = {
+        engine.threadMessages[copy.threadId] = [copy]
+        engine.draftStates[id]?.messageId = copy.id
+    }
+
+    controller.trashThread(nil)
+    try await until { desk.composers.windows.isEmpty }
+    await desk.session.actions.finish()
+
+    #expect(engine.threadMessages[draft.threadId] == [draft])
+    #expect(engine.threadMessages[copy.id]?[0].labels == [desk.drafts.id, desk.trash.id])
+    #expect(desk.text(of: desk.shown[0])?.contains("More. ") == true)
+
+    let undo = try #require(controller.window?.undoManager)
+    undo.undo()
+    await desk.session.actions.finish()
+    #expect(engine.threadMessages[copy.id]?[0].labels == [desk.drafts.id])
+    #expect(engine.threadMessages[draft.threadId] == [draft])
+}
+
+/// The list shows what another Mac made of the draft, and that is what the person points at.
+@MainActor
+@Test func deletingWhatAnotherMacMadeOfADraftLeavesItsWindow() async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    let engine = desk.engine
+    desk.composers.open(draft: draft.id, in: engine.mailbox.id)
+    try await until { desk.shown.count == 1 }
+    let composer = desk.shown[0]
+    engine.draftStates[composer.keeper.id]?.place = .replaced
+    desk.events.yield(.viewsChanged([engine.inbox]))
+    try await until { composer.keeper.status == .replaced }
+
+    controller.trashThread(nil)
+    await desk.session.actions.finish()
+    desk.events.yield(.viewsChanged([engine.inbox]))
+    for _ in 0..<50 { await Task.yield() }
+
+    #expect(engine.threadMessages[draft.threadId]?[0].labels == [desk.drafts.id, desk.trash.id])
+    #expect(!engine.draftCalls.contains("trash"))
+    #expect(desk.composers.windows.count == 1)
+    #expect(composer.composer.isEditable, "what is in Trash isn't this one")
+    #expect(composer.composer.textView.string == "Hello")
+}
+
+@MainActor
+@Test func deletingAThreadTakesItsOtherMessagesAndItsOpenDraft() async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    let engine = desk.engine
+    let other = aMessage(threadID: draft.threadId, labels: [engine.inboxLabel.id])
+    engine.threadMessages[draft.threadId] = [other, draft]
+    desk.composers.open(draft: draft.id, in: engine.mailbox.id)
+    try await until { desk.shown.count == 1 }
+    typeIn("More. ", into: desk.shown[0].composer.textView)
+    var moves: [[Uuid]] = []
+    engine.onLabels = { moves.append($0.flatMap(\.messageIds)) }
+
+    controller.trashThread(nil)
+    try await until { desk.composers.windows.isEmpty }
+    await desk.session.actions.finish()
+
+    #expect(moves == [[other.id], [draft.id]])
+    #expect(engine.draftCalls.contains("trash"))
+    let thread = try #require(engine.threadMessages[draft.threadId])
+    #expect(thread.allSatisfy { $0.labels.contains(desk.trash.id) })
+}
+
+/// One begun here and emptied since, whose text Drafts still shows.
+@MainActor
+@Test func anEmptiedDraftDeletedFromTheListStaysAway() async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    let engine = desk.engine
+    let composer = try desk.begin()
+    typeIn("oops", into: composer.composer.textView)
+    await composer.keeper.finish()
+    engine.draftStates[composer.keeper.id]?.messageId = draft.id
+    composer.composer.textView.selectAll(nil)
+    composer.composer.textView.delete(nil)
+
+    controller.trashThread(nil)
+    try await until { desk.composers.windows.isEmpty }
+    await desk.session.actions.finish()
+
+    #expect(engine.threadMessages[draft.threadId]?[0].labels == [desk.drafts.id, desk.trash.id])
+    #expect(engine.draftStates[composer.keeper.id] == nil)
+    #expect(desk.asked.isEmpty)
+    #expect(Array(engine.draftCalls.suffix(2)) == ["trash", "discard"], "nothing saves it again")
+}
+
+/// Only the text that was saved before can go to Trash. The rest would be lost.
+@MainActor
+@Test(arguments: [true, false], [true, false])
+func deletingADraftWhoseLatestTextIsTooLargeAsks(fromList: Bool, agrees: Bool) async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    let engine = desk.engine
+    desk.composers.open(draft: draft.id, in: engine.mailbox.id)
+    try await until { desk.shown.count == 1 }
+    let composer = desk.shown[0]
+    engine.saveError = .DraftTooLarge
+    typeIn("More. ", into: composer.composer.textView)
+    desk.answer = .init(rawValue: agrees ? ComposerWindowController.agreed : 0)
+
+    if fromList { controller.trashThread(nil) } else { composer.trashThread(nil) }
+    try await until { desk.asked.count == 1 && desk.composers.windows.isEmpty == agrees }
+    await desk.session.actions.finish()
+
+    #expect(desk.asked == ["Delete this draft without its latest text?"])
+    let isDeleted = engine.threadMessages[draft.threadId]?[0].labels.contains(desk.trash.id)
+    #expect(isDeleted == agrees)
+    #expect((engine.draftStates[composer.keeper.id] == nil) == agrees)
+    if agrees {
+        #expect(Array(engine.draftCalls.suffix(2)) == ["trash", "discard"])
+    } else {
+        try await until { composer.composer.isEditable }
+        #expect(!engine.draftCalls.contains("trash") && !engine.draftCalls.contains("discard"))
+    }
 }
 
 /// The older text that Drafts has goes too, once the person has agreed to lose the newer.

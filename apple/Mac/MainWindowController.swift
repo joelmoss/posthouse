@@ -181,13 +181,32 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         return (message.id, mailbox)
     }
 
-    /// Closes the windows of any drafts that a delete is about to take.
-    private func closeDrafts(of target: Target, messageID: Uuid?, for move: MailMove) {
-        guard move == .delete else { return }
-        let thread = try? session.engine?.thread(
-            mailboxId: target.mailboxID, threadId: target.threadID)
+    /// The windows of any drafts that a delete is for, by Message. Each is deleted from its window,
+    /// since what was last typed there has yet to be kept.
+    private func openDrafts(
+        in target: Target, messageID: Uuid?, for move: MailMove
+    ) -> [Uuid: ComposerWindowController] {
+        guard move == .delete else { return [:] }
+        let (mailboxID, threadID) = (target.mailboxID, target.threadID)
+        let thread = try? session.engine?.thread(mailboxId: mailboxID, threadId: threadID)
         let messages = messageID.map { [$0] } ?? thread?.map(\.id) ?? []
-        composers.close(messages, in: target.mailboxID)
+        return composers.windows(for: messages, in: mailboxID).filter { id, _ in
+            session.actions.part(holding: id, of: threadID, in: mailboxID) == target.part
+        }
+    }
+
+    /// Deletes these, then calls `then`, unless the person would rather keep one of them.
+    private func delete(
+        _ drafts: [Uuid: ComposerWindowController], then: @escaping () -> Void
+    ) {
+        guard !drafts.isEmpty else { return then() }
+        var left = drafts.count
+        for draft in drafts.values {
+            composers.delete(draft) {
+                left -= 1
+                if left == 0 { then() }
+            }
+        }
     }
 
     // MARK: - Moving and marking mail
@@ -297,12 +316,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             beep()
             return
         }
+        let drafts = openDrafts(in: target, messageID: nil, for: move)
         session.actions.move(
             move, mailboxID: target.mailboxID, threadID: target.threadID, part: target.part,
-            undo: window?.undoManager)
-        closeDrafts(of: target, messageID: nil, for: move)
-        moveOn(from: target, after: move)
-        showMarks()
+            except: Set(drafts.keys), undo: window?.undoManager)
+        delete(drafts) { [weak self] in
+            self?.moveOn(from: target, after: move)
+            self?.showMarks()
+        }
     }
 
     /// Moves one of the Thread's Messages, and nothing else. When that leaves nothing of the part
@@ -319,12 +340,17 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         {
             target.part = part
         }
-        session.actions.move(
-            move, mailboxID: target.mailboxID, threadID: target.threadID, messageID: messageID,
-            undo: window?.undoManager)
-        closeDrafts(of: target, messageID: messageID, for: move)
-        if !canMove(move, target) { moveOn(from: target, after: move) }
-        showMarks()
+        let drafts = openDrafts(in: target, messageID: messageID, for: move)
+        if drafts.isEmpty {
+            session.actions.move(
+                move, mailboxID: target.mailboxID, threadID: target.threadID, messageID: messageID,
+                undo: window?.undoManager)
+        }
+        delete(drafts) { [weak self] in
+            guard let self else { return }
+            if !canMove(move, target) { moveOn(from: target, after: move) }
+            showMarks()
+        }
     }
 
     // MARK: - Labels

@@ -474,17 +474,18 @@ public final class MailActions {
 
     /// Moves the part of a Thread as it is when its turn comes, or one of its Messages alone. With
     /// no part, it moves every Message the move is for. Undoing it puts back the Labels that each
-    /// had.
+    /// had. Those of `others` are left alone, as they are moved in another way.
     public func move(
         _ move: MailMove, mailboxID: Uuid, threadID: Uuid, messageID: Uuid? = nil,
-        part: ThreadPart? = nil, undo: UndoManager?
+        part: ThreadPart? = nil, except others: Set<Uuid> = [], undo: UndoManager?
     ) {
         let at = position
         let thread = try? session?.engine?.thread(mailboxId: mailboxID, threadId: threadID)
-        let chosen = messageID.map { [$0] } ?? thread?.map(\.id) ?? []
+        let all = messageID.map { [$0] } ?? thread?.map(\.id) ?? []
+        let chosen = all.filter { !others.contains($0) }
         // One for the Thread is for what comes to it meanwhile too.
         let isNew = { (message: Message) in
-            messageID == nil && message.threadId == threadID && !chosen.contains(message.id)
+            messageID == nil && message.threadId == threadID && !all.contains(message.id)
         }
         let changes = { (messages: [Message], now: [Uuid], labels: SystemLabels) in
             move.changes(
@@ -516,11 +517,16 @@ public final class MailActions {
         }
     }
 
-    /// Moves a draft being written to Trash, with what was last typed into it. Its Message can become
-    /// another while this waits for the changes before it, so the engine is told which draft, not
-    /// which Message. One that shows nowhere has nothing to move, nor does one that another Device
-    /// has replaced by then.
-    public func trash(draft id: Uuid, mailboxID: Uuid, undo: UndoManager?) {
+    /// Moves a draft being written to Trash, with what was last typed into it. Its Message can
+    /// become another while this waits for the changes before it, so the engine is told which
+    /// draft, not which Message. One that shows nowhere has nothing to move, nor does one that
+    /// another Device has replaced by then.
+    ///
+    /// With `forgettingText`, what is kept here of it goes too, as when the last of it is too large
+    /// to save and the person has agreed to lose that.
+    public func trash(
+        draft id: Uuid, mailboxID: Uuid, forgettingText: Bool = false, undo: UndoManager?
+    ) {
         guard let engine = session?.engine,
             let kept = try? engine.draftState(mailboxId: mailboxID, id: id), kept.isListed
         else { return }
@@ -532,6 +538,7 @@ public final class MailActions {
         }
         enqueue(byPerson: true, pending: pending) { actions, engine in
             let done = try await engine.trashDraft(mailboxId: mailboxID, id: id)
+            if forgettingText { try await engine.discardDraft(mailboxId: mailboxID, id: id) }
             let change = Change(
                 mailboxID: mailboxID, what: .labels(done.changes, .delete, undone: false),
                 at: done.at)
