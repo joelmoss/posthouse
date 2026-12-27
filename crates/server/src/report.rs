@@ -157,6 +157,17 @@ pub fn scrub(mut event: Event<'static>) -> Event<'static> {
         .retain(|name, _| CONTEXTS.contains(&name.as_str()));
     if let Some(Context::Other(fields)) = event.contexts.get_mut(FIELDS_CONTEXT) {
         fields.retain(|name, _| FIELDS.contains(&name.as_str()));
+        // Each such Delivery is an issue of its own, though all are logged at one place: Joel hears
+        // only of a new issue, and settles each by itself.
+        if let Some(Value::String(delivery_id)) = fields.get("delivery_id")
+            && fields.contains_key("first_tried_in")
+        {
+            event.fingerprint = vec![
+                "first tried before a restore".into(),
+                redact(delivery_id).into(),
+            ]
+            .into();
+        }
         for value in fields.values_mut() {
             if let Value::String(text) = value {
                 *text = redact(text);

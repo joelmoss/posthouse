@@ -383,9 +383,13 @@ so does `list-uncertain`, with when each restore since then was:
   FIRST TRIED BEFORE A RESTORE, so it may have gone under another ID. Not finding this one in Postfix's log proves nothing. Restores since, in UTC: 2026-12-20 09:30:00, 2026-12-21 14:02:11
 ```
 
-**The alert comes again each day** until it is settled, from the hourly clean-up. No job comes back
-to it, and the app shows its sender that it was sent. The clean-up also gives the first alert, if
-the server stopped before it could.
+**Each such Delivery is a Sentry issue of its own,** so Joel gets an email for each, though another
+is still open. The hourly clean-up logs the alert again each day until it is settled. Those repeats
+join the same issue and send no new email, unless an alert rule in Sentry does. So the issue stays
+open, and is the reminder: nothing else comes back to the Delivery, and the app shows its sender
+that it was sent. If Joel resolves the issue without settling the Delivery, the next repeat opens it
+again, and that does send an email. The clean-up also gives the first alert, if the server stopped
+before it could.
 
 To settle one, look for a handover that the database knows nothing of:
 

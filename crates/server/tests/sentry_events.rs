@@ -57,6 +57,41 @@ fn an_error_arrives_redacted_with_only_allow_listed_fields() {
     }
 }
 
+/// Joel is emailed about a new issue, and not about each event in one. So each Delivery that a
+/// Device first tried before a restore is an issue of its own, which its daily repeats join.
+#[test]
+fn each_delivery_first_tried_before_a_restore_is_an_issue_of_its_own() {
+    let deliveries = [Uuid::now_v7(), Uuid::now_v7()];
+    let first_tried_in = Uuid::now_v7();
+    let events = reported(|| {
+        for delivery_id in [deliveries[0], deliveries[1], deliveries[0]] {
+            tracing::error!(
+                target: "posthouse_server::deliver",
+                %delivery_id, %first_tried_in, "a Delivery is uncertain"
+            );
+        }
+        let delivery_id = deliveries[0];
+        tracing::error!(target: "posthouse_server::deliver", %delivery_id, "a Delivery is uncertain");
+    });
+
+    let fingerprints: Vec<serde_json::Value> = events
+        .iter()
+        .map(|event| {
+            let event: serde_json::Value = serde_json::from_str(event).unwrap();
+            event["fingerprint"].clone()
+        })
+        .collect();
+    let [first, second, repeated, other] = fingerprints.as_slice() else {
+        panic!("expected four events, got {events:?}");
+    };
+    for (fingerprint, delivery) in [(first, deliveries[0]), (second, deliveries[1])] {
+        assert_eq!(fingerprint[1], delivery.to_string());
+    }
+    assert_ne!(first, second);
+    assert_eq!(first, repeated);
+    assert!(other.is_null(), "grouped by where it was logged: {other}");
+}
+
 #[test]
 fn warnings_are_reported_but_not_info() {
     let events = reported(|| {
