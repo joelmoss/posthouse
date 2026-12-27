@@ -3456,3 +3456,51 @@ async fn what_was_chosen_before_the_save_stays_with_the_first_message() {
         assert!(!mac.is_starred(mac.saying("mine")));
     }
 }
+
+/// Two Mailboxes save at once. One is told to come back later, and the other's answer comes after.
+#[tokio::test(start_paused = true)]
+async fn nothing_shortens_the_wait_the_server_asked_for() {
+    // The other's save is taken, or it is asked to wait too, but for less.
+    for other in [None, Some((429, Some(5)))] {
+        let (server, first) = server();
+        let second = server.add_mailbox();
+        server.add_drafts(second);
+        let mac = Mac::on(&server, first).await;
+        let held = format!("/v1/mailboxes/{first}/raw/");
+        let is_held = move |r: &Request| r.method == Method::Head && r.path.starts_with(&held);
+        server.fail_always(is_held.clone(), Duration::ZERO, Some((429, Some(300))));
+        let slow = format!("/v1/mailboxes/{second}/raw/");
+        let is_slow = move |r: &Request| r.method == Method::Head && r.path.starts_with(&slow);
+        if other.is_some() {
+            server.fail_always(is_slow.clone(), Duration::ZERO, other);
+        }
+        let (arrived, release) = server.gate(is_slow);
+        let draft = Uuid::now_v7();
+        let written = mac.engine.write_draft(second, draft, typed("slow"));
+        written.await.unwrap();
+        mac.engine.save_draft(second, draft).await.unwrap();
+        arrived.await.unwrap();
+        mac.write_and_save_offline("held").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let asked = || {
+            server
+                .requests()
+                .iter()
+                .filter(|s| s.path.contains("/raw/"))
+                .count()
+        };
+        let before = asked();
+        release.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = asked();
+        mac.write_and_save_offline("held too").await;
+        tokio::time::sleep(Duration::from_secs(200)).await;
+
+        assert_eq!(asked(), after, "nothing is asked while it waits");
+        assert!(after <= before + 1, "but for the end of the one under way");
+        server.recover();
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        assert_eq!(mac.on_server(), ["held", "held too"]);
+        assert_eq!(server.drafts(second).len(), 1);
+    }
+}

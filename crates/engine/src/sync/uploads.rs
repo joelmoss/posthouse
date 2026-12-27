@@ -1,5 +1,6 @@
-//! Saving drafts on the server: uploading each one's raw message, then sending its Action. This goes
-//! on beside the passes that send every other Action and fetch mail, so neither waits for the other.
+//! Saving drafts on the server: uploading each one's raw message, then sending its Action. This
+//! goes on beside the passes that send every other Action and fetch mail, so neither waits for the
+//! other.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
@@ -208,10 +209,15 @@ impl Uploads {
     }
 
     /// Everything waits after this failure, and the Mailbox goes on from here then.
+    /// A longer wait that is still on stays as it is.
     fn hold(&self, cx: &Context, mailbox_id: Uuid, failure: &Failure) {
         tracing::warn!(%mailbox_id, ?failure, "couldn't save a draft; all of them wait");
         let mut state = self.state();
-        state.hold = Some(Failed::new(cx, failure, state.hold.as_ref()));
+        let hold = Failed::new(cx, failure, state.hold.as_ref());
+        let is_longer = |held: &Failed| held.waits() && held.retry > hold.retry;
+        if !state.hold.as_ref().is_some_and(is_longer) {
+            state.hold = Some(hold);
+        }
         if let Some(saving) = state.mailboxes.get_mut(&mailbox_id) {
             saving.is_wanted = true;
         }
@@ -263,8 +269,8 @@ impl Uploads {
             }
             let history = match mailbox::sendable_in(cx, mailbox_id).await {
                 Ok(Some(history)) => history,
-                // The store's copy isn't of the server's History yet. The pass that brings it starts
-                // this again.
+                // The store's copy isn't of the server's History yet. The pass that brings it
+                // starts this again.
                 Ok(None) => {
                     self.forget_ended_waits(mailbox_id, &HashSet::new());
                     break;
@@ -292,7 +298,10 @@ impl Uploads {
             match self.save(cx, mailbox_id, history, next).await {
                 Ok(true) => {
                     let mut state = self.state();
-                    state.hold = None;
+                    // It may have been under way when the server told another to wait.
+                    if !state.is_held() {
+                        state.hold = None;
+                    }
                     if let Some(saving) = state.mailboxes.get_mut(&mailbox_id) {
                         saving.failed.remove(&draft);
                     }
@@ -345,8 +354,8 @@ impl Uploads {
         tell(Ended::Failed);
     }
 
-    /// Uploads the draft's raw message, and has the server save it. Returns whether it answered that:
-    /// it may say that it hasn't got the raw message after all.
+    /// Uploads the draft's raw message, and has the server save it. Returns whether it answered
+    /// that: it may say that it hasn't got the raw message after all.
     async fn save(
         &self,
         cx: &Context,
