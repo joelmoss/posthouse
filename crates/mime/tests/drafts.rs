@@ -312,6 +312,9 @@ fn an_address_in_a_name_is_never_dropped() {
         "(ann@example.org) Bob <bob@example.org>",
         "j\u{f6}rg@example.org Bob <bob@example.org>",
         "\"a b\"@example.org Bob <bob@example.org>",
+        // Other signs that a person may type for an `@`.
+        "ann\u{ff20}example.org Bob <bob@example.org>",
+        "ann\u{fe6b}example.org Bob <bob@example.org>",
         "ann@example.org.uk <ann@example.org>",
     ] {
         for (typed, shown) in [
@@ -334,6 +337,7 @@ fn a_name_may_hold_its_own_address_or_be_quoted() {
         "ann@example.org <ann@example.org>",
         "Ann@Example.org <ann@example.org>",
         "'ann@example.org' <ann@example.org>",
+        "ann\u{ff20}example.org <ann@example.org>",
         "Ann (ann@example.org) <ann@example.org>",
         "Ann @ Work <ann@example.org>",
         "\"bob@example.org Ann\" <ann@example.org>",

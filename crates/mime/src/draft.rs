@@ -1,9 +1,9 @@
 //! Drafts as raw messages: what a person has typed, built into a message, and read back.
 //!
-//! A built message is one that no mail server on its way needs to change, since a change would break
-//! its signature: every line is ASCII, ends in CRLF, and is well within the 78 characters that mail
-//! asks for, but for an address or a quoted name that is longer. The same draft always gives the same
-//! bytes, so its content hash says whether it has been saved.
+//! A built message is one that no mail server on its way needs to change, since a change would
+//! break its signature: every line is ASCII, ends in CRLF, and is well within the 78 characters
+//! that mail asks for, but for an address or a quoted name that is longer. The same draft always
+//! gives the same bytes, so its content hash says whether it has been saved.
 
 use mail_parser::{DateTime, MessageParser, PartKind};
 use std::fmt::Write;
@@ -215,9 +215,9 @@ fn is_blank(c: char) -> bool {
     (c.is_whitespace() || c.is_control()) && !is_line_break(c)
 }
 
-/// How long the quoted part at the start of this is, with its quotes. It is one only if it closes on
-/// the same line, where a quoted part can: before an address, a separator or the end. Any other quote
-/// is a character like the rest, or it would take the people after it along.
+/// How long the quoted part at the start of this is, with its quotes. It is one only if it closes
+/// on the same line, where a quoted part can: before an address, a separator or the end. Any other
+/// quote is a character like the rest, or it would take the people after it along.
 fn quoted_len(text: &str) -> Option<usize> {
     let mut chars = text.char_indices();
     chars.next().filter(|(_, c)| *c == '"')?;
@@ -277,8 +277,10 @@ fn recipient(text: &str) -> Option<Recipient> {
 
 /// Whether what stands before an address holds another, as when the comma after someone is
 /// forgotten. Unquoted, that isn't a name, or whoever it is would be dropped. Any word with an `@`
-/// inside it counts, since someone may be meant by an address that a header can't hold as it is.
+/// inside it counts, since someone may be meant by an address that a header can't hold as it is. So
+/// do the wide and the small `@` that some keyboards give.
 fn holds_another(name: &str, address: &str) -> bool {
+    let name = name.replace(['\u{ff20}', '\u{fe6b}'], "@");
     name.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
         .filter(|word| word.trim_matches('@').contains('@'))
         .any(|word| {
