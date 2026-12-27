@@ -298,6 +298,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         alert.informativeText = "A subject helps people find your message and see what it’s about."
         alert.addButton(withTitle: "Send Without Subject").tag = Self.agreed
         alert.addButton(withTitle: "Cancel")
+        alert.ignoreHeldSpace()
         return await ask(alert, window).rawValue == Self.agreed
     }
 

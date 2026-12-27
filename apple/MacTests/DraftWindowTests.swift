@@ -127,6 +127,58 @@ func aHeldSpaceNeverAgreesToALoss(_ loss: Loss) async throws {
     try await pump { !isKept() }
 }
 
+/// Space may be what pressed Send, and still be down as the question comes up with the keyboard on
+/// the button that sends.
+@MainActor
+@Test(.enabled(if: windowsMayShow))
+func aHeldSpaceNeverSendsWithoutASubject() async throws {
+    let office = try Office(isReal: true)
+    try #require(NSApp.isFullKeyboardAccessEnabled, "bin/test-mac-vm turns it on")
+    NSApp.setActivationPolicy(.regular)
+    NSApp.finishLaunching()
+    NSApp.activate(ignoringOtherApps: true)
+    let controller = try office.begin()
+    controller.announce = { _ in }
+    typeIn("ada@example.org", into: controller.composer.to.textView)
+    let window = try #require(controller.window)
+    defer {
+        NSApp.discardEvents(matching: [.keyDown, .keyUp], before: nil)
+        window.closeWithItsSheets()
+        office.windows.main?.window?.closeWithItsSheets()
+    }
+    try await pump { NSApp.keyWindow === window }
+    let sending = Work { await controller.send()?.value }
+    try await pump { window.attachedSheet?.isKeyWindow == true }
+    let sheet = try #require(window.attachedSheet)
+    let agree = try #require(
+        parts(of: sheet, NSButton.self).first { $0.title == "Send Without Subject" })
+    sheet.makeFirstResponder(agree)
+    func post(_ type: NSEvent.EventType, held: Bool = false) throws {
+        let event = NSEvent.keyEvent(
+            with: type, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+            context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: held,
+            keyCode: 49)
+        NSApp.postEvent(try #require(event), atStart: false)
+    }
+
+    for _ in 0..<20 { try post(.keyDown, held: true) }
+    try post(.keyUp)
+    var rounds = 0
+    try await pump {
+        rounds += 1
+        return rounds > 40
+    }
+    #expect(window.attachedSheet === sheet)
+    #expect(office.engine.sent.isEmpty)
+
+    // Pressed afresh, it agrees.
+    try post(.keyDown)
+    try post(.keyUp)
+    try await pump { !office.engine.sent.isEmpty }
+    #expect(try await sending.end() == true)
+}
+
 /// A real app in front, with a Thread selected in Inbox, and a draft being written over it.
 @MainActor
 private func aDraftOverTheMail() async throws -> (Office, NSWindow, ComposerWindowController) {
