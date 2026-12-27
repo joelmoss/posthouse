@@ -287,6 +287,34 @@ async fn prefetch_waits_for_retry_after_even_when_a_pass_syncs_first() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn prefetch_waits_for_retry_after_though_the_message_has_gone_meanwhile() {
+    let h = harness();
+    let gone = h.deliver(&long("Gone. "));
+    let (arrived, release) = h.server.gate(raw_of(&gone));
+    h.server
+        .fail_next(raw_of(&gone), Ok(problem(429, "rate-limited", Some(3600))));
+
+    h.start().await;
+    arrived.await.unwrap();
+    h.server.delete(h.mailbox, gone.id);
+    h.engine.sync_now();
+    h.recorder.idle(2).await;
+    let refused = tokio::time::Instant::now();
+    release.send(()).unwrap();
+    // As in `answered`, this ends after the engine has handled the answer.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let next = h.deliver(&long("Next. "));
+    h.engine.sync_now();
+    h.recorder.idle(3).await;
+    tokio::time::sleep_until(refused + Duration::from_secs(3590)).await;
+
+    assert_eq!(h.downloads(&next).len(), 0, "prefetch didn't wait");
+
+    until("the body is cached", || h.has_file(&next)).await;
+    assert_eq!(h.downloads(&gone).len(), 1, "it was asked for again");
+}
+
+#[tokio::test(start_paused = true)]
 async fn after_sleeping_past_a_retry_after_prefetch_goes_on_when_the_mac_wakes() {
     let h = harness();
     let message = h.deliver(&long("Later. "));

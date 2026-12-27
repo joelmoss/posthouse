@@ -81,14 +81,14 @@ impl Hold {
 /// A download on its way, which every caller for its hash shares.
 type Download = Shared<BoxFuture<'static, Result<Ended, Failure>>>;
 
-/// How a download ended that didn't fail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a download ended, unless it failed for a body that is still wanted.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Ended {
     /// Its file is there, and recorded.
     Kept,
     /// No Message refers to it any more, as when the last was deleted meanwhile, so nothing of it
-    /// is left.
-    Unwanted,
+    /// is left. If it failed, that still says what the server has asked for, such as a wait.
+    Unwanted(Option<Failure>),
 }
 
 /// What runs when a download finds the server ended the sign-in: the
@@ -319,7 +319,7 @@ impl Bodies {
             let ended = outcome?;
             store = weak.upgrade().ok_or(EngineError::SignedOut)?;
             // Gone, or another now, or wanted again only once it had been let go.
-            if ended == Ended::Unwanted {
+            if matches!(ended, Ended::Unwanted(_)) {
                 continue;
             }
             return self
@@ -413,7 +413,7 @@ impl Bodies {
             let store = store.upgrade().ok_or(Failure::Stopped)?;
             let hash = source.hash.clone();
             if !mailbox::read(&store, move |s| s.refers_to_body(&hash)).await? {
-                return Ok(Ended::Unwanted);
+                return Ok(Ended::Unwanted(outcome.err()));
             }
         }
     }
@@ -801,8 +801,13 @@ impl Bodies {
         source: BodySource,
         outcome: Result<Ended, Failure>,
     ) {
+        let (outcome, is_wanted) = match outcome {
+            Ok(Ended::Unwanted(Some(failure))) => (Err(failure), false),
+            Ok(_) => (Ok(()), true),
+            Err(failure) => (Err(failure), true),
+        };
         match outcome {
-            Ok(_) => self.unanswered.store(0, Ordering::SeqCst),
+            Ok(()) => self.unanswered.store(0, Ordering::SeqCst),
             Err(Failure::Stopped) => {}
             Err(failure @ (Failure::Offline(_) | Failure::Busy { .. })) => {
                 let wait = match failure {
@@ -817,7 +822,9 @@ impl Bodies {
                 };
                 tracing::debug!(?failure, wait_secs = wait.as_secs(), "prefetch waits");
                 self.hold_for(wait);
-                self.requeue(store, source);
+                if is_wanted {
+                    self.requeue(store, source);
+                }
             }
             Err(
                 Failure::Unauthorized
@@ -826,11 +833,15 @@ impl Bodies {
                 | Failure::UpgradeRequired,
             ) => {
                 self.pause();
-                self.requeue(store, source);
+                if is_wanted {
+                    self.requeue(store, source);
+                }
             }
             Err(failure @ (Failure::NotFound | Failure::HashMismatch)) => {
                 tracing::debug!(mailbox_id = %source.mailbox_id, ?failure, "prefetch gave up on a body");
-                lock(&self.given_up).insert(source.hash);
+                if is_wanted {
+                    lock(&self.given_up).insert(source.hash);
+                }
             }
             Err(failure @ (Failure::Bug(_) | Failure::SignInFailed | Failure::ChangesExpired)) => {
                 tracing::debug!(mailbox_id = %source.mailbox_id, ?failure, "prefetch tries a body again next pass");
