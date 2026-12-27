@@ -3281,3 +3281,94 @@ async fn an_undo_for_several_messages_follows_the_one_that_is_a_draft() {
     assert_eq!(all.map(|id| mac.is_in_trash(id)), [true; 3]);
     assert_eq!(mac.held(original), theirs);
 }
+
+/// Another Mac went on with the draft, and this one has heard. Its window still has the text from
+/// before, all of it saved then.
+async fn replaced() -> (Mac, Uuid, Message) {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let original = mac.message(draft);
+    mac.save_elsewhere(original, "theirs");
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    assert_eq!(mac.place(draft), (DraftPlace::Replaced, true));
+    let theirs = mac.held(original);
+    (mac, draft, theirs)
+}
+
+#[tokio::test(start_paused = true)]
+async fn deleting_a_draft_that_another_mac_replaced_moves_nothing() {
+    let (mac, draft, theirs) = replaced().await;
+
+    let moved = mac.engine.trash_draft(mac.mailbox, draft).await;
+
+    assert_eq!(moved.unwrap(), LabelsDone::default());
+    mac.settle().await;
+    assert_eq!(mac.held(theirs.id), theirs);
+    assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
+}
+
+/// Nothing can set this Mac's apart from the other's then. One that nobody replaced goes, with the
+/// text the server has.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_draft_too_large_to_save_moves_only_what_it_was_written_from() {
+    let (mac, draft, theirs) = replaced().await;
+    let large = "x".repeat(26 * 1024 * 1024);
+    mac.write(draft, &large).await;
+    assert_eq!(mac.place(draft).0, DraftPlace::Here);
+    let moved = mac.engine.trash_draft(mac.mailbox, draft).await;
+    assert_eq!(moved.unwrap(), LabelsDone::default());
+    mac.settle().await;
+    assert_eq!(mac.held(theirs.id), theirs);
+
+    let own = Uuid::now_v7();
+    mac.write_and_save(own, "mine").await;
+    mac.write(own, &large).await;
+    let moved = mac.engine.trash_draft(mac.mailbox, own).await.unwrap();
+    assert_eq!(moved.changes[0].message_ids, [mac.message(own)]);
+}
+
+/// With what was typed since, or with nothing, as when its window was emptied and closed.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_replaced_draft_typed_into_since_moves_this_macs_copy() {
+    for content in [typed("mine"), DraftContent::default()] {
+        let (mac, draft, theirs) = replaced().await;
+        let written = mac
+            .engine
+            .write_draft(mac.mailbox, draft, content.clone())
+            .await;
+        written.unwrap();
+        let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+        assert_eq!(moved.changes.len(), 1);
+        mac.settle().await;
+
+        let copy = mac.saying(&content.text);
+        assert_ne!(copy, theirs.id);
+        assert!(mac.is_in_trash(copy));
+        assert_eq!(mac.held(theirs.id), theirs);
+        mac.undo(&moved).await;
+        assert!(!mac.is_in_trash(copy));
+        assert_eq!(mac.held(theirs.id), theirs);
+    }
+}
+
+/// The store's copy is the one from before the save, as if another Mac had written it.
+#[tokio::test(start_paused = true)]
+async fn a_draft_is_deleted_though_the_store_has_yet_to_hear_of_its_last_save() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let (arrived, release) = mac.server.gate(to("/changes"));
+    mac.write(draft, "more").await;
+    mac.save(draft).await;
+    arrived.await.unwrap();
+    mac.settle().await;
+    assert_eq!(mac.saves().len(), 2);
+
+    let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+
+    assert_eq!(moved.changes.len(), 1);
+    mac.idle_after(|| release.send(()).unwrap()).await;
+    mac.settle().await;
+    assert!(mac.is_in_trash(mac.message(draft)));
+}

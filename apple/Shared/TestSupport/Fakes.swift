@@ -492,7 +492,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             let before = _draftStates[id]
             _draftStates[id] = DraftState(
                 messageId: before?.messageId ?? UUID(), place: .here,
-                isListed: before?.isListed ?? false, inTrash: before?.inTrash ?? false)
+                isListed: before?.isListed ?? false, inTrash: before?.inTrash ?? false,
+                isReplaced: before.map(isReplaced) ?? false)
         }
     }
 
@@ -504,6 +505,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             if let saveError { throw saveError }
             _draftStates[id]?.place = savesReachServer ? .server : .waiting
             _draftStates[id]?.isListed = true
+            _draftStates[id]?.isReplaced = false
         }
     }
 
@@ -530,7 +532,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }
             if failDraftStates { throw EngineError.Bug(reason: "the store is busy") }
-            return _draftStates[id]
+            guard var state = _draftStates[id] else { return nil }
+            state.isReplaced = isReplaced(state)
+            return state
         }
     }
 
@@ -539,12 +543,17 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     public override func strandedDrafts() throws -> [StrandedDraft] { stranded }
 
-    /// What was typed is in `drafts`, saved or not.
+    /// A test need say only where the text is.
+    private func isReplaced(_ state: DraftState) -> Bool {
+        state.isReplaced || state.place == .replaced
+    }
+
+    /// What was typed is in `drafts`, saved or not. One that is replaced stays, as in the store.
     public override func trashDraft(mailboxId: Uuid, id: Uuid) async throws -> LabelsDone {
         let message = try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }
             _draftCalls.append("trash")
-            return _draftStates[id]?.messageId
+            return _draftStates[id].flatMap { isReplaced($0) ? nil : $0.messageId }
         }
         let trash = try labels(mailboxId: mailboxId).first { $0.role == .trash }
         guard let message, let trash else { return LabelsDone(changes: [], at: nil) }

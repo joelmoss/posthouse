@@ -842,6 +842,10 @@ pub struct DraftState {
     /// Whether it shows in the Mailbox, so that it can be opened from there again.
     pub is_listed: bool,
     pub in_trash: bool,
+    /// Whether the Message is what another Device made of the draft, or has gone. It is so until
+    /// something written here is saved, whatever `place` says.
+    #[uniffi(default = false)]
+    pub is_replaced: bool,
 }
 
 /// Where all that has been typed into a draft is.
@@ -862,6 +866,7 @@ impl From<engine_store::DraftState> for DraftState {
     fn from(state: engine_store::DraftState) -> DraftState {
         DraftState {
             message_id: state.message_id,
+            is_replaced: state.is_replaced,
             place: match state.place {
                 engine_store::DraftPlace::Server => DraftPlace::Server,
                 engine_store::DraftPlace::Waiting => DraftPlace::Waiting,

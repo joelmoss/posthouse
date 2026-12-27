@@ -57,6 +57,9 @@ pub struct DraftState {
     /// Whether it shows in the Mailbox, so that it can be opened from there again.
     pub is_listed: bool,
     pub in_trash: bool,
+    /// Whether the Message is what another Device made of the draft, or has gone. It is so until
+    /// something written here is saved, whatever `place` says.
+    pub is_replaced: bool,
 }
 
 /// Where all that has been typed into a draft is.
@@ -243,21 +246,10 @@ impl Written {
         let Some(raw) = &self.raw else {
             return Ok(DraftPlace::Here);
         };
-        let answered: Option<bool> = conn
-            .prepare_cached(
-                "SELECT o.result_version IS NOT NULL FROM outbox_drafts d
-                 JOIN outbox o ON o.position = d.position
-                 WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.raw = ?3
-                 ORDER BY d.position DESC LIMIT 1",
-            )?
-            .query_row(params![self.mailbox_id, self.message_id, raw], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if answered == Some(false) {
+        if self.is_waiting(conn, raw)? {
             return Ok(DraftPlace::Waiting);
         }
-        let Some(history) = self.held_in(conn)? else {
+        let Some(history) = self.held_in(conn, raw)? else {
             return Ok(DraftPlace::Replaced);
         };
         let (is_of_now, has_mailbox): (bool, bool) = conn
@@ -279,10 +271,37 @@ impl Written {
         })
     }
 
-    /// The History the server was last known to hold the text in, or `None` if it holds something
+    /// Whether the server has yet to answer the save of this raw message.
+    fn is_waiting(&self, conn: &Connection, raw: &str) -> Result<bool> {
+        let answered: Option<bool> = conn
+            .prepare_cached(
+                "SELECT o.result_version IS NOT NULL FROM outbox_drafts d
+                 JOIN outbox o ON o.position = d.position
+                 WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.raw = ?3
+                 ORDER BY d.position DESC LIMIT 1",
+            )?
+            .query_row(params![self.mailbox_id, self.message_id, raw], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(answered == Some(false))
+    }
+
+    /// Whether its Message is what another Device made of the draft, or has gone. Then what is done
+    /// to that isn't for this one. It asks for what this was written from, so that text typed since
+    /// changes nothing until it is saved. Once such a save waits, the server's answer to it says
+    /// which Message this is, and what is done after it follows.
+    fn is_replaced(&self, conn: &Connection) -> Result<bool> {
+        let Some(base) = &self.base_raw else {
+            return Ok(false);
+        };
+        Ok(!self.is_waiting(conn, base)? && self.held_in(conn, base)?.is_none())
+    }
+
+    /// The History the server was last known to hold this raw message of it in, or `None` if it holds something
     /// else by now, or nothing. The inner one is `None` if nobody noted which it was.
-    fn held_in(&self, conn: &Connection) -> Result<Option<Option<Uuid>>> {
-        let message = params![self.mailbox_id, self.message_id, self.raw];
+    fn held_in(&self, conn: &Connection, raw: &str) -> Result<Option<Option<Uuid>>> {
+        let message = params![self.mailbox_id, self.message_id, raw];
         let of_message: Option<(bool, Option<i64>, Option<Uuid>)> = conn
             .prepare_cached(
                 "SELECT m.raw = ?3, m.version, coalesce(m.history, b.synced_history)
@@ -303,7 +322,7 @@ impl Written {
                    AND (?4 IS NULL OR o.result_version > ?4)",
             )?
             .query_row(
-                params![self.mailbox_id, self.message_id, self.raw, version],
+                params![self.mailbox_id, self.message_id, raw, version],
                 |row| row.get(0),
             )
             .optional()?;
@@ -445,6 +464,7 @@ impl Store {
             Ok(Some(DraftState {
                 message_id,
                 place: written.place(&conn)?,
+                is_replaced: written.is_replaced(&conn)?,
                 is_listed: shown.is_some(),
                 in_trash: trash
                     .zip(shown)
@@ -553,7 +573,8 @@ impl Writes<'_> {
     /// Moves the draft to Trash, with what was last typed into it unless the server wouldn't take
     /// that. In one write, since the server can say at any time that it kept a save of it as another
     /// Message: the save and the move are then both for that one, and never for what another Device
-    /// made of the first. Returns whether a save was queued, and what the move did.
+    /// made of the first. Where another has replaced the draft and nothing written here since is on its
+    /// way, there is nothing to move. Returns whether a save was queued, and what the move did.
     pub fn trash_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<(bool, LabelsDone)> {
         let is_saved = match self.save_draft(mailbox_id, id, now) {
             Err(Error::DraftTooLarge) => false,
@@ -564,6 +585,9 @@ impl Writes<'_> {
         let Some((written, trash)) = written.zip(trash) else {
             return Ok((is_saved, LabelsDone::default()));
         };
+        if written.is_replaced(self.tx)? {
+            return Ok((is_saved, LabelsDone::default()));
+        }
         let change = LabelChange {
             message_ids: vec![written.message_id],
             add: vec![trash],
@@ -1064,7 +1088,7 @@ impl Writes<'_> {
         let Some(hash) = written.raw.as_deref().filter(|hash| raw != Some(hash)) else {
             return Ok(());
         };
-        let Some(Some(before)) = written.held_in(self.tx)? else {
+        let Some(Some(before)) = written.held_in(self.tx, hash)? else {
             return Ok(());
         };
         let is_saved_again = self
@@ -1093,8 +1117,8 @@ impl Writes<'_> {
     /// Should it return, that tells what a restore lost from what another Device did.
     pub(super) fn note_histories(&self, mailbox_id: Uuid) -> Result<()> {
         for written in Written::all_in(self.tx, mailbox_id)? {
-            if written.raw.is_some()
-                && let Some(Some(history)) = written.held_in(self.tx)?
+            if let Some(raw) = &written.raw
+                && let Some(Some(history)) = written.held_in(self.tx, raw)?
                 && is_open_draft(self.tx, mailbox_id, written.message_id)?
             {
                 self.tx

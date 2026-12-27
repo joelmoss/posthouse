@@ -197,7 +197,9 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     private var canDelete: Bool {
         switch keeper.status {
-        case .new, .inTrash, .ended: false
+        case .new, .inTrash, .ended, .replaced: false
+        // What was typed since it was replaced can't be saved apart from the other's.
+        case .tooLarge where keeper.isReplaced: false
         default: closing == nil
         }
     }

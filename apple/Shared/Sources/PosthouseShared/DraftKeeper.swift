@@ -102,9 +102,6 @@ public final class DraftKeeper {
     private let pauses: Pauses
     /// It was begun with this, not opened from Drafts.
     private var isNew = false
-    /// Its Message is another Device's now, until something written here is saved. Once this has text
-    /// to be saved, the engine says only that it is here.
-    private var isReplaced = false
     /// What the engine has confirmed that it holds.
     private var written: DraftContent
     /// Where it said that is, unless it has been given something since and hasn't said.
@@ -180,6 +177,13 @@ public final class DraftKeeper {
         }
     }
 
+    /// Whether what Drafts has is another Device's now, and nothing written here since is saved apart
+    /// from it. Then there is nothing of this one to delete.
+    public var isReplaced: Bool {
+        guard case .kept(let kept) = state else { return false }
+        return kept.isReplaced
+    }
+
     private var hasEnded: Bool {
         guard let engine, !isRefused else { return true }
         return session?.engine !== engine
@@ -238,7 +242,7 @@ public final class DraftKeeper {
         guard content().isSame(as: Self.nothing), !hasEnded, let engine, let session,
             case .kept(let kept) = state
         else { return }
-        if kept.isListed, !kept.inTrash, !isReplaced {
+        if kept.isListed, !kept.inTrash, !kept.isReplaced {
             // The server can't be asked to forget it, so it goes to Trash, saved with nothing in it. If
             // another Device has saved it meanwhile, which this Mac may not have heard of, the server
             // keeps this one apart from that, and it is this one that goes.
@@ -354,11 +358,6 @@ public final class DraftKeeper {
         do {
             let kept = try engine.draftState(mailboxId: mailboxID, id: id)
             state = kept.map { .kept($0) } ?? .none
-            switch kept?.place {
-            case .replaced: isReplaced = true
-            case .server, .waiting: isReplaced = false
-            case .here, nil: break
-            }
         } catch EngineError.SignedOut {
             isRefused = true
         } catch {

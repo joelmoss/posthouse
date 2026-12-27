@@ -309,6 +309,71 @@ func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
     try await until { office.composers.windows.isEmpty }
 }
 
+/// The window's text is no longer what Drafts has, so there is nothing of it to delete until something
+/// is typed.
+@MainActor
+@Test func aDraftReplacedElsewhereCantBeDeletedUntilItIsTypedInto() async throws {
+    let office = try Office()
+    let engine = office.engine
+    let controller = try office.begin()
+    let (view, keeper) = (controller.composer.textView, controller.keeper)
+    let item = NSMenuItem(
+        title: "", action: #selector(ComposerWindowController.trashThread(_:)), keyEquivalent: "")
+    typeIn("Hello", into: view)
+    await keeper.finish()
+    #expect(controller.validateMenuItem(item))
+    let drafts = try #require(Office.labels.first { $0.role == .drafts })
+    let trash = try #require(Office.labels.first { $0.role == .trash })
+    var (theirs, ours) = (aMessage(labels: [drafts.id]), aMessage(labels: [drafts.id]))
+    theirs.id = try #require(engine.draftStates[keeper.id]).messageId
+    ours.id = UUID()
+    engine.threadMessages = [theirs.threadId: [theirs], ours.threadId: [ours]]
+    engine.draftStates[keeper.id]?.place = .replaced
+    office.events.yield(.viewsChanged([engine.inbox]))
+    try await until { keeper.status == .replaced }
+
+    #expect(!controller.validateMenuItem(item))
+    #expect(item.title == "Delete Draft")
+    controller.trashThread(nil)
+    for _ in 0..<20 { await Task.yield() }
+    #expect(office.composers.windows.count == 1 && !engine.draftCalls.contains("trash"))
+
+    // Too large to save, so nothing sets it apart from the other's.
+    engine.saveError = .DraftTooLarge
+    typeIn("!", into: view)
+    await keeper.finish()
+    #expect(keeper.status == .tooLarge && !controller.validateMenuItem(item))
+
+    engine.saveError = nil
+    typeIn("!", into: view)
+    #expect(controller.validateMenuItem(item))
+    // The server keeps it as another.
+    let (id, copy) = (keeper.id, ours.id)
+    engine.onSave = { engine.draftStates[id]?.messageId = copy }
+    controller.trashThread(nil)
+    try await until { office.composers.windows.isEmpty }
+    await office.session.actions.finish()
+    #expect(office.asked.isEmpty)
+    #expect(engine.threadMessages[theirs.threadId] == [theirs])
+    #expect(engine.threadMessages[ours.threadId]?[0].labels == [drafts.id, trash.id])
+}
+
+@MainActor
+@Test func aReplacedDraftClosesWithoutAWord() async throws {
+    let office = try Office()
+    let controller = try office.begin()
+    typeIn("Hello", into: controller.composer.textView)
+    await controller.keeper.finish()
+    office.engine.draftStates[controller.keeper.id]?.place = .replaced
+    office.events.yield(.viewsChanged([office.engine.inbox]))
+    try await until { controller.keeper.status == .replaced }
+
+    let closing = Work { await controller.finishAndClose() }
+
+    #expect(try await closing.end())
+    #expect(office.asked.isEmpty && !office.engine.draftCalls.contains("trash"))
+}
+
 @MainActor
 @Test func aDraftFromDraftsStaysThoughItIsEmptied() async throws {
     let office = try Office()

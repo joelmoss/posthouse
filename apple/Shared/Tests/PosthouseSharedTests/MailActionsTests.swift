@@ -1232,3 +1232,31 @@ private func aRedoFollowsADraftKeptAsAnotherSinceTheUndo(way: TornDraft.Way) asy
     await torn.actions.finish()
     #expect(!torn.isDone(ours))
 }
+
+/// Another Mac replaces the draft, all of it saved before, once its delete has been asked for.
+@MainActor
+@Test func aDeleteOfADraftReplacedMeanwhileDoesNothing() async throws {
+    let torn = try TornDraft()
+    torn.engine.draftStates[torn.id]?.place = .server
+    let gate = ManualPause()
+    torn.engine.onFlag = { try? await gate.wait() }
+    let mailbox = torn.engine.mailbox.id
+    torn.actions.mark(.read, set: true, mailboxID: mailbox, threadID: torn.thread, undo: nil)
+    await waitUntil { gate.count == 1 }
+    func canDelete() -> Bool {
+        torn.actions.canMove(
+            .delete, mailboxID: mailbox, threadID: torn.thread, messageID: torn.draft.id)
+    }
+    let drafts = MailView(mailboxId: mailbox, labelId: torn.drafts.id)
+    torn.actions.trash(draft: torn.id, mailboxID: mailbox, undo: torn.mail.undo)
+    #expect(!canDelete() && torn.actions.isLeaving(drafts, threadID: torn.thread))
+
+    torn.engine.draftStates[torn.id]?.place = .replaced
+
+    #expect(canDelete() && !torn.actions.isLeaving(drafts, threadID: torn.thread))
+    gate.end()
+    await torn.actions.finish()
+    #expect(torn.isTheirsUntouched)
+    #expect(!torn.mail.undo.canUndo)
+    #expect(!torn.mail.said.lines.contains("Moved to Trash"))
+}

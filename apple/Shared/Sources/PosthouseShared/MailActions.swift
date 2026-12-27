@@ -204,8 +204,8 @@ public final class MailActions {
         let id = UUID()
         /// Two Mailboxes can each have a Thread with this ID, since a new draft's has the draft's.
         var mailboxID: Uuid
-        /// Nil for an undo or a redo, whose Messages alone say. They can be in other Threads by now,
-        /// and in more than one.
+        /// Nil when only its Messages say, as they do for a draft being written, an undo and a redo.
+        /// They can be in other Threads by now, and in more than one.
         var threadID: Uuid?
         /// What it does to the Thread's Messages, once those before it have been made.
         var changes: ([Message], SystemLabels) -> [LabelChange]
@@ -504,14 +504,17 @@ public final class MailActions {
 
     /// Moves a draft being written to Trash, with what was last typed into it. Its Message can become
     /// another while this waits for the changes before it, so the engine is told which draft, not
-    /// which Message. One that shows nowhere has nothing to move.
+    /// which Message. One that shows nowhere has nothing to move, nor does one that another Device
+    /// has replaced by then.
     public func trash(draft id: Uuid, mailboxID: Uuid, undo: UndoManager?) {
         guard let engine = session?.engine,
-            let kept = try? engine.draftState(mailboxId: mailboxID, id: id), kept.isListed,
-            let threadID = try? engine.thread(of: kept.messageId, in: mailboxID)
+            let kept = try? engine.draftState(mailboxId: mailboxID, id: id), kept.isListed
         else { return }
-        let pending = Pending(mailboxID: mailboxID, threadID: threadID) { thread, labels in
-            MailMove.delete.changes(to: thread.filter { $0.id == kept.messageId }, labels: labels)
+        let pending = Pending(mailboxID: mailboxID) { [weak engine] thread, labels in
+            guard let now = try? engine?.draftState(mailboxId: mailboxID, id: id), !now.isReplaced
+            else { return [] }
+            return MailMove.delete.changes(
+                to: thread.filter { $0.id == now.messageId }, labels: labels)
         }
         enqueue(byPerson: true, pending: pending) { actions, engine in
             let done = try await engine.trashDraft(mailboxId: mailboxID, id: id)
