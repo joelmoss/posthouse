@@ -576,11 +576,11 @@ async fn asking_for_what_is_deleted_for_good_never_deadlocks(db: PgPool) {
                 .execute(&mut *held)
                 .await
                 .unwrap();
-            let deleting = async || {
+            let deleting = || {
                 let (joel, delete) = (joel.clone(), delete.clone());
                 tokio::spawn(async move { joel.act(delete).await })
             };
-            let asking = async || {
+            let asking = || {
                 let (joel, raw) = (joel.clone(), raw.clone());
                 tokio::spawn(async move { joel.ask(method, &raw, raw.clone()).await })
             };
@@ -593,14 +593,14 @@ async fn asking_for_what_is_deleted_for_good_never_deadlocks(db: PgPool) {
             };
 
             let (deleted, asked) = if first == First::AskBeforeItNotes {
-                let asked = asking().await;
+                let asked = asking();
                 blocked(1).await;
-                let deleted = deleting().await;
+                let deleted = deleting();
                 (deleted, asked)
             } else {
-                let deleted = deleting().await;
+                let deleted = deleting();
                 blocked(1).await;
-                (deleted, asking().await)
+                (deleted, asking())
             };
             blocked(2).await;
             held.rollback().await.unwrap();
