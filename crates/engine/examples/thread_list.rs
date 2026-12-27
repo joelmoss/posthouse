@@ -63,8 +63,8 @@ fn time(what: &str, mut run: impl FnMut(u32)) {
 }
 
 fn queue(store: &Store, mailbox_id: Uuid, message: Uuid, flag: Flag, set: bool) {
-    let changed = store.write(move |w| w.set_flag(mailbox_id, &[message], flag, set, 0));
-    assert_eq!(changed.unwrap(), [message]);
+    let changed = store.write(move |w| w.set_flag(mailbox_id, &[message], flag, set, None, 0));
+    assert_eq!(changed.unwrap().message_ids, [message]);
 }
 
 /// Moves the Message from one Label to the other, as archiving it or undoing that does.
@@ -75,8 +75,8 @@ fn relabel(store: &Store, mailbox_id: Uuid, message: Uuid, from: Uuid, to: Uuid)
         remove: vec![from],
     };
     let changes = [change.clone()];
-    let done = store.write(move |w| w.change_labels(mailbox_id, &changes, 0));
-    assert_eq!(done.unwrap(), [change]);
+    let done = store.write(move |w| w.change_labels(mailbox_id, &changes, None, 0));
+    assert_eq!(done.unwrap().changes, [change]);
 }
 
 fn read(store: &Store, view: View) {

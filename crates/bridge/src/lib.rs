@@ -299,30 +299,50 @@ impl Engine {
     /// kept, and shows in every read, before this returns, and is sent to the
     /// server once it can be reached. Calls made one after another, each
     /// awaited, are applied in that order.
+    ///
+    /// An undo or a redo of a change names that as `undoing`, by the `at` it returned. It is then for
+    /// whichever Messages that change came to be for, should the server keep a draft as another.
+    #[uniffi::method(default(undoing = None))]
     pub async fn set_flag(
         &self,
         mailbox_id: Uuid,
         message_ids: Vec<Uuid>,
         flag: Flag,
         set: bool,
-    ) -> Result<Vec<Uuid>, EngineError> {
-        Ok(self
+        undoing: Option<i64>,
+    ) -> Result<FlagDone, EngineError> {
+        let flag = flag.into();
+        let done = self
             .inner
-            .set_flag(mailbox_id, message_ids, flag.into(), set)
-            .await?)
+            .set_flag(mailbox_id, message_ids, flag, set, undoing);
+        Ok(done.await?.into())
     }
 
     /// Makes each change to those of its Messages that it alters, and returns what that did to
     /// them, whose opposite is an undo. It is kept, shown and sent as `set_flag`'s is, all of it or
     /// none. An undo of several changes that touch the same Messages must reverse their order too.
+    /// `undoing` is as for `set_flag`.
+    #[uniffi::method(default(undoing = None))]
     pub async fn change_labels(
         &self,
         mailbox_id: Uuid,
         changes: Vec<LabelChange>,
-    ) -> Result<Vec<LabelChange>, EngineError> {
+        undoing: Option<i64>,
+    ) -> Result<LabelsDone, EngineError> {
         let changes = changes.into_iter().map(Into::into).collect();
-        let done = self.inner.change_labels(mailbox_id, changes).await?;
-        Ok(done.into_iter().map(Into::into).collect())
+        let done = self.inner.change_labels(mailbox_id, changes, undoing);
+        Ok(done.await?.into())
+    }
+
+    /// What these Messages are by now, which the change that returned `at` was for: an undo of it is
+    /// for those. One differs once the server has kept a draft among them as another.
+    pub fn messages_now(
+        &self,
+        mailbox_id: Uuid,
+        message_ids: Vec<Uuid>,
+        at: i64,
+    ) -> Result<Vec<Uuid>, EngineError> {
+        Ok(self.store()?.messages_now(mailbox_id, &message_ids, at)?)
     }
 
     /// Makes a Label, and returns its ID, which can be put on mail at once. Fails with
@@ -382,13 +402,8 @@ impl Engine {
     /// Moves a draft being written to Trash, with what was last typed into it, and returns what that
     /// did, as `change_labels` does. Its Message can change at any time, so only this is sure to move
     /// this draft, and not what another Device made of it.
-    pub async fn trash_draft(
-        &self,
-        mailbox_id: Uuid,
-        id: Uuid,
-    ) -> Result<Vec<LabelChange>, EngineError> {
-        let done = self.inner.trash_draft(mailbox_id, id).await?;
-        Ok(done.into_iter().map(Into::into).collect())
+    pub async fn trash_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<LabelsDone, EngineError> {
+        Ok(self.inner.trash_draft(mailbox_id, id).await?.into())
     }
 
     /// Forgets what was typed into a draft, once the person has agreed to lose it. What the server

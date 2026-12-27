@@ -16,7 +16,7 @@ use posthouse_protocol::{
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use super::drafts::{shown_new, waiting_for};
+use super::drafts::{messages_now, shown_new, waiting_for};
 use super::labels::{current_label, labels_before, labels_now};
 use super::reads::{LABELS_OF, labels_of, system_label};
 use super::{Error, Result, Store, Writes};
@@ -96,6 +96,25 @@ pub struct LabelChange {
     pub message_ids: Vec<Uuid>,
     pub add: Vec<Uuid>,
     pub remove: Vec<Uuid>,
+}
+
+/// What a change of Labels did, for an undo.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabelsDone {
+    /// What it did to the Messages it altered, whose opposite is an undo.
+    pub changes: Vec<LabelChange>,
+    /// What an undo or a redo of it names it by: its position in the outbox. `None` if it altered
+    /// nothing.
+    pub at: Option<i64>,
+}
+
+/// What setting or clearing a Flag did, for an undo.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlagDone {
+    /// Those that didn't show it so already.
+    pub message_ids: Vec<Uuid>,
+    /// As in [`LabelsDone`].
+    pub at: Option<i64>,
 }
 
 /// The changes waiting on some Messages, in order, as the server will make them.
@@ -469,19 +488,22 @@ impl Writes<'_> {
     }
 
     /// Sets or clears the Flag on each of these Messages that doesn't show it
-    /// so already, by queueing an Action, and returns those. `now` is in
-    /// seconds since 1970.
+    /// so already, by queueing an Action, and returns those. An undo or a redo of
+    /// a change names that as `undoing`, and is for the Messages it was for by now
+    /// ([`Store::messages_now`]). `now` is in seconds since 1970.
     pub fn set_flag(
         &self,
         mailbox_id: Uuid,
         message_ids: &[Uuid],
         flag: Flag,
         set: bool,
+        undoing: Option<i64>,
         now: i64,
-    ) -> Result<Vec<Uuid>> {
+    ) -> Result<FlagDone> {
         self.require_mailbox(mailbox_id)?;
+        let mut at = None;
         let mut changing = Vec::new();
-        for &message_id in message_ids {
+        for message_id in self.aimed_at(mailbox_id, message_ids, undoing)? {
             let shown = self.shown(mailbox_id, message_id)?;
             if shown.is_some_and(|mut shown| *shown.flag(flag) != set) {
                 changing.push(message_id);
@@ -498,16 +520,19 @@ impl Writes<'_> {
                 add,
                 remove,
             };
-            self.queue(mailbox_id, change, now)?;
+            at = Some(self.queue_aimed(mailbox_id, change, undoing, now)?);
         }
-        Ok(changing)
+        Ok(FlagDone {
+            message_ids: changing,
+            at,
+        })
     }
 
     /// Makes each change, by queueing Actions, to those of its Messages that it alters. Returns
     /// what that did to them, so the opposite puts each one's Labels back as they were: a Label a
     /// Message carried already isn't among those it gained. An undo of several changes that touch
     /// the same Messages must also reverse their order, since each was made over the one before it.
-    /// `now` is in seconds since 1970.
+    /// `undoing` is as for [`Writes::set_flag`]. `now` is in seconds since 1970.
     ///
     /// What it returns is what the Messages show, so one that would have been left with no Label has
     /// gained Inbox. A Label that has been replaced since is found by its old ID. One to add that
@@ -516,18 +541,19 @@ impl Writes<'_> {
         &self,
         mailbox_id: Uuid,
         changes: &[LabelChange],
+        undoing: Option<i64>,
         now: i64,
-    ) -> Result<Vec<LabelChange>> {
+    ) -> Result<LabelsDone> {
         self.require_mailbox(mailbox_id)?;
         let known: Vec<Uuid> = labels_now(self.tx, mailbox_id)?
             .iter()
             .map(|label| label.id)
             .collect();
         let inbox = system_label(self.tx, mailbox_id, LabelRole::Inbox)?;
-        let mut done = Vec::new();
+        let mut done = LabelsDone::default();
         for change in changes {
             let change = LabelChange {
-                message_ids: change.message_ids.clone(),
+                message_ids: self.aimed_at(mailbox_id, &change.message_ids, undoing)?,
                 add: self.current_labels(mailbox_id, &change.add)?,
                 remove: self.current_labels(mailbox_id, &change.remove)?,
             };
@@ -571,11 +597,24 @@ impl Writes<'_> {
                     add: change.add.clone(),
                     remove: change.remove.clone(),
                 };
-                self.queue(mailbox_id, change, now)?;
+                done.at = Some(self.queue_aimed(mailbox_id, change, undoing, now)?);
             }
-            done.append(&mut altered);
+            done.changes.append(&mut altered);
         }
         Ok(done)
+    }
+
+    /// The Messages that a change to these is for: those, or for an undo, what they are by now.
+    fn aimed_at(
+        &self,
+        mailbox_id: Uuid,
+        message_ids: &[Uuid],
+        undoing: Option<i64>,
+    ) -> Result<Vec<Uuid>> {
+        match undoing {
+            Some(at) => messages_now(self.tx, mailbox_id, message_ids, at),
+            None => Ok(message_ids.to_vec()),
+        }
     }
 
     /// These Labels, each once, with any that was replaced under the ID it has now.
@@ -627,19 +666,32 @@ impl Writes<'_> {
 
     /// Puts an Action at the end of the outbox, under a new ID, and returns its position.
     pub(super) fn queue(&self, mailbox_id: Uuid, change: Change, now: i64) -> Result<i64> {
+        self.queue_aimed(mailbox_id, change, None, now)
+    }
+
+    /// [`Writes::queue`], for one that undoes the change at `undoing`, if it does.
+    fn queue_aimed(
+        &self,
+        mailbox_id: Uuid,
+        change: Change,
+        undoing: Option<i64>,
+        now: i64,
+    ) -> Result<i64> {
         let action = Action {
             id: Uuid::now_v7(),
             change,
         };
         self.tx
             .prepare_cached(
-                "INSERT INTO outbox (id, mailbox_id, action, queued_at) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO outbox (id, mailbox_id, action, queued_at, aimed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
             .execute(params![
                 action.id,
                 mailbox_id,
                 serde_json::to_string(&action)?,
-                now
+                now,
+                undoing
             ])?;
         let position = self.tx.last_insert_rowid();
         let mut name = self.tx.prepare_cached(
@@ -952,6 +1004,17 @@ impl Writes<'_> {
 }
 
 impl Store {
+    /// What these Messages are by now, which the change `at` this position was for.
+    pub fn messages_now(
+        &self,
+        mailbox_id: Uuid,
+        message_ids: &[Uuid],
+        at: i64,
+    ) -> Result<Vec<Uuid>> {
+        self.readers
+            .read(|conn| messages_now(conn, mailbox_id, message_ids, at))
+    }
+
     /// When the oldest of the Mailbox's Actions with no result was queued, in
     /// seconds since 1970.
     pub fn oldest_unsent(&self, mailbox_id: Uuid) -> Result<Option<i64>> {

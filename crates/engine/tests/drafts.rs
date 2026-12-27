@@ -15,7 +15,8 @@ use posthouse_engine::engine::{
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
-    DraftContent, DraftPlace, DraftState, DropReason, LabelChange, OpenDraft, Row, Store, View,
+    DraftContent, DraftPlace, DraftState, DropReason, FlagDone, LabelChange, LabelsDone, OpenDraft,
+    Row, Store, View,
 };
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
@@ -311,8 +312,11 @@ impl Mac {
             add: vec![self.server.label(self.mailbox, add)],
             remove: vec![],
         };
-        let done = self.engine.change_labels(self.mailbox, vec![change]).await;
-        assert_eq!(done.unwrap().len(), 1);
+        let done = self
+            .engine
+            .change_labels(self.mailbox, vec![change], None)
+            .await;
+        assert_eq!(done.unwrap().changes.len(), 1);
     }
 
     /// The saves the server has answered, as (draft, base, raw).
@@ -529,7 +533,9 @@ async fn what_waits_behind_a_conflict_follows_the_copy() {
     mac.write(draft, "mine").await;
     mac.save(draft).await;
     let ids = vec![original];
-    let starred = mac.engine.set_flag(mac.mailbox, ids, Flag::Starred, true);
+    let starred = mac
+        .engine
+        .set_flag(mac.mailbox, ids, Flag::Starred, true, None);
     starred.await.unwrap();
     mac.label(original, LabelRole::Trash).await;
 
@@ -564,7 +570,7 @@ async fn a_draft_emptied_and_deleted_takes_nothing_of_another_macs() {
         let written = mac.engine.write_draft(mac.mailbox, draft, nothing);
         written.await.unwrap();
         let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
-        assert_eq!(moved.len(), 1);
+        assert_eq!(moved.changes.len(), 1);
         let discarded = mac.engine.discard_draft(mac.mailbox, draft);
         discarded.await.unwrap();
 
@@ -599,13 +605,13 @@ async fn a_draft_is_deleted_as_what_it_has_become() {
     let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
 
-    assert_eq!(moved[0].message_ids, [copy]);
+    assert_eq!(moved.changes[0].message_ids, [copy]);
     assert_eq!(mac.on_server(), ["mine, longer", "theirs"]);
     assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
     assert_eq!(mac.listed(LabelRole::Trash), ["About mine, longer"]);
     // It is there already, so nothing is done.
     let again = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
-    assert_eq!(again, []);
+    assert_eq!(again, LabelsDone::default());
 }
 
 #[tokio::test(start_paused = true)]
@@ -650,15 +656,17 @@ async fn a_draft_nobody_has_sent_yet_takes_flags_and_labels() {
     assert_eq!(shown.flags, [Flag::Read]);
     assert_eq!(shown.snippet, "new");
     let ids = || vec![message];
-    let starred = mac.engine.set_flag(mac.mailbox, ids(), Flag::Starred, true);
-    assert_eq!(starred.await.unwrap(), [message]);
+    let starred = mac
+        .engine
+        .set_flag(mac.mailbox, ids(), Flag::Starred, true, None);
+    assert_eq!(starred.await.unwrap().message_ids, [message]);
     let change = LabelChange {
         message_ids: ids(),
         add: vec![work],
         remove: vec![],
     };
-    let labelled = mac.engine.change_labels(mac.mailbox, vec![change]);
-    assert_eq!(labelled.await.unwrap().len(), 1);
+    let labelled = mac.engine.change_labels(mac.mailbox, vec![change], None);
+    assert_eq!(labelled.await.unwrap().changes.len(), 1);
     let check = || {
         let shown = mac.shown(message);
         assert_eq!(shown.flags, [Flag::Read, Flag::Starred]);
@@ -1149,7 +1157,7 @@ async fn an_upload_that_fails_holds_back_nothing_queued_before_it() {
     mac.go_offline().await;
     let starred = mac
         .engine
-        .set_flag(mac.mailbox, vec![mail.id], Flag::Starred, true);
+        .set_flag(mac.mailbox, vec![mail.id], Flag::Starred, true, None);
     starred.await.unwrap();
     mac.write_and_save_offline("text").await;
     mac.server
@@ -1859,7 +1867,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                         add: vec![server.label(mailbox, LabelRole::Trash)],
                         remove: vec![],
                     };
-                    let _ = mac.engine.change_labels(mailbox, vec![change]).await;
+                    let _ = mac.engine.change_labels(mailbox, vec![change], None).await;
                 } else if let Ok(opened) = mac.engine.open_draft(mailbox, message).await {
                     let desk = desks.iter_mut().find(|d| d.mac == at && d.id == opened.id);
                     if let Some(desk) = desk {
@@ -2327,7 +2335,9 @@ async fn nothing_but_the_draft_waits_for_an_upload() {
     mac.engine.sync_now();
     let message = mac.message(draft);
     for id in [mail.id, message] {
-        let starred = mac.engine.set_flag(mailbox, vec![id], Flag::Starred, true);
+        let starred = mac
+            .engine
+            .set_flag(mailbox, vec![id], Flag::Starred, true, None);
         starred.await.unwrap();
     }
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2373,7 +2383,10 @@ async fn an_upload_that_keeps_failing_holds_back_only_its_draft() {
     mac.save(draft).await;
     tokio::time::sleep(Duration::from_secs(40)).await;
     let message = mac.message(draft);
-    let set = |ids, set| mac.engine.set_flag(mac.mailbox, ids, Flag::Starred, set);
+    let set = |ids, set| {
+        mac.engine
+            .set_flag(mac.mailbox, ids, Flag::Starred, set, None)
+    };
     set(vec![mail.id], true).await.unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(mac.server.flags(mac.mailbox, mail.id), [Flag::Starred]);
@@ -2469,8 +2482,11 @@ impl Mac {
             add: vec![label],
             remove: vec![],
         };
-        let changed = self.engine.change_labels(self.mailbox, vec![change]).await;
-        assert_eq!(changed.unwrap().len(), 1);
+        let changed = self
+            .engine
+            .change_labels(self.mailbox, vec![change], None)
+            .await;
+        assert_eq!(changed.unwrap().changes.len(), 1);
     }
 
     fn deliver(&self, subject: &str) -> Uuid {
@@ -2532,7 +2548,7 @@ async fn a_label_goes_after_what_was_put_on_its_mail_before() {
         add: vec![other],
         remove: vec![],
     };
-    let changed = mac.engine.change_labels(mailbox, vec![both]).await;
+    let changed = mac.engine.change_labels(mailbox, vec![both], None).await;
     changed.unwrap();
     mac.engine.delete_label(mailbox, only).await.unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2615,7 +2631,7 @@ async fn a_save_the_server_cant_apply_holds_up_nothing_else() {
         server.deliver(other, "News", "ann@example.org", &[inbox]);
         let starred = mac
             .engine
-            .set_flag(mailbox, vec![mail], Flag::Starred, true);
+            .set_flag(mailbox, vec![mail], Flag::Starred, true, None);
         starred.await.unwrap();
         mac.engine.sync_now();
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2744,7 +2760,7 @@ impl World {
                 written.is_ok() && engine.save_draft(mailbox, self.drafts[*n]).await.is_ok()
             }
             Deed::Flag(on, flag, set) => {
-                let set = engine.set_flag(mailbox, self.messages(on), *flag, *set);
+                let set = engine.set_flag(mailbox, self.messages(on), *flag, *set, None);
                 set.await.is_ok()
             }
             Deed::File(on, add, remove) => {
@@ -2754,9 +2770,9 @@ impl World {
                     add: ids(add),
                     remove: ids(remove),
                 };
-                let changed = engine.change_labels(mailbox, vec![change]).await;
+                let changed = engine.change_labels(mailbox, vec![change], None).await;
                 let is_ok = changed.is_ok();
-                self.done.push(changed.unwrap_or_default());
+                self.done.push(changed.unwrap_or_default().changes);
                 is_ok
             }
             Deed::Undo => {
@@ -2769,7 +2785,7 @@ impl World {
                     remove: change.add,
                 };
                 let undone = done.into_iter().rev().map(undo).collect();
-                engine.change_labels(mailbox, undone).await.is_ok()
+                engine.change_labels(mailbox, undone, None).await.is_ok()
             }
             Deed::Create(name) => engine.create_label(mailbox, name.clone()).await.is_ok(),
             Deed::Rename(from, to) => {
@@ -2995,4 +3011,273 @@ async fn an_answer_from_before_a_restore_is_not_believed() {
 
     assert_eq!(mac.on_server(), ["second"]);
     assert_eq!(mac.place(draft), (DraftPlace::Server, true));
+}
+
+/// The opposite of what a change of Labels did.
+fn opposite(changes: &[LabelChange]) -> Vec<LabelChange> {
+    let opposite = |change: &LabelChange| LabelChange {
+        message_ids: change.message_ids.clone(),
+        add: change.remove.clone(),
+        remove: change.add.clone(),
+    };
+    changes.iter().map(opposite).collect()
+}
+
+/// Undo and redo, once another Mac has gone on with the draft that this one was writing.
+impl Mac {
+    /// A draft both Macs had, which another has changed since and this one has saved with nobody to
+    /// tell. Returns it, and the Message that is now the other Mac's.
+    async fn torn(&self) -> (Uuid, Uuid) {
+        let draft = Uuid::now_v7();
+        self.write_and_save(draft, "start").await;
+        let original = self.message(draft);
+        self.go_offline().await;
+        self.save_elsewhere(original, "theirs");
+        self.write(draft, "mine").await;
+        self.save(draft).await;
+        (draft, original)
+    }
+
+    async fn change(&self, changes: Vec<LabelChange>, undoing: Option<i64>) -> LabelsDone {
+        let done = self.engine.change_labels(self.mailbox, changes, undoing);
+        done.await.unwrap()
+    }
+
+    /// As the list does.
+    async fn delete(&self, message_ids: Vec<Uuid>) -> LabelsDone {
+        let change = LabelChange {
+            message_ids,
+            add: vec![self.server.label(self.mailbox, LabelRole::Trash)],
+            remove: vec![],
+        };
+        self.change(vec![change], None).await
+    }
+
+    async fn undo(&self, done: &LabelsDone) {
+        self.change(opposite(&done.changes), done.at).await;
+        self.settle().await;
+    }
+
+    async fn redo(&self, done: &LabelsDone) {
+        self.change(done.changes.clone(), done.at).await;
+        self.settle().await;
+    }
+
+    async fn star(&self, message: Uuid, set: bool, undoing: Option<i64>) -> FlagDone {
+        let ids = vec![message];
+        let flag = Flag::Starred;
+        let done = self
+            .engine
+            .set_flag(self.mailbox, ids, flag, set, undoing)
+            .await;
+        done.unwrap()
+    }
+
+    /// Long enough for all that waits to go, and its answers to come.
+    async fn settle(&self) {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+
+    fn held(&self, message: Uuid) -> Message {
+        let mut held = copy_of(&self.server, self.mailbox).messages.into_iter();
+        held.find(|held| held.id == message).unwrap()
+    }
+
+    /// The draft on the server that says this.
+    fn saying(&self, text: &str) -> Uuid {
+        let drafts = self.server.drafts(self.mailbox);
+        let mut drafts = drafts.into_iter();
+        drafts.find(|(_, raw)| read(raw).text == text).unwrap().0
+    }
+
+    /// Whether the Message is in Trash, which the Mac and the server agree on.
+    fn is_in_trash(&self, message: Uuid) -> bool {
+        let trash = self.server.label(self.mailbox, LabelRole::Trash);
+        let shown = self.shown(message).labels.contains(&trash);
+        assert_eq!(self.held(message).labels.contains(&trash), shown);
+        shown
+    }
+
+    fn is_starred(&self, message: Uuid) -> bool {
+        let shown = self.shown(message).flags.contains(&Flag::Starred);
+        let held = self.held(message).flags.contains(&Flag::Starred);
+        assert_eq!(held, shown);
+        shown
+    }
+}
+
+/// The window has closed by the time that the server answers, so nothing is left of what it held.
+#[tokio::test(start_paused = true)]
+async fn undoing_the_delete_of_a_draft_follows_the_copy_the_server_kept() {
+    for from_its_window in [true, false] {
+        let mac = Mac::new().await;
+        let (draft, original) = mac.torn().await;
+        let theirs = mac.held(original);
+        let deleted = if from_its_window {
+            let deleted = mac.engine.trash_draft(mac.mailbox, draft).await;
+            deleted.unwrap()
+        } else {
+            mac.delete(vec![original]).await
+        };
+        let discarded = mac.engine.discard_draft(mac.mailbox, draft);
+        discarded.await.unwrap();
+        mac.go_online().await;
+        let copy = mac.saying("mine");
+        assert!(mac.is_in_trash(copy));
+
+        mac.undo(&deleted).await;
+        assert!(!mac.is_in_trash(copy), "this Mac's is out of Trash");
+        assert_eq!(mac.held(original), theirs);
+
+        mac.redo(&deleted).await;
+        assert!(mac.is_in_trash(copy));
+        assert_eq!(mac.held(original), theirs, "the other's never changes");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn undoing_a_star_follows_the_copy_the_server_kept() {
+    let mac = Mac::new().await;
+    let (_, original) = mac.torn().await;
+    let theirs = mac.held(original);
+    let starred = mac.star(original, true, None).await;
+    mac.go_online().await;
+    let copy = mac.saying("mine");
+    assert!(mac.is_starred(copy));
+
+    mac.star(original, false, starred.at).await;
+    mac.settle().await;
+    assert!(!mac.is_starred(copy));
+
+    mac.star(original, true, starred.at).await;
+    mac.settle().await;
+    assert!(mac.is_starred(copy));
+    assert_eq!(mac.held(original), theirs);
+}
+
+/// It was made to the draft both Macs had, which is the other's by now. The undo is for that one
+/// though it is made after the save, whether or not the server has answered that.
+#[tokio::test(start_paused = true)]
+async fn undoing_what_was_done_before_the_save_stays_with_the_first_message() {
+    for is_answered in [true, false] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "start").await;
+        let original = mac.message(draft);
+        let starred = mac.star(original, true, None).await;
+        mac.settle().await;
+        mac.go_offline().await;
+        mac.save_elsewhere(original, "theirs");
+        mac.write(draft, "mine").await;
+        mac.save(draft).await;
+        if is_answered {
+            mac.go_online().await;
+        }
+
+        mac.star(original, false, starred.at).await;
+        if !is_answered {
+            mac.go_online().await;
+        }
+        mac.settle().await;
+        assert!(!mac.is_starred(original), "answered: {is_answered}");
+        let copy = mac.held(mac.saying("mine"));
+
+        mac.star(original, true, starred.at).await;
+        mac.settle().await;
+        assert!(mac.is_starred(original));
+        assert_eq!(mac.held(copy.id), copy);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_done_to_the_other_macs_draft_and_undone_is_for_that_one() {
+    let mac = Mac::new().await;
+    let (_, original) = mac.torn().await;
+    mac.delete(vec![original]).await;
+    mac.go_online().await;
+    let copy = mac.held(mac.saying("mine"));
+
+    let deleted = mac.delete(vec![original]).await;
+    let starred = mac.star(original, true, None).await;
+    mac.settle().await;
+    assert!(mac.is_in_trash(original) && mac.is_starred(original));
+
+    mac.star(original, false, starred.at).await;
+    mac.undo(&deleted).await;
+    assert!(!mac.is_in_trash(original) && !mac.is_starred(original));
+    mac.redo(&deleted).await;
+    assert!(mac.is_in_trash(original));
+    assert_eq!(mac.held(copy.id), copy, "this Mac's never changes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_between_an_undo_and_its_redo_changes_what_the_redo_is_for() {
+    let mac = Mac::new().await;
+    let (_, original) = mac.torn().await;
+    let theirs = mac.held(original);
+    let deleted = mac.delete(vec![original]).await;
+    mac.change(opposite(&deleted.changes), deleted.at).await;
+    mac.go_online().await;
+    let copy = mac.saying("mine");
+    assert!(!mac.is_in_trash(copy));
+
+    mac.redo(&deleted).await;
+    assert!(mac.is_in_trash(copy));
+    mac.undo(&deleted).await;
+    assert!(!mac.is_in_trash(copy));
+    assert_eq!(mac.held(original), theirs);
+}
+
+/// The other Mac changes the copy too, before the next save of it gets there.
+#[tokio::test(start_paused = true)]
+async fn an_undo_follows_a_draft_kept_as_another_twice() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let original = mac.message(draft);
+    mac.save_elsewhere(original, "theirs");
+    let (answered, release) = mac.server.gate_answer(saves);
+    mac.write(draft, "mine").await;
+    mac.save(draft).await;
+    answered.await.unwrap();
+    let first = mac.saying("mine");
+    mac.write(draft, "mine, longer").await;
+    mac.save(draft).await;
+    let deleted = mac.delete(vec![original]).await;
+    mac.save_elsewhere(first, "theirs too");
+    mac.idle_after(|| release.send(()).unwrap()).await;
+    mac.settle().await;
+    let second = mac.saying("mine, longer");
+    assert!(![original, first].contains(&second));
+    assert!(mac.is_in_trash(second));
+    let theirs = [original, first].map(|id| mac.held(id));
+
+    let now = mac
+        .store()
+        .messages_now(mac.mailbox, &[original], deleted.at.unwrap());
+    assert_eq!(now.unwrap(), [second]);
+    mac.undo(&deleted).await;
+    assert!(!mac.is_in_trash(second));
+    mac.redo(&deleted).await;
+    assert!(mac.is_in_trash(second));
+    assert_eq!([original, first].map(|id| mac.held(id)), theirs);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_undo_for_several_messages_follows_the_one_that_is_a_draft() {
+    let mac = Mac::new().await;
+    let mail = [mac.deliver("one"), mac.deliver("two")];
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    let (_, original) = mac.torn().await;
+    let theirs = mac.held(original);
+    let deleted = mac.delete(vec![mail[0], original, mail[1]]).await;
+    mac.go_online().await;
+    let all = [mail[0], mac.saying("mine"), mail[1]];
+    assert_eq!(all.map(|id| mac.is_in_trash(id)), [true; 3]);
+
+    mac.undo(&deleted).await;
+    assert_eq!(all.map(|id| mac.is_in_trash(id)), [false; 3]);
+    mac.redo(&deleted).await;
+    assert_eq!(all.map(|id| mac.is_in_trash(id)), [true; 3]);
+    assert_eq!(mac.held(original), theirs);
 }

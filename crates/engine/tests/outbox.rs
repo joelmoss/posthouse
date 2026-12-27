@@ -202,9 +202,10 @@ impl Device {
     async fn set(&self, flag: Flag, set: bool) -> Vec<Uuid> {
         let ids = vec![self.message.id];
         self.engine
-            .set_flag(self.mailbox, ids, flag, set)
+            .set_flag(self.mailbox, ids, flag, set, None)
             .await
             .unwrap()
+            .message_ids
     }
 
     /// The Flags the reader shows on the Message.
@@ -711,8 +712,10 @@ async fn a_long_outbox_goes_in_batches_the_server_takes_in_order() {
     d.server.set_offline(true);
     d.recorder.failure_after(|| d.engine.sync_now()).await;
     let store = d.store();
-    let many = d.engine.set_flag(d.mailbox, many, Flag::Starred, true);
-    assert_eq!(many.await.unwrap().len(), 1500);
+    let many = d
+        .engine
+        .set_flag(d.mailbox, many, Flag::Starred, true, None);
+    assert_eq!(many.await.unwrap().message_ids.len(), 1500);
     for n in 0..120 {
         d.set(Flag::Read, n % 2 == 0).await;
     }
@@ -817,7 +820,7 @@ async fn an_action_on_its_way_in_as_the_device_is_revoked_may_have_been_lost() {
     });
     has_begun.recv().unwrap();
     let ids = vec![d.message.id];
-    let mut change = Box::pin(d.engine.set_flag(d.mailbox, ids, Flag::Starred, true));
+    let mut change = Box::pin(d.engine.set_flag(d.mailbox, ids, Flag::Starred, true, None));
     // Its task runs up to the write while this one waits its turn.
     assert!(futures::poll!(&mut change).is_pending());
     tokio::task::yield_now().await;
@@ -961,7 +964,8 @@ impl Mixed {
 
     async fn change(&self, changes: Vec<LabelChange>) -> Vec<LabelChange> {
         let d = &self.device;
-        d.engine.change_labels(d.mailbox, changes).await.unwrap()
+        let done = d.engine.change_labels(d.mailbox, changes, None).await;
+        done.unwrap().changes
     }
 
     /// As the app does: only the Messages in Inbox.
@@ -1105,7 +1109,7 @@ async fn archiving_brings_a_thread_into_the_archive_and_tells_both_views() {
         remove: vec![inbox.label_id],
     };
     d.engine
-        .change_labels(mailbox_id, vec![change])
+        .change_labels(mailbox_id, vec![change], None)
         .await
         .unwrap();
 
@@ -1154,7 +1158,10 @@ async fn a_label_the_device_holds_can_become_the_archive() {
         add: vec![own],
         remove: vec![d.server.label(d.mailbox, LabelRole::Inbox)],
     };
-    engine.change_labels(d.mailbox, vec![change]).await.unwrap();
+    engine
+        .change_labels(d.mailbox, vec![change], None)
+        .await
+        .unwrap();
     let view = View {
         mailbox_id: d.mailbox,
         label_id: own,
@@ -1484,10 +1491,10 @@ async fn a_change_of_labels_to_many_messages_is_split() {
 
     let done = d
         .engine
-        .change_labels(d.mailbox, vec![change.clone()])
+        .change_labels(d.mailbox, vec![change.clone()], None)
         .await;
 
-    assert_eq!(done.unwrap(), [change]);
+    assert_eq!(done.unwrap().changes, [change]);
     d.recorder.until(|| d.recorder.idles() > idles).await;
     let sizes: Vec<_> = d.server.acted(d.mailbox).iter().map(names).collect();
     assert_eq!(sizes, [1000, 500]);
@@ -1602,8 +1609,11 @@ async fn deleting_one_message_takes_it_out_of_its_threads_other_rows() {
         .filter(|id| *id != gone.id)
         .collect();
     for (messages, flag) in [(rest, Flag::Read), (vec![gone.id], Flag::Starred)] {
-        let set = d.engine.set_flag(d.mailbox, messages, flag, true).await;
-        assert!(!set.unwrap().is_empty());
+        let set = d
+            .engine
+            .set_flag(d.mailbox, messages, flag, true, None)
+            .await;
+        assert!(!set.unwrap().message_ids.is_empty());
     }
     let row = m.row_in(m.inbox).unwrap();
     assert!(row.unread && row.starred);

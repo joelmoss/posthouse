@@ -220,12 +220,55 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var unsent: Result<UInt32, EngineError> = .success(0)
     public var dropped: [DroppedAction] = []
 
+    /// How many changes were made, which the last is named by.
+    private var changesMade: Int64 = 0
+    /// Each draft kept as another, with how many changes had been made by then.
+    private var keptAs: [(old: Uuid, new: Uuid, after: Int64)] = []
+
+    /// The server answers that it kept this Mac's save of the draft as another Message, which gets
+    /// what was done to it here. The first is as another Mac left it. The engine's own tests cover
+    /// which changes those are: here it is every one.
+    @discardableResult
+    public func keepAsAnother(_ old: Uuid, theirs: [Uuid]) -> Uuid {
+        lock.withLock {
+            let new = UUID()
+            for (thread, var messages) in _threadMessages {
+                guard let index = messages.firstIndex(where: { $0.id == old }) else { continue }
+                var ours = messages[index]
+                (ours.id, ours.threadId) = (new, new)
+                (messages[index].labels, messages[index].flags) = (theirs, [.read])
+                _threadMessages[thread] = messages
+                _threadMessages[new] = [ours]
+            }
+            for (id, state) in _draftStates where state.messageId == old {
+                _draftStates[id]?.messageId = new
+            }
+            keptAs.append((old, new, changesMade))
+            return new
+        }
+    }
+
+    /// With the lock held.
+    private func now(_ messageIDs: [Uuid], at: Int64?) -> [Uuid] {
+        guard let at else { return messageIDs }
+        return keptAs.filter { at <= $0.after }.reduce(messageIDs) { ids, kept in
+            ids.map { $0 == kept.old ? kept.new : $0 }
+        }
+    }
+
+    public override func messagesNow(
+        mailboxId: Uuid, messageIds: [Uuid], at: Int64
+    ) throws -> [Uuid] {
+        lock.withLock { now(messageIds, at: at) }
+    }
+
     /// Changes `threadMessages`, but not the rows, and says nothing: a test yields `viewsChanged`.
     public override func setFlag(
-        mailboxId: Uuid, messageIds: [Uuid], flag: Flag, set: Bool
-    ) async throws -> [Uuid] {
+        mailboxId: Uuid, messageIds: [Uuid], flag: Flag, set: Bool, undoing: Int64? = nil
+    ) async throws -> FlagDone {
         await onFlag()
         return try lock.withLock {
+            let messageIds = now(messageIds, at: undoing)
             if flagsRefused { throw EngineError.SignedOut }
             if failNextFlag {
                 failNextFlag = false
@@ -247,7 +290,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                 _threadMessages[thread] = messages
             }
             _flagChanges.append(FlagChange(changed, flag, set))
-            return changed
+            changesMade += 1
+            return FlagDone(
+                messageIds: changed, at: changed.isEmpty ? nil : undoing ?? changesMade)
         }
     }
 
@@ -259,8 +304,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     /// Changes `threadMessages` as `setFlag` does.
     public override func changeLabels(
-        mailboxId: Uuid, changes: [LabelChange]
-    ) async throws -> [LabelChange] {
+        mailboxId: Uuid, changes: [LabelChange], undoing: Int64? = nil
+    ) async throws -> LabelsDone {
         onLabels(changes)
         return try lock.withLock {
             if failNextFlag {
@@ -269,9 +314,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             }
             var done: [LabelChange] = []
             for change in changes {
+                let messageIDs = now(change.messageIds, at: undoing)
                 for (thread, var messages) in _threadMessages {
                     for index in messages.indices
-                    where change.messageIds.contains(messages[index].id) {
+                    where messageIDs.contains(messages[index].id) {
                         let before = messages[index].labels
                         var after = before + change.add.filter { !before.contains($0) }
                         after.removeAll(where: change.remove.contains)
@@ -287,7 +333,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                 }
             }
             _labelChanges.append(done)
-            return done
+            changesMade += 1
+            return LabelsDone(changes: done, at: done.isEmpty ? nil : undoing ?? changesMade)
         }
     }
 
@@ -493,14 +540,14 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public override func strandedDrafts() throws -> [StrandedDraft] { stranded }
 
     /// What was typed is in `drafts`, saved or not.
-    public override func trashDraft(mailboxId: Uuid, id: Uuid) async throws -> [LabelChange] {
+    public override func trashDraft(mailboxId: Uuid, id: Uuid) async throws -> LabelsDone {
         let message = try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }
             _draftCalls.append("trash")
             return _draftStates[id]?.messageId
         }
         let trash = try labels(mailboxId: mailboxId).first { $0.role == .trash }
-        guard let message, let trash else { return [] }
+        guard let message, let trash else { return LabelsDone(changes: [], at: nil) }
         let change = LabelChange(messageIds: [message], add: [trash.id], remove: [])
         return try await changeLabels(mailboxId: mailboxId, changes: [change])
     }

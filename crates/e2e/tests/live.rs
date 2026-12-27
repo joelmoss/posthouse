@@ -195,8 +195,10 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
         .unwrap();
 
     for ((engine, _), flag) in devices.iter().zip([Flag::Starred, Flag::Read]) {
-        let changed = engine.set_flag(mailbox, vec![message], flag, true).await;
-        assert_eq!(changed, Ok(vec![message]));
+        let changed = engine
+            .set_flag(mailbox, vec![message], flag, true, None)
+            .await;
+        assert_eq!(changed.unwrap().message_ids, [message]);
     }
 
     for (engine, recorder) in &devices {
@@ -365,8 +367,11 @@ async fn junk_changes_threads_on_both_devices(db: PgPool) {
         add: vec![junk],
         remove: vec![inbox],
     };
-    let marked = devices[0].0.change_labels(mailbox, vec![change]).await;
-    assert_eq!(marked.unwrap().len(), 1);
+    let marked = devices[0]
+        .0
+        .change_labels(mailbox, vec![change], None)
+        .await;
+    assert_eq!(marked.unwrap().changes.len(), 1);
     let mut own = Vec::new();
     for (engine, recorder) in &devices {
         let store = engine.store().unwrap();
@@ -386,8 +391,11 @@ async fn junk_changes_threads_on_both_devices(db: PgPool) {
         add: vec![inbox],
         remove: vec![junk],
     };
-    let marked = devices[1].0.change_labels(mailbox, vec![change]).await;
-    assert_eq!(marked.unwrap().len(), 1);
+    let marked = devices[1]
+        .0
+        .change_labels(mailbox, vec![change], None)
+        .await;
+    assert_eq!(marked.unwrap().changes.len(), 1);
     for (engine, recorder) in &devices {
         let store = engine.store().unwrap();
         recorder
@@ -462,7 +470,10 @@ async fn a_reply_after(db: PgPool, moved_to: LabelRole) {
         moved.sort_unstable();
     }
 
-    engine.change_labels(mailbox, vec![change]).await.unwrap();
+    engine
+        .change_labels(mailbox, vec![change], None)
+        .await
+        .unwrap();
     recorder.wait_for(settled).await;
     assert_eq!(labels(), [moved.clone()]);
     server
@@ -723,7 +734,10 @@ async fn change_labels_at_random(
             add: if random.bool() { vec![add] } else { vec![] },
             remove,
         };
-        engine.change_labels(mailbox, vec![change]).await.unwrap();
+        engine
+            .change_labels(mailbox, vec![change], None)
+            .await
+            .unwrap();
     }
 }
 
@@ -782,7 +796,7 @@ async fn two_devices_that_change_labels_offline_agree_once_both_are_back(db: PgP
         engine.stop().await;
         let label = engine.create_label(mailbox, name.into()).await.unwrap();
         let added = change(vec![label], vec![]);
-        engine.change_labels(mailbox, added).await.unwrap();
+        engine.change_labels(mailbox, added, None).await.unwrap();
         made.push(label);
     }
 
@@ -819,7 +833,10 @@ async fn two_devices_that_change_labels_offline_agree_once_both_are_back(db: PgP
     for ((engine, _), label) in devices.iter().zip([inbox, made[0]]) {
         engine.stop().await;
         let taken_off = change(vec![], vec![label]);
-        engine.change_labels(mailbox, taken_off).await.unwrap();
+        engine
+            .change_labels(mailbox, taken_off, None)
+            .await
+            .unwrap();
     }
     for device in &devices {
         go_online(device).await;

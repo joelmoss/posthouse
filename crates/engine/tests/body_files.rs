@@ -255,7 +255,7 @@ async fn quitting_during_a_delete_a_download_began_keeps_what_was_lost() {
     h.engine.stop().await;
     let star = h
         .engine
-        .set_flag(h.mailbox, vec![message.id], Flag::Starred, true);
+        .set_flag(h.mailbox, vec![message.id], Flag::Starred, true, None);
     star.await.unwrap();
     // Some of the directory won't go, and saying so holds the delete up.
     let stuck = h.data_dir().join("stuck");

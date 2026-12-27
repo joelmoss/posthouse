@@ -1123,7 +1123,8 @@ new raw message first, then names it:
   an outbox can wait.
 - On replay, the Device moves any later outbox Actions for that draft to the
   new ID, and gives its next save another `Message-ID`, so that the two drafts are two
-  messages if both are sent. The exception is a `send` when `saved_because` is `sent`: the message
+  messages if both are sent. An undo counts as later only if what it undoes was, even when it is
+  made after the answer. The exception is a `send` when `saved_because` is `sent`: the message
   has already gone out once, so the Device drops the send, keeps the new draft,
   and tells the person.
 

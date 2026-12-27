@@ -19,7 +19,8 @@ use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
 use crate::store::{
-    self, DraftContent, LabelChange, LabelRefusal, LastMe, OpenDraft, Store, View, Writes,
+    self, DraftContent, FlagDone, LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft, Store,
+    View, Writes,
 };
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
@@ -513,32 +514,39 @@ impl Engine {
     /// Sets or clears a Flag on each of these Messages that doesn't show it so already, and returns
     /// those, for an undo to put back. The Action is in the outbox before this returns, so it
     /// outlasts the app, and every read shows it. The server is told once it can be reached.
+    ///
+    /// An undo or a redo of a change names that as `undoing`, by the `at` it returned. It is then for
+    /// whichever Messages that change came to be for, should the server keep a draft as another.
     pub async fn set_flag(
         &self,
         mailbox_id: Uuid,
         message_ids: Vec<Uuid>,
         flag: Flag,
         set: bool,
-    ) -> Result<Vec<Uuid>, EngineError> {
-        self.queue(mailbox_id, move |w, now| {
-            w.set_flag(mailbox_id, &message_ids, flag, set, now)
-        })
-        .await
+        undoing: Option<i64>,
+    ) -> Result<FlagDone, EngineError> {
+        let done = self.queue(mailbox_id, move |w, now| {
+            let done = w.set_flag(mailbox_id, &message_ids, flag, set, undoing, now)?;
+            Ok(done.at.map(|_| done).into_iter().collect())
+        });
+        Ok(done.await?.pop().unwrap_or_default())
     }
 
     /// Makes each change to those of its Messages that it alters, and returns what that did to
     /// them, whose opposite is an undo. An undo of several changes that touch the same Messages
-    /// must also reverse their order. All of it is in the outbox before this returns, as for
-    /// [`Engine::set_flag`].
+    /// must also reverse their order. All of it is in the outbox before this returns, and `undoing`
+    /// says what it undoes, as for [`Engine::set_flag`].
     pub async fn change_labels(
         &self,
         mailbox_id: Uuid,
         changes: Vec<LabelChange>,
-    ) -> Result<Vec<LabelChange>, EngineError> {
-        self.queue(mailbox_id, move |w, now| {
-            w.change_labels(mailbox_id, &changes, now)
-        })
-        .await
+        undoing: Option<i64>,
+    ) -> Result<LabelsDone, EngineError> {
+        let done = self.queue(mailbox_id, move |w, now| {
+            let done = w.change_labels(mailbox_id, &changes, undoing, now)?;
+            Ok(done.at.map(|_| done).into_iter().collect())
+        });
+        Ok(done.await?.pop().unwrap_or_default())
     }
 
     /// Makes a Label, and returns its ID, which can be put on mail at once. It is kept, shown and
@@ -639,22 +647,18 @@ impl Engine {
 
     /// Moves a draft being written to Trash, with what was last typed into it, whatever its Message
     /// has become. Returns what that did, as [`Engine::change_labels`] does.
-    pub async fn trash_draft(
-        &self,
-        mailbox_id: Uuid,
-        id: Uuid,
-    ) -> Result<Vec<LabelChange>, EngineError> {
+    pub async fn trash_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<LabelsDone, EngineError> {
         let done = self
             .queue(mailbox_id, move |w, now| {
                 let (is_saved, moved) = w.trash_draft(mailbox_id, id, now)?;
-                let is_changed = is_saved || !moved.is_empty();
+                let is_changed = is_saved || moved.at.is_some();
                 Ok(if is_changed { vec![moved] } else { vec![] })
             })
             .await?;
         if !done.is_empty() {
             self.start_saving(mailbox_id);
         }
-        Ok(done.into_iter().flatten().collect())
+        Ok(done.into_iter().next().unwrap_or_default())
     }
 
     /// A save needn't wait for a pass to end. After a failure, it does.

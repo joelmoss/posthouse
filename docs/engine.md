@@ -61,10 +61,11 @@ store.write(move |w| {
 | `message_labels` | The Labels each Message carries |
 | `threads` | One row for a Thread's Messages in Trash and one for the rest, if it has any, with the outbox laid over them |
 | `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages, and which of the Thread's rows the View lists. A Message in Trash counts only towards Trash |
-| `outbox` | The Actions taken here, in order, until each one's result has synced, with that result |
+| `outbox` | The Actions taken here, in order, until each one's result has synced, with that result, and for an undo or a redo, the position of the change it is of |
 | `outbox_messages` | The Messages each Action in the outbox names |
 | `outbox_drafts` | The `save_draft`s in the outbox, with what each one's Message says, and whether it has been tried |
 | `drafts` | Each draft being written here, as typed, the hash of the raw message that holds all of it, if one was queued or opened, that of the one it was written from, and the History the server had it in, if its Mailbox has gone |
+| `drafts_saved_as` | The last 1,000 times that the server kept a save as another Message: which it was and is, and the positions in the outbox of what had been done to it since that save, for an undo |
 | `draft_raws` | The raw messages of the drafts written or opened here, while a draft or a save names them |
 | `outbox_labels` | The Actions in the outbox that make, rename or delete a Label, and which |
 | `replaced_labels` | The IDs that Labels were known by here before the server's took their place |
@@ -200,6 +201,9 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   `change_flags` for the Messages that don't already show the Flag so, and returns
   those, for an undo. Two calls apply in order only if the second waits for the
   first.
+- **Undoing one,** or making it again, is another Action. It names the first by the `at` that
+  `set_flag`, `change_labels` or `trash_draft` returned, as `undoing`, and gives the Messages as they
+  were then. A draft among them [may be another by now](#drafts). `at` is a position in the outbox.
 - **Labels.** `Engine::change_labels(mailbox, changes)` queues a `change_labels` for
   the Messages that each `LabelChange` alters, all in one write. It returns what
   that did to them, with one `LabelChange` for each set of Labels that came and
@@ -349,6 +353,13 @@ it back.
   has saved it, the next save here comes back with `saved_as`, and `draft_saved_as` points the draft
   and whatever waits for it at the copy. A save already waiting is built again, with the copy's own
   `Message-ID`.
+- **Undoing what was done to a draft** is for whichever Message that came to be for. What was done
+  since the save that came back with `saved_as` is for the copy. What was done before it, or once the
+  answer was here, is for the Message it named. An undo or a redo goes by when the first change was
+  made, not by when it is made itself, both while it waits in the outbox and as it joins it.
+  `drafts_saved_as` keeps what that takes, since the undo can come long after the Action and the
+  draft's window have gone. `messages_now(mailbox, messages, at)` says which Messages an undo is for,
+  so that the app can show one that has yet to be made.
 - **What isn't lost.** On `start()`, a draft typed and never saved is saved. A save waits however long
   the Mac is offline. If the server rejects one, or its Mailbox goes, the person is told, and the text
   stays in `drafts` to be saved again. A draft over 25 MB fails with `DraftTooLarge` and stays here.
@@ -985,8 +996,8 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
 - `Auth` and `Engine`, as objects. `Engine` takes the engine's calls and its
   reads: `mailboxes()`, `labels(mailbox_id)`, `row_count(view)`,
   `rows(view, offset, limit)` and `thread(mailbox_id, thread_id)`, the
-  Thread's Messages, with `unsent_actions()`, `dropped_actions()`, `draft_of()` and
-  `draft_state()`. The app reads through `Engine`, with no store object.
+  Thread's Messages, with `unsent_actions()`, `dropped_actions()`, `draft_of()`,
+  `draft_state()` and `messages_now()`. The app reads through `Engine`, with no store object.
 - `TokenStore`, `Observer` and `EngineLogger`, as traits the app implements.
   `TokenStore.save` throws a `TokenSaveError` when it can't keep a pair.
 - Records for the token pair, Mailboxes, Labels (`MailLabel`), Views

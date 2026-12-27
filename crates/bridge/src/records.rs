@@ -532,6 +532,42 @@ impl From<LabelChange> for engine_store::LabelChange {
     }
 }
 
+/// What a change of Labels did, for an undo.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LabelsDone {
+    /// What it did to the Messages it altered, whose opposite is an undo.
+    pub changes: Vec<LabelChange>,
+    /// What an undo or a redo of it names it by. `None` if it altered nothing.
+    pub at: Option<i64>,
+}
+
+impl From<engine_store::LabelsDone> for LabelsDone {
+    fn from(done: engine_store::LabelsDone) -> LabelsDone {
+        LabelsDone {
+            changes: done.changes.into_iter().map(Into::into).collect(),
+            at: done.at,
+        }
+    }
+}
+
+/// What setting or clearing a Flag did, for an undo.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FlagDone {
+    /// Those that didn't show it so already.
+    pub message_ids: Vec<Uuid>,
+    /// What an undo or a redo of it names it by. `None` if it altered nothing.
+    pub at: Option<i64>,
+}
+
+impl From<engine_store::FlagDone> for FlagDone {
+    fn from(done: engine_store::FlagDone) -> FlagDone {
+        FlagDone {
+            message_ids: done.message_ids,
+            at: done.at,
+        }
+    }
+}
+
 /// An Action the outbox gave up, whose effect has gone.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DroppedAction {

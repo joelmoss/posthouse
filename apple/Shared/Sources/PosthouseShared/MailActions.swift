@@ -204,9 +204,15 @@ public final class MailActions {
         let id = UUID()
         /// Two Mailboxes can each have a Thread with this ID, since a new draft's has the draft's.
         var mailboxID: Uuid
-        var threadID: Uuid
+        /// Nil for an undo or a redo, whose Messages alone say. They can be in other Threads by now,
+        /// and in more than one.
+        var threadID: Uuid?
         /// What it does to the Thread's Messages, once those before it have been made.
         var changes: ([Message], SystemLabels) -> [LabelChange]
+
+        func isFor(_ threadID: Uuid, in mailboxID: Uuid) -> Bool {
+            self.mailboxID == mailboxID && (self.threadID ?? threadID) == threadID
+        }
     }
 
     init(session: Session) {
@@ -443,7 +449,7 @@ public final class MailActions {
     }
 
     private func isPending(_ threadID: Uuid, in mailboxID: Uuid) -> Bool {
-        pending.contains { ($0.mailboxID, $0.threadID) == (mailboxID, threadID) }
+        pending.contains { $0.isFor(threadID, in: mailboxID) }
     }
 
     /// The Thread's Messages as they will be once the moves asked for are made. One that the store
@@ -451,7 +457,7 @@ public final class MailActions {
     private func afterPending(
         _ messages: [Message], of threadID: Uuid, in mailboxID: Uuid, labels: SystemLabels
     ) -> [Message] {
-        let pending = pending.filter { ($0.mailboxID, $0.threadID) == (mailboxID, threadID) }
+        let pending = pending.filter { $0.isFor(threadID, in: mailboxID) }
         return pending.reduce(into: messages) { messages, move in
             for change in move.changes(messages, labels) {
                 for index in messages.indices
@@ -487,8 +493,7 @@ public final class MailActions {
             let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
             let labels = changes(thread, try engine.systemLabels(of: mailboxID))
             guard !labels.isEmpty else { return }
-            let change = Change(
-                mailboxID: mailboxID, what: .labels(labels, of: threadID, move, undone: false))
+            let change = Change(mailboxID: mailboxID, what: .labels(labels, move, undone: false))
             let changed = try await actions.make(change, engine: engine, quietly: false)
             if let undo, !changed.isEmpty {
                 let name = move.title(oneMessage: messageID != nil)
@@ -510,10 +515,10 @@ public final class MailActions {
         }
         enqueue(byPerson: true, pending: pending) { actions, engine in
             let done = try await engine.trashDraft(mailboxId: mailboxID, id: id)
-            guard let messageID = done.first?.messageIds.first else { return }
-            let threadID = try engine.thread(of: messageID, in: mailboxID) ?? threadID
             let change = Change(
-                mailboxID: mailboxID, what: .labels(done, of: threadID, .delete, undone: false))
+                mailboxID: mailboxID, what: .labels(done.changes, .delete, undone: false),
+                at: done.at)
+            guard !change.isEmpty else { return }
             actions.announce(change.outcome, false)
             if let undo {
                 let name = MailMove.delete.title(oneMessage: true)
@@ -545,26 +550,37 @@ public final class MailActions {
         enum What {
             case flag(MarkedFlag, set: Bool, messageIDs: [Uuid])
             /// Moving the Thread's Messages, or putting back what that changed.
-            case labels([LabelChange], of: Uuid, MailMove, undone: Bool)
+            case labels([LabelChange], MailMove, undone: Bool)
         }
         var mailboxID: Uuid
         var what: What
+        /// What the engine calls it once it has been made, which undoing it or making it again names.
+        /// The server can keep a draft as another Message at any time, so only the engine knows which
+        /// Messages those are for.
+        var at: Int64?
 
         var isEmpty: Bool {
             switch what {
             case .flag(_, _, let messageIDs): messageIDs.isEmpty
-            case .labels(let changes, _, _, _): changes.isEmpty
+            case .labels(let changes, _, _): changes.isEmpty
             }
         }
 
-        /// What it is while it waits, if it changes Labels. Its Messages may be in another Thread
-        /// than when it was made, as after one was marked as Junk.
+        /// What it is while it waits, if it changes Labels. Its Messages are asked for each time, as
+        /// they can become others meanwhile.
         @MainActor
         func pending(_ engine: Engine?) -> Pending? {
-            guard case .labels(let changes, let threadID, _, _) = what else { return nil }
-            let now = try? engine?.thread(of: changes.first?.messageIds.first, in: mailboxID)
-            return Pending(mailboxID: mailboxID, threadID: now ?? threadID) { _, labels in
-                resolved(changes, labels)
+            guard case .labels(let changes, _, _) = what else { return nil }
+            return Pending(mailboxID: mailboxID) { _, labels in
+                resolved(changes, labels).map { change in
+                    var change = change
+                    let now = at.flatMap {
+                        try? engine?.messagesNow(
+                            mailboxId: mailboxID, messageIds: change.messageIds, at: $0)
+                    }
+                    change.messageIds = now ?? change.messageIds
+                    return change
+                }
             }
         }
 
@@ -589,10 +605,10 @@ public final class MailActions {
 
         private var onlyTakesOff: Bool {
             switch what {
-            case .labels(_, _, .label(_, _, on: false), undone: false),
-                .labels(_, _, .label(_, _, on: true), undone: true),
-                .labels(_, _, .takeOutOfTrash, undone: false),
-                .labels(_, _, .delete, undone: true):
+            case .labels(_, .label(_, _, on: false), undone: false),
+                .labels(_, .label(_, _, on: true), undone: true),
+                .labels(_, .takeOutOfTrash, undone: false),
+                .labels(_, .delete, undone: true):
                 true
             default: false
             }
@@ -600,7 +616,7 @@ public final class MailActions {
 
         private var putsInJunk: Bool {
             switch what {
-            case .labels(_, _, .junk, undone: false), .labels(_, _, .notJunk, undone: true): true
+            case .labels(_, .junk, undone: false), .labels(_, .notJunk, undone: true): true
             default: false
             }
         }
@@ -609,17 +625,17 @@ public final class MailActions {
         var outcome: String {
             switch what {
             case .flag(let flag, let set, _): flag.outcome(set: set)
-            case .labels(_, _, .archive, let undone): undone ? "Moved back to Inbox" : "Archived"
-            case .labels(_, _, .delete, undone: false),
-                .labels(_, _, .takeOutOfTrash, undone: true):
+            case .labels(_, .archive, let undone): undone ? "Moved back to Inbox" : "Archived"
+            case .labels(_, .delete, undone: false),
+                .labels(_, .takeOutOfTrash, undone: true):
                 "Moved to Trash"
-            case .labels(_, _, .delete, undone: true),
-                .labels(_, _, .takeOutOfTrash, undone: false):
+            case .labels(_, .delete, undone: true),
+                .labels(_, .takeOutOfTrash, undone: false):
                 "Moved out of Trash"
-            case .labels(_, _, .junk, let undone): undone ? "Moved out of Junk" : "Marked as junk"
-            case .labels(_, _, .notJunk, let undone):
+            case .labels(_, .junk, let undone): undone ? "Moved out of Junk" : "Marked as junk"
+            case .labels(_, .notJunk, let undone):
                 undone ? "Moved back to Junk" : "Marked as not junk"
-            case .labels(_, _, .label(_, let name, let on), let undone):
+            case .labels(_, .label(_, let name, let on), let undone):
                 on != undone ? "Added label \(name)" : "Removed label \(name)"
             }
         }
@@ -629,11 +645,11 @@ public final class MailActions {
             switch what {
             case .flag(let flag, let set, let messageIDs):
                 opposite.what = .flag(flag, set: !set, messageIDs: messageIDs)
-            case .labels(let changes, let id, let move, let undone):
+            case .labels(let changes, let move, let undone):
                 opposite.what = .labels(
                     changes.map {
                         LabelChange(messageIds: $0.messageIds, add: $0.remove, remove: $0.add)
-                    }, of: id, move, undone: !undone)
+                    }, move, undone: !undone)
             }
             return opposite
         }
@@ -684,20 +700,25 @@ public final class MailActions {
         var changed = change
         switch change.what {
         case .flag(let flag, let set, let messageIDs):
-            let changedIDs = try await engine.setFlag(
-                mailboxId: change.mailboxID, messageIds: messageIDs, flag: flag.flag, set: set)
-            changed.what = .flag(flag, set: set, messageIDs: changedIDs)
-        case .labels(let changes, let id, let move, let undone):
+            let done = try await engine.setFlag(
+                mailboxId: change.mailboxID, messageIds: messageIDs, flag: flag.flag, set: set,
+                undoing: change.at)
+            changed.what = .flag(flag, set: set, messageIDs: done.messageIds)
+            changed.at = done.at
+        case .labels(let changes, let move, let undone):
             let labels = try engine.systemLabels(of: change.mailboxID)
             let done = try await engine.changeLabels(
-                mailboxId: change.mailboxID, changes: change.resolved(changes, labels))
-            changed.what = .labels(done, of: id, move, undone: undone)
+                mailboxId: change.mailboxID, changes: change.resolved(changes, labels),
+                undoing: change.at)
+            changed.what = .labels(done.changes, move, undone: undone)
+            changed.at = done.at
         }
         if !changed.isEmpty { announce(change.outcome, quietly) }
         return changed
     }
 
-    /// Undoing makes the opposite change, to the same Messages, and offers to redo this one.
+    /// Undoing makes the opposite change, to whichever Messages this one is for by then, and offers to
+    /// redo this one.
     private func offer(toUndo change: Change, called name: String, in undo: UndoManager) {
         undo.registerUndo(withTarget: self) { [weak undo] actions in
             guard actions.session?.takesChanges == true else { return }

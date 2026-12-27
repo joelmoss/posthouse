@@ -29,7 +29,7 @@ pub use bodies::BodySource;
 pub use drafts::{DraftContent, DraftPlace, DraftState, OpenDraft};
 pub use labels::LabelRefusal;
 pub(crate) use outbox::NextSave;
-pub use outbox::{DropReason, DroppedAction, LabelChange};
+pub use outbox::{DropReason, DroppedAction, FlagDone, LabelChange, LabelsDone};
 pub use writes::Writes;
 
 /// The migrations, in order. A store's `user_version` is how many of them it
@@ -45,6 +45,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0008_trash.sql"),
     include_str!("store/migrations/0009_outbox_labels.sql"),
     include_str!("store/migrations/0010_drafts.sql"),
+    include_str!("store/migrations/0011_undos.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out

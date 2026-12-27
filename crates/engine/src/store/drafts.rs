@@ -15,9 +15,13 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::bodies::body_source;
-use super::outbox::{LabelChange, RESULT_HERE, Shown};
+use super::outbox::{LabelChange, LabelsDone, RESULT_HERE, Shown};
 use super::reads::system_label;
 use super::{Error, Result, Store, Writes, role_name};
+
+/// How many times the server kept a save as another draft are remembered, for an undo: more than
+/// anyone goes back over.
+const SAVED_AS_KEPT: i64 = 1000;
 
 /// What a person types into a draft. Recipients are people between commas, semicolons or line
 /// breaks, finished or not.
@@ -311,6 +315,34 @@ impl Written {
     }
 }
 
+/// What these Messages are by now, which the change `at` this position in the outbox was for. It is
+/// what [`Writes::draft_saved_as`] made of that change's own Action, whether or not that has left.
+pub(super) fn messages_now(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    message_ids: &[Uuid],
+    at: i64,
+) -> Result<Vec<Uuid>> {
+    let mut message_ids = message_ids.to_vec();
+    let mut saved = conn.prepare_cached(
+        "SELECT old, new FROM drafts_saved_as
+         WHERE mailbox_id = ?1 AND ?2 BETWEEN first_position AND last_position ORDER BY id",
+    )?;
+    let mut rows = saved.query(params![mailbox_id, at])?;
+    while let Some(row) = rows.next()? {
+        let (old, new): (Uuid, Uuid) = (row.get(0)?, row.get(1)?);
+        if let Some(named) = message_ids.iter().position(|id| *id == old) {
+            // The server may have kept it as another that the change was for too.
+            if message_ids.contains(&new) {
+                message_ids.remove(named);
+            } else {
+                message_ids[named] = new;
+            }
+        }
+    }
+    Ok(message_ids)
+}
+
 /// Whether the Message can be written on: it shows as a draft, and isn't in Trash.
 fn is_open_draft(conn: &Connection, mailbox_id: Uuid, message_id: Uuid) -> Result<bool> {
     let Some(shown) = super::outbox::shown(conn, mailbox_id, message_id)? else {
@@ -522,12 +554,7 @@ impl Writes<'_> {
     /// that. In one write, since the server can say at any time that it kept a save of it as another
     /// Message: the save and the move are then both for that one, and never for what another Device
     /// made of the first. Returns whether a save was queued, and what the move did.
-    pub fn trash_draft(
-        &self,
-        mailbox_id: Uuid,
-        id: Uuid,
-        now: i64,
-    ) -> Result<(bool, Vec<LabelChange>)> {
+    pub fn trash_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<(bool, LabelsDone)> {
         let is_saved = match self.save_draft(mailbox_id, id, now) {
             Err(Error::DraftTooLarge) => false,
             saved => saved?,
@@ -535,14 +562,14 @@ impl Writes<'_> {
         let written = Written::by_id(self.tx, mailbox_id, id)?;
         let trash = system_label(self.tx, mailbox_id, LabelRole::Trash)?;
         let Some((written, trash)) = written.zip(trash) else {
-            return Ok((is_saved, Vec::new()));
+            return Ok((is_saved, LabelsDone::default()));
         };
         let change = LabelChange {
             message_ids: vec![written.message_id],
             add: vec![trash],
             remove: Vec::new(),
         };
-        let moved = self.change_labels(mailbox_id, &[change], now)?;
+        let moved = self.change_labels(mailbox_id, &[change], None, now)?;
         Ok((is_saved, moved))
     }
 
@@ -854,7 +881,8 @@ impl Writes<'_> {
     }
 
     /// The server kept the save with this Action ID as a draft of its own. Everything here that
-    /// names the old one after it is for that: the later Actions, and the draft being written.
+    /// names the old one after it is for that: the later Actions, and the draft being written. An undo
+    /// goes by when what it undoes was done, and one yet to come finds that in `drafts_saved_as`.
     pub(super) fn draft_saved_as(&self, action_id: Uuid, saved: SavedAs) -> Result<()> {
         let new = saved.saved_as;
         let found: Option<(i64, Uuid, Uuid, String)> = self
@@ -871,12 +899,22 @@ impl Writes<'_> {
             return Ok(());
         };
         self.touch_draft(mailbox_id, old)?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO drafts_saved_as (mailbox_id, old, new, first_position, last_position)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT seq FROM sqlite_sequence WHERE name = 'outbox'))",
+            )?
+            .execute(params![mailbox_id, old, new, first])?;
+        self.tx
+            .prepare_cached("DELETE FROM drafts_saved_as WHERE id <= ?1")?
+            .execute([self.tx.last_insert_rowid() - SAVED_AS_KEPT])?;
         let named = self
             .tx
             .prepare_cached(
                 "SELECT o.position, o.action FROM outbox_messages n
                  JOIN outbox o ON o.position = n.position
-                 WHERE n.mailbox_id = ?1 AND n.message_id = ?2 AND n.position >= ?3",
+                 WHERE n.mailbox_id = ?1 AND n.message_id = ?2
+                   AND coalesce(o.aimed_at, o.position) >= ?3",
             )?
             .query_map(params![mailbox_id, old, first], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -1120,6 +1158,12 @@ impl Writes<'_> {
         self.tx
             .prepare_cached(
                 "DELETE FROM drafts WHERE EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)",
+            )?
+            .execute([user_id])?;
+        self.tx
+            .prepare_cached(
+                "DELETE FROM drafts_saved_as
+                 WHERE EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)",
             )?
             .execute([user_id])?;
         self.forget_raws()

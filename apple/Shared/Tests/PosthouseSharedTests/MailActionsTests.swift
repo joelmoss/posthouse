@@ -1113,3 +1113,122 @@ private func dropped(
         dropped(add: [], savesDraft: true).explanation.hasSuffix("Its text is still on this Mac."))
     #expect(dropped(add: [], savesDraft: true).explanation.contains("save the draft"))
 }
+
+// MARK: - A draft the server kept as another
+
+/// A draft beside another Message of its Thread, which another Mac has gone on with too. The server
+/// has yet to say that it kept what this Mac saved as another Message.
+@MainActor
+private struct TornDraft {
+    enum Way: CaseIterable { case window, list, star }
+
+    let mail: Mail
+    let drafts = aLabel("Drafts", .drafts)
+    let trash = aLabel("Trash", .trash)
+    let draft: Message
+    let thread: Uuid
+    /// What its window calls it.
+    let id = UUID()
+    var engine: FakeEngine { mail.engine }
+    var actions: MailActions { mail.session.actions }
+
+    init() throws {
+        mail = try Mail()
+        thread = mail.newest.threadId
+        draft = aMessage(threadID: thread, labels: [drafts.id], flags: [.read])
+        mail.engine.moreLabels = [drafts, trash]
+        mail.engine.threadMessages[thread] = [draft]
+        mail.engine.draftStates[id] = DraftState(
+            messageId: draft.id, place: .waiting, isListed: true, inTrash: false)
+    }
+
+    func act(_ way: Way) async {
+        let mailbox = engine.mailbox.id
+        switch way {
+        case .window: actions.trash(draft: id, mailboxID: mailbox, undo: mail.undo)
+        case .list: actions.move(.delete, mailboxID: mailbox, threadID: thread, undo: mail.undo)
+        case .star:
+            actions.mark(.starred, set: true, mailboxID: mailbox, threadID: thread, undo: mail.undo)
+        }
+        await actions.finish()
+        engine.draftStates[id] = nil
+    }
+
+    func undo() async {
+        mail.undo.undo()
+        await actions.finish()
+    }
+
+    func redo() async {
+        mail.undo.redo()
+        await actions.finish()
+    }
+
+    /// Whether what was done shows on the Message.
+    func isDone(_ message: Uuid) -> Bool {
+        let found = engine.threadMessages.values.joined().first { $0.id == message }
+        return found.map { $0.labels.contains(trash.id) || $0.flags.contains(.starred) } ?? false
+    }
+
+    /// The other Mac's, as it left it.
+    var isTheirsUntouched: Bool {
+        let theirs = engine.threadMessages[thread]?.first { $0.id == draft.id }
+        return theirs?.labels == [drafts.id] && theirs?.flags == [.read]
+    }
+}
+
+@MainActor
+@Test(arguments: TornDraft.Way.allCases)
+private func undoAndRedoFollowADraftKeptAsAnother(way: TornDraft.Way) async throws {
+    let torn = try TornDraft()
+    await torn.act(way)
+    let ours = torn.engine.keepAsAnother(torn.draft.id, theirs: [torn.drafts.id])
+    #expect(torn.isDone(ours) && torn.isTheirsUntouched)
+
+    for _ in 0..<2 {
+        await torn.undo()
+        #expect(!torn.isDone(ours) && torn.isTheirsUntouched)
+        await torn.redo()
+        #expect(torn.isDone(ours) && torn.isTheirsUntouched)
+    }
+}
+
+@MainActor
+@Test(arguments: TornDraft.Way.allCases)
+private func aRedoFollowsADraftKeptAsAnotherSinceTheUndo(way: TornDraft.Way) async throws {
+    let torn = try TornDraft()
+    await torn.act(way)
+    await torn.undo()
+    let ours = torn.engine.keepAsAnother(torn.draft.id, theirs: [torn.drafts.id])
+
+    await torn.redo()
+
+    #expect(torn.isDone(ours) && torn.isTheirsUntouched)
+}
+
+/// The undo waits for a change before it. Until it is made, what is shown says where it will leave
+/// each.
+@MainActor
+@Test func anUndoThatWaitsFollowsADraftKeptAsAnotherMeanwhile() async throws {
+    let torn = try TornDraft()
+    await torn.act(.list)
+    let gate = ManualPause()
+    torn.engine.onFlag = { try? await gate.wait() }
+    let mailbox = torn.engine.mailbox.id
+    torn.actions.mark(.read, set: false, mailboxID: mailbox, threadID: torn.thread, undo: nil)
+    await waitUntil { gate.count == 1 }
+    torn.mail.undo.undo()
+
+    let ours = torn.engine.keepAsAnother(torn.draft.id, theirs: [torn.drafts.id])
+
+    let inTrash = MailView(mailboxId: mailbox, labelId: torn.trash.id)
+    #expect(torn.actions.isLeaving(inTrash, threadID: ours))
+    func canMove(_ move: MailMove, _ message: Uuid, of thread: Uuid) -> Bool {
+        torn.actions.canMove(move, mailboxID: mailbox, threadID: thread, messageID: message)
+    }
+    #expect(canMove(.delete, ours, of: ours) && !canMove(.takeOutOfTrash, ours, of: ours))
+    #expect(canMove(.delete, torn.draft.id, of: torn.thread))
+    gate.end()
+    await torn.actions.finish()
+    #expect(!torn.isDone(ours))
+}
