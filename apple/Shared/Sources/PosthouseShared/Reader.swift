@@ -443,7 +443,8 @@ public final class Reader {
                 openMessage(message.id)
             }
         }
-        // A draft that has been saved again says something else. What it said stays until that comes.
+        // A draft that has been saved again says something else. What it said stays until that
+        // comes.
         for message in thread where raws[message.id].map({ $0 != message.raw }) ?? false {
             if open.contains(message.id) {
                 loadBody(message.id)

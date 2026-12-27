@@ -17,9 +17,9 @@ extension NSWindow {
         }
     }
 
-    /// Closes it from the run loop. The last one to close quits the app, which waits for its own work
-    /// to finish, and none would run while a task still held the main actor. Returns whether it closed,
-    /// which it does only if `mayClose` still says so by then.
+    /// Closes it from the run loop. The last one to close quits the app, which waits for its own
+    /// work to finish, and none would run while a task still held the main actor. Returns whether
+    /// it closed, which it does only if `mayClose` still says so by then.
     @discardableResult
     func closeFromRunLoop(if mayClose: @escaping @MainActor () -> Bool = { true }) async -> Bool {
         await withCheckedContinuation { continuation in

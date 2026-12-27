@@ -3,8 +3,8 @@ import PosthouseShared
 import PosthouseTestSupport
 import Testing
 
-/// Long lines above the text, each scrolled to its end, at the smallest and in a wider window. No line
-/// is cut through, and the address it is from is all there.
+/// Long lines above the text, each scrolled to its end, at the smallest and in a wider window. No
+/// line is cut through, and the address it is from is all there.
 @MainActor
 @Test(
     .disabled(
@@ -25,11 +25,11 @@ func aLongDraftLooksRight(appearance: NSAppearance.Name) {
     all.effectiveAppearance.performAsCurrentDrawingAppearance {
         all.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
     }
-    for frame in [NSRect(x: 0, y: 0, width: 380, height: 460), .init(x: 390, y: 0, width: 710, height: 460)] {
+    for (x, width) in [(0, 380), (390, 710)] {
         let composer = ComposerViewController(
             content: content, from: from, font: .systemFont(ofSize: 13))
         composer.announce = { _ in }
-        composer.view.frame = frame
+        composer.view.frame = NSRect(x: x, y: 0, width: width, height: 460)
         for view in composer.fields.map(\.textView) + [composer.textView] {
             view.isContinuousSpellCheckingEnabled = false
         }

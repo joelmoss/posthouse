@@ -5,8 +5,8 @@ import Testing
 
 // How the app's windows end: closing, quitting, signing out, and a sign-in that ends by itself.
 
-/// Whether windows may show, as in a Tart guest (bin/test-mac-vm), which is told where its snapshots
-/// are. Nowhere else, since that would be on somebody's screen.
+/// Whether windows may show, as in a Tart guest (bin/test-mac-vm), which is told where its
+/// snapshots are. Nowhere else, since that would be on somebody's screen.
 let windowsMayShow = ProcessInfo.processInfo.environment["POSTHOUSE_SNAPSHOTS"] != nil
 
 /// The whole app but its menus and AppKit's part in quitting, signed in to a Mailbox with Drafts.
@@ -294,8 +294,8 @@ func signingOutAsksWhereItCanBeSeen(isMinimised: Bool) async throws {
     #expect(office.shown.isEmpty, "it isn't shown again")
 }
 
-/// The sign-in ends just before the window goes, with the last save still on its way. The app hears of
-/// that only once the engine has deleted its data.
+/// The sign-in ends just before the window goes, with the last save still on its way. The app hears
+/// of that only once the engine has deleted its data.
 @MainActor
 @Test func aWindowStaysIfItWouldLoseTextAfterAll() async throws {
     let office = try Office()
@@ -332,8 +332,8 @@ func signingOutAsksWhereItCanBeSeen(isMinimised: Bool) async throws {
     #expect(controller.composer.textView.string == "Hello")
 }
 
-/// The engine stops only once it has deleted its data, which goes with a sign-in that ends meanwhile.
-/// The app can hear of that before the engine has stopped, or after.
+/// The engine stops only once it has deleted its data, which goes with a sign-in that ends
+/// meanwhile. The app can hear of that before the engine has stopped, or after.
 @MainActor
 @Test(arguments: [true, false], [true, false])
 func aSignInThatEndsAsTheEngineStopsIsAskedAbout(isHeardFirst: Bool, agrees: Bool) async throws {

@@ -693,7 +693,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public override func part(
         mailboxId: Uuid, messageId: Uuid, part: String
     ) async throws -> Part {
-        guard mailboxId == mailbox.id, let found = parts[messageId]?[part] else { throw EngineError.NotFound }
+        guard mailboxId == mailbox.id, let found = parts[messageId]?[part] else {
+            throw EngineError.NotFound
+        }
         return found
     }
 }

@@ -125,8 +125,8 @@ final class Composers {
         }
     }
 
-    /// Opens the drafts that show nowhere, such as one too large for the server that was open as the
-    /// app was killed. Nobody could find them otherwise.
+    /// Opens the drafts that show nowhere, such as one too large for the server that was open as
+    /// the app was killed. Nobody could find them otherwise.
     func openStranded() {
         guard let engine = session.engine, let stranded = try? engine.strandedDrafts() else {
             return

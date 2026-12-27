@@ -70,8 +70,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         true
     }
 
-    /// Keeps what has been typed into the drafts open, and asks about what can't be. AppKit waits, as
-    /// does the Mac if it is shutting down, and shows the questions meanwhile.
+    /// Keeps what has been typed into the drafts open, and asks about what can't be. AppKit waits,
+    /// as does the Mac if it is shutting down, and shows the questions meanwhile.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard session.engine != nil || !windows.composers.windows.isEmpty else {
             return .terminateNow

@@ -572,10 +572,10 @@ public final class MailActions {
         }
         var mailboxID: Uuid
         var what: What
-        /// Where the outbox stood when its Messages were what the person meant: as they chose them, or
-        /// as the engine says once it has been made. Undoing it and making it again name the same. The
-        /// server can keep a draft as another Message at any time, so only the engine knows which
-        /// Messages it is for by now.
+        /// Where the outbox stood when its Messages were what the person meant: as they chose them,
+        /// or as the engine says once it has been made. Undoing it and making it again name the
+        /// same. The server can keep a draft as another Message at any time, so only the engine
+        /// knows which Messages it is for by now.
         var at: Int64?
 
         var isEmpty: Bool {
@@ -585,8 +585,8 @@ public final class MailActions {
             }
         }
 
-        /// What it is while it waits, if it changes Labels. Its Messages are asked for each time, as
-        /// they can become others meanwhile.
+        /// What it is while it waits, if it changes Labels. Its Messages are asked for each time,
+        /// as they can become others meanwhile.
         @MainActor
         func pending(_ engine: Engine?) -> Pending? {
             guard case .labels(let changes, _, _) = what else { return nil }
@@ -733,8 +733,8 @@ public final class MailActions {
         return changed
     }
 
-    /// Undoing makes the opposite change, to whichever Messages this one is for by then, and offers to
-    /// redo this one.
+    /// Undoing makes the opposite change, to whichever Messages this one is for by then, and offers
+    /// to redo this one.
     private func offer(toUndo change: Change, called name: String, in undo: UndoManager) {
         undo.registerUndo(withTarget: self) { [weak undo] actions in
             guard actions.session?.takesChanges == true else { return }

@@ -3,8 +3,9 @@ import Observation
 import PosthouseShared
 import SwiftUI
 
-/// The app's windows. One is for the session's state: sign-in while signed out, the main window while
-/// signed in, or why there is no mail to show. The others are those that drafts are written in.
+/// The app's windows. One is for the session's state: sign-in while signed out, the main window
+/// while signed in, or why there is no mail to show. The others are those that drafts are written
+/// in.
 @MainActor
 final class AppWindows {
     let composers: Composers
@@ -12,7 +13,8 @@ final class AppWindows {
     private(set) var main: MainWindowController?
     /// Sign-in, or why there is no mail to show.
     private(set) var small: SmallWindowController?
-    /// Shows a window with the keyboard, or brings it forward. Tests, whose windows never show, only note it.
+    /// Shows a window with the keyboard, or brings it forward. Tests, whose windows never show,
+    /// only note it.
     var show: (NSWindowController) -> Void = { $0.showWindow(nil) }
     /// Asks on the main window, and hands over the answer. The sheet brings back a window that is
     /// closed or minimised. Tests give an answer.
@@ -105,8 +107,8 @@ final class AppWindows {
         showCurrent()
     }
 
-    /// Quits from a button. AppKit would end the app at once if code asked it to again while it waits
-    /// for an answer about a draft.
+    /// Quits from a button. AppKit would end the app at once if code asked it to again while it
+    /// waits for an answer about a draft.
     func quit() {
         if !leaving.isQuitting { terminate() }
     }
@@ -123,7 +125,8 @@ final class AppWindows {
         let alert = NSAlert()
         alert.messageText = "Posthouse couldn’t sign out"
         if case EngineError.Offline = error {
-            alert.informativeText = "The server can’t be reached. Try again once this Mac is online."
+            alert.informativeText =
+                "The server can’t be reached. Try again once this Mac is online."
         } else {
             alert.informativeText = "Something went wrong. Try again."
         }

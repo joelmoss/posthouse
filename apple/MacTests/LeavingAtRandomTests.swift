@@ -9,8 +9,9 @@ import Testing
 // nothing is still waiting.
 //
 // POSTHOUSE_RANDOM_RUNS is how many runs there are, and POSTHOUSE_RANDOM_SEED the first one's seed.
-// xcodebuild hands them to the tests with TEST_RUNNER_ before each. A failure names its seed, but the
-// same seed can go another way: what a step can do depends on how far the work under way has got.
+// xcodebuild hands them to the tests with TEST_RUNNER_ before each. A failure names its seed, but
+// the same seed can go another way: what a step can do depends on how far the work under way has
+// got.
 
 private let environment = ProcessInfo.processInfo.environment
 private let firstSeed = environment["POSTHOUSE_RANDOM_SEED"].flatMap(UInt64.init) ?? 1
@@ -126,7 +127,8 @@ private final class Leaver {
         setUp(office.engine)
         office.onShow = { [weak self] in self?.wasShown($0) }
         office.onAsk = { [weak self] window in
-            guard let self, drafts.contains(where: { $0.controller.window === window && $0.hasClosed })
+            guard let self,
+                drafts.contains(where: { $0.controller.window === window && $0.hasClosed })
             else { return }
             fail("a window that has closed was asked about")
         }

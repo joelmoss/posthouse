@@ -11,13 +11,13 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     var onNewMessage: () -> Void = {}
     /// Deletes the draft's Message, as deleting it from the list does.
     var onDelete: () -> Void = {}
-    /// Asks on the window, and hands over the answer. Tests give one. Without `@MainActor`, it would
-    /// ask off the main thread, which AppKit ends the app for.
+    /// Asks on the window, and hands over the answer. Tests give one. Without `@MainActor`, it
+    /// would ask off the main thread, which AppKit ends the app for.
     var ask: @MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse = {
         await $0.ask(on: $1)
     }
-    /// How many attempts to close it, quit or sign out are under way. Nothing can be typed meanwhile,
-    /// so that what each finds is still so as it ends.
+    /// How many attempts to close it, quit or sign out are under way. Nothing can be typed
+    /// meanwhile, so that what each finds is still so as it ends.
     private var holds = 0 { didSet { showEditable() } }
     private var closing: Task<Bool, Never>?
     private var hasClosed = false
@@ -130,7 +130,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     var loss: DraftKeeper.Loss { hasClosed ? .nothing : keeper.loss }
 
     /// Whether nothing would be lost, or the person agrees that it is. They agree to this one
-    /// attempt: another asks again. If it is being closed already, what comes of that is the answer.
+    /// attempt: another asks again. If it is being closed already, what comes of that is the
+    /// answer.
     func agreesToLoss() async -> Bool {
         if let closing { return await closing.value }
         return await answer()

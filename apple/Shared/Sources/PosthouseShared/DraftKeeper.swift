@@ -59,8 +59,8 @@ public enum DraftStatus: Equatable, Sendable {
 ///
 /// It only ever reads what the person has typed. Nothing that syncs is put in its place.
 ///
-/// Whether the text is safe is never noted. `loss` works it out, from what is on screen and what the
-/// engine has said it holds.
+/// Whether the text is safe is never noted. `loss` works it out, from what is on screen and what
+/// the engine has said it holds.
 @MainActor
 public final class DraftKeeper {
     /// How long it waits. Tests end each wait when they like.
@@ -88,8 +88,9 @@ public final class DraftKeeper {
     public let id: Uuid
     /// Gives what is on screen, with any word an input method is part-way through as it shows.
     public var content: () -> DraftContent
-    /// Whether an input method is part-way through a word. It is kept on this Mac, but isn't what the
-    /// person means yet, so nothing is saved to the server until it is done, which is a change too.
+    /// Whether an input method is part-way through a word. It is kept on this Mac, but isn't what
+    /// the person means yet, so nothing is saved to the server until it is done, which is a change
+    /// too.
     public var isComposing: () -> Bool = { false }
     public private(set) var status = DraftStatus.new
     /// Called when `status` changes.
@@ -178,8 +179,8 @@ public final class DraftKeeper {
         }
     }
 
-    /// Whether what Drafts has is another Device's now, and nothing written here since is saved apart
-    /// from it. Then there is nothing of this one to delete.
+    /// Whether what Drafts has is another Device's now, and nothing written here since is saved
+    /// apart from it. Then there is nothing of this one to delete.
     public var isReplaced: Bool {
         guard case .kept(let kept) = state else { return false }
         return kept.isReplaced
@@ -228,8 +229,8 @@ public final class DraftKeeper {
         } while !content().isSame(as: written) && problem == nil && !hasEnded
     }
 
-    /// As `finish()`, for a window that is about to go. A draft begun in it, with nothing in it now,
-    /// is taken out of Drafts instead, as if it had never been begun.
+    /// As `finish()`, for a window that is about to go. A draft begun in it, with nothing in it
+    /// now, is taken out of Drafts instead, as if it had never been begun.
     public func finishToLeave() async {
         guard isNew, content().isSame(as: Self.nothing) else { return await finish() }
         keeping?.cancel()
@@ -244,9 +245,9 @@ public final class DraftKeeper {
             case .kept(let kept) = state
         else { return }
         if kept.isListed, !kept.inTrash, !kept.isReplaced {
-            // The server can't be asked to forget it, so it goes to Trash, saved with nothing in it. If
-            // another Device has saved it meanwhile, which this Mac may not have heard of, the server
-            // keeps this one apart from that, and it is this one that goes.
+            // The server can't be asked to forget it, so it goes to Trash, saved with nothing in
+            // it. If another Device has saved it meanwhile, which this Mac may not have heard of,
+            // the server keeps this one apart from that, and it is this one that goes.
             await keep()
             guard content().isSame(as: written), problem == nil else { return }
             session.actions.trash(draft: id, mailboxID: mailboxID, undo: nil)
@@ -382,8 +383,8 @@ public final class DraftKeeper {
         if hasEnded { return .ended }
         // Not once the text is back to what is kept.
         if problem == .failed, lossNow == .text { return .failed }
-        // Until the pause is over there is nothing to say of where it is. The text is compared last,
-        // since there may be a great deal of it.
+        // Until the pause is over there is nothing to say of where it is. The text is compared
+        // last, since there may be a great deal of it.
         if keeping != nil || saving != nil || isComposing() || !content().isSame(as: written) {
             return .edited
         }
@@ -408,8 +409,8 @@ public final class DraftKeeper {
 }
 
 extension DraftContent {
-    /// Whether every character is the same. `==` is slow over a very long text that AppKit holds, since it
-    /// looks for characters written in two ways.
+    /// Whether every character is the same. `==` is slow over a very long text that AppKit holds,
+    /// since it looks for characters written in two ways.
     func isSame(as other: DraftContent) -> Bool {
         [\DraftContent.subject, \.to, \.cc, \.bcc, \.text].allSatisfy {
             (self[keyPath: $0] as NSString).isEqual(other[keyPath: $0] as NSString)

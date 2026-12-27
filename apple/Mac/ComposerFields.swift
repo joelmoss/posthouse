@@ -1,8 +1,8 @@
 import AppKit
 
-/// A line of the composer's header: who the draft is to, or its subject. It grows with what is typed
-/// up to a few lines, then scrolls a line at a time, so a long list never takes the window and no
-/// line is cut through.
+/// A line of the composer's header: who the draft is to, or its subject. It grows with what is
+/// typed up to a few lines, then scrolls a line at a time, so a long list never takes the window
+/// and no line is cut through.
 ///
 /// Each is a text view of its own, not a text field, whose editor every field in the window shares.
 /// So each keeps its own undo, and can say whether an input method is part-way through a word.
@@ -213,9 +213,9 @@ final class ComposerTextView: NSTextView {
         drawsBackground = false
         usesFontPanel = false
         isAutomaticLinkDetectionEnabled = false
-        // AppKit puts its grey guess at the next words, or at a sum, in the text as it does a word being
-        // composed, and nothing it documents tells the two apart. So a guess that nobody took would be
-        // kept, keep the rest from being saved, and be accepted as the window closes.
+        // AppKit puts its grey guess at the next words, or at a sum, in the text as it does a word
+        // being composed, and nothing it documents tells the two apart. So a guess that nobody took
+        // would be kept, keep the rest from being saved, and be accepted as the window closes.
         inlinePredictionType = .no
         mathExpressionCompletionType = .no
         // These show what they would write in a panel, until the person takes it.
@@ -255,8 +255,8 @@ final class ComposerTextView: NSTextView {
         return becomes
     }
 
-    /// AppKit says when a marked word is taken as it is, but not as it is composed, nor when it goes
-    /// with whatever was selected as it began.
+    /// AppKit says when a marked word is taken as it is, but not as it is composed, nor when it
+    /// goes with whatever was selected as it began.
     override func setMarkedText(
         _ string: Any, selectedRange: NSRange, replacementRange: NSRange
     ) {

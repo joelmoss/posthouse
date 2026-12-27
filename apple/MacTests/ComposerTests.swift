@@ -3,8 +3,6 @@ import PosthouseShared
 import PosthouseTestSupport
 import Testing
 
-
-
 // The windows drafts are written in. None is ever shown.
 
 /// The composers of a signed-in session whose Mailbox has the usual Labels, and what they showed.
@@ -994,7 +992,9 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
 
 /// However long the recipients and however large the text, there is room to write.
 @MainActor
-@Test(arguments: [13, 28] as [CGFloat], [NSSize(width: 380, height: 380), .init(width: 2000, height: 1200)])
+@Test(
+    arguments: [13, 28] as [CGFloat],
+    [NSSize(width: 380, height: 380), .init(width: 2000, height: 1200)])
 func thereIsAlwaysRoomToWrite(points: CGFloat, size: NSSize) {
     _ = NSApplication.shared
     let people = (1...60).map { "person\($0)@example.org" }.joined(separator: ", ")

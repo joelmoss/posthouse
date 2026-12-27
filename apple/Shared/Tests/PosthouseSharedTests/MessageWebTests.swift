@@ -132,7 +132,8 @@ import Testing
     let (_, engine, _) = try aSignedInSession()
     var opened: [URL] = []
     let view = MessageWebView(
-        mailboxID: engine.mailbox.id, messageID: UUID(), engine: engine, openURL: { opened.append($0) })
+        mailboxID: engine.mailbox.id, messageID: UUID(), engine: engine,
+        openURL: { opened.append($0) })
     view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
     var measured = false
     view.onHeightChange = { _ in measured = true }

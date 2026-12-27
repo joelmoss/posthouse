@@ -152,7 +152,8 @@ func signInComesUpWithoutTheKeyboardOfADraft() async throws {
     #expect(office.asked == ["Sign out of Posthouse on this Mac?"])
 }
 
-/// The delete of an emptied draft is no save, so the engine doesn't wait for it as it does for those.
+/// The delete of an emptied draft is no save, so the engine doesn't wait for it as it does for
+/// those.
 @MainActor
 @Test func signingOutWaitsForEveryOtherChangeToo() async throws {
     let office = try Office()
@@ -214,9 +215,13 @@ func aDraftErasedBeforeItsWindowClosesIsTakenOut(erased: Erased) async throws {
     #expect(try await closing.end())
     #expect(office.asked.isEmpty)
     #expect(engine.draftStates[controller.keeper.id] == nil)
-    // Kept empty before it is deleted, which saves it, so the server can tell it from another Device's.
+    // Kept empty before it is deleted, which saves it, so the server can tell it from another
+    // Device's.
     let since = Array(engine.draftCalls.dropFirst(calls))
-    #expect(since == [.unkept: [], .kept: ["discard"], .saved: ["write ", "trash", "discard"]][erased])
+    let expected: [Erased: [String]] = [
+        .unkept: [], .kept: ["discard"], .saved: ["write ", "trash", "discard"],
+    ]
+    #expect(since == expected[erased])
     let trash = try #require(Office.labels.first { $0.role == .trash })
     let isInTrash = try message.map {
         try #require(engine.threadMessages[$0.threadId]?.first).labels.contains(trash.id)
@@ -224,8 +229,8 @@ func aDraftErasedBeforeItsWindowClosesIsTakenOut(erased: Erased) async throws {
     #expect(isInTrash == [.unkept: nil, .kept: false, .saved: true][erased])
 }
 
-/// The window closes with its empty text not yet kept, kept, or saved, which makes it a draft of its own.
-/// The engine sees to it when this Mac hasn't heard of the other Device's save.
+/// The window closes with its empty text not yet kept, kept, or saved, which makes it a draft of
+/// its own. The engine sees to it when this Mac hasn't heard of the other Device's save.
 @MainActor
 @Test(arguments: ["not kept", "kept", "saved"])
 func whatAnotherDeviceMadeOfADraftNeverGoesToTrash(emptyIs: String) async throws {
@@ -265,8 +270,8 @@ func whatAnotherDeviceMadeOfADraftNeverGoesToTrash(emptyIs: String) async throws
     #expect(moved == (emptyIs == "saved" ? [copy.id] : []))
 }
 
-/// The server says that it kept a save as another Message while the delete waits for a change before
-/// it. What the draft was before that is another Device's.
+/// The server says that it kept a save as another Message while the delete waits for a change
+/// before it. What the draft was before that is another Device's.
 @MainActor
 @Test(arguments: [true, false])
 func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
@@ -309,8 +314,8 @@ func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
     try await until { office.composers.windows.isEmpty }
 }
 
-/// The window's text is no longer what Drafts has, so there is nothing of it to delete until something
-/// is typed.
+/// The window's text is no longer what Drafts has, so there is nothing of it to delete until
+/// something is typed.
 @MainActor
 @Test func aDraftReplacedElsewhereCantBeDeletedUntilItIsTypedInto() async throws {
     let office = try Office()
@@ -417,8 +422,8 @@ func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
 
 // MARK: - What the system writes by itself
 
-/// AppKit's grey guesses go into the text as a half-composed word does, with nothing to tell them by, so
-/// none may be made. Writing Tools show what they would write beside the text.
+/// AppKit's grey guesses go into the text as a half-composed word does, with nothing to tell them
+/// by, so none may be made. Writing Tools show what they would write beside the text.
 @MainActor
 @Test func nothingIsWrittenIntoADraftThatThePersonHasntTaken() throws {
     let composer = try Office().begin().composer
@@ -436,8 +441,8 @@ func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
 
 // MARK: - The lines above the text
 
-/// Until the person comes to a line, which goes on from its end. AppKit scrolls to the caret only in a
-/// window that shows.
+/// Until the person comes to a line, which goes on from its end. AppKit scrolls to the caret only
+/// in a window that shows.
 @MainActor
 @Test(.enabled(if: windowsMayShow))
 func aLongLineOpensAtItsStart() async throws {
@@ -492,7 +497,9 @@ func aLongLineOpensAtItsStart() async throws {
 
 /// Wherever it is scrolled to, and in any script.
 @MainActor
-@Test(arguments: ["Ada <ada@example.org>", "日本語 <nihongo@example.org>", "עברית 👩‍👩‍👧 <a@example.org>"])
+@Test(arguments: [
+    "Ada <ada@example.org>", "日本語 <nihongo@example.org>", "עברית 👩‍👩‍👧 <a@example.org>",
+])
 func noLineAboveTheTextIsCutThrough(person: String) throws {
     let people = Array(repeating: person, count: 12).joined(separator: "\n")
     let composer = ComposerViewController(

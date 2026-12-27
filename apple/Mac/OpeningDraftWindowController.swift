@@ -1,7 +1,7 @@
 import AppKit
 
-/// Stands in for a draft's window while the draft is downloaded, and says why if it can't be opened.
-/// Closing it gives up on that.
+/// Stands in for a draft's window while the draft is downloaded, and says why if it can't be
+/// opened. Closing it gives up on that.
 @MainActor
 final class OpeningDraftWindowController: NSWindowController, NSWindowDelegate {
     /// Called once it has closed.

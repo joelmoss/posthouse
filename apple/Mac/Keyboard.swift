@@ -1,6 +1,7 @@
 import AppKit
 
-/// The window the person was typing in before the app asked them something, or showed them something.
+/// The window the person was typing in before the app asked them something, or showed them
+/// something.
 @MainActor
 struct KeyboardHolder {
     private(set) weak var window: NSWindow?
@@ -22,9 +23,9 @@ struct KeyboardHolder {
 }
 
 extension NSAlert {
-    /// Asks on the window, then gives the keyboard back to the one that had it. The sheet brings its
-    /// own window forward, one closed or minimised too, and AppKit would leave the keyboard there:
-    /// the next letters meant for a draft would act on mail.
+    /// Asks on the window, then gives the keyboard back to the one that had it. The sheet brings
+    /// its own window forward, one closed or minimised too, and AppKit would leave the keyboard
+    /// there: the next letters meant for a draft would act on mail.
     func ask(on window: NSWindow, answered: @escaping (NSApplication.ModalResponse) -> Void) {
         let holder = KeyboardHolder()
         beginSheetModal(for: window) { response in

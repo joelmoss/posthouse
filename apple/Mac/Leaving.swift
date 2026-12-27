@@ -46,7 +46,8 @@ final class Leaving {
             window.loss == .nothing || agreed.contains(ObjectIdentifier(window))
         }
 
-        /// Whether it holds all of these, and nothing would be lost with them that wasn't agreed to.
+        /// Whether it holds all of these, and nothing would be lost with them that wasn't agreed
+        /// to.
         func covers(_ open: [ComposerWindowController]) -> Bool {
             open.allSatisfy { window in windows.contains { $0 === window } && agrees(to: window) }
         }
@@ -69,8 +70,8 @@ final class Leaving {
 
     // MARK: - Quitting
 
-    /// Keeps and saves all that is open, asks about what can't be, and ends the engine's work. Returns
-    /// whether the app may quit. If the person would rather not, writing goes on.
+    /// Keeps and saves all that is open, asks about what can't be, and ends the engine's work.
+    /// Returns whether the app may quit. If the person would rather not, writing goes on.
     func quit() async -> Bool {
         isQuitting = true
         let attempt = Attempt()
@@ -104,9 +105,9 @@ final class Leaving {
 
     // MARK: - Signing out
 
-    /// Signs out, once the person has agreed to what that loses. Then the windows close, but for any
-    /// with text that nobody agreed to lose, as when the server ended the sign-in first: that can
-    /// still be copied.
+    /// Signs out, once the person has agreed to what that loses. Then the windows close, but for
+    /// any with text that nobody agreed to lose, as when the server ended the sign-in first: that
+    /// can still be copied.
     func signOut() async {
         guard session.canSignOut, !isSigningOut else { return }
         isSigningOut = true
@@ -147,9 +148,9 @@ final class Leaving {
         return false
     }
 
-    /// Gives the last saves a moment to reach the server, and so any other change, such as the delete
-    /// of a draft that was emptied, so that they aren't warned of. It waits for nothing if the server
-    /// can't be reached.
+    /// Gives the last saves a moment to reach the server, and so any other change, such as the
+    /// delete of a draft that was emptied, so that they aren't warned of. It waits for nothing if
+    /// the server can't be reached.
     private func sendLastChanges() async {
         let end = ContinuousClock.now + patience
         await session.actions.finish()
