@@ -65,9 +65,9 @@ bin/test-mac-vm                 # the Mac app's view tests, in a Tart guest
 
 The Mac app's view tests (`apple/MacTests`) build into a test bundle with no
 host app. They draw the views offscreen, so they never launch Posthouse, show
-a window or read the Keychain. You can also run them on your own Mac, in
-Xcode or with `xcodebuild test -scheme Posthouse
--only-testing:PosthouseMacTests`.
+a window or read the Keychain. The few that need a real window run only in the
+guest. You can also run the others on your own Mac, in Xcode or with
+`xcodebuild test -scheme Posthouse -only-testing:PosthouseMacTests`.
 
 They include snapshots of the Thread list's rows and of the reader, compared
 with pictures in `apple/MacTests/__Snapshots__`. The comparison allows only a tiny difference. Text draws a little differently

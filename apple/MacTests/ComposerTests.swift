@@ -415,7 +415,7 @@ private func type(_ text: String, into view: NSTextView) {
     type("one", into: first.composer.textView)
     type("two", into: second.composer.textView)
 
-    #expect(await desk.leaving.mayQuit())
+    #expect(await desk.leaving.quit())
     // Nothing more can be typed while the app quits.
     #expect(!first.composer.isEditable && !second.composer.isEditable)
 
@@ -431,8 +431,7 @@ private func type(_ text: String, into view: NSTextView) {
     desk.engine.writeError = .Bug(reason: "the disk is full")
     type("Hello", into: controller.composer.textView)
 
-    #expect(await !desk.leaving.mayQuit())
-    #expect(await !desk.leaving.agreeToQuit())
+    #expect(await !desk.leaving.quit())
     #expect(controller.composer.isEditable, "writing goes on")
     #expect(await !controller.finishAndClose())
     #expect(controller.composer.isEditable)
@@ -441,9 +440,8 @@ private func type(_ text: String, into view: NSTextView) {
     #expect(desk.composers.windows.count == 1)
 
     desk.answer = .init(rawValue: ComposerWindowController.agreed)
-    #expect(await !desk.leaving.mayQuit())
-    #expect(await desk.leaving.agreeToQuit())
-    #expect(await desk.leaving.mayQuit(), "asked once")
+    #expect(await desk.leaving.quit())
+    #expect(desk.asked.count == 3, "asked once")
 }
 
 @MainActor
@@ -660,8 +658,7 @@ private func type(_ text: String, into view: NSTextView) {
         }
     }
 
-    #expect(await !desk.leaving.mayQuit())
-    #expect(await !desk.leaving.agreeToQuit())
+    #expect(await !desk.leaving.quit())
     #expect(first.composer.isEditable && second.composer.isEditable)
     #expect(desk.asked.count == 2)
 
@@ -691,8 +688,7 @@ func aQuestionThatIsUpAnswersEveryone(agrees: Bool) async throws {
     let closing = Task { await controller.finishAndClose() }
     try await until { pause.count == 1 }
     let again = Task { await controller.finishAndClose() }
-    #expect(await !desk.leaving.mayQuit())
-    let quitting = Task { await desk.leaving.agreeToQuit() }
+    let quitting = Task { await desk.leaving.quit() }
     let signingOut = Task { await desk.leaving.signOut() }
     for _ in 0..<50 { await Task.yield() }
     #expect(desk.asked.count == 1)
@@ -704,11 +700,7 @@ func aQuestionThatIsUpAnswersEveryone(agrees: Bool) async throws {
     #expect(await quitting.value == agrees)
     await signingOut.value
     #expect(desk.asked.count == 1)
-    if agrees {
-        #expect(await desk.leaving.mayQuit())
-    } else {
-        #expect(controller.composer.isEditable, "nothing holds it any more")
-    }
+    if !agrees { #expect(controller.composer.isEditable, "nothing holds it any more") }
 }
 
 /// Where a draft can be, and what each way of ending its window then asks.
@@ -721,7 +713,7 @@ func eachWayOfLeavingAsksOnlyWhenTextWouldBeLost(standing: Standing) async throw
         desk.agreesToSignOut = { false }
         switch way {
         case .close: _ = await controller.finishAndClose()
-        case .quit: if await !desk.leaving.mayQuit() { _ = await desk.leaving.agreeToQuit() }
+        case .quit: _ = await desk.leaving.quit()
         case .signOut: await desk.leaving.signOut()
         case .afterTheSignInEnded:
             desk.events.yield(.signedOut(.deviceRevoked(lost: nil)))

@@ -54,16 +54,3 @@ final class OpeningDraftWindowController: NSWindowController, NSWindowDelegate {
         onClose()
     }
 }
-
-extension NSWindow {
-    /// Closes it from the run loop. The last one to close quits the app, which waits for its own work
-    /// to finish, and none would run while a task still held the main actor.
-    func closeFromRunLoop() async {
-        await withCheckedContinuation { continuation in
-            RunLoop.main.perform(inModes: [.common]) {
-                MainActor.assumeIsolated { self.close() }
-                continuation.resume()
-            }
-        }
-    }
-}

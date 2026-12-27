@@ -1,23 +1,14 @@
 import AppKit
-import Observation
 import PosthouseShared
-import SwiftUI
 import SystemConfiguration
 import os
 
-/// The Mac app's entry point. It shows sign-in while signed out, the main
-/// window while signed in, and that it needs updating or can't open the mail
-/// when that is so, as the session's state says.
+/// The Mac app's entry point, and what its menus do in every window.
 @main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let session: Session
-    /// Sign-in, or why there is no mail to show.
-    private var smallWindow: SmallWindowController?
-    private var mainWindow: MainWindowController?
-    private let composers: Composers
-    private let leaving: Leaving
-    private var shownState: Session.State?
+    private let windows: AppWindows
 
     /// Where everything the app and the engine report goes on this Mac.
     /// Errors and warnings go to Sentry too.
@@ -51,17 +42,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 accessGroup: Posthouse.keychainAccessGroup, serverURL: Self.serverURL),
             report: { level, message in Self.report(level, message) }
         )
-        composers = Composers(session: session)
-        leaving = Leaving(session: session, composers: composers)
+        windows = AppWindows(session: session, device: Self.device)
         super.init()
-        leaving.askToSignOut = { [weak self] in await self?.askToSignOut(unsent: $0) ?? false }
-        leaving.onFailure = { [weak self] in await self?.signOutFailed($0) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make()
         session.restore()
-        showWindowForState()
+        windows.showForState()
         NSApp.activate()
         #if DEBUG
             // `-PosthouseReportTest error` or `crash` does what the Debug
@@ -82,97 +70,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         true
     }
 
-    /// Keeps what has been typed into the drafts open, and gives the last saves a moment to reach
-    /// the server. Then stops the engine's loop and live connection, so no request is cut off
-    /// halfway, and waits until every change is kept.
+    /// Keeps what has been typed into the drafts open, and asks about what can't be. AppKit waits, as
+    /// does the Mac if it is shutting down, and shows the questions meanwhile.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard session.engine != nil || !composers.windows.isEmpty else { return .terminateNow }
-        Task {
-            guard await leaving.mayQuit() else {
-                // A question can't be asked while the app is quitting, so it quits after.
-                sender.reply(toApplicationShouldTerminate: false)
-                if await leaving.agreeToQuit() {
-                    // From the run loop. Asked from this task, quitting would wait for another that
-                    // can't run until this one ends.
-                    sender.perform(
-                        #selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
-                }
-                return
-            }
-            await session.engine?.finishSaves()
-            await session.engine?.stop()
-            await session.actions.finish()
-            sender.reply(toApplicationShouldTerminate: true)
+        guard session.engine != nil || !windows.composers.windows.isEmpty else {
+            return .terminateNow
         }
+        Task { sender.reply(toApplicationShouldTerminate: await windows.leaving.quit()) }
         return .terminateLater
     }
 
-    /// A click in the Dock brings the mail back when only a draft's window is open.
+    /// A click in the Dock brings the mail back, or sign-in, when only a draft's window is open.
     func applicationShouldHandleReopen(
         _ sender: NSApplication, hasVisibleWindows: Bool
     ) -> Bool {
-        if mainWindow?.window?.isVisible == false { showMail(nil) }
+        if !windows.isCurrentVisible { windows.showCurrent() }
         return true
     }
 
     // MARK: - Windows
 
-    /// Shows the window for the session's state, then watches for it to
-    /// change.
-    private func showWindowForState() {
-        let state = withObservationTracking {
-            session.state
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.showWindowForState() }
-        }
-        guard state != shownState else { return }
-        let before = shownState
-        shownState = state
-
-        // The new window opens before the old one closes, since closing the
-        // last one quits the app.
-        switch state {
-        case .signedIn:
-            let main = MainWindowController(session: session, composers: composers)
-            mainWindow = main
-            main.showWindow(nil)
-            smallWindow?.close()
-            smallWindow = nil
-            composers.openStranded()
-        case .signedOut:
-            // A new screen each time, so no address or password is left over,
-            // unless only the line saying why has changed.
-            if case .signedOut = before { return }
-            showSmallWindow(
-                title: "Sign In to \(Posthouse.name)",
-                screen: SignInView(session: session, device: Self.device))
-        case .needsUpdate:
-            showSmallWindow(
-                title: "Update \(Posthouse.name)",
-                screen: NeedsUpdateView(quit: { NSApp.terminate(nil) }))
-        case .mailWontOpen:
-            showSmallWindow(
-                title: "\(Posthouse.name) Can’t Open Your Mail",
-                screen: MailWontOpenView(session: session, quit: { NSApp.terminate(nil) }))
-        }
-    }
-
-    private func showSmallWindow(title: String, screen: some View) {
-        let old: [NSWindowController?] = [smallWindow, mainWindow]
-        let small = SmallWindowController(title: title, screen: screen)
-        smallWindow = small
-        small.showWindow(nil)
-        for window in old { window?.close() }
-        mainWindow = nil
-    }
-
+    /// The mail, or what is in its place while there is none to show.
     @objc func showMail(_ sender: Any?) {
-        mainWindow?.showWindow(nil)
+        windows.showCurrent()
     }
 
     /// With no window open that says which Mailbox.
     @objc func newMessage(_ sender: Any?) {
-        composers.newMessage(in: nil)
+        windows.composers.newMessage(in: nil)
     }
 
     // MARK: - Syncing
@@ -184,33 +109,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     // MARK: - Signing out
 
     @objc func signOut(_ sender: Any?) {
-        Task { await leaving.signOut() }
-    }
-
-    private func askToSignOut(unsent: Int?) async -> Bool {
-        guard let window = mainWindow?.window else { return false }
-        return SignOutAlert.agreed(
-            await SignOutAlert.make(unsent: unsent).beginSheetModal(for: window))
-    }
-
-    private func signOutFailed(_ error: any Error) async {
-        guard let window = mainWindow?.window else { return }
-        let alert = NSAlert()
-        alert.messageText = "Posthouse couldn’t sign out"
-        if case EngineError.Offline = error {
-            alert.informativeText = "The server can’t be reached. Try again once this Mac is online."
-        } else {
-            alert.informativeText = "Something went wrong. Try again."
-        }
-        await alert.beginSheetModal(for: window)
+        Task { await windows.leaving.signOut() }
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(signOut(_:)) {
             return session.canSignOut
         }
-        if menuItem.action == #selector(newMessage(_:)) { return composers.canCompose(in: nil) }
-        if menuItem.action == #selector(showMail(_:)) { return mainWindow != nil }
+        if menuItem.action == #selector(newMessage(_:)) {
+            return windows.composers.canCompose(in: nil)
+        }
         if menuItem.action == #selector(syncNow(_:)) {
             return session.engine != nil && !session.isSigningOut
         }

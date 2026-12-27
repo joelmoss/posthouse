@@ -10,7 +10,7 @@ final class Composers {
     /// Shows a window, or brings it forward. Tests, whose windows never show, only note it.
     var show: (ComposerWindowController) -> Void = { $0.showWindow(nil) }
     /// Asks a question of a window. Tests give the answer.
-    var ask: ((NSAlert, NSWindow) async -> NSApplication.ModalResponse)?
+    var ask: (@MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse)?
     /// Shows the window that stands in for a draft on its way, or brings it forward.
     var showOpening: (OpeningDraftWindowController) -> Void = { $0.showWindow(nil) }
     /// How long a draft may take to open before that window shows. Tests end it when they like.
@@ -25,10 +25,14 @@ final class Composers {
     /// The drafts on their way to being opened, by Mailbox and Message.
     private var opening: [[Uuid]: OpeningDraftWindowController] = [:]
     private var cascade = NSPoint.zero
+    private var isStopped = false
 
     init(session: Session) {
         self.session = session
     }
+
+    /// Opens no more, as the app is about to quit.
+    func stop() { isStopped = true }
 
     // MARK: - Opening
 
@@ -46,7 +50,7 @@ final class Composers {
     }
 
     private func mailbox(_ id: Uuid?) -> Mailbox? {
-        guard session.takesChanges, let engine = session.engine,
+        guard !isStopped, session.takesChanges, let engine = session.engine,
             let mailboxes = try? engine.mailboxes(),
             let mailbox = id.map({ id in mailboxes.first { $0.id == id } }) ?? mailboxes.first,
             let labels = try? engine.labels(mailboxId: mailbox.id),
@@ -142,6 +146,7 @@ final class Composers {
     private func open(
         _ id: Uuid, content: DraftContent, in mailboxID: Uuid, address: String?
     ) {
+        guard !isStopped else { return }
         if let open = window(of: id, in: mailboxID) {
             show(open)
             return

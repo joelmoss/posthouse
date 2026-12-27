@@ -696,7 +696,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     }
 }
 
-/// The main window. It has nothing to undo or redo while no change is taken.
+/// The main window, or a draft's. It has nothing to undo or redo while no change is taken.
 @MainActor
 final class MailWindow: NSWindow {
     var takesChanges: () -> Bool = { true }

@@ -108,7 +108,14 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         onStart()
     }
 
-    public override func stop() async {}
+    /// Runs as the app stops the engine to quit.
+    public var onStop: @Sendable () async -> Void = {}
+    /// Runs while the last saves get a moment to reach the server.
+    public var onFinishSaves: @Sendable () async -> Void = {}
+
+    public override func stop() async { await onStop() }
+
+    public override func finishSaves() async { await onFinishSaves() }
 
     public private(set) var wokeCalls = 0
 
@@ -350,7 +357,13 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         return Array(Set(labels))
     }
 
-    public override func unsentActions() throws -> UInt32 { try unsent.get() }
+    /// Whether `unsentActions` counts the drafts the server hasn't got too, as the store does.
+    public var countsDrafts = false
+
+    public override func unsentActions() throws -> UInt32 {
+        let drafts = draftStates.values.filter { $0.place == .here || $0.place == .waiting }.count
+        return try unsent.get() + (countsDrafts ? UInt32(drafts) : 0)
+    }
 
     public override func droppedActions() throws -> [DroppedAction] {
         lock.withLock { dropped }

@@ -1,0 +1,118 @@
+import AppKit
+import Observation
+import PosthouseShared
+import SwiftUI
+
+/// The app's windows. One is for the session's state: sign-in while signed out, the main window while
+/// signed in, or why there is no mail to show. The others are those that drafts are written in.
+@MainActor
+final class AppWindows {
+    let composers: Composers
+    let leaving: Leaving
+    private(set) var main: MainWindowController?
+    /// Sign-in, or why there is no mail to show.
+    private(set) var small: SmallWindowController?
+    /// Shows a window, or brings it forward. Tests, whose windows never show, only note it.
+    var show: (NSWindowController) -> Void = { $0.showWindow(nil) }
+    /// Asks on the main window, and hands over the answer. The sheet brings back a window that is
+    /// closed or minimised. Tests give an answer.
+    var ask: @MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse = {
+        await $0.beginSheetModal(for: $1)
+    }
+    /// Quits the app, once `applicationShouldTerminate` allows it.
+    var terminate: () -> Void = { NSApp.terminate(nil) }
+
+    private let session: Session
+    private let device: NewDevice
+    private var shownState: Session.State?
+
+    /// `device` is what this Mac signs in as.
+    init(session: Session, device: NewDevice) {
+        self.session = session
+        self.device = device
+        composers = Composers(session: session)
+        leaving = Leaving(session: session, composers: composers)
+        leaving.askToSignOut = { [weak self] in await self?.askToSignOut(unsent: $0) ?? false }
+        leaving.onFailure = { [weak self] in await self?.signOutFailed($0) }
+    }
+
+    /// Shows the window for the session's state, then watches for it to change.
+    func showForState() {
+        let state = withObservationTracking {
+            session.state
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.showForState() }
+        }
+        guard state != shownState else { return }
+        let before = shownState
+        shownState = state
+
+        // The new window opens before the old one closes, since closing the last one quits the app.
+        switch state {
+        case .signedIn:
+            let main = MainWindowController(session: session, composers: composers)
+            self.main = main
+            show(main)
+            small?.window?.closeWithItsSheets()
+            small = nil
+            composers.openStranded()
+        case .signedOut:
+            // A new screen each time, so no address or password is left over, unless only the line
+            // saying why has changed.
+            if case .signedOut = before { return }
+            showSmall(
+                title: "Sign In to \(Posthouse.name)",
+                screen: SignInView(session: session, device: device))
+        case .needsUpdate:
+            showSmall(
+                title: "Update \(Posthouse.name)",
+                screen: NeedsUpdateView(quit: { [weak self] in self?.quit() }))
+        case .mailWontOpen:
+            showSmall(
+                title: "\(Posthouse.name) Can’t Open Your Mail",
+                screen: MailWontOpenView(session: session, quit: { [weak self] in self?.quit() }))
+        }
+    }
+
+    private func showSmall(title: String, screen: some View) {
+        let old: [NSWindowController?] = [small, main]
+        let small = SmallWindowController(title: title, screen: screen)
+        self.small = small
+        show(small)
+        for controller in old { controller?.window?.closeWithItsSheets() }
+        main = nil
+    }
+
+    /// Brings back the window for the session's state, which can be closed while a draft is open.
+    func showCurrent() {
+        if let current = main ?? small { show(current) }
+    }
+
+    /// Whether that window is on screen.
+    var isCurrentVisible: Bool { (main ?? small)?.window?.isVisible == true }
+
+    /// Quits from a button. AppKit would end the app at once if code asked it to again while it waits
+    /// for an answer about a draft.
+    func quit() {
+        if !leaving.isQuitting { terminate() }
+    }
+
+    // MARK: - Signing out
+
+    private func askToSignOut(unsent: Int?) async -> Bool {
+        guard let window = main?.window else { return false }
+        return SignOutAlert.agreed(await ask(SignOutAlert.make(unsent: unsent), window))
+    }
+
+    private func signOutFailed(_ error: any Error) async {
+        guard let window = main?.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Posthouse couldn’t sign out"
+        if case EngineError.Offline = error {
+            alert.informativeText = "The server can’t be reached. Try again once this Mac is online."
+        } else {
+            alert.informativeText = "Something went wrong. Try again."
+        }
+        _ = await ask(alert, window)
+    }
+}

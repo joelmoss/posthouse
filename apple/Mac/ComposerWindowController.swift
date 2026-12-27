@@ -11,9 +11,10 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     var onNewMessage: () -> Void = {}
     /// Deletes the draft's Message, as deleting it from the list does.
     var onDelete: () -> Void = {}
-    /// Asks on the window, and hands over the answer. Tests give one.
-    var ask: (NSAlert, NSWindow) async -> NSApplication.ModalResponse = { alert, window in
-        await alert.beginSheetModal(for: window)
+    /// Asks on the window, and hands over the answer. Tests give one. Without `@MainActor`, it would
+    /// ask off the main thread, which AppKit ends the app for.
+    var ask: @MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse = {
+        await $0.beginSheetModal(for: $1)
     }
     /// Brings its window forward, to ask something of it.
     var bringForward: () -> Void = {}
@@ -21,6 +22,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// so that what each finds is still so as it ends.
     private var holds = 0 { didSet { showEditable() } }
     private var closing: Task<Bool, Never>?
+    private var hasClosed = false
     /// The one question up, whose answer is for everyone who asks meanwhile.
     private var question: Task<Bool, Never>?
     private static let size = NSSize(width: 640, height: 520)
@@ -29,7 +31,9 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     init(keeper: DraftKeeper, content: DraftContent, address: String?) {
         self.keeper = keeper
         composer = ComposerViewController(content: content)
-        let window = NSWindow(contentViewController: composer)
+        let window = MailWindow(contentViewController: composer)
+        // An undo asked for meanwhile would change nothing, and be used up.
+        window.takesChanges = { [composer] in composer.isEditable }
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.minSize = NSSize(width: 380, height: 380)
         window.setContentSize(Self.size)
@@ -76,7 +80,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// Lets nothing more be typed until as many `release()`s, and takes a word still being composed as
     /// it shows.
     func hold() {
-        // First, since a word can't be taken from a view that can't be edited.
+        // AppKit takes the word as editing goes off. This tells the input method too.
         composer.endComposing()
         holds += 1
     }
@@ -100,15 +104,19 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         let task = Task {
             hold()
             await keeper.finish()
-            guard await agreesToLoss() else {
-                release()
-                closing = nil
-                return false
+            if await answer() {
+                // Signing out can have closed it meanwhile.
+                guard !hasClosed else { return true }
+                let agreed = loss != .nothing
+                beforeClosing()
+                await forgetIfUnreachable()
+                // If the sign-in has just ended, text that was on its way may be lost after all.
+                let closes = await window?.closeFromRunLoop { agreed || self.loss == .nothing }
+                if closes != false { return true }
             }
-            beforeClosing()
-            await forgetIfUnreachable()
-            await window?.closeFromRunLoop()
-            return true
+            release()
+            closing = nil
+            return false
         }
         closing = task
         return await task.value
@@ -117,24 +125,34 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// Forgets a draft that nobody could find again, once the person has agreed to that. Otherwise
     /// it would count for ever among what signing out loses.
     func forgetIfUnreachable() async {
-        if keeper.loss == .wayBack { await keeper.discard() }
+        if loss == .wayBack { await keeper.discard() }
     }
 
+    /// What closing it now would lose. One that has closed has nothing left to ask about.
+    var loss: DraftKeeper.Loss { hasClosed ? .nothing : keeper.loss }
+
     /// Whether nothing would be lost, or the person agrees that it is. They agree to this one
-    /// attempt: another asks again.
+    /// attempt: another asks again. If it is being closed already, what comes of that is the answer.
     func agreesToLoss() async -> Bool {
-        guard keeper.loss != .nothing else { return true }
+        if let closing { return await closing.value }
+        return await answer()
+    }
+
+    private func answer() async -> Bool {
+        guard loss != .nothing else { return true }
         if let question { return await question.value }
         let task = Task {
             defer { question = nil }
-            return await ask()
+            // Closing it ends the question, and leaves nothing to lose.
+            return await ask() || hasClosed
         }
         question = task
         return await task.value
     }
 
     private func ask() async -> Bool {
-        guard let window else { return true }
+        // It can have closed since it was to be asked.
+        guard let window, !hasClosed else { return true }
         bringForward()
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -160,6 +178,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     static let agreed = 1
 
     func windowWillClose(_ notification: Notification) {
+        hasClosed = true
         window?.saveFrame(usingName: "Composer")
         onClose()
     }

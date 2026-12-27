@@ -84,6 +84,9 @@ targets:
       - Mac/Composers.swift
       - Mac/OpeningDraftWindowController.swift
       - Mac/Leaving.swift
+      - Mac/ClosingWindows.swift
+      - Mac/SmallWindowController.swift
+      - Mac/AppWindows.swift
     dependencies:
       - package: PosthouseShared
         products: [PosthouseShared, PosthouseTestSupport]

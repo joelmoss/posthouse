@@ -10,14 +10,13 @@ import PosthouseShared
 @MainActor
 final class Leaving {
     /// Asks whether to sign out, given how many changes that would lose, or nil if nobody can tell.
-    var askToSignOut: (Int?) async -> Bool = { _ in false }
+    var askToSignOut: @MainActor (Int?) async -> Bool = { _ in false }
     /// Says that signing out failed.
-    var onFailure: (any Error) async -> Void = { _ in }
+    var onFailure: @MainActor (any Error) async -> Void = { _ in }
 
     private let session: Session
     private let composers: Composers
-    /// The quit under way. It outlasts one try, since a question can't be asked during that.
-    private var quit: Attempt?
+    private(set) var isQuitting = false
     private var isSigningOut = false
 
     init(session: Session, composers: Composers) {
@@ -40,14 +39,20 @@ final class Leaving {
             for window in windows { await window.keeper.finish() }
         }
 
+        /// Whether losing this window's draft would lose nothing, or has been agreed to.
         func agrees(to window: ComposerWindowController) -> Bool {
-            window.keeper.loss == .nothing || agreed.contains(ObjectIdentifier(window))
+            window.loss == .nothing || agreed.contains(ObjectIdentifier(window))
+        }
+
+        /// Whether it holds all of these, and nothing would be lost with them that wasn't agreed to.
+        func covers(_ open: [ComposerWindowController]) -> Bool {
+            open.allSatisfy { window in windows.contains { $0 === window } && agrees(to: window) }
         }
 
         /// Asks about each of these losses not agreed to yet. Returns whether the person agrees to
         /// them all.
         func ask(about losses: Set<DraftKeeper.Loss>) async -> Bool {
-            for window in windows where losses.contains(window.keeper.loss) && !agrees(to: window) {
+            for window in windows where losses.contains(window.loss) && !agrees(to: window) {
                 guard await window.agreesToLoss() else { return false }
                 agreed.insert(ObjectIdentifier(window))
             }
@@ -62,26 +67,29 @@ final class Leaving {
 
     // MARK: - Quitting
 
-    /// Keeps and saves all that is open, as the app is asked to quit. Returns whether it may: nothing
-    /// would be lost, or the person has agreed to it. If not, ask with `agreeToQuit()`, then try to
-    /// quit again.
-    func mayQuit() async -> Bool {
-        let attempt = quit ?? Attempt()
-        quit = attempt
-        await attempt.finish(composers.windows)
-        guard attempt.windows.allSatisfy(attempt.agrees) else { return false }
+    /// Keeps and saves all that is open, asks about what can't be, and ends the engine's work. Returns
+    /// whether the app may quit. If the person would rather not, writing goes on.
+    func quit() async -> Bool {
+        isQuitting = true
+        let attempt = Attempt()
+        repeat {
+            await attempt.finish(composers.windows)
+            // A draft that couldn't be opened again counts too.
+            guard await attempt.ask(about: [.text, .wayBack]) else {
+                attempt.end()
+                isQuitting = false
+                return false
+            }
+            // The last saves get a moment to reach the server.
+            await session.engine?.finishSaves()
+            // Another draft may have been opened meanwhile, or the sign-in may have ended.
+        } while !attempt.covers(composers.windows)
+        composers.stop()
         for window in attempt.windows { await window.forgetIfUnreachable() }
+        // So that no request is cut off halfway, and every change is kept.
+        await session.engine?.stop()
+        await session.actions.finish()
         return true
-    }
-
-    /// Asks about each draft that quitting would lose, or lose the way back to. If the person would
-    /// rather not, the attempt is over, and writing goes on.
-    func agreeToQuit() async -> Bool {
-        guard let attempt = quit else { return false }
-        if await attempt.ask(about: [.text, .wayBack]) { return true }
-        attempt.end()
-        quit = nil
-        return false
     }
 
     // MARK: - Signing out
