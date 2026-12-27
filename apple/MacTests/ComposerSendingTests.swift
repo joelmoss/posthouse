@@ -193,6 +193,114 @@ private final class Outbox {
     #expect(outbox.engine.sent.map(\.cc) == ["bob@example.org, grace@example.org"])
 }
 
+/// The same letters can be part of somebody named before, who is right as they are.
+@MainActor
+@Test(arguments: [
+    ("ada@example.org, ada", "ada", 17), ("ada, ada@example.org", "ada", 0),
+    ("ada@example.org\nada ; bob@example.org", "ada", 16),
+    ("\"ada\" <ada@example.org>, \"ada\"", "ada", 25),
+    ("ada+b@example.org, 件名, (ada+b", "(ada+b", 23),
+    // Nobody is there as it says, so the end, where the next letter does no harm.
+    ("ada@example.org,\u{b}bob\u{b}b", "bob b", nil),
+])
+func theAddressAtFaultIsSelected(typed: String, person: String, at start: Int?) throws {
+    let to = try Outbox(to: "").composer.to
+    typeIn(typed, into: to.textView)
+    let whole = to.textView.string as NSString
+    to.select(person: person)
+    let selected = to.textView.selectedRange()
+    guard let start else {
+        #expect(selected == NSRange(location: whole.length, length: 0))
+        return
+    }
+    #expect(selected.location == start)
+    let text = whole.substring(with: selected).trimmingCharacters(in: ["\""])
+    #expect(text == person)
+}
+
+/// Anything can be pasted there. VoiceOver reads the line, and the text below needs the room.
+@MainActor
+@Test func aProblemQuotesOnlyTheStartOfALongName() async throws {
+    let long = String(repeating: "a paragraph with no commas ", count: 200)
+        .trimmingCharacters(in: .whitespaces)
+    let outbox = try Outbox(to: long)
+    #expect(await !outbox.send())
+    let said = try #require(outbox.said.first)
+    #expect(said.hasPrefix("“a paragraph with no commas "))
+    #expect(said.hasSuffix("…” isn’t a whole email address."))
+    #expect(said.count < 100)
+    #expect(outbox.composer.to.problem.label.stringValue == said)
+    #expect(outbox.composer.to.textView.selectedRange().length == (long as NSString).length)
+}
+
+/// Naming someone in Cc or Bcc is enough.
+@MainActor
+@Test func whatIsWrongWithAllThePeopleGoesOnceAnyChange() async throws {
+    let outbox = try Outbox(to: "")
+    let composer = outbox.composer
+    for field in [composer.cc, composer.bcc] {
+        #expect(await !outbox.send())
+        #expect(!composer.to.problem.isHidden)
+        typeIn("a", into: composer.subject.textView)
+        #expect(!composer.to.problem.isHidden)
+        typeIn("b", into: field.textView)
+        #expect(composer.to.problem.isHidden)
+        field.textView.selectAll(nil)
+        field.textView.insertText("", replacementRange: field.textView.selectedRange())
+    }
+
+    // What is wrong with To alone stays until that changes.
+    typeIn("gra", into: composer.to.textView)
+    #expect(await !outbox.send())
+    typeIn("b", into: composer.cc.textView)
+    #expect(composer.to.problem.label.stringValue == "“gra” isn’t a whole email address.")
+}
+
+/// Why it wasn't sent matters less than that the text isn't safe, or can no longer be changed.
+@MainActor
+@Test func aNewWarningTakesThePlaceOfWhyItWasntSent() async throws {
+    let outbox = try Outbox()
+    outbox.engine.sendError = .SendRefused(refusal: .tooLarge)
+    #expect(await !outbox.send())
+    #expect(outbox.composer.statusLine.stringValue == "Too large to send. Make it shorter.")
+
+    outbox.engine.isStoreClosed = true
+    outbox.events.yield(.signedOut(.deviceRevoked(lost: nil)))
+    try await until { !outbox.composer.isEditable }
+
+    #expect(outbox.composer.statusLine.stringValue == DraftStatus.ended.text)
+    #expect(outbox.said.last == DraftStatus.ended.text)
+}
+
+@MainActor
+@Test func sendingWhatCantBeKeptSaysToCopyIt() async throws {
+    let outbox = try Outbox()
+    outbox.engine.writeError = .Bug(reason: "the disk is full")
+    #expect(await !outbox.send())
+    #expect(outbox.composer.statusLine.stringValue == DraftStatus.failed.text)
+    #expect(outbox.said == [DraftStatus.failed.text])
+    // The second try gets an answer too.
+    #expect(await !outbox.send())
+    #expect(outbox.composer.statusLine.stringValue == DraftStatus.failed.text)
+    #expect(outbox.said == [DraftStatus.failed.text, DraftStatus.failed.text])
+    #expect(outbox.isOpen)
+}
+
+/// Nothing else has the toolbar looked at again until the next event.
+@MainActor
+@Test func sendComesBackOnceClosingIsCalledOff() async throws {
+    let outbox = try Outbox()
+    let item = try outbox.item()
+    item.isEnabled = true
+    outbox.engine.writeError = .Bug(reason: "the disk is full")
+
+    #expect(await !outbox.controller.finishAndClose())
+
+    #expect(outbox.asked.count == 1)
+    #expect(item.isEnabled)
+    #expect(outbox.controller.validateToolbarItem(item))
+}
+
 @MainActor
 @Test func whatTheEngineRefusesIsSaidInTheWindow() async throws {
     let outbox = try Outbox()

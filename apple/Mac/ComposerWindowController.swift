@@ -138,8 +138,9 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
                 let closes = await window?.closeFromRunLoop { mayLose || self.loss == .nothing }
                 if closes != false { return true }
             }
-            release()
+            // First, since the toolbar is looked at again as the window takes text.
             closing = nil
+            release()
             return false
         }
         closing = task
@@ -273,12 +274,17 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             }
             goesWithoutSubject = true
         }
+        let before = keeper.status
         switch await keeper.send() {
         case .sent: return nil
         case .refused(let refusal): return { [composer] in composer.show(refusal) }
         case .failed:
-            // Once the sign-in is over, the line below says what to do.
-            guard keeper.status != .ended else { return {} }
+            // The line below may say something worse, such as that the text isn't safe. VoiceOver
+            // has heard it, unless it was there already.
+            if keeper.status.isWarning, keeper.status != .here {
+                let isNew = keeper.status != before
+                return { [composer] in if !isNew { composer.repeatWarning() } }
+            }
             return { [composer] in
                 composer.explain("Posthouse couldn’t send this. It’s still here, so try again.")
             }

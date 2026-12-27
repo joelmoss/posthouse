@@ -19,6 +19,8 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     private var line = (text: "", isWarning: false)
     /// Shown in its place, once the person has tried to send it.
     private var explanation: String?
+    /// Whether what To says is wrong goes for Cc and Bcc too.
+    private var isAboutEveryone = false
     /// The address it is from. It has a line of its own, since the title bar has no room for it
     /// beside a long subject.
     let from: NSTextField
@@ -163,6 +165,13 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         self.view = view
 
         for field in fields { field.onChange = { [weak self] in self?.hasChanged() } }
+        for field in [cc, bcc] {
+            field.onChange = { [weak self] in
+                guard let self else { return }
+                if isAboutEveryone { to.problem.show(nil) }
+                hasChanged()
+            }
+        }
         for (view, next) in zip(textViews, textViews.dropFirst() + textViews.prefix(1)) {
             view.nextKeyView = next
         }
@@ -184,8 +193,11 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
 
     /// Says why it can't be sent, where that is, and puts the keyboard there.
     func show(_ refusal: SendRefusal) {
+        isAboutEveryone = false
         switch refusal {
-        case .nobodyNamed: show("Add someone to send this to.", at: to)
+        case .nobodyNamed:
+            isAboutEveryone = true
+            show("Add someone to send this to.", at: to)
         case .badRecipient(let field, let text):
             let field =
                 switch field {
@@ -193,8 +205,11 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
                 case .cc: cc
                 case .bcc: bcc
                 }
-            show("“\(text)” isn’t a whole email address.", at: field, selecting: text)
+            show(
+                "“\(text.shortened(to: 60))” isn’t a whole email address.", at: field,
+                selecting: text)
         case .tooManyRecipients(let count):
+            isAboutEveryone = true
             show("This is to \(count.formatted()) people. The most is 1,000.", at: to)
         case .tooLarge:
             explain("Too large to send. Make it shorter.")
@@ -203,10 +218,10 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         }
     }
 
-    private func show(_ problem: String, at field: ComposerField, selecting text: String? = nil) {
+    private func show(_ problem: String, at field: ComposerField, selecting person: String? = nil) {
         field.problem.show(problem)
         view.window?.makeFirstResponder(field.textView)
-        field.select(text)
+        field.select(person: person)
         announce(problem)
     }
 
@@ -258,7 +273,8 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     }
 
     /// Says how far the draft has got, and why it can't be edited if it is in Trash. VoiceOver
-    /// hears it only if there is something to do about it.
+    /// hears it only if there is something to do about it. That takes the place of why it couldn't
+    /// be sent, which was before it.
     func show(_ status: DraftStatus, isInTrash: Bool = false) {
         var text = status.text
         if isInTrash, status.isWarning, status != .inTrash {
@@ -266,9 +282,14 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         }
         let isNews = text != line.text
         line = (text, status.isWarning)
+        let isNewWarning = isNews && line.isWarning
+        if isNewWarning { explanation = nil }
         showLine()
-        if isNews, line.isWarning { announce(text) }
+        if isNewWarning { announce(text) }
     }
+
+    /// Says the warning below again, as the answer to a second try.
+    func repeatWarning() { announce(line.text) }
 
     private func showLine() {
         let isWarning = explanation != nil || line.isWarning

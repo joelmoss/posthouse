@@ -100,14 +100,23 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
 
     func undoManager(for view: NSTextView) -> UndoManager? { textView.undo }
 
-    /// Selects this part of what is typed, or goes to the end if it isn't there as it is.
-    func select(_ text: String?) {
-        let typed = textView.string as NSString
-        let found = text.map { typed.range(of: $0) }
-        let end = NSRange(location: typed.length, length: 0)
-        let range = found.flatMap { $0.location == NSNotFound ? nil : $0 } ?? end
+    /// Selects one of the people typed, or goes to the end if nobody is there as this says.
+    func select(person: String?) {
+        let end = NSRange(location: (textView.string as NSString).length, length: 0)
+        let range = person.flatMap(range(ofPerson:)) ?? end
         textView.setSelectedRange(range)
         textView.scrollRangeToVisible(range)
+    }
+
+    /// Where the person is, from one comma, semicolon or line break to the next. The same letters
+    /// may be part of somebody else. Quotes round all of it aren't in what the engine calls it.
+    private func range(ofPerson person: String) -> NSRange? {
+        let name = NSRegularExpression.escapedPattern(for: person)
+        let part = "[,;\\n\\r\\u2028\\u2029]"
+        let pattern = "(?:\\A|\(part))\\s*(\(name)|\"\(name)\")\\s*(?=\(part)|\\z)"
+        let typed = textView.string
+        return try? NSRegularExpression(pattern: pattern)
+            .firstMatch(in: typed, range: NSRange(typed.startIndex..., in: typed))?.range(at: 1)
     }
 
     func textDidChange(_ notification: Notification) {
