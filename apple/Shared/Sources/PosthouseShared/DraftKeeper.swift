@@ -237,10 +237,16 @@ public final class DraftKeeper {
         await keep()
         guard content() == written, !hasEnded, let engine else { return }
         // Only what the engine has said is here alone, or hasn't said, needs a save.
-        switch state {
-        case .kept(let kept) where kept.place != .here: return
-        case .none: return
-        case .kept, .unknown: break
+        let needsSave =
+            switch state {
+            case .kept(let kept): kept.place == .here
+            case .none: false
+            case .unknown: true
+            }
+        guard needsSave else {
+            // As once a change that couldn't be kept has been undone.
+            problem = nil
+            return
         }
         do {
             try await engine.saveDraft(mailboxId: mailboxID, id: id)
@@ -306,9 +312,10 @@ public final class DraftKeeper {
     private var statusNow: DraftStatus {
         if hasEnded { return .ended }
         switch problem {
-        case .failed: return .failed
+        // Not once the text is back to what is kept.
+        case .failed where loss == .text: return .failed
         case .tooLarge where content() == written: return .tooLarge
-        case .tooLarge, nil: break
+        case .failed, .tooLarge, nil: break
         }
         // Until the pause is over there is nothing to say of where it is.
         if content() != written || keeping != nil || saving != nil { return .edited }

@@ -297,3 +297,23 @@ private final class Writing {
     #expect(writing.keeper.loss == .nothing)
     #expect(!writing.keeper.status.isWarning)
 }
+
+/// Undoing a change that couldn't be kept leaves nothing to warn of.
+@MainActor
+@Test func theWarningGoesOnceTheTextIsBackToWhatIsKept() async throws {
+    let writing = try Writing()
+    writing.type("Hello")
+    await writing.keeper.finish()
+    writing.engine.writeError = .Bug(reason: "the disk is full")
+    writing.type("Hello!")
+    await writing.keeper.finish()
+    #expect(writing.keeper.status == .failed)
+
+    writing.type("Hello")
+    #expect(writing.keeper.status != .failed)
+    await writing.keeper.finish()
+    #expect(writing.keeper.status == .saved)
+    // Nor is the next change warned of before it has been tried.
+    writing.type("Hello again")
+    #expect(writing.keeper.status == .edited)
+}
