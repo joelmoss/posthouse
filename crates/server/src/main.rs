@@ -5,8 +5,9 @@
 //!     posthouse-server serve     serve HTTP until stopped
 //!     posthouse-server missing-raw
 //!                                print the name of each stored message that
-//!                                a Message needs and the object storage
-//!                                lacks, then exit (docs/deleted-mail.md)
+//!                                a Message or an unfinished Delivery needs
+//!                                and the object storage lacks, then exit
+//!                                (docs/deleted-mail.md)
 //!
 //! and the operator's commands, which `operator` lists.
 //!
@@ -46,8 +47,8 @@ use posthouse_server::lmtp::Lmtp;
 use posthouse_server::outbound::Outbound;
 use posthouse_server::rspamd::Rspamd;
 use posthouse_server::state::{AppState, Settings};
-use posthouse_server::storage::Storage;
 use posthouse_server::storage::blobs::S3;
+use posthouse_server::storage::{Storage, clean_up};
 use posthouse_server::{
     admin, audit, cleanup, db, deliver, history, http, jobs, live, operator, report, sending,
     socketmap,
@@ -189,7 +190,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let mut workers = jobs::start(
         state.db.clone(),
         deliver::kinds(
-            jobs::every_kind(&state.checks, &state.storage),
+            clean_up::kinds(
+                jobs::every_kind(&state.checks, &state.storage),
+                &state.db,
+                &state.storage,
+            ),
             &state.db,
             &state.storage,
             &edge,

@@ -10,8 +10,11 @@
 //! then on; a trigger on the Workspace then queues the `raw-delete` job,
 //! which removes its objects. In production a removed object is only hidden
 //! for its first 15 days (docs/deleted-mail.md).
+//!
+//! In a Workspace that stays, [`clean_up`] removes what nothing needs any more.
 
 pub mod blobs;
+pub mod clean_up;
 pub mod sealed;
 
 use bytes::Bytes;
@@ -225,8 +228,12 @@ impl Storage {
             })
     }
 
-    /// Stores a raw message, encrypted, under its Workspace's key, and
-    /// returns its hash. A message already stored isn't written again.
+    /// Stores a raw message, encrypted, under its Workspace's key, for a Message or a Delivery of
+    /// this Mailbox to name, and returns its hash, or nothing if the Mailbox is gone. A message
+    /// already stored isn't written again.
+    ///
+    /// It is held first ([`clean_up`]), so the clean-up keeps it for 24 hours, even if this stops
+    /// part-way. Never call it with a Mailbox held.
     ///
     /// The Workspace may be deleted while its message is written, and its
     /// `raw-delete` job may have finished before the write lands. So once
@@ -238,12 +245,16 @@ impl Storage {
         &self,
         db: &PgPool,
         key: &WorkspaceKey,
+        mailbox_id: Uuid,
         raw: Bytes,
-    ) -> Result<Hash, jobs::Error> {
+    ) -> Result<Option<Hash>, jobs::Error> {
         let hash = hash(&raw);
+        if !clean_up::hold(db, key.workspace_id, mailbox_id, &hash).await? {
+            return Ok(None);
+        }
         let name = key.object_name(&hash);
         if self.blobs.size(&name).await?.is_some() {
-            return Ok(hash);
+            return Ok(Some(hash));
         }
         let object_key = key.object_key(&hash);
         // Sealing 50 MB takes a moment: off the async threads.
@@ -264,7 +275,7 @@ impl Storage {
             )
             .into());
         }
-        Ok(hash)
+        Ok(Some(hash))
     }
 
     /// The stored message with this hash, or nothing if the Workspace has
@@ -286,11 +297,11 @@ impl Storage {
         }))
     }
 
-    /// The names of the objects that Messages need and the object storage
-    /// doesn't have, for bringing them back after a restore or a mistake
-    /// (docs/deleted-mail.md).
+    /// The names of the objects that Messages and unfinished Deliveries need and the object storage
+    /// doesn't have, for bringing them back after a restore or a mistake (docs/deleted-mail.md).
+    /// What they need is `needed_raw`, which [`clean_up`] keeps by too.
     ///
-    /// Each Workspace's Messages are read before its objects are listed. A
+    /// Each Workspace's rows are read before its objects are listed. A
     /// delivery stores its object before its Message, so mail arriving
     /// meanwhile is never taken for missing.
     pub async fn missing(&self, db: &PgPool) -> Result<Vec<String>, jobs::Error> {
@@ -300,9 +311,8 @@ impl Storage {
         let mut missing = Vec::new();
         for workspace_id in workspaces {
             let hashes = sqlx::query_scalar!(
-                "SELECT DISTINCT m.raw_hash FROM messages m
-                 JOIN mailboxes b ON b.id = m.mailbox_id
-                 WHERE b.workspace_id = $1",
+                r#"SELECT DISTINCT raw_hash AS "raw_hash!" FROM needed_raw
+                   WHERE workspace_id = $1"#,
                 workspace_id
             )
             .fetch_all(db)
@@ -313,7 +323,9 @@ impl Storage {
             let key = self
                 .key(&mut *db.acquire().await?, workspace_id)
                 .await?
-                .ok_or_else(|| format!("Workspace {workspace_id} has Messages but no key"))?;
+                .ok_or_else(|| {
+                    format!("Workspace {workspace_id} needs stored mail but has no key")
+                })?;
             let stored: HashSet<String> = self
                 .blobs
                 .list(&prefix(workspace_id), usize::MAX)

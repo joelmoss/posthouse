@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM raw_removals WHERE workspace_id = $1 AND raw_hash = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "133342c06b873c23d52949897a95574c40d766462cdbc401138c66d10bba5f18"
+}

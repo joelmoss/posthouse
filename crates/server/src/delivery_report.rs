@@ -180,8 +180,11 @@ async fn file(
     let key = storage
         .key_for_delivery(db, actor, about.workspace_id)
         .await?;
-    let hash = storage.store(db, &key, raw.clone()).await?;
-    let Some(mut write) = MailboxWrite::begin(db, about.mailbox_id, actor).await? else {
+    let stored = storage
+        .store(db, &key, about.mailbox_id, raw.clone())
+        .await?;
+    let write = MailboxWrite::begin(db, about.mailbox_id, actor).await?;
+    let (Some(hash), Some(mut write)) = (stored, write) else {
         tracing::info!(%delivery_id, "a report's Mailbox is gone");
         return Ok(());
     };

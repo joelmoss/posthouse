@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "(SELECT b.workspace_id AS \"workspace_id!\", u.raw_hash AS \"raw_hash!\"\n            FROM uploads u\n            JOIN mailboxes b ON b.id = u.mailbox_id\n            JOIN workspace_keys k ON k.workspace_id = b.workspace_id\n            WHERE u.held_at < now() - make_interval(hours => $1)\n            ORDER BY u.held_at LIMIT $3)\n           UNION\n           (SELECT r.workspace_id, r.raw_hash\n            FROM raw_removals r\n            JOIN workspace_keys k ON k.workspace_id = r.workspace_id\n            WHERE r.began_at < now() - make_interval(secs => $2)\n            ORDER BY r.began_at LIMIT $3)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "raw_hash!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Float8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "a6960df6d1543621048fa0fc1e1955640f54e92fafbe0adb6d74bbf881239eab"
+}

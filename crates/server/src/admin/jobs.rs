@@ -41,6 +41,7 @@ const NO_MAIL: &[&str] = &[
     dkim::PUBLISH_JOB,
     dkim::UNPUBLISH_JOB,
     storage::DELETE_JOB,
+    storage::clean_up::JOB,
 ];
 
 /// Which jobs to list.

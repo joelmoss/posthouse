@@ -87,8 +87,8 @@ The job deletes its own row first, so a finished job leaves no row behind.
 Its writes to audited tables are recorded under the actor
 `job: <kind> <id>`.
 
-A job that fails rolls back all its writes, but for those that `deliver` and
-`report-failure` [make elsewhere](#writes-outside-the-jobs-transaction). Its attempt and error are then
+A job that fails rolls back all its writes, but for those that `deliver`,
+`report-failure` and `raw-clean-up` [make elsewhere](#writes-outside-the-jobs-transaction). Its attempt and error are then
 recorded, and it runs again after 1 minute, then 2, 4, 8, 16 and 32 minutes,
 then 1 hour. After 8 failed attempts it is dead: it never runs again, it is
 logged as an error, and the hourly clean-up deletes it 30 days later.
@@ -101,7 +101,7 @@ On shutdown, each worker finishes the job it is running and stops.
 
 ### Writes outside the job's transaction
 
-Two kinds write in transactions of their own, which stay when the job then fails:
+Three kinds write in transactions of their own, which stay when the job then fails:
 
 - **`deliver`** records its Delivery's state, so that a crash can't hide that
   Postfix may have the message
@@ -112,6 +112,8 @@ Two kinds write in transactions of their own, which stay when the job then fails
   `delivery_reports` are written together, so if the job fails after that, its next
   run finds the row and files nothing. If it fails before, neither is there, and the
   next run files it.
+- **`raw-clean-up`** records each removal before it deletes the object, so that a run
+  that stops part-way is finished by a later one.
 
 ## The kinds of job
 
@@ -125,6 +127,7 @@ Two kinds write in transactions of their own, which stay when the job then fails
 | `report-failure` | Tells the sender that a Delivery failed before Postfix had it, once ([sending mail](sending-mail.md#telling-the-sender)). Queued as the Delivery fails, in the same transaction. | `report-failure:<delivery id>` |
 | `dkim-unpublish` | Removes a deleted DKIM key's published record. Queued by a trigger on `dkim_keys`, so a Domain deleted by hand is caught too. Once dead, it queues a fresh one a day later. | `dkim-unpublish:<record name>` |
 | `raw-delete` | Removes a deleted Workspace's raw messages from object storage, a batch at a time, and queues its own next run while any are left. Queued by a trigger on `workspaces`, so one deleted by hand is caught too. It removes nothing for a Workspace that still exists. Once dead, it queues a fresh one a day later. | `raw-delete:<workspace id>` |
+| `raw-clean-up` | Removes the stored raw messages that nothing needs, 100 at a time, and queues its own next run while there are more ([deleted mail](deleted-mail.md#what-the-server-removes-and-when)). Queued by the hourly clean-up when there are any to look at, so one that dies is followed by another. It does nothing for 15 days after a restore. | `raw-clean-up` |
 
 A kind can do something when one of its jobs dies, in the same transaction
 that marks it dead, acting as the job. If that fails, it is logged as an

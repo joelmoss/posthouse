@@ -176,7 +176,10 @@ pub async fn send(
     let key = storage
         .key_for_delivery(db, actor, from.workspace_id)
         .await?;
-    let hash = storage.store(db, &key, raw.clone()).await?;
+    let hash = storage
+        .store(db, &key, from.mailbox_id, raw.clone())
+        .await?
+        .ok_or(Refused::NoSuchAddress)?;
     let mut write = MailboxWrite::begin(db, from.mailbox_id, actor)
         .await?
         .ok_or(Refused::NoSuchAddress)?;

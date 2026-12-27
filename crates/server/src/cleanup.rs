@@ -6,7 +6,8 @@
 //! (step 5), deletes jobs that died over 30 days ago and Actions' results
 //! over 90 days old (sync-protocol.md, section 9), and queues DKIM keys
 //! for any Domain past Unverified left without them (step 6), and a job for
-//! any Delivery left without one (docs/sending-mail.md).
+//! any Delivery left without one (docs/sending-mail.md). Last, it queues the
+//! job that removes stored messages nothing needs (`storage::clean_up`).
 
 use sqlx::PgPool;
 use std::time::Duration;
@@ -54,7 +55,8 @@ pub async fn run(db: &PgPool) -> sqlx::Result<()> {
     for mailbox_id in mailboxes {
         prune_deletion_markers(db, mailbox_id).await?;
     }
-    Ok(())
+    // Last, since it waits for a run of that job to finish.
+    crate::storage::clean_up::queue(db).await
 }
 
 /// Deletes the Mailbox's deletion markers older than 30 days, and records the

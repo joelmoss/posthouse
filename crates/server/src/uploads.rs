@@ -5,6 +5,9 @@
 //! that a Device sent it. Nothing here ever says that another Mailbox has it, even in the same
 //! Workspace, whose object is then the same: the Device sends every byte before it hears more.
 //!
+//! Whatever is answered or loaded here is held first, so the clean-up job keeps it for 24 hours
+//! (`storage::clean_up`).
+//!
 //! No part of an unfinished upload is kept yet, so `Upload-Offset` is always 0.
 
 use axum::body::Body;
@@ -24,6 +27,7 @@ use crate::auth::guard::SignedIn;
 use crate::ingest;
 use crate::problem::Problem;
 use crate::state::AppState;
+use crate::storage::clean_up;
 use crate::storage::{self, Hash, Stored};
 use crate::sync;
 
@@ -39,23 +43,8 @@ pub async fn held(
     let hash = storage::parse_hash(&hash).ok_or_else(Problem::not_found)?;
     let mut conn = state.db.acquire().await?;
     let mailbox_id = sync::open(&mut conn, &signed_in, &mailbox_id).await?.id;
-    // Kept first, so that nothing removes it between the answer and the Action.
-    let known = sqlx::query_scalar!(
-        r#"INSERT INTO uploads (mailbox_id, raw_hash)
-           SELECT $1, $2
-           WHERE EXISTS (SELECT 1 FROM messages WHERE mailbox_id = $1 AND raw_hash = $2)
-              OR EXISTS (SELECT 1 FROM uploads WHERE mailbox_id = $1 AND raw_hash = $2)
-           ON CONFLICT (mailbox_id, raw_hash) DO UPDATE SET held_at = now()
-           RETURNING true AS "known!""#,
-        mailbox_id,
-        &hash[..]
-    )
-    .fetch_optional(&mut *conn)
-    .await?
-    .is_some();
     drop(conn);
-    // A database that was restored may name one that has been removed since.
-    if known && find(&state, mailbox_id, &hash).await?.is_some() {
+    if hold(&state, mailbox_id, &hash).await?.is_some() {
         return Ok(StatusCode::OK.into_response());
     }
     let mut response = Problem::not_found().into_response();
@@ -117,18 +106,18 @@ pub async fn upload(
         .key_for_delivery(&state.db, &actor, workspace_id)
         .await
         .map_err(Problem::internal)?;
-    // First, so that the clean-up job hears of the object even if this stops part-way.
-    note(&state.db, mailbox_id, &hash).await?;
     state
         .storage
-        .store(&state.db, &key, raw)
+        .store(&state.db, &key, mailbox_id, raw)
         .await
-        .map_err(Problem::internal)?;
+        .map_err(Problem::internal)?
+        .ok_or_else(Problem::not_found)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Notes that the Mailbox needs the raw message for 24 hours more, after which the clean-up job may
-/// remove it if no Message has it.
+/// remove it if nothing names it. Whatever stops naming one does this, in the same transaction and
+/// with the Mailbox held. It isn't enough before naming one, which needs `clean_up::hold`.
 pub(crate) async fn note(
     db: impl PgExecutor<'_>,
     mailbox_id: Uuid,
@@ -178,9 +167,25 @@ async fn workspace(state: &AppState, mailbox_id: Uuid) -> Result<Uuid, Problem> 
     .ok_or_else(Problem::not_found)
 }
 
-/// The object with this hash, if the Mailbox's Workspace has one.
-async fn find(state: &AppState, mailbox_id: Uuid, hash: &Hash) -> Result<Option<Stored>, Problem> {
+/// The raw message with this hash, if the Mailbox has it, which is then kept for another 24 hours.
+async fn hold(state: &AppState, mailbox_id: Uuid, hash: &Hash) -> Result<Option<Stored>, Problem> {
+    let known = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM uploads WHERE mailbox_id = $1 AND raw_hash = $2)
+               OR EXISTS (SELECT 1 FROM messages WHERE mailbox_id = $1 AND raw_hash = $2)
+               AS "known!""#,
+        mailbox_id,
+        &hash[..]
+    )
+    .fetch_one(&state.db)
+    .await?;
+    if !known {
+        return Ok(None);
+    }
     let workspace_id = workspace(state, mailbox_id).await?;
+    // Before the object is looked for, so that nothing removes it between that and the Action.
+    if !clean_up::hold(&state.db, workspace_id, mailbox_id, hash).await? {
+        return Ok(None);
+    }
     let mut conn = state.db.acquire().await?;
     let key = state
         .storage
@@ -189,6 +194,7 @@ async fn find(state: &AppState, mailbox_id: Uuid, hash: &Hash) -> Result<Option<
         .map_err(Problem::internal)?;
     drop(conn);
     match key {
+        // It may have been removed just before, or before the database was restored.
         Some(key) => state
             .storage
             .find(&key, hash)
@@ -214,19 +220,7 @@ pub(crate) async fn load(
     let Some(hash) = storage::parse_hash(hash) else {
         return Ok(None);
     };
-    let known = sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM uploads WHERE mailbox_id = $1 AND raw_hash = $2)
-               OR EXISTS (SELECT 1 FROM messages WHERE mailbox_id = $1 AND raw_hash = $2)
-               AS "known!""#,
-        mailbox_id,
-        &hash[..]
-    )
-    .fetch_one(&state.db)
-    .await?;
-    if !known {
-        return Ok(None);
-    }
-    let Some(stored) = find(state, mailbox_id, &hash).await? else {
+    let Some(stored) = hold(state, mailbox_id, &hash).await? else {
         return Ok(None);
     };
     let raw = state

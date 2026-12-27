@@ -301,7 +301,13 @@ impl Ingest {
             .storage
             .key_for_delivery(&self.db, actor, workspace_id)
             .await?;
-        let hash = self.storage.store(&self.db, &key, raw.clone()).await?;
+        let stored = self
+            .storage
+            .store(&self.db, &key, mailbox_id, raw.clone())
+            .await?;
+        let Some(hash) = stored else {
+            return Ok(None);
+        };
         if let Some(id) = self.merge(mailbox_id, &hash, delivered_to).await? {
             return Ok(Some(Done::Merged(id)));
         }

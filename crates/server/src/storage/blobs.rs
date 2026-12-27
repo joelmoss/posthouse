@@ -274,7 +274,7 @@ impl Blobs for Memory {
 
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
         if self.refusing_deletes.load(Ordering::Relaxed) {
-            return Box::pin(async { Err(BlobError("deletes are refused".into())) });
+            return Box::pin(async move { Err(BlobError(format!("won't delete {name}"))) });
         }
         self.objects.lock().unwrap().remove(name);
         Box::pin(async { Ok(()) })

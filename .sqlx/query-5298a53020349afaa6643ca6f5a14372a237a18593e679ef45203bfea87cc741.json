@@ -1,15 +1,15 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT DISTINCT m.raw_hash FROM messages m\n                 JOIN mailboxes b ON b.id = m.mailbox_id\n                 WHERE b.workspace_id = $1",
+  "query": "SELECT DISTINCT raw_hash AS \"raw_hash!\" FROM needed_raw\n                   WHERE workspace_id = $1",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "raw_hash",
+        "name": "raw_hash!",
         "type_info": "Bytea",
         "origin": {
           "Table": {
-            "table": "messages",
+            "table": "needed_raw",
             "name": "raw_hash"
           }
         }
@@ -21,8 +21,8 @@
       ]
     },
     "nullable": [
-      false
+      true
     ]
   },
-  "hash": "767bba895675742a464663da3b23191320b17d312f788897a6e7b7b8c2a01fc3"
+  "hash": "5298a53020349afaa6643ca6f5a14372a237a18593e679ef45203bfea87cc741"
 }

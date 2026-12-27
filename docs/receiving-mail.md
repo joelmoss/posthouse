@@ -344,6 +344,11 @@ and finish writing after the job has cleared its objects. So after writing,
 a delivery looks the key up again, and if it is gone, deletes what it wrote
 and fails.
 
+**Removing what nothing needs** in a Workspace that stays is the `raw-clean-up` job's
+work ([deleted mail](deleted-mail.md#what-the-server-removes-and-when)). So that it never
+takes a copy that a delivery is about to rely on, a delivery writes a row in `uploads` before it
+looks whether the message is stored. The row is needed for a day, and then the job drops it.
+
 ## Downloading a message
 
 Devices download stored mail as the sync spec's section 7 says:

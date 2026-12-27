@@ -12,18 +12,41 @@ The bucket's settings are made and checked by `bin/mail-bucket` in the private
 `posthouse-ops` repository, whose runbook has the exact commands. The local
 stack's bucket has no such settings: there, a deleted object goes at once.
 
-Each save of a draft is a message of its own, and leaves the one before it with no Message to
-name it. The clean-up job that removes those, and uploads that nothing named, is POST-77's,
-and isn't built yet, so for now they stay. `uploads` is what it will go by: a row for each
-raw message a Device uploaded, or was told the server has, or that a save has replaced, and when.
-An upload's row is written before its object is stored. So an uploaded object is there without one
-only after the database has been restored: what was uploaded since the backup has lost its row. The
-job is to remove those too. Mail that arrives has no row either, so the job must not take an object
-for rubbish only because it has none.
-The object is needed
-for 24 hours after that, and for as long as a Message in the Workspace, or a Delivery that is
-waiting, handing over or uncertain, names it. The job deletes the row before the object, so a
-Device that asks meanwhile is told to upload it again.
+## What the server removes, and when
+
+Deleting a message for good removes its row at once. A job, `raw-clean-up`, removes its object
+later, once nothing needs it. The same job removes what a draft's save replaced, and what was
+uploaded or arrived and was never named. The hourly clean-up queues it, and it looks at 100 raw
+messages at a time.
+
+A raw message is kept:
+
+- while a Message anywhere in the Workspace names it;
+- while a Delivery that is waiting, handing over or uncertain names it, even once its Message has
+  been deleted;
+- for 24 hours after it was stored, a Device was told that the server has it, or a Message stopped
+  naming it.
+
+The first two are one rule in the database, the view `needed_raw`, and `missing-raw` [goes by it
+too](#finding-a-messages-object). The third is the table `uploads`: a row for each raw message
+that is about to be stored or named, or has stopped being named, and when. It covers arriving mail
+as well as uploads. The job goes by those rows and never lists the bucket, so it only ever removes
+an object whose hash it knows. Once it has looked at one that a Message names, it drops the row,
+and deleting that Message writes a new one.
+
+**A needed copy is never lost,** whatever arrives, is saved, sent or uploaded at the same moment.
+Whatever is about to name a raw message first writes its row, holding a lock on that one object,
+and only then looks whether the object is there. The job holds the same lock alone, from before it
+checks until the object has gone. So it either sees the row and keeps the object, or finishes
+first, and the object is then stored again. The locks, and the order they are taken in, are
+written down in `crates/server/src/storage/clean_up.rs`.
+
+**It can stop anywhere.** It deletes the `uploads` rows before the object, and leaves a row in
+`raw_removals` until the object has gone, so a later run finishes the work. The delete it was
+making may still land, so for 5 minutes the server refuses to store that same message: Postfix
+keeps the mail and tries again, and so does a Device.
+
+It logs how many it removed, and nothing about them.
 
 ## How the bucket hides and removes
 
@@ -56,11 +79,11 @@ What Hetzner's documentation says, read on 24 December 2026:
 
 ## How long deleted mail can last
 
-Counted from when the server deletes it:
+Counted from when a person deletes it, or their Workspace:
 
 | What | Where | How long |
 | --- | --- | --- |
-| The message itself, with its attachments | Hidden in the mail bucket, encrypted | 15 days, and up to a day or two more until Hetzner removes it |
+| The message itself, with its attachments | In the mail bucket, encrypted, and hidden there once the clean-up job has deleted it | About a day until the job deletes it, then 15 days, and up to a day or two more until Hetzner removes it. Longer while a Delivery that isn't finished needs it, and up to 15 days longer [after a restore](#what-restoring-the-database-undoes) |
 | What the database held about it: addresses, subject, snippet, attachment names and the message's hash | The database's backups, encrypted | Up to about 32 days |
 | A deleted Workspace's key, itself encrypted under the master key | The database's backups, encrypted | Up to about 32 days |
 | For a message sent from Posthouse, its Delivery: the sender, every recipient, Bcc included, and the message's hash | The live database | As long as its Mailbox exists, then in backups for up to about 32 days |
@@ -70,7 +93,8 @@ Counted from when the server deletes it:
 | A Device's own copy | That Device | Until it next syncs |
 
 A message deleted for good loses its database row first. Its object goes later,
-when the clean-up job finds that nothing needs it, and the 15 days begin then.
+a day or more later, when the clean-up job finds that nothing needs it, and the
+15 days begin then.
 
 **Deliveries outlast their Message.** A sent message's Delivery isn't deleted
 with the Message, and today nothing deletes it but the deletion of its Mailbox
@@ -113,13 +137,16 @@ Message's row and the Workspace's key are needed, first to find the object and
 then to read it. Both can come from a backup.
 
 `posthouse-server missing-raw` does the finding. It reads every Message in the
-database and prints the name of each object that one needs and the bucket
-lacks. It changes nothing. The script then takes the delete markers off the
+database, and every Delivery that is waiting, handing over or uncertain, and
+prints the name of each object that one of them needs and the bucket lacks.
+A Delivery needs its object even when its Message has been deleted for good. It
+doesn't look for what only an `uploads` row names: that row is written before the
+object is stored, and a Device uploads again what isn't there. It changes nothing. The script then takes the delete markers off the
 objects named, which makes each one current again, byte for byte.
 
 **The rows always come first, then the objects.** `missing-raw` finds only what
-a row names, and the server's clean-up may delete again any object that no row
-names.
+a Message or an unfinished Delivery names. The clean-up job deletes again any
+other object that has an `uploads` row over a day old.
 
 ## Bringing one message back
 
@@ -163,7 +190,8 @@ back the messages one at a time, as above.
 
 After either, the database's rows can name objects deleted after the point it
 was restored to. Run `missing-raw`, bring back what it names, and run it again:
-it prints nothing once every Message has its object.
+it prints nothing once every Message, and every Delivery that isn't finished, has
+its object.
 
 - **Stop the old server first,** if it still runs. Its database still holds the
   deletions, and its jobs would carry them out again on the same bucket.
@@ -173,6 +201,17 @@ it prints nothing once every Message has its object.
   was queued by then is for a Workspace that was already gone.
 - **Deletions people made after that point are undone too.** Their mail, and any
   Workspace they deleted, come back, and they must delete them again.
+
+- **The clean-up job removes nothing for 15 days** after the restored server first
+  starts. The rows it would go by are older than the bucket: they can say that nothing
+  needs an object which mail that came after that point does need. For those 15 days a
+  restore to a later point can still find that mail. A copy restored beside the live
+  server, and started by mistake, removes nothing of the live server's either.
+- **Objects the restored database has never heard of stay.** What was uploaded, and what
+  arrived, after the point restored to is still in the bucket with no row at all. An object's
+  name doesn't say which it was, nor whose, so the job can't tell a draft's old upload
+  from mail that a later restore could bring back, and it leaves both. Nothing removes them
+  until their Workspace is deleted.
 
 ## What can't be brought back
 

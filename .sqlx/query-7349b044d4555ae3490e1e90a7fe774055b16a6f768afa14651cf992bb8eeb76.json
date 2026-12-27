@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE uploads SET held_at = now()\n             WHERE raw_hash = $2 AND mailbox_id IN (\n                 SELECT u.mailbox_id FROM uploads u JOIN mailboxes b ON b.id = u.mailbox_id\n                 WHERE b.workspace_id = $1 AND u.raw_hash = $2\n                 FOR UPDATE OF u SKIP LOCKED)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7349b044d4555ae3490e1e90a7fe774055b16a6f768afa14651cf992bb8eeb76"
+}

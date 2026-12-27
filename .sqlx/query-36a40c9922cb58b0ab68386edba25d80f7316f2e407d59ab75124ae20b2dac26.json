@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM uploads\n         WHERE raw_hash = $2 AND mailbox_id IN (\n             SELECT u.mailbox_id FROM uploads u JOIN mailboxes b ON b.id = u.mailbox_id\n             WHERE b.workspace_id = $1 AND u.raw_hash = $2\n               AND u.held_at < now() - make_interval(hours => $3)\n             FOR UPDATE OF u SKIP LOCKED)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "36a40c9922cb58b0ab68386edba25d80f7316f2e407d59ab75124ae20b2dac26"
+}

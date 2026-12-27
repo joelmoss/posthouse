@@ -691,8 +691,9 @@ gone by the time an Action names it, that Action is rejected with
 under a new ID, because the server remembers the rejection under the old one.
 The raw message that a draft's save replaces is kept for 24 hours from then too.
 
-Removing uploads and the raw messages that nothing names any more is a clean-up job's
-work (POST-77), which isn't built yet. Until it is, they stay.
+After that a clean-up job removes it, unless a Message or an unfinished Delivery in the Workspace
+names it ([deleted mail](../deleted-mail.md#what-the-server-removes-and-when)). For a few minutes after a
+removal that stopped part-way, the server answers `500` for that hash, and the Device tries again.
 
 ## 8. Nudges
 

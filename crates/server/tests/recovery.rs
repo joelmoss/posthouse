@@ -313,8 +313,14 @@ async fn missing_raw_prints_only_the_names_of_missing_objects(db: PgPool) {
         .await
         .unwrap();
     let hash = storage
-        .store(&db, &key, Bytes::from_static(b"Subject: One\r\n\r\n"))
+        .store(
+            &db,
+            &key,
+            mailbox,
+            Bytes::from_static(b"Subject: One\r\n\r\n"),
+        )
         .await
+        .unwrap()
         .unwrap();
     message(&db, mailbox, "One", "2026-12-01T09:00:00Z", &[]).await;
     sqlx::query("UPDATE messages SET raw_hash = $1")
