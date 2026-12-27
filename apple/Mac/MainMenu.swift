@@ -197,6 +197,13 @@ enum MainMenu {
             withTitle: "Delete Message", action: #selector(MainWindowController.trashMessage(_:)),
             keyEquivalent: "\u{8}"
         ).keyEquivalentModifierMask = [.command, .control, .option]
+        // With no keys, as they can't be undone. `#` asks the first in the Trash View.
+        menu.addItem(
+            withTitle: DeleteForeverAlert.title(),
+            action: #selector(MainWindowController.deleteForever(_:)), keyEquivalent: "")
+        menu.addItem(
+            withTitle: DeleteForeverAlert.title(oneMessage: true),
+            action: #selector(MainWindowController.deleteMessageForever(_:)), keyEquivalent: "")
         // As Mail's Move to Junk.
         menu.addItem(
             withTitle: "Mark as Junk", action: #selector(MainWindowController.junkMessage(_:)),

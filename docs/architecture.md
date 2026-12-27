@@ -656,7 +656,8 @@ supports macOS 26 and later.
   there is something to do. Signing out waits the same three seconds, before it counts what would be
   lost.
 - **One begun and then emptied** goes as its window closes, as if it had never been begun. If it had
-  already been saved, an empty draft goes to Trash, since the server can't be asked to forget it.
+  already been saved, it is deleted for good, and not moved to Trash. A save the server hasn't heard
+  of is withdrawn.
   One opened from Drafts and emptied stays, and so does what another Device has made of it.
 - **Nothing that syncs changes an open draft.** Its text is set once, as the window opens.
 - **An input method's unfinished word** is left alone. It is kept on this Mac as it shows, within
@@ -696,6 +697,26 @@ supports macOS 26 and later.
   window opened again at launch.
 - **Not yet:** attachments ([POST-79](build-plan.md)), and a word when another Device's version was
   kept as a second draft (POST-80).
+
+### Deleting for good
+
+- **Only in Trash.** `#` in the Trash View, or Message > Delete Forever…, is for the Thread's
+  Messages in Trash, and leaves the rest of it. Delete Message Forever…, and a button on each open
+  Message in Trash, are for the one. The menu's two have no keys. There is no Empty Trash yet.
+- **It asks first,** on the window, says how many go and that it can't be undone, and Return and
+  Escape both cancel. Holding `#` down asks nothing.
+- **What goes** is what the person was asked about. Mail that has left Trash meanwhile stays, and so
+  does a draft that says something else by then. They are told, whether that is all of it or some.
+  Mail that comes to Trash meanwhile stays too.
+- **Offline** it goes from this Mac at once, and from the server and other Devices later. If another
+  Device had taken it out of Trash first, it comes back.
+- **The next Thread** is selected, and the reader and the keyboard follow, as for
+  [deleting](#deleting). After the last, the list says "No Mail in Trash".
+- **There is no undo.** What was done to the mail before leaves the Edit menu too, unless it was
+  done to other mail as well. VoiceOver says "Deleted forever".
+- **A draft open in a window** can be deleted so once it is in Trash. The window stays, with its
+  text, and says that the draft was changed or deleted elsewhere. Nothing keeps the text unless the
+  person goes on writing, which makes a new draft.
 
 ### Archiving
 
@@ -739,7 +760,8 @@ supports macOS 26 and later.
 - **In the Trash View** a Thread shows its Messages in Trash, and the line counts those
   that aren't. The menu's and toolbar's Delete become Move Out of Trash, and a Message's
   button too. That goes on to the next Thread as well. A Message with no Label but Trash
-  comes out to the Inbox ([ADR 0037](adr/0037-a-message-with-no-label-goes-to-the-inbox.md)). `#` does nothing there, and nothing there can be archived.
+  comes out to the Inbox ([ADR 0037](adr/0037-a-message-with-no-label-goes-to-the-inbox.md)).
+  Nothing there can be archived, and `#` [asks to delete for good](#deleting-for-good).
 - **A Thread deleted elsewhere** stays in the reader, marked as in Trash, as one that
   leaves its View does. A reply to it then joins what is on screen.
 - **Without a Trash** in the Mailbox, the commands are off.

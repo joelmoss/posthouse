@@ -208,7 +208,23 @@ public final class MailActions {
         /// What it does to those of these Messages that it is for, once those before it have been
         /// made.
         var changes: ([Message], SystemLabels) -> [LabelChange]
+        /// Which Messages it deletes for good.
+        var deletes: () -> Set<Uuid> = { [] }
     }
+
+    /// A change that can be undone, or made again. `UndoManager` keeps no hold of it, so `steps`
+    /// does.
+    @MainActor
+    private final class Step {
+        let change: Change
+        weak var undo: UndoManager?
+
+        init(_ change: Change, in undo: UndoManager) {
+            self.change = change
+            self.undo = undo
+        }
+    }
+    private var steps: [Step] = []
 
     init(session: Session) {
         self.session = session
@@ -418,12 +434,12 @@ public final class MailActions {
     public func movable(_ messages: [Message], mailboxID: Uuid) -> Movable {
         guard let engine = session?.engine, let labels = try? engine.systemLabels(of: mailboxID)
         else { return Movable() }
+        let before = Dictionary(messages.map { ($0.id, $0) }) { first, _ in first }
         let after = afterPending(messages, in: mailboxID, labels: labels)
         func staying(_ label: Uuid?, _ which: (Message) -> Bool = { _ in true }) -> Set<Uuid> {
             guard let label else { return [] }
-            return Set(
-                zip(messages, after).filter { $0.isIn(label) == $1.isIn(label) && which($1) }
-                    .map(\.0.id))
+            let stays = after.filter { before[$0.id]?.isIn(label) == $0.isIn(label) && which($0) }
+            return Set(stays.map(\.id))
         }
         return Movable(
             trash: staying(labels.trash),
@@ -469,7 +485,104 @@ public final class MailActions {
                     }
                 }
             }
+            let deleted = move.deletes()
+            messages.removeAll { deleted.contains($0.id) }
         }
+    }
+
+    /// The Messages in Trash that deleting for good is for, as they are now: the Thread's, or this
+    /// one alone. Not one that is on its way out, or is being deleted already.
+    public func inTrash(
+        mailboxID: Uuid, threadID: Uuid, messageID: Uuid? = nil
+    ) -> [Message] {
+        guard let engine = session?.engine,
+            let labels = try? engine.systemLabels(of: mailboxID),
+            let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
+        else { return [] }
+        let staying = Set(
+            afterPending(thread, in: mailboxID, labels: labels)
+                .filter { $0.isIn(labels.trash) }.map(\.id))
+        return thread.filter {
+            $0.isIn(labels.trash) && staying.contains($0.id)
+                && (messageID == nil || $0.id == messageID)
+        }
+    }
+
+    /// Those of these Messages that are still as they were when the person was asked: in Trash, and
+    /// saying the same. The server may have moved one to another Thread since.
+    public func stillInTrash(_ messages: [Message], mailboxID: Uuid) -> [Message] {
+        guard let engine = session?.engine,
+            let labels = try? engine.systemLabels(of: mailboxID),
+            let now = try? engine.messages(messages.map(\.id), in: mailboxID)
+        else { return [] }
+        let staying = afterPending(now, in: mailboxID, labels: labels)
+        return messages.filter { message in
+            staying.contains {
+                $0.id == message.id && $0.raw == message.raw && $0.isIn(labels.trash)
+            }
+        }
+    }
+
+    /// Deletes these Messages for good, as they were when the person was asked, and agreed. It
+    /// can't be undone, nor can anything done to them before. `writing` is what the drafts open in
+    /// a window are called. `then` hears how many went: one that has left Trash meanwhile, or a
+    /// draft that says something else, stays.
+    public func deleteForever(
+        _ messages: [Message], mailboxID: Uuid, writing: [Uuid],
+        then: @escaping @MainActor (Int) -> Void = { _ in }
+    ) {
+        guard let engine = session?.engine,
+            let labels = try? engine.systemLabels(of: mailboxID)
+        else {
+            onFailure?()
+            return
+        }
+        let ids = Set(messages.map(\.id))
+        let unwanted = messages.map { message in
+            UnwantedMessage(
+                messageId: message.id, draft: message.isIn(labels.drafts) ? message.raw : nil)
+        }
+        let pending = Pending(mailboxID: mailboxID, changes: { _, _ in [] }, deletes: { ids })
+        enqueue(byPerson: true, pending: pending) { actions, engine in
+            let deleted = try await engine.deleteForever(
+                mailboxId: mailboxID, messages: unwanted, writing: writing)
+            if !deleted.isEmpty {
+                actions.announce("Deleted forever", false)
+                actions.forgetUndos(engine)
+            }
+            then(deleted.count)
+        }
+    }
+
+    /// Takes out of the undo stack what is only for mail that has gone.
+    private func forgetUndos(_ engine: Engine) {
+        steps.removeAll { step in
+            guard let undo = step.undo else { return true }
+            let (change, mailboxID) = (step.change, step.change.mailboxID)
+            guard let now = try? engine.now(change.messageIDs, asOf: change.at, in: mailboxID),
+                let held = try? engine.messages(now, in: mailboxID), held.isEmpty
+            else { return false }
+            undo.removeAllActions(withTarget: step)
+            return true
+        }
+    }
+
+    /// Deletes a draft for good that was begun in a window which is closing with nothing in it,
+    /// once the changes before this have been made. Returns whether the engine did, and has
+    /// forgotten what was typed.
+    func deleteEmptied(draft id: Uuid, mailboxID: Uuid) async -> Bool {
+        let pending = Pending(
+            mailboxID: mailboxID, changes: { _, _ in [] },
+            deletes: { [weak engine = session?.engine] in
+                guard let now = try? engine?.draftState(mailboxId: mailboxID, id: id),
+                    !now.isReplaced, !now.inTrash
+                else { return [] }
+                return [now.messageId]
+            })
+        let deleting = enqueue(byPerson: false, pending: pending) { _, engine in
+            try await engine.deleteEmptiedDraft(mailboxId: mailboxID, id: id)
+        }
+        return await deleting?.value ?? false
     }
 
     /// Moves the part of a Thread as it is when its turn comes, or one of its Messages alone. With
@@ -590,6 +703,13 @@ public final class MailActions {
             switch what {
             case .flag(_, _, let messageIDs): messageIDs.isEmpty
             case .labels(let changes, _, _): changes.isEmpty
+            }
+        }
+
+        var messageIDs: [Uuid] {
+            switch what {
+            case .flag(_, _, let messageIDs): messageIDs
+            case .labels(let changes, _, _): changes.flatMap(\.messageIds)
             }
         }
 
@@ -744,7 +864,11 @@ public final class MailActions {
     /// Undoing makes the opposite change, to whichever Messages this one is for by then, and offers
     /// to redo this one.
     private func offer(toUndo change: Change, called name: String, in undo: UndoManager) {
-        undo.registerUndo(withTarget: self) { [weak undo] actions in
+        let step = Step(change, in: undo)
+        steps.append(step)
+        undo.registerUndo(withTarget: step) { [weak undo, weak self] step in
+            guard let actions = self else { return }
+            actions.steps.removeAll { $0 === step }
             guard actions.session?.takesChanges == true else { return }
             let opposite = change.opposite
             // At once, while the undo is under way, so that it is kept as the redo.

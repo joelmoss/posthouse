@@ -85,6 +85,7 @@ extension DroppedAction {
             default: "a message"
             }
         if savesDraft { return "save the draft \(mail)" }
+        if deletesForever { return "delete \(mail) forever" }
         let (added, removed) = (addLabels.map(\.role), removeLabels.map(\.role))
         if added.contains(.trash) { return "delete \(mail)" }
         if removed.contains(.trash) { return "move \(mail) out of Trash" }

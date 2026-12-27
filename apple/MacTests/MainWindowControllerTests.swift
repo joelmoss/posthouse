@@ -583,6 +583,7 @@ private final class DeletingWindow {
         }
         controller = MainWindowController(session: session)
         controller.present = unexpectedFailure
+        controller.ask = { alert, _, _ in Issue.record("asked: \(alert.messageText)") }
         window.setContentSize(NSSize(width: 1100, height: 600))
         workOutRows()
         controller.listController.list.reload()
@@ -635,10 +636,12 @@ private final class DeletingWindow {
             guard let shown = self.pane.reader.shown else { return true }
             let reader = self.pane.reader
             let all = self.engine.threadMessages[shown.threadID]!
-            return all.allSatisfy { message in
-                reader.messages.first { $0.id == message.id }.map { $0 == message }
-                    ?? (reader.inTrash != self.isInTrash(message))
-            }
+            let held = Set(all.map(\.id))
+            return reader.messages.allSatisfy { held.contains($0.id) }
+                && all.allSatisfy { message in
+                    reader.messages.first { $0.id == message.id }.map { $0 == message }
+                        ?? (reader.inTrash != self.isInTrash(message))
+                }
         }
     }
 
@@ -789,8 +792,14 @@ private final class DeletingWindow {
     let archive = NSMenuItem(
         title: "", action: #selector(MainWindowController.archiveThread(_:)), keyEquivalent: "")
     #expect(!window.controller.validateMenuItem(archive))
-    // It is in Trash already, and the key never takes it out.
+    // The key never takes it out: it asks to delete it for good.
+    var asked: [String] = []
+    window.controller.ask = { alert, _, answered in
+        asked.append(alert.messageText)
+        answered(.cancel)
+    }
     window.table.keyDown(with: try key("#", code: 42))
+    #expect(asked == ["Delete this message forever?"])
     window.table.keyDown(with: try key("e", code: 14))
     await window.session.actions.finish()
     #expect(window.trashed == [3, 4] && window.list.selectedThreadID == window.threads[1])
@@ -1094,6 +1103,204 @@ private final class DeletingWindow {
     _ = try? await signOut.value
     try await until { item.isEnabled }
     #expect(offered() == [true, true, true, true])
+}
+
+// MARK: - Deleting for good
+
+/// What a person is asked, and what they answer.
+@MainActor
+private final class Question {
+    var asked: [NSAlert] = []
+    var agrees = true
+    /// Runs while the question is up.
+    var meanwhile: () -> Void = {}
+    /// What it said went wrong.
+    var told: [String] = []
+
+    init(_ window: DeletingWindow) {
+        window.controller.ask = { [unowned self] alert, _, answered in
+            asked.append(alert)
+            meanwhile()
+            let button = agrees ? alert.buttons.last : alert.buttons.first
+            answered(.init(rawValue: button?.tag ?? 0))
+        }
+        window.controller.present = { [unowned self] alert, _, closed in
+            told.append(alert.messageText)
+            closed()
+        }
+    }
+}
+
+extension DeletingWindow {
+    /// With these of its Threads all in Trash, and the Trash on show.
+    fileprivate convenience init(trashed: [Int]) async throws {
+        try self.init()
+        for thread in trashed {
+            for index in engine.threadMessages[threads[thread]]!.indices {
+                engine.threadMessages[threads[thread]]![index].labels.append(trash.id)
+            }
+        }
+        try await settle()
+        list.show(trashView)
+        window.makeFirstResponder(table)
+    }
+
+    fileprivate func isOffered(_ action: Selector) -> Bool {
+        controller.validateMenuItem(NSMenuItem(title: "", action: action, keyEquivalent: ""))
+    }
+
+    /// How many of `messages` are left in each Thread.
+    fileprivate var left: [Int] { threads.map { engine.threadMessages[$0]!.count } }
+}
+
+private let forever = #selector(MainWindowController.deleteForever(_:))
+private let messageForever = #selector(MainWindowController.deleteMessageForever(_:))
+
+@MainActor
+@Test func deletingForGoodIsOfferedOnlyInTrash() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    window.window.makeFirstResponder(try window.messageView(2).header)
+    #expect(!window.isOffered(forever) && !window.isOffered(messageForever))
+    #expect(try window.messageView(2).foreverButton.isHidden)
+
+    // One Message in Trash, shown among the others of its Thread.
+    try window.messageView(2).moveButton.performClick(nil)
+    try await window.settle()
+    window.pane.reader.toggleOthers()
+    let view = try window.messageView(2)
+    window.window.makeFirstResponder(view.header)
+    #expect(!window.isOffered(forever) && window.isOffered(messageForever))
+    #expect(!view.foreverButton.isHidden && view.foreverButton.isEnabled)
+    #expect(view.junkButton.isHidden)
+    #expect(view.foreverButton.accessibilityLabel() == "Delete Message Forever…")
+    let question = Question(window)
+    view.foreverButton.performClick(nil)
+    try await window.settle()
+
+    #expect(question.asked.map(\.messageText) == ["Delete this message forever?"])
+    #expect(window.left == [2, 1, 1])
+    // The rest of the Thread stays on show.
+    #expect(window.pane.reader.shown?.threadID == window.threads[0])
+    #expect(window.list.selectedThreadID == window.threads[0])
+}
+
+/// From the key in the list, the menu, and the key in the reader.
+@MainActor
+@Test func deletingForGoodAsksThenGoesOnToTheNextUntilTheTrashIsEmpty() async throws {
+    let window = try await DeletingWindow(trashed: [0, 1, 2])
+    defer { window.controller.close() }
+    let question = Question(window)
+    window.select(0)
+    window.controller.listController.openSelected()
+    #expect(window.isOffered(forever))
+
+    question.agrees = false
+    window.table.keyDown(with: try key("#", code: 42))
+    await window.session.actions.finish()
+    #expect(question.asked.count == 1 && window.left == [3, 1, 1])
+    #expect(window.list.selectedThreadID == window.threads[0])
+
+    question.agrees = true
+    window.table.keyDown(with: try key("#", code: 42))
+    #expect(question.asked.last?.messageText == "Delete 3 messages forever?")
+    #expect(window.list.selectedThreadID == window.threads[1])
+    #expect(window.pane.reader.shown?.threadID == window.threads[1])
+    #expect(window.window.firstResponder === window.table)
+    try await window.settle()
+    #expect(window.left == [0, 1, 1] && window.list.count == 2)
+
+    window.controller.deleteForever(nil)
+    #expect(window.list.selectedThreadID == window.threads[2])
+    try await window.settle()
+    window.window.makeFirstResponder(window.pane.documentView)
+    window.pane.documentView.keyDown(with: try key("#", code: 42))
+    #expect(window.pane.reader.shown == nil && window.window.firstResponder === window.table)
+    try await window.settle()
+
+    #expect(window.left == [0, 0, 0] && question.told == [])
+    #expect(window.list.count == 0 && window.list.emptyText == "No Mail in Trash")
+    #expect(!window.isOffered(forever))
+    #expect(window.window.undoManager?.canUndo != true)
+    var beeps = 0
+    window.controller.beep = { beeps += 1 }
+    window.controller.deleteForever(nil)
+    #expect(beeps == 1 && question.asked.count == 4)
+}
+
+@MainActor
+@Test func aHeldKeyAsksNothing() async throws {
+    let window = try await DeletingWindow(trashed: [0])
+    defer { window.controller.close() }
+    window.select(0)
+    let held = try key("#", code: 42, isARepeat: true)
+    window.controller.currentEvent = { held }
+    // The window records a failure if it asks.
+    window.table.keyDown(with: held)
+    window.controller.deleteForever(nil)
+    #expect(window.left == [3, 1, 1])
+}
+
+/// A sync moves some or all of them out while the person reads the question.
+@MainActor
+@Test(arguments: [1, 3])
+func mailThatLeavesTrashWhileThePersonIsAskedStaysAndTheyAreTold(leaving: Int) async throws {
+    let window = try await DeletingWindow(trashed: [0, 1])
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    let question = Question(window)
+    question.meanwhile = {
+        for index in 0..<leaving {
+            window.engine.threadMessages[window.threads[0]]![index].labels.removeLast()
+        }
+    }
+
+    window.controller.deleteForever(nil)
+    await window.session.actions.finish()
+
+    #expect(window.left == [leaving, 1, 1])
+    #expect(
+        question.told == [leaving == 3 ? "Nothing was deleted" : "Not every message was deleted"])
+    #expect(window.engine.deletions.count == (leaving == 3 ? 0 : 1))
+}
+
+/// The engine finds it, since the change comes after the last look.
+@MainActor
+@Test func theEngineHasTheLastWordOnWhatIsDeletedForGood() async throws {
+    let window = try await DeletingWindow(trashed: [1])
+    defer { window.controller.close() }
+    window.select(0)
+    let question = Question(window)
+    let (engine, thread) = (window.engine, window.threads[1])
+    engine.onFlag = { engine.threadMessages[thread]![0].labels.removeLast() }
+
+    window.controller.deleteForever(nil)
+    await window.session.actions.finish()
+
+    #expect(window.left == [3, 1, 1] && question.told == ["Nothing was deleted"])
+}
+
+@MainActor
+@Test func theQuestionSaysWhatGoesAndThatItCantBeUndone() throws {
+    let message = aMessage(subject: "Lunch")
+    let one = DeleteForeverAlert.make([message], othersStay: false)
+    #expect(one.informativeText.hasPrefix("“Lunch” goes from this Mac now"))
+    #expect(one.informativeText.hasSuffix("You can’t undo this."))
+    #expect(one.buttons.map(\.title) == ["Cancel", "Delete Forever"])
+    #expect(one.buttons[0].keyEquivalent == "\r" && one.buttons[1].keyEquivalent.isEmpty)
+    #expect(one.buttons[1].hasDestructiveAction)
+
+    let unnamed = DeleteForeverAlert.make([aMessage(subject: "")], othersStay: false)
+    #expect(unnamed.informativeText.hasPrefix("It goes"))
+    let long = DeleteForeverAlert.make(
+        [aMessage(subject: String(repeating: "x", count: 5000))], othersStay: false)
+    #expect(long.informativeText.count < 300)
+    let some = DeleteForeverAlert.make([message, message], othersStay: true)
+    #expect(some.messageText == "Delete 2 messages forever?")
+    #expect(some.informativeText.hasSuffix("isn’t in Trash, and stays."))
 }
 
 // MARK: - Junk

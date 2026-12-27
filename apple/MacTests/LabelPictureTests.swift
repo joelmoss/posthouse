@@ -5,7 +5,7 @@ import Testing
 
 /// Puts the view on the window's background, in this appearance.
 @MainActor
-private func backdrop(_ view: NSView, _ size: NSSize, _ appearance: NSAppearance.Name) -> NSView {
+func backdrop(_ view: NSView, _ size: NSSize, _ appearance: NSAppearance.Name) -> NSView {
     let backdrop = NSView(frame: NSRect(origin: .zero, size: size))
     backdrop.appearance = NSAppearance(named: appearance)
     backdrop.wantsLayer = true

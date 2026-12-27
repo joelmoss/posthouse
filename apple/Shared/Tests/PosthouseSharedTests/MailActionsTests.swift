@@ -833,12 +833,12 @@ private func dropped(
     _ position: Int64 = 1, add: [Flag] = [.starred], remove: [Flag] = [], count: UInt32 = 1,
     subject: String? = "Lunch", reason: DropReason = .tooOld,
     addLabels: [MailLabel] = [], removeLabels: [MailLabel] = [],
-    labelChange: DroppedLabelChange? = nil, savesDraft: Bool = false
+    labelChange: DroppedLabelChange? = nil, savesDraft: Bool = false, deletesForever: Bool = false
 ) -> DroppedAction {
     DroppedAction(
         position: position, add: add, remove: remove, addLabels: addLabels,
         removeLabels: removeLabels, labelChange: labelChange, messageCount: count, subject: subject,
-        savesDraft: savesDraft, reason: reason)
+        savesDraft: savesDraft, deletesForever: deletesForever, reason: reason)
 }
 
 @MainActor
@@ -1114,6 +1114,12 @@ private func dropped(
     #expect(dropped(add: [], savesDraft: true).explanation.contains("save the draft"))
 }
 
+@MainActor
+@Test func aDeleteForeverThatWasGivenUpIsTold() {
+    let explanation = dropped(add: [], count: 3, deletesForever: true).explanation
+    #expect(explanation.hasPrefix("Posthouse couldn’t delete 3 messages forever."))
+}
+
 // MARK: - A draft the server kept as another
 
 /// A draft beside another Message of its Thread, which another Mac has gone on with too. The server
@@ -1381,4 +1387,105 @@ private func anUndoOfWhatIsForgottenDoesNothingAndSaysNothing(way: TornDraft.Way
     await torn.redo()
     #expect(torn.isDone(ours) && torn.isTheirsUntouched)
     #expect(torn.mail.said.lines == said)
+}
+
+// MARK: - Deleting for good
+
+extension Deletable {
+    /// The places of these among the Messages the Thread had.
+    func deleteForever(
+        _ messages: [Message], then: @escaping @MainActor (Int) -> Void = { _ in }
+    ) {
+        mail.session.actions.deleteForever(
+            messages, mailboxID: mail.engine.mailbox.id, writing: [], then: then)
+    }
+
+    func inTrash(_ messageID: Uuid? = nil) -> [Uuid] {
+        mail.session.actions.inTrash(
+            mailboxID: mail.engine.mailbox.id, threadID: mail.newest.threadId, messageID: messageID
+        ).map(\.id)
+    }
+}
+
+/// The star is on one that stays, and can still be undone.
+@MainActor
+@Test func deletingForGoodTakesNothingButTrashAndLeavesNoUndoOfItsOwn() async throws {
+    let mail = try Deletable()
+    let all = mail.messages
+    let actions = mail.mail.session.actions
+    actions.mark(
+        .starred, set: true, mailboxID: mail.mail.engine.mailbox.id,
+        threadID: all[0].threadId, undo: mail.mail.undo)
+    await mail.move(.delete, messageID: all[1].id)
+    #expect(mail.mail.undo.undoActionName == "Delete Message")
+    #expect(mail.inTrash() == [all[1].id] && mail.inTrash(all[0].id) == [])
+
+    var gone: [Int] = []
+    mail.deleteForever(all) { gone.append($0) }
+    // At once, before the engine has it.
+    #expect(mail.inTrash() == [] && !mail.canMove(.takeOutOfTrash, messageID: all[1].id))
+    await actions.finish()
+
+    #expect(gone == [1] && mail.mail.engine.deletions == [[all[1].id]])
+    #expect(mail.messages.map(\.id) == [all[0].id, all[2].id])
+    #expect(mail.mail.said.lines.last == "Deleted forever")
+    #expect(mail.mail.undo.undoActionName == "Star" && mail.mail.undo.canUndo)
+    await mail.undo()
+    #expect(mail.messages.allSatisfy { $0.flags.isEmpty })
+    #expect(!mail.mail.undo.canUndo)
+}
+
+/// Undone, it would be redone to what has gone.
+@MainActor
+@Test func whatWasDoneToMailDeletedForGoodIsNeitherUndoneNorRedone() async throws {
+    let mail = try Deletable()
+    await mail.move(.delete)
+    await mail.undo()
+    await mail.move(.delete)
+    mail.mail.session.actions.mark(
+        .read, set: true, mailboxID: mail.mail.engine.mailbox.id,
+        threadID: mail.mail.newest.threadId, part: .trash, undo: mail.mail.undo)
+    await mail.mail.session.actions.finish()
+    await mail.undo()
+    #expect(mail.mail.undo.canRedo && mail.mail.undo.canUndo)
+
+    mail.deleteForever(mail.messages)
+    await mail.mail.session.actions.finish()
+
+    #expect(!mail.mail.undo.canRedo && !mail.mail.undo.canUndo)
+}
+
+@MainActor
+@Test func aDeleteForGoodThatCantBeKeptChangesNothing() async throws {
+    let mail = try Deletable()
+    await mail.move(.delete)
+    let before = mail.messages
+    var failures = 0
+    mail.mail.session.actions.onFailure = { failures += 1 }
+    mail.mail.engine.failNextFlag = true
+
+    mail.deleteForever(before) { _ in Issue.record("nothing went") }
+    await mail.mail.session.actions.finish()
+
+    #expect(failures == 1 && mail.messages == before && mail.mail.undo.canUndo)
+    #expect(mail.inTrash() == before.map(\.id))
+}
+
+/// While the person is asked, a sync takes one out of Trash and brings a draft's newer text.
+@MainActor
+@Test func onlyWhatIsAsThePersonSawItIsStillToBeDeleted() async throws {
+    let mail = try Deletable()
+    await mail.move(.delete)
+    let seen = mail.messages
+    let (engine, thread) = (mail.mail.engine, mail.mail.newest.threadId)
+    let still = {
+        mail.mail.session.actions.stillInTrash(seen, mailboxID: engine.mailbox.id).map(\.id)
+    }
+    #expect(still() == seen.map(\.id))
+
+    engine.threadMessages[thread]![0].labels.removeAll { $0 == mail.trash.id }
+    engine.threadMessages[thread]![1].raw = "theirs"
+    engine.threadMessages[thread]![2].flags = [.starred]
+
+    #expect(still() == [seen[2].id])
 }

@@ -105,7 +105,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         for pane in [listController.tableView, readerController.documentView] as [any ChangesMail] {
             pane.onMark = { [weak self] flag in self?.mark(flag, set: nil) }
             pane.onArchive = { [weak self] in self?.archiveThread(nil) }
-            pane.onDelete = { [weak self] in self?.move(.delete) }
+            pane.onDelete = { [weak self] in self?.deleteByKey() }
             pane.onJunk = { [weak self] in self?.mark(.junk) }
             pane.onLabel = { [weak self] in self?.chooseLabel(nil) }
         }
@@ -123,6 +123,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         readerController.movable = { [weak self] in self?.movableMessages ?? .init() }
         readerController.onMove = { [weak self] in
             self?.move($0, message: $1, of: self?.readerTarget)
+        }
+        readerController.onDeleteForever = { [weak self] in
+            self?.askToDeleteForever($0, of: self?.readerTarget)
         }
         readerController.onEmptied = { [weak self] in
             self?.window?.makeFirstResponder(self?.listController.tableView)
@@ -321,7 +324,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             move, mailboxID: target.mailboxID, threadID: target.threadID, part: target.part,
             except: Set(drafts.keys), undo: window?.undoManager)
         delete(drafts) { [weak self] in
-            self?.moveOn(from: target, after: move)
+            self?.moveOn(from: target, leavesReader: move == .delete)
             self?.showMarks()
         }
     }
@@ -348,9 +351,71 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         }
         delete(drafts) { [weak self] in
             guard let self else { return }
-            if !canMove(move, target) { moveOn(from: target, after: move) }
+            if !canMove(move, target) { moveOn(from: target, leavesReader: move == .delete) }
             showMarks()
         }
+    }
+
+    // MARK: - Deleting for good
+
+    /// `#` moves the Thread to Trash, or asks to delete it for good if it is there already.
+    private func deleteByKey() {
+        let target = target
+        if target?.part == .trash { askToDeleteForever(of: target) } else { move(.delete) }
+    }
+
+    /// Asks to delete the Thread's Messages in Trash for good.
+    @objc func deleteForever(_ sender: Any?) { askToDeleteForever(of: target) }
+
+    /// As `deleteForever`, for the one Message in the reader that has the keyboard.
+    @objc func deleteMessageForever(_ sender: Any?) {
+        guard let message = readerController.messageWithKeyboard else {
+            if !keyIsHeld { beep() }
+            return
+        }
+        askToDeleteForever(message.id, of: readerTarget)
+    }
+
+    /// What deleting for good is for: this Message if it is in Trash, or without one, the Thread's
+    /// in Trash, where the Thread is shown for those.
+    private func unwanted(_ messageID: Uuid? = nil, of target: Target?) -> [Message] {
+        guard session.takesChanges, let target, messageID != nil || target.part == .trash else {
+            return []
+        }
+        return session.actions.inTrash(
+            mailboxID: target.mailboxID, threadID: target.threadID, messageID: messageID)
+    }
+
+    /// Asks first, and then deletes only what is still as it was when the person was asked. It says
+    /// so if anything isn't.
+    private func askToDeleteForever(_ messageID: Uuid? = nil, of target: Target?) {
+        guard !keyIsHeld else { return }
+        let messages = unwanted(messageID, of: target)
+        guard canAsk, let window, var target, !messages.isEmpty else {
+            beep()
+            return
+        }
+        let thread = try? session.engine?.thread(
+            mailboxId: target.mailboxID, threadId: target.threadID)
+        let othersStay = messageID == nil && (thread?.count ?? 0) > messages.count
+        // One Message can be shown among those of its Thread that aren't in Trash.
+        target.part = .trash
+        ask(DeleteForeverAlert.make(messages, othersStay: othersStay), window) { [weak self] in
+            guard let self, DeleteForeverAlert.agreed($0), session.takesChanges else { return }
+            let asked = messages.count
+            let still = session.actions.stillInTrash(messages, mailboxID: target.mailboxID)
+            guard !still.isEmpty else { return sayKept(deleted: 0, of: asked) }
+            session.actions.deleteForever(
+                still, mailboxID: target.mailboxID, writing: composers.windows.map(\.keeper.id)
+            ) { [weak self] in self?.sayKept(deleted: $0, of: asked) }
+            if unwanted(of: target).isEmpty { moveOn(from: target, leavesReader: true) }
+            showMarks()
+        }
+    }
+
+    private func sayKept(deleted: Int, of asked: Int) {
+        guard let kept = DeleteForeverAlert.kept(deleted: deleted, of: asked) else { return }
+        say(kept.message, because: kept.because)
     }
 
     // MARK: - Labels
@@ -424,7 +489,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     @objc func renameLabel(_ sender: Any?) { sidebarController.shownOwnLabel.map(askToRename) }
     @objc func deleteLabel(_ sender: Any?) { sidebarController.shownOwnLabel.map(askToDelete) }
 
-    /// Whether the person can be asked about a Label now.
+    /// Whether the person can be asked something now.
     private var canAsk: Bool {
         session.takesChanges && window?.attachedSheet == nil && naming == nil
     }
@@ -477,8 +542,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     /// Selects the Thread next to one that is leaving the View on show, at once, so the next key
     /// acts on that. One that other mail keeps there stays selected. If the reader showed the same
     /// part of the one leaving, it opens the next, or empties when there is none. The keyboard
-    /// stays in its pane. What is deleted leaves the reader whatever View is on show.
-    private func moveOn(from target: Target, after move: MailMove) {
+    /// stays in its pane. What is deleted `leavesReader` whatever View is on show.
+    private func moveOn(from target: Target, leavesReader: Bool) {
         let (list, reader, actions) = (
             listController.list, readerController.reader, session.actions
         )
@@ -490,7 +555,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
                 && actions.isLeaving($0, threadID: target.threadID) ? $0 : nil
         }
         let wasSelected = view != nil && list.selectedThreadID == target.threadID
-        guard wasSelected || wasOpen && (view != nil || move == .delete) else { return }
+        guard wasSelected || wasOpen && (view != nil || leavesReader) else { return }
         let next = view.flatMap { view in
             list.neighbour(of: target.threadID) { actions.isLeaving(view, threadID: $0) }
         }
@@ -580,6 +645,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             menuItem.title = move.title(oneMessage: true)
             menuItem.tag = move == .delete ? Self.setTag : Self.clearTag
             return message.map { canMove(move, message: $0.id, of: readerTarget) } ?? false
+        case #selector(deleteForever(_:)): return canAsk && !unwanted(of: target).isEmpty
+        case #selector(deleteMessageForever(_:)):
+            let message = readerController.messageWithKeyboard
+            return canAsk
+                && message.map { !unwanted($0.id, of: readerTarget).isEmpty } ?? false
         case #selector(junkMessage(_:)):
             let marked = junkTarget
             let move = MailMove.junk(of: marked?.isJunk ?? false)
@@ -733,8 +803,9 @@ final class MailWindow: NSWindow {
     }
 }
 
-/// A pane whose keys change mail: `e` archives it, `#` deletes it, `!` marks it as Junk, `l` chooses
-/// a Label for it, `u` marks it as read or unread, and `s` stars it.
+/// A pane whose keys change mail: `e` archives it, `#` deletes it, or asks to delete it for good in
+/// Trash, `!` marks it as Junk, `l` chooses a Label for it, `u` marks it as read or unread, and `s`
+/// stars it.
 @MainActor
 protocol ChangesMail: NSResponder {
     var onMark: (MarkedFlag) -> Void { get set }

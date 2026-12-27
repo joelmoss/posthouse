@@ -402,7 +402,10 @@ private func type(_ name: String, in alert: NSAlert) throws {
     let keys: [(String, UInt16, NSEvent.ModifierFlags)] = [
         ("\r", 36, []), ("\u{1b}", 53, []), (".", 47, .command),
     ]
-    for make in [{ LabelDeletionAlert.make("Work", nested: 0) }, { SignOutAlert.make(unsent: 2) }] {
+    for make in [
+        { LabelDeletionAlert.make("Work", nested: 0) }, { SignOutAlert.make(unsent: 2) },
+        { DeleteForeverAlert.make([aMessage()], othersStay: false) },
+    ] {
         for (characters, code, modifiers) in keys {
             let alert = make()
             let pressed = Pressed()

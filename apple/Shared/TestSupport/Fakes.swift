@@ -374,6 +374,44 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         }
     }
 
+    /// What was deleted for good, in order, each with only the Messages that went.
+    public var deletions: [[Uuid]] { lock.withLock { _deletions } }
+    private var _deletions: [[Uuid]] = []
+    /// Which drafts the app said were open in a window, the last time.
+    public private(set) var writing: [Uuid] = []
+
+    /// Takes each Message that is still in Trash and says the same out of `threadMessages`, but not
+    /// out of the rows.
+    public override func deleteForever(
+        mailboxId: Uuid, messages: [UnwantedMessage], writing: [Uuid]
+    ) async throws -> [Uuid] {
+        await onFlag()
+        return try lock.withLock {
+            if failNextFlag {
+                failNextFlag = false
+                throw EngineError.Bug(reason: "the disk is full")
+            }
+            self.writing = writing
+            let trash = trash(in: mailboxId)
+            let labels = mailboxId == mailbox.id ? moreLabels : []
+            let drafts = labels.first { $0.role == .drafts }?.id
+            var deleted: [Uuid] = []
+            for key in _threads.keys where key[0] == mailboxId {
+                _threads[key]?.removeAll { message in
+                    guard message.isIn(trash),
+                        let unwanted = messages.first(where: { $0.messageId == message.id }),
+                        unwanted.draft == (message.isIn(drafts) ? message.raw : nil)
+                    else { return false }
+                    deleted.append(message.id)
+                    return true
+                }
+            }
+            _deletions.append(deleted)
+            changesMade += 1
+            return deleted
+        }
+    }
+
     /// What was done to the first Mailbox's Labels, in order, such as `make Work`.
     public private(set) var labelEdits: [String] = []
     /// What the next one asked for is refused with, though `labelRefusal` allowed it.
@@ -671,6 +709,23 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         let done = try await changeLabels(mailboxId: mailboxId, changes: [change])
         if givingUp != nil, done.at != nil { lock.withLock { _draftStates[key] = nil } }
         return done
+    }
+
+    /// Forgets it, and takes its Message out of `threadMessages`, unless another Device has
+    /// replaced it or it is in Trash.
+    public override func deleteEmptiedDraft(mailboxId: Uuid, id: Uuid) async throws {
+        try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
+            _draftCalls.append("delete emptied")
+            let key = [mailboxId, id]
+            guard let state = _draftStates.removeValue(forKey: key), !isReplaced(state) else {
+                return
+            }
+            let trash = trash(in: mailboxId)
+            for key in _threads.keys where key[0] == mailboxId {
+                _threads[key]?.removeAll { $0.id == state.messageId && !$0.isIn(trash) }
+            }
+        }
     }
 
     /// Runs before a draft is forgotten.
