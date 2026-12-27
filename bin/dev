@@ -227,6 +227,21 @@ WHERE d.name = 'smoke-sending.posthouse.test'
 ON CONFLICT (key) WHERE dead_at IS NULL DO NOTHING;
 -- Smoke's Verified Domain's Required addresses, as a Check that verified it would have made.
 SELECT create_required_addresses(id) FROM domains WHERE name = 'smoke.posthouse.test';
+-- Who sends from the app, with the password posthouse-local-only, which is no secret.
+INSERT INTO users (sign_in_address, password_hash)
+VALUES ('app@smoke-sending.posthouse.test',
+        '$argon2id$v=19$m=19456,t=2,p=1$AMsBPLG4U3L2GeS41UmgYA$J0Y0iVI40q4PWj2h6AvRYFdWiJIcBtVY3LF7B4W4mAo')
+ON CONFLICT DO NOTHING;
+INSERT INTO workspace_members (workspace_id, user_id)
+SELECT d.workspace_id, u.id FROM domains d, users u
+WHERE d.name = 'smoke-sending.posthouse.test' AND u.sign_in_address = 'app@smoke-sending.posthouse.test'
+ON CONFLICT DO NOTHING;
+INSERT INTO mailbox_access (workspace_id, mailbox_id, user_id)
+SELECT a.workspace_id, a.mailbox_id, u.id
+FROM addresses a JOIN domains d ON d.id = a.domain_id, users u
+WHERE d.name = 'smoke-sending.posthouse.test' AND a.is_primary
+  AND u.sign_in_address = 'app@smoke-sending.posthouse.test'
+ON CONFLICT DO NOTHING;
 COMMIT;
 SQL
 }
@@ -381,6 +396,58 @@ multipart_message() { # From Address, To address, subject
     "--part" "Content-Type: message/rfc822" "" "From : ann@example.org" "Subject : Attached" "" "Hi" "--part--"
 }
 
+# Asks smoke's server something as the app does, and prints its answer.
+api() { # method, path after /v1, curl options
+  curl -sf -X "$1" "http://127.0.0.1:8090/v1$2" -H "posthouse-app: mac 1.0.0 (1)" \
+    -H "content-type: application/json" "${@:3}"
+}
+
+# A field of the JSON on standard input, such as "results 0 status".
+json() { # keys and indexes
+  python3 -c '
+import json, sys
+value = json.load(sys.stdin)
+for key in sys.argv[1:]:
+    value = value[int(key) if isinstance(value, list) else key]
+print(value)' "$@"
+}
+
+# Saves a draft and sends it as the app does, and sends it again as one that
+# never heard the answer (docs/specs/sync-protocol.md, "Sending"). Needs sending
+# on, and a Workspace that may.
+smoke_app_sending() { # From Address, Domain, DKIM record, subject
+  local token auth me mailbox history hash draft batch sent found
+  token=$(api POST /auth/password -d "{\"sign_in_address\":\"app@$2\",\"password\":\"posthouse-local-only\",
+    \"device\":{\"name\":\"bin/dev smoke\",\"platform\":\"mac\"}}" | json access_token) || fail "Couldn't sign in as the app does"
+  auth=(-H "authorization: Bearer $token")
+  me=$(api GET /me "${auth[@]}") || fail "The app couldn't ask what it can open"
+  mailbox=$(json mailboxes 0 id <<<"$me")
+  history=$(json history <<<"$me")
+  printf '%s\r\n' "From: marker-name <$1>" "To: marker-to@example.org" "Subject: $4" \
+    "Message-ID: <marker-id.$(uuidgen)@$2>" "Date: $(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')" "" "marker-body" > "$tmp/app.eml"
+  hash=$(shasum -a 256 "$tmp/app.eml" | cut -d ' ' -f 1)
+  draft=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  api PUT "/mailboxes/$mailbox/raw/$hash" "${auth[@]}" --data-binary "@$tmp/app.eml" || fail "Couldn't upload a draft"
+  batch="{\"history\":\"$history\",\"actions\":[{\"id\":\"$(uuidgen)\",\"type\":\"save_draft\",
+    \"message_id\":\"$draft\",\"base_raw\":null,\"raw\":\"$hash\"}]}"
+  [ "$(api POST "/mailboxes/$mailbox/actions" "${auth[@]}" -d "$batch" | json results 0 status)" = applied ] \
+    || fail "Couldn't save a draft"
+  batch="{\"history\":\"$history\",\"actions\":[{\"id\":\"$(uuidgen)\",\"type\":\"send\",\"message_id\":\"$draft\",
+    \"raw\":\"$hash\",\"answers\":null,\"first_tried_in\":\"$history\"}]}"
+  for sent in applied duplicate; do
+    found=$(api POST "/mailboxes/$mailbox/actions" "${auth[@]}" -d "$batch" | json results 0 status || true)
+    [ "$found" = "$sent" ] || fail "A draft sent from the app was \"$found\", not $sent"
+  done
+  await_arrived "$4" 1 || fail "A draft sent from the app didn't arrive once"
+  expect_signed "$2" "$3" "A draft sent from the app arrives, signed" "$tmp/arrived-1"
+  found=$(sql "SELECT string_agg(l.role, ',') || ' ' ||
+                      (SELECT count(*) FROM deliveries d WHERE d.message_id = ml.message_id)
+               FROM message_labels ml JOIN labels l ON l.mailbox_id = ml.mailbox_id AND l.id = ml.label_id
+               WHERE ml.message_id = '$draft' GROUP BY ml.message_id")
+  [ "$found" = "sent 1" ] && pass "It is under Sent and no longer a draft, with one Delivery" \
+    || fail "The draft sent is under \"$found\""
+}
+
 # Sends a message file, from the server through the outbound Postfix to the
 # stand-in for another provider (docs/sending-mail.md). Needs smoke's server.
 smoke_sending() {
@@ -465,6 +532,7 @@ smoke_sending() {
     tries=$((tries + 1)); sleep 0.5
   done
   pass "Rspamd logs its score, by its Delivery's ID"
+  smoke_app_sending "$from" "$domain" "$record" "marker-app $run"
 
   # A recipient the other server refuses, saying the address back, and one it takes.
   sed -e 's/^To: .*/To: refused-marker@example.org, marker-taken@example.org/' -e '/^Cc: /d' -e '/^Bcc: /d' -e "s/ $run/ refused $run/" \
@@ -493,6 +561,8 @@ smoke_sending() {
     [ $tries -lt 20 ] || fail "The stand-in's log doesn't show the refused recipient"
     tries=$((tries + 1)); sleep 0.5
   done
+  await_arrived "marker-app $run" 1 \
+    && pass "What the app sent twice arrives once" || fail "The draft sent from the app arrived again"
   for log in server outbound stand-in rspamd; do
     # Only a count: the lines hold what mustn't be shown.
     ! grep -qiE "marker|$run" "$tmp/$log.log" \
