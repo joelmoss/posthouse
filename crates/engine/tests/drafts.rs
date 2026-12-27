@@ -1632,6 +1632,9 @@ struct Office {
     superseded: HashSet<String>,
     /// Those that were put in Trash on some Mac, from where nothing is brought back.
     trashed: HashSet<String>,
+    /// Those the server has ever lost otherwise than by a restore, though one may have brought them
+    /// back since.
+    ever_gone: HashSet<String>,
     /// What each Mac showed of a draft as it deleted that, by the Mac.
     deleted: HashSet<(usize, String)>,
     /// What was typed over what on each Mac: the Mac, what was there, and what is now.
@@ -1679,7 +1682,8 @@ impl Office {
             }
         }
         let gone = past.gone.iter().chain(&past.trashed);
-        let gone = gone.map(|raw| self.raws[raw].text.clone()).collect();
+        let gone: HashSet<String> = gone.map(|raw| self.raws[raw].text.clone()).collect();
+        self.ever_gone.extend(gone.iter().cloned());
         (past, gone)
     }
 
@@ -1753,7 +1757,10 @@ impl Office {
                     }
                 }
                 DraftPlace::Replaced => {
+                    // Until it hears of a restore, it knows only what was so before.
+                    let has_heard = last.history == past.history;
                     let is_gone = gone.contains(text)
+                        || (!has_heard && self.ever_gone.contains(text))
                         || self.trashed.contains(text)
                         || self.superseded.contains(text);
                     assert!(is_gone, "Mac {} says {text} was replaced", desk.mac);
@@ -1805,6 +1812,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
         desks: Vec::new(),
         superseded: HashSet::new(),
         trashed: HashSet::new(),
+        ever_gone: HashSet::new(),
         deleted: HashSet::new(),
         typed_over: Vec::new(),
         returned: HashSet::new(),
