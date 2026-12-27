@@ -79,7 +79,17 @@ impl Hold {
 }
 
 /// A download on its way, which every caller for its hash shares.
-type Download = Shared<BoxFuture<'static, Result<(), Failure>>>;
+type Download = Shared<BoxFuture<'static, Result<Ended, Failure>>>;
+
+/// How a download ended that didn't fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// Its file is there, and recorded.
+    Kept,
+    /// No Message refers to it any more, as when the last was deleted meanwhile, so nothing of it
+    /// is left.
+    Unwanted,
+}
 
 /// What runs when a download finds the server ended the sign-in: the
 /// engine's sign-out.
@@ -291,24 +301,32 @@ impl Bodies {
         mailbox_id: Uuid,
         message_id: Uuid,
     ) -> Result<Vec<u8>, EngineError> {
-        let source = self.source(&store, mailbox_id, message_id).await?;
-        if let Some(raw) = self.cached(&store, &source.hash).await? {
-            return Ok(raw);
+        let mut store = store;
+        loop {
+            let source = self.source(&store, mailbox_id, message_id).await?;
+            if let Some(raw) = self.cached(&store, &source.hash).await? {
+                return Ok(raw);
+            }
+            lock(&self.queue).retain(|queued| queued.hash != source.hash);
+            let hash = source.hash.clone();
+            let download = self.download(&store, source);
+            let weak = Arc::downgrade(&store);
+            drop(store);
+            let outcome = download.await;
+            if self.halted() {
+                return Err(EngineError::SignedOut);
+            }
+            let ended = outcome?;
+            store = weak.upgrade().ok_or(EngineError::SignedOut)?;
+            // Gone, or another now, or wanted again only once it had been let go.
+            if ended == Ended::Unwanted {
+                continue;
+            }
+            return self
+                .cached(&store, &hash)
+                .await?
+                .ok_or_else(|| EngineError::bug("a downloaded raw message went missing"));
         }
-        lock(&self.queue).retain(|queued| queued.hash != source.hash);
-        let hash = source.hash.clone();
-        let download = self.download(&store, source);
-        let weak = Arc::downgrade(&store);
-        drop(store);
-        let outcome = download.await;
-        if self.halted() {
-            return Err(EngineError::SignedOut);
-        }
-        outcome?;
-        let store = weak.upgrade().ok_or(EngineError::SignedOut)?;
-        self.cached(&store, &hash)
-            .await?
-            .ok_or_else(|| EngineError::bug("a downloaded raw message went missing"))
     }
 
     /// The raw message's bytes, if it is a draft built here, or the store says it is cached and its
@@ -352,7 +370,7 @@ impl Bodies {
         // The task removes itself once done. It can't before it is added:
         // it needs the lock this holds.
         let task = async move {
-            let outcome = bodies.fetch(&store, &source).await;
+            let outcome = bodies.fetch_while_wanted(&store, &source).await;
             lock(&bodies.in_flight).remove(&source.hash);
             if let Err(failure) = &outcome
                 && let Some(reason) = failure.signs_out()
@@ -375,18 +393,43 @@ impl Bodies {
         download
     }
 
+    /// Downloads the raw message, and keeps it if a Message still refers to it once that has ended,
+    /// however it ended. If one refers to it again by the time it has been let go, it starts again.
+    async fn fetch_while_wanted(
+        &self,
+        store: &Weak<Store>,
+        source: &BodySource,
+    ) -> Result<Ended, Failure> {
+        loop {
+            let outcome = self.fetch(source).await;
+            if let Err(failure) = &outcome
+                && failure.signs_out().is_some()
+            {
+                return outcome.map(|()| Ended::Kept);
+            }
+            if self.keep(store, &source.hash, outcome.is_ok()).await? {
+                return outcome.map(|()| Ended::Kept);
+            }
+            let store = store.upgrade().ok_or(Failure::Stopped)?;
+            let hash = source.hash.clone();
+            if !mailbox::read(&store, move |s| s.refers_to_body(&hash)).await? {
+                return Ok(Ended::Unwanted);
+            }
+        }
+    }
+
     /// Downloads the raw message to its partial file, checking its hash as
     /// it writes, and renames it once the hash matches. A partial file left
     /// by a download cut off is resumed with `Range`. Bytes that don't match
     /// the hash are deleted. Once halted, it touches no file: a new engine
     /// may be writing the same ones.
-    async fn fetch(&self, store: &Weak<Store>, source: &BodySource) -> Result<(), Failure> {
+    async fn fetch(&self, source: &BodySource) -> Result<(), Failure> {
         let hash = &source.hash;
         let path = self.dir.join(hash);
         let partial = self.partial_path(hash);
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             // Renamed, so checked, but not yet recorded.
-            return self.record(store, hash).await;
+            return Ok(());
         }
 
         let mut hasher = Sha256::new();
@@ -402,7 +445,7 @@ impl Bodies {
         if have > 0 && have >= size {
             // All there: it was cut off between its last byte and its rename.
             if hex(&hasher.clone().finalize()) == *hash {
-                return self.finish(store, hash).await;
+                return self.finish(hash).await;
             }
             self.remove(&partial).await?;
             hasher = Sha256::new();
@@ -478,40 +521,59 @@ impl Bodies {
             }
             return Err(Failure::HashMismatch);
         }
-        self.finish(store, hash).await
+        self.finish(hash).await
     }
 
-    /// Renames a checked partial file to its hash, and records it.
-    async fn finish(&self, store: &Weak<Store>, hash: &str) -> Result<(), Failure> {
+    /// Renames a checked partial file to its hash.
+    async fn finish(&self, hash: &str) -> Result<(), Failure> {
         self.check_halted()?;
         tokio::fs::rename(self.partial_path(hash), self.dir.join(hash))
             .await
-            .map_err(|e| self.io_failure(e))?;
-        self.record(store, hash).await
+            .map_err(|e| self.io_failure(e))
     }
 
-    /// Records the hash as cached, unless halted, which is checked again in
-    /// the write itself.
-    async fn record(&self, store: &Weak<Store>, hash: &str) -> Result<(), Failure> {
+    /// Records the hash as cached, if its file `is_complete`, and says whether
+    /// a Message refers to it. If none does, it deletes the file and the
+    /// partial one, and records nothing: no pass may come for a long time, and
+    /// mail that has been deleted mustn't stay. Both are in one write, so no
+    /// Message can come to refer to it in between. Once halted, which is
+    /// checked again in the write itself, it does nothing.
+    async fn keep(
+        &self,
+        store: &Weak<Store>,
+        hash: &str,
+        is_complete: bool,
+    ) -> Result<bool, Failure> {
         self.check_halted()?;
         let store = store.upgrade().ok_or(Failure::Stopped)?;
         let halted = Arc::clone(&self.halted);
+        let files = [self.dir.join(hash), self.partial_path(hash)];
         let hash = hash.to_owned();
-        let written = tokio::task::spawn_blocking(move || {
+        let kept = tokio::task::spawn_blocking(move || {
             store.write(move |w| {
                 if halted.load(Ordering::SeqCst) {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                w.put_body(&hash).map(|()| true)
+                if w.refers_to_body(&hash)? {
+                    if is_complete {
+                        w.put_body(&hash)?;
+                    }
+                    return Ok(Some(true));
+                }
+                for file in files {
+                    if let Err(e) = std::fs::remove_file(file)
+                        && e.kind() != ErrorKind::NotFound
+                    {
+                        tracing::warn!(error = ?e.kind(), "couldn't delete a body's file");
+                    }
+                }
+                Ok(Some(false))
             })
         })
         .await
         .map_err(|_| Failure::Bug("the store's write panicked".into()))?
         .map_err(|e| Failure::Bug(format!("store: {e}")))?;
-        if !written {
-            return Err(Failure::Stopped);
-        }
-        Ok(())
+        kept.ok_or(Failure::Stopped)
     }
 
     /// Deletes a file, if it is there; once halted, it touches nothing.
@@ -600,7 +662,7 @@ impl Bodies {
             if !mailbox::read(store, move |s| s.refers_to_body(&wanted)).await? {
                 self.remove(&entry.path()).await?;
             } else if complete {
-                self.record(&Arc::downgrade(store), &hash).await?;
+                self.keep(&Arc::downgrade(store), &hash, true).await?;
             }
         }
         Ok(())
@@ -737,10 +799,10 @@ impl Bodies {
         self: &Arc<Self>,
         store: &Weak<Store>,
         source: BodySource,
-        outcome: Result<(), Failure>,
+        outcome: Result<Ended, Failure>,
     ) {
         match outcome {
-            Ok(()) => self.unanswered.store(0, Ordering::SeqCst),
+            Ok(_) => self.unanswered.store(0, Ordering::SeqCst),
             Err(Failure::Stopped) => {}
             Err(failure @ (Failure::Offline(_) | Failure::Busy { .. })) => {
                 let wait = match failure {

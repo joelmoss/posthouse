@@ -214,7 +214,7 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
 
     // One deletes it for good, and writes a draft that it empties. The other ends with neither, nor
     // with the body it had.
-    let [(mac, heard), (phone, phone_heard)] = &devices[..] else {
+    let [(mac, heard), (phone, _)] = &devices[..] else {
         unreachable!("two were made")
     };
     phone.body(mailbox, message, false).await.unwrap();
@@ -246,27 +246,18 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
     mac.write_draft(mailbox, draft, content).await.unwrap();
     mac.save_draft(mailbox, draft).await.unwrap();
     heard.wait_for(is_settled).await;
-    // Or it might come once the draft has gone, and then stay until the phone next syncs.
-    let hash: Vec<u8> = sqlx::query_scalar("SELECT raw_hash FROM messages WHERE id <> $1")
-        .bind(message)
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    let hash = posthouse_server::storage::hex(&hash);
-    let has_body = || phone.store().unwrap().has_body(&hash).unwrap();
-    tokio::time::timeout(PATIENCE, async {
-        // The app isn't told of a body that is prefetched.
-        while !has_body() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the phone never had the draft's body");
     mac.delete_emptied_draft(mailbox, draft).await.unwrap();
     heard.wait_for(is_settled).await;
     let phone_store = phone.store().unwrap();
     let is_gone = || phone_store.thread_of(mailbox, message).unwrap().is_none() && kept() == 0;
-    phone_heard.wait_for(is_gone).await;
+    // A body of the draft's that comes late goes too, and the app isn't told of that.
+    tokio::time::timeout(PATIENCE, async {
+        while !is_gone() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the phone kept something of what was deleted");
     let counts: (i64, i64) =
         sqlx::query_as("SELECT (SELECT count(*) FROM messages), (SELECT count(*) FROM uploads)")
             .fetch_one(&db)

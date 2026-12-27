@@ -318,7 +318,8 @@ spec](specs/sync-protocol.md#deleting-for-good) says what goes, and `is_to_be_de
   with nothing in it. It takes each save that hasn't been tried out of the outbox, back to one with a
   delete behind it, then moves what was last saved here to Trash and deletes it from there. If
   another Device's text is there instead, that stays. Either way what was typed is forgotten.
-- **Its body** goes from `bodies/` [after the pass](#bodies) that brings the marker.
+- **Its body** goes from `bodies/` [after the pass](#bodies) that brings the marker. One still on its
+  way then goes as its download ends.
 
 `crates/engine/tests/outbox.rs` and `drafts.rs` test it. The tests that do things at random delete
 for good and empty drafts too, and check that the server destroyed no text but what a person saw as
@@ -875,7 +876,11 @@ files no Message refers to, such as one cut off whose Message was then
 deleted. The first such pass after opening checks every file in the folder,
 for those a crash or an older store left. The `.part` file of a download on
 its way is never deleted, and that of a Message still in the store is kept
-to resume. Sign-out deletes the whole data directory.
+to resume. A download that ends once no Message refers to it, whether it was
+finished or cut off, keeps nothing: the write that would record the file
+looks first, and deletes it there. So it is gone without another pass, and
+`body()` answers `NotFound`. If the same raw message is wanted again by then,
+it is downloaded again. Sign-out deletes the whole data directory.
 
 **Testing.** `crates/engine/tests/bodies.rs` and `tests/body_files.rs` run
 against `FakeServer`, which serves raw messages with `Range`, can serve

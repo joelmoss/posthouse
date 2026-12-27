@@ -24,15 +24,16 @@ pub(super) fn body_source(
     mailbox_id: Uuid,
     message_id: Uuid,
 ) -> Result<Option<BodySource>> {
+    // Of a save too that has yet to go, but not of one made after the delete.
+    if is_deleted(conn, mailbox_id, message_id, None)? {
+        return Ok(None);
+    }
     if let Some(draft) = waiting_for(conn, mailbox_id, message_id)? {
         return Ok(Some(BodySource {
             mailbox_id,
             hash: draft.raw,
             size: draft.size,
         }));
-    }
-    if is_deleted(conn, mailbox_id, message_id, None)? {
-        return Ok(None);
     }
     Ok(conn
         .prepare_cached("SELECT raw, size FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
@@ -44,6 +45,12 @@ pub(super) fn body_source(
             })
         })
         .optional()?)
+}
+
+fn refers_to_body(conn: &Connection, hash: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM messages WHERE raw = ?1 LIMIT 1")?
+        .exists([hash])?)
 }
 
 impl Store {
@@ -71,13 +78,7 @@ impl Store {
 
     /// Whether any Message refers to this hash.
     pub fn refers_to_body(&self, hash: &str) -> Result<bool> {
-        self.readers.read(|conn| {
-            let found = conn
-                .prepare_cached("SELECT 1 FROM messages WHERE raw = ?1 LIMIT 1")?
-                .query_row([hash], |_| Ok(()))
-                .optional()?;
-            Ok(found.is_some())
-        })
+        self.readers.read(|conn| refers_to_body(conn, hash))
     }
 
     /// The raw messages not cached of Messages received at or after
@@ -110,6 +111,11 @@ impl Store {
 }
 
 impl Writes<'_> {
+    /// As [`Store::refers_to_body`]. No Message can come to refer to it before this write ends.
+    pub(crate) fn refers_to_body(&self, hash: &str) -> Result<bool> {
+        refers_to_body(self.tx, hash)
+    }
+
     /// Records that the raw message with this hash is cached.
     pub fn put_body(&self, hash: &str) -> Result<()> {
         self.tx

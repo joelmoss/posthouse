@@ -12,7 +12,7 @@ use posthouse_engine::engine::{
     TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::{Unwanted, View};
+use posthouse_engine::store::{DraftContent, LabelChange, Unwanted, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{LabelRole, Message, Platform, TokenPair};
 use support::{FakeServer, problem, to};
@@ -563,4 +563,129 @@ async fn a_message_deleted_for_good_here_has_no_body_until_the_server_passes_it_
     body().await.unwrap();
     part().await.unwrap();
     assert_eq!(h.downloads(&message), 1, "its file was kept");
+}
+
+/// Its save has yet to go, so the server has never had it.
+#[tokio::test(start_paused = true)]
+async fn an_unsent_draft_deleted_for_good_has_no_body_until_it_is_saved_again() {
+    let h = harness();
+    h.server.add_drafts(h.mailbox);
+    h.start().await;
+    h.server.set_offline(true);
+    let draft = Uuid::now_v7();
+    let write = async |text: &str| {
+        let content = DraftContent {
+            text: text.into(),
+            ..DraftContent::default()
+        };
+        let written = h.engine.write_draft(h.mailbox, draft, content).await;
+        written.unwrap();
+        h.engine.save_draft(h.mailbox, draft).await.unwrap();
+    };
+    write("first").await;
+    let store = h.engine.store().unwrap();
+    let state = || store.draft_state(h.mailbox, draft).unwrap().unwrap();
+    let message = state().message_id;
+    let body = || h.engine.body(h.mailbox, message, false);
+    let part = || h.engine.part(h.mailbox, message, "1".into());
+    assert!(body().await.unwrap().html.contains("first"));
+    part().await.unwrap();
+
+    let trash = h.server.label(h.mailbox, LabelRole::Trash);
+    let binned = LabelChange {
+        message_ids: vec![message],
+        add: vec![trash],
+        remove: vec![],
+    };
+    let moving = h.engine.change_labels(h.mailbox, vec![binned], None);
+    moving.await.unwrap();
+    let thread = store.thread_of(h.mailbox, message).unwrap().unwrap();
+    let shown = store.thread(h.mailbox, thread).unwrap().remove(0);
+    let unwanted = Unwanted {
+        message_id: message,
+        draft: Some(shown.raw),
+    };
+    let deleting = h
+        .engine
+        .delete_forever(h.mailbox, vec![unwanted], vec![draft]);
+    assert_eq!(deleting.await.unwrap(), [message]);
+
+    assert!(matches!(body().await, Err(EngineError::NotFound)));
+    assert!(matches!(part().await, Err(EngineError::NotFound)));
+
+    write("second").await;
+    let message = state().message_id;
+    let body = h.engine.body(h.mailbox, message, false).await;
+    assert!(body.unwrap().html.contains("second"));
+}
+
+/// The pass that deletes the Message leaves alone what is on its way, and no other comes.
+#[tokio::test(start_paused = true)]
+async fn a_body_that_comes_after_its_message_has_gone_leaves_no_file() {
+    for is_cut_off in [false, true] {
+        let h = harness();
+        let message = h.deliver("Late", 40 * DAY);
+        let path = leak(raw_path(&message));
+        h.start().await;
+        let (arrived, release) = h.server.gate_answer(to(path));
+        if is_cut_off {
+            h.server.cut_next(to(path), 10);
+        }
+        let asking = h.engine.body(h.mailbox, message.id, false);
+        let meanwhile = async {
+            arrived.await.unwrap();
+            h.server.delete(h.mailbox, message.id);
+            h.engine.sync_now();
+            h.recorder.idle(2).await;
+            release.send(()).unwrap();
+        };
+        let (body, ()) = tokio::join!(asking, meanwhile);
+
+        assert_eq!(h.files(), [""; 0], "cut off: {is_cut_off}");
+        assert!(matches!(body, Err(EngineError::NotFound)), "{body:?}");
+    }
+}
+
+/// The same mail comes again, as another Message, at each moment around the end of the download.
+#[tokio::test(start_paused = true)]
+async fn a_body_wanted_again_as_it_comes_too_late_is_there() {
+    for pauses in [None].into_iter().chain((0..30).map(Some)) {
+        let h = harness();
+        let raw = plain("Again");
+        let ago = SystemTime::now() - 40 * DAY;
+        let first = h.server.deliver_raw(h.mailbox, &raw, ago, &[h.inbox]);
+        h.start().await;
+        let (arrived, release) = h.server.gate_answer(to(leak(raw_path(&first))));
+        let asking = h.engine.body(h.mailbox, first.id, false);
+        let meanwhile = async {
+            arrived.await.unwrap();
+            h.server.delete(h.mailbox, first.id);
+            h.engine.sync_now();
+            h.recorder.idle(2).await;
+            let mut release = Some(release);
+            if pauses.is_some() {
+                release.take().unwrap().send(()).unwrap();
+            }
+            let second = h.server.deliver_raw(h.mailbox, &raw, ago, &[h.inbox]);
+            for _ in 0..pauses.unwrap_or(0) {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            h.engine.sync_now();
+            h.recorder.idle(3).await;
+            if let Some(release) = release {
+                release.send(()).unwrap();
+            }
+            let body = h.engine.body(h.mailbox, second.id, false).await;
+            assert!(body.unwrap().html.contains("Again"), "{pauses:?}");
+            second
+        };
+        let (_, second) = tokio::join!(asking, meanwhile);
+
+        assert!(h.has_file(&second), "{pauses:?}");
+        h.engine
+            .part(h.mailbox, second.id, "1".into())
+            .await
+            .unwrap();
+    }
 }
