@@ -35,7 +35,7 @@
 //! `infra/recovery/paste-message.sql` names a raw message by hand, and keeps to all of this. So the
 //! lock and those 5 minutes are the database's functions `raw_lock` and `may_still_land`.
 
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{ConnectOptions, Connection, PgConnection, PgPool};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -167,13 +167,14 @@ async fn due(conn: &mut PgConnection, except: &[Uuid], limit: i64) -> sqlx::Resu
 /// no other: the job fails only once nothing else is left to do. It logs how many it removed, and
 /// neither its logs nor its errors say anything of which.
 async fn run(conn: &mut PgConnection, db: &PgPool, storage: &Storage) -> Result<(), jobs::Error> {
-    if restored_lately(conn, db).await? {
+    // Not from the pool, so that if this stops anywhere the connection closes, and the lock goes.
+    // Nor would it do to wait for one of the pool's with the job's own held.
+    let mut own = db.connect_options().connect().await?;
+    if restored_lately(&mut own).await? {
         tracing::info!("the database was restored lately: no stored messages are removed yet");
         return Ok(());
     }
     let started = Instant::now();
-    // Out of the pool, so that if this stops anywhere the connection closes, and the lock goes.
-    let mut own = db.acquire().await?.detach();
     let (mut removed, mut looked_at) = (0, 0);
     let mut failed: Option<jobs::Error> = None;
     // The Workspaces whose keys can't be read. What is due of theirs stays due, so they are left
@@ -225,8 +226,8 @@ async fn run(conn: &mut PgConnection, db: &PgPool, storage: &Storage) -> Result<
 
 /// Whether the database was restored less than 15 days ago. It may lack the Messages that name what
 /// it holds, which a later restore could still bring back, or be a copy beside the live one.
-async fn restored_lately(conn: &mut PgConnection, db: &PgPool) -> sqlx::Result<bool> {
-    let history = history::current(&mut *conn, db).await?;
+async fn restored_lately(conn: &mut PgConnection) -> sqlx::Result<bool> {
+    let history = history::current(conn).await?;
     sqlx::query_scalar!(
         r#"SELECT began_at > now() - make_interval(days => $2)
                   AND EXISTS (SELECT 1 FROM histories WHERE id <> $1) AS "lately!"

@@ -171,7 +171,7 @@ pub async fn send(
 
     // If the database was just restored, this makes its older Deliveries
     // uncertain, before there is a new one among them.
-    history::current(&mut *db.acquire().await?, db).await?;
+    history::current(&mut *db.acquire().await?).await?;
     let raw = Bytes::from(raw);
     let key = storage
         .key_for_delivery(db, actor, from.workspace_id)

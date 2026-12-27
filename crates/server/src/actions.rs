@@ -54,7 +54,7 @@ pub async fn apply_all(
     let mailbox = sync::open(&mut conn, &signed_in, &mailbox_id).await?;
     // Here as well as with each Action: this begins the history of a database just restored, which
     // must not happen while a Mailbox is held.
-    if history != history::current(&mut conn, &state.db).await? {
+    if history != history::current(&mut conn).await? {
         return Err(Problem::restored());
     }
     drop(conn);

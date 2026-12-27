@@ -178,9 +178,7 @@ pub async fn add_label(db: &PgPool, mailbox: Uuid, message: Uuid, label: Uuid) {
 /// The history the database is in.
 pub async fn history(db: &PgPool) -> Uuid {
     let mut conn = db.acquire().await.unwrap();
-    posthouse_server::history::current(&mut conn, db)
-        .await
-        .unwrap()
+    posthouse_server::history::current(&mut conn).await.unwrap()
 }
 
 /// Leaves the database as a restore from a backup does: the history it was in

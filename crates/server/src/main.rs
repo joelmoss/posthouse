@@ -171,7 +171,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         .await
         .map_err(|error| format!("couldn't keep the audit trail's months: {error}"))?;
     // So the log says at once when the database has been restored.
-    history::current(&mut *db.acquire().await?, &db).await?;
+    history::current(&mut *db.acquire().await?).await?;
     if !sending::is_on(&db).await? {
         tracing::info!("sending is off: posthouse-server turn-sending-on turns it on");
     }

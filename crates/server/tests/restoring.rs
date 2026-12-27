@@ -4,17 +4,25 @@
 
 mod common;
 
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
 use axum::http::StatusCode;
 use common::mail::{history, restore};
 use common::postfix::OnData;
 use common::sender::{MESSAGE, Sender};
-use common::{get_signed_in, signed_in_user};
+use common::{CALLER, get_signed_in, post, request, send, signed_in_user};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, Settle};
+use posthouse_server::http::router;
 use posthouse_server::ingest::{Ingest, Outcome};
 use posthouse_server::jobs::Ran;
 use posthouse_server::sending;
+use posthouse_server::state::{AppState, Settings};
+use serde_json::json;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use std::net::SocketAddr;
+use std::time::Duration;
 
 /// Runs every job there is, twice over, so one that is held is seen to be.
 async fn run_every_job(joel: &Sender) {
@@ -143,4 +151,63 @@ async fn mail_arrives_and_devices_sync_while_sending_is_off(db: PgPool) {
     let messages = get_signed_in(&app, &path, &token).await;
     assert_eq!(messages.status, StatusCode::OK, "{}", messages.body);
     assert_eq!(messages.body["messages"][0]["subject"], "Arrived");
+}
+
+/// Whatever is first to find that the database was restored begins its History. If each held one
+/// database connection as it waited for another, as many at once as there are connections would
+/// all wait until they gave up.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn whoever_is_first_after_a_restore_needs_only_one_database_connection(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let (_, user, token) = signed_in_user(&db).await;
+    common::mail::member(&db, joel.workspace, user).await;
+    common::mail::give_access(&db, joel.workspace, joel.mailbox, user).await;
+    let one_connection = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_with(db.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let state = AppState::new(one_connection.clone(), Settings::default()).unwrap();
+    let app = router(state).layer(MockConnectInfo(SocketAddr::from(CALLER)));
+    let mailbox = format!("/v1/mailboxes/{}", joel.mailbox);
+    let before = history(&db).await;
+
+    for path in [
+        "/v1/me".to_owned(),
+        format!("{mailbox}/labels"),
+        format!("{mailbox}/messages"),
+    ] {
+        restore(&db).await;
+        let answer = get_signed_in(&app, &path, &token).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
+        assert_eq!(answer.body["history"], json!(history(&db).await), "{path}");
+    }
+
+    restore(&db).await;
+    let path = format!("{mailbox}/changes?since=0&history={before}");
+    let answer = get_signed_in(&app, &path, &token).await;
+    assert_eq!(answer.problem(), "changes-expired", "{}", answer.body);
+
+    restore(&db).await;
+    let batch = json!({ "history": before, "actions": [] });
+    let acting = request("POST", &format!("{mailbox}/actions"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(batch.to_string()))
+        .unwrap();
+    let answer = send(&app, acting).await;
+    assert_eq!(answer.problem(), "changes-expired", "{}", answer.body);
+
+    restore(&db).await;
+    let unknown = format!("phr_{}", "A".repeat(43));
+    let refresh = json!({ "refresh_token": unknown, "history": before });
+    let answer = post(&app, "/v1/auth/refresh", refresh).await;
+    assert_eq!(answer.problem(), "sign-in-again", "{}", answer.body);
+
+    restore(&db).await;
+    turn_on(&one_connection).await;
+    let histories = "SELECT count(*) FROM histories";
+    let count: i64 = sqlx::query_scalar(histories).fetch_one(&db).await.unwrap();
+    assert_eq!(count, 8, "each restore begins one, and only one");
 }

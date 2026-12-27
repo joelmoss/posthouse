@@ -723,7 +723,7 @@ async fn a_restore_tells_no_sender(db: PgPool) {
     let joel = Sender::allowed(&db).await;
     let delivery = joel.send(MESSAGE).await.unwrap();
     restore(&db).await;
-    history::current(&mut db.acquire().await.unwrap(), &db)
+    history::current(&mut db.acquire().await.unwrap())
         .await
         .unwrap();
     assert_eq!(joel.state(delivery).await, "uncertain");

@@ -24,7 +24,7 @@ pub async fn is_on(db: &PgPool) -> sqlx::Result<bool> {
 pub async fn turn_on(db: &PgPool, reason: &str) -> sqlx::Result<Option<usize>> {
     // If the database was just restored, this makes its older Deliveries
     // uncertain first.
-    let history = history::current(&mut *db.acquire().await?, db).await?;
+    let history = history::current(&mut *db.acquire().await?).await?;
     let mut tx = audit::begin(db, &Actor::Operator(reason.to_owned()).into()).await?;
     let turned = sqlx::query!(
         "INSERT INTO sending_histories (history_id) VALUES ($1) ON CONFLICT DO NOTHING",

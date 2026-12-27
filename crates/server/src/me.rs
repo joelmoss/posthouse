@@ -13,7 +13,7 @@ use crate::state::AppState;
 /// The Workspaces the User is a member of, and the Mailboxes they can open,
 /// each with its current version.
 pub async fn me(State(state): State<AppState>, signed_in: SignedIn) -> Result<Json<Me>, Problem> {
-    let history = history::current(&mut *state.db.acquire().await?, &state.db).await?;
+    let history = history::current(&mut *state.db.acquire().await?).await?;
     let workspaces = sqlx::query_as!(
         WorkspaceSummary,
         "SELECT w.id, w.name FROM workspaces w

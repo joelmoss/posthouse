@@ -217,13 +217,9 @@ pub async fn sign_out(
 /// nowhere else, so it is only asked to sign in. An app that names no history
 /// may hold such work too, but the server can't tell which happened to its
 /// token. It says revoked, and the app keeps its mail all the same (ADR 0030).
-async fn unknown_token(
-    state: &AppState,
-    conn: &mut PgConnection,
-    history: Option<Uuid>,
-) -> Result<Problem, Problem> {
+async fn unknown_token(state: &AppState, history: Option<Uuid>) -> Result<Problem, Problem> {
     match history {
-        Some(history) if history != history::current(conn, &state.db).await? => {
+        Some(history) if history != history::current(&mut *state.db.acquire().await?).await? => {
             Ok(Problem::sign_in_again())
         }
         _ => Ok(Problem::device_revoked()),
@@ -256,7 +252,8 @@ pub async fn refresh(
     .fetch_optional(&mut *tx)
     .await?;
     let Some(device) = device else {
-        return Err(unknown_token(&state, &mut tx, request.history).await?);
+        tx.rollback().await?;
+        return Err(unknown_token(&state, request.history).await?);
     };
     // A reused token revokes the Device, as if it had signed out.
     let acting = Actor::device(device.user_id, device.id).by(&caller);

@@ -14,18 +14,20 @@
 //! backup had yet to send becomes uncertain, since it may have gone since the
 //! backup was made (docs/sending-mail.md).
 
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::deliver;
 
-/// The history the database is in, beginning one if it has just been
-/// restored. `conn` may be in a read-only transaction: a new history is
-/// written through `db`.
-pub async fn current(conn: &mut PgConnection, db: &PgPool) -> sqlx::Result<Uuid> {
+/// The history the database is in, beginning one if it has just been restored.
+///
+/// `conn` must not be in a transaction, or a new history would wait for that to commit, and go if
+/// it doesn't. It takes no other connection: if each request held one as it waited for another, as
+/// many at once as the pool has would all wait until they gave up.
+pub async fn current(conn: &mut PgConnection) -> sqlx::Result<Uuid> {
     match find(conn).await? {
         Some(history) => Ok(history),
-        None => begin(db).await,
+        None => begin(conn).await,
     }
 }
 
@@ -43,8 +45,8 @@ pub(crate) async fn find(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> 
 /// Begins a history for the database's timeline. When several requests are
 /// first to find it has none, they all get the one that was written, and only
 /// once the Deliveries from before it are uncertain.
-async fn begin(db: &PgPool) -> sqlx::Result<Uuid> {
-    let mut tx = db.begin().await?;
+async fn begin(conn: &mut PgConnection) -> sqlx::Result<Uuid> {
+    let mut tx = conn.begin().await?;
     let begun = sqlx::query_scalar!(
         "INSERT INTO histories (system_identifier, timeline)
          SELECT system_identifier, timeline FROM database_timeline()

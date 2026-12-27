@@ -65,12 +65,21 @@ const EARLIEST_MICROS: i64 = -210_866_803_200_000_000;
 /// meanwhile is wholly in the read or wholly out of it. Without this, a page
 /// of changes could check which deletion markers are kept, and then miss
 /// some that the clean-up deleted before the page read them.
-async fn snapshot(db: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
-    let mut tx = db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    Ok(tx)
+///
+/// It comes with the history it is of. A database just restored has none, and it can't be begun in
+/// a read-only transaction, so then this one ends first, and is begun again after.
+async fn snapshot(db: &PgPool) -> sqlx::Result<(Transaction<'static, Postgres>, Uuid)> {
+    loop {
+        let mut tx = db.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(history) = history::find(&mut tx).await? {
+            return Ok((tx, history));
+        }
+        tx.rollback().await?;
+        history::current(&mut *db.acquire().await?).await?;
+    }
 }
 
 /// A whole number of at least 0, written as plain digits.
@@ -232,7 +241,7 @@ pub async fn labels(
 ) -> Result<Json<Labels>, Problem> {
     // The version is read first: a Label changed after it is sent again in
     // the changes since it, which is harmless.
-    let mut tx = snapshot(&state.db).await?;
+    let (mut tx, history) = snapshot(&state.db).await?;
     let mailbox = open(&mut tx, &signed_in, &mailbox_id).await?;
     let ids = sqlx::query_scalar!(
         "SELECT id FROM labels WHERE mailbox_id = $1 ORDER BY id",
@@ -243,7 +252,7 @@ pub async fn labels(
     Ok(Json(Labels {
         labels: load_labels(&mut tx, mailbox.id, &ids).await?,
         version: mailbox.version,
-        history: history::current(&mut tx, &state.db).await?,
+        history,
     }))
 }
 
@@ -289,7 +298,7 @@ pub async fn messages(
     Path(mailbox_id): Path<String>,
     ApiQuery(page): ApiQuery<MessagesQuery>,
 ) -> Result<Json<Messages>, Problem> {
-    let mut tx = snapshot(&state.db).await?;
+    let (mut tx, history) = snapshot(&state.db).await?;
     let mailbox = open(&mut tx, &signed_in, &mailbox_id).await?;
     let after = match page.cursor {
         None => MessagesCursor::START,
@@ -326,7 +335,7 @@ pub async fn messages(
     Ok(Json(Messages {
         messages: load_messages(&mut tx, mailbox.id, &ids).await?,
         next_cursor,
-        history: history::current(&mut tx, &state.db).await?,
+        history,
     }))
 }
 
@@ -419,7 +428,7 @@ pub async fn changes(
     Path(mailbox_id): Path<String>,
     ApiQuery(query): ApiQuery<ChangesQuery>,
 ) -> Result<Json<Changes>, Problem> {
-    let mut tx = snapshot(&state.db).await?;
+    let (mut tx, history) = snapshot(&state.db).await?;
     let mailbox = open(&mut tx, &signed_in, &mailbox_id).await?;
     let since = query
         .since
@@ -428,9 +437,7 @@ pub async fn changes(
         .ok_or_else(Problem::bad_request)?;
     // A restore uses the same versions again for other changes, so a version
     // from before it says nothing, however it compares with the Mailbox's.
-    if let Some(history) = query.history
-        && history != history::current(&mut tx, &state.db).await?
-    {
+    if query.history.is_some_and(|theirs| theirs != history) {
         return Err(Problem::restored());
     }
     // Checked on every page: deletion markers cleaned out while the Device
