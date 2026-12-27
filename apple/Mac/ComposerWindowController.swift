@@ -320,6 +320,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         item.toolTip = "Send"
         item.image = NSImage(systemSymbolName: "paperplane", accessibilityDescription: "Send")
         item.isBordered = true
+        // The one thing to do here once it is written.
+        item.style = .prominent
         item.target = self
         item.action = #selector(sendDraft(_:))
         return item

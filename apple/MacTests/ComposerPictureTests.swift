@@ -168,7 +168,9 @@ func aDraftThatCantBeSentLooksRight(appearance: NSAppearance.Name) {
     expectLooksRight(all, in: appearance, testName: "aDraftThatCantBeSentLooksRight")
 }
 
-/// The window's title and its Send button, at the smallest.
+/// The window's title and its Send button, at the smallest. AppKit draws the button's colour only
+/// on the screen, so in light its symbol is white on white here. In a real window it is on blue, or
+/// on grey behind another.
 @MainActor
 @Test(
     .disabled(
