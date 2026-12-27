@@ -2825,20 +2825,27 @@ impl World {
         self.messages(&numbers)
     }
 
-    /// What the Mac shows.
+    /// What the Mac shows. A sync may write between any two reads, so all are read again until they
+    /// say the same twice.
     fn shown(&self) -> Vec<Vec<String>> {
         let (store, mailbox) = (self.mac.store(), self.mac.mailbox);
-        let file = self.mac.dir.path().join("engine").join("store.sqlite");
-        let file = rusqlite::Connection::open(file).unwrap();
-        let messages = self.all().into_iter().map(|id| {
-            let thread = "SELECT thread_id FROM messages WHERE id = ?1";
-            // A draft that the server has yet to hear of has a Thread of its own.
-            let thread = file.query_row(thread, [id], |row| row.get(0)).unwrap_or(id);
-            let thread = store.thread(mailbox, thread).unwrap();
-            thread.into_iter().find(|message| message.id == id)
-        });
-        let messages = messages.collect();
-        self.described(store.labels(mailbox).unwrap(), messages)
+        let read = || {
+            let messages = self.all().into_iter().map(|id| {
+                let thread = store.thread_of(mailbox, id).unwrap()?;
+                let thread = store.thread(mailbox, thread).unwrap();
+                thread.into_iter().find(|message| message.id == id)
+            });
+            let messages = messages.collect();
+            self.described(store.labels(mailbox).unwrap(), messages)
+        };
+        let mut shown = read();
+        loop {
+            let again = read();
+            if again == shown {
+                return shown;
+            }
+            shown = again;
+        }
     }
 
     fn on_server(&self) -> Vec<Vec<String>> {

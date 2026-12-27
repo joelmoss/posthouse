@@ -545,6 +545,48 @@ async fn a_save_never_writes_over_mail_that_is_no_draft(db: PgPool) {
     assert_eq!(joel.message(copy).await["raw"], json!(hash(&second)));
 }
 
+/// It is in the Thread of what it replies to, and later saves leave it and that Thread as they are.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_that_replies_to_other_mail_joins_its_thread(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let mail = message(&db, joel.mailbox, "Lunch", "2026-12-01T08:00:00Z", &[]).await;
+    let mut write = begin(&db, joel.mailbox).await;
+    sqlx::query(
+        "UPDATE messages SET message_id_header = '<lunch@example.org>', version = $2 WHERE id = $1",
+    )
+    .bind(mail)
+    .bind(write.version())
+    .execute(&mut *write)
+    .await
+    .unwrap();
+    write.commit().await.unwrap();
+    let thread = joel.message(mail).await["thread_id"].clone();
+    let reply = |subject: &str, text: &str| {
+        let mut reply = b"In-Reply-To: <lunch@example.org>\r\n".to_vec();
+        reply.extend(raw(subject, text));
+        reply
+    };
+    let id = Uuid::now_v7();
+    let (first, second) = (reply("Re: Lunch", "Yes"), reply("Re: Dinner", "Yes, later"));
+
+    saved(&joel.save(id, None, &first).await);
+    assert_eq!(joel.message(id).await["thread_id"], thread);
+    saved(&joel.save(id, Some(&first), &second).await);
+
+    let draft = joel.message(id).await;
+    assert_eq!(draft["thread_id"], thread);
+    assert_eq!(draft["subject"], "Re: Dinner");
+    let keys: Vec<String> = sqlx::query_scalar("SELECT subject_key FROM threads")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        keys,
+        ["lunch"],
+        "what else answers the mail is still found by its subject"
+    );
+}
+
 /// The clean-up job hears only of what has a row, so there is one before there is an object.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_upload_is_noted_before_it_is_stored(db: PgPool) {
