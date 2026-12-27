@@ -1718,6 +1718,21 @@ impl Office {
         self.returned.retain(|text| !gone.contains(text));
     }
 
+    /// The texts whose saves a Mac gave up as their Mailbox went, not knowing whether the server
+    /// had taken them. Only those that the server has had.
+    fn dropped_with_a_mailbox(&self) -> HashSet<String> {
+        let dropped = self.macs.iter();
+        dropped
+            .flat_map(|mac| mac.store().dropped_actions().unwrap())
+            .filter(|dropped| dropped.reason == DropReason::MailboxGone)
+            .filter_map(|dropped| match dropped.change {
+                Change::SaveDraft { raw, .. } => self.raws.get(&raw),
+                _ => None,
+            })
+            .map(|said| said.text.clone())
+            .collect()
+    }
+
     /// Restores the server, or has it restored after some requests.
     fn restore(&mut self, backup: Backup, after: Option<usize>) {
         match after {
@@ -1757,8 +1772,10 @@ impl Office {
                     }
                 }
                 DraftPlace::Replaced => {
-                    // Until it hears of a restore, it knows only what was so before.
-                    let has_heard = last.history == past.history;
+                    // Until it has synced the Mailbox since a restore, it knows only what was so
+                    // before, though it may have heard that there was one.
+                    let synced = store.synced_history(desk.mailbox).unwrap();
+                    let has_heard = synced == Some(past.history);
                     let is_gone = gone.contains(text)
                         || (!has_heard && self.ever_gone.contains(text))
                         || self.trashed.contains(text)
@@ -1822,9 +1839,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
     let mut backups = vec![office.backup()];
     let mut texts = 0;
     let mut hidden: HashSet<Uuid> = HashSet::new();
-    // What may leave a text beside what was typed over it: a restore that changes anything, or a
-    // Mailbox that goes with a save whose answer was lost.
-    let (mut is_restored, mut was_hidden, mut was_lost) = (false, false, false);
+    let mut is_restored = false;
     for _ in 0..random.usize(10..45) {
         let at = random.usize(..office.macs.len());
         let mut open: Vec<usize> = (0..office.desks.len())
@@ -1939,11 +1954,9 @@ async fn write_at_random(mut random: fastrand::Rng) {
             }
             (13, _) => {
                 server.cut_off_after(random.usize(..8));
-                was_lost = true;
             }
             (14, _) => {
                 server.lose_next_results();
-                was_lost = true;
             }
             (15, _) => server.reject_next("too-large"),
             (16, _) => {
@@ -1952,7 +1965,6 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 }
                 macs[at].killed().await;
                 macs[at].engine.start();
-                was_lost = true;
                 // Its windows went with it.
                 for desk in desks.iter_mut().filter(|desk| desk.mac == at) {
                     desk.is_open = false;
@@ -1989,7 +2001,6 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     server.hide_mailbox(mailbox);
                     hidden.insert(mailbox);
                 }
-                was_hidden = true;
                 if random.bool() {
                     server.set_offline(false);
                     mac.engine.refresh_mailboxes();
@@ -2080,12 +2091,14 @@ async fn write_at_random(mut random: fastrand::Rng) {
         assert_eq!(listed(mac), listed(&office.macs[0]));
     }
     let held = office.held();
+    let unanswered = office.dropped_with_a_mailbox();
     for said in &held {
         let copies = held.iter().filter(|held| *held == said).count();
         assert_eq!(copies, 1, "{said:?}: {held:?}");
-        // Nor does one stay beside what was typed over it.
+        // Nor does one stay beside what was typed over it, but for one that a restore may have
+        // brought back, or whose save was dropped with its Mailbox: the server may have taken it.
         let is_left = office.superseded.contains(&said.text);
-        let may_be = is_restored || (was_hidden && was_lost);
+        let may_be = is_restored || unanswered.contains(&said.text);
         assert!(!is_left || may_be, "{said:?}: {held:?}");
     }
 }

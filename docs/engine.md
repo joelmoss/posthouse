@@ -396,9 +396,10 @@ it back.
   Message's History first, so the same question has its answer should the Mailbox return.
 - **Two things are accepted** when a Mailbox goes from here, which only a restore or lost access
   does:
-  - If the answer to a save was lost and more was typed after it, and then the Mailbox goes and
-    returns, both texts can be there as two drafts. The store can't know whether the server applied
-    the first one, and nothing is lost.
+  - If a save has no answer when its Mailbox goes, as when that was lost or the save was still
+    uploading, and more is typed after it, both texts can be there as two drafts once the Mailbox
+    returns. The save is dropped with the Mailbox, and the store can't know whether the server
+    applied it, or will. Nothing is lost.
   - The drafts of a Mailbox that never returns stay in the store. After a later restore they count
     as here alone, so the app opens their windows. Nothing takes a User's access to a Mailbox away
     yet. What does will have to say when these go.
