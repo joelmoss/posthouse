@@ -5,10 +5,10 @@
 //! runtime. Every async call here goes straight to an engine call that
 //! already runs where tokio is: `body`, `part`, `set_flag`, `change_labels`,
 //! `create_label`, `rename_label`, `delete_label`, `write_draft`, `save_draft`,
-//! `open_draft`, `discard_draft`, `finish_saves`, `forget_dropped_actions`,
-//! `sign_out` and `Auth`'s calls spawn their work onto the engine's own runtime
-//! and await its `JoinHandle`, which any executor can poll, and `stop` only
-//! sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio
+//! `open_draft`, `trash_draft`, `discard_draft`, `finish_saves`,
+//! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
+//! onto the engine's own runtime and await its `JoinHandle`, which any executor
+//! can poll, and `stop` only sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio
 //! feature nor a runtime of its own, and it must never call tokio itself.
 
 mod callbacks;
@@ -377,6 +377,18 @@ impl Engine {
         message_id: Uuid,
     ) -> Result<OpenDraft, EngineError> {
         Ok(self.inner.open_draft(mailbox_id, message_id).await?.into())
+    }
+
+    /// Moves a draft being written to Trash, with what was last typed into it, and returns what that
+    /// did, as `change_labels` does. Its Message can change at any time, so only this is sure to move
+    /// this draft, and not what another Device made of it.
+    pub async fn trash_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<LabelChange>, EngineError> {
+        let done = self.inner.trash_draft(mailbox_id, id).await?;
+        Ok(done.into_iter().map(Into::into).collect())
     }
 
     /// Forgets what was typed into a draft, once the person has agreed to lose it. What the server

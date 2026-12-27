@@ -198,7 +198,7 @@ func aDraftErasedBeforeItsWindowClosesIsTakenOut(erased: Erased) async throws {
     typeIn("oops", into: view)
     if erased != .unkept { await controller.keeper.finish() }
     engine.saveError = nil
-    let saves = engine.draftCalls.filter { $0 == "save" }.count
+    let calls = engine.draftCalls.count
     let message = try engine.draftStates[controller.keeper.id].map { state in
         let drafts = try #require(Office.labels.first { $0.role == .drafts })
         var message = aMessage(labels: [drafts.id])
@@ -208,15 +208,15 @@ func aDraftErasedBeforeItsWindowClosesIsTakenOut(erased: Erased) async throws {
     }
     view.selectAll(nil)
     view.delete(nil)
-    // Saved empty before it is deleted, so that the server can tell it from another Device's.
-    engine.onSave = { #expect(engine.labelChanges.isEmpty) }
 
     let closing = Work { await controller.finishAndClose() }
 
     #expect(try await closing.end())
     #expect(office.asked.isEmpty)
     #expect(engine.draftStates[controller.keeper.id] == nil)
-    #expect(engine.draftCalls.filter { $0 == "save" }.count == saves + (erased == .saved ? 1 : 0))
+    // Kept empty before it is deleted, which saves it, so the server can tell it from another Device's.
+    let since = Array(engine.draftCalls.dropFirst(calls))
+    #expect(since == [.unkept: [], .kept: ["discard"], .saved: ["write ", "trash", "discard"]][erased])
     let trash = try #require(Office.labels.first { $0.role == .trash })
     let isInTrash = try message.map {
         try #require(engine.threadMessages[$0.threadId]?.first).labels.contains(trash.id)
@@ -263,6 +263,50 @@ func whatAnotherDeviceMadeOfADraftNeverGoesToTrash(emptyIs: String) async throws
     #expect(engine.draftStates[keeper.id] == nil)
     let moved = engine.labelChanges.flatMap { $0 }.flatMap(\.messageIds)
     #expect(moved == (emptyIs == "saved" ? [copy.id] : []))
+}
+
+/// The server says that it kept a save as another Message while the delete waits for a change before
+/// it. What the draft was before that is another Device's.
+@MainActor
+@Test(arguments: [true, false])
+func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
+    let office = try Office()
+    let engine = office.engine
+    let controller = try office.begin()
+    let (view, keeper) = (controller.composer.textView, controller.keeper)
+    typeIn("oops", into: view)
+    await keeper.finish()
+    let drafts = try #require(Office.labels.first { $0.role == .drafts })
+    let trash = try #require(Office.labels.first { $0.role == .trash })
+    var (theirs, ours) = (aMessage(labels: [drafts.id]), aMessage(labels: [drafts.id]))
+    theirs.id = try #require(engine.draftStates[keeper.id]).messageId
+    ours.id = UUID()
+    engine.threadMessages[theirs.threadId] = [theirs]
+    let gate = ManualPause()
+    engine.onFlag = { try? await gate.wait() }
+    office.session.actions.mark(
+        .starred, set: true, mailboxID: engine.mailbox.id, threadID: theirs.threadId, undo: nil)
+    try await until { gate.count == 1 }
+    if isEmptied {
+        view.selectAll(nil)
+        view.delete(nil)
+        Task { await controller.finishAndClose() }
+        try await until { engine.draftCalls.last == "write " }
+    } else {
+        controller.trashThread(nil)
+        try await until { office.composers.windows.isEmpty }
+    }
+    for _ in 0..<20 { await Task.yield() }
+
+    engine.threadMessages[ours.threadId] = [ours]
+    engine.draftStates[keeper.id]?.messageId = ours.id
+    gate.end()
+    try await until { engine.draftCalls.contains("trash") }
+    await office.session.actions.finish()
+
+    #expect(engine.threadMessages[theirs.threadId]?[0].labels == [drafts.id])
+    #expect(engine.threadMessages[ours.threadId]?[0].labels == [drafts.id, trash.id])
+    try await until { office.composers.windows.isEmpty }
 }
 
 @MainActor

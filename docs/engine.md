@@ -328,6 +328,9 @@ it back.
   of it. It is on its way if a save waits. If none of these is so, another Device has replaced or
   deleted it since, which `draft_state` says too. A copy from before a restore says only that the next
   sync will tell, or that the text is here alone if the Mailbox has gone.
+- **Deleting one from its window** is `trash_draft`, which names the draft, not its Message. It queues
+  the last save and the move to Trash in one write, so if the server keeps that save as another
+  Message, the move is for that one, and what another Device wrote stays in Drafts.
 - **One that shows nowhere,** such as a new one too large to save, can't be found again. The app asks
   before its window closes, and `discard_draft` then forgets it. `stranded_drafts` names any left when
   the app was killed, whose draft was deleted elsewhere, or that a restore lost with its Mailbox, and

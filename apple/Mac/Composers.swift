@@ -206,16 +206,8 @@ final class Composers {
         let keeper = controller.keeper
         Task {
             await controller.finishAndClose { [session, undoManager] in
-                guard let engine = session.engine,
-                    let kept = try? engine.draftState(mailboxId: keeper.mailboxID, id: keeper.id),
-                    // One that shows nowhere has nothing to delete.
-                    kept.isListed,
-                    let threadID = try? engine.threadOf(
-                        mailboxId: keeper.mailboxID, messageId: kept.messageId)
-                else { return }
-                session.actions.move(
-                    .delete, mailboxID: keeper.mailboxID, threadID: threadID,
-                    messageID: kept.messageId, undo: undoManager())
+                session.actions.trash(
+                    draft: keeper.id, mailboxID: keeper.mailboxID, undo: undoManager())
             }
         }
     }

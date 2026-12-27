@@ -631,11 +631,37 @@ impl Engine {
                 Ok(if saved { vec![id] } else { vec![] })
             })
             .await?;
-        // It needn't wait for a pass to end. After a failure, it does.
-        if !saved.is_empty() && !self.core.is_waiting.load(Ordering::SeqCst) {
-            self.core.uploads.start(mailbox_id);
+        if !saved.is_empty() {
+            self.start_saving(mailbox_id);
         }
         Ok(())
+    }
+
+    /// Moves a draft being written to Trash, with what was last typed into it, whatever its Message
+    /// has become. Returns what that did, as [`Engine::change_labels`] does.
+    pub async fn trash_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<LabelChange>, EngineError> {
+        let done = self
+            .queue(mailbox_id, move |w, now| {
+                let (is_saved, moved) = w.trash_draft(mailbox_id, id, now)?;
+                let is_changed = is_saved || !moved.is_empty();
+                Ok(if is_changed { vec![moved] } else { vec![] })
+            })
+            .await?;
+        if !done.is_empty() {
+            self.start_saving(mailbox_id);
+        }
+        Ok(done.into_iter().flatten().collect())
+    }
+
+    /// A save needn't wait for a pass to end. After a failure, it does.
+    fn start_saving(&self, mailbox_id: Uuid) {
+        if !self.core.is_waiting.load(Ordering::SeqCst) {
+            self.core.uploads.start(mailbox_id);
+        }
     }
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if this Device hasn't

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::bodies::body_source;
-use super::outbox::{RESULT_HERE, Shown};
+use super::outbox::{LabelChange, RESULT_HERE, Shown};
 use super::reads::system_label;
 use super::{Error, Result, Store, Writes, role_name};
 
@@ -516,6 +516,34 @@ impl Writes<'_> {
                 now
             ])?;
         Ok(true)
+    }
+
+    /// Moves the draft to Trash, with what was last typed into it unless the server wouldn't take
+    /// that. In one write, since the server can say at any time that it kept a save of it as another
+    /// Message: the save and the move are then both for that one, and never for what another Device
+    /// made of the first. Returns whether a save was queued, and what the move did.
+    pub fn trash_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        now: i64,
+    ) -> Result<(bool, Vec<LabelChange>)> {
+        let is_saved = match self.save_draft(mailbox_id, id, now) {
+            Err(Error::DraftTooLarge) => false,
+            saved => saved?,
+        };
+        let written = Written::by_id(self.tx, mailbox_id, id)?;
+        let trash = system_label(self.tx, mailbox_id, LabelRole::Trash)?;
+        let Some((written, trash)) = written.zip(trash) else {
+            return Ok((is_saved, Vec::new()));
+        };
+        let change = LabelChange {
+            message_ids: vec![written.message_id],
+            add: vec![trash],
+            remove: Vec::new(),
+        };
+        let moved = self.change_labels(mailbox_id, &[change], now)?;
+        Ok((is_saved, moved))
     }
 
     /// Forgets what was typed into the draft here. What the server has of it stays.

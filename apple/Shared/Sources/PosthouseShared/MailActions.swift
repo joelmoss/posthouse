@@ -497,6 +497,31 @@ public final class MailActions {
         }
     }
 
+    /// Moves a draft being written to Trash, with what was last typed into it. Its Message can become
+    /// another while this waits for the changes before it, so the engine is told which draft, not
+    /// which Message. One that shows nowhere has nothing to move.
+    public func trash(draft id: Uuid, mailboxID: Uuid, undo: UndoManager?) {
+        guard let engine = session?.engine,
+            let kept = try? engine.draftState(mailboxId: mailboxID, id: id), kept.isListed,
+            let threadID = try? engine.thread(of: kept.messageId, in: mailboxID)
+        else { return }
+        let pending = Pending(mailboxID: mailboxID, threadID: threadID) { thread, labels in
+            MailMove.delete.changes(to: thread.filter { $0.id == kept.messageId }, labels: labels)
+        }
+        enqueue(byPerson: true, pending: pending) { actions, engine in
+            let done = try await engine.trashDraft(mailboxId: mailboxID, id: id)
+            guard let messageID = done.first?.messageIds.first else { return }
+            let threadID = try engine.thread(of: messageID, in: mailboxID) ?? threadID
+            let change = Change(
+                mailboxID: mailboxID, what: .labels(done, of: threadID, .delete, undone: false))
+            actions.announce(change.outcome, false)
+            if let undo {
+                let name = MailMove.delete.title(oneMessage: true)
+                actions.offer(toUndo: change, called: name, in: undo)
+            }
+        }
+    }
+
     /// Marks a Message as read because its body was on screen, and says whether that was kept.
     /// There is nothing to undo.
     func markRead(mailboxID: Uuid, messageID: Uuid) async -> Bool {

@@ -239,17 +239,12 @@ public final class DraftKeeper {
             case .kept(let kept) = state
         else { return }
         if kept.isListed, !kept.inTrash, !isReplaced {
-            // The server can't be asked to forget it, so it goes to Trash, once it is saved with nothing
-            // in it. If another Device has saved it meanwhile, which this Mac may not have heard of, the
-            // server keeps this one apart from that, and the delete goes with this one.
-            await save()
-            guard content().isSame(as: written), problem == nil, case .kept(let saved) = state,
-                let threadID = try? engine.threadOf(
-                    mailboxId: mailboxID, messageId: saved.messageId)
-            else { return }
-            session.actions.move(
-                .delete, mailboxID: mailboxID, threadID: threadID, messageID: saved.messageId,
-                undo: nil)
+            // The server can't be asked to forget it, so it goes to Trash, saved with nothing in it. If
+            // another Device has saved it meanwhile, which this Mac may not have heard of, the server
+            // keeps this one apart from that, and it is this one that goes.
+            await keep()
+            guard content().isSame(as: written), problem == nil else { return }
+            session.actions.trash(draft: id, mailboxID: mailboxID, undo: nil)
             await session.actions.finish()
         }
         do {

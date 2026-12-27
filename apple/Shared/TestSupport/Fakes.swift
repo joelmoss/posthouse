@@ -492,6 +492,19 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     public override func strandedDrafts() throws -> [StrandedDraft] { stranded }
 
+    /// What was typed is in `drafts`, saved or not.
+    public override func trashDraft(mailboxId: Uuid, id: Uuid) async throws -> [LabelChange] {
+        let message = try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
+            _draftCalls.append("trash")
+            return _draftStates[id]?.messageId
+        }
+        let trash = try labels(mailboxId: mailboxId).first { $0.role == .trash }
+        guard let message, let trash else { return [] }
+        let change = LabelChange(messageIds: [message], add: [trash.id], remove: [])
+        return try await changeLabels(mailboxId: mailboxId, changes: [change])
+    }
+
     public override func discardDraft(mailboxId: Uuid, id: Uuid) async throws {
         try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }

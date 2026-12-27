@@ -563,8 +563,8 @@ async fn a_draft_emptied_and_deleted_takes_nothing_of_another_macs() {
         let nothing = DraftContent::default();
         let written = mac.engine.write_draft(mac.mailbox, draft, nothing);
         written.await.unwrap();
-        mac.save(draft).await;
-        mac.label(mac.message(draft), LabelRole::Trash).await;
+        let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+        assert_eq!(moved.len(), 1);
         let discarded = mac.engine.discard_draft(mac.mailbox, draft);
         discarded.await.unwrap();
 
@@ -581,6 +581,31 @@ async fn a_draft_emptied_and_deleted_takes_nothing_of_another_macs() {
         assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
         assert_eq!(mac.listed(LabelRole::Trash), [""]);
     }
+}
+
+/// The server has said that it kept the draft as another Message by the time that it is deleted.
+#[tokio::test(start_paused = true)]
+async fn a_draft_is_deleted_as_what_it_has_become() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let original = mac.message(draft);
+    mac.save_elsewhere(original, "theirs");
+    mac.write_and_save(draft, "mine").await;
+    let copy = mac.message(draft);
+    assert_ne!(copy, original);
+    mac.write(draft, "mine, longer").await;
+
+    let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    assert_eq!(moved[0].message_ids, [copy]);
+    assert_eq!(mac.on_server(), ["mine, longer", "theirs"]);
+    assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
+    assert_eq!(mac.listed(LabelRole::Trash), ["About mine, longer"]);
+    // It is there already, so nothing is done.
+    let again = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+    assert_eq!(again, []);
 }
 
 #[tokio::test(start_paused = true)]
