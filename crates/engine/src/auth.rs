@@ -26,11 +26,12 @@ const TRY_LATER: Duration = Duration::from_secs(60);
 /// in whichever store it opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeptStore {
-    /// The store is this User's, or was empty or missing. `Engine::open` may
-    /// go ahead, with this as its `EngineConfig::signed_in`.
+    /// The store is this User's, or missing, or holds nothing that is only there. `Engine::open`
+    /// may go ahead, with this as its `EngineConfig::signed_in`.
     Usable { signed_in: LastMe },
     /// It is another User's, and deleting it loses whatever the server
-    /// hasn't got. These are its Mailboxes' primary addresses.
+    /// hasn't got. These are its Mailboxes' primary addresses. There are none
+    /// when only text typed into drafts is left.
     SomeoneElses {
         signed_in: LastMe,
         addresses: Vec<String>,
@@ -143,7 +144,8 @@ impl Auth {
             if !store::is_there(&path)? {
                 return Ok(None);
             }
-            Store::inspect(&path, |w| Ok((w.last_me()?, w.mailboxes()?))).map(Some)
+            let read = |w: &store::Writes<'_>| Ok((w.last_me()?, w.mailboxes()?, w.texts_left()?));
+            Store::inspect(&path, read).map(Some)
         };
         let read = self.handle.spawn_blocking(read).await;
         let kept = read.map_err(|_| EngineError::bug("reading the store panicked"))?;
@@ -158,15 +160,17 @@ impl Auth {
             user_id: me.user.id,
             history: me.history,
         };
-        let (last, mailboxes) = match kept {
+        let (last, mailboxes, texts) = match kept {
             Ok(Some(kept)) => kept,
             Ok(None) => return Ok(KeptStore::Usable { signed_in }),
             Err(_) => return Ok(KeptStore::Unreadable { signed_in }),
         };
         match last {
-            // Nobody's: everything a store holds is in a Mailbox. A sign-in that went no further
-            // leaves one, with its User recorded.
-            _ if mailboxes.is_empty() => Ok(KeptStore::Usable { signed_in }),
+            // Nobody's: everything else a store holds is in a Mailbox. A sign-in that went no
+            // further leaves one, with its User recorded.
+            _ if mailboxes.is_empty() && !texts.may_be_only_here(signed_in.history) => {
+                Ok(KeptStore::Usable { signed_in })
+            }
             Some(last) if last.user_id == signed_in.user_id => Ok(KeptStore::Usable { signed_in }),
             Some(_) => Ok(KeptStore::SomeoneElses {
                 signed_in,
@@ -179,8 +183,11 @@ impl Auth {
             // if they can open every Mailbox in it, and now it says so.
             None => {
                 let listed = move |kept: &[MailboxSummary]| {
-                    kept.iter()
-                        .all(|kept| me.mailboxes.iter().any(|m| m.id == kept.id))
+                    // With none, it has only text, which could be anyone's.
+                    !kept.is_empty()
+                        && kept
+                            .iter()
+                            .all(|kept| me.mailboxes.iter().any(|m| m.id == kept.id))
                 };
                 if !listed(&mailboxes) {
                     return Ok(KeptStore::Unreadable { signed_in });

@@ -76,6 +76,17 @@ pub enum DraftPlace {
     Replaced,
 }
 
+/// For each text typed in a store whose Mailboxes have gone, the History that the server had it in,
+/// or `None` if it was never saved.
+pub(crate) struct TextsLeft(Vec<Option<Uuid>>);
+
+impl TextsLeft {
+    /// Whether any may be nowhere else, with the server in `history` now.
+    pub(crate) fn may_be_only_here(&self, history: Uuid) -> bool {
+        self.0.iter().any(|had| *had != Some(history))
+    }
+}
+
 /// What a draft shows that the server has yet to hear of: only its Drafts label, and it is Read, as
 /// the server makes it.
 pub(super) fn shown_new(conn: &Connection, mailbox_id: Uuid) -> Result<Shown> {
@@ -1221,6 +1232,16 @@ impl Writes<'_> {
             )?
             .execute([role_name(LabelRole::Drafts)])?;
         self.forget_raws()
+    }
+
+    /// The text left in a store whose Mailboxes have all gone, which holds nothing else.
+    pub(crate) fn texts_left(&self) -> Result<TextsLeft> {
+        let histories = self
+            .tx
+            .prepare_cached("SELECT history FROM drafts WHERE raw IS NULL OR history IS NOT NULL")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(TextsLeft(histories))
     }
 
     /// Forgets every draft, whose store is now another User's.

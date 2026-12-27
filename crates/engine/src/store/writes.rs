@@ -98,7 +98,7 @@ impl<'a> Writes<'a> {
 
     /// Records what `/v1/me` said of the Device. A store that becomes another
     /// User's, as one with no Mailboxes may, tells them nothing of the last
-    /// one's Actions.
+    /// one's Actions. Nor is any draft kept, so `texts_left` is to be asked first.
     pub fn set_last_me(&self, last: LastMe) -> Result<()> {
         self.tx
             .prepare_cached(

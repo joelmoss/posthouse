@@ -437,9 +437,11 @@ The sync client keeps the store up to date with the server, as the
   fetches `/v1/me` and names the User and the server's History, as `signed_in`,
   in each answer:
   - `Usable`: the store is this User's, or was empty or missing. A store with
-    no Mailboxes holds nothing, so it is anyone's.
+    no Mailboxes is anyone's, unless it has text typed into a draft that may be
+    nowhere else: it was never saved, or the server has been restored since it
+    had it.
   - `SomeoneElses`: it is another User's, with its Mailboxes' primary
-    addresses.
+    addresses. There are none if only such text is left.
   - `Unreadable`: there is a store, but it can't be read, or doesn't say whose
     it is. A store that is locked is waited for first, for up to 5 seconds a
     step. It may read next time, so the app must not take it for anyone's.

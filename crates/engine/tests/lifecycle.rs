@@ -15,7 +15,7 @@ use posthouse_engine::engine::{
     TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::{LastMe, Store, View};
+use posthouse_engine::store::{DraftContent, LastMe, Store, View};
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Request, Response, TransportError};
 use posthouse_protocol::{Assertion, LabelRole, NewDevice, Platform, TokenPair};
@@ -1284,6 +1284,63 @@ async fn someone_elses_kept_store_is_named_and_left_alone() {
         })
     );
     assert_eq!(kept_subjects(&h.data_dir(), view), ["Lunch?"]);
+}
+
+/// Its Mailbox has gone, and with it all but what was typed. That may be nowhere else: it was never
+/// saved, or the server has been restored since it had it.
+#[tokio::test(start_paused = true)]
+async fn a_store_with_only_drafts_left_is_still_someones() {
+    for (is_saved, is_restored) in [(false, false), (true, false), (true, true)] {
+        let (h, view) = told_to_sign_in_again().await;
+        let path = h.data_dir().join("store.sqlite");
+        let mailbox = view.mailbox_id;
+        {
+            let store = Store::open(&path).unwrap();
+            let id = Uuid::now_v7();
+            let content = DraftContent {
+                text: "only here".into(),
+                ..DraftContent::default()
+            };
+            let put = move |w: &posthouse_engine::store::Writes<'_>| {
+                w.write_draft(mailbox, id, &content, 0)?;
+                w.remove_mailbox(mailbox)
+            };
+            store.write(put).unwrap();
+        }
+        if is_saved {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let had = "UPDATE drafts SET raw = 'aa', history = ?1";
+            conn.execute(had, [h.server.history()]).unwrap();
+        }
+        if is_restored {
+            h.server.restore();
+        }
+        let own = h.server.user();
+        h.server.set_user(Uuid::now_v7());
+        let auth = auth(&h.server);
+
+        let kept = auth.kept_store(&h.data_dir(), &h.server.sign_in()).await;
+        let theirs = signed_in(&h.server);
+        if is_saved && !is_restored {
+            assert_eq!(kept, Ok(KeptStore::Usable { signed_in: theirs }));
+            continue;
+        }
+        let someone_elses = KeptStore::SomeoneElses {
+            signed_in: theirs,
+            addresses: vec![],
+        };
+        assert_eq!(kept, Ok(someone_elses));
+        let opened = try_open_as(&h.server, h.data_dir(), Some(theirs)).0;
+        assert_eq!(opened.err(), Some(EngineError::StoreNotConfirmed));
+
+        h.server.set_user(own);
+        let kept = auth.kept_store(&h.data_dir(), &h.server.sign_in()).await;
+        let signed_in = signed_in(&h.server);
+        assert_eq!(kept, Ok(KeptStore::Usable { signed_in }));
+        let (opened, _) = try_open_as(&h.server, h.data_dir(), Some(signed_in));
+        let stranded = opened.unwrap().store().unwrap().stranded_drafts().unwrap();
+        assert_eq!(stranded[0].1.content.text, "only here");
+    }
 }
 
 /// A store from before stores said whose they are is the User's only if they

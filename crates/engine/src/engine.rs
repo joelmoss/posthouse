@@ -797,7 +797,7 @@ impl Engine {
 }
 
 /// Opens the store, and says what it last heard of the Device. At a sign-in it opens only if it is
-/// this User's or empty, and records who signed in: `Auth::kept_store` said so earlier, but the file
+/// this User's, or holds nothing that is only there, and records who signed in: `Auth::kept_store` said so earlier, but the file
 /// may have changed or stopped reading since. Nothing that opening the engine does after this can
 /// fail, so a store that won't do is left as it was.
 fn open_store(path: &Path, config: &EngineConfig) -> Result<(Store, Option<LastMe>), EngineError> {
@@ -808,7 +808,8 @@ fn open_store(path: &Path, config: &EngineConfig) -> Result<(Store, Option<LastM
         if let Some(signed_in) = config.signed_in {
             let last = w.last_me()?;
             let own = last.is_some_and(|last| last.user_id == signed_in.user_id)
-                || w.mailboxes()?.is_empty();
+                || (w.mailboxes()?.is_empty()
+                    && !w.texts_left()?.may_be_only_here(signed_in.history));
             if !own {
                 return Err(EngineError::StoreNotConfirmed);
             }
