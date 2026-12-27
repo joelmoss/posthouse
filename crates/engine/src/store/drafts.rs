@@ -450,8 +450,13 @@ impl Store {
             let Some(written) = Written::by_message(&conn, mailbox_id, message_id)? else {
                 return Ok(None);
             };
-            let is_current = written.place(&conn)? != DraftPlace::Replaced;
-            Ok(is_current.then(|| OpenDraft {
+            if written.place(&conn)? == DraftPlace::Replaced {
+                return Ok(None);
+            }
+            if !is_open_draft(&conn, mailbox_id, message_id)? {
+                return Err(Error::DraftGone);
+            }
+            Ok(Some(OpenDraft {
                 id: written.id,
                 content: written.content(),
             }))

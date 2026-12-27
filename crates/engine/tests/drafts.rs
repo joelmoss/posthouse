@@ -3457,6 +3457,20 @@ async fn what_was_chosen_before_the_save_stays_with_the_first_message() {
     }
 }
 
+/// Its text is still here, so nothing need be downloaded to open it.
+#[tokio::test(start_paused = true)]
+async fn a_draft_in_trash_is_not_opened_though_its_text_is_here() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let message = mac.message(draft);
+    mac.label(message, LabelRole::Trash).await;
+
+    let opened = mac.engine.open_draft(mac.mailbox, message).await;
+
+    assert_eq!(opened, Err(EngineError::NotFound));
+}
+
 /// Two Mailboxes save at once. One is told to come back later, and the other's answer comes after.
 #[tokio::test(start_paused = true)]
 async fn nothing_shortens_the_wait_the_server_asked_for() {
