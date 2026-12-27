@@ -12,12 +12,12 @@ final class AppWindows {
     private(set) var main: MainWindowController?
     /// Sign-in, or why there is no mail to show.
     private(set) var small: SmallWindowController?
-    /// Shows a window, or brings it forward. Tests, whose windows never show, only note it.
+    /// Shows a window with the keyboard, or brings it forward. Tests, whose windows never show, only note it.
     var show: (NSWindowController) -> Void = { $0.showWindow(nil) }
     /// Asks on the main window, and hands over the answer. The sheet brings back a window that is
     /// closed or minimised. Tests give an answer.
     var ask: @MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse = {
-        await $0.beginSheetModal(for: $1)
+        await $0.ask(on: $1)
     }
     /// Quits the app, once `applicationShouldTerminate` allows it.
     var terminate: () -> Void = { NSApp.terminate(nil) }
@@ -52,7 +52,7 @@ final class AppWindows {
         case .signedIn:
             let main = MainWindowController(session: session, composers: composers)
             self.main = main
-            show(main)
+            showNew(main)
             small?.window?.closeWithItsSheets()
             small = nil
             composers.openStranded()
@@ -78,9 +78,18 @@ final class AppWindows {
         let old: [NSWindowController?] = [small, main]
         let small = SmallWindowController(title: title, screen: screen)
         self.small = small
-        show(small)
+        showNew(small)
         for controller in old { controller?.window?.closeWithItsSheets() }
         main = nil
+    }
+
+    /// Shows the window for a new state. It comes up behind a draft that is being written, whose
+    /// keyboard it mustn't take.
+    private func showNew(_ controller: NSWindowController) {
+        guard let draft = KeyboardHolder().window,
+            composers.windows.contains(where: { $0.window === draft })
+        else { return show(controller) }
+        controller.window?.order(.below, relativeTo: draft.windowNumber)
     }
 
     /// Brings back the window for the session's state, which can be closed while a draft is open.

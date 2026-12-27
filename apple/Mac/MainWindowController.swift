@@ -20,14 +20,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     /// it.
     var present: (NSAlert, NSWindow, _ closed: @escaping () -> Void) -> Void = {
         alert, window, closed in
-        alert.beginSheetModal(for: window) { _ in closed() }
+        alert.ask(on: window) { _ in closed() }
     }
 
     /// Asks on the window, and hands over the answer. Tests give one.
     var ask:
         (NSAlert, NSWindow, _ answered: @escaping (NSApplication.ModalResponse) -> Void) ->
             Void = { alert, window, answered in
-                alert.beginSheetModal(for: window, completionHandler: answered)
+                alert.ask(on: window, answered: answered)
             }
     /// Shows the picker over the window. Tests only note it.
     lazy var showPicker: (LabelPicker) -> Void = { [weak self] in

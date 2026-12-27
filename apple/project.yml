@@ -87,6 +87,7 @@ targets:
       - Mac/ClosingWindows.swift
       - Mac/SmallWindowController.swift
       - Mac/AppWindows.swift
+      - Mac/Keyboard.swift
     dependencies:
       - package: PosthouseShared
         products: [PosthouseShared, PosthouseTestSupport]
