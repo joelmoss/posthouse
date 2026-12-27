@@ -16,6 +16,8 @@ final class Leaving {
 
     private let session: Session
     private let composers: Composers
+    /// How long the last changes have to reach the server as the person signs out.
+    var patience = Duration.seconds(3)
     private(set) var isQuitting = false
     private var isSigningOut = false
 
@@ -127,9 +129,7 @@ final class Leaving {
         while session.engine != nil {
             // Text that was never kept isn't in the count of what is unsent.
             guard await attempt.ask(about: [.text]) else { return false }
-            // The last saves get a moment to reach the server, so that they aren't warned of.
-            await session.engine?.finishSaves()
-            await session.actions.finish()
+            await sendLastChanges()
             let unsent = session.unsentActions
             guard session.engine != nil, await askToSignOut(unsent) else { return false }
             do {
@@ -145,6 +145,20 @@ final class Leaving {
             }
         }
         return false
+    }
+
+    /// Gives the last saves a moment to reach the server, and so any other change, such as the delete
+    /// of a draft that was emptied, so that they aren't warned of. It waits for nothing if the server
+    /// can't be reached.
+    private func sendLastChanges() async {
+        let end = ContinuousClock.now + patience
+        await session.actions.finish()
+        await session.engine?.finishSaves()
+        while ContinuousClock.now < end, [.idle, .syncing].contains(session.status),
+            let unsent = session.unsentActions, unsent > 0
+        {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     private func sessionChange() async {

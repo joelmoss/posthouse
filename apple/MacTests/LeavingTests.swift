@@ -39,6 +39,7 @@ final class Office {
         (session, engine, events) = try aSignedInSession(engines: engines)
         windows = AppWindows(session: session, device: NewDevice(name: "Mac", platform: .mac))
         composers.pauses = pauses
+        leaving.patience = .zero
         engine.moreLabels = Self.labels
         let show = windows.show
         windows.show = { [weak self] in

@@ -39,6 +39,7 @@ private final class Desk {
         ]
         composers = Composers(session: session)
         leaving = Leaving(session: session, composers: composers)
+        leaving.patience = .zero
         composers.pauses = .init(
             keep: { [keep] in try await keep.wait() }, save: { [save] in try await save.wait() })
         composers.show = { [weak self] in self?.shown.append($0) }
