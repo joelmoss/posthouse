@@ -6,8 +6,9 @@ public struct DroppedActionsView: View {
     private let session: Session
     /// Opens the draft that has the text of a message that wasn't sent, given which change it was.
     private let openDraft: (Int64) -> Void
-    /// No more lines than this, so it never takes over the window.
-    private static let mostLines = 3
+    /// No more lines than this. Each can be long, and more would leave no room for the list in the
+    /// smallest window.
+    private static let mostLines = 2
 
     public init(session: Session, openDraft: @escaping (Int64) -> Void = { _ in }) {
         self.session = session
@@ -16,23 +17,25 @@ public struct DroppedActionsView: View {
 
     public var body: some View {
         if !session.droppedActions.isEmpty {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle")
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(lines) { line in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(line.text).fixedSize(horizontal: false, vertical: true)
-                            if let draft = line.draft {
-                                Button("Open Draft") { openDraft(draft) }
-                                    .controlSize(.small)
-                                    .accessibilityHint("Opens what you wrote, to send it again")
+            VStack(alignment: .trailing, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(lines) { line in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(line.text).fixedSize(horizontal: false, vertical: true)
+                                if let draft = line.draft {
+                                    Button("Open Draft") { openDraft(draft) }
+                                        .controlSize(.small)
+                                        .accessibilityHint("Opens what you wrote")
+                                }
                             }
                         }
                     }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
                 Button("OK") { session.dismissDroppedActions() }
                     .controlSize(.small)
                     .accessibilityHint("Hides this message")
@@ -42,8 +45,11 @@ public struct DroppedActionsView: View {
             .padding(.vertical, 10)
             .background(.quaternary, in: .rect(cornerRadius: 8))
             .padding(10)
-            .onChange(of: session.droppedActions, initial: true) {
-                let said = lines.map(\.text).joined(separator: " ")
+            .onChange(of: session.droppedActions, initial: true) { before, now in
+                // As it comes up, the two are the same.
+                let news = Self.news(in: now, after: before == now ? [] : before)
+                guard !news.isEmpty else { return }
+                let said = news.map(\.text).joined(separator: " ")
                 AccessibilityNotification.Announcement(said).post()
             }
         }
@@ -58,6 +64,15 @@ public struct DroppedActionsView: View {
 
     private var lines: [Line] { Self.lines(for: session.droppedActions) }
 
+    /// The lines that say something new, for VoiceOver. None does if changes have only gone, as
+    /// when a message is sent again.
+    static func news(in now: [DroppedAction], after before: [DroppedAction]) -> [Line] {
+        let known = Set(before.map(\.position))
+        guard now.contains(where: { !known.contains($0.position) }) else { return [] }
+        let read = lines(for: before)
+        return lines(for: now).filter { !read.contains($0) }
+    }
+
     /// One line for each, the messages that weren't sent first, and then the newest first. Past a
     /// few, the last says how many more there were.
     static func lines(for dropped: [DroppedAction]) -> [Line] {
@@ -69,13 +84,19 @@ public struct DroppedActionsView: View {
             return Line(text: action.explanation, draft: hasDraft ? action.position : nil)
         }
         let rest = inOrder.dropFirst(shown)
+        guard !rest.isEmpty else { return lines }
         let unsent = rest.count { $0.unsent != nil }
+        let changes = rest.count - unsent
+        var more: [String] = []
         if unsent > 0 {
             let others = unsent == 1 ? "1 other message wasn’t" : "\(unsent) other messages weren’t"
-            lines.append(Line(text: "\(others) sent either. Look in Drafts."))
-        } else if !rest.isEmpty {
-            lines.append(Line(text: "\(rest.count) other changes couldn’t be made either."))
+            more.append("\(others) sent either. Look in Drafts.")
         }
+        if changes > 0 {
+            let others = changes == 1 ? "1 other change" : "\(changes) other changes"
+            more.append("\(others) couldn’t be made\(unsent > 0 ? "" : " either").")
+        }
+        lines.append(Line(text: more.joined(separator: " ")))
         return lines
     }
 }
@@ -101,7 +122,7 @@ extension DroppedAction {
 
     /// Its subject, if anybody knows that.
     private var quoted: String? {
-        subject.map { $0.isEmpty ? "“No Subject”" : "“\($0)”" }
+        subject.map { $0.isEmpty ? "“No Subject”" : "“\($0.shortened(to: 60))”" }
     }
 
     private var what: String {
@@ -151,10 +172,11 @@ extension UnsentReason {
             "The draft was changed or deleted on another device. Your version is in Drafts. Read "
                 + "it through, then send it."
         case .draftInTrash:
-            "The draft was moved to Trash on another device. Move it out of Trash to send it."
+            "The draft was moved to Trash on another device. Find it in Trash, choose Message > "
+                + "\(MailMove.takeOutOfTrash.title()), then send it."
         case .sendingNotAllowed:
-            "Your workspace can’t send mail at the moment. The message is in Drafts. Get in touch "
-                + "with Posthouse, then send it again."
+            "Your workspace can’t send mail at the moment. The message is in Drafts. Write to "
+                + "postmaster@posthouse.email from another account to ask why."
         case .fromNotAllowed:
             "The address it’s from doesn’t belong to this mailbox any more. The message is in "
                 + "Drafts. Copy it into a new message to send it."

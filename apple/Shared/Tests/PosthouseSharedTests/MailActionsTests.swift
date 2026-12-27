@@ -963,16 +963,27 @@ private func dropped(
 }
 
 @MainActor
-@Test func manyChangesGivenUpTakeThreeLines() {
-    let three = (1...3).map { dropped($0, subject: "Mail \($0)") }
-    let lines = DroppedActionsView.lines(for: three)
-    #expect(lines.count == 3)
-    #expect(lines[0].text.contains("Mail 3"))
+@Test func manyChangesGivenUpTakeTwoLines() {
+    let two = (1...2).map { dropped($0, subject: "Mail \($0)") }
+    let lines = DroppedActionsView.lines(for: two)
+    #expect(lines.count == 2)
+    #expect(lines[0].text.contains("Mail 2"))
 
     let many = (1...20).map { dropped($0, subject: "Mail \($0)") }
     let fewer = DroppedActionsView.lines(for: many)
-    #expect(fewer.count == 3)
-    #expect(fewer.last?.text == "18 other changes couldn’t be made either.")
+    #expect(fewer.count == 2)
+    #expect(fewer.last?.text == "19 other changes couldn’t be made either.")
+}
+
+/// Whoever sent the message chose its subject, which can be of any length.
+@MainActor
+@Test func aChangeGivenUpNamesNoMoreThanTheStartOfALongSubject() {
+    let long = String(repeating: "A subject that goes on ", count: 40)
+    for said in [dropped(subject: long).explanation, unsent(.tooOld, subject: long).explanation] {
+        #expect(said.contains("“A subject that goes on "))
+        #expect(said.contains("…”"))
+        #expect(said.count < 200)
+    }
 }
 
 private func unsent(
@@ -999,8 +1010,9 @@ private func unsent(
     #expect(said.allSatisfy { $0.hasPrefix("“Lunch” wasn’t sent. ") })
     #expect(
         said[2]
-            == "“Lunch” wasn’t sent. The draft was moved to Trash on another device. Move it out "
-            + "of Trash to send it.")
+            == "“Lunch” wasn’t sent. The draft was moved to Trash on another device. Find it in "
+            + "Trash, choose Message > Move Out of Trash, then send it.")
+    #expect(said[3].contains("Write to postmaster@posthouse.email"))
     #expect(said[12].contains("The server refused it: That address is blocked."))
     #expect(unsent(.tooOld, subject: "").explanation.hasPrefix("“No Subject” wasn’t sent. "))
     #expect(unsent(.tooOld, subject: nil).explanation.hasPrefix("A message wasn’t sent. "))
@@ -1011,15 +1023,49 @@ private func unsent(
 @MainActor
 @Test func messagesNotSentComeFirstAndOpenTheirDrafts() {
     let changes = (5...20).map { dropped($0) }
-    let lines = DroppedActionsView.lines(
-        for: [unsent(.tooLarge, hasDraft: false), unsent(.draftChanged, at: 2)] + changes)
-    #expect(lines.map(\.draft) == [2, nil, nil])
-    #expect(lines[1].text.contains("too large"))
-    #expect(lines[2].text == "16 other changes couldn’t be made either.")
+    let two = [unsent(.tooLarge, hasDraft: false), unsent(.draftChanged, at: 2)]
+    #expect(DroppedActionsView.lines(for: two).map(\.draft) == [2, nil])
+    let lines = DroppedActionsView.lines(for: two.suffix(1) + changes)
+    #expect(lines.map(\.draft) == [2, nil])
+    #expect(lines[1].text == "16 other changes couldn’t be made either.")
 
     let many = DroppedActionsView.lines(for: (1...5).map { unsent(.sendingNotAllowed, at: $0) })
-    #expect(many.map(\.draft) == [5, 4, nil])
-    #expect(many[2].text == "3 other messages weren’t sent either. Look in Drafts.")
+    #expect(many.map(\.draft) == [5, nil])
+    #expect(many[1].text == "4 other messages weren’t sent either. Look in Drafts.")
+}
+
+/// OK dismisses all of them, so the last line counts every one that has none of its own.
+@MainActor
+@Test func theLastLineCountsMessagesAndChangesAlike() {
+    let messages = (1...3).map { unsent(.tooOld, at: $0) }
+    let lines = DroppedActionsView.lines(for: messages + (4...8).map { dropped($0) })
+    #expect(
+        lines.last?.text
+            == "2 other messages weren’t sent either. Look in Drafts. 5 other changes couldn’t be "
+            + "made.")
+    let one = DroppedActionsView.lines(for: messages.suffix(2) + [dropped(4)])
+    #expect(
+        one.last?.text
+            == "1 other message wasn’t sent either. Look in Drafts. 1 other change couldn’t be "
+            + "made.")
+}
+
+/// VoiceOver has read the others already. One read again as another goes would sound like news of
+/// the message just sent.
+@MainActor
+@Test func onlyWhatWasJustGivenUpIsReadOut() {
+    let (first, second) = (unsent(.tooOld, at: 1), unsent(.badRecipients, at: 2))
+    let (third, change) = (unsent(.noRecipients, at: 3), dropped(4))
+    func news(_ now: [DroppedAction], after before: [DroppedAction]) -> [String] {
+        DroppedActionsView.news(in: now, after: before).map(\.text)
+    }
+    #expect(news([first, second], after: []) == [second.explanation, first.explanation])
+    #expect(news([first, second], after: [first]) == [second.explanation])
+    // One sent again. The line for the next may never have shown, but isn't new.
+    #expect(news([first], after: [first, second]).isEmpty)
+    #expect(news([first, second], after: [first, second, third]).isEmpty)
+    // One goes as another comes.
+    #expect(news([first, change], after: [first, second]) == [change.explanation])
 }
 
 /// A Thread of one draft that waits to be sent.

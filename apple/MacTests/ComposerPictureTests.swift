@@ -197,7 +197,8 @@ func aDraftsWindowLooksRight(appearance: NSAppearance.Name) throws {
     expectLooksRight(frame, in: appearance, testName: "aDraftsWindowLooksRight")
 }
 
-/// The notice over a message that wasn't sent, at the list's narrowest.
+/// The notice over messages that weren't sent, at the list's smallest: one with another change, the
+/// two that say most, with long subjects, and more than there are lines for.
 @MainActor
 @Test(
     .disabled(
@@ -206,33 +207,54 @@ func aDraftsWindowLooksRight(appearance: NSAppearance.Name) throws {
     arguments: [NSAppearance.Name.aqua, .darkAqua])
 func aMessageThatWasntSentLooksRight(appearance: NSAppearance.Name) async throws {
     _ = NSApplication.shared
-    let (session, engine, events) = try aSignedInSession()
     let content = DraftContent(to: "", cc: "", bcc: "", subject: "", text: "")
-    let draft = StrandedDraft(
-        mailboxId: engine.mailbox.id, draft: OpenDraft(id: UUID(), content: content))
-    engine.dropped = [
+    func star(_ position: Int64) -> DroppedAction {
         DroppedAction(
-            position: 1, add: [.starred], remove: [], addLabels: [], removeLabels: [],
+            position: position, add: [.starred], remove: [], addLabels: [], removeLabels: [],
             labelChange: nil, messageCount: 1, subject: "Lunch", savesDraft: false,
-            reason: .tooOld),
-        DroppedAction(
-            position: 2, add: [], remove: [], addLabels: [], removeLabels: [], labelChange: nil,
-            messageCount: 1, subject: "Lunch on Thursday?", savesDraft: false, reason: .tooOld,
-            unsent: Unsent(why: .domainNotReady, draft: draft)),
+            reason: .tooOld)
+    }
+    func unsent(_ position: Int64, _ subject: String, _ why: UnsentReason) -> DroppedAction {
+        let draft = StrandedDraft(
+            mailboxId: UUID(), draft: OpenDraft(id: UUID(), content: content))
+        return DroppedAction(
+            position: position, add: [], remove: [], addLabels: [], removeLabels: [],
+            labelChange: nil, messageCount: 1, subject: subject, savesDraft: false,
+            reason: .tooOld, unsent: Unsent(why: why, draft: draft))
+    }
+    let long = String(repeating: "A subject that goes on ", count: 9)
+    let lunch = "Lunch on Thursday?"
+    let lists = [
+        [star(1), unsent(2, lunch, .domainNotReady)],
+        [unsent(1, long, .sendingNotAllowed), unsent(2, long, .alreadySent)],
+        [star(1), star(2)] + (3...5).map { unsent($0, lunch, .draftInTrash) },
     ]
-    let controller = ThreadListViewController(session: session)
-    let all = controller.view
+    // What the toolbar leaves of the smallest window.
+    let size = NSSize(width: 280, height: 428)
+    let all = NSView(frame: NSRect(x: 0, y: 0, width: 3 * size.width + 20, height: size.height))
     all.appearance = NSAppearance(named: appearance)
     all.wantsLayer = true
     all.effectiveAppearance.performAsCurrentDrawingAppearance {
         all.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
     }
-    all.frame = NSRect(x: 0, y: 0, width: 280, height: 420)
-    events.yield(.actionsDropped)
-    try await until {
-        all.layoutSubtreeIfNeeded()
-        return session.droppedActions.count == 2 && controller.scrollView.frame.height < 260
+    var controllers: [ThreadListViewController] = []
+    for (index, dropped) in lists.enumerated() {
+        let (session, engine, events) = try aSignedInSession()
+        engine.dropped = dropped
+        let controller = ThreadListViewController(session: session)
+        controllers.append(controller)
+        controller.view.frame = NSRect(
+            origin: NSPoint(x: CGFloat(index) * (size.width + 10), y: 0), size: size)
+        all.addSubview(controller.view)
+        events.yield(.actionsDropped)
+        try await until {
+            all.layoutSubtreeIfNeeded()
+            return session.droppedActions.count == dropped.count
+                && controller.scrollView.frame.height < 300
+        }
     }
+    // Some of the list always shows.
+    #expect(controllers.allSatisfy { $0.scrollView.frame.height > 60 })
 
     expectLooksRight(all, in: appearance, testName: "aMessageThatWasntSentLooksRight")
 }

@@ -18,7 +18,7 @@ enum DeleteForeverAlert {
         if messages.count == 1 {
             let subject = messages[0].subject
             alert.messageText = "Delete this message forever?"
-            what = subject.isEmpty ? "It goes" : "“\(shortened(subject))” goes"
+            what = subject.isEmpty ? "It goes" : "“\(subject.shortened(to: 100))” goes"
         } else {
             alert.messageText = "Delete \(messages.count) messages forever?"
             what = "They go"
@@ -51,11 +51,6 @@ enum DeleteForeverAlert {
             "Not every message was deleted",
             "\(kept) of the \(asked) \(has) left Trash or changed since you were asked."
         )
-    }
-
-    /// A sender can write a subject of any length, which would push the buttons off the screen.
-    private static func shortened(_ subject: String) -> String {
-        subject.count > 100 ? "\(subject.prefix(99))…" : subject
     }
 
     /// A button's tag is what the alert answers with.
