@@ -1759,12 +1759,16 @@ impl Office {
         for desk in &self.desks {
             // A write may be under way on a thread of its own, so all are read as of one moment.
             let store = self.macs[desk.mac].store();
-            let (last, state, unsent) = loop {
+            let read = || {
                 let last = store.last_me().unwrap().unwrap();
-                let state = self.state(desk);
+                let synced = store.synced_history(desk.mailbox).unwrap();
+                (last, synced, self.state(desk))
+            };
+            let ((last, synced, state), unsent) = loop {
+                let before = read();
                 let unsent = store.unsent_actions().unwrap();
-                if store.last_me().unwrap() == Some(last) && self.state(desk) == state {
-                    break (last, state, unsent);
+                if read() == before {
+                    break (before, unsent);
                 }
             };
             let Some(state) = state else {
@@ -1786,7 +1790,6 @@ impl Office {
                 DraftPlace::Replaced => {
                     // Until it has synced the Mailbox since a restore, it knows only what was so
                     // before, though it may have heard that there was one.
-                    let synced = store.synced_history(desk.mailbox).unwrap();
                     let has_heard = synced == Some(past.history);
                     let is_gone = gone.contains(text)
                         || (!has_heard && self.ever_gone.contains(text))
