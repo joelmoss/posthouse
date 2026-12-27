@@ -112,6 +112,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         listController.onEditDraft = { [composers = self.composers] in
             composers.open(draft: $0, in: $1)
         }
+        listController.onOpenUnsent = { [composers = self.composers] in
+            composers.open(unsent: $0)
+        }
         readerController.onEditDraft = { [weak self] in
             guard let self, let shown = self.readerController.reader.shown else { return }
             self.composers.open(draft: $0, in: shown.mailboxID)
@@ -142,6 +145,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             self?.say(
                 "Posthouse couldn’t save that change", because: "Nothing has changed. Try again.")
             self?.showMarks()
+        }
+        session.actions.onTooLateToStop = { [weak self] in
+            self?.say(
+                "That message may be on its way",
+                because: "It’s too late to stop it. Once it has gone it’s in Sent, where you can "
+                    + "delete your copy.")
         }
         // Its buttons went off as it was asked for, and what the engine left alone can go again.
         session.actions.onSettled = { [weak self] in self?.showMarks() }

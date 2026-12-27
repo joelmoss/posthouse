@@ -696,3 +696,33 @@ private struct Reading {
 
 @MainActor
 private final class Counter { var count = 0 }
+
+@MainActor
+@Test func aMessageThatWaitsToBeSentIsReadAndNotWritten() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let drafts = aLabel("Drafts", .drafts)
+    engine.moreLabels = [drafts]
+    var message = aMessage(labels: [drafts.id], flags: [.read])
+    message.isSending = true
+    engine.threadMessages[message.threadId] = [message]
+    let reader = Reader(session: session)
+    reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
+
+    #expect(!reader.isDraft(message))
+    #expect(reader.sendingText(of: message) == "Waiting to send")
+    // What it says goes by whether there is a network.
+    var changed: [Uuid] = []
+    reader.onMessageChange = { changed.append($0) }
+    events.yield(.status(.offline(retryAt: .now + 600)))
+    await waitUntil { changed.contains(message.id) }
+    #expect(
+        reader.sendingText(of: message)
+            == "Waiting to send. It goes once you’re back online. To stop it, delete it.")
+
+    message.isSending = false
+    engine.threadMessages[message.threadId] = [message]
+    events.yield(.viewsChanged([engine.inbox]))
+    await waitUntil { reader.messages.first?.isSending == false }
+    #expect(reader.isDraft(message))
+    #expect(reader.sendingText(of: message) == nil)
+}

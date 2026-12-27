@@ -15,7 +15,10 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     /// Says a line through VoiceOver.
     var announce: (String) -> Void = { VoiceOver.say($0, quietly: true) }
     private let statusSymbol = NSImageView()
-    private var isWarning = false
+    /// How far the draft has got, and whether that is a warning.
+    private var line = (text: "", isWarning: false)
+    /// Shown in its place, once the person has tried to send it.
+    private var explanation: String?
     /// The address it is from. It has a line of its own, since the title bar has no room for it
     /// beside a long subject.
     let from: NSTextField
@@ -73,7 +76,10 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
 
-        var rows = Array(zip(["To:", "Cc:", "Bcc:", "Subject:"], fields as [NSView]))
+        // What is wrong with one goes below it, in the same column.
+        var rows: [(String, NSView)] = zip(["To:", "Cc:", "Bcc:", "Subject:"], fields).map {
+            ($0, FieldWithProblem($1))
+        }
         if !from.isHidden { rows.append(("From:", from)) }
         let header = NSGridView(views: rows.map {
             let label = NSTextField(labelWithString: $0)
@@ -106,7 +112,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         statusSymbol.image = NSImage(
             systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
         statusSymbol.contentTintColor = .systemOrange
-        statusSymbol.isHidden = !isWarning
+        showLine()
         statusSymbol.setAccessibilityElement(false)
         statusSymbol.setContentHuggingPriority(.required, for: .horizontal)
         let footer = NSStackView(views: [statusSymbol, statusLine])
@@ -156,7 +162,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         }
         self.view = view
 
-        for field in fields { field.onChange = { [weak self] in self?.onChange() } }
+        for field in fields { field.onChange = { [weak self] in self?.hasChanged() } }
         for (view, next) in zip(textViews, textViews.dropFirst() + textViews.prefix(1)) {
             view.nextKeyView = next
         }
@@ -176,6 +182,47 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             subject: subject.textView.string, text: textView.string)
     }
 
+    /// Says why it can't be sent, where that is, and puts the keyboard there.
+    func show(_ refusal: SendRefusal) {
+        switch refusal {
+        case .nobodyNamed: show("Add someone to send this to.", at: to)
+        case .badRecipient(let field, let text):
+            let field =
+                switch field {
+                case .to: to
+                case .cc: cc
+                case .bcc: bcc
+                }
+            show("“\(text)” isn’t a whole email address.", at: field, selecting: text)
+        case .tooManyRecipients(let count):
+            show("This is to \(count.formatted()) people. The most is 1,000.", at: to)
+        case .tooLarge:
+            explain("Too large to send. Make it shorter.")
+            view.window?.makeFirstResponder(textView)
+        case .inTrash: explain("This draft is in Trash. Move it out of Trash to send it.")
+        }
+    }
+
+    private func show(_ problem: String, at field: ComposerField, selecting text: String? = nil) {
+        field.problem.show(problem)
+        view.window?.makeFirstResponder(field.textView)
+        field.select(text)
+        announce(problem)
+    }
+
+    /// Says why it can't be sent, in the line below, until the person changes something.
+    func explain(_ why: String) {
+        explanation = why
+        showLine()
+        announce(why)
+    }
+
+    func forgetProblems() {
+        for field in fields { field.problem.show(nil) }
+        explanation = nil
+        showLine()
+    }
+
     /// Whether an input method is part-way through a word.
     var isComposing: Bool { textViews.contains { $0.hasMarkedText() } }
 
@@ -193,6 +240,14 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     func undoManager(for view: NSTextView) -> UndoManager? { textView.undo }
 
     func textDidChange(_ notification: Notification) {
+        hasChanged()
+    }
+
+    private func hasChanged() {
+        if explanation != nil {
+            explanation = nil
+            showLine()
+        }
         onChange()
     }
 
@@ -205,15 +260,20 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     /// Says how far the draft has got, and why it can't be edited if it is in Trash. VoiceOver
     /// hears it only if there is something to do about it.
     func show(_ status: DraftStatus, isInTrash: Bool = false) {
-        var line = status.text
+        var text = status.text
         if isInTrash, status.isWarning, status != .inTrash {
-            line += " This draft is in Trash, so it can’t be edited."
+            text += " This draft is in Trash, so it can’t be edited."
         }
-        let isNews = line != statusLine.stringValue
-        isWarning = status.isWarning
-        statusLine.stringValue = line
+        let isNews = text != line.text
+        line = (text, status.isWarning)
+        showLine()
+        if isNews, line.isWarning { announce(text) }
+    }
+
+    private func showLine() {
+        let isWarning = explanation != nil || line.isWarning
+        statusLine.stringValue = explanation ?? line.text
         statusLine.textColor = isWarning ? .labelColor : .secondaryLabelColor
         statusSymbol.isHidden = !isWarning
-        if isNews, isWarning { announce(line) }
     }
 }

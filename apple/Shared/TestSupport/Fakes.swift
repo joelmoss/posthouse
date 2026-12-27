@@ -335,6 +335,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     /// Hears each change to Labels as it was asked for.
     public var onLabels: ([LabelChange]) -> Void = { _ in }
 
+    /// The Messages being sent that the server may have already, so their Labels stay.
+    public var tooLate: Set<Uuid> = []
+
     /// Changes `threadMessages` as `setFlag` does.
     public override func changeLabels(
         mailboxId: Uuid, changes: [LabelChange], asOf: Int64? = nil
@@ -348,6 +351,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             var done: [LabelChange] = []
             for change in changes {
                 let messageIDs = now(change.messageIds, at: asOf).filter { id in
+                    if tooLate.contains(id) { return false }
                     guard let asOf, let came = textsCame[[mailboxId, id]] else { return true }
                     return asOf > came
                 }
@@ -605,6 +609,51 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         _draftStates[key]?.place = savesReachServer ? .server : .waiting
         _draftStates[key]?.isListed = true
         _draftStates[key]?.isReplaced = false
+    }
+
+    /// What was sent, in order, each as it was last written.
+    public var sent: [DraftContent] { lock.withLock { _sent } }
+    private var _sent: [DraftContent] = []
+    /// What sending a draft fails with.
+    public var sendError: EngineError?
+    /// Whether the server has a draft at once as it is sent, so the store forgets that.
+    public var sendsSettleAtOnce = false
+    /// Runs before each draft is sent.
+    public var onSend: @Sendable () async -> Void = {}
+
+    public override func sendDraft(mailboxId: Uuid, id: Uuid) async throws {
+        await onSend()
+        try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
+            if let sendError { throw sendError }
+            let key = [mailboxId, id]
+            _draftCalls.append("send")
+            guard let content = _drafts[key] else {
+                throw EngineError.SendRefused(refusal: .nobodyNamed)
+            }
+            _sent.append(content)
+            dropped.removeAll { $0.unsent?.draft?.draft.id == id }
+            _draftStates[key]?.place = .waiting
+            _draftStates[key]?.isListed = true
+            if sendsSettleAtOnce { (_draftStates[key], _drafts[key]) = (nil, nil) }
+        }
+    }
+
+    /// Only whether there is anyone, and an `@` in each. The engine's own tests cover its rules.
+    public override func sendRefusal(content: DraftContent) -> SendRefusal? {
+        var count = 0
+        for (field, list) in [
+            (RecipientField.to, content.to), (.cc, content.cc), (.bcc, content.bcc),
+        ] {
+            for text in list.split(whereSeparator: { $0 == "," || $0.isNewline }) {
+                let text = text.trimmingCharacters(in: .whitespaces)
+                if text.isEmpty { continue }
+                if !text.contains("@") { return .badRecipient(field: field, text: text) }
+                count += 1
+            }
+        }
+        if count > 1000 { return .tooManyRecipients(count: UInt32(count)) }
+        return count == 0 ? .nobodyNamed : nil
     }
 
     /// What was last written here is what opens, unless another Device has replaced it. Nothing in

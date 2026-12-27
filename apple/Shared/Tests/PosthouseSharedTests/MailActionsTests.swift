@@ -967,12 +967,118 @@ private func dropped(
     let three = (1...3).map { dropped($0, subject: "Mail \($0)") }
     let lines = DroppedActionsView.lines(for: three)
     #expect(lines.count == 3)
-    #expect(lines[0].contains("Mail 3"))
+    #expect(lines[0].text.contains("Mail 3"))
 
     let many = (1...20).map { dropped($0, subject: "Mail \($0)") }
     let fewer = DroppedActionsView.lines(for: many)
     #expect(fewer.count == 3)
-    #expect(fewer.last == "18 other changes couldn’t be made either.")
+    #expect(fewer.last?.text == "18 other changes couldn’t be made either.")
+}
+
+private func unsent(
+    _ why: UnsentReason, at position: Int64 = 1, subject: String? = "Lunch", hasDraft: Bool = true
+) -> DroppedAction {
+    let content = DraftContent(to: "ada@example.org", cc: "", bcc: "", subject: "", text: "Hi")
+    let draft = StrandedDraft(mailboxId: UUID(), draft: OpenDraft(id: UUID(), content: content))
+    return DroppedAction(
+        position: position, add: [], remove: [], addLabels: [], removeLabels: [], labelChange: nil,
+        messageCount: 1, subject: subject, savesDraft: false, reason: .tooOld,
+        unsent: Unsent(why: why, draft: hasDraft ? draft : nil))
+}
+
+/// Each says what happened and what to do about it, and no two say the same.
+@MainActor
+@Test func aMessageThatWasntSentSaysWhyAndWhatToDo() {
+    let reasons: [UnsentReason] = [
+        .alreadySent, .draftChanged, .draftInTrash, .sendingNotAllowed, .fromNotAllowed,
+        .domainNotReady, .noRecipients, .badRecipients, .tooManyRecipients, .tooLarge, .mailboxGone,
+        .tooOld, .other(title: "That address is blocked"),
+    ]
+    let said = reasons.map { unsent($0).explanation }
+    #expect(Set(said).count == reasons.count)
+    #expect(said.allSatisfy { $0.hasPrefix("“Lunch” wasn’t sent. ") })
+    #expect(
+        said[2]
+            == "“Lunch” wasn’t sent. The draft was moved to Trash on another device. Move it out "
+            + "of Trash to send it.")
+    #expect(said[12].contains("The server refused it: That address is blocked."))
+    #expect(unsent(.tooOld, subject: "").explanation.hasPrefix("“No Subject” wasn’t sent. "))
+    #expect(unsent(.tooOld, subject: nil).explanation.hasPrefix("A message wasn’t sent. "))
+}
+
+/// A message that somebody thinks has gone matters more than a star, however many of those came
+/// after it.
+@MainActor
+@Test func messagesNotSentComeFirstAndOpenTheirDrafts() {
+    let changes = (5...20).map { dropped($0) }
+    let lines = DroppedActionsView.lines(
+        for: [unsent(.tooLarge, hasDraft: false), unsent(.draftChanged, at: 2)] + changes)
+    #expect(lines.map(\.draft) == [2, nil, nil])
+    #expect(lines[1].text.contains("too large"))
+    #expect(lines[2].text == "16 other changes couldn’t be made either.")
+
+    let many = DroppedActionsView.lines(for: (1...5).map { unsent(.sendingNotAllowed, at: $0) })
+    #expect(many.map(\.draft) == [5, 4, nil])
+    #expect(many[2].text == "3 other messages weren’t sent either. Look in Drafts.")
+}
+
+/// A Thread of one draft that waits to be sent.
+@MainActor
+private struct Outgoing {
+    let mail: Mail
+    let message: Message
+    let trash = aLabel("Trash", .trash)
+    let work = aLabel("Work")
+    var tooLate: Int { counted.count }
+    private let counted = Counted()
+
+    private final class Counted { var count = 0 }
+
+    init() throws {
+        mail = try Mail()
+        let drafts = aLabel("Drafts", .drafts)
+        mail.engine.moreLabels = [drafts, trash, work, aLabel("Archive", .archive)]
+        var message = aMessage(labels: [drafts.id], flags: [.read])
+        message.isSending = true
+        self.message = message
+        mail.engine.threadMessages[message.threadId] = [message]
+        mail.session.actions.onTooLateToStop = { [counted] in counted.count += 1 }
+    }
+
+    func delete() async {
+        mail.session.actions.move(
+            .delete, mailboxID: mail.engine.mailbox.id, threadID: message.threadId, undo: mail.undo)
+        await mail.session.actions.finish()
+    }
+}
+
+@MainActor
+@Test func deletingAMessageThatWaitsToBeSentSaysThatItWont() async throws {
+    let outgoing = try Outgoing()
+    await outgoing.delete()
+    #expect(outgoing.mail.said.lines == ["Moved to Trash", "It won’t be sent, quietly"])
+    #expect(outgoing.tooLate == 0)
+}
+
+@MainActor
+@Test func aMessageThatMayHaveGoneIsSaidToBeTooLateToStop() async throws {
+    let outgoing = try Outgoing()
+    outgoing.mail.engine.tooLate = [outgoing.message.id]
+    await outgoing.delete()
+    #expect(outgoing.mail.said.lines.isEmpty)
+    #expect(outgoing.tooLate == 1)
+    #expect(!outgoing.mail.undo.canUndo)
+}
+
+@MainActor
+@Test func aMessageThatWaitsToBeSentTakesNoLabel() throws {
+    let outgoing = try Outgoing()
+    let (actions, mailbox) = (outgoing.mail.session.actions, outgoing.mail.engine.mailbox.id)
+    let thread = outgoing.message.threadId
+    #expect(actions.labelChoices(mailboxID: mailbox, threadID: thread, part: .rest) == nil)
+    let label = MailMove.label(outgoing.work.id, name: "Work", on: true)
+    #expect(!actions.canMove(label, mailboxID: mailbox, threadID: thread, part: .rest))
+    #expect(actions.canMove(.delete, mailboxID: mailbox, threadID: thread, part: .rest))
 }
 
 @MainActor

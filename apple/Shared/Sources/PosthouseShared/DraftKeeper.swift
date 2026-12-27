@@ -127,6 +127,22 @@ public final class DraftKeeper {
     /// it.
     private var isLetGo = false
 
+    /// It is on its way to being sent, so nothing else is asked of the engine meanwhile.
+    private var isSending = false
+    /// It has been sent, and is the outbox's now. Whatever the window still shows is kept no more,
+    /// or it would become a second draft.
+    private var isSent = false
+
+    /// What came of sending it.
+    public enum Sending: Equatable, Sendable {
+        /// It goes once the server can be reached, or its text comes back as a draft.
+        case sent
+        /// It can't be sent as it is, and nothing has changed.
+        case refused(SendRefusal)
+        /// It couldn't be kept, or the sign-in has ended. `status` says more.
+        case failed
+    }
+
     private enum State {
         case unknown
         /// The engine holds nothing of it.
@@ -182,6 +198,7 @@ public final class DraftKeeper {
     }
 
     private var lossNow: Loss {
+        if isSent { return .nothing }
         guard content().isSame(as: written) else { return .text }
         switch state {
         case .unknown: return written.isSame(as: Self.nothing) ? .nothing : .text
@@ -225,7 +242,7 @@ public final class DraftKeeper {
 
     /// The person has typed something.
     public func changed() {
-        guard !hasEnded else { return }
+        guard !hasEnded, !isSent else { return }
         isLetGo = false
         // Not put off by the next change, so that someone who never pauses loses little.
         if keeping == nil { keepLater() }
@@ -257,7 +274,44 @@ public final class DraftKeeper {
         repeat {
             endPauses()
             await enqueue { await $0.save() }.value
-        } while !content().isSame(as: written) && problem == nil && !hasEnded
+        } while !content().isSame(as: written) && problem == nil && !hasEnded && !isSent
+    }
+
+    /// Sends it, with what is on screen now. The window is to take no more text by then, nor to
+    /// have a word that an input method is part-way through.
+    public func send() async -> Sending {
+        endPauses()
+        isSending = true
+        var outcome = Sending.failed
+        await enqueue { outcome = await $0.sendNow() }.value
+        isSending = false
+        return outcome
+    }
+
+    /// What VoiceOver says once it has been sent, as its window closes.
+    public var sentText: String {
+        if case .offline = session?.status { return "It will be sent once you’re back online" }
+        return "Sending message"
+    }
+
+    private func sendNow() async -> Sending {
+        guard !hasEnded, !isSent, !isComposing(), let engine else { return .failed }
+        await keep()
+        guard content().isSame(as: written) else { return .failed }
+        do {
+            try await engine.sendDraft(mailboxId: mailboxID, id: id)
+            isSent = true
+            endPauses()
+            session?.reviewDroppedActions()
+            return .sent
+        } catch EngineError.SendRefused(let refusal) {
+            return .refused(refusal)
+        } catch EngineError.NotFound {
+            problem = .noMailbox
+        } catch {
+            fail(error)
+        }
+        return .failed
     }
 
     /// As `finish()`, for a window that is about to go. A draft begun in it, with nothing in it
@@ -276,7 +330,7 @@ public final class DraftKeeper {
 
     private func takeOut() async {
         readState()
-        guard content().isSame(as: Self.nothing), !hasEnded, let engine, let session,
+        guard content().isSame(as: Self.nothing), !hasEnded, !isSent, let engine, let session,
             case .kept = state
         else { return }
         // The engine sees that only what was saved here goes, and not what another Device has made
@@ -316,7 +370,7 @@ public final class DraftKeeper {
 
     private func keep() async {
         let content = content()
-        guard !content.isSame(as: written), !hasEnded, let engine else { return }
+        guard !content.isSame(as: written), !hasEnded, !isSent, let engine else { return }
         do {
             try await engine.writeDraft(mailboxId: mailboxID, id: id, content: content)
             written = content
@@ -331,7 +385,8 @@ public final class DraftKeeper {
 
     private func save() async {
         await keep()
-        guard content().isSame(as: written), !isComposing(), !hasEnded, let engine else { return }
+        guard content().isSame(as: written), !isComposing(), !hasEnded, !isSent, let engine
+        else { return }
         // Only what the engine has said is here alone, or hasn't said, needs a save.
         let needsSave =
             switch state {
@@ -376,14 +431,14 @@ public final class DraftKeeper {
             Task { @MainActor in
                 guard let self else { return }
                 self.refresh()
-                if self.hasEnded { self.endPauses() } else { self.observe() }
+                if self.hasEnded || self.isSent { self.endPauses() } else { self.observe() }
             }
         }
     }
 
     /// Asks the engine where the draft is. If it can't say, what it last said stands.
     private func readState() {
-        guard !hasEnded, let engine else { return }
+        guard !hasEnded, !isSent, let engine else { return }
         do {
             let kept = try engine.draftState(mailboxId: mailboxID, id: id)
             state = kept.map { .kept($0) } ?? .none
@@ -398,8 +453,9 @@ public final class DraftKeeper {
     }
 
     private func refresh() {
+        guard !isSent else { return }
         readState()
-        if case .none = state, !isLetGo, saving == nil, !content().isSame(as: written) {
+        if case .none = state, !isLetGo, !isSending, saving == nil, !content().isSame(as: written) {
             saveLater()
         }
         showStatus()

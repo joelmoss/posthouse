@@ -153,7 +153,8 @@ public enum MailMove: Sendable, Equatable {
             ]
         case .label(let label, _, let on):
             let which = { (message: Message) in
-                !message.isIn(trash) && !message.isIn(labels.junk) && message.isIn(label) != on
+                !message.isIn(trash) && !message.isIn(labels.junk) && !message.isSending
+                    && message.isIn(label) != on
             }
             changes = [on ? change(which, add: [label]) : change(which, remove: [label])]
         }
@@ -190,6 +191,9 @@ public final class MailActions {
     /// Called once a move or a deletion that was asked for has been made, or won't be. If it
     /// changed nothing, nothing else says so.
     public var onSettled: (() -> Void)?
+    /// Called when a message that waits to be sent couldn't be stopped, since the server may have
+    /// it already.
+    public var onTooLateToStop: (() -> Void)?
     /// Called when a Label couldn't have the name asked for after all, as when another Device's has
     /// just come with it.
     public var onLabelRefused: ((LabelRefusal) -> Void)?
@@ -367,8 +371,9 @@ public final class MailActions {
         return (only.id, only.isIn(junk))
     }
 
-    /// The person's own Labels, A–Z, and whether this part of the Thread has each, once what has been
-    /// asked for is done. Nil if it can't have any: mail in Trash or Junk, or none at all.
+    /// The person's own Labels, A–Z, and whether this part of the Thread has each, once what has
+    /// been asked for is done. Nil if it can't have any: mail in Trash or Junk, or that waits to be
+    /// sent, or none at all.
     public func labelChoices(
         mailboxID: Uuid, threadID: Uuid, part: ThreadPart
     ) -> [LabelChoice]? {
@@ -378,7 +383,7 @@ public final class MailActions {
         else { return nil }
         let labels = SystemLabels(held)
         let messages = afterPending(thread, in: mailboxID, labels: labels)
-            .filter { part.holds($0, labels) }
+            .filter { part.holds($0, labels) && !$0.isSending }
         guard !messages.isEmpty else { return nil }
         return held.filter { $0.role == nil }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -628,10 +633,25 @@ public final class MailActions {
             let change = Change(
                 mailboxID: mailboxID, what: .labels(labels, move, undone: false), at: at)
             let changed = try await actions.make(change, engine: engine, quietly: false)
+            if move == .delete {
+                actions.say(whatCameOf: messages.filter(\.isSending), changed: changed)
+            }
             if let undo, !changed.isEmpty {
                 let name = move.title(oneMessage: messageID != nil)
                 actions.offer(toUndo: changed, called: name, in: undo)
             }
+        }
+    }
+
+    /// Deleting a message that waits to be sent stops it, unless the server may have it already.
+    /// Then the engine leaves it, and somebody has to say so.
+    private func say(whatCameOf sending: [Message], changed: Change) {
+        guard !sending.isEmpty else { return }
+        let stopped = Set(changed.messageIDs)
+        if sending.allSatisfy({ stopped.contains($0.id) }) {
+            announce("It won’t be sent", true)
+        } else {
+            onTooLateToStop?()
         }
     }
 

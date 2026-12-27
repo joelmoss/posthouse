@@ -73,8 +73,11 @@ public final class ThreadList {
         return row
     }
 
-    /// The draft that the selected Thread is in Drafts for, or nil in any other View.
-    public var selectedDraftID: Uuid? { labelRole == .drafts ? selectedMessageID : nil }
+    /// The draft that the selected Thread is in Drafts for, or nil in any other View. Not one that
+    /// waits to be sent, which can only be read.
+    public var selectedDraftID: Uuid? {
+        labelRole == .drafts && selectedRow?.isSending != true ? selectedMessageID : nil
+    }
 
     /// Selects the Thread at `index`, or nothing.
     public func select(index: Int?) {

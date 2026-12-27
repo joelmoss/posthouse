@@ -143,9 +143,16 @@ public final class Reader {
     }
 
     /// Whether the Message is a draft, which its writer can go on with. One in Trash must come out
-    /// first.
+    /// first, and one that waits to be sent can only be read.
     public func isDraft(_ message: Message) -> Bool {
-        message.isIn(drafts) && !isInTrash(message)
+        message.isIn(drafts) && !isInTrash(message) && !message.isSending
+    }
+
+    /// What to say over a Message that waits to be sent, or nil for any other.
+    public func sendingText(of message: Message) -> String? {
+        guard message.isSending else { return nil }
+        guard case .offline = session.status else { return "Waiting to send" }
+        return "Waiting to send. It goes once you’re back online. To stop it, delete it."
     }
 
     /// Whether the Mailbox has a Junk to mark mail as.
@@ -371,6 +378,8 @@ public final class Reader {
     private func sessionChanged() {
         defer { observe() }
         threadChanged()
+        // What is said of these goes by the status.
+        for message in messages where message.isSending { onMessageChange?(message.id) }
         watchReading()
         // Back online: bodies that couldn't download try again.
         switch session.status {

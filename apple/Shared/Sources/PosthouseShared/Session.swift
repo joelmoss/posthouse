@@ -420,6 +420,11 @@ public final class Session {
         }
     }
 
+    /// Reads them again, as once a message that wasn't sent has been sent after all.
+    func reviewDroppedActions() {
+        if !droppedActions.isEmpty, let engine { readDroppedActions(from: engine) }
+    }
+
     private func readDroppedActions(from engine: Engine) {
         do {
             droppedActions = try engine.droppedActions().filter { $0.position > dismissedUpTo }

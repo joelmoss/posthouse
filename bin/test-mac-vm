@@ -101,6 +101,7 @@ tests=(
   ThreadRowViewTests/aRowLooksRightInEachState
   ReaderPictureTests/aThreadPartlyInTrashLooksRight
   ReaderPictureTests/aMessageInJunkLooksRight
+  ReaderPictureTests/aMessageThatWaitsToBeSentLooksRight
   DeleteForeverPictureTests/theDeleteForeverQuestionLooksRight
   LabelPictureTests/theSidebarLooksRightWithNestedLabels
   LabelPictureTests/thePickerLooksRight
@@ -108,6 +109,9 @@ tests=(
   ComposerPictureTests/aComposerLooksRight
   ComposerPictureTests/aLongDraftLooksRight
   ComposerPictureTests/aDraftInTrashLooksRight
+  ComposerPictureTests/aDraftThatCantBeSentLooksRight
+  ComposerPictureTests/aDraftsWindowLooksRight
+  ComposerPictureTests/aMessageThatWasntSentLooksRight
 )
 only=()
 if [ -n "$record" ]; then

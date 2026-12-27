@@ -183,6 +183,12 @@ enum MainMenu {
     /// `#`, `!`, `l`, `u` and `s` do the same in the Thread list and the reader.
     private static func messageMenu() -> NSMenu {
         let menu = NSMenu(title: "Message")
+        // As in Mail, and in a draft's window alone.
+        menu.addItem(
+            withTitle: "Send", action: #selector(ComposerWindowController.sendDraft(_:)),
+            keyEquivalent: "d"
+        ).keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(.separator())
         // As Mail's Archive, Mark as Unread and Flag.
         menu.addItem(
             withTitle: "Archive", action: #selector(MainWindowController.archiveThread(_:)),

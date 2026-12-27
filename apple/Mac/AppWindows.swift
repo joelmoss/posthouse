@@ -27,6 +27,10 @@ final class AppWindows {
     private let session: Session
     private let device: NewDevice
     private var shownState: Session.State?
+    /// The last message not sent that the main window has come back for.
+    private var toldUnsentUpTo: Int64 = 0
+    /// Draws the person to the app, if they are in another.
+    var attract: () -> Void = { NSApp.requestUserAttention(.informationalRequest) }
 
     /// `device` is what this Mac signs in as.
     init(session: Session, device: NewDevice) {
@@ -58,6 +62,7 @@ final class AppWindows {
             small?.window?.closeWithItsSheets()
             small = nil
             composers.openStranded()
+            watchUnsent()
         case .signedOut:
             // A new screen each time, so no address or password is left over, unless only the line
             // saying why has changed.
@@ -73,6 +78,23 @@ final class AppWindows {
             showSmall(
                 title: "\(Posthouse.name) Can’t Open Your Mail",
                 screen: MailWontOpenView(session: session, quit: { [weak self] in self?.quit() }))
+        }
+    }
+
+    /// Whoever sent a message has long closed its window as the server refuses it. The main window
+    /// says so, and comes back for that if it was closed too, behind a draft being written.
+    private func watchUnsent() {
+        let unsent = withObservationTracking {
+            session.droppedActions.filter { $0.unsent != nil }.map(\.position)
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.watchUnsent() }
+        }
+        guard let newest = unsent.max() else { return }
+        guard newest > toldUnsentUpTo else { return }
+        toldUnsentUpTo = newest
+        attract()
+        if let main, let window = main.window, !window.isVisible, !window.isMiniaturized {
+            showNew(main)
         }
     }
 

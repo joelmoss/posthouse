@@ -3,7 +3,9 @@ import PosthouseShared
 
 /// The window a draft is written in.
 @MainActor
-final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
+final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation,
+    NSToolbarDelegate, NSToolbarItemValidation
+{
     let keeper: DraftKeeper
     let composer: ComposerViewController
     /// Called once it has closed.
@@ -23,11 +25,23 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     private var hasClosed = false
     /// The one question up, whose answer is for everyone who asks meanwhile.
     private var question: Task<Bool, Never>?
+    /// Whether the person has said that it goes with no subject, so it isn't asked again.
+    private var goesWithoutSubject = false
+    /// Why what is typed can't be sent, if that can be told before it is kept.
+    private let refusal: (DraftContent) -> SendRefusal?
+    /// Says a line through VoiceOver.
+    var announce: (String) -> Void = { VoiceOver.say($0, quietly: false) }
+    /// The event under way, which a test gives.
+    var currentEvent: () -> NSEvent? = { NSApplication.shared.currentEvent }
     private static let size = NSSize(width: 640, height: 520)
 
     /// `address` is the one it is from, if its Mailbox is still here.
-    init(keeper: DraftKeeper, content: DraftContent, address: String?) {
+    init(
+        keeper: DraftKeeper, content: DraftContent, address: String?,
+        refusal: @escaping (DraftContent) -> SendRefusal? = { _ in nil }
+    ) {
         self.keeper = keeper
+        self.refusal = refusal
         composer = ComposerViewController(content: content, from: address)
         let window = MailWindow(contentViewController: composer)
         // An undo asked for meanwhile would change nothing, and be used up.
@@ -39,6 +53,11 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
+        let toolbar = NSToolbar(identifier: "Composer")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        window.toolbarStyle = .unified
+        window.toolbar = toolbar
         window.center()
         window.setFrameUsingName("Composer")
         window.initialFirstResponder = composer.firstResponder
@@ -77,6 +96,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         // AppKit takes the word as editing goes off. This tells the input method too.
         if !editable { composer.endComposing() }
         composer.isEditable = editable
+        window?.toolbar?.validateVisibleItems()
     }
 
     /// Lets nothing more be typed until as many `release()`s.
@@ -197,6 +217,109 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         onClose()
     }
 
+    // MARK: - Sending
+
+    private var canSend: Bool {
+        closing == nil && composer.isEditable && window?.attachedSheet == nil
+    }
+
+    /// Sends it from the menu or the toolbar. A key held down goes on asking, and the second click
+    /// of a double one asks again, so only the first is heard.
+    @objc func sendDraft(_ sender: Any?) {
+        if let event = currentEvent(), event.type == .keyDown, event.isARepeat { return }
+        send()
+    }
+
+    /// Sends it, and closes the window at once. If it can't go, the window stays and says why. From
+    /// here on nothing can be typed, so what goes is what the person saw. Returns whether it was
+    /// sent, or nil if it can't be asked for now.
+    @discardableResult
+    func send() -> Task<Bool, Never>? {
+        guard canSend else { return nil }
+        composer.forgetProblems()
+        guard !composer.isComposing else {
+            // As it shows, the word may be half of what the person means.
+            composer.explain("Finish the word you’re typing, then send.")
+            return nil
+        }
+        hold()
+        let sending = Task {
+            let problem = await sendNow()
+            if problem == nil {
+                announce(keeper.sentText)
+                await window?.closeFromRunLoop()
+                return true
+            }
+            closing = nil
+            release()
+            problem?()
+            return false
+        }
+        closing = sending
+        window?.toolbar?.validateVisibleItems()
+        return sending
+    }
+
+    /// Sends it, and returns nil, or what says why it wasn't once the window takes text again.
+    private func sendNow() async -> (() -> Void)? {
+        let content = composer.content
+        if let refusal = refusal(content) { return { [composer] in composer.show(refusal) } }
+        let subject = content.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        if subject.isEmpty, !goesWithoutSubject {
+            guard await agreesToNoSubject() else {
+                return { [composer] in
+                    composer.view.window?.makeFirstResponder(composer.subject.textView)
+                }
+            }
+            goesWithoutSubject = true
+        }
+        switch await keeper.send() {
+        case .sent: return nil
+        case .refused(let refusal): return { [composer] in composer.show(refusal) }
+        case .failed:
+            // Once the sign-in is over, the line below says what to do.
+            guard keeper.status != .ended else { return {} }
+            return { [composer] in
+                composer.explain("Posthouse couldn’t send this. It’s still here, so try again.")
+            }
+        }
+    }
+
+    private func agreesToNoSubject() async -> Bool {
+        guard let window, !hasClosed else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Send this message without a subject?"
+        alert.informativeText = "A subject helps people find your message and see what it’s about."
+        alert.addButton(withTitle: "Send Without Subject").tag = Self.agreed
+        alert.addButton(withTitle: "Cancel")
+        return await ask(alert, window).rawValue == Self.agreed
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, .send]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard itemIdentifier == .send else { return nil }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.label = "Send"
+        item.toolTip = "Send"
+        item.image = NSImage(systemSymbolName: "paperplane", accessibilityDescription: "Send")
+        item.isBordered = true
+        item.target = self
+        item.action = #selector(sendDraft(_:))
+        return item
+    }
+
+    func validateToolbarItem(_ item: NSToolbarItem) -> Bool { canSend }
+
     // MARK: - Commands
 
     @objc func newMessage(_ sender: Any?) { onNewMessage() }
@@ -216,6 +339,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(sendDraft(_:)): return canSend
         case #selector(saveDraft(_:)): return ![.new, .ended].contains(keeper.status)
         case #selector(trashThread(_:)):
             menuItem.title = "Delete Draft"
@@ -223,4 +347,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         default: return true
         }
     }
+}
+
+extension NSToolbarItem.Identifier {
+    static let send = Self("Send")
 }

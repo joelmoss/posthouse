@@ -17,6 +17,8 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
     }
 
     let textView = ComposerTextView()
+    /// Says below it why the draft can't be sent, until the person changes it.
+    let problem = ProblemLine()
     /// Called when the person has changed it.
     var onChange: () -> Void = {}
     private let kind: Kind
@@ -34,6 +36,7 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
         evenLines = EvenLines(line)
         super.init(frame: .zero)
         contentView = WholeLinesClipView(line: line)
+        problem.label.font = font
         textView.setUp(font: font, inset: .zero)
         textView.layoutManager?.delegate = evenLines
         // A curly quote round a name isn't one that a header reads.
@@ -97,8 +100,19 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
 
     func undoManager(for view: NSTextView) -> UndoManager? { textView.undo }
 
+    /// Selects this part of what is typed, or goes to the end if it isn't there as it is.
+    func select(_ text: String?) {
+        let typed = textView.string as NSString
+        let found = text.map { typed.range(of: $0) }
+        let end = NSRange(location: typed.length, length: 0)
+        let range = found.flatMap { $0.location == NSNotFound ? nil : $0 } ?? end
+        textView.setSelectedRange(range)
+        textView.scrollRangeToVisible(range)
+    }
+
     func textDidChange(_ notification: Notification) {
         fit()
+        problem.show(nil)
         onChange()
     }
 
@@ -137,6 +151,81 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
         default: return false
         }
         return true
+    }
+}
+
+/// A field with its problem below, in the same column. Not a stack view, whose width would come
+/// from what it holds, and a field has none of its own.
+@MainActor
+final class FieldWithProblem: NSView {
+    init(_ field: ComposerField) {
+        super.init(frame: .zero)
+        let problem = field.problem
+        for view in [field, problem] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+            view.leadingAnchor.constraint(equalTo: leadingAnchor).isActive = true
+            view.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
+        }
+        field.topAnchor.constraint(equalTo: topAnchor).isActive = true
+        problem.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 3).isActive = true
+        let (alone, both) = (
+            bottomAnchor.constraint(equalTo: field.bottomAnchor),
+            bottomAnchor.constraint(equalTo: problem.bottomAnchor)
+        )
+        func fit() {
+            // One goes before the other comes, or the two would be at odds.
+            (problem.isHidden ? both : alone).isActive = false
+            (problem.isHidden ? alone : both).isActive = true
+        }
+        problem.onToggle = fit
+        fit()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+}
+
+/// A warning with its symbol.
+@MainActor
+final class ProblemLine: NSStackView {
+    let label = NSTextField(wrappingLabelWithString: "")
+    /// Called as it comes and goes.
+    var onToggle: () -> Void = {}
+
+    init() {
+        super.init(frame: .zero)
+        let symbol = NSImageView()
+        symbol.image = NSImage(
+            systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
+        symbol.contentTintColor = .systemOrange
+        symbol.setAccessibilityElement(false)
+        symbol.setContentHuggingPriority(.required, for: .horizontal)
+        symbol.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.isSelectable = false
+        label.textColor = .labelColor
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // Or a short one, or none, would make its field as narrow.
+        label.setContentHuggingPriority(.init(1), for: .horizontal)
+        setHuggingPriority(.init(1), for: .horizontal)
+        for view in [symbol, label] as [NSView] { addArrangedSubview(view) }
+        spacing = 5
+        alignment = .firstBaseline
+        isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    func show(_ text: String?) {
+        guard text != nil || !isHidden else { return }
+        label.stringValue = text ?? ""
+        isHidden = text == nil
+        onToggle()
     }
 }
 

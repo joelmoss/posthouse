@@ -52,12 +52,20 @@ final class ThreadRowView: NSTableCellView {
         count.stringValue = text?.count ?? ""
         date.stringValue = text?.date ?? ""
         subject.stringValue = text?.subject ?? ""
-        snippet.stringValue = text?.snippet ?? ""
+        snippet.stringValue = text.map(Self.lastLine) ?? ""
         dot.isHidden = text?.unread != true
         star.isHidden = text?.starred != true
         setAccessibilityLabel(text.map(Self.spoken))
         needsLayout = true
     }
+
+    /// The snippet, after what matters more of a message that has yet to go.
+    private static func lastLine(_ text: ThreadRowText) -> String {
+        guard text.isSending else { return text.snippet }
+        return text.snippet.isEmpty ? waiting : "\(waiting) · \(text.snippet)"
+    }
+
+    private static let waiting = "Waiting to send"
 
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet { applyColours() }
@@ -132,6 +140,7 @@ final class ThreadRowView: NSTableCellView {
         [
             text.unread ? "Unread" : nil,
             text.starred ? "Starred" : nil,
+            text.isSending ? waiting : nil,
             text.people,
             text.count.map { "\($0) messages" },
             text.subject,

@@ -1,14 +1,17 @@
 import SwiftUI
 
 /// Says which changes were given up, and why, until the person has read it. Empty when there are
-/// none.
+/// none. A message that wasn't sent comes before any other, with a button that opens its draft.
 public struct DroppedActionsView: View {
     private let session: Session
+    /// Opens the draft that has the text of a message that wasn't sent, given which change it was.
+    private let openDraft: (Int64) -> Void
     /// No more lines than this, so it never takes over the window.
     private static let mostLines = 3
 
-    public init(session: Session) {
+    public init(session: Session, openDraft: @escaping (Int64) -> Void = { _ in }) {
         self.session = session
+        self.openDraft = openDraft
     }
 
     public var body: some View {
@@ -18,11 +21,17 @@ public struct DroppedActionsView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(lines, id: \.self) { line in
-                        Text(line).fixedSize(horizontal: false, vertical: true)
+                    ForEach(lines) { line in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(line.text).fixedSize(horizontal: false, vertical: true)
+                            if let draft = line.draft {
+                                Button("Open Draft") { openDraft(draft) }
+                                    .controlSize(.small)
+                                    .accessibilityHint("Opens what you wrote, to send it again")
+                            }
+                        }
                     }
                 }
-                .accessibilityElement(children: .combine)
                 Spacer(minLength: 0)
                 Button("OK") { session.dismissDroppedActions() }
                     .controlSize(.small)
@@ -34,19 +43,39 @@ public struct DroppedActionsView: View {
             .background(.quaternary, in: .rect(cornerRadius: 8))
             .padding(10)
             .onChange(of: session.droppedActions, initial: true) {
-                AccessibilityNotification.Announcement(lines.joined(separator: " ")).post()
+                let said = lines.map(\.text).joined(separator: " ")
+                AccessibilityNotification.Announcement(said).post()
             }
         }
     }
 
-    private var lines: [String] { Self.lines(for: session.droppedActions) }
+    struct Line: Equatable, Identifiable {
+        var text: String
+        /// Which change it is, if that is a message whose draft can be opened.
+        var draft: Int64?
+        var id: String { "\(draft ?? 0) \(text)" }
+    }
 
-    /// One line for each, the newest first. Past a few, the last says how many more there were.
-    static func lines(for dropped: [DroppedAction]) -> [String] {
+    private var lines: [Line] { Self.lines(for: session.droppedActions) }
+
+    /// One line for each, the messages that weren't sent first, and then the newest first. Past a
+    /// few, the last says how many more there were.
+    static func lines(for dropped: [DroppedAction]) -> [Line] {
+        let newest = Array(dropped.reversed())
+        let inOrder = newest.filter { $0.unsent != nil } + newest.filter { $0.unsent == nil }
         let shown = dropped.count > mostLines ? mostLines - 1 : dropped.count
-        var lines = dropped.reversed().prefix(shown).map(\.explanation)
-        let more = dropped.count - shown
-        if more > 0 { lines.append("\(more) other changes couldn’t be made either.") }
+        var lines = inOrder.prefix(shown).map { action in
+            let hasDraft = action.unsent?.draft != nil
+            return Line(text: action.explanation, draft: hasDraft ? action.position : nil)
+        }
+        let rest = inOrder.dropFirst(shown)
+        let unsent = rest.count { $0.unsent != nil }
+        if unsent > 0 {
+            let others = unsent == 1 ? "1 other message wasn’t" : "\(unsent) other messages weren’t"
+            lines.append(Line(text: "\(others) sent either. Look in Drafts."))
+        } else if !rest.isEmpty {
+            lines.append(Line(text: "\(rest.count) other changes couldn’t be made either."))
+        }
         return lines
     }
 }
@@ -55,6 +84,7 @@ extension DroppedAction {
     /// What couldn't be done, and why, such as "Posthouse couldn’t star “Lunch”. Too many messages
     /// to change at once."
     var explanation: String {
+        if let unsent { return "\(quoted ?? "A message") wasn’t sent. \(unsent.why.explanation)" }
         let why =
             switch reason {
             case .rejected(let title): "The server refused it: \(title)."
@@ -69,6 +99,11 @@ extension DroppedAction {
         return "Posthouse couldn’t \(what). \(why)\(kept)"
     }
 
+    /// Its subject, if anybody knows that.
+    private var quoted: String? {
+        subject.map { $0.isEmpty ? "“No Subject”" : "“\($0)”" }
+    }
+
     private var what: String {
         switch labelChange {
         case .make(let name): return "make the label “\(name)”"
@@ -79,11 +114,7 @@ extension DroppedAction {
         case nil: break
         }
         let mail =
-            switch (messageCount, subject) {
-            case (2..., _): "\(messageCount) messages"
-            case (_, let subject?): subject.isEmpty ? "“No Subject”" : "“\(subject)”"
-            default: "a message"
-            }
+            if messageCount > 1 { "\(messageCount) messages" } else { quoted ?? "a message" }
         if savesDraft { return "save the draft \(mail)" }
         if deletesForever { return "delete \(mail) forever" }
         let (added, removed) = (addLabels.map(\.role), removeLabels.map(\.role))
@@ -106,5 +137,50 @@ extension DroppedAction {
         if add.contains(.starred) { return "star \(mail)" }
         if remove.contains(.starred) { return "remove the star from \(mail)" }
         return "mark \(mail) as \(add.contains(.read) ? "read" : "unread")"
+    }
+}
+
+extension UnsentReason {
+    /// Why it wasn't sent, and what to do about that.
+    var explanation: String {
+        switch self {
+        case .alreadySent:
+            "The draft had been sent from another device. What you wrote here is still in Drafts, "
+                + "in case it says something else."
+        case .draftChanged:
+            "The draft was changed or deleted on another device. Your version is in Drafts. Read "
+                + "it through, then send it."
+        case .draftInTrash:
+            "The draft was moved to Trash on another device. Move it out of Trash to send it."
+        case .sendingNotAllowed:
+            "Your workspace can’t send mail at the moment. The message is in Drafts. Get in touch "
+                + "with Posthouse, then send it again."
+        case .fromNotAllowed:
+            "The address it’s from doesn’t belong to this mailbox any more. The message is in "
+                + "Drafts. Copy it into a new message to send it."
+        case .domainNotReady:
+            "The domain it’s from isn’t set up to send mail. The message is in Drafts. Check the "
+                + "domain’s records on posthouse.email, then send it again."
+        case .noRecipients:
+            "It isn’t to anyone. The message is in Drafts. Add someone, then send it again."
+        case .badRecipients:
+            "It’s to an address that mail can’t be sent to. The message is in Drafts. Check who "
+                + "it’s to, then send it again."
+        case .tooManyRecipients:
+            "It’s to more than 1,000 people. The message is in Drafts. Take some of them out, then "
+                + "send it again."
+        case .tooLarge:
+            "It’s too large. What you wrote is still on this Mac. Make it shorter, then send it "
+                + "again."
+        case .mailboxGone:
+            "You can’t open its mailbox any more. What you wrote is still on this Mac, for you to "
+                + "copy."
+        case .tooOld:
+            "It waited over 90 days to reach the server. Look in Sent first, in case it went. If "
+                + "it didn’t, send it again from Drafts."
+        case .other(let title):
+            "The server refused it: \(title). The message is still a draft, so you can change it "
+                + "and send it again."
+        }
     }
 }

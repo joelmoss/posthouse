@@ -131,3 +131,39 @@ func aMessageInJunkLooksRight(appearance: NSAppearance.Name) async throws {
     #expect(marks == [[false, true], [false, true]])
     expectLooksRight(both, in: appearance, testName: "aMessageInJunkLooksRight")
 }
+
+/// The reader at its narrowest, on a message that waits to be sent with this Mac offline: as it is
+/// read above, and closed beside one that came later below.
+@MainActor
+@Test(
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
+func aMessageThatWaitsToBeSentLooksRight(appearance: NSAppearance.Name) async throws {
+    _ = NSApplication.shared
+    let (session, engine, events) = try aSignedInSession()
+    let drafts = MailLabel(id: UUID(), version: 1, name: "Drafts", role: .drafts)
+    let trash = MailLabel(id: UUID(), version: 1, name: "Trash", role: .trash)
+    engine.moreLabels = [drafts, trash]
+    events.yield(.status(.offline(retryAt: pictureTime)))
+    try await until { session.status != .idle }
+    let thread = UUID()
+    func message(_ hoursAgo: Double, _ from: String, _ labels: [Uuid]) -> Message {
+        aMessage(
+            threadID: thread, receivedAt: pictureTime - hoursAgo * 3600,
+            from: Person(name: from, address: "\(from.lowercased())@example.org"),
+            subject: "Lunch on Thursday?", labels: labels, flags: [.read])
+    }
+    var sending = message(5, "Joel", [drafts.id])
+    sending.isSending = true
+    engine.threadMessages[thread] = [sending, message(1, "Grace", [])]
+
+    let both = try await readers(
+        two: session, on: thread, in: engine.mailbox.id, height: 290, appearance: appearance
+    ) { reader, lower in
+        if !lower { reader.toggle(reader.messages[0].id) }
+    }
+
+    expectLooksRight(both, in: appearance, testName: "aMessageThatWaitsToBeSentLooksRight")
+}

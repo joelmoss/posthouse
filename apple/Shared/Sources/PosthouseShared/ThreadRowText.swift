@@ -15,6 +15,8 @@ public struct ThreadRowText: Equatable, Sendable {
     public var date: String
     public var unread: Bool
     public var starred: Bool
+    /// Whether any of its Messages waits to be sent.
+    public var isSending: Bool
 
     public init(
         _ row: Row,
@@ -38,6 +40,7 @@ public struct ThreadRowText: Equatable, Sendable {
         date = Self.date(row.sortedAt, now: now, calendar: calendar, locale: locale)
         unread = row.unread
         starred = row.starred
+        isSending = row.isSending
     }
 
     /// The time for today, the weekday for the past week, and the date

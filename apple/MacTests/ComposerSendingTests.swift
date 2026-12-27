@@ -1,0 +1,357 @@
+import AppKit
+import PosthouseShared
+import PosthouseTestSupport
+import Testing
+
+// Sending from a draft's window, which is never shown.
+
+/// A new message's window, and what came of sending it.
+@MainActor
+private final class Outbox {
+    let session: Session
+    let engine: FakeEngine
+    let events: AsyncStream<EngineEvent>.Continuation
+    let composers: Composers
+    var shown: [ComposerWindowController] = []
+    var asked: [NSAlert] = []
+    var answer = NSApplication.ModalResponse.cancel
+    var said: [String] = []
+    let controller: ComposerWindowController
+
+    var composer: ComposerViewController { controller.composer }
+    var isOpen: Bool { !composers.windows.isEmpty }
+
+    init(
+        to: String = "ada@example.org", subject: String = "Lunch", text: String = "At one?"
+    ) throws {
+        _ = NSApplication.shared
+        (session, engine, events) = try aSignedInSession()
+        engine.moreLabels = [aLabel("Drafts", .drafts), aLabel("Trash", .trash)]
+        composers = Composers(session: session)
+        let never: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(600)) }
+        composers.pauses = .init(keep: never, save: never)
+        var shown: [ComposerWindowController] = []
+        composers.show = { shown.append($0) }
+        composers.newMessage(in: nil)
+        controller = try #require(shown.first)
+        composers.show = { [weak self] in self?.shown.append($0) }
+        controller.ask = { [weak self] alert, _ in
+            self?.asked.append(alert)
+            return self?.answer ?? .cancel
+        }
+        controller.announce = { [weak self] in self?.said.append($0) }
+        controller.composer.announce = { [weak self] in self?.said.append($0) }
+        controller.currentEvent = { nil }
+        typeIn(to, into: controller.composer.to.textView)
+        typeIn(subject, into: controller.composer.subject.textView)
+        typeIn(text, into: controller.composer.textView)
+    }
+
+    /// Presses Send, and returns whether it was sent.
+    func send() async -> Bool { await controller.send()?.value ?? false }
+
+    func item() throws -> NSToolbarItem {
+        try #require(controller.window?.toolbar?.items.first { $0.itemIdentifier == .send })
+    }
+}
+
+@MainActor
+@Test func sendingClosesTheWindowAndSaysSo() async throws {
+    let outbox = try Outbox()
+    #expect(await outbox.send())
+
+    #expect(outbox.engine.sent.map(\.subject) == ["Lunch"])
+    #expect(outbox.engine.sent.map(\.text) == ["At one?"])
+    #expect(!outbox.isOpen)
+    #expect(outbox.asked.isEmpty)
+    #expect(outbox.said == ["Sending message"])
+}
+
+@MainActor
+@Test func sendingWorksOfflineAndSaysWhenItGoes() async throws {
+    let outbox = try Outbox()
+    outbox.events.yield(.status(.offline(retryAt: .now + 60)))
+    try await until { outbox.session.status != .idle }
+    #expect(await outbox.send())
+    #expect(!outbox.isOpen)
+    #expect(outbox.said == ["It will be sent once you’re back online"])
+}
+
+@MainActor
+@Test func theToolbarAndTheMenuSend() throws {
+    let outbox = try Outbox()
+    let item = try outbox.item()
+    #expect(item.label == "Send")
+    #expect(item.action == #selector(ComposerWindowController.sendDraft(_:)))
+    #expect(outbox.controller.validateToolbarItem(item))
+
+    // As the Message menu's.
+    let send = NSMenuItem(title: "Send", action: item.action, keyEquivalent: "d")
+    #expect(outbox.controller.validateMenuItem(send))
+}
+
+/// The key goes on asking while it is held, and a second click comes before the first is done.
+@MainActor
+@Test func aHeldKeyOrADoubleClickSendsOnce() async throws {
+    let outbox = try Outbox()
+    let slow = ManualPause()
+    outbox.engine.onSend = { try? await slow.wait() }
+    func press(repeats: Bool) throws {
+        let event = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0,
+                windowNumber: 0, context: nil, characters: "d", charactersIgnoringModifiers: "d",
+                isARepeat: repeats, keyCode: 2))
+        outbox.controller.currentEvent = { event }
+        outbox.controller.sendDraft(nil)
+    }
+    // Held since before the window opened.
+    try press(repeats: true)
+    for _ in 0..<20 { await Task.yield() }
+    #expect(slow.count == 0)
+
+    try press(repeats: false)
+    try press(repeats: false)
+    try press(repeats: true)
+    outbox.controller.currentEvent = { nil }
+    outbox.controller.sendDraft(nil)
+    #expect(!outbox.controller.validateToolbarItem(try outbox.item()))
+    // Nothing typed now could be in what goes.
+    #expect(!outbox.composer.isEditable)
+    try await until { slow.count == 1 }
+    slow.end()
+    try await until { !outbox.isOpen }
+
+    #expect(outbox.engine.sent.count == 1)
+}
+
+/// Closing it as it goes is no second thing to do, nor a reason to ask.
+@MainActor
+@Test func closingOrQuittingWhileItIsSentWaitsForThat() async throws {
+    let outbox = try Outbox()
+    let slow = ManualPause()
+    outbox.engine.onSend = { try? await slow.wait() }
+    let sending = try #require(outbox.controller.send())
+    try await until { slow.count == 1 }
+    let closing = Task { await outbox.controller.finishAndClose() }
+    let quitting = Task { await outbox.controller.agreesToLoss() }
+    slow.end()
+
+    #expect(await sending.value)
+    #expect(await closing.value)
+    #expect(await quitting.value)
+    #expect(outbox.engine.sent.count == 1)
+    #expect(outbox.engine.draftCalls.filter { $0 == "save" }.isEmpty)
+    #expect(outbox.asked.isEmpty)
+}
+
+@MainActor
+@Test func halfAWordIsNeverSent() async throws {
+    let outbox = try Outbox(text: "前")
+    composeWord("にほ", in: outbox.composer.textView)
+
+    #expect(outbox.controller.send() == nil)
+
+    #expect(outbox.composer.textView.hasMarkedText(), "it can still be chosen")
+    #expect(outbox.composer.statusLine.stringValue == "Finish the word you’re typing, then send.")
+    #expect(outbox.said == ["Finish the word you’re typing, then send."])
+    typeIn("日本", into: outbox.composer.textView)
+    #expect(!outbox.composer.statusLine.stringValue.contains("Finish"))
+    #expect(await outbox.send())
+    #expect(outbox.engine.sent.map(\.text) == ["前日本"])
+}
+
+@MainActor
+@Test func whoeverItCantGoToIsSaidAtThatField() async throws {
+    let outbox = try Outbox(to: "")
+    let composer = outbox.composer
+    let window = try #require(outbox.controller.window)
+    window.makeFirstResponder(composer.textView)
+
+    #expect(await !outbox.send())
+    #expect(outbox.isOpen)
+    #expect(!composer.to.problem.isHidden)
+    #expect(composer.to.problem.label.stringValue == "Add someone to send this to.")
+    #expect(window.firstResponder === composer.to.textView)
+    #expect(composer.isEditable)
+    #expect(outbox.said == ["Add someone to send this to."])
+
+    // Typing there takes the line away. A name begun in another field counts.
+    typeIn("ada@example.org", into: composer.to.textView)
+    #expect(composer.to.problem.isHidden)
+    typeIn("bob@example.org, gra", into: composer.cc.textView)
+    #expect(await !outbox.send())
+    #expect(composer.to.problem.isHidden)
+    #expect(composer.cc.problem.label.stringValue == "“gra” isn’t a whole email address.")
+    #expect(window.firstResponder === composer.cc.textView)
+    let typed = composer.cc.textView.string as NSString
+    #expect(typed.substring(with: composer.cc.textView.selectedRange()) == "gra")
+    #expect(outbox.engine.sent.isEmpty)
+
+    typeIn("grace@example.org", into: composer.cc.textView)
+    #expect(await outbox.send())
+    #expect(outbox.engine.sent.map(\.cc) == ["bob@example.org, grace@example.org"])
+}
+
+@MainActor
+@Test func whatTheEngineRefusesIsSaidInTheWindow() async throws {
+    let outbox = try Outbox()
+    outbox.engine.sendError = .SendRefused(refusal: .tooManyRecipients(count: 1204))
+    #expect(await !outbox.send())
+    #expect(
+        outbox.composer.to.problem.label.stringValue
+            == "This is to \(1204.formatted()) people. The most is 1,000.")
+
+    outbox.engine.sendError = .SendRefused(refusal: .tooLarge)
+    #expect(await !outbox.send())
+    #expect(outbox.composer.to.problem.isHidden)
+    #expect(outbox.composer.statusLine.stringValue == "Too large to send. Make it shorter.")
+    #expect(outbox.controller.window?.firstResponder === outbox.composer.textView)
+
+    outbox.engine.sendError = .Bug(reason: "the disk is full")
+    #expect(await !outbox.send())
+    #expect(outbox.composer.statusLine.stringValue.hasPrefix("Posthouse couldn’t send this."))
+    #expect(outbox.composer.isEditable)
+    #expect(outbox.isOpen)
+
+    outbox.engine.sendError = nil
+    #expect(await outbox.send())
+}
+
+@MainActor
+@Test func aMessageWithNoSubjectIsAskedAboutOnce() async throws {
+    let outbox = try Outbox(subject: "  ")
+    #expect(await !outbox.send())
+    #expect(outbox.asked.map(\.messageText) == ["Send this message without a subject?"])
+    #expect(outbox.controller.window?.firstResponder === outbox.composer.subject.textView)
+    #expect(outbox.engine.sent.isEmpty)
+
+    outbox.answer = .init(rawValue: ComposerWindowController.agreed)
+    outbox.engine.sendError = .SendRefused(refusal: .tooLarge)
+    #expect(await !outbox.send())
+    outbox.engine.sendError = nil
+    #expect(await outbox.send())
+    #expect(outbox.asked.count == 2, "not again, once it has been agreed to")
+}
+
+@MainActor
+@Test func aDraftInTrashCantBeSent() async throws {
+    let outbox = try Outbox()
+    await outbox.controller.keeper.finish()
+    outbox.engine.draftStates[outbox.controller.keeper.id]?.inTrash = true
+    outbox.events.yield(.viewsChanged([outbox.engine.inbox]))
+    try await until { outbox.controller.keeper.isInTrash }
+    #expect(!outbox.controller.validateToolbarItem(try outbox.item()))
+    #expect(outbox.controller.send() == nil)
+}
+
+// MARK: - A message that wasn't sent
+
+/// Its window is long closed. The line over the list opens it again, with what it says by then.
+@MainActor
+@Test func aMessageThatWasntSentOpensFromTheLineThatSaysSo() async throws {
+    let outbox = try Outbox()
+    let main = MainWindowController(session: outbox.session, composers: outbox.composers)
+    defer { main.close() }
+    let id = outbox.controller.keeper.id
+    #expect(await outbox.send())
+    var content = DraftContent(
+        to: "ada@example.org", cc: "", bcc: "", subject: "Lunch", text: "One")
+    func dropped() -> DroppedAction {
+        let draft = OpenDraft(id: id, content: content)
+        return DroppedAction(
+            position: 7, add: [], remove: [], addLabels: [], removeLabels: [], labelChange: nil,
+            messageCount: 1, subject: "Lunch", savesDraft: false, reason: .tooOld,
+            unsent: Unsent(
+                why: .draftChanged,
+                draft: StrandedDraft(mailboxId: outbox.engine.mailbox.id, draft: draft)))
+    }
+    outbox.engine.dropped = [dropped()]
+    outbox.events.yield(.actionsDropped)
+    try await until { outbox.session.droppedActions.count == 1 }
+    // Written in since.
+    content.text = "Two"
+    outbox.engine.dropped = [dropped()]
+
+    main.listController.onOpenUnsent(7)
+
+    let window = try #require(outbox.shown.last)
+    #expect(window.composer.textView.string == "Two")
+    #expect(window.keeper.id == id)
+    // Once more brings the same window forward.
+    main.listController.onOpenUnsent(7)
+    #expect(outbox.composers.windows.count == 1)
+    // Sent again, there is nothing left to tell of.
+    window.announce = { _ in }
+    try await outbox.engine.writeDraft(
+        mailboxId: outbox.engine.mailbox.id, id: id, content: content)
+    #expect(await window.send()?.value == true)
+    #expect(outbox.session.droppedActions.isEmpty)
+}
+
+/// The main window was closed while another draft was written, so nothing else would say so.
+@MainActor
+@Test func aMessageThatWasntSentBringsBackTheMainWindow() async throws {
+    let outbox = try Outbox()
+    let device = NewDevice(name: "Mac", platform: .mac)
+    let windows = AppWindows(session: outbox.session, device: device)
+    var shown = 0
+    var attracted = 0
+    windows.show = { if $0 is MainWindowController { shown += 1 } }
+    windows.attract = { attracted += 1 }
+    windows.showForState()
+    #expect(shown == 1)
+    let unsent = DroppedAction(
+        position: 3, add: [], remove: [], addLabels: [], removeLabels: [], labelChange: nil,
+        messageCount: 1, subject: "Lunch", savesDraft: false, reason: .tooOld,
+        unsent: Unsent(why: .tooOld, draft: nil))
+    outbox.engine.dropped = [unsent]
+    outbox.events.yield(.actionsDropped)
+    try await until { attracted == 1 }
+    #expect(shown == 2)
+    // Once for each.
+    outbox.events.yield(.actionsDropped)
+    outbox.events.yield(.viewsChanged([outbox.engine.inbox]))
+    for _ in 0..<50 { await Task.yield() }
+    #expect((shown, attracted) == (2, 1))
+    outbox.controller.close()
+    windows.main?.close()
+}
+
+/// A message that waits is read in the reader, and Return or a double-click doesn't write in it.
+@MainActor
+@Test func aMessageThatWaitsToBeSentIsReadNotWritten() async throws {
+    let outbox = try Outbox()
+    let drafts = outbox.engine.moreLabels[0]
+    var message = aMessage(labels: [drafts.id], flags: [.read])
+    message.isSending = true
+    outbox.engine.threadMessages[message.threadId] = [message]
+    let view = MailView(mailboxId: outbox.engine.mailbox.id, labelId: drafts.id)
+    outbox.engine.viewRows[view] = [
+        Row(
+            threadId: message.threadId, sortedAt: .now, receivedAt: .now, subject: "Lunch",
+            snippet: "At one?", people: [], messageCount: 1, unread: false, starred: false,
+            isSending: true)
+    ]
+    let main = MainWindowController(session: outbox.session, composers: outbox.composers)
+    defer { main.close() }
+    main.listController.list.show(view)
+    main.listController.list.select(index: 0)
+    #expect(!main.listController.editSelectedDraft())
+
+    main.readerController.reader.open(
+        mailboxID: outbox.engine.mailbox.id, threadID: message.threadId, view: view, role: .drafts)
+    let shown = try #require(main.readerController.messageViews.first)
+    #expect(shown.editButton.isHidden)
+    #expect(shown.junkButton.isHidden)
+    #expect(!shown.moveButton.isHidden)
+    #expect(!shown.sendingBar.isHidden)
+    #expect(shown.sendingBar.label.stringValue == "Waiting to send")
+    #expect(shown.header.accessibilityLabel()?.contains("Waiting to send") == true)
+
+    var failures: [String] = []
+    main.present = { alert, _, _ in failures.append(alert.messageText) }
+    outbox.engine.tooLate = [message.id]
+    main.trashThread(nil)
+    try await until { failures == ["That message may be on its way"] }
+}

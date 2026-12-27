@@ -541,3 +541,65 @@ private final class Writing {
         #expect(!keeper.canBeDeleted && !keeper.canGoToTrash, "\(error)")
     }
 }
+
+// MARK: - Sending
+
+@MainActor
+@Test func sendingKeepsWhatWasTypedAndThenKeepsNothingMore() async throws {
+    let writing = try Writing()
+    // The server has it before the app has heard that it was sent.
+    writing.engine.sendsSettleAtOnce = true
+    writing.type("Hello")
+
+    #expect(await writing.keeper.send() == .sent)
+
+    #expect(writing.engine.sent.map(\.text) == ["Hello"])
+    #expect(writing.keeper.loss == .nothing)
+    let calls = writing.engine.draftCalls
+    // Whatever comes after, as the window goes: nothing makes a second draft of it.
+    writing.events.yield(.viewsChanged([writing.engine.inbox]))
+    writing.type("Hello again")
+    await writing.keeper.finish()
+    await writing.keeper.finishToLeave()
+    writing.keep.end()
+    writing.save.end()
+    for _ in 0..<50 { await Task.yield() }
+    #expect(writing.engine.draftCalls == calls)
+    #expect(writing.keeper.loss == .nothing)
+    #expect(await writing.keeper.send() == .failed, "nor is it sent twice")
+    #expect(writing.engine.sent.count == 1)
+}
+
+@MainActor
+@Test func aRefusedSendGoesOnAsADraft() async throws {
+    let writing = try Writing()
+    writing.type("Hello")
+    writing.engine.sendError = .SendRefused(refusal: .tooLarge)
+    #expect(await writing.keeper.send() == .refused(.tooLarge))
+
+    writing.type("Hello again")
+    await writing.keeper.finish()
+    #expect(writing.engine.drafts[writing.keeper.id]?.text == "Hello again")
+    writing.engine.sendError = nil
+    #expect(await writing.keeper.send() == .sent)
+    #expect(writing.engine.sent.map(\.text) == ["Hello again"])
+}
+
+/// What can't be kept isn't sent: what goes would be older than what the person sees.
+@MainActor
+@Test func whatCantBeKeptIsntSent() async throws {
+    let writing = try Writing()
+    writing.type("Hello")
+    writing.engine.writeError = .Bug(reason: "the disk is full")
+    #expect(await writing.keeper.send() == .failed)
+    #expect(writing.engine.sent.isEmpty)
+    #expect(writing.keeper.loss == .text)
+
+    writing.engine.writeError = nil
+    writing.keeper.isComposing = { true }
+    #expect(await writing.keeper.send() == .failed, "part of a word")
+    writing.keeper.isComposing = { false }
+    writing.engine.isStoreClosed = true
+    #expect(await writing.keeper.send() == .failed, "signed out")
+    #expect(writing.engine.sent.isEmpty)
+}

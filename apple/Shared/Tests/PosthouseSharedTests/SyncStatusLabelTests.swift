@@ -19,7 +19,7 @@ import PosthouseShared
     #expect(label(.idle) == "Up to date")
     #expect(label(.syncing) == "Syncing…")
     #expect(label(.offline(retryAt: retryAt)) == "Offline, retrying at 14:02")
-    #expect(label(.draftsWaiting(retryAt: retryAt)) == "Draft not saved, retrying at 14:02")
+    #expect(label(.draftsWaiting(retryAt: retryAt)) == "Draft waiting, retrying at 14:02")
     #expect(label(.upgradeRequired) == "Update Posthouse to keep syncing")
     #expect(label(.failing(reason: "a 400 from /v1/me")) == "Can’t sync right now")
 }

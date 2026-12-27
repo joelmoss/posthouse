@@ -141,6 +141,19 @@ final class Composers {
         }
     }
 
+    /// Opens the draft that has the text of a message that wasn't sent, given which change it was.
+    /// The engine is asked for it, since it may have been written in after the person was told.
+    func open(unsent position: Int64) {
+        let dropped = try? session.engine?.droppedActions().first { $0.position == position }
+        guard session.takesChanges, let found = dropped?.unsent?.draft else {
+            NSSound.beep()
+            return
+        }
+        let mailboxes = (try? session.engine?.mailboxes()) ?? []
+        let address = mailboxes.first { $0.id == found.mailboxId }?.primaryAddress
+        open(found.draft.id, content: found.draft.content, in: found.mailboxId, address: address)
+    }
+
     private func open(
         _ id: Uuid, content: DraftContent, in mailboxID: Uuid, address: String?
     ) {
@@ -152,7 +165,8 @@ final class Composers {
         let keeper = DraftKeeper(
             session: session, mailboxID: mailboxID, id: id, opened: content, pauses: pauses)
         let controller = ComposerWindowController(
-            keeper: keeper, content: content, address: address)
+            keeper: keeper, content: content, address: address,
+            refusal: { [weak session] in session?.engine?.sendRefusal(content: $0) })
         if let ask { controller.ask = ask }
         controller.onNewMessage = { [weak self] in self?.newMessage(in: mailboxID) }
         controller.onDelete = { [weak self, weak controller] in
@@ -186,6 +200,11 @@ final class Composers {
                 "This draft can’t be edited here",
                 "It has formatting, attachments or a quoted message, which this version of "
                     + "Posthouse can’t keep. Nothing in it has changed.")
+        case EngineError.DraftSending:
+            return (
+                "This message is waiting to be sent",
+                "You can read it in Drafts, but not change it. To stop it from being sent, delete "
+                    + "it.")
         case EngineError.Offline:
             return (
                 "This draft isn’t on this Mac yet",

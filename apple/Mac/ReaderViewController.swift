@@ -422,6 +422,8 @@ final class MessageView: NSView, NSMenuDelegate {
     /// The body, made when the Message opens and dropped when it closes.
     private(set) var webView: MessageWebView?
     let remoteBar = RemoteImagesBar()
+    /// Says that the Message waits to be sent, open or closed.
+    let sendingBar = SendingBar()
     /// Moves the Message to Trash, or out of it, while it is open.
     let moveButton = MoveButton()
     /// Marks the Message as Junk, or as not Junk, while it is open and out of Trash.
@@ -467,7 +469,7 @@ final class MessageView: NSView, NSMenuDelegate {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
-        for view in [header, remoteBar, bodyState] as [NSView] {
+        for view in [header, sendingBar, remoteBar, bodyState] as [NSView] {
             add(view)
         }
         for (place, button) in [moveButton, junkButton].enumerated() {
@@ -572,7 +574,8 @@ final class MessageView: NSView, NSMenuDelegate {
         moveButton.offer(.trash(of: inTrash))
         let isDraft = reader.isDraft(message)
         editButton.isHidden = !open || !isDraft
-        junkButton.isHidden = !open || inTrash || isDraft || !reader.hasJunk
+        junkButton.isHidden =
+            !open || inTrash || isDraft || message.isSending || !reader.hasJunk
         junkButton.offer(.junk(of: reader.isInJunk(message)))
     }
 
@@ -585,7 +588,9 @@ final class MessageView: NSView, NSMenuDelegate {
         let open = reader.isOpen(messageID)
         header.show(
             headerText(message), snippet: message.snippet, inTrash: reader.isInTrash(message),
-            inJunk: reader.isInJunk(message), open: open, canClose: reader.messages.count > 1)
+            inJunk: reader.isInJunk(message), isSending: message.isSending, open: open,
+            canClose: reader.messages.count > 1)
+        sendingBar.show(reader.sendingText(of: message))
         showMoves(reader)
         remoteBar.isHidden = !open || !reader.hidesRemoteContent(of: messageID)
 
@@ -837,8 +842,8 @@ final class MessageHeaderView: PressableView {
     /// Shows the Message open or as one line. `canClose` is false for a
     /// Thread's only Message, which stays open.
     func show(
-        _ text: MessageHeaderText, snippet: String, inTrash: Bool, inJunk: Bool, open: Bool,
-        canClose: Bool
+        _ text: MessageHeaderText, snippet: String, inTrash: Bool, inJunk: Bool, isSending: Bool,
+        open: Bool, canClose: Bool
     ) {
         sender.stringValue = text.sender
         address.stringValue = text.senderAddress.map { "<\($0)>" } ?? ""
@@ -859,6 +864,7 @@ final class MessageHeaderView: PressableView {
         let marks = [
             text.unread ? "Unread" : nil, text.starred ? "Starred" : nil,
             inTrash ? "In Trash" : nil, inJunk ? "In Junk" : nil,
+            isSending ? "Waiting to send" : nil,
         ]
         let about: [String?]
         if open {
@@ -945,6 +951,50 @@ final class OthersLine: PressableView {
         NSRect(
             x: 4, y: label.frame.minY - 3, width: label.frame.maxX + 4,
             height: label.frame.height + 6)
+    }
+}
+
+/// Says that a Message waits to be sent, and what becomes of it.
+@MainActor
+final class SendingBar: NSView {
+    let label = NSTextField(wrappingLabelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        let icon = NSImageView(
+            image: NSImage(systemSymbolName: "paperplane", accessibilityDescription: nil)
+                ?? NSImage())
+        icon.contentTintColor = .secondaryLabelColor
+        icon.setAccessibilityElement(false)
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize + 1)
+        label.textColor = .secondaryLabelColor
+        label.isSelectable = false
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let row = NSStackView(views: [icon, label])
+        row.orientation = .horizontal
+        row.alignment = .firstBaseline
+        row.spacing = 6
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: topAnchor),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    /// Says the line, or hides when there is none.
+    func show(_ text: String?) {
+        isHidden = text == nil
+        label.stringValue = text ?? ""
     }
 }
 

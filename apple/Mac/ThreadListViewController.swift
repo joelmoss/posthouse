@@ -28,6 +28,8 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
     /// Opens the draft of the selected Thread to be written, in the Drafts View: a double-click or
     /// Return on its row.
     var onEditDraft: ((_ messageID: Uuid, _ mailboxID: Uuid) -> Void)?
+    /// Opens the draft of a message that wasn't sent, given which change that was.
+    var onOpenUnsent: (Int64) -> Void = { _ in }
     /// Called when the selected Thread, or what it shows, may have changed.
     var onChange: () -> Void = {}
     /// Says which changes were given up, below the list.
@@ -35,8 +37,16 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
 
     init(session: Session, list: ThreadList) {
         self.list = list
-        notices = NoticeView(DroppedActionsView(session: session))
+        let opener = Opener()
+        notices = NoticeView(DroppedActionsView(session: session) { opener.open($0) })
         super.init(nibName: nil, bundle: nil)
+        opener.open = { [weak self] in self?.onOpenUnsent($0) }
+    }
+
+    /// Reaches the controller from what it is made with.
+    @MainActor
+    private final class Opener {
+        var open: (Int64) -> Void = { _ in }
     }
 
     convenience init(session: Session) {
@@ -93,10 +103,10 @@ final class ThreadListViewController: NSViewController, NSTableViewDataSource, N
             notices.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            gettingMail.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            gettingMail.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            noMail.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            noMail.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            gettingMail.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            gettingMail.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+            noMail.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            noMail.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
         ])
         self.view = view
 
