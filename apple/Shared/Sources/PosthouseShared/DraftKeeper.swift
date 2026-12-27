@@ -122,6 +122,10 @@ public final class DraftKeeper {
     /// What was last asked of the engine. The next waits for it, so the last change is kept last.
     private var last: Task<Void, Never>?
 
+    /// The person has agreed to lose what it says, so it isn't kept again unless they go on with
+    /// it.
+    private var isLetGo = false
+
     private enum State {
         case unknown
         /// The engine holds nothing of it.
@@ -191,6 +195,14 @@ public final class DraftKeeper {
         return kept.isReplaced
     }
 
+    /// Whether deleting it would move it to Trash. Not once another Device has replaced it, with
+    /// nothing written here saved apart from that, nor once it is there. It asks the engine afresh,
+    /// and `status` then says which.
+    public var canGoToTrash: Bool {
+        refresh()
+        return !isReplaced && !isInTrash
+    }
+
     private var hasEnded: Bool {
         guard let engine, !isRefused else { return true }
         return session?.engine !== engine
@@ -199,6 +211,7 @@ public final class DraftKeeper {
     /// The person has typed something.
     public func changed() {
         guard !hasEnded else { return }
+        isLetGo = false
         // Not put off by the next change, so that someone who never pauses loses little.
         if keeping == nil { keepLater() }
         saveLater()
@@ -272,6 +285,7 @@ public final class DraftKeeper {
 
     /// Forgets what is kept here, once the person has agreed to lose the way back to it.
     public func discard() async {
+        isLetGo = true
         await enqueue { keeper in
             try? await keeper.engine?.discardDraft(mailboxId: keeper.mailboxID, id: keeper.id)
         }.value
@@ -362,6 +376,9 @@ public final class DraftKeeper {
         do {
             let kept = try engine.draftState(mailboxId: mailboxID, id: id)
             state = kept.map { .kept($0) } ?? .none
+            // It can have been forgotten under a window opened on it again meanwhile, whose text is
+            // then nowhere else.
+            if kept == nil { written = Self.nothing }
         } catch EngineError.SignedOut {
             isRefused = true
         } catch {
@@ -371,6 +388,9 @@ public final class DraftKeeper {
 
     private func refresh() {
         readState()
+        if case .none = state, !isLetGo, saving == nil, !content().isSame(as: written) {
+            saveLater()
+        }
         showStatus()
     }
 

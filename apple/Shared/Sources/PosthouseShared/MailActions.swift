@@ -522,10 +522,11 @@ public final class MailActions {
     /// draft, not which Message. One that shows nowhere has nothing to move, nor does one that
     /// another Device has replaced by then.
     ///
-    /// With `forgettingText`, what is kept here of it goes too, as when the last of it is too large
-    /// to save and the person has agreed to lose that.
+    /// `givingUp` is what it says, if that is too large to save and the person has agreed to lose
+    /// it. The engine forgets it with the move. If nothing moves, or something else has been typed
+    /// by then, the text stays.
     public func trash(
-        draft id: Uuid, mailboxID: Uuid, forgettingText: Bool = false, undo: UndoManager?
+        draft id: Uuid, mailboxID: Uuid, givingUp: DraftContent? = nil, undo: UndoManager?
     ) {
         guard let engine = session?.engine,
             let kept = try? engine.draftState(mailboxId: mailboxID, id: id), kept.isListed
@@ -537,8 +538,8 @@ public final class MailActions {
                 to: thread.filter { $0.id == now.messageId }, labels: labels)
         }
         enqueue(byPerson: true, pending: pending) { actions, engine in
-            let done = try await engine.trashDraft(mailboxId: mailboxID, id: id)
-            if forgettingText { try await engine.discardDraft(mailboxId: mailboxID, id: id) }
+            let done = try await engine.trashDraft(
+                mailboxId: mailboxID, id: id, givingUp: givingUp)
             let change = Change(
                 mailboxID: mailboxID, what: .labels(done.changes, .delete, undone: false),
                 at: done.at)

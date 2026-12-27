@@ -1116,11 +1116,127 @@ func deletingADraftWhoseLatestTextIsTooLargeAsks(fromList: Bool, agrees: Bool) a
     #expect(isDeleted == agrees)
     #expect((engine.draftStates[composer.keeper.id] == nil) == agrees)
     if agrees {
-        #expect(Array(engine.draftCalls.suffix(2)) == ["trash", "discard"])
+        #expect(engine.draftCalls.last == "trash without the latest")
     } else {
         try await until { composer.composer.isEditable }
-        #expect(!engine.draftCalls.contains("trash") && !engine.draftCalls.contains("discard"))
+        #expect(!engine.draftCalls.contains { $0.hasPrefix("trash") || $0 == "discard" })
     }
+}
+
+/// Another Mac goes on with the draft while its window asks, or has already as its text is found to
+/// be too large. Nothing of this one can go to Trash then.
+@MainActor
+@Test(arguments: [true, false])
+func aDraftReplacedAsItIsDeletedKeepsItsWindow(isAsked: Bool) async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    let engine = desk.engine
+    desk.composers.open(draft: draft.id, in: engine.mailbox.id)
+    try await until { desk.shown.count == 1 }
+    let composer = desk.shown[0]
+    engine.saveError = .DraftTooLarge
+    let question = ManualPause()
+    composer.ask = { alert, _ in
+        desk.asked.append(alert.messageText)
+        try? await question.wait()
+        return .init(rawValue: ComposerWindowController.agreed)
+    }
+    typeIn("More. ", into: composer.composer.textView)
+    let theirs = {
+        engine.takeAnothersText(draft.id)
+        return engine.threadMessages[draft.threadId]
+    }
+    var after: [Message]?
+    if !isAsked { after = theirs() }
+
+    composer.trashThread(nil)
+    if isAsked {
+        try await until { question.count == 1 }
+        after = theirs()
+        question.end()
+    }
+    try await until { composer.keeper.status == .tooLarge && composer.composer.isEditable }
+    await desk.session.actions.finish()
+
+    #expect(desk.asked.count == (isAsked ? 1 : 0))
+    #expect(desk.composers.windows.count == 1)
+    #expect(engine.threadMessages[draft.threadId] == after)
+    #expect(engine.drafts[composer.keeper.id]?.text.contains("More. ") == true)
+    #expect(engine.draftStates[composer.keeper.id] != nil)
+    #expect(!engine.draftCalls.contains { $0.hasPrefix("trash") || $0 == "discard" })
+}
+
+/// What happens to a draft whose delete waits for an earlier change.
+enum Meanwhile: CaseIterable { case nothing, replaced, reopened, edited }
+
+@MainActor
+@Test(arguments: Meanwhile.allCases)
+func aDeleteThatWaitsLosesOnlyWhatWasAgreedTo(meanwhile: Meanwhile) async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    let engine = desk.engine
+    let mailbox = engine.mailbox.id
+    desk.composers.open(draft: draft.id, in: mailbox)
+    try await until { desk.shown.count == 1 }
+    let id = desk.shown[0].keeper.id
+    engine.saveError = .DraftTooLarge
+    typeIn("More. ", into: desk.shown[0].composer.textView)
+    let gate = ManualPause()
+    engine.onFlag = { try? await gate.wait() }
+    desk.session.actions.mark(
+        .starred, set: true, mailboxID: mailbox, threadID: draft.threadId, undo: nil)
+    try await until { gate.count == 1 }
+    desk.answer = .init(rawValue: ComposerWindowController.agreed)
+    desk.shown[0].trashThread(nil)
+    try await until { desk.composers.windows.isEmpty }
+    let text = try #require(engine.drafts[id]?.text)
+
+    switch meanwhile {
+    case .nothing: break
+    case .replaced: engine.takeAnothersText(draft.id)
+    case .reopened, .edited:
+        desk.composers.open(draft: draft.id, in: mailbox)
+        try await until { desk.composers.windows.count == 1 }
+        guard meanwhile == .edited else { break }
+        typeIn("Even more. ", into: desk.composers.windows[0].composer.textView)
+        await desk.composers.windows[0].keeper.finish()
+    }
+    gate.end()
+    await desk.session.actions.finish()
+
+    let labels = try #require(engine.threadMessages[draft.threadId]?[0]).labels
+    let hasMoved = meanwhile == .nothing || meanwhile == .reopened
+    #expect(labels.contains(desk.trash.id) == hasMoved)
+    #expect((engine.draftStates[id] == nil) == hasMoved)
+    guard meanwhile != .nothing else { return }
+    if meanwhile == .replaced {
+        let again = try await engine.openDraft(mailboxId: mailbox, messageId: draft.id)
+        #expect(again.id == id && again.content.text == text)
+        return
+    }
+    // What a window has on screen is never taken for safe once the store has let go of it.
+    let window = desk.composers.windows[0]
+    #expect(window.composer.textView.string.contains("More. "))
+    if meanwhile == .reopened { #expect(window.loss == .text) }
+}
+
+/// A new one shows nowhere, so there is no Message to move. It mustn't come back at the next
+/// launch.
+@MainActor
+@Test func aNewDraftTooLargeToSaveIsLetGoAsItIsDeleted() async throws {
+    let desk = try Desk()
+    let controller = try desk.begin()
+    desk.engine.saveError = .DraftTooLarge
+    typeIn("Hello", into: controller.composer.textView)
+    desk.answer = .init(rawValue: ComposerWindowController.agreed)
+
+    controller.trashThread(nil)
+    try await until { desk.composers.windows.isEmpty }
+    await desk.session.actions.finish()
+
+    #expect(desk.asked == ["Close this draft for good?"])
+    #expect(desk.engine.draftStates[controller.keeper.id] == nil)
+    #expect(!desk.engine.draftCalls.contains { $0.hasPrefix("trash") })
 }
 
 /// What was chosen in the list was for the text it showed, not for another Mac's that came since.

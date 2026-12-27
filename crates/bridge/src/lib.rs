@@ -415,8 +415,23 @@ impl Engine {
     /// Moves a draft being written to Trash, with what was last typed into it, and returns what
     /// that did, as `change_labels` does. Its Message can change at any time, so only this is sure
     /// to move this draft, and not what another Device made of it.
-    pub async fn trash_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<LabelsDone, EngineError> {
-        Ok(self.inner.trash_draft(mailbox_id, id).await?.into())
+    ///
+    /// `giving_up` is what the draft says, if that is too large to save and the person has agreed
+    /// to lose it. It is forgotten with the move. If nothing moves, or the draft says anything else
+    /// by now, the text stays.
+    #[uniffi::method(default(giving_up = None))]
+    pub async fn trash_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        giving_up: Option<DraftContent>,
+    ) -> Result<LabelsDone, EngineError> {
+        let giving_up = giving_up.map(Into::into);
+        Ok(self
+            .inner
+            .trash_draft(mailbox_id, id, giving_up)
+            .await?
+            .into())
     }
 
     /// Forgets what was typed into a draft, once the person has agreed to lose it. What the server

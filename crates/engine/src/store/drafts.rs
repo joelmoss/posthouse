@@ -605,7 +605,23 @@ impl Writes<'_> {
     /// that. The move is for the draft with the text that was last saved here, and no other. So it
     /// is never for what another Device or window made of it, whether or not that is known yet.
     /// Returns whether a save was queued, and what the move did.
-    pub fn trash_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<(bool, LabelsDone)> {
+    ///
+    /// `giving_up` is text too large to save that the person has agreed to lose. It is forgotten
+    /// only if the move is made. If the draft says anything else by now, which nobody agreed to
+    /// lose, none is.
+    pub fn trash_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        giving_up: Option<&DraftContent>,
+        now: i64,
+    ) -> Result<(bool, LabelsDone)> {
+        if let Some(text) = giving_up {
+            let written = Written::by_id(self.tx, mailbox_id, id)?;
+            if written.is_none_or(|written| written.content() != *text) {
+                return Ok((false, LabelsDone::default()));
+            }
+        }
         let is_saved = match self.save_draft(mailbox_id, id, now) {
             Err(Error::DraftTooLarge) => false,
             saved => saved?,
@@ -622,6 +638,9 @@ impl Writes<'_> {
         });
         let change = (draft.into_iter().collect(), &[trash][..], &[][..]);
         let moved = self.change_meant(mailbox_id, vec![change], None, now)?;
+        if giving_up.is_some() && moved.at.is_some() {
+            self.discard_draft(mailbox_id, id)?;
+        }
         Ok((is_saved, moved))
     }
 

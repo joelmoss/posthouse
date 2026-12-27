@@ -574,7 +574,11 @@ async fn a_draft_emptied_and_deleted_takes_nothing_of_another_macs() {
         let nothing = DraftContent::default();
         let written = mac.engine.write_draft(mac.mailbox, draft, nothing);
         written.await.unwrap();
-        let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+        let moved = mac
+            .engine
+            .trash_draft(mac.mailbox, draft, None)
+            .await
+            .unwrap();
         assert_eq!(moved.changes.len(), 1);
         let discarded = mac.engine.discard_draft(mac.mailbox, draft);
         discarded.await.unwrap();
@@ -607,7 +611,11 @@ async fn a_draft_is_deleted_as_what_it_has_become() {
     assert_ne!(copy, original);
     mac.write(draft, "mine, longer").await;
 
-    let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+    let moved = mac
+        .engine
+        .trash_draft(mac.mailbox, draft, None)
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
 
     assert_eq!(moved.changes[0].message_ids, [copy]);
@@ -615,7 +623,11 @@ async fn a_draft_is_deleted_as_what_it_has_become() {
     assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
     assert_eq!(mac.listed(LabelRole::Trash), ["About mine, longer"]);
     // It is there already, so nothing is done.
-    let again = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+    let again = mac
+        .engine
+        .trash_draft(mac.mailbox, draft, None)
+        .await
+        .unwrap();
     assert_eq!(again, LabelsDone::default());
 }
 
@@ -3197,7 +3209,7 @@ async fn undoing_the_delete_of_a_draft_follows_the_copy_the_server_kept() {
         let (draft, original) = mac.torn().await;
         let theirs = mac.held(original);
         let deleted = if from_its_window {
-            let deleted = mac.engine.trash_draft(mac.mailbox, draft).await;
+            let deleted = mac.engine.trash_draft(mac.mailbox, draft, None).await;
             deleted.unwrap()
         } else {
             mac.delete(vec![original]).await
@@ -3383,7 +3395,7 @@ async fn replaced() -> (Mac, Uuid, Message) {
 async fn deleting_a_draft_that_another_mac_replaced_moves_nothing() {
     let (mac, draft, theirs) = replaced().await;
 
-    let moved = mac.engine.trash_draft(mac.mailbox, draft).await;
+    let moved = mac.engine.trash_draft(mac.mailbox, draft, None).await;
 
     assert_eq!(moved.unwrap(), LabelsDone::default());
     mac.settle().await;
@@ -3399,7 +3411,7 @@ async fn deleting_a_draft_too_large_to_save_moves_only_what_it_was_written_from(
     let large = "x".repeat(26 * 1024 * 1024);
     mac.write(draft, &large).await;
     assert_eq!(mac.place(draft).0, DraftPlace::Here);
-    let moved = mac.engine.trash_draft(mac.mailbox, draft).await;
+    let moved = mac.engine.trash_draft(mac.mailbox, draft, None).await;
     assert_eq!(moved.unwrap(), LabelsDone::default());
     mac.settle().await;
     assert_eq!(mac.held(theirs.id), theirs);
@@ -3407,8 +3419,107 @@ async fn deleting_a_draft_too_large_to_save_moves_only_what_it_was_written_from(
     let own = Uuid::now_v7();
     mac.write_and_save(own, "mine").await;
     mac.write(own, &large).await;
-    let moved = mac.engine.trash_draft(mac.mailbox, own).await.unwrap();
+    let moved = mac
+        .engine
+        .trash_draft(mac.mailbox, own, None)
+        .await
+        .unwrap();
     assert_eq!(moved.changes[0].message_ids, [mac.message(own)]);
+}
+
+impl Mac {
+    /// Types far more than the server takes, and returns what the draft then says.
+    async fn write_too_much(&self, id: Uuid) -> DraftContent {
+        let content = typed(&"x".repeat(26 * 1024 * 1024));
+        let written = self.engine.write_draft(self.mailbox, id, content.clone());
+        written.await.unwrap();
+        content
+    }
+
+    /// Deletes the draft, whose writer has agreed to lose `text`.
+    async fn trash_without(&self, id: Uuid, text: &DraftContent) -> LabelsDone {
+        let trashing = self
+            .engine
+            .trash_draft(self.mailbox, id, Some(text.clone()));
+        trashing.await.unwrap()
+    }
+
+    fn is_known(&self, id: Uuid) -> bool {
+        let state = self.store().draft_state(self.mailbox, id).unwrap();
+        state.is_some()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_agreed_to_be_lost_goes_as_the_draft_is_deleted() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let message = mac.message(draft);
+    let large = mac.write_too_much(draft).await;
+
+    let moved = mac.trash_without(draft, &large).await;
+
+    assert_eq!(moved.changes[0].message_ids, [message]);
+    assert!(!mac.is_known(draft));
+    mac.settle().await;
+    assert!(mac.is_in_trash(message));
+    assert_eq!(mac.unsent(), 0);
+}
+
+/// Another Mac's text comes after the person has agreed. Nothing moves, so nothing is lost.
+#[tokio::test(start_paused = true)]
+async fn text_agreed_to_be_lost_stays_if_the_draft_is_another_macs_by_then() {
+    let (mac, draft, theirs) = replaced().await;
+    let large = mac.write_too_much(draft).await;
+
+    let moved = mac.trash_without(draft, &large).await;
+
+    assert_eq!(moved, LabelsDone::default());
+    mac.settle().await;
+    assert_eq!(mac.held(theirs.id), theirs);
+    let again = mac.open(theirs.id).await;
+    assert!(again.id == draft && again.content == large);
+}
+
+/// The draft was opened again and typed into before its delete was made. Nobody agreed to lose
+/// that.
+#[tokio::test(start_paused = true)]
+async fn text_typed_since_its_writer_agreed_stays_in_drafts() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let message = mac.message(draft);
+    let large = mac.write_too_much(draft).await;
+    for since in [typed("short"), typed(&format!("{}y", large.text))] {
+        let writing = mac.engine.write_draft(mac.mailbox, draft, since.clone());
+        writing.await.unwrap();
+
+        let moved = mac.trash_without(draft, &large).await;
+
+        assert_eq!(moved, LabelsDone::default());
+        mac.settle().await;
+        assert!(!mac.is_in_trash(message));
+        assert_eq!(mac.open(message).await.content, since);
+    }
+}
+
+/// It has no Message to move, so only letting it go forgets it.
+#[tokio::test(start_paused = true)]
+async fn a_new_draft_too_large_to_save_goes_only_when_it_is_let_go() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    let large = mac.write_too_much(draft).await;
+
+    assert_eq!(
+        mac.trash_without(draft, &large).await,
+        LabelsDone::default()
+    );
+
+    assert_eq!(mac.store().stranded_drafts().unwrap().len(), 1);
+    mac.engine.discard_draft(mac.mailbox, draft).await.unwrap();
+    assert!(mac.store().stranded_drafts().unwrap().is_empty());
+    assert_eq!(mac.unsent(), 0);
 }
 
 /// With what was typed since, or with nothing, as when its window was emptied and closed.
@@ -3421,7 +3532,11 @@ async fn deleting_a_replaced_draft_typed_into_since_moves_this_macs_copy() {
             .write_draft(mac.mailbox, draft, content.clone())
             .await;
         written.unwrap();
-        let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+        let moved = mac
+            .engine
+            .trash_draft(mac.mailbox, draft, None)
+            .await
+            .unwrap();
         assert_eq!(moved.changes.len(), 1);
         mac.settle().await;
 
@@ -3448,7 +3563,11 @@ async fn a_draft_is_deleted_though_the_store_has_yet_to_hear_of_its_last_save() 
     mac.settle().await;
     assert_eq!(mac.saves().len(), 2);
 
-    let moved = mac.engine.trash_draft(mac.mailbox, draft).await.unwrap();
+    let moved = mac
+        .engine
+        .trash_draft(mac.mailbox, draft, None)
+        .await
+        .unwrap();
 
     assert_eq!(moved.changes.len(), 1);
     mac.idle_after(|| release.send(()).unwrap()).await;
@@ -3546,7 +3665,7 @@ impl Mac {
     async fn delete_from(&self, window: Option<Uuid>, message: Uuid) -> LabelsDone {
         match window {
             Some(draft) => {
-                let deleted = self.engine.trash_draft(self.mailbox, draft).await;
+                let deleted = self.engine.trash_draft(self.mailbox, draft, None).await;
                 deleted.unwrap()
             }
             None => self.delete(vec![message]).await,

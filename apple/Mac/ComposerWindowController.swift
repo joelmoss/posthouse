@@ -94,7 +94,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     /// Closes it once all that has been typed is kept, or the person agrees to lose what can't be.
     /// Returns whether it closed. `beforeClosing` runs after the answer, and only for whoever began
-    /// to close it. If that is to delete the draft, text too large to save is lost too.
+    /// to close it. If that is to delete the draft, text too large to save is lost too, and the
+    /// window stays if there is nothing of the draft to delete by then: its line says why.
     @discardableResult
     func finishAndClose(
         deleting: Bool = false, beforeClosing: @escaping @MainActor () -> Void = {}
@@ -105,13 +106,16 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             await keeper.finishToLeave()
             // Read before the question, since what comes later wasn't agreed to.
             let agreed = loss != .nothing
-            if await answer(deleting: deleting) {
+            // Another Device can replace it as it is saved, or while the question is up.
+            let mayGo = { [keeper] in !deleting || keeper.canGoToTrash }
+            if mayGo(), await answer(deleting: deleting), hasClosed || mayGo() {
                 // Signing out can have closed it meanwhile.
                 guard !hasClosed else { return true }
+                let mayLose = agreed || deleting && keeper.status == .tooLarge
                 beforeClosing()
                 if agreed { await forgetIfUnreachable() }
                 // If the sign-in has just ended, text that was on its way may be lost after all.
-                let closes = await window?.closeFromRunLoop { agreed || self.loss == .nothing }
+                let closes = await window?.closeFromRunLoop { mayLose || self.loss == .nothing }
                 if closes != false { return true }
             }
             release()

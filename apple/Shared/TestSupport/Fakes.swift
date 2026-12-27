@@ -652,11 +652,15 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     /// It saves what was typed first, unless that is too large. Then one that is replaced stays.
-    public override func trashDraft(mailboxId: Uuid, id: Uuid) async throws -> LabelsDone {
+    /// Text given up goes with the move, and nothing moves if the draft says anything else by now.
+    public override func trashDraft(
+        mailboxId: Uuid, id: Uuid, givingUp: DraftContent? = nil
+    ) async throws -> LabelsDone {
         let key = [mailboxId, id]
         let message = try lock.withLock { () -> Uuid? in
             if _isStoreClosed { throw EngineError.SignedOut }
-            _draftCalls.append("trash")
+            _draftCalls.append(givingUp == nil ? "trash" : "trash without the latest")
+            if let givingUp, _draftStates[key] == nil || _drafts[key] != givingUp { return nil }
             do { try save(key) } catch EngineError.DraftTooLarge {}
             return _draftStates[key].flatMap { isReplaced($0) ? nil : $0.messageId }
         }
@@ -664,7 +668,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             return LabelsDone(changes: [], at: nil)
         }
         let change = LabelChange(messageIds: [message], add: [trash], remove: [])
-        return try await changeLabels(mailboxId: mailboxId, changes: [change])
+        let done = try await changeLabels(mailboxId: mailboxId, changes: [change])
+        if givingUp != nil, done.at != nil { lock.withLock { _draftStates[key] = nil } }
+        return done
     }
 
     /// Runs before a draft is forgotten.

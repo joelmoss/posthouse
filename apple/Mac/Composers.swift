@@ -207,19 +207,19 @@ final class Composers {
     func delete(_ controller: ComposerWindowController, then: @escaping () -> Void = {}) {
         let keeper = controller.keeper
         var isDeleted = false
-        func trash(forgettingText: Bool) {
+        func trash(givingUp text: DraftContent?) {
             session.actions.trash(
-                draft: keeper.id, mailboxID: keeper.mailboxID, forgettingText: forgettingText,
+                draft: keeper.id, mailboxID: keeper.mailboxID, givingUp: text,
                 undo: undoManager())
             isDeleted = true
             then()
         }
         Task {
             let hasClosed = await controller.finishAndClose(deleting: true) {
-                trash(forgettingText: keeper.status == .tooLarge)
+                trash(givingUp: keeper.status == .tooLarge ? keeper.content() : nil)
             }
             // It was closing already, and nobody was asked about losing any of it.
-            if hasClosed, !isDeleted { trash(forgettingText: false) }
+            if hasClosed, !isDeleted { trash(givingUp: nil) }
         }
     }
 

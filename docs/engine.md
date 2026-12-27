@@ -347,15 +347,18 @@ it back.
   `raw_since` when that was.
 - **Deleting one from its window** is `trash_draft`, which names the draft, not its Message. It
   queues the last save and the move to Trash, which is for the text of that save. If the server
-  keeps that as another Message, the move is for that one. If the text is too large to save, the
-  move is for what the draft was written from, and the rest stays here until `discard_draft`, so the
-  app asks first. Where another Device, or another window's save, is known to have replaced what the
-  draft was written from, `trash_draft` moves nothing. `is_replaced` in `draft_state` says so too,
-  and the window then offers no Delete.
+  keeps that as another Message, the move is for that one. Where another Device, or another window's
+  save, is known to have replaced what the draft was written from, `trash_draft` moves nothing.
+  `is_replaced` in `draft_state` says so too, and the window then offers no Delete.
+- **Deleting one too large to save** moves what it was written from, so its latest text would be
+  lost. The app asks first, and gives `trash_draft` the text that the person agreed to lose, as
+  `giving_up`. That is forgotten in the same write as the move, and only if the move is made. If the
+  draft says anything else by then, as when it was opened again and typed into while the delete
+  waited, nothing is done. Either way, text that nobody agreed to lose stays, and opens again.
 - **One that shows nowhere,** such as a new one too large to save, can't be found again. The app
-  asks before its window closes, and `discard_draft` then forgets it. `stranded_drafts` names any
-  left when the app was killed, whose draft was deleted elsewhere, or that a restore lost with its
-  Mailbox, and the app opens their windows.
+  asks before its window closes, and `discard_draft` then forgets it, as there is no Message for
+  `trash_draft` to move. `stranded_drafts` names any left when the app was killed, whose draft was
+  deleted elsewhere, or that a restore lost with its Mailbox, and the app opens their windows.
 - **Showing it.** What the last save says is laid over the server's copy, as the rest of the outbox
   is. One the server has yet to hear of shows in a Thread with its own ID, under Drafts, and is
   Read. Every other Action works on it as on any Message.
@@ -1209,10 +1212,17 @@ reading:
   and `saveDraft` one at a time, in order. Its `finish()` does both at once, for a window that
   closes. It stays with the engine it began with, so its text never goes to the next sign-in.
   `loss` compares what is on screen with what the engine has confirmed, and says what closing the
-  window would lose.
+  window would lose. `isInTrash` makes the window read-only, once what was typed is saved.
+- **Deleting an open draft** from the list or the reader goes by the draft, as from its window, and
+  not by its Message: what was last typed is saved first. The other Messages of its Thread are moved
+  as ever. If the list shows what another Device made of the draft, that alone is moved, and the
+  window stays. So does a window whose draft another Device has replaced or deleted by the time that
+  it would go to Trash.
 - **Tokens.** It saves each refreshed pair, and reports a failed save as an
   error.
-- **Sign-out.** `signOut()` asks the engine, once at a time. On `signedOut`
+- **Sign-out.** The app asks about drafts whose text would be lost after it has counted what is
+  unsent, and before it asks whether to sign out. The server can have ended the sign-in unheard, and
+  then nothing is counted. `signOut()` asks the engine, once at a time. On `signedOut`
   it deletes the pair and returns to sign-in. After `signInAgain` the store
   stays, and sign-in says that the mail hasn't been deleted.
 - **What it shows.** `state` is signed in, needing an update, unable to open the

@@ -681,8 +681,11 @@ supports macOS 26 and later.
   edited yet, and says so.
 - **Commands:** a draft can be starred, labelled, marked as read and deleted. It can't be archived
   or marked as Junk. Deleting one, from its window (`⌃⌘⌫`), the list or the reader, keeps what was
-  typed, closes the window and puts the draft in Trash. There it can't be edited until it is moved
-  out.
+  typed, closes the window and puts the draft in Trash. If its latest text is too large to save, it
+  asks first, since only what was saved before can go there. If the list shows what another Device
+  made of the draft, only that is deleted, and the window stays.
+- **In Trash** a draft can't be edited until it is moved out. Its window, if another Device put it
+  there, shows the text to be read and copied, with all that was typed, and says why.
 - **If the text can't be kept,** as when the disk is full, closing the window, quitting or signing
   out asks first. So does closing or quitting with a new draft that can't be saved, such as one over
   25 MB: it shows nowhere, so it can't be opened again. Nothing can be typed while a window closes.

@@ -649,10 +649,18 @@ impl Engine {
 
     /// Moves a draft being written to Trash, with what was last typed into it, whatever its Message
     /// has become. Returns what that did, as [`Engine::change_labels`] does.
-    pub async fn trash_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<LabelsDone, EngineError> {
+    ///
+    /// `giving_up` is text too large to save that the person has agreed to lose. It is forgotten
+    /// with the move, and nothing is done if the draft says anything else by now.
+    pub async fn trash_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        giving_up: Option<DraftContent>,
+    ) -> Result<LabelsDone, EngineError> {
         let done = self
             .queue(mailbox_id, move |w, now| {
-                let (is_saved, moved) = w.trash_draft(mailbox_id, id, now)?;
+                let (is_saved, moved) = w.trash_draft(mailbox_id, id, giving_up.as_ref(), now)?;
                 let is_changed = is_saved || moved.at.is_some();
                 Ok(if is_changed { vec![moved] } else { vec![] })
             })
