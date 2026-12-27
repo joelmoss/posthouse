@@ -196,7 +196,7 @@ private func button(agreeing: Bool, on window: NSWindow) -> NSButton? {
 
 /// The views of a kind in a window.
 @MainActor
-private func parts<Part: NSView>(of window: NSWindow?, _ kind: Part.Type) -> [Part] {
+func parts<Part: NSView>(of window: NSWindow?, _ kind: Part.Type) -> [Part] {
     func parts(in view: NSView) -> [Part] {
         (view as? Part).map { [$0] } ?? view.subviews.flatMap(parts)
     }

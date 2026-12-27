@@ -28,6 +28,107 @@ private func press(_ characters: String, code: UInt16) throws {
     if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
 }
 
+/// What a person is asked that can't be undone.
+enum Loss: CaseIterable { case mail, label }
+
+/// With full keyboard access, a button of the question can have the keyboard, and Space presses it.
+/// The key that led to it may still be down.
+@MainActor
+@Test(.enabled(if: windowsMayShow), arguments: Loss.allCases)
+func aHeldSpaceNeverAgreesToALoss(_ loss: Loss) async throws {
+    let office = try Office(isReal: true)
+    let wasOn = NSApp.isFullKeyboardAccessEnabled
+    UserDefaults.standard.set(2, forKey: "AppleKeyboardUIMode")
+    defer {
+        UserDefaults.standard.set(wasOn ? 2 : 0, forKey: "AppleKeyboardUIMode")
+        #expect(NSApp.isFullKeyboardAccessEnabled == wasOn)
+    }
+    try #require(NSApp.isFullKeyboardAccessEnabled)
+    NSApp.setActivationPolicy(.regular)
+    NSApp.finishLaunching()
+    NSApp.activate(ignoringOtherApps: true)
+    let own = aLabel("Work")
+    office.engine.moreLabels.append(own)
+    let trash = office.engine.moreLabels.first { $0.role == .trash }!
+    let message = aMessage(labels: [trash.id, own.id])
+    office.engine.threadMessages[message.threadId] = [message]
+    let main = try #require(office.windows.main)
+    let window = try #require(main.window)
+    let label = loss == .mail ? trash : own
+    let view = MailView(mailboxId: office.engine.mailbox.id, labelId: label.id)
+    office.engine.viewRows[view] = [
+        Row(
+            threadId: message.threadId, sortedAt: .now, receivedAt: .now, subject: "Hello",
+            snippet: "", people: [], messageCount: 1, unread: true, starred: false)
+    ]
+    office.events.yield(.viewsChanged([view]))
+    try await pump { main.sidebarController.outlineView.numberOfRows > 4 }
+    main.listController.list.show(view)
+    main.listController.tableView.selectRowIndexes([0], byExtendingSelection: false)
+    window.makeKeyAndOrderFront(nil)
+    window.makeFirstResponder(main.listController.tableView)
+    try await pump { NSApp.keyWindow === window }
+
+    func ask() { loss == .mail ? main.deleteForever(nil) : main.deleteLabel(nil) }
+    func isKept() -> Bool {
+        office.engine.deletions.isEmpty && office.engine.labelEdits.isEmpty
+    }
+    func post(_ type: NSEvent.EventType, _ characters: String, code: UInt16, held: Bool = false)
+        throws
+    {
+        let event = NSEvent.keyEvent(
+            with: type, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: NSApp.keyWindow?.windowNumber ?? 0, context: nil,
+            characters: characters, charactersIgnoringModifiers: characters, isARepeat: held,
+            keyCode: code)
+        NSApp.postEvent(try #require(event), atStart: false)
+    }
+    /// Hands over what was posted, and gives it time to be acted on.
+    func settle() async throws {
+        var rounds = 0
+        try await pump {
+            rounds += 1
+            return rounds > 40
+        }
+    }
+    var hadKeyboard: [Bool] = []
+    for tabs in 0..<3 {
+        ask()
+        try await pump { window.attachedSheet?.isKeyWindow == true }
+        let sheet = try #require(window.attachedSheet)
+        let agree = try #require(
+            parts(of: sheet, NSButton.self).first { $0.title.hasPrefix("Delete") })
+        for _ in 0..<tabs {
+            try post(.keyDown, "\t", code: 48)
+            try post(.keyUp, "\t", code: 48)
+        }
+        try await settle()
+        hadKeyboard.append(sheet.firstResponder === agree)
+        for _ in 0..<20 { try post(.keyDown, " ", code: 49, held: true) }
+        try await settle()
+        #expect(isKept(), "after \(tabs) tabs")
+        try post(.keyUp, " ", code: 49)
+        try await settle()
+        #expect(isKept(), "after \(tabs) tabs, and letting go")
+        if window.attachedSheet != nil { try press("\u{1b}", code: 53) }
+        try await pump { window.attachedSheet == nil }
+    }
+    // It never starts there.
+    #expect(hadKeyboard == [false, true, false])
+
+    // Pressed afresh there, Space agrees, so the keys above did reach it.
+    ask()
+    try await pump { window.attachedSheet?.isKeyWindow == true }
+    let sheet = try #require(window.attachedSheet)
+    let agree = parts(of: sheet, NSButton.self).first { $0.title.hasPrefix("Delete") }
+    sheet.makeFirstResponder(agree)
+    try post(.keyDown, " ", code: 49)
+    try post(.keyUp, " ", code: 49)
+    try await pump { !isKept() }
+    window.closeWithItsSheets()
+}
+
 /// A real app in front, with a Thread selected in Inbox, and a draft being written over it.
 @MainActor
 private func aDraftOverTheMail() async throws -> (Office, NSWindow, ComposerWindowController) {

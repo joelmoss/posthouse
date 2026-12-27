@@ -1,22 +1,36 @@
 import AppKit
 
 extension NSAlert {
-    /// Makes Return cancel, for a question that habit mustn't answer with a loss. Escape and ⌘-period
-    /// still do too: a button has one key, and Return takes Escape's place on Cancel.
+    /// Makes Return cancel, for a question that habit mustn't answer with a loss. Escape and
+    /// ⌘-period still do too: a button has one key, and Return takes Escape's place on Cancel. Nor
+    /// can a Space held down answer it, on whichever button Tab has reached.
     func cancelByDefault(_ cancel: NSButton) {
         cancel.keyEquivalent = "\r"
         window.contentView?.addSubview(CancelKeys { [weak cancel] in cancel?.performClick(nil) })
     }
 }
 
-/// Takes the keys that cancel, in whatever window it is in. It has no size, so nothing shows.
+/// Takes the keys that cancel, in whatever window it is in, and lets no repeat of Space through to
+/// it: a button takes that as a press. It has no size, so nothing shows.
 @MainActor
 private final class CancelKeys: NSView {
     private let cancel: () -> Void
+    private var monitor: Any?
 
     init(_ cancel: @escaping () -> Void) {
         self.cancel = cancel
         super.init(frame: .zero)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let isHeldSpace = event.isARepeat && event.charactersIgnoringModifiers == " "
+            guard isHeldSpace, let window = self?.window, event.window === window else {
+                return event
+            }
+            return nil
+        }
+    }
+
+    isolated deinit {
+        monitor.map(NSEvent.removeMonitor)
     }
 
     @available(*, unavailable)
