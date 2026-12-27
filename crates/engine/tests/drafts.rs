@@ -1706,8 +1706,8 @@ impl Office {
         (past, gone)
     }
 
-    /// Nothing was moved to Trash but what a Mac showed as it deleted that, or what was typed over that
-    /// on the same Mac.
+    /// Nothing was moved to Trash but what a Mac showed as it deleted that, or what was typed over
+    /// that on the same Mac.
     fn check_trash(&mut self) {
         self.learn();
         let mut may_be = self.deleted.clone();

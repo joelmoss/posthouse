@@ -24,9 +24,9 @@ pub struct Unwanted {
 
 impl Writes<'_> {
     /// Deletes for good, by queueing Actions, those of the Messages that are still in Trash and
-    /// still what the person saw, and returns them. What was typed into a draft among them goes too,
-    /// unless it is one of `writing`, which a window is open on, or it has changed since it was last
-    /// saved. `now` is in seconds since 1970.
+    /// still what the person saw, and returns them. What was typed into a draft among them goes
+    /// too, unless it is one of `writing`, which a window is open on, or it has changed since it
+    /// was last saved. `now` is in seconds since 1970.
     pub fn delete_forever(
         &self,
         mailbox_id: Uuid,
