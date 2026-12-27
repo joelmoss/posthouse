@@ -507,9 +507,10 @@ func reopeningLeavesTheMailInTheDock() async throws {
     #expect(office.windows.main == nil)
     let signIn = try #require(office.windows.small)
     signIn.close()
+    office.shown = []
 
     office.windows.reopen()
-    #expect(office.shown.last === signIn)
+    #expect(office.shown.count == 1 && office.shown.first === signIn)
 
     try await office.signInAgain()
     try await until { office.windows.main != nil }

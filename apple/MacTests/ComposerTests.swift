@@ -678,28 +678,41 @@ func aQuestionThatIsUpAnswersEveryone(agrees: Bool) async throws {
     let desk = try Desk()
     let controller = try desk.begin()
     desk.engine.writeError = .Bug(reason: "the disk is full")
-    type("Hello", into: controller.composer.textView)
-    let pause = ManualPause()
+    typeIn("Hello", into: controller.composer.textView)
+    let (pause, slow) = (ManualPause(), ManualPause())
     controller.ask = { alert, _ in
         desk.asked.append(alert.messageText)
-        try? await pause.wait()
+        // Another question is a failure, which mustn't wait for an answer that never comes.
+        if desk.asked.count == 1 { try? await pause.wait() }
         return .init(rawValue: agrees ? ComposerWindowController.agreed : 0)
     }
-
-    let closing = Task { await controller.finishAndClose() }
-    try await until { pause.count == 1 }
-    let again = Task { await controller.finishAndClose() }
-    let quitting = Task { await desk.leaving.quit() }
-    let signingOut = Task { await desk.leaving.signOut() }
-    for _ in 0..<50 { await Task.yield() }
-    #expect(desk.asked.count == 1)
     desk.agreesToSignOut = { false }
+    desk.engine.onWrite = { try? await slow.wait() }
+    /// Each who would leave tries to keep the text first, one after another.
+    func endAWrite() async throws {
+        try await until { slow.count == 1 }
+        slow.end()
+    }
+
+    let closing = Work { await controller.finishAndClose() }
+    try await endAWrite()
+    try await until { pause.count == 1 }
+    let again = Work { await controller.finishAndClose() }
+    let quitting = Work { await desk.leaving.quit() }
+    try await endAWrite()
+    let signingOut = Work { await desk.leaving.signOut() }
+    try await endAWrite()
+    // Behind both of those writes, so each has gone on to the question by the time this ends.
+    let last = Work { await controller.keeper.finish() }
+    try await endAWrite()
+    _ = try await last.end()
+    #expect(desk.asked.count == 1)
     pause.end()
 
-    #expect(await closing.value == agrees)
-    #expect(await again.value == agrees)
-    #expect(await quitting.value == agrees)
-    await signingOut.value
+    #expect(try await closing.end() == agrees)
+    #expect(try await again.end() == agrees)
+    #expect(try await quitting.end() == agrees)
+    _ = try await signingOut.end()
     #expect(desk.asked.count == 1)
     if !agrees { #expect(controller.composer.isEditable, "nothing holds it any more") }
 }
