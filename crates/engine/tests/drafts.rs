@@ -1442,6 +1442,7 @@ impl Office {
     /// No Mac says that a text is safe, or that another Device replaced it, when that isn't so.
     fn check_places(&mut self) {
         let (past, gone) = self.learn();
+        let sent = self.sent_texts();
         for desk in &self.desks {
             // A write may be under way on a thread of its own, so all are read as of one moment.
             let store = self.macs[desk.mac].store();
@@ -1477,7 +1478,9 @@ impl Office {
                     // Until it has synced the Mailbox since a restore, it knows only what was so
                     // before, though it may have heard that there was one.
                     let has_heard = synced == Some(past.history);
+                    // One that was sent is no draft any more, though a restore has lost it since.
                     let is_gone = gone.contains(text)
+                        || sent.contains(text)
                         || (!has_heard && self.ever_gone.contains(text))
                         || self.trashed.contains(text)
                         || self.superseded.contains(text);
