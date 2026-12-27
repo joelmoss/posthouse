@@ -36,7 +36,7 @@ final class Leaving {
                 window.hold()
                 windows.append(window)
             }
-            for window in windows { await window.keeper.finish() }
+            for window in windows { await window.keeper.finishToLeave() }
         }
 
         /// Whether losing this window's draft would lose nothing, or has been agreed to.
@@ -127,6 +127,8 @@ final class Leaving {
         while session.engine != nil {
             // Text that was never kept isn't in the count of what is unsent.
             guard await attempt.ask(about: [.text]) else { return false }
+            // The last saves get a moment to reach the server, so that they aren't warned of.
+            await session.engine?.finishSaves()
             await session.actions.finish()
             let unsent = session.unsentActions
             guard session.engine != nil, await askToSignOut(unsent) else { return false }

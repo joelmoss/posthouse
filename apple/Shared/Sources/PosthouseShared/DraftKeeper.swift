@@ -86,9 +86,11 @@ public final class DraftKeeper {
     public let mailboxID: Uuid
     /// What the engine calls the draft, which stays the same whatever becomes of its Message.
     public let id: Uuid
-    /// Gives what is on screen, without any word an input method is part-way through, which isn't
-    /// what the person means yet. Such a word is another change once it is done.
+    /// Gives what is on screen, with any word an input method is part-way through as it shows.
     public var content: () -> DraftContent
+    /// Whether an input method is part-way through a word. It is kept on this Mac, but isn't what the
+    /// person means yet, so nothing is saved to the server until it is done, which is a change too.
+    public var isComposing: () -> Bool = { false }
     public private(set) var status = DraftStatus.new
     /// Called when `status` changes.
     public var onStatus: () -> Void = {}
@@ -98,6 +100,8 @@ public final class DraftKeeper {
     /// else's.
     private weak var engine: Engine?
     private let pauses: Pauses
+    /// It was begun with this, and not opened from Drafts.
+    private var isNew = false
     /// What the engine has confirmed that it holds.
     private var written: DraftContent
     /// Where it said that is, unless it has been given something since and hasn't said.
@@ -136,6 +140,7 @@ public final class DraftKeeper {
         content = { opened }
         self.pauses = pauses
         refresh()
+        if case .none = state { isNew = true }
         observe()
     }
 
@@ -155,9 +160,9 @@ public final class DraftKeeper {
     }
 
     private var lossNow: Loss {
-        guard content() == written else { return .text }
+        guard content().isSame(as: written) else { return .text }
         switch state {
-        case .unknown: return written == Self.nothing ? .nothing : .text
+        case .unknown: return written.isSame(as: Self.nothing) ? .nothing : .text
         case .none: return .nothing
         case .kept(let kept):
             // The store may go with the sign-in, so only the server's copy counts.
@@ -177,7 +182,8 @@ public final class DraftKeeper {
         // Not put off by the next change, so that someone who never pauses loses little.
         if keeping == nil { keepLater() }
         saveLater()
-        refresh()
+        // Where the text before this was no longer matters.
+        showStatus()
     }
 
     private func keepLater() {
@@ -205,7 +211,42 @@ public final class DraftKeeper {
             saving?.cancel()
             (keeping, saving) = (nil, nil)
             await enqueue { await $0.save() }.value
-        } while content() != written && problem == nil && !hasEnded
+        } while !content().isSame(as: written) && problem == nil && !hasEnded
+    }
+
+    /// As `finish()`, for a window that is about to go. A draft begun in it, with nothing in it now,
+    /// is taken out of Drafts instead, as if it had never been begun.
+    public func finishToLeave() async {
+        guard isNew, content().isSame(as: Self.nothing) else { return await finish() }
+        keeping?.cancel()
+        saving?.cancel()
+        (keeping, saving) = (nil, nil)
+        await enqueue { await $0.takeOut() }.value
+    }
+
+    private func takeOut() async {
+        readState()
+        guard content().isSame(as: Self.nothing), !hasEnded, let engine, let session,
+            case .kept(let kept) = state
+        else { return }
+        // What another Device has made of it stays.
+        if kept.isListed, !kept.inTrash, kept.place != .replaced,
+            let threadID = try? engine.threadOf(mailboxId: mailboxID, messageId: kept.messageId)
+        {
+            // The server can't be asked to forget it, so what it was given goes to Trash.
+            session.actions.move(
+                .delete, mailboxID: mailboxID, threadID: threadID, messageID: kept.messageId,
+                undo: nil)
+            await session.actions.finish()
+        }
+        do {
+            try await engine.discardDraft(mailboxId: mailboxID, id: id)
+            written = Self.nothing
+            problem = nil
+        } catch {
+            fail(error)
+        }
+        readState()
     }
 
     /// Forgets what is kept here, once the person has agreed to lose the way back to it.
@@ -229,7 +270,7 @@ public final class DraftKeeper {
 
     private func keep() async {
         let content = content()
-        guard content != written, !hasEnded, let engine else { return }
+        guard !content.isSame(as: written), !hasEnded, let engine else { return }
         do {
             try await engine.writeDraft(mailboxId: mailboxID, id: id, content: content)
             written = content
@@ -244,7 +285,7 @@ public final class DraftKeeper {
 
     private func save() async {
         await keep()
-        guard content() == written, !hasEnded, let engine else { return }
+        guard content().isSame(as: written), !isComposing(), !hasEnded, let engine else { return }
         // Only what the engine has said is here alone, or hasn't said, needs a save.
         let needsSave =
             switch state {
@@ -314,6 +355,10 @@ public final class DraftKeeper {
 
     private func refresh() {
         readState()
+        showStatus()
+    }
+
+    private func showStatus() {
         let now = statusNow
         guard now != status else { return }
         status = now
@@ -322,14 +367,14 @@ public final class DraftKeeper {
 
     private var statusNow: DraftStatus {
         if hasEnded { return .ended }
-        switch problem {
         // Not once the text is back to what is kept.
-        case .failed where lossNow == .text: return .failed
-        case .tooLarge where content() == written: return .tooLarge
-        case .failed, .tooLarge, nil: break
+        if problem == .failed, lossNow == .text { return .failed }
+        // Until the pause is over there is nothing to say of where it is. The text is compared last,
+        // since there may be a great deal of it.
+        if keeping != nil || saving != nil || isComposing() || !content().isSame(as: written) {
+            return .edited
         }
-        // Until the pause is over there is nothing to say of where it is.
-        if content() != written || keeping != nil || saving != nil { return .edited }
+        if problem == .tooLarge { return .tooLarge }
         switch state {
         case .unknown: return .edited
         case .none: return .new
@@ -345,6 +390,16 @@ public final class DraftKeeper {
         case .offline: .offline
         case .failing, .upgradeRequired: .waiting
         default: .saving
+        }
+    }
+}
+
+extension DraftContent {
+    /// Whether every character is the same. `==` is slow over a very long text that AppKit holds, since it
+    /// looks for characters written in two ways.
+    func isSame(as other: DraftContent) -> Bool {
+        [\DraftContent.subject, \.to, \.cc, \.bcc, \.text].allSatisfy {
+            (self[keyPath: $0] as NSString).isEqual(other[keyPath: $0] as NSString)
         }
     }
 }

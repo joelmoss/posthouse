@@ -3,6 +3,45 @@ import PosthouseShared
 import PosthouseTestSupport
 import Testing
 
+/// Long lines above the text, each scrolled to its end, at the smallest and in a wider window. No line
+/// is cut through, and the address it is from is all there.
+@MainActor
+@Test(
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
+func aLongDraftLooksRight(appearance: NSAppearance.Name) {
+    _ = NSApplication.shared
+    let many = (1...30).map { "Person \($0) <person\($0)@a-long-domain.example.org>" }
+        .joined(separator: "\n")
+    let content = DraftContent(
+        to: many, cc: "short@example.org", bcc: "日本語 <nihongo@example.org>\n" + many,
+        subject: String(repeating: "A subject that goes on, 件名も長い, ", count: 9), text: "Hello")
+    let from = "a.rather.long.name.for.somebody@a-rather-long-domain-name.example.org"
+    let all = NSView(frame: NSRect(x: 0, y: 0, width: 1100, height: 460))
+    all.appearance = NSAppearance(named: appearance)
+    all.wantsLayer = true
+    all.effectiveAppearance.performAsCurrentDrawingAppearance {
+        all.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    }
+    for frame in [NSRect(x: 0, y: 0, width: 380, height: 460), .init(x: 390, y: 0, width: 710, height: 460)] {
+        let composer = ComposerViewController(
+            content: content, from: from, font: .systemFont(ofSize: 13))
+        composer.announce = { _ in }
+        composer.view.frame = frame
+        for view in composer.fields.map(\.textView) + [composer.textView] {
+            view.isContinuousSpellCheckingEnabled = false
+        }
+        composer.show(.saved)
+        all.addSubview(composer.view)
+        for _ in 0..<3 { composer.view.layoutSubtreeIfNeeded() }
+        for view in composer.fields.map(\.textView) { view.scrollToEndOfDocument(nil) }
+    }
+
+    expectLooksRight(all, in: appearance, testName: "aLongDraftLooksRight")
+}
+
 /// Three composers side by side: a new one, one saved, and one at its smallest with far too many
 /// recipients, larger text and a warning.
 @MainActor

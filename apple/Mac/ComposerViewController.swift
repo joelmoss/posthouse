@@ -15,6 +15,9 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     /// Says a line through VoiceOver.
     var announce: (String) -> Void = { VoiceOver.say($0, quietly: true) }
     private let statusSymbol = NSImageView()
+    /// The address it is from. It has a line of its own, since the title bar has no room for it beside
+    /// a long subject.
+    let from: NSTextField
     private let font: NSFont
     private var status = DraftStatus.new
 
@@ -22,8 +25,18 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     var fields: [ComposerField] { [to, cc, bcc, subject] }
     private var textViews: [ComposerTextView] { fields.map(\.textView) + [textView] }
 
-    init(content: DraftContent, font: NSFont = .preferredFont(forTextStyle: .body)) {
+    /// `from` is nil if nobody can say, as when its Mailbox has gone.
+    init(
+        content: DraftContent, from address: String? = nil,
+        font: NSFont = .preferredFont(forTextStyle: .body)
+    ) {
         self.font = font
+        from = NSTextField(wrappingLabelWithString: address ?? "")
+        from.font = font
+        // An address has no spaces to break at.
+        from.lineBreakMode = .byCharWrapping
+        from.setAccessibilityLabel("From")
+        from.isHidden = address == nil
         func people(_ label: String, _ text: String) -> ComposerField {
             let field = ComposerField(label: label, font: font, kind: .people)
             field.textView.string = text
@@ -36,6 +49,8 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         subject.textView.string = content.subject
         super.init(nibName: nil, bundle: nil)
         textView.setUp(font: font, inset: NSSize(width: 15, height: 12))
+        // Only what shows is laid out, or a very long draft would take a minute to open.
+        textView.layoutManager?.allowsNonContiguousLayout = true
         textView.string = content.text
     }
 
@@ -64,7 +79,9 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
 
-        let header = NSGridView(views: zip(["To:", "Cc:", "Bcc:", "Subject:"], fields).map {
+        var rows = Array(zip(["To:", "Cc:", "Bcc:", "Subject:"], fields as [NSView]))
+        if !from.isHidden { rows.append(("From:", from)) }
+        let header = NSGridView(views: rows.map {
             let label = NSTextField(labelWithString: $0)
             label.font = font
             label.textColor = .secondaryLabelColor
@@ -76,14 +93,14 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         })
         header.column(at: 0).xPlacement = .trailing
         header.columnSpacing = 8
-        header.rowSpacing = 1
-        // Each label is beside the first line of its field, which has the same space above.
+        header.rowSpacing = 2 * Self.gap + 1
+        // Each label is beside the first line of its field.
         for index in 0..<header.numberOfRows {
             let cell = header.cell(atColumnIndex: 0, rowIndex: index)
             guard let label = cell.contentView else { continue }
             cell.yPlacement = .none
             cell.customPlacementConstraints = [
-                label.topAnchor.constraint(equalTo: fields[index].topAnchor, constant: 5)
+                label.topAnchor.constraint(equalTo: rows[index].1.topAnchor)
             ]
         }
 
@@ -110,10 +127,11 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             view.addSubview(subview)
         }
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            header.topAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6 + Self.gap),
             header.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 15),
             header.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            above.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
+            above.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6 + Self.gap),
             above.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             above.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.topAnchor.constraint(equalTo: above.bottomAnchor),
@@ -130,13 +148,13 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             footer.heightAnchor.constraint(greaterThanOrEqualToConstant: 16),
         ])
         // Between the fields, so that each can be seen while empty, and ends where it scrolls.
-        for field in fields.dropLast() {
+        for (_, field) in rows.dropLast() {
             let line = NSBox()
             line.boxType = .separator
             line.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(line)
             NSLayoutConstraint.activate([
-                line.topAnchor.constraint(equalTo: field.bottomAnchor),
+                line.topAnchor.constraint(equalTo: field.bottomAnchor, constant: Self.gap),
                 line.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 15),
                 line.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             ])
@@ -154,13 +172,18 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     /// says so already.
     var firstResponder: NSView { to.textView.string.isEmpty ? to.textView : textView }
 
-    /// What has been typed, without a word that an input method is part-way through.
+    /// The space above and below each of the lines.
+    private static let gap: CGFloat = 5
+
+    /// What is on screen, with a word that an input method is part-way through as it shows.
     var content: DraftContent {
         DraftContent(
-            to: to.textView.settledString, cc: cc.textView.settledString,
-            bcc: bcc.textView.settledString, subject: subject.textView.settledString,
-            text: textView.settledString)
+            to: to.textView.string, cc: cc.textView.string, bcc: bcc.textView.string,
+            subject: subject.textView.string, text: textView.string)
     }
+
+    /// Whether an input method is part-way through a word.
+    var isComposing: Bool { textViews.contains { $0.hasMarkedText() } }
 
     /// Takes a word that an input method is part-way through as it shows.
     func endComposing() {

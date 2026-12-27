@@ -125,6 +125,11 @@ private final class Leaver {
             ))
         setUp(office.engine)
         office.onShow = { [weak self] in self?.wasShown($0) }
+        office.onAsk = { [weak self] window in
+            guard let self, drafts.contains(where: { $0.controller.window === window && $0.hasClosed })
+            else { return }
+            fail("a window that has closed was asked about")
+        }
         observer = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification, object: nil, queue: nil
         ) { [weak self] notification in

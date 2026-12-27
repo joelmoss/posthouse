@@ -110,7 +110,7 @@ private func type(_ text: String, into view: NSTextView) {
 
     let window = try #require(controller.window)
     #expect(window.title == "New Message")
-    #expect(window.subtitle == "From joel@example.com")
+    #expect(controller.composer.from.stringValue == "joel@example.com")
     #expect(window.initialFirstResponder === controller.composer.to.textView)
     #expect(window.styleMask.contains(.resizable))
     // Nothing typed, so nothing is kept, and it closes without a word.
@@ -178,7 +178,7 @@ private func type(_ text: String, into view: NSTextView) {
 
 /// Japanese, as the input method gives it: shown as marked text until the word is chosen.
 @MainActor
-@Test func whatIsAroundAWordBeingComposedIsKeptAndTheWordOnceItIsDone() async throws {
+@Test func aWordBeingComposedIsKeptHereAsItShowsAndSavedOnceItIsDone() async throws {
     let desk = try Desk()
     let controller = try desk.begin()
     let view = controller.composer.textView
@@ -189,15 +189,18 @@ private func type(_ text: String, into view: NSTextView) {
         view.setMarkedText(
             "にほ", selectedRange: NSRange(location: 2, length: 0),
             replacementRange: NSRange(location: NSNotFound, length: 0))
-        controller.keeper.changed()
+        #expect(controller.keeper.status == .edited)
         let marked = view.markedRange()
         try await until { desk.keep.count == 1 }
         let writes = desk.engine.draftCalls.count
         desk.keep.end()
-        // The engine is given what is done.
         try await until { desk.engine.draftCalls.count > writes }
-        #expect(desk.text(of: controller) == kept)
-        #expect(!desk.engine.draftCalls.contains { $0.contains("にほ") })
+        #expect(desk.text(of: controller) == kept + "にほ")
+        // The server hears nothing of it, however long it takes.
+        desk.save.end()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(!desk.engine.draftCalls.contains("save"))
+        #expect(controller.keeper.status == .edited)
         #expect(view.hasMarkedText())
         #expect(view.markedRange() == marked)
 
@@ -207,6 +210,7 @@ private func type(_ text: String, into view: NSTextView) {
     }
     await controller.keeper.finish()
     #expect(desk.text(of: controller) == "前日本語です")
+    #expect(controller.keeper.status == .saved)
 }
 
 @MainActor
@@ -436,7 +440,6 @@ private func type(_ text: String, into view: NSTextView) {
     #expect(await !controller.finishAndClose())
     #expect(controller.composer.isEditable)
     #expect(desk.asked == Array(repeating: "Close this draft without saving it?", count: 2))
-    #expect(desk.shown.count == 3, "its window comes forward to ask")
     #expect(desk.composers.windows.count == 1)
 
     desk.answer = .init(rawValue: ComposerWindowController.agreed)
@@ -797,9 +800,9 @@ enum Standing: CaseIterable {
     desk.composers.openStranded()
 
     #expect(desk.composers.windows.count == 2)
-    #expect(desk.composers.windows[0].window?.subtitle == "From joel@example.com")
+    #expect(desk.composers.windows[0].composer.from.stringValue == "joel@example.com")
     #expect(desk.composers.windows[0].keeper.status == .here)
-    #expect(desk.composers.windows[1].window?.subtitle.isEmpty == true)
+    #expect(desk.composers.windows[1].composer.from.isHidden)
 }
 
 @MainActor
@@ -999,6 +1002,7 @@ func thereIsAlwaysRoomToWrite(points: CGFloat, size: NSSize) {
         content: DraftContent(
             to: people, cc: people, bcc: people, subject: String(repeating: "long ", count: 80),
             text: "Hello"),
+        from: "a.rather.long.name.for.somebody@a-rather-long-domain-name.example.org",
         font: .systemFont(ofSize: points))
     let window = NSWindow(contentViewController: composer)
     window.setContentSize(size)

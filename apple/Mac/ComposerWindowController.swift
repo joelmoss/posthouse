@@ -14,10 +14,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// Asks on the window, and hands over the answer. Tests give one. Without `@MainActor`, it would
     /// ask off the main thread, which AppKit ends the app for.
     var ask: @MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse = {
-        await $0.beginSheetModal(for: $1)
+        await $0.ask(on: $1)
     }
-    /// Brings its window forward, to ask something of it.
-    var bringForward: () -> Void = {}
     /// How many attempts to close it, quit or sign out are under way. Nothing can be typed meanwhile,
     /// so that what each finds is still so as it ends.
     private var holds = 0 { didSet { showEditable() } }
@@ -27,10 +25,10 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     private var question: Task<Bool, Never>?
     private static let size = NSSize(width: 640, height: 520)
 
-    /// `address` is the one it is from, to tell drafts of two Mailboxes apart.
+    /// `address` is the one it is from, if its Mailbox is still here.
     init(keeper: DraftKeeper, content: DraftContent, address: String?) {
         self.keeper = keeper
-        composer = ComposerViewController(content: content)
+        composer = ComposerViewController(content: content, from: address)
         let window = MailWindow(contentViewController: composer)
         // An undo asked for meanwhile would change nothing, and be used up.
         window.takesChanges = { [composer] in composer.isEditable }
@@ -38,7 +36,6 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         window.minSize = NSSize(width: 380, height: 380)
         window.setContentSize(Self.size)
         window.tabbingIdentifier = "Composer"
-        window.subtitle = address.map { "From \($0)" } ?? ""
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
@@ -47,6 +44,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         window.initialFirstResponder = composer.firstResponder
         // Held while the window closes, so there is always something to ask.
         keeper.content = { [composer] in composer.content }
+        keeper.isComposing = { [composer] in composer.isComposing }
         keeper.onStatus = { [weak self] in self?.showStatus() }
         composer.onChange = { [weak self] in
             self?.keeper.changed()
@@ -103,7 +101,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         if let closing { return await closing.value }
         let task = Task {
             hold()
-            await keeper.finish()
+            await keeper.finishToLeave()
             if await answer() {
                 // Signing out can have closed it meanwhile.
                 guard !hasClosed else { return true }
@@ -153,7 +151,6 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     private func ask() async -> Bool {
         // It can have closed since it was to be asked.
         guard let window, !hasClosed else { return true }
-        bringForward()
         let alert = NSAlert()
         alert.alertStyle = .warning
         if keeper.loss == .wayBack {

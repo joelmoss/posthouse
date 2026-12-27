@@ -645,20 +645,28 @@ supports macOS 26 and later.
 ### Writing a message
 
 - **A new message** opens in a window of its own: File > New Message (`⌘N`) or the toolbar. It is
-  from the Mailbox on show, whose primary address is under the title. It has To, Cc, Bcc, a subject
-  and plain text. Nothing sends yet.
+  from the Mailbox on show, whose primary address is on a line of its own below the subject. It has
+  To, Cc, Bcc, a subject and plain text. Nothing sends yet.
 - **It is kept** in the engine's store within a second of a change, and saved to the server four
   seconds after the last one, on `⌘S`, and when its window closes or the app quits
   ([ADR 0038](adr/0038-a-draft-is-kept-where-it-is-written.md)). Quitting waits up to three seconds
   for the last saves to reach the server, if it can be reached. The rest go at the next launch. The
   line at the foot says how far the draft has got, and why it waits. VoiceOver hears that line only
-  when there is something to do.
+  when there is something to do. Signing out waits the same three seconds, before it counts what would
+  be lost.
+- **One begun and then emptied** goes as its window closes, as if it had never been begun. What had
+  already been saved of it goes to Trash, since the server can't be asked to forget it. One opened
+  from Drafts and emptied stays.
 - **Nothing that syncs changes an open draft.** Its text is set once, as the window opens.
-- **An input method's unfinished word** is left alone. What is around it is kept, and the word once it
-  is done. Closing the window takes it as it shows.
+- **An input method's unfinished word** is left alone. It is kept on this Mac as it shows, within the
+  same second as other typing. Nothing is saved to the server until it is done, and until then the
+  line at the foot says "Edited". Closing the window takes it as it shows.
 - **In To, Cc and Bcc** nothing is corrected or replaced as it is typed: a curly quote isn't one that a
   header reads. Each field undoes only its own typing.
-- **Each line above the text** grows to three lines, then scrolls. A line break pasted between people
+- **The keyboard stays with the draft.** After a question on another window, such as whether to sign
+  out, the window and the field that had the keyboard have it again. If the server ends the sign-in,
+  the sign-in window comes up behind the draft.
+- **Each line above the text** grows to three lines, then scrolls a whole line at a time. A line break pasted between people
   stays, at the end of a paste too, and parts them as a comma does. In the subject it becomes a space.
   Tab and Return go on to the next, and `⇧Tab` back.
 - **The Drafts View:** a double-click, Return or File > Edit Draft (`⌘O`) opens the draft to be

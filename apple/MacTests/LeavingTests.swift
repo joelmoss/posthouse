@@ -24,6 +24,8 @@ final class Office {
     private var pretend: [Question] = []
     /// The title of each question asked.
     var asked: [String] = []
+    /// Runs as something is asked of a window, but for real questions.
+    var onAsk: (NSWindow) -> Void = { _ in }
     /// Runs as a draft's window is shown.
     var onShow: (ComposerWindowController) -> Void = { _ in }
 
@@ -103,6 +105,7 @@ final class Office {
     /// As a sheet does: closing its window ends it, which `closeWithItsSheets` sees to.
     private func ask(_ alert: NSAlert, on window: NSWindow) async -> NSApplication.ModalResponse {
         asked.append(alert.messageText)
+        onAsk(window)
         let question = Question(window, yes: alert.buttons.map(\.tag).first { $0 == 1 })
         pretend.append(question)
         let closing = NotificationCenter.default.addObserver(

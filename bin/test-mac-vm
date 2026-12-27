@@ -104,6 +104,7 @@ tests=(
   LabelPictureTests/thePickerLooksRight
   LabelPictureTests/theNameFieldLooksRight
   ComposerPictureTests/aComposerLooksRight
+  ComposerPictureTests/aLongDraftLooksRight
 )
 only=()
 if [ -n "$record" ]; then

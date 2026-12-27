@@ -1,7 +1,8 @@
 import AppKit
 
 /// A line of the composer's header: who the draft is to, or its subject. It grows with what is typed
-/// up to a few lines, then scrolls, so a long list never takes the window.
+/// up to a few lines, then scrolls a line at a time, so a long list never takes the window and no
+/// line is cut through.
 ///
 /// Each is a text view of its own, not a text field, whose editor every field in the window shares.
 /// So each keeps its own undo, and can say whether an input method is part-way through a word.
@@ -20,14 +21,22 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
     var onChange: () -> Void = {}
     private let kind: Kind
     private lazy var height = heightAnchor.constraint(equalToConstant: 0)
+    let line: CGFloat
+    private let evenLines: EvenLines
+    /// How far the person has scrolled towards the next line.
+    private var scrolled: CGFloat = 0
     static let mostLines: CGFloat = 3
 
     /// `label` is what VoiceOver calls it. Nothing corrects people as they are typed, only words.
     init(label: String, font: NSFont, kind: Kind) {
         self.kind = kind
+        line = ceil(NSLayoutManager().defaultLineHeight(for: font))
+        evenLines = EvenLines(line)
         super.init(frame: .zero)
         let checksSpelling = kind == .words
-        textView.setUp(font: font, inset: NSSize(width: 0, height: 5))
+        contentView = WholeLinesClipView(line: line)
+        textView.setUp(font: font, inset: .zero)
+        textView.layoutManager?.delegate = evenLines
         textView.isContinuousSpellCheckingEnabled = checksSpelling
         textView.isAutomaticSpellingCorrectionEnabled =
             checksSpelling && NSSpellChecker.isAutomaticSpellingCorrectionEnabled
@@ -43,6 +52,7 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
         documentView = textView
         hasVerticalScroller = true
         autohidesScrollers = true
+        verticalScrollElasticity = .none
         drawsBackground = false
         borderType = .noBorder
         height.isActive = true
@@ -61,14 +71,29 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
 
     /// Makes it as tall as what it holds, up to the most lines.
     private func fit() {
-        guard let layout = textView.layoutManager, let container = textView.textContainer,
-            let font = textView.font
+        guard let layout = textView.layoutManager, let container = textView.textContainer
         else { return }
         layout.ensureLayout(for: container)
-        let line = layout.defaultLineHeight(for: font)
-        let text = max(layout.usedRect(for: container).height, line)
-        let tall = ceil(min(text, line * Self.mostLines) + 2 * textView.textContainerInset.height)
+        let lines = (layout.usedRect(for: container).height / line).rounded()
+        let tall = line * min(max(lines, 1), Self.mostLines)
         if height.constant != tall { height.constant = tall }
+    }
+
+    /// Goes on by whole lines, however little each event moves.
+    override func scrollWheel(with event: NSEvent) {
+        guard let documentView, documentView.frame.height > contentView.bounds.height else {
+            return super.scrollWheel(with: event)
+        }
+        if event.phase == .began { scrolled = 0 }
+        scrolled -= event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : line)
+        let lines = (scrolled / line).rounded(.towardZero)
+        guard lines != 0 else { return }
+        scrolled -= lines * line
+        var origin = contentView.bounds.origin
+        origin.y += lines * line
+        contentView.scroll(to: contentView.constrainBoundsRect(
+            NSRect(origin: origin, size: contentView.bounds.size)).origin)
+        reflectScrolledClipView(contentView)
     }
 
     func undoManager(for view: NSTextView) -> UndoManager? { textView.undo }
@@ -116,16 +141,56 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
     }
 }
 
+/// Makes each line as tall as the next, whatever script it is in. A paragraph style can say so, but
+/// isn't heeded in plain English.
+private final class EvenLines: NSObject, NSLayoutManagerDelegate {
+    private let line: CGFloat
+
+    init(_ line: CGFloat) { self.line = line }
+
+    func layoutManager(
+        _ layoutManager: NSLayoutManager,
+        shouldSetLineFragmentRect rect: UnsafeMutablePointer<NSRect>,
+        lineFragmentUsedRect used: UnsafeMutablePointer<NSRect>,
+        baselineOffset: UnsafeMutablePointer<CGFloat>, in container: NSTextContainer,
+        forGlyphRange glyphs: NSRange
+    ) -> Bool {
+        baselineOffset.pointee += (line - rect.pointee.height) / 2
+        rect.pointee.size.height = line
+        used.pointee.size.height = line
+        used.pointee.origin.y = rect.pointee.origin.y
+        return true
+    }
+}
+
+/// Shows whole lines, wherever it is scrolled to.
+@MainActor
+private final class WholeLinesClipView: NSClipView {
+    private let line: CGFloat
+
+    init(line: CGFloat) {
+        self.line = line
+        super.init(frame: .zero)
+        drawsBackground = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not from a nib")
+    }
+
+    override func constrainBoundsRect(_ proposed: NSRect) -> NSRect {
+        var bounds = super.constrainBoundsRect(proposed)
+        bounds.origin.y = (bounds.origin.y / line).rounded() * line
+        return bounds
+    }
+}
+
 /// Plain text, with the system's spelling, input methods and undo.
 @MainActor
 final class ComposerTextView: NSTextView {
     /// Its own, so that undoing in one never changes another. Its delegate gives it to it.
     let undo = UndoManager()
-    /// What it holds without the word an input method is part-way through.
-    var settledString: String {
-        guard hasMarkedText() else { return string }
-        return (string as NSString).replacingCharacters(in: markedRange(), with: "")
-    }
 
     convenience init() {
         self.init(usingTextLayoutManager: false)
@@ -154,14 +219,14 @@ final class ComposerTextView: NSTextView {
         textContainer?.lineFragmentPadding = 0
     }
 
-    /// AppKit says when a marked word is taken as it is, but not when it goes, with whatever was
-    /// selected as it began.
+    /// AppKit says when a marked word is taken as it is, but not as it is composed, nor when it goes
+    /// with whatever was selected as it began.
     override func setMarkedText(
         _ string: Any, selectedRange: NSRange, replacementRange: NSRange
     ) {
         super.setMarkedText(
             string, selectedRange: selectedRange, replacementRange: replacementRange)
-        if !hasMarkedText() { didChangeText() }
+        didChangeText()
     }
 
     /// Takes what an input method has shown so far as it is, as when the window closes.

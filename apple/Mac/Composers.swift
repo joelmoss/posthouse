@@ -154,9 +154,6 @@ final class Composers {
         let controller = ComposerWindowController(
             keeper: keeper, content: content, address: address)
         if let ask { controller.ask = ask }
-        controller.bringForward = { [weak self, weak controller] in
-            if let controller { self?.show(controller) }
-        }
         controller.onNewMessage = { [weak self] in self?.newMessage(in: mailboxID) }
         controller.onDelete = { [weak self, weak controller] in
             if let controller { self?.delete(controller) }
