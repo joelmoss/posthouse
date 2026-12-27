@@ -539,7 +539,7 @@ async fn a_save_never_writes_over_mail_that_is_no_draft(db: PgPool) {
                           "remove": [joel.drafts] });
     saved(&joel.act(undraft).await);
 
-    let copy = saved_as(&joel.save(id, Some(&first), &second).await, "changed");
+    let copy = saved_as(&joel.save(id, Some(&first), &second).await, "deleted");
 
     assert_eq!(joel.message(id).await["raw"], json!(hash(&first)));
     assert_eq!(joel.message(copy).await["raw"], json!(hash(&second)));

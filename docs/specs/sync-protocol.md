@@ -1112,15 +1112,15 @@ new raw message first, then names it:
 - The same happens if the draft is gone (deleted, or sent from another
   Device): the save becomes a new draft rather than being lost. This is the
   one exception to "delete beats edit". A `base_raw` that isn't `null` for a draft the
-  server doesn't know means it is gone, though no deletion marker is left. So does a Message
-  that no longer carries Drafts: a save never changes mail that isn't a draft.
+  server doesn't know means it is gone, though no deletion marker is left. A Message that no longer
+  carries Drafts is no draft, so then the draft is gone too, and a save never changes that Message.
 - A raw message is in one Message of a Mailbox. If a save's `raw` is in another already,
   nothing is written, and `saved_as` names that one, which has the text.
-- `saved_as` and `saved_because` appear only in these cases. `saved_because` is
-  `changed`, `deleted` or `sent`. It is `sent` whenever the draft has been sent,
-  even if the sent Message has since been deleted for good. The server keeps the
-  draft's ID with its Delivery for at least 90 days after the send, as long as
-  an outbox can wait.
+- `saved_as` and `saved_because` appear only in these cases. `saved_because` is `changed` if another
+  Device saved the draft since, `deleted` if it is gone, which includes a Message that no longer
+  carries Drafts, and `sent` if it was sent. It is `sent` whenever the draft has been sent, even if
+  the sent Message has since been deleted for good. The server keeps the draft's ID with its
+  Delivery for at least 90 days after the send, as long as an outbox can wait.
 - On replay, the Device moves any later outbox Actions for that draft to the
   new ID, and gives its next save another `Message-ID`, so that the two drafts are two
   messages if both are sent. An undo counts as later only if what it undoes was, even when it is

@@ -431,6 +431,7 @@ pub struct SavedAs {
 pub enum SavedBecause {
     /// It isn't as it was when this was written: another Device has saved it since.
     Changed,
+    /// It is gone, or is no draft any more.
     Deleted,
     Sent,
 }

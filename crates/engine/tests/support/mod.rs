@@ -1513,8 +1513,8 @@ fn save_draft(
     }
     let because = match there {
         _ if mailbox.sent.contains(&id) => Some(SavedBecause::Sent),
-        Some(there) => (!there.labels.contains(&drafts) || Some(&there.raw) != base)
-            .then_some(SavedBecause::Changed),
+        Some(there) if !there.labels.contains(&drafts) => Some(SavedBecause::Deleted),
+        Some(there) => (Some(&there.raw) != base).then_some(SavedBecause::Changed),
         None => (base.is_some() || mailbox.deleted.iter().any(|d| d.id == id))
             .then_some(SavedBecause::Deleted),
     };

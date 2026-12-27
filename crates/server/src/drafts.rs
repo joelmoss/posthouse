@@ -52,9 +52,11 @@ pub(crate) async fn save(
     // Why it can't go where it was meant to, if it can't.
     let because = match &there {
         _ if gone.sent => Some(SavedBecause::Sent),
+        // It is mail that isn't a draft, so the draft is gone.
+        Some(there) if !there.is_draft => Some(SavedBecause::Deleted),
         Some(there) => {
             let is_base = base_raw == Some(&storage::hex(&there.raw_hash));
-            (!there.is_draft || !is_base).then_some(SavedBecause::Changed)
+            (!is_base).then_some(SavedBecause::Changed)
         }
         None => (gone.deleted || base_raw.is_some()).then_some(SavedBecause::Deleted),
     };
@@ -127,7 +129,8 @@ async fn create(
     };
     let (hash, size) = (&upload.hash, upload.size);
     ingest::insert(held, mailbox_id, version, &upload.parsed, hash, size, new).await?;
-    // With no Drafts label in the Mailbox this adds nothing, which would leave the draft in no View.
+    // With no Drafts label in the Mailbox this adds nothing, which would leave the draft in no
+    // View.
     let labelled = sqlx::query!(
         "INSERT INTO message_labels (mailbox_id, message_id, label_id)
          SELECT $1, $2, id FROM labels WHERE mailbox_id = $1 AND role = 'drafts'",
