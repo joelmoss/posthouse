@@ -110,7 +110,8 @@ private final class Leaver {
     /// The one whose sign-in the server has ended, which the session may not have heard yet.
     private var ending: FakeEngine?
     private var hasStopped = false
-    /// The person agreed to sign out, and lose what hasn't reached the server.
+    /// The person agreed to sign out and lose what hasn't reached the server, having been told that
+    /// something hadn't.
     private var agreedToSignOut = false
     private var steps: [String] = []
     private var failure: String?
@@ -145,8 +146,13 @@ private final class Leaver {
         engine.savesReachServer = chance(60)
         engine.onWrite = { [slow] in await slow.wait() }
         engine.onSave = { [slow] in await slow.wait() }
-        engine.onFinishSaves = { [slow] in await slow.wait() }
-        // Stopping waits for the delete that goes with a sign-in's end, and what the app is told then.
+        // The last saves take a moment, in which the server can end the sign-in.
+        engine.onFinishSaves = { [slow] in
+            try? await Task.sleep(for: .milliseconds(3))
+            await slow.wait()
+        }
+        // Stopping waits for the delete that goes with a sign-in's end, and what the app is told
+        // then.
         engine.onStop = { [weak self, slow] in
             try? await Task.sleep(for: .milliseconds(3))
             await slow.wait()
@@ -229,7 +235,7 @@ private final class Leaver {
         if agrees {
             if let draft = drafts.first(where: { $0.controller.window === question.window }) {
                 draft.agreed = draft.view.string
-            } else if question.yes != nil {
+            } else if question.yes != nil, !question.isPlain {
                 agreedToSignOut = true
             }
         }
@@ -277,8 +283,9 @@ private final class Leaver {
     private func step() async throws {
         let editable = open.filter { $0.controller.composer.isEditable }
         let engine = office.engine
-        // The rarest moment, and one that loses text if nobody looks again.
-        if quit?.isDone == false, chance(20) { return endSignIn() }
+        // The rarest moments, and ones that lose text if nobody looks again.
+        let isLeaving = quit?.isDone == false || !signOuts.allSatisfy(\.isDone)
+        if isLeaving, chance(20) { return endSignIn() }
         switch Int.random(in: 0..<105, using: &dice) {
         case ..<8:
             guard open.count < 3, office.composers.canCompose(in: nil) else { return }

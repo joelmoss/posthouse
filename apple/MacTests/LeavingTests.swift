@@ -100,14 +100,20 @@ final class Office {
         fileprivate var answered: CheckedContinuation<NSApplication.ModalResponse, Never>?
         /// What agreeing answers, or nil if there is nothing to agree to.
         let yes: Int?
-        fileprivate init(_ window: NSWindow, yes: Int?) { (self.window, self.yes) = (window, yes) }
+        /// Whether it is the plain one about signing out, which says that nothing would be lost.
+        let isPlain: Bool
+        fileprivate init(_ window: NSWindow, says texts: [String], yes: Int?) {
+            (self.window, self.yes) = (window, yes)
+            isPlain = texts.contains(SignOutAlert.make(unsent: 0).messageText)
+        }
     }
 
     /// As a sheet does: closing its window ends it, which `closeWithItsSheets` sees to.
     private func ask(_ alert: NSAlert, on window: NSWindow) async -> NSApplication.ModalResponse {
         asked.append(alert.messageText)
         onAsk(window)
-        let question = Question(window, yes: alert.buttons.map(\.tag).first { $0 == 1 })
+        let question = Question(
+            window, says: [alert.messageText], yes: alert.buttons.map(\.tag).first { $0 == 1 })
         pretend.append(question)
         let closing = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification, object: window, queue: nil
@@ -129,7 +135,9 @@ final class Office {
         guard isReal else { return pretend }
         let open = composers.windows.map(\.window) + [windows.main?.window]
         return open.compactMap { $0 }.filter { $0.attachedSheet != nil }.map {
-            Question($0, yes: button(agreeing: true, on: $0)?.tag)
+            Question(
+                $0, says: parts(of: $0.attachedSheet, NSTextField.self).map(\.stringValue),
+                yes: button(agreeing: true, on: $0)?.tag)
         }
     }
 
@@ -144,7 +152,7 @@ final class Office {
     /// Answers the first question up, once there is one.
     func answer(_ agrees: Bool) async throws {
         try await until { !questions.isEmpty }
-        answer(questions[0], agrees)
+        answer(try #require(questions.first), agrees)
     }
 }
 
@@ -182,11 +190,17 @@ final class Work<Result> {
 /// The button of a question AppKit shows on the window.
 @MainActor
 private func button(agreeing: Bool, on window: NSWindow) -> NSButton? {
-    func buttons(in view: NSView) -> [NSButton] {
-        (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(buttons)
+    parts(of: window.attachedSheet, NSButton.self)
+        .first { ($0.tag == ComposerWindowController.agreed) == agreeing }
+}
+
+/// The views of a kind in a window.
+@MainActor
+private func parts<Part: NSView>(of window: NSWindow?, _ kind: Part.Type) -> [Part] {
+    func parts(in view: NSView) -> [Part] {
+        (view as? Part).map { [$0] } ?? view.subviews.flatMap(parts)
     }
-    let all = window.attachedSheet?.contentView.map(buttons) ?? []
-    return all.first { ($0.tag == ComposerWindowController.agreed) == agreeing }
+    return window?.contentView.map(parts) ?? []
 }
 
 @MainActor
@@ -473,6 +487,60 @@ func whatHappensAsTheLastSavesGoIsAskedAbout(signInEnds: Bool) async throws {
     #expect(!window.validateMenuItem(undo))
     controller.release()
     #expect(window.validateMenuItem(undo))
+}
+
+/// The server has ended the sign-in, and the store closes as the last save is on its way. The app
+/// hears of that only later, and until then nothing seems to be unsent.
+@MainActor
+@Test(arguments: [true, false])
+func signingOutAsksAboutTextOnceTheStoreHasGone(agrees: Bool) async throws {
+    let office = try Office()
+    let engine = office.engine
+    engine.countsDrafts = true
+    engine.savesReachServer = false
+    engine.onFinishSaves = { engine.isStoreClosed = true }
+    let controller = try office.begin()
+    typeIn("Hello", into: controller.composer.textView)
+
+    let signingOut = Work { await office.leaving.signOut() }
+    try await until { !office.questions.isEmpty }
+    #expect(office.asked == ["Close this draft without saving it?"])
+    office.answer(try #require(office.questions.first), agrees)
+    if agrees {
+        try await office.answer(true)
+        try await until { engine.signOutCalls == 1 }
+        office.endSignIn()
+    }
+    _ = try await signingOut.end()
+
+    #expect(office.composers.windows.isEmpty == agrees)
+    #expect(controller.composer.textView.string == "Hello")
+}
+
+/// The server rejects the save of one draft while another, which the person agreed to lose, is
+/// being forgotten.
+@MainActor
+@Test func quittingForgetsOnlyWhatWasAgreedTo() async throws {
+    let office = try Office()
+    let engine = office.engine
+    engine.savesReachServer = false
+    let (lost, other) = (try office.begin(), try office.begin())
+    engine.saveErrors[lost.keeper.id] = .DraftTooLarge
+    typeIn("too long", into: lost.composer.textView)
+    typeIn("Hello", into: other.composer.textView)
+    let id = other.keeper.id
+    engine.onDiscard = {
+        engine.draftStates[id]?.place = .here
+        engine.draftStates[id]?.isListed = false
+    }
+
+    let quitting = Work { await office.leaving.quit() }
+    try await office.answer(true)
+
+    #expect(try await quitting.end())
+    #expect(office.asked == ["Close this draft for good?"])
+    #expect(engine.draftStates[lost.keeper.id] == nil)
+    #expect(engine.draftStates[id]?.place == .here, "it opens again at the next launch")
 }
 
 // MARK: - The window for the session's state

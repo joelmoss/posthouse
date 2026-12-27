@@ -62,6 +62,14 @@ final class Leaving {
             return true
         }
 
+        /// Forgets the drafts that nobody could find again, of those that the person agreed to
+        /// lose. Any other is still in the store, and its window opens again at the next launch.
+        func forgetWhatWasAgreed() async {
+            for window in windows where agreed.contains(ObjectIdentifier(window)) {
+                await window.forgetIfUnreachable()
+            }
+        }
+
         func end() {
             for window in windows { window.release() }
             windows = []
@@ -95,7 +103,7 @@ final class Leaving {
             // Another draft may have been opened meanwhile, or the sign-in may have ended.
         } while !attempt.covers(composers.windows)
         composers.isStopped = true
-        for window in attempt.windows { await window.forgetIfUnreachable() }
+        await attempt.forgetWhatWasAgreed()
         // So that no request is cut off halfway, and every change is kept.
         await session.engine?.stop()
         await session.actions.finish()
@@ -128,11 +136,15 @@ final class Leaving {
     /// Returns whether the person agreed to sign out and lose what they were told of.
     private func agreeAndSignOut(_ attempt: Attempt) async -> Bool {
         while session.engine != nil {
-            // Text that was never kept isn't in the count of what is unsent.
-            guard await attempt.ask(about: [.text]) else { return false }
             await sendLastChanges()
             let unsent = session.unsentActions
-            guard session.engine != nil, await askToSignOut(unsent) else { return false }
+            // Text that was never kept isn't in that count. Nor is anything once the server has
+            // ended the sign-in, which closes the store some time before the app hears. So this is
+            // asked after the count: between them, the two questions tell of all that would be
+            // lost.
+            guard await attempt.ask(about: [.text]), session.engine != nil,
+                await askToSignOut(unsent)
+            else { return false }
             do {
                 // A change made while the question was up, as when a body became Read, is asked
                 // about.
