@@ -40,7 +40,7 @@
   <p>Running it again would send nothing. Its Delivery failed, and was not sent. It won't be tried again, so the message has to be sent afresh.</p>
   {% else %}
   <p>Running it again would send nothing. Its Delivery is closed as failed, and won't be tried again. But it was once being handed over, so Postfix may have the message all the same.</p>
-  <p>Before you send the message afresh, look for the Delivery's ID, with any number after it, in Postfix's log and the server's errors, or the message could be sent twice.</p>
+  <p>Before you send the message afresh, look for the Delivery's ID, with any number after it, in Postfix's log and the server's errors, or the message could be sent twice.{% if delivery.first_tried_before_a_restore %} A device first tried it before a restore, when it may have gone under another ID, so finding nothing proves nothing.{% endif %}</p>
   {% endif %}
   {% when Some("handed_over") %}
   <p>Running it again would send nothing. Its Delivery is handed over: Postfix has the message. There is nothing to do here.</p>

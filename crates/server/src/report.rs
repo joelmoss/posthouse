@@ -33,6 +33,8 @@ pub const FIELDS: &[&str] = &[
     "queue_id",
     "delivery_id",
     "handover",
+    // The history a Device first tried a send in, before a restore.
+    "first_tried_in",
     // Jobs.
     "kind",
     "attempts",

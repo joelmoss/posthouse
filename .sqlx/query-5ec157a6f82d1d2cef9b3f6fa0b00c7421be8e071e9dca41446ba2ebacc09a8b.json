@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, first_tried_in AS \"first_tried_in!\" FROM deliveries\n           WHERE state = 'uncertain' AND first_tried_in IS NOT NULL AND handovers = $1\n             AND (doubt_alerted_at IS NULL OR doubt_alerted_at <= now() - interval '1 day')\n           ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "first_tried_in!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "first_tried_in"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "5ec157a6f82d1d2cef9b3f6fa0b00c7421be8e071e9dca41446ba2ebacc09a8b"
+}

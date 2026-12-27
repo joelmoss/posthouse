@@ -13,8 +13,11 @@ use common::sender::Sender;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::Settle;
+use posthouse_server::report;
+use sentry::test::TestTransport;
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
+use tracing_subscriber::filter::EnvFilter;
 use uuid::Uuid;
 
 /// Each part holds a word of its own, which [`SECRETS`] lists.
@@ -312,6 +315,81 @@ async fn a_devices_send_logs_its_delivery_and_nothing_of_the_message(db: PgPool)
     for secret in SECRETS {
         assert!(!text.contains(&secret.to_lowercase()), "{secret}: {text}");
     }
+}
+
+/// What reaches Sentry must say by itself that this one isn't settled as the others are.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_alert_of_a_send_first_tried_before_a_restore_says_so_in_sentry(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let mac = Device::new(&joel).await;
+    let id = mac.draft(MESSAGE.as_bytes()).await;
+    let before = history(&db).await;
+    restore(&db).await;
+    history(&db).await;
+    let sentry = TestTransport::new();
+    let mut options = report::options(Some("https://public@sentry.invalid/1".parse().unwrap()));
+    options.transport = Some(Arc::new(sentry.clone()));
+    let client = Arc::new(sentry::Client::from(options));
+    sentry::Hub::current().bind_client(Some(client));
+    let subscriber = report::subscriber(EnvFilter::new("info"), std::io::sink);
+    let _logging = tracing::subscriber::set_default(subscriber);
+
+    mac.act(send_draft(id, MESSAGE.as_bytes(), before)).await;
+
+    let events = sentry.fetch_and_clear_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = serde_json::to_string(&events[0]).unwrap();
+    let delivery: Uuid = sqlx::query_scalar("SELECT id FROM deliveries")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    for said in [
+        "a Device first tried it before a restore",
+        "can't rule that out",
+        &delivery.to_string(),
+        &before.to_string(),
+    ] {
+        assert!(event.contains(said), "{said}: {event}");
+    }
+}
+
+/// The server can stop after the send is accepted and before anyone is told. Nothing else would
+/// come back to it, though the sender's app shows it as sent.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn joel_is_told_again_each_day_of_a_send_from_before_a_restore(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let mac = Device::new(&joel).await;
+    let id = mac.draft(MESSAGE.as_bytes()).await;
+    let before = history(&db).await;
+    restore(&db).await;
+    history(&db).await;
+    let logs = Logs::default();
+    let _logging = logs.catch();
+    mac.act(send_draft(id, MESSAGE.as_bytes(), before)).await;
+    assert_eq!(logs.alerts().len(), 1);
+    let clean_up = async || {
+        cleanup::run(&db).await.unwrap();
+        logs.alerts()
+    };
+    assert_eq!(clean_up().await, Vec::<String>::new());
+
+    joel.sql("UPDATE deliveries SET doubt_alerted_at = NULL")
+        .await;
+    let alerts = clean_up().await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0].contains("before a restore"), "{alerts:?}");
+    assert_eq!(clean_up().await, Vec::<String>::new());
+
+    let a_day = "UPDATE deliveries SET doubt_alerted_at = doubt_alerted_at - interval '1 day'";
+    joel.sql(a_day).await;
+    assert_eq!(clean_up().await.len(), 1);
+    let delivery = sqlx::query_scalar("SELECT id FROM deliveries")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(joel.settle(delivery, 1, Settle::NotSent).await);
+    joel.sql(a_day).await;
+    assert_eq!(clean_up().await, Vec::<String>::new());
 }
 
 /// Not one for each Delivery, nor one each time the server starts.

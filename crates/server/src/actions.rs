@@ -135,7 +135,7 @@ async fn apply(
     .await?;
     held.commit().await?;
     if let Some(delivery) = delivery {
-        delivery.log();
+        delivery.announce(&state.db).await;
     }
     Ok(result)
 }
@@ -209,7 +209,7 @@ async fn change(
                 message_id: *message_id,
                 raw,
                 answers: *answers,
-                may_have_gone: *first_tried_in != history,
+                lost_history: Some(*first_tried_in).filter(|tried_in| *tried_in != history),
             };
             return match drafts::send(held, &send, upload).await {
                 Ok(sent) => Ok(Ok(Done {

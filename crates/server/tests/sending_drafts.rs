@@ -10,7 +10,7 @@ use common::sender::Sender;
 use common::{get_signed_in, setup};
 use posthouse_mime::{Draft, build_draft};
 use posthouse_server::db::MIGRATOR;
-use posthouse_server::deliver::{Refused, Settle};
+use posthouse_server::deliver::{self, Refused, Settle};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;
@@ -37,6 +37,11 @@ fn draft(text: &str) -> Draft {
 /// A message with these headers, From aside, as no engine may build it.
 fn with_headers(headers: &str) -> Vec<u8> {
     format!("From: joel@example.com\r\n{headers}\r\n\r\nHello\r\n").into_bytes()
+}
+
+/// A message with these headers for its From.
+fn raw_from(from: &str) -> Vec<u8> {
+    format!("{from}\r\nTo: ann@example.org\r\n\r\nHello\r\n").into_bytes()
 }
 
 /// Its Deliveries' Messages, states, handovers and recipients, the oldest first.
@@ -293,6 +298,15 @@ async fn a_message_that_cant_be_sent_is_refused_and_left_as_it_is(db: PgPool) {
         ("from-not-allowed", from("ann@example.com")),
         ("from-not-allowed", from("joel@example.org")),
         ("from-not-allowed", two_from),
+        ("from-not-allowed", raw_from("From: Boss, joel@example.com")),
+        (
+            "from-not-allowed",
+            raw_from("From: joel@example.com\r\nFrom: \"ceo@bank.example\""),
+        ),
+        (
+            "from-not-allowed",
+            raw_from("From: ceo@bank.example:joel@example.com;"),
+        ),
         ("no-recipients", to("")),
         ("bad-recipients", to("ann, bob@example.org")),
         ("bad-recipients", to("ann@example.org, bob@localhost")),
@@ -300,6 +314,14 @@ async fn a_message_that_cant_be_sent_is_refused_and_left_as_it_is(db: PgPool) {
         (
             "bad-message",
             with_headers("To: ann@example.org\r\nDear Ann: hi"),
+        ),
+        (
+            "bad-message",
+            with_headers("To: ann@example.org\r\nSender: ann@example.com"),
+        ),
+        (
+            "bad-message",
+            with_headers("To: ann@example.org\r\nresent-from : ann@example.com"),
         ),
     ];
     for (why, raw) in cases {
@@ -312,6 +334,8 @@ async fn a_message_that_cant_be_sent_is_refused_and_left_as_it_is(db: PgPool) {
         assert_eq!(result["problem"]["status"], 422);
         assert_eq!(mac.everything().await, before, "{why}");
         let said = result["problem"].to_string();
+        // Ann's Address does deliver into a Mailbox of the Workspace.
+        assert!(!said.contains("any Workspace"), "{said}");
         for secret in ["@", "ann", "joel", "Lunch"] {
             assert!(!said.contains(secret), "{said}");
         }
@@ -508,6 +532,52 @@ async fn a_send_first_tried_before_a_restore_waits_for_joel(db: PgPool) {
     );
     joel.work().await;
     assert_eq!(joel.postfix.handed().len(), 1);
+}
+
+/// Postfix's log can't show it by its ID, so Joel must never settle it as he does the others. Each
+/// restore since may have lost the record of it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_send_first_tried_before_a_restore_is_listed_apart_from_the_others(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let mac = Device::new(&joel).await;
+    let raws = [raw("ordinary"), raw("doubtful"), raw("unknown")];
+    let mut ids = Vec::new();
+    for raw in &raws {
+        ids.push(mac.draft(raw).await);
+    }
+    applied(&mac.send(ids[0], &raws[0]).await);
+    let ordinary = the_delivery(&db).await;
+    let before = restored(&db).await;
+    restored(&db).await;
+    applied(&mac.act(send_draft(ids[1], &raws[1], before)).await);
+    // From a history that the restores lost too.
+    applied(&mac.act(send_draft(ids[2], &raws[2], Uuid::new_v4())).await);
+
+    let listed = deliver::list_uncertain(&db).await.unwrap();
+
+    assert_eq!(listed.len(), 3);
+    assert_eq!((listed[0].id, listed[0].first_tried_in), (ordinary, None));
+    assert_eq!(listed[0].restored_at, Vec::<String>::new());
+    assert!(!listed[0].to_string().contains("RESTORE"), "{}", listed[0]);
+    assert_eq!(listed[1].first_tried_in, Some(before));
+    for doubtful in &listed[1..] {
+        assert_eq!(doubtful.restored_at.len(), 2, "{doubtful}");
+        let line = doubtful.to_string();
+        assert!(line.contains("FIRST TRIED BEFORE A RESTORE"), "{line}");
+        assert!(line.contains(&doubtful.restored_at.join(", ")), "{line}");
+    }
+
+    // Once Joel has it sent, it goes under its own ID, and the log tells of that.
+    let doubtful = listed[1].id;
+    assert!(joel.settle(doubtful, 1, Settle::Resend).await);
+    sqlx::query("UPDATE deliveries SET state = 'uncertain', handovers = 2 WHERE id = $1")
+        .bind(doubtful)
+        .execute(&db)
+        .await
+        .unwrap();
+    let listed = deliver::list_uncertain(&db).await.unwrap();
+    let again = listed.iter().find(|d| d.id == doubtful).unwrap();
+    assert_eq!((again.handover, again.first_tried_in), (2, None));
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

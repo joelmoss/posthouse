@@ -115,15 +115,7 @@ async fn list_uncertain() -> Result<String, Box<dyn Error>> {
     if uncertain.is_empty() {
         return Ok("No Delivery is uncertain.".into());
     }
-    let lines: Vec<String> = uncertain
-        .iter()
-        .map(|d| {
-            format!(
-                "{}:{}  since {} UTC, Workspace {}, recipients: {}",
-                d.id, d.handover, d.since, d.workspace_id, d.recipients
-            )
-        })
-        .collect();
+    let lines: Vec<String> = uncertain.iter().map(ToString::to_string).collect();
     Ok(lines.join("\n"))
 }
 

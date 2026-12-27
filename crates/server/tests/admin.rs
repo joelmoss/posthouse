@@ -693,7 +693,12 @@ async fn a_dead_deliver_job_says_what_its_delivery_is_now(db: PgPool) {
         };
         let page = dead_deliver_page(&db, dead, advice).await;
         assert!(page.contains(&format!("{delivery}:3")), "{page}");
+        assert!(!page.contains("before a restore"), "{page}");
     }
+    joel.sql("UPDATE deliveries SET first_tried_in = gen_random_uuid()")
+        .await;
+    let page = dead_deliver_page(&db, dead, "failed after a handover").await;
+    assert!(page.contains("before a restore"), "{page}");
     joel.sql("DELETE FROM deliveries").await;
     let page = dead_deliver_page(&db, dead, "gone").await;
     assert!(page.contains(&delivery.to_string()), "{page}");

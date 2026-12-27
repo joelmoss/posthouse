@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT state, handovers FROM deliveries WHERE id = $1",
+  "query": "SELECT state, handovers, first_tried_in IS NOT NULL AS \"first_tried_before_a_restore!\"\n           FROM deliveries WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,12 @@
             "name": "handovers"
           }
         }
+      },
+      {
+        "ordinal": 2,
+        "name": "first_tried_before_a_restore!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -33,8 +39,9 @@
     },
     "nullable": [
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "f55fbaeecfb8db4656ae3af485e2ed1a17415bf571651f89aba0fd95215a170d"
+  "hash": "b1b84180bf5430f888e2ce60a0af7fdf31cb50b53d6316d12c2fa9e9d3f364a4"
 }

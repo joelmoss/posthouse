@@ -227,6 +227,9 @@ async fn the_from_address_must_be_the_workspaces_own_at_a_ready_domain(db: PgPoo
         "From: joel@example.com, ann@example.org",
         "From: joel@example.com\r\nFrom: ann@example.org",
         "Sender: joel@example.com",
+        "From: Boss, joel@example.com",
+        "From: joel@example.com\r\nFrom: \"ceo@bank.example\"",
+        "From: ceo@bank.example:joel@example.com;",
     ] {
         let sent = joel.send(&from(wrong)).await;
         assert!(matches!(sent, Err(Refused::From)), "{wrong}: {sent:?}");
@@ -242,6 +245,25 @@ async fn the_from_address_must_be_the_workspaces_own_at_a_ready_domain(db: PgPoo
     assert!(matches!(sent, Err(Refused::NotSendingReady)), "{sent:?}");
     joel.stage("receiving").await;
     joel.send(MESSAGE).await.unwrap();
+}
+
+/// The signature would vouch for whoever they name.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_file_goes_without_the_headers_that_name_another_sender(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let others = "Sender: Ann <ann@example.com>\r\nresent-from: ann@example.com\r\n\
+                  Resent-Sender : ann@example.com\r\nResent-Bcc: dan@example.org\r\n";
+
+    joel.send(&format!("{others}{MESSAGE}")).await.unwrap();
+    joel.work().await;
+
+    let handed = &joel.postfix.handed()[0];
+    assert!(!handed.recipients.contains(&"dan@example.org".into()));
+    let (_, unsigned) = common::sender::take_out_signature(&handed.message);
+    let without_bcc = MESSAGE.replace("Bcc: cat@example.net\r\n", "");
+    let (id_header, message) = unsigned.split_once("\r\n").unwrap();
+    assert!(id_header.starts_with("X-Posthouse-Delivery: "));
+    assert_eq!(message, without_bcc);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

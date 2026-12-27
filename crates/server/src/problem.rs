@@ -304,6 +304,7 @@ impl From<Refused> for Problem {
             ),
             Refused::TooManyRecipients(_) => ("too-many-recipients", "The message is to too many"),
             Refused::NotAHeader => ("bad-message", "The message's headers can't be read"),
+            Refused::AnotherSender => ("bad-message", "The message names another sender"),
         };
         Self {
             detail,

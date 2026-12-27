@@ -22,7 +22,9 @@ of `workspaces` hold this:
 
 A message is sent only if:
 
-- its From header names one person, at the Address it is sent from;
+- it has one From header, which names one person, at the Address it is sent from. A group is
+  refused, and so are a second From header and anyone there without an address: `From: Boss,
+  joel@example.org` would be signed with a name nobody checked;
 - that Address delivers into the Mailbox it is sent from, at a Domain that is
   Sending-ready or Receiving;
 - the Workspace is allowed to send;
@@ -38,7 +40,10 @@ A message is sent only if:
   are refused there, and nothing is stored. The `From ` line that a mailbox file
   puts first is never text, so it is allowed, and isn't sent;
 - it has at most 1,000 recipients, each counted once. Postfix takes no more for
-  one message (`smtpd_recipient_limit`), so more could never go.
+  one message (`smtpd_recipient_limit`), so more could never go;
+- from a Device, it has no `Sender` header and none that begins with `Resent-`. Mail apps can show
+  whoever they name, and our signature would vouch for it. No app of ours writes one. A file may
+  have them, and is sent [without them](#handing-it-to-postfix).
 
 An operator's `send-file` and a Device's `send` go by the same checks (`Envelope` and `may_send` in
 `crates/server/src/deliver.rs`). What the Address, the Domain and the Workspace allow is asked with
@@ -132,9 +137,9 @@ sudo systemd-run --pipe --wait --collect --quiet \
    [keeps it](deleted-mail.md#what-the-server-removes-and-when) from the clean-up job for a day,
    and from then on the Delivery does.
 2. In one transaction, with the Mailbox held, it checks that the draft has no Delivery, that it is
-   as the person sent it, and the rules above. Then it moves the Message from Drafts to Sent, adds the
-   Delivery, queues its `deliver` job, and keeps the Action's result. A crash leaves all of it or
-   none, and the Device sends the Action again.
+   as the person sent it, and the rules above. Then it moves the Message from Drafts to Sent, adds
+   the Delivery, queues its `deliver` job, and keeps the Action's result. A crash leaves all of it
+   or none, and the Device sends the Action again.
 
 The Delivery has the draft's ID, and is what stops it being sent twice. Two Devices that send one
 draft at the same moment take turns, and the second is told it has been sent.
@@ -167,6 +172,8 @@ A Delivery is a row of `deliveries`:
 | `trying_since` | Its 5 days of trying ([How long it is tried for](#how-long-it-is-tried-for)). |
 | `taken_handovers` | Which of them Postfix is known to have taken, by its answer or its report. |
 | `late_alerted_at` | When Joel was told it hadn't gone after an hour. |
+| `first_tried_in` | Only for [one a Device tried before a restore](#one-a-device-tried-before-a-restore): the History it was first tried in. |
+| `doubt_alerted_at` | When Joel was last told of such a one. |
 
 A Delivery goes with its Mailbox. Its changes aren't audited, since there are so
 many, but settling an uncertain one is
@@ -177,8 +184,8 @@ many, but settling an uncertain one is
 The `deliver` job reads its Delivery, and does nothing unless it is waiting. It
 hands it over in these steps:
 
-1. It reads the stored message, and takes out every `Bcc` header (and
-   `Resent-Bcc`). The parser that read the recipients says where each header
+1. It reads the stored message, and takes out every `Bcc` and `Sender` header, and
+   every one that begins with `Resent-`. The parser that read the recipients says where each header
    starts and ends, so one that is badly laid out goes too. It adds a header
    on top with the Delivery's ID and which handover this is, such as
    `X-Posthouse-Delivery: 5b0c…e6:1`, and [signs](#signing) the result.
@@ -328,6 +335,10 @@ handover is in doubt:
 5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:1  since 2026-12-22 11:08:16 UTC, Workspace …, recipients: 3
 ```
 
+**One marked `FIRST TRIED BEFORE A RESTORE` has
+[steps of its own](#one-a-device-tried-before-a-restore).** Don't settle it by these. It may have
+gone under another ID, so finding no line with its name proves nothing.
+
 1. Look for that name in the outbound Postfix's log (locally,
    `bin/dev logs outbound`; in production,
    `sudo journalctl -u posthouse-postfix-outbound`). Postfix logs it with its own queue ID as it reads
@@ -340,7 +351,9 @@ handover is in doubt:
    it:** close it as sent. `removed (canceled)`, or neither, or no line with the
    name at all, means it didn't: resend it, or close it as not sent, which
    [tells its sender](#telling-the-sender). The header line alone proves nothing,
-   since Postfix logs it before it has the whole message.
+   since Postfix logs it before it has the whole message. Nor does finding no line,
+   unless the log goes back to before the Delivery was made: it
+   [keeps 30 days at most](#its-log).
 
 A command settles only the handover it names, and only while that one is
 uncertain. So two people who settle the same one can't send it twice, even if it
@@ -359,18 +372,42 @@ can be one the database doesn't know.
 A Device can send a draft, hear no answer, and try again once the server has been restored. The
 server may have accepted the first try, and the record of that went with the restore. So the
 Delivery it makes now is uncertain from the start, as if at its first handover, and nobody is sent
-anything until Joel settles it. Its alert has `first_tried_before_a_restore=true`.
+anything until Joel settles it.
 
-**Postfix's log doesn't have this Delivery's ID,** since any that went had another. Look instead for
-handovers that the database knows nothing of:
+**It is marked wherever Joel looks,** since the ordinary steps would have him send a second copy.
+`first_tried_in` keeps the mark. The alert says that a Device first tried it before a restore, and
+so does `list-uncertain`, with when each restore since then was:
 
-1. In the log from when the backup ends to the restore, list the IDs in the `X-Posthouse-Delivery`
-   lines.
-2. Look each up in `deliveries`. One that isn't there was made after the backup, and may be this
-   message.
-3. If all are there, this message never went: resend it. If any isn't, the log can't say whose it
-   was, since it names nobody. Unless its time or its number of recipients rules it out, close this
-   one as not sent. Its sender is then told that, as far as we can tell, it didn't arrive.
+```
+5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:1  since 2026-12-22 11:08:16 UTC, Workspace …, recipients: 3
+  FIRST TRIED BEFORE A RESTORE, so it may have gone under another ID. Not finding this one in Postfix's log proves nothing. Restores since, in UTC: 2026-12-20 09:30:00, 2026-12-21 14:02:11
+```
+
+**The alert comes again each day** until it is settled, from the hourly clean-up. No job comes back
+to it, and the app shows its sender that it was sent. The clean-up also gives the first alert, if
+the server stopped before it could.
+
+To settle one, look for a handover that the database knows nothing of:
+
+1. Look for this Delivery's own ID in Postfix's log, with any handover number. If there is one with
+   `(queue active)`, close it as sent: it was resent, and a later restore lost that.
+2. **Make sure the log is all there.** Every restore that `list-uncertain` names lost some time:
+   from the moment its backup went back to, until the restore. The log must have the whole of each.
+   See when it begins, with
+   `sudo journalctl -u posthouse-postfix-outbound -o short-iso | head -n 2`. It keeps 30 days and
+   1 GB at most, a new server begins an empty one, and a Mac can send what has waited for 90 days.
+   **If any of it is missing, or no restore is on record, stop here and close it as not sent.** A
+   log that shows nothing because it is gone looks the same as one where nothing went.
+3. For each of those times, list the IDs in the `X-Posthouse-Delivery` lines. There may be none.
+4. Look each up in `deliveries`. One that isn't there was made after the backup, and may be this
+   message under its first ID.
+5. If every one is there, or there were none, this message never went: resend it. If any isn't, the
+   log can't say whose it was, since it names nobody. Unless its time or its number of recipients
+   rules it out, close this one as not sent.
+
+Closing it as not sent [tells its sender](#telling-the-sender) that, as far as we can tell, it
+didn't arrive. They can ask the recipient, which we can't. Resent, it goes under its own ID, so if
+it is uncertain again it has no mark, and the ordinary steps settle it.
 
 ### The client and the log
 

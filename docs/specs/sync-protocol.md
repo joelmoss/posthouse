@@ -1356,12 +1356,12 @@ too:
 | `draft-changed` | The draft is gone, is no draft any more, or has another `raw`. |
 | `draft-in-trash` | The draft is in Trash. |
 | `sending-not-allowed` | The Workspace can't send, for example during the receive-only trial, or its sending is paused. |
-| `from-not-allowed` | From isn't exactly one Address that delivers into this Mailbox. |
+| `from-not-allowed` | From isn't exactly one Address that delivers into this Mailbox: one header, with no group in it and nobody without an address. |
 | `domain-not-ready` | That Address's Domain isn't Sending-ready or Receiving. |
 | `no-recipients` | Nobody is in To, Cc or Bcc. |
 | `bad-recipients` | Somebody there has no address, or one that mail can't be sent to. |
 | `too-many-recipients` | There are over 1,000. |
-| `bad-message` | A line among its headers is no header. The engine never builds such a message, so this is a bug. |
+| `bad-message` | A line among its headers is no header, or there is a `Sender` header or one that begins with `Resent-`. The engine never builds such a message, so this is a bug. |
 
 Neither `title` nor `detail` ever holds an address, or anything a message says. A later server will
 have more reasons, so the engine takes one it doesn't know as it does the others: nothing was sent,

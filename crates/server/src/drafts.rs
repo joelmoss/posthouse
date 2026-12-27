@@ -142,9 +142,9 @@ pub(crate) struct Send<'a> {
     pub(crate) message_id: Uuid,
     pub(crate) raw: &'a str,
     pub(crate) answers: Option<Uuid>,
-    /// Whether the Device first tried it in another history. The server may have accepted it there,
-    /// and a restore lost the record.
-    pub(crate) may_have_gone: bool,
+    /// The history the Device first tried it in, if that isn't the server's. It may have been
+    /// accepted there, and a restore lost the record.
+    pub(crate) lost_history: Option<Uuid>,
 }
 
 pub(crate) struct Sent {
@@ -169,8 +169,9 @@ pub(crate) async fn send(
         message_id,
         raw,
         answers,
-        may_have_gone,
+        lost_history,
     } = send;
+    let may_have_gone = lost_history.is_some();
     // One that a restore gave another ID is known by its raw message, whatever became of it since.
     let known = sqlx::query!(
         r#"SELECT EXISTS (SELECT 1 FROM deliveries
@@ -204,7 +205,11 @@ pub(crate) async fn send(
         }
     }
     let upload = upload.ok_or_else(Problem::raw_not_uploaded)?;
-    let envelope = Envelope::of(&upload.parsed, upload.only_headers)?;
+    let envelope = Envelope::of(&upload.parsed, &upload.headers)?;
+    // It isn't only left out, as from a file: nobody typed it, since no app of ours writes one.
+    if upload.headers.name_another_sender {
+        return Err(Refused::AnotherSender.into());
+    }
     match deliver::may_send(held, &envelope, Some(mailbox_id)).await {
         // The job asks both again, should Joel have it sent.
         Err(Refused::NotAllowed | Refused::NotSendingReady) if may_have_gone => {}
@@ -242,7 +247,7 @@ pub(crate) async fn send(
         .await?;
     }
     let hash = &upload.hash;
-    let delivery = deliver::make(held, mailbox_id, sent_id, hash, &envelope, may_have_gone).await?;
+    let delivery = deliver::make(held, mailbox_id, sent_id, hash, &envelope, lost_history).await?;
     let saved_because = match there {
         Some(there) if there.is_draft => SavedBecause::Changed,
         _ => SavedBecause::Deleted,

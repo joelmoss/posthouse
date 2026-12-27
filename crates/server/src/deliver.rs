@@ -49,6 +49,15 @@ pub const MAX_RECIPIENTS: usize = 1000;
 pub const ID_HEADER: &str = "X-Posthouse-Delivery";
 
 const UNCERTAIN: &str = "a Delivery is uncertain: Postfix may or may not have it";
+/// Told apart by its text, so that nobody takes a log without its name for proof that it never
+/// went.
+const DOUBTFUL: &str = "a Delivery is uncertain: a Device first tried it before a restore, so it \
+                        may have gone under another ID, and Postfix's log can't rule that out by \
+                        this one";
+
+/// The headers that name a sender other than From. Nothing is ever sent with one, since it would be
+/// signed as if the Domain vouched for it.
+const OTHER_SENDERS: &[&str] = &["Sender", "Resent-*"];
 
 /// Why a message wasn't sent. None of them holds an address.
 #[derive(Debug)]
@@ -58,6 +67,8 @@ pub enum Refused {
     /// A line among its headers is no header, or has a name mail can't hold.
     /// It may be the start of its text.
     NotAHeader,
+    /// It has a Sender header, or one that begins with Resent-, which names somebody From doesn't.
+    AnotherSender,
     NoRecipients,
     /// These headers, of its To, Cc and Bcc, name somebody with no address,
     /// who wouldn't be sent it.
@@ -80,8 +91,12 @@ impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::From => f.write_str(
-                "the message's From must name one person, at the Address it is sent from",
+                "the message must have one From header, naming one person, at the Address it is \
+                 sent from",
             ),
+            Self::AnotherSender => {
+                f.write_str("the message has a Sender header, or one that begins with Resent-")
+            }
             Self::NotAHeader => f.write_str(
                 "a line among the message's headers isn't a header. Put an empty line before its \
                  text, and only letters, digits and hyphens in a header's name",
@@ -101,7 +116,7 @@ impl fmt::Display for Refused {
                 "mail can't be sent to {count} of the addresses in To, Cc and Bcc"
             ),
             Self::NoSuchAddress => {
-                f.write_str("the From Address doesn't deliver into any Workspace's Mailbox")
+                f.write_str("the From Address doesn't deliver into a Mailbox this can be sent from")
             }
             Self::NotSendingReady => f.write_str("the From Address's Domain isn't Sending-ready"),
             Self::NotAllowed => {
@@ -126,6 +141,25 @@ impl From<jobs::Error> for Refused {
     }
 }
 
+/// What a raw message's headers say that decides whether it may be sent, beside who they name.
+pub struct Headers {
+    /// Whether every line before its text belongs to one.
+    only: bool,
+    /// Whether From is one header, holding one person and nothing else.
+    from_one_person: bool,
+    pub(crate) name_another_sender: bool,
+}
+
+impl Headers {
+    pub(crate) fn of(raw: &[u8]) -> Self {
+        Self {
+            only: posthouse_mime::only_headers_before_the_body(raw),
+            from_one_person: posthouse_mime::is_from_one_person(raw),
+            name_another_sender: posthouse_mime::has_header(raw, OTHER_SENDERS),
+        }
+    }
+}
+
 /// What a message says of who sends it and who gets it. There is none for a message that could
 /// never be sent, whoever may send.
 pub(crate) struct Envelope {
@@ -137,21 +171,21 @@ pub(crate) struct Envelope {
 }
 
 impl Envelope {
-    /// The message's, or why it can't be sent. `only_headers` is what
-    /// `posthouse_mime::only_headers_before_the_body` says of it.
+    /// The message's, or why it can't be sent.
     pub(crate) fn of(
         parsed: &posthouse_mime::ParsedMessage,
-        only_headers: bool,
+        headers: &Headers,
     ) -> Result<Self, Refused> {
-        let [from] = &parsed.from[..] else {
-            return Err(Refused::From);
+        let from = match &parsed.from[..] {
+            [from] if headers.from_one_person => from,
+            _ => return Err(Refused::From),
         };
         let sender = from.address.clone();
         let base = BaseAddress::of(&sender)
             .filter(|_| sendable(&sender))
             .ok_or(Refused::From)?;
         let recipients = recipients(parsed)?;
-        if !only_headers {
+        if !headers.only {
             return Err(Refused::NotAHeader);
         }
         Ok(Self {
@@ -205,61 +239,99 @@ pub(crate) async fn may_send(
     })
 }
 
-/// A Delivery just made. It is logged only once it is committed.
+/// A Delivery just made. It is announced only once it is committed.
 pub(crate) struct Made {
     id: Uuid,
     mailbox_id: Uuid,
     message_id: Uuid,
     recipients: usize,
-    may_have_gone: bool,
+    lost_history: Option<Uuid>,
 }
 
 impl Made {
-    pub(crate) fn log(&self) {
+    /// Logs it, or tells Joel if only he can have it sent.
+    pub(crate) async fn announce(&self, db: &PgPool) {
         let Self {
             id: delivery_id,
             mailbox_id,
             message_id,
             recipients,
-            may_have_gone,
+            lost_history,
         } = self;
-        if *may_have_gone {
-            tracing::error!(
-                %delivery_id, handover = FIRST_HANDOVER, first_tried_before_a_restore = true,
-                "{UNCERTAIN}"
-            );
-        } else {
+        let Some(first_tried_in) = *lost_history else {
             tracing::info!(
                 %delivery_id, %mailbox_id, %message_id, recipients,
                 "a Delivery is waiting"
             );
+            return;
+        };
+        if let Err(error) = tell_of_doubtful(db, *delivery_id, first_tried_in).await {
+            // It is accepted all the same, and the clean-up tells him again.
+            tracing::warn!(%delivery_id, %error, "couldn't record that Joel was told");
         }
     }
 }
 
 const FIRST_HANDOVER: i32 = 1;
 
+/// Tells Joel of a Delivery that a Device first tried before a restore, and then records that he
+/// was. In that order, since stopping between the two then tells him twice and not never.
+async fn tell_of_doubtful(
+    db: &PgPool,
+    delivery_id: Uuid,
+    first_tried_in: Uuid,
+) -> sqlx::Result<()> {
+    tracing::error!(%delivery_id, handover = FIRST_HANDOVER, %first_tried_in, "{DOUBTFUL}");
+    sqlx::query!(
+        "UPDATE deliveries SET doubt_alerted_at = now() WHERE id = $1",
+        delivery_id
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Tells Joel of every Delivery first tried before a restore that he has yet to settle, if nobody
+/// told him, as when the server stopped just after it was made, or if that was a day ago. No job
+/// comes back to one, and its sender sees it as sent. Run by the hourly clean-up.
+pub async fn remind_of_doubtful(db: &PgPool) -> sqlx::Result<()> {
+    let doubtful = sqlx::query!(
+        r#"SELECT id, first_tried_in AS "first_tried_in!" FROM deliveries
+           WHERE state = 'uncertain' AND first_tried_in IS NOT NULL AND handovers = $1
+             AND (doubt_alerted_at IS NULL OR doubt_alerted_at <= now() - interval '1 day')
+           ORDER BY id"#,
+        FIRST_HANDOVER
+    )
+    .fetch_all(db)
+    .await?;
+    for delivery in doubtful {
+        tell_of_doubtful(db, delivery.id, delivery.first_tried_in).await?;
+    }
+    Ok(())
+}
+
 /// Makes the Delivery that takes a Message to its recipients, and queues its job. The Mailbox must
 /// be held.
 ///
-/// One that `may_have_gone` already, in a history that a restore ended, is uncertain from the start
-/// and has no job, so only Joel can have it sent. The handover in doubt is its first.
+/// One first tried in a `lost_history`, which a restore ended, may have gone already. It is
+/// uncertain from the start and has no job, so only Joel can have it sent. The handover in doubt is
+/// its first, and it keeps that history, which says that its own ID proves nothing.
 pub(crate) async fn make(
     conn: &mut PgConnection,
     mailbox_id: Uuid,
     message_id: Uuid,
     raw_hash: &Hash,
     envelope: &Envelope,
-    may_have_gone: bool,
+    lost_history: Option<Uuid>,
 ) -> sqlx::Result<Made> {
-    let (state, handovers) = match may_have_gone {
-        true => ("uncertain", FIRST_HANDOVER),
-        false => ("waiting", 0),
+    let (state, handovers) = match lost_history {
+        Some(_) => ("uncertain", FIRST_HANDOVER),
+        None => ("waiting", 0),
     };
     let id = sqlx::query_scalar!(
         "INSERT INTO deliveries (workspace_id, mailbox_id, message_id, raw_hash, sender,
-                                 recipients, state, handovers)
-         SELECT workspace_id, id, $2, $3, $4, $5, $6, $7 FROM mailboxes WHERE id = $1
+                                 recipients, state, handovers, first_tried_in)
+         SELECT workspace_id, id, $2, $3, $4, $5, $6, $7, $8 FROM mailboxes WHERE id = $1
          RETURNING id",
         mailbox_id,
         message_id,
@@ -267,11 +339,12 @@ pub(crate) async fn make(
         envelope.sender,
         &envelope.recipients,
         state,
-        handovers
+        handovers,
+        lost_history
     )
     .fetch_one(&mut *conn)
     .await?;
-    if !may_have_gone {
+    if lost_history.is_none() {
         jobs::queue(conn, job(id, Duration::ZERO)).await?;
     }
     Ok(Made {
@@ -279,7 +352,7 @@ pub(crate) async fn make(
         mailbox_id,
         message_id,
         recipients: envelope.recipients.len(),
-        may_have_gone,
+        lost_history,
     })
 }
 
@@ -295,8 +368,7 @@ pub async fn send(
     raw: Vec<u8>,
 ) -> Result<Uuid, Refused> {
     let parsed = ingest::read(&raw);
-    let only_headers = posthouse_mime::only_headers_before_the_body(&raw);
-    let envelope = Envelope::of(&parsed, only_headers)?;
+    let envelope = Envelope::of(&parsed, &Headers::of(&raw))?;
     if !envelope.sender.eq_ignore_ascii_case(address) {
         return Err(Refused::From);
     }
@@ -344,11 +416,11 @@ pub async fn send(
         message_id,
         &hash,
         &envelope,
-        false,
+        None,
     )
     .await?;
     write.commit().await?;
-    made.log();
+    made.announce(db).await;
     Ok(made.id)
 }
 
@@ -416,6 +488,9 @@ pub(crate) struct Subject {
     handovers: i32,
     /// Nothing once the Delivery is gone, with its Mailbox.
     pub(crate) state: Option<String>,
+    /// Whether it may have gone under another ID too, so that a log without this one proves
+    /// nothing.
+    pub(crate) first_tried_before_a_restore: bool,
 }
 
 impl Subject {
@@ -442,17 +517,26 @@ pub(crate) async fn subject(
     let Some(id) = delivery_id(payload) else {
         return Ok(None);
     };
-    let now = sqlx::query!("SELECT state, handovers FROM deliveries WHERE id = $1", id)
-        .fetch_optional(conn)
-        .await?;
-    let (state, handovers) = match now {
-        Some(now) => (Some(now.state), now.handovers),
-        None => (None, 0),
-    };
-    Ok(Some(Subject {
-        id,
-        handovers,
-        state,
+    let now = sqlx::query!(
+        r#"SELECT state, handovers, first_tried_in IS NOT NULL AS "first_tried_before_a_restore!"
+           FROM deliveries WHERE id = $1"#,
+        id
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(Some(match now {
+        Some(now) => Subject {
+            id,
+            handovers: now.handovers,
+            state: Some(now.state),
+            first_tried_before_a_restore: now.first_tried_before_a_restore,
+        },
+        None => Subject {
+            id,
+            handovers: 0,
+            state: None,
+            first_tried_before_a_restore: false,
+        },
     }))
 }
 
@@ -689,10 +773,12 @@ async fn hand_over(
 }
 
 /// The message as Postfix is given it, and as it must arrive: with no `Bcc`,
-/// with the name of this handover on top, and signed. It is laid out properly
-/// first, or Postfix would do that after it was signed.
+/// nor a sender beside its From, with the name of this handover on top, and
+/// signed. It is laid out properly first, or Postfix would do that after it was
+/// signed.
 fn as_sent(mut message: Vec<u8>, name: &str, signer: &Signer) -> Result<Vec<u8>, jobs::Error> {
-    posthouse_mime::strip_headers(&mut message, &["Bcc", "Resent-Bcc", ID_HEADER]);
+    posthouse_mime::strip_headers(&mut message, &["Bcc", ID_HEADER]);
+    posthouse_mime::strip_headers(&mut message, OTHER_SENDERS);
     posthouse_mime::lay_out(&mut message);
     if !message.ends_with(b"\r\n") {
         message.extend(b"\r\n");
@@ -990,16 +1076,60 @@ pub struct Uncertain {
     pub recipients: i32,
     /// When it was made uncertain, in UTC.
     pub since: String,
+    /// The history a Device first tried it in, if a restore came after that and nobody has settled
+    /// it since. It may have gone under another ID, so a log without this one proves nothing.
+    pub first_tried_in: Option<Uuid>,
+    /// When each history since that one began, in UTC, for one with `first_tried_in`: the restores
+    /// that may each have lost the record of it.
+    pub restored_at: Vec<String>,
+}
+
+/// As `list-uncertain` lists it.
+impl fmt::Display for Uncertain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}  since {} UTC, Workspace {}, recipients: {}",
+            self.id, self.handover, self.since, self.workspace_id, self.recipients
+        )?;
+        if self.first_tried_in.is_none() {
+            return Ok(());
+        }
+        let restores = match &self.restored_at[..] {
+            [] => "none on record".to_owned(),
+            restores => restores.join(", "),
+        };
+        write!(
+            f,
+            "\n  FIRST TRIED BEFORE A RESTORE, so it may have gone under another ID. Not finding \
+             this one in Postfix's log proves nothing. Restores since, in UTC: {restores}"
+        )
+    }
 }
 
 /// Every uncertain Delivery, oldest first.
 pub async fn list_uncertain(db: &PgPool) -> sqlx::Result<Vec<Uncertain>> {
     sqlx::query_as!(
         Uncertain,
-        r#"SELECT id, handovers AS handover, workspace_id,
-                  cardinality(recipients) AS "recipients!",
-                  to_char(state_changed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "since!"
-           FROM deliveries WHERE state = 'uncertain' ORDER BY state_changed_at, id"#
+        r#"SELECT d.id, d.handovers AS handover, d.workspace_id,
+                  cardinality(d.recipients) AS "recipients!",
+                  to_char(d.state_changed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+                      AS "since!",
+                  tried.first_tried_in AS "first_tried_in?",
+                  -- A restore can lose the row of the history it was tried in. Then every restore
+                  -- on record may matter. The oldest history began with the server.
+                  ARRAY(SELECT to_char(h.began_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+                        FROM histories h
+                        WHERE tried.first_tried_in IS NOT NULL
+                          AND h.began_at > coalesce(
+                              (SELECT began_at FROM histories WHERE id = tried.first_tried_in),
+                              (SELECT min(began_at) FROM histories))
+                        ORDER BY h.began_at) AS "restored_at!"
+           FROM deliveries d,
+                LATERAL (SELECT CASE WHEN d.handovers = $1 THEN d.first_tried_in END
+                             AS first_tried_in) tried
+           WHERE d.state = 'uncertain' ORDER BY d.state_changed_at, d.id"#,
+        FIRST_HANDOVER
     )
     .fetch_all(db)
     .await
