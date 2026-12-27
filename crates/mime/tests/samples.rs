@@ -5,7 +5,8 @@ use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use posthouse_mime::{
     Attachment, BodyText, ParsedMessage, Person, TransferEncoding, body, decode_part, decode_span,
-    lay_out, only_headers_before_the_body, parse, strip_headers, subject_key, with_crlf,
+    has_header, is_from_one_person, lay_out, only_headers_before_the_body, parse, strip_headers,
+    subject_key, with_crlf,
 };
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
@@ -918,6 +919,47 @@ fn a_header_naming_somebody_with_no_address_is_known() {
         let parsed = parse(format!("{headers}\r\n\r\nHi").as_bytes());
         assert_eq!(parsed.without_address, named, "{headers:?}");
     }
+}
+
+#[test]
+fn only_one_from_header_holding_one_person_is_from_one_person() {
+    for (headers, is_one) in [
+        ("From: joel@example.com", true),
+        ("from : \"Moss, Joel\"\r\n <joel@example.com>", true),
+        ("From: joel@example.com (Joel)", true),
+        ("Subject: Hi", false),
+        ("From:", false),
+        ("From: Joel", false),
+        ("From: joel@example.com, ann@example.com", false),
+        // What `parse` reads as Joel alone.
+        ("From: Boss, joel@example.com", false),
+        (
+            "From: joel@example.com\r\nFrom: \"ceo@bank.example\"",
+            false,
+        ),
+        ("From: joel@example.com\r\nFROM:", false),
+        ("From: ceo@bank.example:joel@example.com;", false),
+        ("From: joel@example.com, Nobody:;", false),
+    ] {
+        let raw = format!("{headers}\r\nTo: bob@example.org\r\n\r\nHi");
+        assert_eq!(is_from_one_person(raw.as_bytes()), is_one, "{headers:?}");
+    }
+    assert!(!is_from_one_person(b""));
+}
+
+#[test]
+fn a_name_with_a_star_is_every_header_that_begins_so() {
+    let raw = "resent-from: a@example.com\r\nSubject: Hi\r\nResent-: x\r\n\
+               Resent-Anything : b\r\n c\r\nResents: kept\r\n\r\nResent-To: the body's\r\n";
+    let names = &["Resent-*"][..];
+    assert!(has_header(raw.as_bytes(), names));
+    let mut left = raw.as_bytes().to_vec();
+    strip_headers(&mut left, names);
+    assert_eq!(
+        String::from_utf8(left.clone()).unwrap(),
+        "Subject: Hi\r\nResents: kept\r\n\r\nResent-To: the body's\r\n"
+    );
+    assert!(!has_header(&left, names));
 }
 
 #[test]

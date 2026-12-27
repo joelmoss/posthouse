@@ -156,6 +156,8 @@ pub fn parse(raw: &[u8]) -> ParsedMessage {
 /// What a header is, and where it ends, is the parser's word alone, as it is
 /// for [`parse`]. A second opinion here could leave in a `Bcc` that `parse`
 /// read a recipient from, however oddly it was laid out.
+///
+/// A name that ends in `*`, such as `Resent-*`, is every one that begins so.
 pub fn strip_headers(raw: &mut Vec<u8>, names: &[&str]) {
     let Some(message) = MessageParser::new().parse_headers(raw) else {
         return;
@@ -164,11 +166,7 @@ pub fn strip_headers(raw: &mut Vec<u8>, names: &[&str]) {
         .root()
         .headers()
         .iter()
-        .filter(|header| {
-            names
-                .iter()
-                .any(|name| header.raw_name().eq_ignore_ascii_case(name))
-        })
+        .filter(|header| is_named(header, names))
         .map(|header| {
             // With whatever the parser passed over at the start of its line.
             // Left behind, a space would join the next header to the last.
@@ -180,6 +178,43 @@ pub fn strip_headers(raw: &mut Vec<u8>, names: &[&str]) {
     for header in going.into_iter().rev() {
         raw.drain(header);
     }
+}
+
+/// Whether a raw message has a header with one of these names, as [`strip_headers`] takes them.
+pub fn has_header(raw: &[u8], names: &[&str]) -> bool {
+    let message = MessageParser::new().parse_headers(raw);
+    message.is_some_and(|message| {
+        let root = message.root();
+        root.headers().iter().any(|header| is_named(&header, names))
+    })
+}
+
+fn is_named(header: &Header<'_>, names: &[&str]) -> bool {
+    let has = header.raw_name().as_bytes();
+    names.iter().any(|name| match name.strip_suffix('*') {
+        Some(start) => has
+            .get(..start.len())
+            .is_some_and(|has| has.eq_ignore_ascii_case(start.as_bytes())),
+        None => has.eq_ignore_ascii_case(name.as_bytes()),
+    })
+}
+
+/// Whether a raw message has one `From` header, which holds one person with an address and nothing
+/// else. [`parse`] gives the people it can: it passes over anyone without an address, a group's
+/// name, and a second header that names nobody. Another program may show any of those.
+pub fn is_from_one_person(raw: &[u8]) -> bool {
+    let Some(message) = MessageParser::new().parse_headers(raw) else {
+        return false;
+    };
+    let root = message.root();
+    let mut headers = root.headers().iter().filter(|h| is_named(h, &["From"]));
+    if headers.next().is_none() || headers.next().is_some() {
+        return false;
+    }
+    let mut people = root.all_from().flat_map(|list| list.iter());
+    let is_one = matches!(people.next(), Some(mail_parser::Address::Mailbox(person))
+                          if address(&person).is_some());
+    is_one && people.next().is_none()
 }
 
 /// A raw message with every line ending CRLF, as mail is sent. A file saved
