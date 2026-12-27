@@ -133,7 +133,11 @@ public final class DraftKeeper {
         case kept(DraftState)
     }
 
-    private enum Problem { case tooLarge, failed }
+    private enum Problem {
+        case tooLarge, failed
+        /// Its Mailbox has gone, so nothing can be saved.
+        case noMailbox
+    }
 
     public nonisolated static let nothing = DraftContent(
         to: "", cc: "", bcc: "", subject: "", text: "")
@@ -201,6 +205,16 @@ public final class DraftKeeper {
     public var canGoToTrash: Bool {
         refresh()
         return !isReplaced && !isInTrash
+    }
+
+    /// Whether deleting it is worth offering, as far as is known without asking the engine, for a
+    /// menu. One that another Device has replaced must have text to be saved apart from that first.
+    public var canBeDeleted: Bool {
+        guard !hasEnded, !isInTrash, status != .new else { return false }
+        guard isReplaced else { return true }
+        guard status != .tooLarge, problem != .noMailbox else { return false }
+        if case .kept(let kept) = state, kept.place == .here { return true }
+        return !content().isSame(as: written)
     }
 
     private var hasEnded: Bool {
@@ -339,8 +353,8 @@ public final class DraftKeeper {
         } catch EngineError.DraftTooLarge {
             problem = .tooLarge
         } catch EngineError.NotFound {
-            // Its Mailbox has gone. The text is kept here, and is saved if that comes back.
-            problem = nil
+            // The text is kept here, and is saved if that comes back.
+            problem = .noMailbox
         } catch {
             fail(error)
         }
@@ -429,6 +443,8 @@ public final class DraftKeeper {
         case .none: return .new
         case .kept(let kept):
             if isInTrash, kept.place != .here { return .inTrash }
+            // What Drafts has is the other's, wherever this one's text got to.
+            if kept.isReplaced, kept.place != .here { return .replaced }
             switch kept.place {
             case .server: return .saved
             case .here: return .here

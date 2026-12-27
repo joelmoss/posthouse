@@ -212,15 +212,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         onDelete()
     }
 
-    private var canDelete: Bool {
-        if keeper.isInTrash { return false }
-        return switch keeper.status {
-        case .new, .ended, .replaced: false
-        // What was typed since it was replaced can't be saved apart from the other's.
-        case .tooLarge where keeper.isReplaced: false
-        default: closing == nil
-        }
-    }
+    private var canDelete: Bool { closing == nil && keeper.canBeDeleted }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {

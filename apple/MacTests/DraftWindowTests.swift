@@ -343,6 +343,14 @@ func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
     for _ in 0..<20 { await Task.yield() }
     #expect(office.composers.windows.count == 1 && !engine.draftCalls.contains("trash"))
 
+    // Nor if the store says that the server has this one's text too, and the line is still true.
+    engine.draftStates[keeper.id]?.place = .server
+    engine.draftStates[keeper.id]?.isReplaced = true
+    office.events.yield(.viewsChanged([engine.inbox]))
+    for _ in 0..<50 { await Task.yield() }
+    #expect(!controller.validateMenuItem(item))
+    #expect(controller.composer.statusLine.stringValue == DraftStatus.replaced.text)
+
     // Too large to save, so nothing sets it apart from the other's.
     engine.saveError = .DraftTooLarge
     typeIn("!", into: view)

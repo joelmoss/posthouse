@@ -498,3 +498,46 @@ private final class Writing {
     #expect(engine.draftCalls == calls)
     #expect(keeper.loss == .nothing)
 }
+
+/// Another Device has replaced it. Only text that can be saved apart from the other's can be
+/// deleted.
+@MainActor
+@Test func deletingAReplacedDraftIsOfferedOnlyIfItWouldDoSomething() async throws {
+    let writing = try Writing()
+    let (engine, keeper) = (writing.engine, writing.keeper)
+    func hear(_ place: DraftPlace) async {
+        engine.draftStates[keeper.id]?.place = place
+        engine.draftStates[keeper.id]?.isReplaced = true
+        writing.events.yield(.viewsChanged([engine.inbox]))
+        let status = place == .here ? DraftStatus.here : .replaced
+        await waitUntil { keeper.isReplaced && keeper.status == status }
+    }
+    writing.type("Hello")
+    #expect(keeper.canBeDeleted)
+    await keeper.finish()
+    #expect(keeper.canBeDeleted)
+    // Nothing typed since, wherever the text is said to be.
+    for place in [DraftPlace.server, .replaced] {
+        await hear(place)
+        #expect(!keeper.canBeDeleted, "\(place)")
+    }
+
+    // Typed into, and then the server rejected the save.
+    writing.type("Hello again")
+    #expect(keeper.canBeDeleted)
+    await keeper.finish()
+    await hear(.here)
+    #expect(keeper.canBeDeleted)
+    await keeper.finishToLeave()
+    #expect(keeper.canGoToTrash)
+
+    // The text is too large, or its Mailbox has gone, so no save sets it apart.
+    await hear(.replaced)
+    for error in [EngineError.DraftTooLarge, .NotFound] {
+        engine.saveError = error
+        writing.type("Hello, \(error)")
+        #expect(keeper.canBeDeleted)
+        await keeper.finish()
+        #expect(!keeper.canBeDeleted && !keeper.canGoToTrash, "\(error)")
+    }
+}
