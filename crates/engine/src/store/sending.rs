@@ -276,37 +276,72 @@ impl Writes<'_> {
     }
 
     /// Notes that the send at `position` is about to be tried, with the server in `history`, if
-    /// nobody noted a first try before. Returns the Action, or `None` if it has been withdrawn, or
-    /// is for another raw message than `raw` by now.
+    /// nobody noted a first try before. Returns the Action, and whether this is its first try, or
+    /// `None` if it has been withdrawn, or is for another raw message than `raw` by now.
     pub(crate) fn begin_send(
         &self,
         position: Position,
         raw: &str,
         history: Uuid,
-    ) -> Result<Option<Action>> {
-        let noted = self
+    ) -> Result<Option<(Action, bool)>> {
+        let noted: Option<Option<Uuid>> = self
             .tx
             .prepare_cached(
-                "UPDATE outbox_drafts SET first_tried_in = coalesce(first_tried_in, ?3)
-                 WHERE position = ?1 AND raw = ?2 RETURNING first_tried_in",
+                "SELECT first_tried_in FROM outbox_drafts WHERE position = ?1 AND raw = ?2",
             )?
-            .query_row(params![position, raw, history], |row| row.get::<_, Uuid>(0))
+            .query_row(params![position, raw], |row| row.get(0))
             .optional()?;
-        let Some(first) = noted else {
+        let Some(before) = noted else {
             return Ok(None);
         };
+        let first = before.unwrap_or(history);
+        self.note_first_try(position, Some(first))?;
         let action: String = self
             .tx
             .prepare_cached("SELECT action FROM outbox WHERE position = ?1")?
             .query_row([position], |row| row.get(0))?;
-        let mut action: Action = serde_json::from_str(&action)?;
-        if let Change::Send { first_tried_in, .. } = &mut action.change {
-            *first_tried_in = first;
-        }
+        Ok(Some((serde_json::from_str(&action)?, before.is_none())))
+    }
+
+    /// Sets when the send at `position` was first tried, in its Action too, which has the nil UUID
+    /// until then.
+    fn note_first_try(&self, position: Position, first: Option<Uuid>) -> Result<()> {
         self.tx
-            .prepare_cached("UPDATE outbox SET action = ?2 WHERE position = ?1")?
-            .execute(params![position, serde_json::to_string(&action)?])?;
-        Ok(Some(action))
+            .prepare_cached("UPDATE outbox_drafts SET first_tried_in = ?2 WHERE position = ?1")?
+            .execute(params![position, first])?;
+        self.tx
+            .prepare_cached(
+                "UPDATE outbox SET action = json_set(action, '$.first_tried_in', ?2)
+                 WHERE position = ?1",
+            )?
+            .execute(params![position, first.unwrap_or_default().to_string()])?;
+        Ok(())
+    }
+
+    /// The server refused the first try of the send at `position` since it is in another History
+    /// than `history`, so it has never had it, and the send is one that was never tried.
+    pub(crate) fn forget_first_try(&self, position: Position, history: Uuid) -> Result<()> {
+        let send: Option<(Uuid, Uuid, String, i64)> = self
+            .tx
+            .prepare_cached(
+                "SELECT d.mailbox_id, d.draft, d.raw, o.queued_at
+                 FROM outbox_drafts d JOIN outbox o ON o.position = d.position
+                 WHERE d.position = ?1 AND d.first_tried_in = ?2",
+            )?
+            .query_row(params![position, history], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?;
+        let Some((mailbox_id, draft, raw, queued_at)) = send else {
+            return Ok(());
+        };
+        self.note_first_try(position, None)?;
+        // A Resync that got ahead of the answer left the draft as it was, since the server makes
+        // the Message of a send that was tried.
+        match Written::by_id(self.tx, mailbox_id, draft)? {
+            Some(written) => self.save_if_lost_since(&written, &raw, history, queued_at),
+            None => Ok(()),
+        }
     }
 
     /// Takes a send out of the outbox that the server can't have. Its draft is a draft again.

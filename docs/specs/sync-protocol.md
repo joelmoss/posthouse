@@ -1286,9 +1286,14 @@ What the raw message of a draft holds, and what makes the same draft give the sa
 - `answers` is the Message this one replies to, which gains Answered, or `null`. One that is gone
   is passed over, and the message goes all the same.
 - `first_tried_in` is the [History](#histories) the Device was in when it first
-  tried this send, and stays the same on every retry, even under a new ID. A batch refused because
-  the server was restored counts as a try, since an earlier one may have been accepted without the
-  Device hearing. See [below](#a-send-first-tried-before-a-restore).
+  tried this send, and stays the same on every retry, even under a new ID. See
+  [below](#a-send-first-tried-before-a-restore).
+- **A first try refused with `410 changes-expired` was no try.** The send goes in a batch by itself,
+  the server applies nothing of one that names another History, and no other request ever held the
+  send. So it can't have been accepted. The Device forgets the try, and the next one is the first.
+  This holds only if every request before the refusal was answered, as by a `401` before a refresh.
+  If an earlier one got no answer, it may have been accepted, and `first_tried_in` stays. So it does
+  if the Device can't tell, as when the app was killed before it could note the refusal.
 - The app shows "Waiting to send" until the Action is `applied`. `applied`
   means the server has accepted the message for delivery, not that it has
   been delivered; a later bounce reaches the Mailbox as new mail.

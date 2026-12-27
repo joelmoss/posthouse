@@ -491,8 +491,11 @@ message goes out once or not at all, and until the server has taken it, its text
   done to the draft before it has been answered. Its raw message is offered again first, since a
   restore may have lost the upload.
 - **The first try** is noted in the write just before the request that may reach the server, with
-  the History. It is in the Action as `first_tried_in` from then on, and never changes, whatever ID
-  the Action has. Until then the server can't have it, however long the Mac has been offline.
+  the History. It is in the Action as `first_tried_in` from then on, and stays the same, whatever ID
+  the Action has. Until then the server can't have it, however long the Mac has been offline. If the
+  server refuses that very try with `410`, since it was restored, it has never had the message. So
+  the note is taken back (`forget_first_try`), and the `send` is one that was never tried. The note
+  stays if an earlier try got no answer, or if the app is killed before it is taken back.
 - **Trying again** after an answer that was lost sends the same Action under the same ID. Only
   `raw-not-uploaded`, which says that the server did nothing, gives it a new one.
 

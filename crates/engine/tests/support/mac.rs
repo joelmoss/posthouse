@@ -351,8 +351,15 @@ impl Mac {
         headers.collect()
     }
 
-    /// The server is restored from a backup in which the Mailbox held these Messages.
+    /// The server is restored from a backup in which the Mailbox held these Messages, and the Mac
+    /// hears of it.
     pub async fn restored_with(&self, messages: Vec<Message>) {
+        self.restore_server(messages);
+        self.idle_after(|| self.engine.refresh_mailboxes()).await;
+    }
+
+    /// The same, with nobody told.
+    pub fn restore_server(&self, messages: Vec<Message>) {
         self.server.restore();
         self.server.edit(self.mailbox, |mailbox| {
             mailbox.messages = messages;
@@ -364,7 +371,6 @@ impl Mac {
             mailbox.summary.version = 2;
             mailbox.oldest = 0;
         });
-        self.idle_after(|| self.engine.refresh_mailboxes()).await;
     }
 
     pub fn place(&self, id: Uuid) -> (DraftPlace, bool) {

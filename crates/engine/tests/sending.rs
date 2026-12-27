@@ -1166,6 +1166,123 @@ async fn a_send_not_tried_before_a_restore_goes() {
     }
 }
 
+/// The server is restored just before the first try gets there, and refuses it. It has never had
+/// the message, so that goes once the store has caught up, whichever of the two is first.
+#[tokio::test(start_paused = true)]
+async fn a_send_refused_for_a_restore_was_never_tried_and_goes_once() {
+    for is_synced_first in [false, true] {
+        for backup_at in ["saved", "older", "none"] {
+            let mac = Mac::new().await;
+            let none = mac.backup();
+            let draft = mac.saved("older").await;
+            let older = mac.backup();
+            mac.type_letter(draft, "hello").await;
+            mac.save(draft).await;
+            mac.settle().await;
+            let backup = match backup_at {
+                "saved" => mac.backup(),
+                "older" => older,
+                _ => none,
+            };
+            let (sending, go_on) = mac.server.gate(sends);
+            mac.send(draft).await.unwrap();
+            sending.await.unwrap();
+            mac.restore_server(backup);
+            if is_synced_first {
+                mac.engine.refresh_mailboxes();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let synced = mac.store().synced_history(mac.mailbox).unwrap();
+                assert_eq!(synced, Some(mac.server.history()));
+            }
+            go_on.send(()).unwrap();
+            mac.settle().await;
+
+            let case = format!("{backup_at}, synced first: {is_synced_first}");
+            assert_eq!(mac.went_out(), ["hello"], "{case}");
+            assert_eq!(mac.uncertain(), [""; 0], "{case}");
+            assert_eq!(mac.dropped(), [], "{case}");
+            let kept: &[&str] = if backup_at == "older" {
+                &["older"]
+            } else {
+                &[]
+            };
+            assert_eq!(mac.on_server(), kept, "{case}");
+            assert_eq!(mac.unsent(), 0, "{case}");
+        }
+    }
+}
+
+/// Each of two restores refuses a try. Then the answer to the third is lost, or it goes.
+#[tokio::test(start_paused = true)]
+async fn a_send_refused_for_two_restores_goes_once() {
+    for is_answer_lost in [false, true] {
+        let mac = Mac::new().await;
+        let draft = mac.saved("hello").await;
+        let backup = mac.backup();
+        let (sending, go_on) = mac.server.gate(sends);
+        mac.send(draft).await.unwrap();
+        sending.await.unwrap();
+        mac.restore_server(backup.clone());
+        let (sending, go_on_again) = mac.server.gate(sends);
+        go_on.send(()).unwrap();
+        mac.engine.sync_now();
+        sending.await.unwrap();
+        mac.restore_server(backup.clone());
+        if is_answer_lost {
+            let (third, go) = mac.server.gate(sends);
+            go_on_again.send(()).unwrap();
+            mac.engine.sync_now();
+            third.await.unwrap();
+            let tried_in = mac.server.history();
+            mac.server.lose_next_results();
+            go.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            mac.server.set_offline(true);
+            assert_eq!(mac.went_out(), ["hello"]);
+            mac.server.edit(mac.mailbox, |mailbox| mailbox.sent.clear());
+            mac.server.set_offline(false);
+            mac.restore_server(backup);
+            mac.settle().await;
+            assert_eq!(mac.uncertain(), ["hello"]);
+            let tries = mac.sent_actions();
+            assert!(tries.iter().all(|(.., first)| *first == tried_in));
+        } else {
+            go_on_again.send(()).unwrap();
+            mac.settle().await;
+            assert_eq!(mac.uncertain(), [""; 0]);
+        }
+        assert_eq!(mac.went_out(), ["hello"]);
+        assert_eq!(mac.dropped(), []);
+        assert_eq!(mac.on_server(), [""; 0]);
+        assert_eq!(mac.unsent(), 0);
+    }
+}
+
+/// The first try got no answer, so nobody can tell whether the server had it. The refusal that
+/// comes next doesn't change that.
+#[tokio::test(start_paused = true)]
+async fn a_send_refused_for_a_restore_after_a_try_with_no_answer_is_uncertain() {
+    let mac = Mac::new().await;
+    let draft = mac.saved("hello").await;
+    let backup = mac.backup();
+    let history = mac.server.history();
+    mac.server.fail_next(sends, Err(support::mac::cut()));
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (sending, go_on) = mac.server.gate(sends);
+    mac.engine.network_changed();
+    sending.await.unwrap();
+    mac.restore_server(backup);
+    go_on.send(()).unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0]);
+    assert_eq!(mac.uncertain(), ["hello"]);
+    let tries = mac.sent_actions();
+    assert!(tries.iter().all(|(.., first)| *first == history));
+    assert_eq!(mac.dropped(), []);
+}
+
 /// The restore lost the draft, while more had been typed than the server had. Nobody deleted it, so
 /// it goes.
 #[tokio::test(start_paused = true)]

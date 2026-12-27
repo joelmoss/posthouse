@@ -1,6 +1,6 @@
 //! Saving and sending drafts: uploading each one's raw message, then having the server take its
-//! `save_draft` or its `send`, one at a time and each by itself. This goes on beside the passes that send every other Action and fetch mail, so neither waits for the
-//! other.
+//! `save_draft` or its `send`, one at a time and each by itself. This goes on beside the passes
+//! that send every other Action and fetch mail, so neither waits for the other.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
@@ -354,8 +354,8 @@ impl Uploads {
         tell(Ended::Failed);
     }
 
-    /// Uploads the draft's raw message, and has the server save or send it. Returns whether it answered
-    /// that: it may say that it hasn't got the raw message after all.
+    /// Uploads the draft's raw message, and has the server save or send it. Returns whether it
+    /// answered that: it may say that it hasn't got the raw message after all.
     async fn save(
         &self,
         cx: &Context,
@@ -369,16 +369,27 @@ impl Uploads {
             .upload(mailbox_id, &next.hash, next.raw, &cx.stop)
             .await?;
         let mut action: Action = next.action;
+        let mut is_first_try = false;
         if let Change::Send { .. } = action.change {
             // Only now may the server have it, so a Mac that is offline can still call it off.
             let (position, hash) = (next.position, next.hash.clone());
             let begin = cx.write(move |w| w.begin_send(position, &hash, history));
             match begin.await? {
-                Some(begun) => action = begun,
+                Some(begun) => (action, is_first_try) = begun,
                 None => return Ok(true),
             }
         }
-        let results = mailbox::act(cx, mailbox_id, history, vec![action]).await?;
+        let results = match mailbox::act(cx, mailbox_id, history, vec![action]).await {
+            // The server was restored, and applied nothing. Nor can it have had this before: below
+            // here a request goes again only once the server has answered that it didn't take it.
+            Err(Failure::ChangesExpired) if is_first_try => {
+                let position = next.position;
+                cx.write(move |w| w.forget_first_try(position, history))
+                    .await?;
+                return Err(Failure::ChangesExpired);
+            }
+            results => results?,
+        };
         let is_missing = results.iter().any(|result| {
             matches!(&result.outcome, ActionOutcome::Rejected { problem }
                 if problem.name() == Some("raw-not-uploaded"))

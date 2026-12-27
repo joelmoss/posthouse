@@ -923,6 +923,32 @@ impl Writes<'_> {
         self.queue_save_change(written.mailbox_id, base, &message, now)
     }
 
+    /// Saves this text of the draft again, with its `send` behind it, if a Resync into a later
+    /// History than `before` has found that the server lost it, and nothing else brings it back.
+    pub(super) fn save_if_lost_since(
+        &self,
+        written: &Written,
+        hash: &str,
+        before: Uuid,
+        now: i64,
+    ) -> Result<()> {
+        let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
+        let of_message: Option<Option<Uuid>> = self
+            .tx
+            .prepare_cached("SELECT history FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
+            .query_row([mailbox_id, message_id], |row| row.get(0))
+            .optional()?;
+        let last = match of_message {
+            Some(Some(history)) => Some(history),
+            _ => synced_history(self.tx, mailbox_id)?,
+        };
+        if last == Some(before) || Texts::of(self.tx, mailbox_id, message_id)?.has(hash) {
+            return Ok(());
+        }
+        self.save_again(written, hash, of_message.is_some(), now)?;
+        self.send_once_saved_again(mailbox_id, message_id, hash)
+    }
+
     /// Puts a save at the end of the outbox, of the draft that `message` is, with what that says.
     fn queue_save_change(
         &self,
