@@ -7,31 +7,49 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::to_bytes;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use posthouse_engine::auth::{Auth, KeptStore};
 use posthouse_engine::engine::{
-    Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
+    Engine, EngineConfig, EngineError, Observer, SignedOutReason, SyncStatus, TokenSaveError,
+    TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
-    DraftContent, DraftPlace, DropReason, LabelChange, Store, Unwanted, View,
+    DraftContent, DraftPlace, DropReason, LabelChange, SendRefusal, Store, Unwanted, View,
 };
 use posthouse_engine::sync::AppVersion;
-use posthouse_protocol::{Change, Flag, LabelRole, NewDevice, Platform, TokenPair, label_name_key};
+use posthouse_protocol::{
+    Change, Flag, LabelRole, Message, NewDevice, Platform, TokenPair, label_name_key,
+};
 use posthouse_server::auth::password;
 use posthouse_server::db::MIGRATOR;
+use posthouse_server::deliver::{self, Edge};
+use posthouse_server::dkim::{self, Dkim};
 use posthouse_server::http::router;
 use posthouse_server::ingest::{Ingest, Outcome};
+use posthouse_server::jobs::{self, Kinds, Ran};
 use posthouse_server::live::{self, Live};
 use posthouse_server::master_key::MasterKey;
+use posthouse_server::outbound::Outbound;
+use posthouse_server::rspamd::Rspamd;
+use posthouse_server::sending;
 use posthouse_server::state::{AppState, Settings};
 use posthouse_server::storage::Storage;
 use posthouse_server::storage::blobs::Memory;
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
-use tokio::sync::{Notify, watch};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, watch};
 use uuid::Uuid;
 
 const SIGN_IN_ADDRESS: &str = "joel@example.net";
@@ -46,6 +64,10 @@ const PING: Duration = Duration::from_secs(1);
 
 /// How long the test waits for something that should happen.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// How many servers run at once. Each has up to [`CONNECTIONS`] to Postgres, which takes 100.
+static SERVERS: Semaphore = Semaphore::const_new(4);
+const CONNECTIONS: u32 = 5;
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_message_sent_to_a_local_address_reaches_the_store_through_a_nudge(db: PgPool) {
@@ -559,7 +581,12 @@ async fn a_reply_after(db: PgPool, moved_to: LabelRole) {
 
 /// A Device of Joel's, synced.
 async fn signed_in(server: &Server, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
-    let tokens = Auth::new(&server.url, app())
+    signed_in_at(&server.url, data_dir).await
+}
+
+/// As [`signed_in`], with the server at this URL.
+async fn signed_in_at(url: &str, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
+    let tokens = Auth::new(url, app())
         .unwrap()
         .sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device())
         .await
@@ -567,7 +594,7 @@ async fn signed_in(server: &Server, data_dir: PathBuf) -> (Engine, Arc<Recorder>
     let recorder = Arc::new(Recorder::default());
     let config = EngineConfig {
         data_dir,
-        server_url: server.url.clone(),
+        server_url: url.to_owned(),
         app: app(),
         signed_in: None,
     };
@@ -909,6 +936,809 @@ async fn two_devices_that_change_labels_offline_agree_once_both_are_back(db: PgP
     }
 }
 
+/// It goes from Drafts to Sent on the Device that sent it and on another, and Postfix is given one
+/// copy, for everyone it names and without its Bcc.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_that_is_sent_is_under_sent_on_both_devices_and_goes_once(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+
+    let draft = mac.write("hello").await;
+    mac.send(draft).await;
+
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["hello"]).await;
+        assert_eq!(device.store.dropped_actions().unwrap(), []);
+    }
+    let sent = mac.messages(LabelRole::Sent).remove(0).id;
+    assert_eq!(office.deliveries().await, [(sent, "waiting".into())]);
+    office.hand_over().await;
+    let handed = office.handed();
+    assert_eq!(handed.len(), 1);
+    assert_eq!(
+        handed[0].recipients,
+        ["ada@example.org", "secret@example.org"]
+    );
+    assert!(handed[0].message.contains("\r\n\r\nhello"));
+    assert!(!handed[0].message.contains("secret@example.org"));
+    assert_eq!(office.deliveries().await, [(sent, "handed_over".into())]);
+    for device in [&mac, &phone] {
+        device.engine.stop().await;
+        let warnings = device.recorder.warnings.lock().unwrap();
+        assert!(warnings.is_empty(), "{warnings:#?}");
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_sent_offline_goes_once_the_device_is_back(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    mac.line.cut();
+
+    let draft = mac.write("hello").await;
+    mac.send(draft).await;
+
+    assert_eq!(mac.store.sending(mac.mailbox).unwrap().len(), 1);
+    assert_eq!(mac.shows(), texts(&["hello"], &[]));
+    assert_eq!(office.deliveries().await, []);
+    mac.come_back();
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["hello"]).await;
+    }
+    office.assert_went_once("hello").await;
+}
+
+/// The Device can't tell whether the server has it, so it asks again.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_send_whose_answer_is_lost_makes_one_delivery(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    office.server.lose_next_send(Lost::Answer, &mac.line);
+
+    let draft = mac.write("hello").await;
+    mac.send(draft).await;
+    mac.line.until_cut().await;
+
+    phone.until_it_shows(&[], &["hello"]).await;
+    assert_eq!(office.deliveries().await.len(), 1);
+    assert_eq!(mac.store.sending(mac.mailbox).unwrap().len(), 1);
+    assert_eq!(mac.shows(), texts(&["hello"], &[]));
+    mac.come_back();
+    mac.until_it_shows(&[], &["hello"]).await;
+    assert_eq!(office.server.sends_heard(), 2);
+    assert_eq!(mac.store.dropped_actions().unwrap(), []);
+    office.assert_went_once("hello").await;
+}
+
+/// More was typed here, so the last save finds the other's text, and what is sent is a copy.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_saved_elsewhere_before_its_last_save_is_sent_as_typed_here(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone, draft) = office.saved_draft("mine").await;
+    let there = phone.open(mac.message_of(draft)).await;
+    mac.line.cut();
+    phone.type_and_save(there, "theirs").await;
+    phone.until_it_shows(&["theirs"], &[]).await;
+
+    mac.type_in(draft, "mine, and more").await;
+    mac.send(draft).await;
+    mac.come_back();
+
+    for device in [&mac, &phone] {
+        device
+            .until_it_shows(&["theirs"], &["mine, and more"])
+            .await;
+    }
+    assert_eq!(mac.store.dropped_actions().unwrap(), []);
+    office.assert_went_once("mine, and more").await;
+}
+
+/// Nothing more was typed here, so there is no save to find it out.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_saved_elsewhere_after_its_last_save_isnt_sent_until_asked_again(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone, draft) = office.saved_draft("mine").await;
+    let there = phone.open(mac.message_of(draft)).await;
+    mac.line.cut();
+    phone.type_and_save(there, "theirs").await;
+    phone.until_it_shows(&["theirs"], &[]).await;
+
+    mac.send(draft).await;
+    mac.come_back();
+
+    let kept = mac.told("draft-changed", "mine").await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["mine", "theirs"], &[]).await;
+    }
+    assert_eq!(office.deliveries().await, []);
+    mac.send(kept).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["theirs"], &["mine"]).await;
+    }
+    assert_eq!(mac.store.dropped_actions().unwrap(), []);
+    office.assert_went_once("mine").await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_sent_elsewhere_first_goes_once_and_is_kept_here(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone, draft) = office.saved_draft("hello").await;
+    let there = phone.open(mac.message_of(draft)).await;
+    mac.line.cut();
+    phone.send(there).await;
+    phone.until_it_shows(&[], &["hello"]).await;
+
+    mac.send(draft).await;
+    mac.come_back();
+
+    mac.told("already-sent", "hello").await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["hello"], &["hello"]).await;
+    }
+    office.assert_went_once("hello").await;
+}
+
+/// The last save says that it was sent, so the send is never asked for.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_sent_elsewhere_before_its_last_save_isnt_sent_again(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone, draft) = office.saved_draft("hello").await;
+    let there = phone.open(mac.message_of(draft)).await;
+    mac.line.cut();
+    phone.send(there).await;
+    phone.until_it_shows(&[], &["hello"]).await;
+
+    mac.type_in(draft, "hello again").await;
+    mac.send(draft).await;
+    mac.come_back();
+
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["hello again"], &["hello"]).await;
+    }
+    let dropped = mac.store.dropped_actions().unwrap();
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0].reason, DropReason::SentElsewhere);
+    let kept = dropped[0].draft.as_ref().unwrap();
+    assert_eq!(kept.content, letter("hello again"));
+    assert_eq!(office.server.sends_heard(), 1);
+    office.assert_went_once("hello").await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_refused_since_the_workspace_may_not_send_goes_once_it_may(db: PgPool) {
+    let office = Office::open(&db).await;
+    let paused = sending::pause(&db, office.workspace, "looks like spam").await;
+    assert!(paused.unwrap());
+    let (mac, phone, draft) = office.refused("sending-not-allowed").await;
+
+    office.allow().await;
+
+    mac.send(draft).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["hello"]).await;
+    }
+    assert_eq!(mac.store.dropped_actions().unwrap(), []);
+    office.assert_went_once("hello").await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_refused_since_its_domain_isnt_ready_goes_once_it_is(db: PgPool) {
+    let office = Office::open(&db).await;
+    office.stage("verified").await;
+    let (mac, phone, draft) = office.refused("domain-not-ready").await;
+
+    office.stage("sending_ready").await;
+
+    mac.send(draft).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["hello"]).await;
+    }
+    assert_eq!(mac.store.dropped_actions().unwrap(), []);
+    office.assert_went_once("hello").await;
+}
+
+/// The other Device deleted it while this one was offline, so only the server knows.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_deleted_elsewhere_isnt_sent_until_it_is_out_of_trash(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone, draft) = office.saved_draft("hello").await;
+    let message = mac.message_of(draft);
+    mac.line.cut();
+    let trash = [mac.label(LabelRole::Trash)];
+    phone.change_labels(message, &trash, &[]).await;
+    phone.until_it_shows(&[], &[]).await;
+
+    mac.send(draft).await;
+    mac.come_back();
+
+    assert_eq!(mac.told("draft-in-trash", "hello").await, draft);
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &[]).await;
+        let deleted = device.messages(LabelRole::Trash);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!((deleted[0].id, &*deleted[0].snippet), (message, "hello"));
+    }
+    let again = mac.engine.send_draft(mac.mailbox, draft).await;
+    assert!(
+        matches!(again, Err(EngineError::SendRefused(SendRefusal::InTrash))),
+        "{again:?}"
+    );
+    assert_eq!(office.deliveries().await, []);
+
+    mac.change_labels(message, &[], &trash).await;
+    mac.until_it_shows(&["hello"], &[]).await;
+    assert_eq!(mac.open(message).await, draft);
+    mac.send(draft).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["hello"]).await;
+    }
+    assert_eq!(mac.store.dropped_actions().unwrap(), []);
+    office.assert_went_once("hello").await;
+}
+
+/// It went, and the server was then restored from a backup that has the draft.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_send_that_a_restore_forgot_is_uncertain_and_never_goes_again(db: PgPool) {
+    a_send_tried_before_a_restore(db, Lost::Answer, true).await;
+}
+
+/// The backup is from before the draft was saved.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_send_that_a_restore_forgot_with_its_draft_is_uncertain(db: PgPool) {
+    a_send_tried_before_a_restore(db, Lost::Answer, false).await;
+}
+
+/// It never reached the server, and nobody can tell.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_send_lost_on_its_way_before_a_restore_is_uncertain_and_never_goes(db: PgPool) {
+    a_send_tried_before_a_restore(db, Lost::Request, true).await;
+}
+
+/// A send waits for its answer as the server is restored. Sending is on again when the Device comes
+/// back, so only the Delivery's being uncertain stops it.
+async fn a_send_tried_before_a_restore(db: PgPool, lost: Lost, has_draft: bool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let before = mac.store.synced_history(mac.mailbox).unwrap();
+    office.server.lose_next_send(lost, &mac.line);
+    let draft = mac.write("hello").await;
+    mac.send(draft).await;
+    mac.line.until_cut().await;
+    office.hand_over().await;
+    let went = office.handed().len();
+    let made = office.deliveries().await.len();
+    assert_eq!(
+        (went, made),
+        if lost == Lost::Answer { (1, 1) } else { (0, 0) }
+    );
+
+    office.restore(has_draft).await;
+    sending::turn_on(&db, "tests").await.unwrap();
+    mac.come_back();
+
+    mac.until_it_shows(&[], &["hello"]).await;
+    // The other's live connection outlasted the restore, and may have nothing to tell it yet.
+    phone.engine.sync_now();
+    phone.until_it_shows(&[], &["hello"]).await;
+    let sent = mac.messages(LabelRole::Sent).remove(0).id;
+    assert_eq!(office.deliveries().await, [(sent, "uncertain".into())]);
+    let first_tried_in: Option<Uuid> = sqlx::query_scalar("SELECT first_tried_in FROM deliveries")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(first_tried_in, before);
+    assert_ne!(mac.store.synced_history(mac.mailbox).unwrap(), before);
+    assert_eq!(mac.store.dropped_actions().unwrap(), []);
+    office.hand_over().await;
+    assert_eq!(office.handed().len(), went, "nothing more goes");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_sent_offline_as_the_server_is_restored_makes_one_delivery(db: PgPool) {
+    a_send_not_tried_before_a_restore(db, true).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_sent_offline_as_a_restore_loses_it_makes_one_delivery(db: PgPool) {
+    a_send_not_tried_before_a_restore(db, false).await;
+}
+
+/// The Device is offline from before the send until after the restore. It either hears of the
+/// restore first, and then the message goes, or tries the send in the old History, which counts as a
+/// try, and then the Delivery is uncertain.
+async fn a_send_not_tried_before_a_restore(db: PgPool, has_draft: bool) {
+    let office = Office::open(&db).await;
+    let (mac, phone, draft) = office.saved_draft("hello").await;
+    mac.line.cut();
+    mac.send(draft).await;
+    office.restore(has_draft).await;
+    sending::turn_on(&db, "tests").await.unwrap();
+
+    mac.come_back();
+
+    mac.until_it_shows(&[], &["hello"]).await;
+    phone.engine.sync_now();
+    phone.until_it_shows(&[], &["hello"]).await;
+    assert_eq!(mac.store.dropped_actions().unwrap(), []);
+    office.hand_over().await;
+    let deliveries = office.deliveries().await;
+    assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+    let went = match &*deliveries[0].1 {
+        "uncertain" => 0,
+        "handed_over" => 1,
+        other => panic!("it is {other}"),
+    };
+    assert_eq!(office.handed().len(), went);
+}
+
+/// A server with a Mailbox that may send, and a stand-in for the outbound Postfix.
+struct Office {
+    server: Server,
+    workspace: Uuid,
+    mailbox: Uuid,
+    kinds: Kinds,
+    handed: Arc<Mutex<Vec<Handed>>>,
+    dir: tempfile::TempDir,
+}
+
+impl Office {
+    async fn open(db: &PgPool) -> Office {
+        let mailbox = mailbox_at(db, ADDRESS).await;
+        let server = serve(db).await;
+        let conn = &mut setup(db).await;
+        sqlx::query(
+            "WITH bumped AS (
+                 UPDATE mailboxes SET version = version + 1 WHERE id = $1 RETURNING version
+             )
+             INSERT INTO labels (mailbox_id, version, name, role)
+             SELECT $1, version, 'Sent', 'sent' FROM bumped",
+        )
+        .bind(mailbox)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let (workspace, domain): (Uuid, Uuid) =
+            sqlx::query_as("SELECT workspace_id, id FROM domains")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        // The keys it signs with.
+        let publishing = dkim::kinds(
+            Kinds::default(),
+            &Dkim {
+                publisher: Arc::new(dkim::Logged),
+                master_key: MasterKey::local(),
+            },
+        );
+        jobs::queue(conn, dkim::publish_job(domain)).await.unwrap();
+        let published = jobs::run_next(db, &publishing).await.unwrap();
+        assert!(matches!(published, Some(Ran::Finished(_))));
+        // It has the Domain checked, and nothing plays the DNS here.
+        sqlx::query("DELETE FROM jobs")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+
+        let handed = Arc::<Mutex<Vec<Handed>>>::default();
+        let edge = Edge {
+            outbound: Outbound::at(&postfix(handed.clone()).await.to_string()),
+            // Nothing listens at port 1.
+            rspamd: Rspamd::at("127.0.0.1:1").unwrap(),
+        };
+        let office = Office {
+            kinds: deliver::kinds(Kinds::default(), db, &server.storage, &edge),
+            server,
+            workspace,
+            mailbox,
+            handed,
+            dir: tempfile::tempdir().unwrap(),
+        };
+        office.stage("sending_ready").await;
+        sending::turn_on(db, "tests").await.unwrap();
+        office.allow().await;
+        office
+    }
+
+    async fn allow(&self) {
+        let allowed = sending::allow(&self.server.db, self.workspace, "tests").await;
+        assert!(allowed.unwrap().is_some());
+    }
+
+    async fn stage(&self, stage: &str) {
+        sqlx::query("UPDATE domains SET stage = $1, dbl_clean_at = now()")
+            .bind(stage)
+            .execute(&mut setup(&self.server.db).await)
+            .await
+            .unwrap();
+    }
+
+    /// Another of Joel's Devices, synced, with a line of its own to the server.
+    async fn device(&self, name: &str) -> OnLine {
+        let line = Line::to(&self.server).await;
+        let (engine, recorder) = signed_in_at(&line.url, self.dir.path().join(name)).await;
+        OnLine {
+            store: engine.store().unwrap(),
+            engine,
+            recorder,
+            line,
+            mailbox: self.mailbox,
+        }
+    }
+
+    /// Two Devices that both have a draft with this text, and what the first calls it.
+    async fn saved_draft(&self, text: &str) -> (OnLine, OnLine, Uuid) {
+        let (mac, phone) = (self.device("mac").await, self.device("phone").await);
+        let draft = Uuid::now_v7();
+        mac.type_and_save(draft, text).await;
+        for device in [&mac, &phone] {
+            device.until_it_shows(&[text], &[]).await;
+        }
+        (mac, phone, draft)
+    }
+
+    /// Two Devices, once the first was told that the server wouldn't send "hello", and why. It is
+    /// a draft on both, and opens as the draft returned.
+    async fn refused(&self, why: &str) -> (OnLine, OnLine, Uuid) {
+        let (mac, phone) = (self.device("mac").await, self.device("phone").await);
+        let draft = mac.write("hello").await;
+        mac.send(draft).await;
+
+        assert_eq!(mac.told(why, "hello").await, draft);
+        for device in [&mac, &phone] {
+            device.until_it_shows(&["hello"], &[]).await;
+        }
+        assert_eq!(mac.open(mac.message_of(draft)).await, draft);
+        assert_eq!(self.deliveries().await, []);
+        (mac, phone, draft)
+    }
+
+    /// Runs every job that is due.
+    async fn hand_over(&self) {
+        while let Some(ran) = jobs::run_next(&self.server.db, &self.kinds).await.unwrap() {
+            assert!(matches!(ran, Ran::Finished(_)), "{ran:?}");
+        }
+    }
+
+    /// What Postfix was given.
+    fn handed(&self) -> Vec<Handed> {
+        self.handed.lock().unwrap().clone()
+    }
+
+    /// Each Delivery's Message and state.
+    async fn deliveries(&self) -> Vec<(Uuid, String)> {
+        sqlx::query_as("SELECT message_id, state FROM deliveries ORDER BY created_at")
+            .fetch_all(&self.server.db)
+            .await
+            .unwrap()
+    }
+
+    /// There is one Delivery, and once every job has run, Postfix has one copy, which says this.
+    async fn assert_went_once(&self, text: &str) {
+        self.hand_over().await;
+        let deliveries = self.deliveries().await;
+        assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+        assert_eq!(deliveries[0].1, "handed_over");
+        let handed = self.handed();
+        assert_eq!(handed.len(), 1);
+        let (_, body) = handed[0].message.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body.trim_end(), text);
+    }
+
+    /// Restores the server from a backup made before the draft was sent, or before it was saved.
+    async fn restore(&self, has_draft: bool) {
+        let mut restore = self.server.db.begin().await.unwrap();
+        let undo: &[&'static str] = if has_draft {
+            &[
+                "UPDATE message_labels c SET label_id = d.id FROM labels d, labels s
+               WHERE d.mailbox_id = c.mailbox_id AND d.role = 'drafts'
+                 AND s.id = c.label_id AND s.role = 'sent'",
+            ]
+        } else {
+            &[
+                "DELETE FROM message_labels",
+                "DELETE FROM messages",
+                "DELETE FROM threads",
+                "DELETE FROM uploads",
+            ]
+        };
+        let forget = [
+            // No trigger runs, as none does in a restore.
+            "SET LOCAL session_replication_role = replica",
+            "DELETE FROM deliveries",
+            "DELETE FROM action_results",
+            "DELETE FROM jobs",
+            "UPDATE histories SET timeline = timeline - 1",
+        ];
+        for sql in forget.iter().chain(undo) {
+            sqlx::query(*sql).execute(&mut *restore).await.unwrap();
+        }
+        restore.commit().await.unwrap();
+    }
+}
+
+/// A Device that can be cut off from the server.
+struct OnLine {
+    engine: Engine,
+    recorder: Arc<Recorder>,
+    store: Arc<Store>,
+    line: Line,
+    mailbox: Uuid,
+}
+
+impl OnLine {
+    /// Begins a draft that can be sent, and returns what to call it.
+    async fn write(&self, text: &str) -> Uuid {
+        let draft = Uuid::now_v7();
+        self.type_in(draft, text).await;
+        draft
+    }
+
+    async fn type_in(&self, draft: Uuid, text: &str) {
+        let written = self.engine.write_draft(self.mailbox, draft, letter(text));
+        written.await.unwrap();
+    }
+
+    async fn type_and_save(&self, draft: Uuid, text: &str) {
+        self.type_in(draft, text).await;
+        self.engine.save_draft(self.mailbox, draft).await.unwrap();
+    }
+
+    async fn send(&self, draft: Uuid) {
+        self.engine.send_draft(self.mailbox, draft).await.unwrap();
+    }
+
+    /// Opens the draft that this Message is, and returns what to call it.
+    async fn open(&self, message: Uuid) -> Uuid {
+        let opened = self.engine.open_draft(self.mailbox, message).await;
+        opened.unwrap().id
+    }
+
+    /// The Message that the draft is.
+    fn message_of(&self, draft: Uuid) -> Uuid {
+        let state = self.store.draft_state(self.mailbox, draft).unwrap();
+        state.unwrap().message_id
+    }
+
+    fn label(&self, role: LabelRole) -> Uuid {
+        let labels = self.store.labels(self.mailbox).unwrap();
+        labels.iter().find(|l| l.role == Some(role)).unwrap().id
+    }
+
+    async fn change_labels(&self, message: Uuid, add: &[Uuid], remove: &[Uuid]) {
+        let change = LabelChange {
+            message_ids: vec![message],
+            add: add.to_vec(),
+            remove: remove.to_vec(),
+        };
+        let changing = self.engine.change_labels(self.mailbox, vec![change], None);
+        assert_eq!(changing.await.unwrap().changes.len(), 1);
+    }
+
+    /// The Messages listed under this Label.
+    fn messages(&self, role: LabelRole) -> Vec<Message> {
+        let label_id = self.label(role);
+        let view = View {
+            mailbox_id: self.mailbox,
+            label_id,
+        };
+        let rows = self.store.rows(view, 0, 10).unwrap().into_iter();
+        rows.flat_map(|row| self.store.thread(self.mailbox, row.thread_id).unwrap())
+            .filter(|message| message.labels.contains(&label_id))
+            .collect()
+    }
+
+    /// The texts under Drafts and under Sent, each in order.
+    fn shows(&self) -> [Vec<String>; 2] {
+        [LabelRole::Drafts, LabelRole::Sent].map(|role| {
+            let messages = self.messages(role).into_iter();
+            let mut texts: Vec<_> = messages.map(|message| message.snippet).collect();
+            texts.sort();
+            texts
+        })
+    }
+
+    /// Waits until the server has all that was done here, and these are what it shows.
+    async fn until_it_shows(&self, drafts: &[&str], sent: &[&str]) {
+        let wanted = (vec![], texts(drafts, sent));
+        let shown = || (self.store.mailboxes_waiting().unwrap(), self.shows());
+        let waiting = async {
+            while shown() != wanted {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        if tokio::time::timeout(PATIENCE, waiting).await.is_err() {
+            let warnings = self.recorder.warnings.lock().unwrap();
+            assert_eq!(shown(), wanted, "{warnings:#?}");
+        }
+    }
+
+    /// Waits until the person is told that a draft with this text wasn't sent, checks that it is
+    /// for this reason, and returns the draft that has the text.
+    async fn told(&self, why: &str, text: &str) -> Uuid {
+        let dropped = || self.store.dropped_actions().unwrap();
+        let waiting = async {
+            while dropped().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let told = tokio::time::timeout(PATIENCE, waiting).await;
+        told.expect("nobody was told");
+        let mut dropped = dropped();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        let dropped = dropped.remove(0);
+        assert!(matches!(dropped.change, Change::Send { .. }));
+        let DropReason::Rejected(problem) = &dropped.reason else {
+            panic!("{dropped:?}")
+        };
+        assert_eq!(problem.name(), Some(why));
+        let draft = dropped.draft.unwrap();
+        assert_eq!(draft.content, letter(text));
+        draft.id
+    }
+
+    fn come_back(&self) {
+        self.line.is_up.send_replace(true);
+        self.engine.network_changed();
+    }
+}
+
+/// A draft that can be sent.
+fn letter(text: &str) -> DraftContent {
+    DraftContent {
+        to: "Ada <ada@example.org>".into(),
+        bcc: "secret@example.org".into(),
+        subject: format!("About {text}"),
+        text: text.into(),
+        ..DraftContent::default()
+    }
+}
+
+/// As [`OnLine::shows`] gives them.
+fn texts(drafts: &[&str], sent: &[&str]) -> [Vec<String>; 2] {
+    [drafts, sent].map(|texts| texts.iter().map(|text| (*text).to_owned()).collect())
+}
+
+/// What a Device reaches the server through.
+struct Line {
+    url: String,
+    is_up: watch::Sender<bool>,
+}
+
+impl Line {
+    async fn to(server: &Server) -> Line {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let is_up = watch::Sender::new(true);
+        let (far, up) = (server.address, is_up.subscribe());
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let mut up = up.clone();
+                if !*up.borrow() {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut far = TcpStream::connect(far).await.unwrap();
+                    let cut = async { drop(up.wait_for(|is_up| !is_up).await) };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        () = cut => {}
+                    }
+                });
+            }
+        });
+        Line { url, is_up }
+    }
+
+    /// Ends every connection, and refuses more until the Device is back.
+    fn cut(&self) {
+        self.is_up.send_replace(false);
+    }
+
+    async fn until_cut(&self) {
+        let mut up = self.is_up.subscribe();
+        let cut = tokio::time::timeout(PATIENCE, up.wait_for(|is_up| !is_up)).await;
+        drop(cut.expect("it was never cut").unwrap());
+    }
+}
+
+/// What is lost as a line is cut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// The request, before the server has it.
+    Request,
+    /// The answer, once the server has done what was asked.
+    Answer,
+}
+
+/// The sends that reach the server, and what becomes of the next.
+#[derive(Default)]
+struct Sends {
+    heard: AtomicUsize,
+    /// Which part of it is lost, and the line that is cut.
+    losing: Mutex<Option<(Lost, watch::Sender<bool>)>>,
+}
+
+/// Counts each `send`, and loses the next if a test asked for that.
+async fn lose(State(sends): State<Arc<Sends>>, request: Request, next: Next) -> Response {
+    if !request.uri().path().ends_with("/actions") {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(body) = to_bytes(body, usize::MAX).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let is_send = String::from_utf8_lossy(&body).contains(r#""type":"send""#);
+    let request = Request::from_parts(parts, body.into());
+    if !is_send {
+        return next.run(request).await;
+    }
+    sends.heard.fetch_add(1, Ordering::Relaxed);
+    let losing = sends.losing.lock().unwrap().take();
+    let Some((lost, is_up)) = losing else {
+        return next.run(request).await;
+    };
+    if lost == Lost::Answer {
+        let answer = next.run(request).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+    }
+    is_up.send_replace(false);
+    // Nothing is left to answer on.
+    std::future::pending().await
+}
+
+/// A message the outbound Postfix was given.
+#[derive(Clone, Debug)]
+struct Handed {
+    recipients: Vec<String>,
+    message: String,
+}
+
+/// Plays the outbound Postfix, which takes every message, and returns where it listens.
+async fn postfix(handed: Arc<Mutex<Vec<Handed>>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            take_message(stream, &handed).await.unwrap();
+        }
+    });
+    address
+}
+
+/// One SMTP connection, which gives one message.
+async fn take_message(stream: TcpStream, handed: &Mutex<Vec<Handed>>) -> std::io::Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    write.write_all(b"220 out.test ESMTP\r\n").await?;
+    let mut recipients = Vec::new();
+    while let Some(line) = lines.next_line().await? {
+        let reply: &[u8] = match line.split_once(':').unwrap_or((&line, "")) {
+            ("QUIT", _) => break,
+            ("RCPT TO", address) => {
+                recipients.push(address.trim_matches(['<', '>']).to_owned());
+                b"250 2.1.5 Ok\r\n"
+            }
+            ("DATA", _) => {
+                write.write_all(b"354 Go ahead\r\n").await?;
+                let mut message = String::new();
+                while let Some(line) = lines.next_line().await?.filter(|line| line != ".") {
+                    message.push_str(line.strip_prefix('.').unwrap_or(&line));
+                    message.push_str("\r\n");
+                }
+                let recipients = std::mem::take(&mut recipients);
+                handed.lock().unwrap().push(Handed {
+                    recipients,
+                    message,
+                });
+                b"250 2.0.0 Ok: queued as 4jtsmw4D7PzBYjv\r\n"
+            }
+            _ => b"250 2.0.0 Ok\r\n",
+        };
+        write.write_all(reply).await?;
+    }
+    Ok(())
+}
+
 fn app() -> AppVersion {
     AppVersion {
         platform: Platform::Mac,
@@ -1014,12 +1844,25 @@ impl Logger for Recorder {
 /// Nudge listener running.
 struct Server {
     url: String,
+    address: SocketAddr,
     db: PgPool,
     storage: Storage,
+    sends: Arc<Sends>,
     _stop: watch::Sender<bool>,
+    _turn: SemaphorePermit<'static>,
 }
 
 impl Server {
+    /// Has the next `send` lose this, whoever it is from, as this line is cut.
+    fn lose_next_send(&self, lost: Lost, line: &Line) {
+        *self.sends.losing.lock().unwrap() = Some((lost, line.is_up.clone()));
+    }
+
+    /// How many times a `send` was asked for, retries included.
+    fn sends_heard(&self) -> usize {
+        self.sends.heard.load(Ordering::Relaxed)
+    }
+
     /// Delivers a message to [`ADDRESS`], as Postfix hands it over.
     async fn deliver(&self, subject: &str) {
         self.deliver_reply(subject, None).await;
@@ -1051,7 +1894,23 @@ impl Server {
     }
 }
 
+/// Starts a server, once fewer than [`SERVERS`] run.
 async fn serve(db: &PgPool) -> Server {
+    let turn = SERVERS.acquire().await.unwrap();
+    // Not the test's own pool: sqlx gives those 20 connections between them, and a server that waits
+    // for one can wait until it gives up.
+    let pool = PgPoolOptions::new()
+        .max_connections(CONNECTIONS)
+        .connect_lazy_with((*db.connect_options()).clone());
+    // The database can only be dropped once nothing is connected to it.
+    tokio::spawn({
+        let (tests, pool) = (db.clone(), pool.clone());
+        async move {
+            tests.close_event().await;
+            pool.close().await;
+        }
+    });
+    let db = &pool;
     let mut state = AppState::new(db.clone(), Settings::default()).expect("valid settings");
     let storage = Storage {
         blobs: Arc::new(Memory::default()),
@@ -1063,9 +1922,12 @@ async fn serve(db: &PgPool) -> Server {
     live::listen(state.db.clone(), state.live.clone(), stopping.clone())
         .await
         .expect("listening for Nudges");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let sends = Arc::<Sends>::default();
+    let app = router(state)
+        .layer(middleware::from_fn_with_state(sends.clone(), lose))
+        .into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
         let mut stopping = stopping;
         axum::serve(listener, app)
@@ -1077,9 +1939,12 @@ async fn serve(db: &PgPool) -> Server {
     });
     Server {
         url: format!("http://{address}"),
+        address,
         db: db.clone(),
         storage,
+        sends,
         _stop: stop,
+        _turn: turn,
     }
 }
 
