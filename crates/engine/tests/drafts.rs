@@ -3507,6 +3507,41 @@ async fn text_typed_since_its_writer_agreed_stays_in_drafts() {
     }
 }
 
+/// A sign-out that fails starts the engine's loop again, with every window still open. Another Mac
+/// has deleted one's draft for good, or sent it, and nobody has typed in it since. Only a launch
+/// forgets that, when nothing can have it open.
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_that_fails_forgets_no_draft_that_may_be_open() {
+    let mut mac = Mac::new().await;
+    let (deleted, sent, typed) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    mac.write_and_save(deleted, "deleted").await;
+    mac.write_and_save(sent, "sent").await;
+    mac.server.delete(mac.mailbox, mac.message(deleted));
+    let message = mac.message(sent);
+    let folder = mac.server.label(mac.mailbox, LabelRole::Sent);
+    mac.server.edit(mac.mailbox, |mailbox| {
+        let version = mailbox.bump();
+        let sent = mailbox.messages.iter_mut().find(|m| m.id == message);
+        let sent = sent.unwrap();
+        (sent.labels, sent.version) = (vec![folder], version);
+    });
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    mac.write(typed, "typed").await;
+    mac.go_offline().await;
+
+    assert_eq!(mac.engine.sign_out().await, Err(EngineError::Offline));
+
+    mac.go_online().await;
+    mac.settle().await;
+    assert!(mac.is_known(deleted) && mac.is_known(sent));
+    // What was typed and never saved is saved whenever the loop starts.
+    assert_eq!(mac.on_server(), ["typed"]);
+    mac.killed().await;
+    mac.idle_after(|| mac.engine.start()).await;
+    assert!(!mac.is_known(deleted) && !mac.is_known(sent));
+    assert!(mac.is_known(typed));
+}
+
 /// It has no Message to move, so only letting it go forgets it.
 #[tokio::test(start_paused = true)]
 async fn a_new_draft_too_large_to_save_goes_only_when_it_is_let_go() {

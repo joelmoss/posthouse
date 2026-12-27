@@ -357,6 +357,7 @@ impl Engine {
             told_signing_out: Mutex::new(None),
             finishing: Mutex::new(()),
             run: Mutex::new(None),
+            has_run: AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&core);
         core.bodies.on_signed_out(Box::new(move |reason| {
@@ -1054,6 +1055,8 @@ struct Core {
     /// may both call.
     finishing: Mutex<()>,
     run: Mutex<Option<Run>>,
+    /// Whether the loop has started since the engine opened.
+    has_run: AtomicBool,
 }
 
 impl Core {
@@ -1203,7 +1206,8 @@ impl Core {
     /// closed.
     async fn run_loop(self: Arc<Self>, stop: Arc<Stop>) -> Option<Ending> {
         lock(&self.wanted).me = true;
-        self.recover_drafts().await;
+        self.recover_drafts(!self.has_run.swap(true, Ordering::SeqCst))
+            .await;
         // The live connection's first open asks for `/v1/me` too, so a
         // start fetches it once. Without a live connection, or with a slow
         // one, the loop goes ahead.
@@ -1367,11 +1371,19 @@ impl Core {
     }
 
     /// Queues what was typed into drafts and never saved, as when the app was killed. The first
-    /// pass sends it. If it can't, it stays in the store for the next launch.
-    async fn recover_drafts(&self) {
+    /// pass sends it. If it can't, it stays in the store for the next launch. At a launch, it also
+    /// forgets the drafts that have gone. The loop starts again after a sign-out that failed too,
+    /// when the app may have any of them open.
+    async fn recover_drafts(&self, is_launch: bool) {
         let Some(store) = self.store() else { return };
         let now = unix_seconds((self.clock)());
-        match mailbox::write(&store, move |w| w.recover_drafts(now)).await {
+        let recover = move |w: &Writes<'_>| {
+            if is_launch {
+                w.forget_gone_drafts()?;
+            }
+            w.save_unsaved_drafts(now)
+        };
+        match mailbox::write(&store, recover).await {
             Ok((_, views)) if views.is_empty() => {}
             Ok((_, views)) => self.observer.views_changed(views),
             Err(failure) => tracing::error!(?failure, "couldn't save the drafts left"),

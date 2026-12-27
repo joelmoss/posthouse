@@ -387,7 +387,9 @@ it back.
   undos the app still holds. An undo from before those does nothing, as it could be for another
   Device's draft. `drafts_forgotten` says where that begins. `messages_now(mailbox, messages, at)`
   says which Messages a change is for, so that the app can show one that has yet to be made.
-- **What isn't lost.** On `start()`, a draft typed and never saved is saved. A save waits however
+- **What isn't lost.** On `start()`, a draft typed and never saved is saved. The first `start()`
+  also forgets those that have gone from Drafts with nothing typed since. A later one, as after a
+  sign-out that failed, forgets none, since the app may have it open. A save waits however
   long the Mac is offline. If the server rejects one, or its Mailbox goes, the person is told, and
   the text stays in `drafts` to be saved again. A draft over 25 MB fails with `DraftTooLarge` and
   stays here.

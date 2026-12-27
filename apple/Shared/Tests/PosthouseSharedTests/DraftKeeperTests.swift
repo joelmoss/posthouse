@@ -475,3 +475,26 @@ private final class Writing {
         try await engine.openDraft(mailboxId: mailbox, messageId: message.id)
     }
 }
+
+/// Another Device has deleted it for good, and nobody has gone on writing it here. The engine keeps
+/// what it said while its window may be open.
+@MainActor
+@Test func aSignOutThatFailsDoesntWriteADraftThatHasGoneAgain() async throws {
+    let writing = try Writing()
+    let (engine, keeper) = (writing.engine, writing.keeper)
+    writing.type("Hello")
+    await keeper.finish()
+    engine.draftStates[keeper.id]?.place = .replaced
+    engine.draftStates[keeper.id]?.isListed = false
+    engine.signOutError = .Offline
+    let calls = engine.draftCalls
+
+    await #expect(throws: EngineError.Offline) { try await writing.session.signOut(warnedOf: nil) }
+    writing.events.yield(.viewsChanged([engine.inbox]))
+    await waitUntil { keeper.status == .replaced }
+    await keeper.finishToLeave()
+
+    #expect(writing.save.count == 0)
+    #expect(engine.draftCalls == calls)
+    #expect(keeper.loss == .nothing)
+}

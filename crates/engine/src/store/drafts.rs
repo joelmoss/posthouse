@@ -1296,9 +1296,8 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// What a launch does with the drafts the last one left: saves what was typed and never saved,
-    /// as when the app was killed, and forgets those whose drafts have gone.
-    pub(crate) fn recover_drafts(&self, now: i64) -> Result<()> {
+    /// Saves what was typed into any draft and never saved, as when the app was killed.
+    pub(crate) fn save_unsaved_drafts(&self, now: i64) -> Result<()> {
         for Written { id, mailbox_id, .. } in Written::to_save(self.tx)? {
             match self.save_draft(mailbox_id, id, now) {
                 // It stays here, for when it can be saved.
@@ -1306,6 +1305,12 @@ impl Writes<'_> {
                 Err(error) => return Err(error),
             }
         }
+        Ok(())
+    }
+
+    /// Forgets those whose drafts have gone, with nothing typed since. Only for a launch: a window
+    /// open on one still says what it had.
+    pub(crate) fn forget_gone_drafts(&self) -> Result<()> {
         self.tx
             .prepare_cached(
                 "DELETE FROM drafts AS d
