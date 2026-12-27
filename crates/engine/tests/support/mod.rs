@@ -14,10 +14,10 @@ use posthouse_engine::sync::transport::{
 };
 use posthouse_protocol::{
     Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Changes, Deleted,
-    DeletedKind, Flag, Label, LabelNameRefusal, LabelRole, Labels, MailboxSummary, Me, Message,
-    Messages, NewName, Nudge, PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions,
-    Refresh, SavedAs, SavedBecause, TokenPair, UserSummary, WorkspaceSummary, change_labels_of,
-    free_label_name, is_meant_for, rename_labels,
+    DeletedKind, Flag, Label, LabelNameRefusal, LabelRole, Labels, MailboxRoles, MailboxSummary,
+    Me, Message, Messages, NewName, Nudge, PasskeyOptions, PasswordSignIn, Person, Problem,
+    PublicKeyOptions, Refresh, SavedAs, SavedBecause, TokenPair, UserSummary, WorkspaceSummary,
+    change_labels_of, free_label_name, is_meant_for, is_to_be_deleted, rename_labels,
 };
 use serde::Serialize;
 use tokio::sync::{Barrier, Notify, mpsc, oneshot};
@@ -119,6 +119,8 @@ pub struct FakeMailbox {
     pub sent: BTreeSet<Uuid>,
     /// The hashes of the raw messages that an Action has moved to Trash.
     pub binned: BTreeSet<String>,
+    /// The raw messages of those that an Action deleted for good.
+    pub destroyed: BTreeSet<String>,
 }
 
 impl FakeMailbox {
@@ -394,6 +396,7 @@ impl FakeServer {
             uploads: BTreeSet::new(),
             sent: BTreeSet::new(),
             binned: BTreeSet::new(),
+            destroyed: BTreeSet::new(),
         };
         for (name, role) in [
             ("Inbox", LabelRole::Inbox),
@@ -1658,6 +1661,28 @@ fn change(
                     }
                     _ => {}
                 }
+            }
+        }
+        Change::DeleteForever { drafts, .. } => {
+            let roles = MailboxRoles {
+                drafts: drafts_label,
+                sent,
+                trash,
+            };
+            let sent = &mailbox.sent;
+            let is_deleted = |message: &mut Message| {
+                let meant = drafts.get(&message.id).map(String::as_str);
+                message_ids.contains(&message.id)
+                    && !(meant.is_some() && sent.contains(&message.id))
+                    && is_to_be_deleted(meant, &message.raw, &message.labels, roles)
+            };
+            for message in mailbox.messages.extract_if(.., is_deleted) {
+                mailbox.destroyed.insert(message.raw);
+                mailbox.deleted.push(Deleted {
+                    kind: DeletedKind::Message,
+                    id: message.id,
+                    version,
+                });
             }
         }
         Change::CreateLabel { .. } | Change::RenameLabel { .. } => {

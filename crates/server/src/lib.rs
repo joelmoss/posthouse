@@ -11,6 +11,7 @@ pub mod auth;
 pub mod checks;
 pub mod cleanup;
 pub mod db;
+pub mod deleting;
 pub mod deliver;
 pub mod delivery_report;
 pub mod dkim;

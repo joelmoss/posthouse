@@ -546,6 +546,7 @@ impl<'a> Writes<'a> {
                         starred: row.get(7)?,
                         answered: row.get(8)?,
                         labels: Vec::new(),
+                        is_deleted: false,
                     },
                     id: row.get(9)?,
                 })
@@ -583,6 +584,7 @@ impl<'a> Writes<'a> {
         if !waiting.is_empty() {
             let mut shown: HashMap<_, _> = parts.iter_mut().map(|p| (p.id, &mut p.shown)).collect();
             waiting.lay_over(&mut shown);
+            parts.retain(|part| !part.shown.is_deleted);
         }
 
         self.note_thread_views(mailbox_id, thread_id)?;

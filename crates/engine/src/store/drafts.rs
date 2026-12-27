@@ -101,6 +101,7 @@ pub(super) fn shown_new(conn: &Connection, mailbox_id: Uuid) -> Result<Shown> {
         labels: system_label(conn, mailbox_id, LabelRole::Drafts)?
             .into_iter()
             .collect(),
+        is_deleted: false,
     })
 }
 
@@ -164,15 +165,15 @@ pub(super) fn waiting_for(
 }
 
 /// A row of `drafts`.
-struct Written {
-    id: Uuid,
-    mailbox_id: Uuid,
-    message_id: Uuid,
+pub(super) struct Written {
+    pub(super) id: Uuid,
+    pub(super) mailbox_id: Uuid,
+    pub(super) message_id: Uuid,
     draft: Draft,
     /// What holds all of it. `None` if it is to be saved.
-    raw: Option<String>,
+    pub(super) raw: Option<String>,
     /// What it was written from.
-    base_raw: Option<String>,
+    pub(super) base_raw: Option<String>,
     /// The History the server had `raw` in as its Mailbox went, until a sync says what it has now.
     history: Option<Uuid>,
 }
@@ -202,7 +203,7 @@ impl Written {
         })
     }
 
-    fn by_id(conn: &Connection, mailbox_id: Uuid, id: Uuid) -> Result<Option<Written>> {
+    pub(super) fn by_id(conn: &Connection, mailbox_id: Uuid, id: Uuid) -> Result<Option<Written>> {
         Ok(conn
             .prepare_cached(&format!("{WRITTEN} WHERE id = ?1 AND mailbox_id = ?2"))?
             .query_row(params![id, mailbox_id], Written::read)
@@ -234,7 +235,11 @@ impl Written {
     }
 
     /// Two may be of one Message, when the server kept a save of one as the draft the other is.
-    fn all_of_message(conn: &Connection, mailbox_id: Uuid, id: Uuid) -> Result<Vec<Written>> {
+    pub(super) fn all_of_message(
+        conn: &Connection,
+        mailbox_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<Written>> {
         Ok(conn
             .prepare_cached(&format!(
                 "{WRITTEN} WHERE mailbox_id = ?1 AND message_id = ?2"
@@ -261,6 +266,10 @@ impl Written {
         let Some(raw) = &self.raw else {
             return Ok(DraftPlace::Here);
         };
+        // The server may have it yet, or be about to, but not for long.
+        if self.is_deleted(conn, raw)? {
+            return Ok(DraftPlace::Replaced);
+        }
         if self.is_waiting(conn, raw)? {
             return Ok(DraftPlace::Waiting);
         }
@@ -302,6 +311,12 @@ impl Written {
         Ok(answered == Some(false))
     }
 
+    /// Whether its Message was deleted for good here as it said this, and nothing has been saved
+    /// since.
+    fn is_deleted(&self, conn: &Connection, raw: &str) -> Result<bool> {
+        super::outbox::is_deleted(conn, self.mailbox_id, self.message_id, Some(raw))
+    }
+
     /// Whether its Message is what another Device or another window made of the draft, or has gone.
     /// Then what is done to that isn't for this one. It asks for what this was written from, so
     /// that text typed since changes nothing until it is saved.
@@ -309,7 +324,10 @@ impl Written {
         let Some(base) = self.base_raw.as_ref().filter(|_| self.history.is_none()) else {
             return Ok(false);
         };
-        Ok(!Texts::of(conn, self.mailbox_id, self.message_id)?.has(base))
+        Ok(
+            !Texts::of(conn, self.mailbox_id, self.message_id)?.has(base)
+                || self.is_deleted(conn, base)?,
+        )
     }
 
     /// The History the server was last known to hold this raw message of it in, or `None` if it
@@ -757,7 +775,10 @@ impl Writes<'_> {
         let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
         let message = message_of(raw, hash, message_id, now);
         self.keep_raw(hash, raw)?;
-        if let Some((position, _)) = self.untried_save(written)? {
+        // Not one that has been deleted for good since: whoever did that never saw this text.
+        if let Some((position, _)) = self.untried_save(written)?
+            && !self.is_deleted_after(mailbox_id, message_id, position)?
+        {
             // In its place, since what was done to the draft since waits for it to be there.
             self.tx
                 .prepare_cached("UPDATE outbox SET queued_at = ?2 WHERE position = ?1")?
@@ -770,7 +791,7 @@ impl Writes<'_> {
 
     /// The last save of what was written, with what its Message says, if it hasn't been tried. A
     /// save of the same Message may be another window's.
-    fn untried_save(&self, written: &Written) -> Result<Option<(Position, Message)>> {
+    pub(super) fn untried_save(&self, written: &Written) -> Result<Option<(Position, Message)>> {
         let last: Option<(Position, String)> = self
             .tx
             .prepare_cached(
@@ -796,7 +817,14 @@ impl Writes<'_> {
             .tx
             .prepare_cached("SELECT mailbox_id, raw FROM outbox_drafts WHERE position = ?1")?
             .query_row([position], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        self.replace_text(mailbox_id, message.id, position, &before, &message.raw)?;
+        self.replace_text(
+            mailbox_id,
+            message.id,
+            position,
+            &before,
+            &message.raw,
+            true,
+        )?;
         self.tx
             .prepare_cached(
                 "UPDATE outbox SET action = json_set(action, '$.raw', ?2) WHERE position = ?1",
@@ -990,7 +1018,7 @@ impl Writes<'_> {
             .execute(params![mailbox_id, message_id, base_raw, raw])?;
         // What was done to the draft since is for what the server still has.
         if let Some(base) = base_raw {
-            self.replace_text(mailbox_id, message_id, position, raw, base)?;
+            self.replace_text(mailbox_id, message_id, position, raw, base, false)?;
         }
         Ok(())
     }
@@ -1054,6 +1082,10 @@ impl Writes<'_> {
                 Change::ChangeLabels { drafts, .. } if drafts.contains_key(&old) => {
                     raws.contains(&drafts[&old])
                 }
+                // One that names no text is for mail that is no draft.
+                Change::DeleteForever { drafts, .. } => {
+                    drafts.get(&old).is_some_and(|raw| raws.contains(raw))
+                }
                 _ => runs
                     .iter()
                     .any(|(from, to)| (*from..=*to).contains(&chosen)),
@@ -1082,6 +1114,10 @@ impl Writes<'_> {
                     message_ids,
                     drafts,
                     ..
+                }
+                | Change::DeleteForever {
+                    message_ids,
+                    drafts,
                 } => {
                     rename(message_ids);
                     if let Some(meant) = drafts.remove(&old) {

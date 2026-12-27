@@ -532,6 +532,23 @@ impl From<LabelChange> for engine_store::LabelChange {
     }
 }
 
+/// A Message to delete for good, as the person saw it when they were asked.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UnwantedMessage {
+    pub message_id: Uuid,
+    /// The `raw` it had, if it was a draft.
+    pub draft: Option<String>,
+}
+
+impl From<UnwantedMessage> for engine_store::Unwanted {
+    fn from(unwanted: UnwantedMessage) -> Self {
+        Self {
+            message_id: unwanted.message_id,
+            draft: unwanted.draft,
+        }
+    }
+}
+
 /// What a change of Labels did, for an undo.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LabelsDone {
@@ -587,6 +604,9 @@ pub struct DroppedAction {
     /// Whether it was a save of a draft. What was typed is still here, and is saved again when it
     /// next changes, or the app next opens.
     pub saves_draft: bool,
+    /// Whether it was to delete them for good.
+    #[uniffi(default = false)]
+    pub deletes_forever: bool,
     pub reason: DropReason,
 }
 
@@ -604,6 +624,7 @@ impl From<engine_store::DroppedAction> for DroppedAction {
         let (mut add_labels, mut remove_labels) = (Vec::new(), Vec::new());
         let mut label_change = None;
         let saves_draft = matches!(&dropped.change, protocol::Change::SaveDraft { .. });
+        let deletes_forever = matches!(&dropped.change, protocol::Change::DeleteForever { .. });
         let message_count = u32::try_from(dropped.change.message_ids().len()).unwrap_or(u32::MAX);
         // The server names the Label that has the name only if this one can give way to it.
         let other_used = matches!(
@@ -613,7 +634,7 @@ impl From<engine_store::DroppedAction> for DroppedAction {
         let mut reason = dropped.reason.into();
         let own_name = || dropped.labels.first().map(|label| label.name.clone());
         match dropped.change {
-            protocol::Change::SaveDraft { .. } => {}
+            protocol::Change::SaveDraft { .. } | protocol::Change::DeleteForever { .. } => {}
             protocol::Change::ChangeFlags {
                 add: set,
                 remove: cleared,
@@ -659,6 +680,7 @@ impl From<engine_store::DroppedAction> for DroppedAction {
             message_count,
             subject: dropped.subject,
             saves_draft,
+            deletes_forever,
             reason,
         }
     }

@@ -16,7 +16,9 @@ use posthouse_engine::engine::{
     Engine, EngineConfig, Observer, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::{DraftContent, DraftPlace, DropReason, LabelChange, Store, View};
+use posthouse_engine::store::{
+    DraftContent, DraftPlace, DropReason, LabelChange, Store, Unwanted, View,
+};
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{Change, Flag, LabelRole, NewDevice, Platform, TokenPair, label_name_key};
 use posthouse_server::auth::password;
@@ -208,6 +210,58 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
             shown == [Flag::Read, Flag::Starred] && store.mailboxes_waiting().unwrap().is_empty()
         };
         recorder.wait_for(settled).await;
+    }
+
+    // One deletes it for good, and writes a draft that it empties. The other ends with neither, nor
+    // with the body it had.
+    let [(mac, heard), (phone, phone_heard)] = &devices[..] else {
+        unreachable!("two were made")
+    };
+    phone.body(mailbox, message, false).await.unwrap();
+    let bodies = dir.path().join("phone/bodies");
+    let kept = || std::fs::read_dir(&bodies).unwrap().count();
+    assert_eq!(kept(), 1);
+    let store = mac.store().unwrap();
+    let labels = store.labels(mailbox).unwrap();
+    let trash = labels.iter().find(|l| l.role == Some(LabelRole::Trash));
+    let delete = LabelChange {
+        message_ids: vec![message],
+        add: vec![trash.unwrap().id],
+        remove: vec![],
+    };
+    let moved = mac.change_labels(mailbox, vec![delete], None).await;
+    assert_eq!(moved.unwrap().changes.len(), 1);
+    let mail = Unwanted {
+        message_id: message,
+        draft: None,
+    };
+    let deleted = mac.delete_forever(mailbox, vec![mail], vec![]).await;
+    assert_eq!(deleted.unwrap(), [message]);
+    let is_settled = || store.mailboxes_waiting().unwrap().is_empty();
+    let draft = Uuid::new_v4();
+    let content = DraftContent {
+        text: "never mind".into(),
+        ..DraftContent::default()
+    };
+    mac.write_draft(mailbox, draft, content).await.unwrap();
+    mac.save_draft(mailbox, draft).await.unwrap();
+    heard.wait_for(is_settled).await;
+    mac.delete_emptied_draft(mailbox, draft).await.unwrap();
+    heard.wait_for(is_settled).await;
+    let phone_store = phone.store().unwrap();
+    let is_gone = || phone_store.thread_of(mailbox, message).unwrap().is_none() && kept() == 0;
+    phone_heard.wait_for(is_gone).await;
+    let counts: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM messages), (SELECT count(*) FROM uploads)")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        counts,
+        (0, 2),
+        "the clean-up job hears of both raw messages"
+    );
+    for (engine, recorder) in &devices {
         engine.stop().await;
         assert!(recorder.warnings.lock().unwrap().is_empty());
     }

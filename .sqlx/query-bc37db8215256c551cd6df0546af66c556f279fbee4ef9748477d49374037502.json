@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO uploads (mailbox_id, raw_hash)\n         SELECT mailbox_id, raw_hash FROM messages\n         WHERE mailbox_id = $1 AND id = ANY($2) ORDER BY raw_hash\n         ON CONFLICT (mailbox_id, raw_hash) DO UPDATE SET held_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc37db8215256c551cd6df0546af66c556f279fbee4ef9748477d49374037502"
+}

@@ -338,6 +338,33 @@ impl Engine {
         Ok(done.await?.into())
     }
 
+    /// Deletes Messages for good, once the person has agreed to that, and returns those it deleted.
+    /// Any that has left Trash since they were asked stays, as does a draft that says something
+    /// else.
+    /// It is kept, shown and sent as `set_flag`'s is, and can't be undone. `writing` is what the
+    /// drafts open in a window are called: what those say stays there, to be gone on with.
+    pub async fn delete_forever(
+        &self,
+        mailbox_id: Uuid,
+        messages: Vec<UnwantedMessage>,
+        writing: Vec<Uuid>,
+    ) -> Result<Vec<Uuid>, EngineError> {
+        let messages = messages.into_iter().map(Into::into).collect();
+        let deleted = self.inner.delete_forever(mailbox_id, messages, writing);
+        Ok(deleted.await?)
+    }
+
+    /// Deletes a draft for good that was begun here, whose window is closing with nothing in it, as
+    /// if it had never been begun. A save the server hasn't heard of is withdrawn. What the server
+    /// has goes only if it is still what was last saved here.
+    pub async fn delete_emptied_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+    ) -> Result<(), EngineError> {
+        Ok(self.inner.delete_emptied_draft(mailbox_id, id).await?)
+    }
+
     /// Where the outbox stands, for `as_of` in a change that the person chooses now, and that is
     /// made after those before it.
     pub fn outbox_position(&self) -> Result<i64, EngineError> {

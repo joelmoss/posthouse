@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use posthouse_protocol::{
     Action, ActionOutcome, ActionResult, Change, Flag, Label, LabelRole, MAX_ACTION_MESSAGES,
-    MAX_ACTIONS, Problem, change_labels_of, is_meant_for,
+    MAX_ACTIONS, MailboxRoles, Problem, change_labels_of, is_meant_for, is_to_be_deleted,
 };
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -20,7 +20,7 @@ use uuid::Uuid;
 use super::drafts::{messages_now, shown_new, waiting_for};
 use super::labels::{current_label, labels_before, labels_now};
 use super::meant::{Meant, Texts, meant_by, messages_meant};
-use super::reads::{LABELS_OF, labels_of, system_label};
+use super::reads::{LABELS_OF, labels_of, mailbox_roles, system_label};
 use super::{Error, Result, Store, Writes};
 
 /// The most bytes of Actions sent in one batch: the server takes 64 KiB, and
@@ -90,6 +90,8 @@ pub(super) struct Shown {
     pub(super) answered: bool,
     /// The IDs of its Labels.
     pub(super) labels: Vec<Uuid>,
+    /// Whether it was deleted for good here, so it shows nowhere.
+    pub(super) is_deleted: bool,
 }
 
 impl Shown {
@@ -113,7 +115,11 @@ impl Shown {
                 }
             }
             // What a draft says is laid over it apart from this, by `drafts.rs`.
-            Change::CreateLabel { .. } | Change::RenameLabel { .. } | Change::SaveDraft { .. } => {}
+            // Nor does one that is deleted show anything, which `Waiting` sees to.
+            Change::CreateLabel { .. }
+            | Change::RenameLabel { .. }
+            | Change::SaveDraft { .. }
+            | Change::DeleteForever { .. } => {}
             Change::ChangeFlags { add, remove, .. } => {
                 for flag in add {
                     *self.flag(*flag) = true;
@@ -127,7 +133,8 @@ impl Shown {
 
     /// Whether it puts its Thread in the View of this Label. One in Trash counts only towards that.
     pub(super) fn is_listed_under(&self, label: Uuid, trash: Option<Uuid>) -> bool {
-        self.labels.contains(&label)
+        !self.is_deleted
+            && self.labels.contains(&label)
             && (trash == Some(label) || !trash.is_some_and(|trash| self.labels.contains(&trash)))
     }
 
@@ -173,9 +180,8 @@ pub(super) struct Waiting {
     changes: Vec<(Change, Option<i64>)>,
     /// Where a Message goes that one of them leaves with no Label.
     inbox: Option<Uuid>,
-    /// Which are drafts and which have been sent, if any of them is meant for a draft.
-    drafts: Option<Uuid>,
-    sent: Option<Uuid>,
+    /// Which are drafts, have been sent and are in Trash, if any of them asks.
+    roles: MailboxRoles,
 }
 
 impl Waiting {
@@ -212,21 +218,25 @@ impl Waiting {
                 }
                 Change::RenameLabel { .. } => continue,
                 // It says what the changes around it were meant for.
-                Change::SaveDraft { .. } => {}
+                Change::SaveDraft { .. } | Change::DeleteForever { .. } => {}
                 Change::DeleteLabel { label_id } => deleted.push(*label_id),
             }
             changes.push((change, result));
         }
-        let with_role = |role, is_wanted: bool| match is_wanted {
-            true => system_label(conn, mailbox_id, role),
-            false => Ok(None),
+        let inbox = match changes.is_empty() {
+            true => None,
+            false => system_label(conn, mailbox_id, LabelRole::Inbox)?,
         };
-        let is_any_meant = changes.iter().any(|(change, _)| names_text(change));
+        let asks =
+            |change: &Change| names_text(change) || matches!(change, Change::DeleteForever { .. });
+        let roles = match changes.iter().any(|(change, _)| asks(change)) {
+            true => mailbox_roles(conn, mailbox_id)?,
+            false => MailboxRoles::default(),
+        };
         Ok(Waiting {
-            inbox: with_role(LabelRole::Inbox, !changes.is_empty())?,
-            drafts: with_role(LabelRole::Drafts, is_any_meant)?,
-            sent: with_role(LabelRole::Sent, is_any_meant)?,
             changes,
+            inbox,
+            roles,
         })
     }
 
@@ -253,10 +263,16 @@ impl Waiting {
                 if saves.contains(&at) {
                     texts.insert(*message_id, raw.clone());
                 }
+                // The server keeps a save of a draft that is gone as a new one.
+                if let Some(shown) = messages.get_mut(message_id).filter(|s| s.is_deleted) {
+                    shown.is_deleted = false;
+                    shown.labels = self.roles.drafts.into_iter().collect();
+                    (shown.read, shown.starred, shown.answered) = (true, false, false);
+                }
                 continue;
             }
             let replay = |shown: &mut Shown| {
-                if result.is_none_or(|version| shown.version < version) {
+                if !shown.is_deleted && result.is_none_or(|version| shown.version < version) {
                     shown.replay(change, self.inbox);
                 }
             };
@@ -265,20 +281,26 @@ impl Waiting {
                     messages.values_mut().for_each(|shown| replay(shown));
                     continue;
                 }
-                Change::ChangeLabels { drafts, .. } => Some(drafts),
+                Change::ChangeLabels { drafts, .. } | Change::DeleteForever { drafts, .. } => {
+                    Some(drafts)
+                }
                 _ => None,
             };
             for message_id in change.message_ids() {
                 let Some(shown) = messages.get_mut(message_id) else {
                     continue;
                 };
-                let is_for = |meant: &String| {
-                    let now = texts.get(message_id).map(String::as_str);
-                    let now = now.or(text).unwrap_or(&shown.raw);
-                    is_meant_for(meant, now, &shown.labels, self.drafts, self.sent)
-                };
+                let now = texts.get(message_id).map(String::as_str);
+                let now = now.or(text).unwrap_or(&shown.raw);
                 let meant = drafts.and_then(|drafts| drafts.get(message_id));
-                if meant.is_none_or(is_for) {
+                let MailboxRoles { drafts, sent, .. } = self.roles;
+                if let Change::DeleteForever { .. } = change {
+                    let meant = meant.map(String::as_str);
+                    shown.is_deleted |= result.is_none_or(|version| shown.version < version)
+                        && is_to_be_deleted(meant, now, &shown.labels, self.roles);
+                } else if meant
+                    .is_none_or(|meant| is_meant_for(meant, now, &shown.labels, drafts, sent))
+                {
                     replay(shown);
                 }
             }
@@ -325,7 +347,12 @@ impl Waiting {
 
 /// Whether the change is only for a draft that has the text it names.
 fn names_text(change: &Change) -> bool {
-    matches!(change, Change::ChangeLabels { drafts, .. } if !drafts.is_empty())
+    match change {
+        Change::ChangeLabels { drafts, .. } | Change::DeleteForever { drafts, .. } => {
+            !drafts.is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// The changes waiting on any of the Thread's Messages.
@@ -430,7 +457,9 @@ impl Held {
                     !self.changed.is_empty() || labels_changed(change).iter().any(is_used)
                 }
                 Change::DeleteLabel { .. } => !self.changed.is_empty() || !self.used.is_empty(),
-                Change::ChangeFlags { .. } | Change::SaveDraft { .. } => false,
+                Change::ChangeFlags { .. }
+                | Change::SaveDraft { .. }
+                | Change::DeleteForever { .. } => false,
             }
     }
 
@@ -454,9 +483,10 @@ fn labels_changed(change: &Change) -> Vec<Uuid> {
             let nested = nested.iter().map(|new| new.label_id);
             nested.chain([*label_id]).collect()
         }
-        Change::ChangeLabels { .. } | Change::ChangeFlags { .. } | Change::SaveDraft { .. } => {
-            Vec::new()
-        }
+        Change::ChangeLabels { .. }
+        | Change::ChangeFlags { .. }
+        | Change::SaveDraft { .. }
+        | Change::DeleteForever { .. } => Vec::new(),
     }
 }
 
@@ -500,9 +530,10 @@ fn next_batch(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Action>> {
 fn labels_named(change: &Change) -> Vec<&Uuid> {
     match change {
         Change::ChangeLabels { add, remove, .. } => add.iter().chain(remove).collect(),
-        Change::ChangeFlags { .. } | Change::CreateLabel { .. } | Change::SaveDraft { .. } => {
-            Vec::new()
-        }
+        Change::ChangeFlags { .. }
+        | Change::CreateLabel { .. }
+        | Change::SaveDraft { .. }
+        | Change::DeleteForever { .. } => Vec::new(),
         Change::RenameLabel { label_id, .. } | Change::DeleteLabel { label_id } => vec![label_id],
     }
 }
@@ -541,7 +572,27 @@ fn next_save(
     Ok(None)
 }
 
-/// What the Message shows, or `None` if the store doesn't hold it.
+/// Splits what an Action is to name into as many as it takes: Messages, each with its raw message
+/// if it is a draft.
+pub(super) fn batches(
+    messages: impl Iterator<Item = (Uuid, Option<String>)>,
+) -> Vec<(Vec<Uuid>, BTreeMap<Uuid, String>)> {
+    let mut batches: Vec<(Vec<Uuid>, BTreeMap<_, _>)> = Vec::new();
+    for (message_id, raw) in messages {
+        let has_room = |(message_ids, drafts): &&mut (Vec<Uuid>, BTreeMap<_, _>)| {
+            message_ids.len() < MAX_ACTION_MESSAGES && drafts.len() < MAX_ACTION_DRAFTS
+        };
+        let batch = match batches.last_mut().filter(has_room) {
+            Some(batch) => batch,
+            None => batches.push_mut(Default::default()),
+        };
+        batch.0.push(message_id);
+        batch.1.extend(raw.map(|raw| (message_id, raw)));
+    }
+    batches
+}
+
+/// What the Message shows, or `None` if the store doesn't hold it, or it was deleted for good here.
 pub(super) fn shown(
     conn: &Connection,
     mailbox_id: Uuid,
@@ -552,6 +603,29 @@ pub(super) fn shown(
 
 /// [`shown`], for a draft with this text, which may be another window's than the last one saved.
 fn shown_with(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+    text: Option<&str>,
+) -> Result<Option<Shown>> {
+    let shown = laid_over(conn, mailbox_id, message_id, text)?;
+    Ok(shown.filter(|shown| !shown.is_deleted))
+}
+
+/// Whether the Message was deleted for good here, which has yet to sync. With `text`, whether a
+/// draft with that was.
+pub(super) fn is_deleted(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+    text: Option<&str>,
+) -> Result<bool> {
+    let shown = laid_over(conn, mailbox_id, message_id, text)?;
+    Ok(shown.is_some_and(|shown| shown.is_deleted))
+}
+
+/// The Message with the outbox laid over it, or `None` if there is neither.
+fn laid_over(
     conn: &Connection,
     mailbox_id: Uuid,
     message_id: Uuid,
@@ -570,6 +644,7 @@ fn shown_with(
                 version: row.get(3)?,
                 raw: row.get(4)?,
                 labels: Vec::new(),
+                is_deleted: false,
             })
         })
         .optional()?;
@@ -731,9 +806,8 @@ impl Writes<'_> {
             .iter()
             .map(|label| label.id)
             .collect();
-        let role = |role| system_label(self.tx, mailbox_id, role);
-        let inbox = role(LabelRole::Inbox)?;
-        let roles = (role(LabelRole::Drafts)?, role(LabelRole::Sent)?);
+        let inbox = system_label(self.tx, mailbox_id, LabelRole::Inbox)?;
+        let roles = mailbox_roles(self.tx, mailbox_id)?;
         let mut done = LabelsDone::default();
         // Every draft altered, with the text that was for.
         let mut drafts = Vec::new();
@@ -776,19 +850,8 @@ impl Writes<'_> {
                 }
             }
             // The whole change goes to the server, which may know of others to these Messages.
-            let mut altering = altering.into_iter().peekable();
-            while altering.peek().is_some() {
-                let (mut message_ids, mut texts) = (Vec::new(), BTreeMap::new());
-                while message_ids.len() < MAX_ACTION_MESSAGES
-                    && texts.len() < MAX_ACTION_DRAFTS
-                    && let Some((message_id, raw)) = altering.next()
-                {
-                    message_ids.push(message_id);
-                    if let Some(raw) = raw {
-                        drafts.push((message_id, raw.clone()));
-                        texts.insert(message_id, raw);
-                    }
-                }
+            for (message_ids, texts) in batches(altering.into_iter()) {
+                drafts.extend(texts.iter().map(|(id, raw)| (*id, raw.clone())));
                 let change = Change::ChangeLabels {
                     message_ids,
                     add: add.clone(),
@@ -809,14 +872,13 @@ impl Writes<'_> {
 
     /// The Labels that a Message shows, for a change `as_of` this position, and for a draft the
     /// text that the change is for: `raw`, or what it showed then. `None` if there is nothing to
-    /// change: it isn't here, or it has another text by now, or was sent. `drafts` and `sent` are
-    /// the Labels.
-    fn labels_meant(
+    /// change: it isn't here, or it has another text by now, or was sent.
+    pub(super) fn labels_meant(
         &self,
         mailbox_id: Uuid,
         Meant { message_id, raw }: Meant,
         as_of: Option<Position>,
-        (drafts, sent): (Option<Uuid>, Option<Uuid>),
+        MailboxRoles { drafts, sent, .. }: MailboxRoles,
     ) -> Result<Option<(Vec<Uuid>, Option<String>)>> {
         let raw = match raw {
             Some(raw) => {
@@ -962,7 +1024,7 @@ impl Writes<'_> {
         Ok(as_of.unwrap_or(position))
     }
 
-    fn shown(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<Shown>> {
+    pub(super) fn shown(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<Shown>> {
         shown(self.tx, mailbox_id, message_id)
     }
 

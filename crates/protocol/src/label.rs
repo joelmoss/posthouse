@@ -46,6 +46,36 @@ pub fn is_meant_for(
     meant == raw && (has(drafts) || !has(sent))
 }
 
+/// The IDs of the Mailbox's Labels with the roles that say what may be deleted for good.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MailboxRoles {
+    pub drafts: Option<Uuid>,
+    pub sent: Option<Uuid>,
+    pub trash: Option<Uuid>,
+}
+
+/// Whether a `delete_forever` that names a Message with this raw message and these Labels deletes
+/// it. It must be in Trash still. `meant` is what the person saw a draft say, and it must say that
+/// still. With none, they saw mail that is no draft, so a draft stays.
+pub fn is_to_be_deleted(
+    meant: Option<&str>,
+    raw: &str,
+    labels: &[Uuid],
+    roles: MailboxRoles,
+) -> bool {
+    let MailboxRoles {
+        drafts,
+        sent,
+        trash,
+    } = roles;
+    let has = |label: Option<Uuid>| label.is_some_and(|label| labels.contains(&label));
+    has(trash)
+        && match meant {
+            Some(meant) => is_meant_for(meant, raw, labels, drafts, sent),
+            None => !has(drafts),
+        }
+}
+
 /// Why a Label can't have a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabelNameRefusal<'l> {
@@ -240,6 +270,36 @@ mod tests {
         assert_eq!(label_name_key("ΟΔΟΣ"), "οδοσ");
         assert_eq!(label_name_key("İzmir"), "izmir");
         assert_ne!(label_name_key("Cafe"), label_name_key("Café"));
+    }
+
+    #[test]
+    fn only_what_the_person_saw_in_trash_is_deleted_for_good() {
+        let [drafts, sent, trash, work] = [1, 2, 3, 4].map(Uuid::from_u128);
+        let roles = MailboxRoles {
+            drafts: Some(drafts),
+            sent: Some(sent),
+            trash: Some(trash),
+        };
+        for (meant, labels, is_deleted) in [
+            (None, vec![trash], true),
+            (None, vec![trash, sent, work], true),
+            (None, vec![work], false),
+            (None, vec![trash, drafts], false),
+            (Some("a"), vec![trash, drafts], true),
+            (Some("a"), vec![drafts], false),
+            (Some("b"), vec![trash, drafts], false),
+            // It was sent since.
+            (Some("a"), vec![trash, sent], false),
+        ] {
+            let deletes = is_to_be_deleted(meant, "a", &labels, roles);
+            assert_eq!(deletes, is_deleted, "{meant:?} {labels:?}");
+        }
+        assert!(!is_to_be_deleted(
+            None,
+            "a",
+            &[trash],
+            MailboxRoles::default()
+        ));
     }
 
     #[test]

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use label::{
-    LabelNameRefusal, change_labels_of, free_label_name, is_meant_for, kept_label_name,
-    label_name_key, rename_labels,
+    LabelNameRefusal, MailboxRoles, change_labels_of, free_label_name, is_meant_for,
+    is_to_be_deleted, kept_label_name, label_name_key, rename_labels,
 };
 
 /// `GET /v1/me`: what the User can open (section 3).
@@ -347,6 +347,15 @@ pub enum Change {
         add: Vec<Flag>,
         remove: Vec<Flag>,
     },
+    /// Removes Messages for good, but for any that isn't in Trash by the time this is applied
+    /// ([`is_to_be_deleted`]).
+    DeleteForever {
+        message_ids: Vec<Uuid>,
+        /// The `raw` that each draft among them had for the person who chose this. A draft that has
+        /// another by now, or that isn't here, stays.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        drafts: BTreeMap<Uuid, String>,
+    },
     /// Makes a Label, with the ID the Device chose.
     CreateLabel { label_id: Uuid, name: String },
     /// Renames a Label and those that the Device showed nested under it, all or none. Any other
@@ -374,9 +383,9 @@ impl Change {
     /// The Messages it names. Deleting a Label names none, whatever carries it.
     pub fn message_ids(&self) -> &[Uuid] {
         match self {
-            Change::ChangeLabels { message_ids, .. } | Change::ChangeFlags { message_ids, .. } => {
-                message_ids
-            }
+            Change::ChangeLabels { message_ids, .. }
+            | Change::ChangeFlags { message_ids, .. }
+            | Change::DeleteForever { message_ids, .. } => message_ids,
             Change::SaveDraft { message_id, .. } => std::slice::from_ref(message_id),
             Change::CreateLabel { .. }
             | Change::RenameLabel { .. }

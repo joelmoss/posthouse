@@ -95,8 +95,10 @@ pub(super) fn labels_before(
                 }
             }
             Change::DeleteLabel { label_id } => labels.retain(|label| label.id != label_id),
-            Change::ChangeLabels { .. } | Change::ChangeFlags { .. } | Change::SaveDraft { .. } => {
-            }
+            Change::ChangeLabels { .. }
+            | Change::ChangeFlags { .. }
+            | Change::SaveDraft { .. }
+            | Change::DeleteForever { .. } => {}
         }
     }
     labels.sort_by_cached_key(|label| (label_name_key(&label.name), label.id));

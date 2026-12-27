@@ -810,12 +810,21 @@ pub(crate) async fn thread_again(
         .await?;
     }
     let left: Vec<Uuid> = messages.iter().map(|message| message.thread_id).collect();
+    remove_empty_threads(held, &left).await
+}
+
+/// Removes those of the Threads that have no Messages left.
+pub(crate) async fn remove_empty_threads(
+    held: &mut HeldMailbox,
+    thread_ids: &[Uuid],
+) -> sqlx::Result<()> {
+    let mailbox_id = held.mailbox_id();
     sqlx::query!(
         "DELETE FROM threads t WHERE t.mailbox_id = $1 AND t.id = ANY($2)
            AND NOT EXISTS (SELECT 1 FROM messages m
                            WHERE m.mailbox_id = t.mailbox_id AND m.thread_id = t.id)",
         mailbox_id,
-        &left
+        thread_ids
     )
     .execute(&mut **held)
     .await?;

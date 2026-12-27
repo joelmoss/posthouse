@@ -848,7 +848,9 @@ Outlook blocks us, we want to know early.
      removes raw messages that nothing in the Workspace needs. One is needed
      while a Message names it, while a Delivery that is waiting, handing over
      or uncertain names it, and for 24 hours after a Device uploaded it or
-     asked whether it was there.
+     asked whether it was there. The server is deployed before the app that offers it: the build
+     before refuses a whole batch with a `delete_forever` in it, so nothing after that would be sent
+     either.
    - **Versioning on the mail bucket,** before that clean-up job is deployed.
      A deleted object is then hidden, and removed for good 15 days after its
      deletion. It undoes a deletion made by a bug or by mistake, and lets a

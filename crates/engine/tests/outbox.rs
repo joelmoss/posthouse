@@ -14,7 +14,9 @@ use posthouse_engine::engine::{
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::lost_changes::{self, LostChanges};
-use posthouse_engine::store::{DropReason, LabelChange, LabelRefusal, LastMe, Row, Store, View};
+use posthouse_engine::store::{
+    DropReason, LabelChange, LabelRefusal, LastMe, Row, Store, Unwanted, View,
+};
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Request, TransportError};
 use posthouse_protocol::{Action, Change, Flag, Label, LabelRole, Message, Platform, TokenPair};
@@ -2998,4 +3000,134 @@ async fn a_rename_goes_on_without_a_nested_label_that_couldnt_be_made() {
         dropped.map(|c| of_clients(&c)).collect::<Vec<_>>(),
         [true; 2]
     );
+}
+
+impl Mixed {
+    /// Deletes these for good, none of which is a draft. Returns those it did that to.
+    async fn delete_forever(&self, messages: &[Message]) -> Vec<Uuid> {
+        let unwanted = messages.iter().map(|message| Unwanted {
+            message_id: message.id,
+            draft: None,
+        });
+        let d = &self.device;
+        let deleted = d
+            .engine
+            .delete_forever(d.mailbox, unwanted.collect(), vec![])
+            .await;
+        deleted.unwrap()
+    }
+
+    /// Which of the Messages the Mac shows, and which the server has.
+    fn left(&self) -> [Vec<usize>; 2] {
+        let d = &self.device;
+        let thread = d.store().thread(d.mailbox, d.message.thread_id).unwrap();
+        let mut held = Vec::new();
+        d.server
+            .edit(d.mailbox, |mailbox| held = mailbox.messages.clone());
+        [thread, held].map(|there| {
+            let is_there = |n: &usize| there.iter().any(|m| m.id == self.messages[*n].id);
+            (0..self.messages.len()).filter(is_there).collect()
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mail_deleted_for_good_offline_is_gone_at_once_and_only_from_trash() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    m.go_offline().await;
+    let [one, two] = [m.messages[0].id, m.messages[1].id];
+    let moved = m.delete(&m.messages[..2]).await;
+
+    assert_eq!(m.delete_forever(&m.messages).await, [one, two]);
+
+    assert_eq!(m.left()[0], [2, 3, 4]);
+    assert_eq!(d.store().thread_of(d.mailbox, one).unwrap(), None);
+    assert!(
+        m.counts()
+            .iter()
+            .all(|(name, n)| name != "Trash" && *n == 3)
+    );
+    // Nothing more can be done to it, and there is nothing to undo.
+    assert_eq!(m.delete_forever(&m.messages).await, [] as [Uuid; 0]);
+    let star = d
+        .engine
+        .set_flag(d.mailbox, vec![one], Flag::Starred, true, None);
+    assert!(star.await.unwrap().message_ids.is_empty());
+    m.undo(moved).await;
+    assert_eq!(m.left()[0], [2, 3, 4]);
+    m.go_online().await;
+    assert_eq!(m.left(), [[2, 3, 4], [2, 3, 4]]);
+
+    // And once all of the Thread is in Trash, the Thread goes too.
+    m.delete(&m.messages[2..]).await;
+    m.delete_forever(&m.messages).await;
+    assert!(m.counts().is_empty());
+    m.go_online().await;
+    assert_eq!(m.left(), [[0; 0], [0; 0]]);
+    assert!(m.counts().is_empty());
+}
+
+/// The server alone knows, and nothing is said to have failed.
+#[tokio::test(start_paused = true)]
+async fn mail_another_device_took_out_of_trash_comes_back_when_deleted_for_good() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    m.delete(&m.messages[..2]).await;
+    m.go_online().await;
+    m.go_offline().await;
+    let trash = m.trash();
+    d.server.change(d.mailbox, m.messages[0].id, |message| {
+        message.labels.retain(|label| *label != trash);
+    });
+
+    m.delete_forever(&m.messages[..2]).await;
+    assert_eq!(m.left()[0], [2, 3, 4]);
+    m.go_online().await;
+
+    assert_eq!(m.left(), [[0, 2, 3, 4], [0, 2, 3, 4]]);
+    assert!(d.store().dropped_actions().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delete_for_good_that_the_server_refuses_shows_the_mail_again_and_is_told() {
+    let m = Mixed::new().await;
+    let d = &m.device;
+    m.delete(&m.messages[..1]).await;
+    m.go_online().await;
+    d.server.reject_next("too-large");
+
+    m.delete_forever(&m.messages[..1]).await;
+    m.go_online().await;
+
+    assert_eq!(m.left()[0], [0, 1, 2, 3, 4]);
+    let dropped = d.store().dropped_actions().unwrap();
+    assert!(matches!(dropped[0].change, Change::DeleteForever { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn deleting_many_messages_for_good_is_split() {
+    let d = Device::new().await;
+    let trash = d.server.label(d.mailbox, LabelRole::Trash);
+    let unwanted: Vec<_> = (0..1500)
+        .map(|_| {
+            let labels = [trash];
+            let message = d
+                .server
+                .deliver(d.mailbox, "Many", "a@example.org", &labels);
+            Unwanted {
+                message_id: message.id,
+                draft: None,
+            }
+        })
+        .collect();
+    d.recorder.idle_after(|| d.engine.sync_now()).await;
+    let idles = d.recorder.idles();
+
+    let deleted = d.engine.delete_forever(d.mailbox, unwanted, vec![]).await;
+
+    assert_eq!(deleted.unwrap().len(), 1500);
+    d.recorder.until(|| d.recorder.idles() > idles).await;
+    let sizes: Vec<_> = d.server.acted(d.mailbox).iter().map(names).collect();
+    assert_eq!(sizes, [1000, 500]);
 }

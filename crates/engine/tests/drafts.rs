@@ -16,7 +16,7 @@ use posthouse_engine::engine::{
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
     DraftContent, DraftPlace, DraftState, DropReason, FlagDone, LabelChange, LabelsDone, OpenDraft,
-    Position, Row, Store, View,
+    Position, Row, Store, Unwanted, View,
 };
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
@@ -1566,6 +1566,8 @@ struct Desk {
     /// What it says there. Each `text` is typed once.
     content: DraftContent,
     is_open: bool,
+    /// All it has said there, if it was begun there.
+    begun: Option<Vec<String>>,
 }
 
 /// Each with other recipients, and some with no subject.
@@ -1649,6 +1651,8 @@ struct Office {
     ever_gone: HashSet<String>,
     /// What each Mac showed of a draft as it deleted that, by the Mac.
     deleted: HashSet<(usize, String)>,
+    /// What a person saw as they deleted it for good, or had typed in a draft they then emptied.
+    unwanted: HashSet<String>,
     /// What was typed over what on each Mac: the Mac, what was there, and what is now.
     typed_over: Vec<(usize, String, String)>,
     /// Those of the two that the last restore brought back. Once a Mac knows, they must stay.
@@ -1714,6 +1718,10 @@ impl Office {
                 let text = &self.raws[&raw].text;
                 let is_meant = may_be.iter().any(|(_, may)| may == text);
                 assert!(is_meant, "nobody deleted {text}: {:?}", self.deleted);
+            }
+            for raw in copy_of(&self.server, mailbox).destroyed {
+                let text = &self.raws[&raw].text;
+                assert!(self.unwanted.contains(text), "nobody saw {text} go");
             }
         }
     }
@@ -1846,6 +1854,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
         trashed: HashSet::new(),
         ever_gone: HashSet::new(),
         deleted: HashSet::new(),
+        unwanted: HashSet::new(),
         typed_over: Vec::new(),
         returned: HashSet::new(),
         history: server.past().history,
@@ -1861,7 +1870,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
             .filter(|&n| office.desks[n].mac == at && office.desks[n].is_open)
             .collect();
         random.shuffle(&mut open);
-        let what = (random.u8(..28), open.first().copied());
+        let what = (random.u8(..33), open.first().copied());
         let mailbox = mailboxes[usize::from(random.u8(..3) == 0)];
         let held = office.held();
         // Shown only if the run fails.
@@ -1875,6 +1884,8 @@ async fn write_at_random(mut random: fastrand::Rng) {
             desks,
             superseded,
             deleted,
+            unwanted,
+            trashed,
             typed_over,
             returned,
             ..
@@ -1895,6 +1906,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     mac: at,
                     mailbox,
                     id,
+                    begun: Some(vec![content.text.clone()]),
                     content,
                     is_open: true,
                 });
@@ -1910,6 +1922,9 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 let before = std::mem::replace(&mut desk.content, content);
                 returned.remove(&before.text);
                 let after = desk.content.text.clone();
+                if let Some(begun) = &mut desk.begun {
+                    begun.push(after.clone());
+                }
                 typed_over.push((at, before.text.clone(), after));
                 superseded.insert(before.text);
             }
@@ -1963,6 +1978,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                             id: opened.id,
                             content: opened.content,
                             is_open: true,
+                            begun: None,
                         });
                     }
                 }
@@ -2034,6 +2050,122 @@ async fn write_at_random(mut random: fastrand::Rng) {
             }
             (24, _) => server.slow_uploads(Duration::from_secs(random.u64(..40))),
             (25, _) => server.refuse_uploads(random.bool().then_some(503)),
+            // What it shows of a draft in Trash is deleted for good, a moment after it was read.
+            (28..=29, _) if has(mailbox) => {
+                let view = View {
+                    mailbox_id: mailbox,
+                    label_id: server.label(mailbox, LabelRole::Trash),
+                };
+                let rows = mac.store().rows(view, 0, 10).unwrap_or_default();
+                let Some(row) = random.choice(&rows) else {
+                    continue;
+                };
+                let thread = mac.store().thread(mailbox, row.thread_id).unwrap();
+                let Some(shown) = thread.into_iter().next() else {
+                    continue;
+                };
+                unwanted.insert(shown.snippet.clone());
+                trashed.insert(shown.snippet);
+                let wait = [0, 0, 200, 30_000][random.usize(..4)];
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let writing = desks.iter().filter(|desk| desk.mac == at && desk.is_open);
+                let writing = writing.map(|desk| desk.id).collect();
+                let one = Unwanted {
+                    message_id: shown.id,
+                    draft: Some(shown.raw),
+                };
+                let _ = mac.engine.delete_forever(mailbox, vec![one], writing).await;
+            }
+            // One Mac moves a draft to Trash and deletes it for good, as another that has it open goes
+            // on writing. Each may hear of the other at any point.
+            (31..=32, _) if has(mailbox) => {
+                let other = (at + 1) % macs.len();
+                let label_id = server.label(mailbox, LabelRole::Drafts);
+                let view = View {
+                    mailbox_id: mailbox,
+                    label_id,
+                };
+                let rows = mac.store().rows(view, 0, 10).unwrap_or_default();
+                let Some(message) = random.choice(&rows).map(|row| row.thread_id) else {
+                    continue;
+                };
+                let Ok(opened) = macs[other].engine.open_draft(mailbox, message).await else {
+                    continue;
+                };
+                let known = |d: &Desk| d.mac == other && d.id == opened.id;
+                let n = desks.iter().position(known).unwrap_or_else(|| {
+                    desks.push(Desk {
+                        mac: other,
+                        mailbox,
+                        id: opened.id,
+                        content: opened.content.clone(),
+                        is_open: true,
+                        begun: None,
+                    });
+                    desks.len() - 1
+                });
+                desks[n].is_open = true;
+                let shown = |mac: &Mac| {
+                    let thread = mac.store().thread(mailbox, message).unwrap();
+                    thread.into_iter().find(|shown| shown.id == message)
+                };
+                let chosen = mac.store().outbox_position().unwrap();
+                let Some(before) = shown(mac) else { continue };
+                deleted.insert((at, before.snippet));
+                let change = LabelChange {
+                    message_ids: vec![message],
+                    add: vec![server.label(mailbox, LabelRole::Trash)],
+                    remove: vec![],
+                };
+                let moving = mac
+                    .engine
+                    .change_labels(mailbox, vec![change], Some(chosen));
+                let _ = moving.await;
+                let wait = [0, 200, 5_000][random.usize(..3)];
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let Some(seen) = shown(mac) else { continue };
+                unwanted.insert(seen.snippet.clone());
+                trashed.insert(seen.snippet);
+
+                texts += 1;
+                let content = typed_at_random(&mut random, format!("text {texts}"));
+                let desk = &mut desks[n];
+                let engine = &macs[other].engine;
+                let writing = engine.write_draft(mailbox, desk.id, content.clone());
+                writing.await.unwrap();
+                let before = std::mem::replace(&mut desk.content, content).text;
+                returned.remove(&before);
+                typed_over.push((other, before.clone(), desk.content.text.clone()));
+                if let Some(begun) = &mut desk.begun {
+                    begun.push(desk.content.text.clone());
+                }
+                superseded.insert(before);
+                let _ = engine.save_draft(mailbox, desk.id).await;
+                let wait = [0, 200, 5_000][random.usize(..3)];
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+
+                let writing = desks.iter().filter(|desk| desk.mac == at && desk.is_open);
+                let writing = writing.map(|desk| desk.id).collect();
+                let one = Unwanted {
+                    message_id: message,
+                    draft: Some(seen.raw),
+                };
+                let deleting = mac.engine.delete_forever(mailbox, vec![one], writing);
+                let _ = deleting.await;
+            }
+            // A window whose draft was begun in it closes with nothing in it.
+            (30, Some(n)) if desks[n].begun.is_some() => {
+                let desk = desks.remove(n);
+                for text in desk.begun.unwrap() {
+                    // One may stay on the server after all, as when the delete is given up.
+                    superseded.remove(&text);
+                    deleted.insert((at, text.clone()));
+                    trashed.insert(text.clone());
+                    unwanted.insert(text);
+                }
+                let emptied = mac.engine.delete_emptied_draft(desk.mailbox, desk.id);
+                emptied.await.unwrap();
+            }
             _ => {
                 server.set_offline(false);
                 mac.engine.sync_now();
@@ -2802,6 +2934,8 @@ enum Deed {
     Flag(Vec<usize>, Flag, bool),
     /// The Labels put on and taken off.
     File(Vec<usize>, Vec<String>, Vec<String>),
+    /// Those of them in Trash are deleted for good.
+    DeleteForever(Vec<usize>),
     Undo,
     Create(String),
     Rename(String, String),
@@ -2865,6 +2999,13 @@ impl World {
                 let is_ok = changed.is_ok();
                 self.done.push(changed.unwrap_or_default().changes);
                 is_ok
+            }
+            Deed::DeleteForever(on) => {
+                let unwanted = self.mac.unwanted(&self.messages(on));
+                // Which Message an undo without `as_of` is for isn't known once a draft is another.
+                self.done.clear();
+                let deleted = engine.delete_forever(mailbox, unwanted, self.drafts.clone());
+                deleted.await.is_ok()
             }
             Deed::Undo => {
                 let Some(done) = self.done.pop() else {
@@ -2981,7 +3122,9 @@ fn some_deed(random: &mut fastrand::Rng, strict: &World, texts: usize) -> Deed {
         let from = if random.u8(..4) > 0 { &made } else { &system };
         random.choice(from).cloned().into_iter().collect::<Vec<_>>()
     };
-    match random.u8(..16) {
+    match random.u8(..18) {
+        16 => Deed::File(on, vec!["Trash".into()], vec![]),
+        17 => Deed::DeleteForever((0..all).collect()),
         0..=2 => {
             let n = random.usize(..=drafts.min(2));
             Deed::Write(n, format!("text {texts}"))
@@ -4259,4 +4402,321 @@ async fn nothing_shortens_the_wait_the_server_asked_for() {
         assert_eq!(mac.on_server(), ["held", "held too"]);
         assert_eq!(server.drafts(second).len(), 1);
     }
+}
+
+/// Deleting for good, and a draft that is emptied.
+impl Mac {
+    /// These as they show, for those that do.
+    fn unwanted(&self, messages: &[Uuid]) -> Vec<Unwanted> {
+        let store = self.store();
+        let drafts = self.server.label(self.mailbox, LabelRole::Drafts);
+        let shown = messages.iter().filter_map(|id| {
+            let thread = store.thread_of(self.mailbox, *id).unwrap()?;
+            let thread = store.thread(self.mailbox, thread).unwrap();
+            thread.into_iter().find(|message| message.id == *id)
+        });
+        let unwanted = shown.map(|message| Unwanted {
+            message_id: message.id,
+            draft: message.labels.contains(&drafts).then_some(message.raw),
+        });
+        unwanted.collect()
+    }
+
+    async fn delete_forever(&self, unwanted: Vec<Unwanted>, writing: Vec<Uuid>) -> Vec<Uuid> {
+        let deleted = self
+            .engine
+            .delete_forever(self.mailbox, unwanted, writing)
+            .await;
+        deleted.unwrap()
+    }
+
+    /// Moves the Message to Trash, then deletes it for good, as it shows.
+    async fn destroy(&self, message: Uuid, writing: Vec<Uuid>) {
+        self.delete(vec![message]).await;
+        let unwanted = self.unwanted(&[message]);
+        assert_eq!(self.delete_forever(unwanted, writing).await, [message]);
+        assert_eq!(self.store().thread_of(self.mailbox, message).unwrap(), None);
+        assert_eq!(self.listed(LabelRole::Trash), [""; 0]);
+    }
+
+    async fn empty(&self, id: Uuid) {
+        let emptied = self.engine.delete_emptied_draft(self.mailbox, id);
+        emptied.await.unwrap();
+        let state = self.store().draft_state(self.mailbox, id).unwrap();
+        assert_eq!(state, None, "what was typed is forgotten");
+    }
+
+    /// The texts that Actions have deleted for good on the server.
+    fn destroyed(&self) -> Vec<String> {
+        let raws = copy_of(&self.server, self.mailbox).destroyed;
+        let mut texts: Vec<String> = raws
+            .iter()
+            .map(|raw| content(&self.server.raw(raw)).text)
+            .collect();
+        texts.sort();
+        texts
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draft_deleted_for_good_goes_only_with_the_text_that_showed() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "first").await;
+    let message = mac.message(draft);
+    mac.delete(vec![message]).await;
+    let seen = mac.unwanted(&[message]);
+    mac.settle().await;
+    // While the person was asked, a sync brought another Mac's text.
+    mac.save_elsewhere(message, "theirs");
+    mac.idle_after(|| mac.engine.sync_now()).await;
+
+    assert_eq!(mac.delete_forever(seen, vec![]).await, [] as [Uuid; 0]);
+    assert_eq!(mac.unsent(), 0);
+    let as_mail = Unwanted {
+        message_id: message,
+        draft: None,
+    };
+    assert_eq!(
+        mac.delete_forever(vec![as_mail], vec![]).await,
+        [] as [Uuid; 0]
+    );
+
+    // And one that this Mac has yet to hear of.
+    mac.go_offline().await;
+    mac.save_elsewhere(message, "later");
+    let unwanted = mac.unwanted(&[message]);
+    assert_eq!(mac.delete_forever(unwanted, vec![]).await, [message]);
+    assert_eq!(mac.listed(LabelRole::Trash), [""; 0]);
+    mac.go_online().await;
+    assert_eq!(mac.on_server(), ["later"]);
+    assert_eq!(mac.listed(LabelRole::Trash), ["About later"]);
+    assert!(mac.is_in_trash(message));
+
+    let unwanted = mac.unwanted(&[message]);
+    assert_eq!(mac.delete_forever(unwanted, vec![]).await, [message]);
+    mac.settle().await;
+    assert_eq!(mac.on_server(), [""; 0]);
+    assert_eq!(mac.unsent(), 0);
+}
+
+/// The save, the move and the delete all wait, and the server keeps the save apart from what
+/// another Mac made of the draft.
+#[tokio::test(start_paused = true)]
+async fn a_delete_for_good_follows_its_text_to_the_draft_the_server_kept_it_as() {
+    let mac = Mac::new().await;
+    let (draft, original) = mac.torn().await;
+    mac.destroy(mac.message(draft), vec![draft]).await;
+
+    mac.go_online().await;
+    mac.settle().await;
+
+    assert_eq!(mac.on_server(), ["theirs"]);
+    assert_eq!(mac.destroyed(), ["mine"]);
+    assert!(!mac.is_in_trash(original));
+    assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
+    assert_eq!(mac.unsent(), 0);
+}
+
+/// Whether its last save has gone or waits, and the server can be told or not.
+#[tokio::test(start_paused = true)]
+async fn a_window_open_on_a_draft_deleted_for_good_keeps_its_text_and_what_is_typed_next() {
+    for (is_saved, is_online) in [(true, true), (true, false), (false, false)] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        if is_saved {
+            mac.write_and_save(draft, "first").await;
+        }
+        if !is_online {
+            mac.go_offline().await;
+        }
+        if !is_saved {
+            mac.write_and_save_as(draft, "first").await;
+        }
+        mac.destroy(mac.message(draft), vec![draft]).await;
+        let state = || {
+            mac.store()
+                .draft_state(mac.mailbox, draft)
+                .unwrap()
+                .unwrap()
+        };
+        let is_gone = |state: DraftState| {
+            assert_eq!(
+                (state.place, state.is_listed),
+                (DraftPlace::Replaced, false)
+            );
+            assert!(state.is_replaced && !state.in_trash);
+        };
+        is_gone(state());
+        if is_online {
+            mac.settle().await;
+            is_gone(state());
+        }
+
+        mac.write_and_save_as(draft, "second").await;
+
+        assert_eq!(mac.listed(LabelRole::Drafts), ["About second"]);
+        assert_eq!(mac.listed(LabelRole::Trash), [""; 0]);
+        if !is_online {
+            mac.go_online().await;
+        }
+        mac.settle().await;
+        assert_eq!(mac.on_server(), ["second"], "{is_saved} {is_online}");
+        assert_eq!(mac.destroyed(), ["first"]);
+        assert_eq!(mac.listed(LabelRole::Drafts), ["About second"]);
+        assert_eq!(mac.place(draft), (DraftPlace::Server, true));
+        assert_eq!(mac.unsent(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_typed_goes_with_a_draft_deleted_for_good_unless_a_window_has_it() {
+    let mac = Mac::new().await;
+    let [closed, open, typed_since] = [(); 3].map(|()| Uuid::now_v7());
+    for (draft, text) in [(closed, "one"), (open, "two"), (typed_since, "three")] {
+        mac.write_and_save(draft, text).await;
+    }
+    mac.write(typed_since, "four").await;
+    for draft in [closed, open, typed_since] {
+        mac.destroy(mac.message(draft), vec![open]).await;
+        mac.settle().await;
+    }
+
+    let kept = |id| mac.store().draft_state(mac.mailbox, id).unwrap();
+    assert_eq!(kept(closed), None);
+    assert_eq!(kept(open).unwrap().place, DraftPlace::Replaced);
+    assert_eq!(kept(typed_since).unwrap().place, DraftPlace::Here);
+    assert_eq!(mac.on_server(), [""; 0]);
+}
+
+/// It was moved to Trash here, and then deleted for good before the server had heard of either.
+#[tokio::test(start_paused = true)]
+async fn undoing_a_move_to_trash_does_nothing_once_the_draft_is_deleted_for_good() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "first").await;
+    let message = mac.message(draft);
+    mac.go_offline().await;
+    let moved = mac.delete(vec![message]).await;
+    let unwanted = mac.unwanted(&[message]);
+    mac.delete_forever(unwanted, vec![draft]).await;
+
+    let undone = mac.change(opposite(&moved.changes), moved.at).await;
+
+    assert_eq!(undone, LabelsDone::default());
+    assert_eq!(mac.star(message, true, None).await, FlagDone::default());
+    assert_eq!(mac.unsent(), 2);
+    mac.go_online().await;
+    mac.settle().await;
+    assert_eq!(mac.on_server(), [""; 0]);
+}
+
+/// The person who deleted it knows best, though the window is still open on what it said.
+#[tokio::test(start_paused = true)]
+async fn a_restore_that_lost_a_draft_deleted_for_good_brings_nothing_back() {
+    let mac = Mac::new().await;
+    let backup = mac.backup();
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "first").await;
+    mac.destroy(mac.message(draft), vec![draft]).await;
+    mac.settle().await;
+
+    mac.restored_with(backup).await;
+    mac.settle().await;
+
+    assert_eq!(mac.on_server(), [""; 0]);
+}
+
+/// The server never hears of a save that hasn't been tried.
+#[tokio::test(start_paused = true)]
+async fn an_emptied_draft_that_nobody_has_heard_of_is_withdrawn() {
+    let mac = Mac::new().await;
+    mac.go_offline().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save_as(draft, "a thought").await;
+    let star = mac.star(mac.message(draft), true, None).await;
+    assert_eq!(star.message_ids.len(), 1);
+
+    mac.empty(draft).await;
+
+    assert_eq!(mac.listed(LabelRole::Drafts), [""; 0]);
+    mac.go_online().await;
+    mac.settle().await;
+    assert_eq!(mac.saves(), []);
+    assert_eq!(mac.uploads(Method::Put), 0);
+    assert_eq!((mac.unsent(), mac.on_server().len()), (0, 0));
+}
+
+/// Its second save waits, and is withdrawn. What the server has is the first.
+#[tokio::test(start_paused = true)]
+async fn an_emptied_draft_that_the_server_has_is_deleted_for_good_there() {
+    for has_unsent in [false, true] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "first").await;
+        mac.go_offline().await;
+        if has_unsent {
+            mac.write_and_save_as(draft, "second").await;
+        }
+        // Not saved yet, so nobody has to hear of it.
+        mac.write(draft, "third").await;
+
+        mac.empty(draft).await;
+
+        assert_eq!(mac.listed(LabelRole::Drafts), [""; 0]);
+        assert_eq!(mac.listed(LabelRole::Trash), [""; 0]);
+        mac.go_online().await;
+        mac.settle().await;
+        assert_eq!(mac.on_server(), [""; 0]);
+        assert_eq!(mac.destroyed(), ["first"]);
+        assert_eq!(mac.saves().len(), 1);
+        assert_eq!(mac.unsent(), 0);
+    }
+}
+
+/// Another Mac's text, whether or not this one has heard of it.
+#[tokio::test(start_paused = true)]
+async fn an_emptied_draft_that_another_mac_has_written_in_stays() {
+    for has_heard in [false, true] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "first").await;
+        let message = mac.message(draft);
+        mac.go_offline().await;
+        mac.save_elsewhere(message, "theirs");
+        if has_heard {
+            mac.go_online().await;
+        }
+
+        mac.empty(draft).await;
+
+        if !has_heard {
+            mac.go_online().await;
+        }
+        mac.settle().await;
+        assert_eq!(mac.on_server(), ["theirs"]);
+        assert_eq!(mac.destroyed(), [""; 0]);
+        assert!(!mac.is_in_trash(message));
+    }
+}
+
+/// A save on its way can't be withdrawn. The server keeps it as another draft, and that one goes.
+#[tokio::test(start_paused = true)]
+async fn an_emptied_draft_whose_save_is_on_its_way_goes_once_that_is_answered() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "first").await;
+    mac.save_elsewhere(mac.message(draft), "theirs");
+    let (arrived, release) = mac.server.gate(saves);
+    mac.write_and_save_as(draft, "second").await;
+    arrived.await.unwrap();
+
+    mac.empty(draft).await;
+    release.send(()).unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.on_server(), ["theirs"]);
+    assert_eq!(mac.destroyed(), ["second"]);
+    assert_eq!(mac.listed(LabelRole::Trash), [""; 0]);
+    assert_eq!(mac.unsent(), 0);
 }

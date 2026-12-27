@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::audit::Actor;
 use crate::auth::guard::SignedIn;
+use crate::deleting;
 use crate::drafts;
 use crate::history;
 use crate::ingest;
@@ -152,6 +153,10 @@ async fn change(
             add,
             remove,
         } => Ok(change_flags(held, message_ids, add, remove).await?),
+        Change::DeleteForever {
+            message_ids,
+            drafts,
+        } => Ok(deleting::delete_forever(held, message_ids, drafts).await?),
         Change::CreateLabel { label_id, name } => create_label(held, *label_id, name).await?,
         Change::RenameLabel {
             label_id,

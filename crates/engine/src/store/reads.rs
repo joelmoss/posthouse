@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
-use posthouse_protocol::{Label, LabelRole, MailboxSummary, Message};
+use posthouse_protocol::{Label, LabelRole, MailboxRoles, MailboxSummary, Message};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
 use uuid::Uuid;
 
 use super::drafts::{shown_new, waiting_for, waiting_in_thread};
-use super::outbox::{Shown, waiting_on_thread};
+use super::outbox::{Shown, is_deleted, waiting_on_thread};
 use super::{LastMe, Result, Row, Store, View, Writes, role_from_name, role_name};
 
 /// A row of `id, version, name, role` from `labels`.
@@ -48,6 +48,15 @@ pub(super) fn system_label(
         .query_row(params![mailbox_id, role_name(role)], |row| row.get(0))
         .optional()?;
     Ok(label)
+}
+
+/// The Labels that say what may be deleted for good, for those the store holds.
+pub(super) fn mailbox_roles(conn: &Connection, mailbox_id: Uuid) -> Result<MailboxRoles> {
+    Ok(MailboxRoles {
+        drafts: system_label(conn, mailbox_id, LabelRole::Drafts)?,
+        sent: system_label(conn, mailbox_id, LabelRole::Sent)?,
+        trash: system_label(conn, mailbox_id, LabelRole::Trash)?,
+    })
 }
 
 fn last_me(conn: &Connection) -> Result<Option<LastMe>> {
@@ -192,6 +201,7 @@ impl Store {
                     starred: false,
                     answered: false,
                     labels: labels_of(&mut labels, mailbox_id, *id)?,
+                    is_deleted: false,
                 });
             }
             let waiting = waiting_on_thread(&conn, mailbox_id, thread_id)?;
@@ -203,12 +213,16 @@ impl Store {
         })
     }
 
-    /// The Thread the Message is in now, or `None` if the store doesn't hold it. The server moves a
+    /// The Thread the Message is in now, or `None` if the store doesn't hold it, or it was deleted
+    /// for good here. The server moves a
     /// Message to another as it gains Junk or loses it, and when mail that comes links two.
     pub fn thread_of(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<Uuid>> {
         self.readers.read(|conn| {
             // So that a draft the server gets between the two reads is in one of them.
             let conn = conn.unchecked_transaction()?;
+            if is_deleted(&conn, mailbox_id, message_id, None)? {
+                return Ok(None);
+            }
             let thread = conn
                 .prepare_cached("SELECT thread_id FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
                 .query_row(params![mailbox_id, message_id], |row| row.get(0))
@@ -331,6 +345,7 @@ fn thread(conn: &Connection, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Me
             starred: row.get(16)?,
             answered: row.get(17)?,
             labels: labels_of(&mut labels, mailbox_id, id)?,
+            is_deleted: false,
         });
         thread.push(Message {
             id,
@@ -373,10 +388,14 @@ fn thread(conn: &Connection, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Me
         let mut shown: HashMap<_, _> = ids.zip(&mut shown).collect();
         waiting.lay_over(&mut shown);
     }
-    for (message, mut shown) in thread.iter_mut().zip(shown) {
+    let mut shown = shown.into_iter();
+    thread.retain_mut(|message| {
+        let mut shown = shown.next().expect("one for each Message");
         message.labels = std::mem::take(&mut shown.labels);
+        let is_deleted = shown.is_deleted;
         message.flags = shown.flags();
-    }
+        !is_deleted
+    });
     thread.sort_by(|a, b| (&a.received_at, a.id).cmp(&(&b.received_at, b.id)));
     Ok(thread)
 }

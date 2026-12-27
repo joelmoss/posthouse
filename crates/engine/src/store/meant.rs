@@ -206,6 +206,9 @@ impl Writes<'_> {
 
     /// The save of `from` at this position is of `to` instead, or it was given up and the draft is
     /// `to` still. What was done to the draft since is for that, and so is an undo.
+    ///
+    /// Whoever deleted it for good saw what it said, so that is for `to` only if `is_same`: it says
+    /// the same, and differs in its `Message-ID` alone.
     pub(super) fn replace_text(
         &self,
         mailbox_id: Uuid,
@@ -213,6 +216,7 @@ impl Writes<'_> {
         position: Position,
         from: &str,
         to: &str,
+        is_same: bool,
     ) -> Result<()> {
         let path = format!("$.drafts.\"{message_id}\"");
         self.tx
@@ -220,9 +224,12 @@ impl Writes<'_> {
                 "UPDATE outbox SET action = json_set(action, ?4, ?6)
                  WHERE position IN (SELECT position FROM outbox_messages
                                     WHERE mailbox_id = ?1 AND message_id = ?2 AND position > ?3)
-                   AND action ->> ?4 = ?5",
+                   AND action ->> ?4 = ?5
+                   AND (?7 OR action ->> 'type' <> 'delete_forever')",
             )?
-            .execute(params![mailbox_id, message_id, position, path, from, to])?;
+            .execute(params![
+                mailbox_id, message_id, position, path, from, to, is_same
+            ])?;
         self.follow_text(mailbox_id, message_id, from, to)
     }
 

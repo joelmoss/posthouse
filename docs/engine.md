@@ -280,8 +280,8 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   app says which and why, then calls `forget_dropped_actions`. A store that becomes another User's
   forgets them.
 - **An older engine** can't read an Action added since, so the store's version went up with
-  `change_labels`, again with those that change a Label, and again with `save_draft`. An older app
-  then says to update, and nothing waiting is lost.
+  `change_labels`, again with those that change a Label, again with `save_draft`, and again with
+  `delete_forever`. An older app then says to update, and nothing waiting is lost.
 - **Deleting the store** loses what hasn't been sent. `unsent_actions()` says how many, drafts with
   something typed since their last save included, so the app can warn before a sign-out. A
   `device-revoked` still deletes it ([ADR
@@ -290,6 +290,37 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
 
 `crates/engine/tests/outbox.rs` tests this against `FakeServer`, and `crates/e2e`
 runs two Devices against the real server.
+
+## Deleting for good
+
+`delete_forever(mailbox, messages, writing)` queues a `delete_forever`, and returns the Messages it
+deletes. The code is in `crates/engine/src/store/deleting.rs`. [The
+spec](specs/sync-protocol.md#deleting-for-good) says what goes, and `is_to_be_deleted` in
+`crates/protocol` decides it for the store and the server both.
+
+- **The app gives what the person saw:** each Message, and the `raw` that a draft among them had, as
+  the question was put. So there is no `as_of`. What was saved here since isn't what they agreed to
+  lose, and neither is what a sync brought. The store passes over those, and says which went.
+- **Showing it.** The Message's row stays, as the server's, until its deletion marker comes. The
+  outbox laid over it says that it `is_deleted`, and then no Thread, View or read has it, and no
+  change finds it. So a Message that the server keeps shows again by itself, as does one whose
+  Action is given up. An undo of what was done to it before does nothing.
+- **A window open on the draft** is told that it has gone: `draft_state` says that it is replaced
+  and listed nowhere. Its text stays, and what is typed next is saved as a new draft. `writing`
+  names the drafts with a window. Any other's row in `drafts` goes at once, unless something was
+  typed since its last save. On another Device, and for one with a window, the row goes at the next
+  launch, as for [any draft that has gone](#drafts).
+- **A save waiting before it** isn't replaced by the next one, and isn't withdrawn. Both go, in
+  order.
+- **An emptied draft** is `delete_emptied_draft(mailbox, id)`, for one begun in a window that closes
+  with nothing in it. It takes each save that hasn't been tried out of the outbox, then moves what
+  was last saved here to Trash and deletes it from there. If another Device's text is there instead,
+  that stays. Either way what was typed is forgotten.
+- **Its body** goes from `bodies/` [after the pass](#bodies) that brings the marker.
+
+`crates/engine/tests/outbox.rs` and `drafts.rs` test it. The tests that do things at random delete
+for good and empty drafts too, and check that the server destroyed no text but what a person saw as
+they deleted it, or had typed in a draft that they emptied.
 
 ## Drafts
 
@@ -1215,6 +1246,11 @@ reading:
   closes. It stays with the engine it began with, so its text never goes to the next sign-in.
   `loss` compares what is on screen with what the engine has confirmed, and says what closing the
   window would lose. `isInTrash` makes the window read-only, once what was typed is saved.
+- **Deleting for good** is `actions.deleteForever`, for Messages that `inTrash` gave as the question
+  was put. `stillInTrash` says which are still so at the answer, and the engine has the last word:
+  the app hears how many went, and says so if that isn't all. Each change that can be undone is a
+  target of its own in the undo manager, so those for nothing but mail that has gone are taken out.
+  `deleteEmptied` is for the window of a draft that was begun in it and closes empty.
 - **Deleting an open draft** from the list or the reader goes by the draft, as from its window, and
   not by its Message: what was last typed is saved first. The other Messages of its Thread are moved
   as ever. If the list shows what another Device made of the draft, that alone is moved, and the

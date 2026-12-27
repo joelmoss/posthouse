@@ -495,3 +495,121 @@ async fn a_batch_the_server_fails_part_way_answers_with_the_results_it_has(db: P
     let (flags, _) = synced(&app, &token, mailbox, message).await;
     assert_eq!(flags, json!(["read"]));
 }
+
+fn delete_forever(messages: &[Uuid]) -> Value {
+    json!({ "id": Uuid::now_v7(), "type": "delete_forever", "message_ids": messages })
+}
+
+/// What a Device that has synced to `since` hears next.
+async fn changes(app: &Router, token: &str, mailbox: Uuid, since: i64) -> Value {
+    let path = format!("/v1/mailboxes/{mailbox}/changes?since={since}");
+    get_signed_in(app, &path, token).await.body
+}
+
+/// Another Device has taken one out of Trash since the person chose, and one has gone already.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deleting_for_good_takes_only_what_is_still_in_trash(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    let inbox = label(&db, mailbox, "Inbox", Some("inbox")).await;
+    let trash = label(&db, mailbox, "Trash", Some("trash")).await;
+    let at = "2026-12-01T08:00:00Z";
+    let trashed = message(&db, mailbox, "Lunch", at, &[inbox, trash]).await;
+    let taken_out = message(&db, mailbox, "Dinner", at, &[inbox]).await;
+    let unnamed = message(&db, mailbox, "Tea", at, &[trash]).await;
+    let before = version(&db, mailbox).await;
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_hash FROM messages WHERE id = $1")
+        .bind(trashed)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let delete = delete_forever(&[trashed, taken_out, Uuid::now_v7()]);
+
+    let done = results(&app, &token, mailbox, std::slice::from_ref(&delete)).await;
+
+    let applied = json!({ "id": delete["id"], "status": "applied", "version": before + 1 });
+    assert_eq!(done, json!([applied]));
+    // Every other Device hears of it, and of nothing else.
+    let heard = changes(&app, &token, mailbox, before).await;
+    let marker = json!({ "kind": "message", "id": trashed, "version": before + 1 });
+    assert_eq!(heard["deleted"], json!([marker]));
+    assert_eq!(heard["messages"], json!([]));
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM messages ORDER BY id")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, sorted(vec![taken_out, unnamed]));
+    // Its Thread goes with it, and the clean-up job hears of its raw message.
+    let threads: i64 = sqlx::query_scalar("SELECT count(*) FROM threads")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(threads, 2);
+    let noted: Vec<Vec<u8>> = sqlx::query_scalar("SELECT raw_hash FROM uploads")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(noted, [raw]);
+
+    // Again, as when the answer was lost, and then by another Device that hadn't heard.
+    let again = results(&app, &token, mailbox, &[delete, delete_forever(&[trashed])]).await;
+    assert_eq!(again[0]["original"], applied);
+    assert_eq!(again[1]["status"], "applied");
+    assert_eq!(version(&db, mailbox).await, before + 1);
+}
+
+/// An upload's row may be days old, and is needed for another day from now.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deleting_a_thousand_for_good_leaves_the_rest_of_a_thread(db: PgPool) {
+    let (app, joel, token) = signed_in_user(&db).await;
+    let mailbox = own_mailbox(&db, joel).await;
+    label(&db, mailbox, "Trash", Some("trash")).await;
+    many_messages(&db, mailbox, 1001).await;
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM messages ORDER BY received_at")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    // The first two are one Thread.
+    for change in [
+        "UPDATE messages
+         SET thread_id = (SELECT thread_id FROM messages ORDER BY received_at LIMIT 1)
+         WHERE id = (SELECT id FROM messages ORDER BY received_at OFFSET 1 LIMIT 1)",
+        "DELETE FROM threads t WHERE NOT EXISTS (
+           SELECT 1 FROM messages m WHERE m.mailbox_id = t.mailbox_id AND m.thread_id = t.id)",
+        "INSERT INTO uploads (mailbox_id, raw_hash, held_at)
+         SELECT mailbox_id, raw_hash, now() - interval '2 days' FROM messages
+         ORDER BY received_at OFFSET 1 LIMIT 1",
+        "INSERT INTO message_labels (mailbox_id, message_id, label_id)
+         SELECT m.mailbox_id, m.id, l.id FROM messages m JOIN labels l USING (mailbox_id)",
+    ] {
+        sqlx::query(change)
+            .execute(&mut setup(&db).await)
+            .await
+            .unwrap();
+    }
+
+    let too_many = results(&app, &token, mailbox, &[delete_forever(&ids)]).await;
+    assert_eq!(
+        too_many[0]["problem"]["type"],
+        "https://posthouse.email/problems/too-large"
+    );
+    let done = results(&app, &token, mailbox, &[delete_forever(&ids[1..])]).await;
+
+    assert_eq!(done[0]["status"], "applied");
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT m.id FROM messages m JOIN threads t
+           ON t.mailbox_id = m.mailbox_id AND t.id = m.thread_id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(left, ids[..1]);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM deletion_markers), (SELECT count(*) FROM threads),
+                (SELECT count(*) FROM uploads WHERE held_at > now() - interval '1 day')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1000, 1, 1000));
+}

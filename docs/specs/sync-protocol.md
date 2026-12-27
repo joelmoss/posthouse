@@ -915,7 +915,7 @@ POST /v1/mailboxes/{mailbox_id}/actions
 | --- | --- | --- |
 | `change_labels` | `message_ids`, `add`, `remove` (Label IDs), `drafts` | Adds and removes Labels on each Message. `drafts` says which text of a draft it is for ([below](#changing-the-labels-of-a-draft)) |
 | `change_flags` | `message_ids`, `add`, `remove` (Flags) | Sets and clears Flags on each Message |
-| `delete_forever` | `message_ids` | Removes Messages for good, leaving deletion markers |
+| `delete_forever` | `message_ids`, `drafts` | Removes Messages in Trash for good, leaving deletion markers ([below](#deleting-for-good)) |
 | `save_draft` | `message_id`, `base_raw`, `raw` | Creates or updates a draft (see [Drafts](#drafts)) |
 | `send` | `message_id`, `raw`, `answers`, `first_tried_in` | Sends a draft (see [Sending](#sending)) |
 | `create_label` | `label_id`, `name` | Creates a Label with the ID the Device chose |
@@ -955,7 +955,8 @@ Action of its own.
 out of Trash is one that removes only Trash
 ([ADR 0035](../adr/0035-deleting-adds-trash-and-keeps-the-other-labels.md)). Deleting a
 Thread names each of its Messages that isn't in Trash already, sent ones included. A
-Message in Trash keeps its other Labels, and a Device shows it in no View but Trash.
+Message in Trash keeps its other Labels, and a Device shows it in no View but Trash. Removing mail
+for good is [another Action](#deleting-for-good).
 
 Snooze and send-later arrive in M5.
 
@@ -1017,6 +1018,55 @@ gives the `raw` of the text that the person saw or wrote:
 
 The engine names up to 100 drafts in one Action, to stay within the size of a batch, and splits what
 is larger. A Flag is on the Message, whatever its text, so a `change_flags` has no such list.
+
+### Deleting for good
+
+A `delete_forever` removes Messages, and nothing brings them back. A person does it from Trash, and
+the app asks first.
+
+```json
+{
+  "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d39",
+  "type": "delete_forever",
+  "message_ids": [
+    "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d13",
+    "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d10"
+  ],
+  "drafts": {
+    "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d13": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+  }
+}
+```
+
+- **Only what the person saw goes.** The server decides that as it applies the Action, holding the
+  Mailbox, and passes over the rest. The Action is `applied` all the same.
+  - A Message that isn't in Trash by then stays: another Device has moved it out.
+  - For a draft, `drafts` gives the `raw` of the text that the person saw, as [for its
+    Labels](#changing-the-labels-of-a-draft). One that has another by now stays, and so does one
+    that has been sent. A draft that isn't in `drafts` stays too, whatever it says: this is the one
+    difference from `change_labels`, since no app sends this without it.
+- **What goes** is the Message, its Labels and Flags, and its Thread if that has no other. Each
+  leaves a [deletion marker](#versions), so every Device removes its copy, body included. The stored
+  raw message is needed for 24 hours more, as one that a save replaced is. After that the clean-up
+  job removes it, if nothing in the Workspace names it.
+- **A sent Message** can be deleted, as mail. Its Delivery stays, so the draft it was is never sent
+  again, and one that is still on its way is delivered.
+- **A save of a draft that has gone** becomes a new draft, as [ever](#drafts). So what is typed in a
+  window that is open on it is kept.
+- **A Device replaying it** goes by the same rule, over what it shows. The Messages show nowhere
+  from then on, and no later Action does anything to them. If the server passes over one, it shows
+  again once that has synced.
+- **What it waits behind:** a save that comes back with `saved_as` takes with it a `delete_forever`
+  that names its text, as it does a change of Labels. A save made after the Action never takes the
+  place of one before it, or the Action would name text that the server never had. If the save
+  before it is given up, the Action still names that save's text, so the server keeps what it has.
+- **A draft that was begun and then emptied** is deleted this way as its window closes. A save that
+  hasn't been tried is withdrawn. If the server may have an earlier one, a `change_labels` puts that
+  in Trash and a `delete_forever` follows, both naming the text last saved there.
+- **After a restore** the deletions that were lost with the rest are undone, and the mail is there
+  to be deleted again. One that waits, or has yet to sync, is sent again.
+
+The engine names up to 100 drafts in one Action, as for a change of Labels.
 
 ### Renaming a Label
 
@@ -1168,7 +1218,7 @@ new raw message first, then names it:
   the sent Message has since been deleted for good. The server keeps the draft's ID with its
   Delivery for at least 90 days after the send, as long as an outbox can wait.
 - On replay, the Device moves to the new ID the later saves that were written from this one, and the
-  changes of Labels [meant for](#changing-the-labels-of-a-draft) any of their texts. It moves a
+  changes of Labels and [deletions](#deleting-for-good) meant for any of their texts. It moves a
   change of Flags chosen while one of them was the draft's last save, and an undo goes by when what
   it undoes was chosen. Another window's saves, and what was done to them, stay with the old ID. The
   Device gives its next save another `Message-ID`, so that the two drafts are two messages if both

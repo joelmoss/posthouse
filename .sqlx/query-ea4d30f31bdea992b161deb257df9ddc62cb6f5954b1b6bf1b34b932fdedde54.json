@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deletion_markers (mailbox_id, kind, id, version)\n         SELECT $1, 'message', id, $3 FROM unnest($2::uuid[]) AS deleted (id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ea4d30f31bdea992b161deb257df9ddc62cb6f5954b1b6bf1b34b932fdedde54"
+}

@@ -1,0 +1,3 @@
+-- An Action in the outbox can now delete mail for good (docs/engine.md, "Deleting for good"). An
+-- engine from before this can't read one. Nothing in the store changes, but this version keeps such
+-- an engine from opening one that may hold some.

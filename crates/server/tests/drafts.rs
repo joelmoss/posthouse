@@ -772,3 +772,86 @@ async fn a_save_notes_what_it_replaces_however_old_that_is(db: PgPool) {
 
     assert!(uploads(&db).await.contains(&storage::hash(&first)));
 }
+
+impl Joel {
+    /// Deletes these for good, each draft among them only if it has the text named.
+    async fn delete_forever(&self, messages: &[Uuid], drafts: Value) {
+        let change = json!({ "type": "delete_forever", "message_ids": messages,
+                             "drafts": drafts });
+        saved(&self.act(change).await);
+    }
+
+    async fn has(&self, id: Uuid) -> bool {
+        let messages = self.messages().await;
+        messages.iter().any(|message| message["id"] == json!(id))
+    }
+}
+
+/// Another Device's text is never destroyed, nor a draft that nobody said they saw as one.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_is_deleted_for_good_only_with_the_text_the_person_saw(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let id = Uuid::now_v7();
+    let (first, theirs) = (raw("One", "1"), raw("Two", "2"));
+    saved(&joel.save(id, None, &first).await);
+    let named = |raw: &[u8]| json!({ id.to_string(): hash(raw) });
+    // It has the text, and is not in Trash.
+    joel.delete_forever(&[id], named(&first)).await;
+    assert!(joel.has(id).await);
+    joel.delete(&[id], named(&first)).await;
+    saved(&joel.save(id, Some(&first), &theirs).await);
+    let before = version(&db, joel.mailbox).await;
+
+    joel.delete_forever(&[id], named(&first)).await;
+    joel.delete_forever(&[id], json!({})).await;
+
+    assert!(joel.has(id).await);
+    assert_eq!(version(&db, joel.mailbox).await, before);
+
+    joel.delete_forever(&[id], named(&theirs)).await;
+
+    assert!(!joel.has(id).await);
+    assert!(uploads(&db).await.contains(&storage::hash(&theirs)));
+    // What another Device had yet to save is kept, as a draft of its own.
+    let late = joel.save(id, Some(&theirs), &raw("Three", "3")).await;
+    let copy = saved_as(&late, "deleted");
+    assert_eq!(joel.message(copy).await["labels"], json!([joel.drafts]));
+}
+
+/// A person who deletes a draft doesn't mean what was sent. As sent mail it can go, and its
+/// Delivery stays, so that it is never sent again.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn sent_mail_is_deleted_for_good_only_as_sent_mail(db: PgPool) {
+    let sender = Sender::allowed(&db).await;
+    let mut joel = Joel::new(&db).await;
+    member(&db, sender.workspace, joel.user).await;
+    give_access(&db, sender.workspace, sender.mailbox, joel.user).await;
+    joel.app = app_checked(db.clone(), &sender.stand_ins);
+    joel.mailbox = sender.mailbox;
+    joel.drafts = label(&db, sender.mailbox, "Drafts", Some("drafts")).await;
+    joel.trash = label(&db, sender.mailbox, "Trash", Some("trash")).await;
+    let (id, raw) = (Uuid::now_v7(), raw("Lunch", "Are we still on?"));
+    saved(&joel.save(id, None, &raw).await);
+    let text = String::from_utf8(raw.clone()).unwrap();
+    sender.send(&text).await.unwrap();
+    saved(&joel.delete(&[id], json!({})).await);
+    assert!(joel.is_in_trash(id).await);
+
+    joel.delete_forever(&[id], json!({ id.to_string(): hash(&raw) }))
+        .await;
+    assert!(joel.has(id).await);
+    joel.delete_forever(&[id], json!({})).await;
+
+    assert!(!joel.has(id).await);
+    let deliveries: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE message_id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(deliveries, 1);
+    let later = joel
+        .save(id, Some(&raw), &self::raw("Lunch", "Later"))
+        .await;
+    saved_as(&later, "sent");
+}

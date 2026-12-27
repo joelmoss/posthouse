@@ -6,6 +6,7 @@
 //! never wait on a write.
 
 mod bodies;
+mod deleting;
 mod drafts;
 mod labels;
 mod meant;
@@ -27,6 +28,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use uuid::Uuid;
 
 pub use bodies::BodySource;
+pub use deleting::Unwanted;
 pub use drafts::{DraftContent, DraftPlace, DraftState, OpenDraft};
 pub use labels::LabelRefusal;
 pub(crate) use outbox::NextSave;
@@ -48,6 +50,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0010_drafts.sql"),
     include_str!("store/migrations/0011_undos.sql"),
     include_str!("store/migrations/0012_meant.sql"),
+    include_str!("store/migrations/0013_deleting.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out

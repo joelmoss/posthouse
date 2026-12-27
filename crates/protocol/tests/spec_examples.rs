@@ -40,6 +40,7 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("Sending the outbox", Is("ActionResults")),
     ("The Actions", Is("Action")),
     ("Changing the Labels of a draft", Is("Action")),
+    ("Deleting for good", Is("Action")),
     ("Renaming a Label", Is("Action")),
     ("Labels made on two Devices", Is("ActionResult")),
     ("Drafts", Is("Action")),

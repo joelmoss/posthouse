@@ -20,7 +20,7 @@ use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
 use crate::store::{
     self, DraftContent, FlagDone, LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft,
-    Position, Store, View, Writes,
+    Position, Store, Unwanted, View, Writes,
 };
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
@@ -550,6 +550,41 @@ impl Engine {
             Ok(done.at.map(|_| done).into_iter().collect())
         });
         Ok(done.await?.pop().unwrap_or_default())
+    }
+
+    /// Deletes Messages for good, once the person has agreed to that, and returns those it deleted.
+    /// They show no more from then on, on this Device at once and on every other once it syncs, and
+    /// nothing brings them back.
+    ///
+    /// Only what they saw goes: a Message that is still in Trash, and a draft that still says the
+    /// same. The server decides that again as it applies it. `writing` is the drafts open in a
+    /// window, which keep what they say there. What was typed into any other goes too.
+    pub async fn delete_forever(
+        &self,
+        mailbox_id: Uuid,
+        unwanted: Vec<Unwanted>,
+        writing: Vec<Uuid>,
+    ) -> Result<Vec<Uuid>, EngineError> {
+        self.queue(mailbox_id, move |w, now| {
+            w.delete_forever(mailbox_id, &unwanted, &writing, now)
+        })
+        .await
+    }
+
+    /// Deletes a draft for good that was begun here, whose window is closing with nothing in it, as
+    /// if it had never been begun. A save that hasn't been tried is withdrawn. What the server has
+    /// goes only if it is still what was last saved here, and otherwise it stays.
+    pub async fn delete_emptied_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+    ) -> Result<(), EngineError> {
+        self.queue(mailbox_id, move |w, now| {
+            let is_changed = w.delete_emptied_draft(mailbox_id, id, now)?;
+            Ok(if is_changed { vec![id] } else { vec![] })
+        })
+        .await?;
+        Ok(())
     }
 
     /// Makes a Label, and returns its ID, which can be put on mail at once. It is kept, shown and
