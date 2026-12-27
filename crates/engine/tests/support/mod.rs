@@ -134,6 +134,10 @@ pub struct Done {
     /// must look into, since they may have gone before a restore.
     pub delivered: Vec<String>,
     pub uncertain: Vec<String>,
+    /// The Messages deleted for good, by an Action or by a test.
+    pub deleted: BTreeSet<Uuid>,
+    /// The raw message of each save that was kept as another draft since its own had been deleted.
+    pub saved_too_late: Vec<String>,
 }
 
 impl FakeMailbox {
@@ -663,6 +667,7 @@ impl FakeServer {
         let mailbox = state.mailboxes.get_mut(&mailbox).unwrap();
         let version = mailbox.bump();
         mailbox.messages.retain(|m| m.id != id);
+        mailbox.done.deleted.insert(id);
         mailbox.deleted.push(Deleted {
             kind: DeletedKind::Message,
             id,
@@ -1565,6 +1570,9 @@ fn save_draft(
             saved_because: because.unwrap_or(SavedBecause::Changed),
         }));
     }
+    if because == Some(SavedBecause::Deleted) {
+        mailbox.done.saved_too_late.push(raw.clone());
+    }
     let new_id = because.map_or(id, |_| Uuid::now_v7());
     let saved = because.map(|saved_because| SavedAs {
         saved_as: new_id,
@@ -1819,6 +1827,7 @@ fn change(
             };
             for message in mailbox.messages.extract_if(.., is_deleted) {
                 mailbox.done.destroyed.insert(message.raw);
+                mailbox.done.deleted.insert(message.id);
                 mailbox.deleted.push(Deleted {
                     kind: DeletedKind::Message,
                     id: message.id,

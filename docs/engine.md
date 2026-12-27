@@ -557,9 +557,12 @@ made. One that had never been tried can't have gone. If the restore lost its dra
 again, and then it is sent. A save of it that was already waiting becomes one from nothing, as said
 under [Drafts](#drafts), so it isn't taken for one of a draft that somebody deleted.
 
-`crates/engine/tests/sending.rs` tests this against `FakeServer`, which counts what goes out. The
-random tests of drafts send too. They check that nothing goes out twice or without anyone sending
-it, and that whatever isn't sent is a draft that somebody is told of.
+`crates/engine/tests/sending.rs` tests this against `FakeServer`, which counts what goes out. One
+test has a `send` wait while other Devices change and delete its draft, the server is restored, the
+Mac sleeps for months, and the network fails, at random. `POSTHOUSE_SEND_SEEDS=0..10000` runs more
+of it. The random tests of drafts send too. They check that nothing goes out twice, without anyone
+sending it or after another Device deleted it, and that whatever isn't sent is a draft that somebody
+is told of.
 
 ## Sync
 

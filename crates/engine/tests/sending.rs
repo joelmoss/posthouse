@@ -1563,3 +1563,188 @@ async fn an_old_draft_is_dated_when_it_is_sent() {
         assert_eq!(mac.dropped(), []);
     }
 }
+
+/// Says which run failed, to be run again.
+struct Seed(u64);
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let Seed(seed) = *self;
+            eprintln!("failed with POSTHOUSE_SEND_SEEDS={seed}..{}", seed + 1);
+        }
+    }
+}
+
+/// Offline, somebody sends a draft. Until the Mac is back other Devices do things to that draft,
+/// the server is restored, and the Mac may sleep for months. Then the network and the app fail as
+/// it catches up. The message goes once, or is a draft that they are told of, for the right reason.
+/// `POSTHOUSE_SEND_SEEDS` says which runs.
+#[tokio::test(start_paused = true)]
+async fn whatever_becomes_of_a_draft_that_waits_it_is_sent_or_told_of() {
+    let seeds = std::env::var("POSTHOUSE_SEND_SEEDS").unwrap_or("0..200".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    for seed in from.parse().unwrap()..to.parse().unwrap() {
+        let _seed = Seed(seed);
+        wait_at_random(fastrand::Rng::with_seed(seed)).await;
+    }
+}
+
+async fn wait_at_random(mut random: fastrand::Rng) {
+    let mut mac = Mac::new().await;
+    mac.server.page_size(random.usize(1..4));
+    let backup = |mac: &Mac| {
+        let mut copy = None;
+        let keep = |held: &mut support::FakeMailbox| copy = Some(held.clone());
+        mac.server.edit(mac.mailbox, keep);
+        vec![(mac.mailbox, copy.unwrap())]
+    };
+    let mut backups = vec![backup(&mac)];
+    let draft = mac.saved("first").await;
+    let message = mac.message(draft);
+    backups.push(backup(&mac));
+    // The text sent, and whether a save of it goes first.
+    let (text, has_save) = match random.u8(..3) {
+        0 => ("first", false),
+        1 => ("typed since", true),
+        _ => {
+            mac.type_letter(draft, "typed since").await;
+            mac.save(draft).await;
+            mac.settle().await;
+            backups.push(backup(&mac));
+            ("typed since", false)
+        }
+    };
+    mac.go_offline().await;
+    mac.write_and_send(draft, text).await;
+
+    // What the others do.
+    let there = |mac: &Mac| mac.server.drafts(mac.mailbox).contains_key(&message);
+    let (mut is_changed, mut is_deleted, mut is_binned) = (false, false, false);
+    let mut is_restored = false;
+    for _ in 0..random.usize(..4) {
+        let what = random.u8(..6);
+        println!("{what}");
+        match what {
+            0..=1 if there(&mac) => {
+                mac.server.delete(mac.mailbox, message);
+                is_deleted = true;
+            }
+            2 if there(&mac) => {
+                mac.save_elsewhere(message, "theirs");
+                is_changed = true;
+            }
+            3 if there(&mac) => {
+                let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+                let bin = |m: &mut Message| m.labels.push(trash);
+                mac.server.change(mac.mailbox, message, bin);
+                is_binned = true;
+            }
+            4 => {
+                let point = random.usize(..backups.len());
+                mac.server.restore_to(vec![backups[point][0].clone()]);
+                is_restored = true;
+            }
+            5 => backups.push(backup(&mac)),
+            _ => {}
+        }
+    }
+    let is_there = there(&mac);
+    let mut is_known_deleted = false;
+    mac.server.edit(mac.mailbox, |held| {
+        is_known_deleted = held.deleted.iter().any(|deleted| deleted.id == message);
+    });
+    let is_old = random.u8(..3) == 0;
+    if is_old {
+        mac.clock.sleep_through(Duration::from_secs(91 * 86_400));
+    }
+
+    // And what goes wrong as the Mac comes back.
+    mac.server.set_offline(false);
+    let (mut is_calm, mut is_heard) = (true, true);
+    for _ in 0..random.usize(..4) {
+        let what = random.u8(..7);
+        println!("trouble {what}");
+        is_heard &= !matches!(what, 0 | 1 | 3);
+        match what {
+            0 => mac.server.cut_off_after(random.usize(..8)),
+            1 => mac.server.lose_next_results(),
+            2 => mac
+                .server
+                .slow_uploads(Duration::from_secs(random.u64(..40))),
+            3 => {
+                mac.killed().await;
+                mac.engine.start();
+            }
+            4 => {
+                let point = random.usize(..backups.len());
+                let to = vec![backups[point][0].clone()];
+                mac.server.restore_after(random.usize(..8), to);
+                (is_restored, is_calm) = (true, false);
+            }
+            _ => mac.server.set_offline(false),
+        }
+        mac.engine.sync_now();
+        let wait = [0, 3, 200, 30_000][random.usize(..4)];
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    mac.server.calm();
+    mac.settle().await;
+
+    for is_launched in [false, true] {
+        if is_launched {
+            mac.killed().await;
+            mac.engine.start();
+            mac.settle().await;
+        }
+        assert_eq!(mac.unsent(), 0);
+        assert_eq!(mac.waits(), [] as [Uuid; 0]);
+        let (went, uncertain, told) = (mac.went_out(), mac.uncertain(), mac.dropped());
+        println!("{went:?} {uncertain:?} {told:?} {:?}", mac.on_server());
+        assert!(went.len() <= 1 && went.iter().chain(&uncertain).all(|said| said == text));
+        // A second restore can forget that one was made.
+        assert!(uncertain.len() <= 1 || !is_calm);
+        assert!(!went.is_empty() || !uncertain.is_empty() || !told.is_empty());
+        assert!(told.len() <= 1);
+        // It may have gone too, if a try got no answer.
+        let is_kept = mac.on_server().iter().any(|said| said == text);
+        if let [dropped] = told.as_slice() {
+            // What a restore loses from Trash isn't brought back.
+            let may_be_gone = is_binned && is_restored;
+            let is_sent = !went.is_empty() || !uncertain.is_empty();
+            assert!(is_kept || is_sent || may_be_gone);
+            if is_kept {
+                let subject = format!("About {text}");
+                let listed = [LabelRole::Drafts, LabelRole::Trash].map(|role| mac.listed(role));
+                assert!(listed.iter().flatten().any(|listed| *listed == subject));
+                assert!(is_binned || listed[0].contains(&subject));
+                let open = dropped.draft.clone().expect("the text can be opened");
+                assert_eq!(open.content, letter(text));
+            }
+            assert!(dropped.reason != DropReason::TooOld || is_old);
+            assert!(dropped.reason != DropReason::DeletedElsewhere || is_deleted);
+        }
+        let is_told_of = |why: &DropReason| told.iter().any(|dropped| dropped.reason == *why);
+        let is_untouched = !is_changed && !is_deleted && !is_binned;
+        if is_old {
+            assert!(is_told_of(&DropReason::TooOld) || !is_calm);
+            assert!(went.is_empty() || !is_calm);
+        } else if is_untouched {
+            assert_eq!(told, [], "a restore alone stops nothing");
+        }
+        if is_calm && is_heard {
+            assert_eq!(uncertain, [""; 0], "every try was answered");
+        }
+        if !is_restored && !is_old && is_untouched {
+            assert_eq!((went.len(), uncertain.len()), (1, 0));
+        }
+        if has_save && is_calm && !is_old && !is_there {
+            if is_known_deleted {
+                assert!(is_told_of(&DropReason::DeletedElsewhere));
+                assert_eq!((went.len(), uncertain.len()), (0, 0));
+            } else {
+                assert_eq!(told, [], "the restore lost it, whoever had deleted it");
+            }
+        }
+    }
+}

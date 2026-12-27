@@ -1289,6 +1289,9 @@ struct Office {
     left_alone: HashSet<String>,
     /// Each text that somebody sent, with the Mac they were at. They read all of it as they did.
     asked: Vec<(usize, DraftContent)>,
+    /// How many saves of each of those the server had by then kept as another draft, since theirs
+    /// had been deleted for good.
+    too_late_before: HashMap<String, usize>,
     /// What was typed over what on each Mac: the Mac, what was there, and what is now.
     typed_over: Vec<(usize, String, String)>,
     /// Those of the two that the last restore brought back. Once a Mac knows, they must stay.
@@ -1303,6 +1306,15 @@ fn copy_of(server: &FakeServer, mailbox: Uuid) -> FakeMailbox {
     let mut copy: Option<FakeMailbox> = None;
     server.edit(mailbox, |mailbox| copy = Some(mailbox.clone()));
     copy.unwrap()
+}
+
+/// How many saves of this text came once their draft had been deleted for good.
+fn saved_too_late(server: &FakeServer, mailboxes: &[Uuid], text: &str) -> usize {
+    let saved = mailboxes.iter();
+    let saved = saved.flat_map(|mailbox| copy_of(server, *mailbox).done.saved_too_late);
+    saved
+        .filter(|raw| content(&server.raw(raw)).text == text)
+        .count()
 }
 
 impl Office {
@@ -1523,6 +1535,44 @@ impl Office {
             };
             assert!(times <= most, "{said:?} went out {times} times");
         }
+        self.check_sent_none_deleted(&delivered, is_restored);
+    }
+
+    /// What was sent before the server heard of its last save, and had been deleted for good on
+    /// another Device by then, doesn't go out. Nobody is told so of anything else.
+    fn check_sent_none_deleted(&self, delivered: &[DraftContent], is_restored: bool) {
+        let times_out = |text: &str| delivered.iter().filter(|said| said.text == text).count();
+        for (text, before) in &self.too_late_before {
+            let is_too_late = saved_too_late(&self.server, &self.mailboxes, text) > *before;
+            // Before a restore the server may have had another answer. And whoever deletes it at
+            // their own Mac, and then sends it, means to.
+            let is_plain = !is_restored && !self.unwanted.contains(text);
+            if is_too_late && is_plain && self.times_asked(text) == 1 {
+                assert_eq!(times_out(text), 0, "{text} went out though it was deleted");
+            }
+        }
+        let copies = self.mailboxes.map(|mailbox| copy_of(&self.server, mailbox));
+        let is_any_deleted = copies.iter().any(|copy| !copy.done.deleted.is_empty());
+        let mut told: HashMap<String, usize> = HashMap::new();
+        for mac in &self.macs {
+            for dropped in mac.store().dropped_actions().unwrap() {
+                if dropped.reason != DropReason::DeletedElsewhere {
+                    continue;
+                }
+                assert!(is_any_deleted, "nobody deleted a draft: {dropped:?}");
+                if let Some(draft) = dropped.draft {
+                    *told.entry(draft.content.text).or_default() += 1;
+                }
+            }
+        }
+        for (text, times) in told {
+            // Its window may have been typed in since.
+            let asked = self.times_asked(&text);
+            assert!(
+                asked == 0 || times + times_out(&text) <= asked,
+                "{text} went out, and somebody is told that it didn't"
+            );
+        }
     }
 
     /// Whatever somebody sent has gone out, or is a draft, and then they are told, unless they or
@@ -1609,6 +1659,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
         unwanted: HashSet::new(),
         left_alone: HashSet::new(),
         asked: Vec::new(),
+        too_late_before: HashMap::new(),
         typed_over: Vec::new(),
         returned: HashSet::new(),
         history: server.past().history,
@@ -1644,6 +1695,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
             typed_over,
             returned,
             asked,
+            too_late_before,
             ..
         } = &mut office;
         let mac = &macs[at];
@@ -1759,6 +1811,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
             // Its window closes, unless something is typed after all.
             (35..=39, Some(n)) => {
                 let desk = &mut desks[n];
+                let too_late = saved_too_late(&server, &mailboxes, &desk.content.text);
                 let sent = mac.engine.send_draft(desk.mailbox, desk.id).await;
                 if sent.is_err() {
                     let has_nobody = [&desk.content.to, &desk.content.cc, &desk.content.bcc]
@@ -1771,6 +1824,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     continue;
                 }
                 asked.push((at, desk.content.clone()));
+                too_late_before.insert(desk.content.text.clone(), too_late);
                 if what.0 == 39 {
                     texts += 1;
                     let content = typed_at_random(&mut random, format!("text {texts}"));
@@ -1850,6 +1904,8 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 server.set_offline(false);
                 mac.engine.refresh_mailboxes();
             }
+            // The Mac sleeps for longer than an Action may wait.
+            (27, _) => mac.clock.sleep_through(Duration::from_secs(91 * 86_400)),
             (24, _) => server.slow_uploads(Duration::from_secs(random.u64(..40))),
             (25, _) => server.refuse_uploads(random.bool().then_some(503)),
             // What it shows of a draft in Trash is deleted for good, a moment after it was read.
