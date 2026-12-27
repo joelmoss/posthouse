@@ -188,6 +188,7 @@ impl Joel {
             ("Junk", "junk"),
             ("Sent", "sent"),
             ("Drafts", "drafts"),
+            ("Trash", "trash"),
         ] {
             label(db, mailbox, name, Some(role)).await;
         }
@@ -310,10 +311,16 @@ impl Joel {
 
     async fn save(&self, id: Uuid, base: Option<&[u8]>, raw: &[u8]) -> Value {
         let hash = |raw: &[u8]| storage::hex(&storage::hash(raw));
-        let me = get_signed_in(&self.app, "/v1/me", &self.token).await;
-        let save = json!({ "id": Uuid::now_v7(), "type": "save_draft", "message_id": id,
+        let save = json!({ "type": "save_draft", "message_id": id,
                            "base_raw": base.map(hash), "raw": hash(raw) });
-        let batch = json!({ "history": me.body["history"], "actions": [save] });
+        self.act(save).await
+    }
+
+    /// Sends one Action, and returns its result.
+    async fn act(&self, mut action: Value) -> Value {
+        action["id"] = json!(Uuid::now_v7());
+        let me = get_signed_in(&self.app, "/v1/me", &self.token).await;
+        let batch = json!({ "history": me.body["history"], "actions": [action] });
         let path = format!("/v1/mailboxes/{}/actions", self.mailbox);
         let request = request("POST", &path)
             .header("authorization", format!("Bearer {}", self.token))
@@ -323,6 +330,28 @@ impl Joel {
         let response = send(&self.app, request).await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);
         response.body["results"][0].clone()
+    }
+
+    /// Moves this Mailbox's Message with this raw message to Trash, and returns the Action that
+    /// deletes it for good.
+    async fn unwanted(&self, raw: &[u8]) -> Value {
+        let id: Uuid =
+            sqlx::query_scalar("SELECT id FROM messages WHERE mailbox_id = $1 AND raw_hash = $2")
+                .bind(self.mailbox)
+                .bind(&storage::hash(raw)[..])
+                .fetch_one(&self.db)
+                .await
+                .unwrap();
+        let trash: Uuid =
+            sqlx::query_scalar("SELECT id FROM labels WHERE mailbox_id = $1 AND role = 'trash'")
+                .bind(self.mailbox)
+                .fetch_one(&self.db)
+                .await
+                .unwrap();
+        let binned = json!({ "type": "change_labels", "message_ids": [id],
+                             "add": [trash], "remove": [] });
+        assert_eq!(self.act(binned).await["status"], "applied");
+        json!({ "type": "delete_forever", "message_ids": [id], "drafts": {} })
     }
 
     async fn send(&self, raw: &[u8]) -> Uuid {
@@ -443,6 +472,153 @@ async fn what_a_message_anywhere_in_the_workspace_names_is_kept(db: PgPool) {
     joel.a_day_passes().await;
     joel.clean_up().await;
     assert!(!joel.is_stored(&raw).await);
+}
+
+/// What may still name a raw message whose Message a Device deleted for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StillNamed {
+    Nowhere,
+    InAnotherMailbox,
+    ByADelivery,
+    /// The same mail comes again within the day.
+    ByMailThatCame,
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn what_a_device_deletes_for_good_is_removed_a_day_later_unless_it_is_named(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    for still in [
+        StillNamed::Nowhere,
+        StillNamed::InAnotherMailbox,
+        StillNamed::ByADelivery,
+        StillNamed::ByMailThatCame,
+    ] {
+        let raw = raw(&format!("{still:?}"));
+        if still == StillNamed::ByADelivery {
+            joel.send(&raw).await;
+            sqlx::query("DELETE FROM jobs").execute(&db).await.unwrap();
+        } else {
+            assert_eq!(joel.arrive(&raw).await, Outcome::Delivered);
+        }
+        if still == StillNamed::InAnotherMailbox {
+            let other = mailbox(&db, joel.workspace).await;
+            let copy = message(&db, other, "Lunch", "2026-01-01T00:00:00Z", &[]).await;
+            sqlx::query("UPDATE messages SET raw_hash = $2 WHERE id = $1")
+                .bind(copy)
+                .bind(&storage::hash(&raw)[..])
+                .execute(&mut setup(&db).await)
+                .await
+                .unwrap();
+        }
+        // Its row from when it came is dropped, so that only the delete says when it stopped being
+        // named.
+        joel.a_day_passes().await;
+        joel.clean_up().await;
+        assert_eq!(joel.count("SELECT count(*) FROM uploads").await, 0);
+
+        let delete = joel.unwanted(&raw).await;
+        assert_eq!(joel.act(delete).await["status"], "applied");
+        joel.clean_up().await;
+        assert!(
+            joel.is_stored(&raw).await,
+            "{still:?}: a day has yet to pass"
+        );
+        if still == StillNamed::ByMailThatCame {
+            assert_eq!(joel.arrive(&raw).await, Outcome::Delivered);
+        }
+        joel.a_day_passes().await;
+        joel.clean_up().await;
+
+        let is_named = still != StillNamed::Nowhere;
+        assert_eq!(joel.is_stored(&raw).await, is_named, "{still:?}");
+        sqlx::query("DELETE FROM uploads")
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+}
+
+/// Which of the two has locks that the other waits for, and what it is waiting for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    /// The delete holds the Mailbox, and is about to note the raw message.
+    DeleteBeforeItNotes,
+    /// It has noted it, and is about to delete the Message.
+    DeleteBeforeItDeletes,
+    /// The Device's request holds the object and the Mailbox, and is about to note it.
+    AskBeforeItNotes,
+}
+
+/// Both take the Mailbox and then the `uploads` row, so neither can have what the other waits for.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn asking_for_what_is_deleted_for_good_never_deadlocks(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    for method in ["HEAD", "PUT"] {
+        for first in [
+            First::DeleteBeforeItNotes,
+            First::DeleteBeforeItDeletes,
+            First::AskBeforeItNotes,
+        ] {
+            let case = format!("{method}, {first:?}");
+            let raw = raw(&case);
+            assert_eq!(joel.arrive(&raw).await, Outcome::Delivered);
+            let delete = joel.unwanted(&raw).await;
+            let table = if first == First::DeleteBeforeItDeletes {
+                "messages"
+            } else {
+                "uploads"
+            };
+            // Whoever comes to this row waits there, with all it has taken so far.
+            let mut held = db.begin().await.unwrap();
+            let hold = format!("SELECT 1 FROM {table} WHERE raw_hash = $1 FOR UPDATE");
+            sqlx::query(AssertSqlSafe(hold))
+                .bind(&storage::hash(&raw)[..])
+                .execute(&mut *held)
+                .await
+                .unwrap();
+            let deleting = async || {
+                let (joel, delete) = (joel.clone(), delete.clone());
+                tokio::spawn(async move { joel.act(delete).await })
+            };
+            let asking = async || {
+                let (joel, raw) = (joel.clone(), raw.clone());
+                tokio::spawn(async move { joel.ask(method, &raw, raw.clone()).await })
+            };
+            let blocked = async |count| {
+                let blocked =
+                    tokio::time::timeout(Duration::from_secs(20), until_blocked(&db, count));
+                blocked
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: {count} didn't wait"));
+            };
+
+            let (deleted, asked) = if first == First::AskBeforeItNotes {
+                let asked = asking().await;
+                blocked(1).await;
+                let deleted = deleting().await;
+                (deleted, asked)
+            } else {
+                let deleted = deleting().await;
+                blocked(1).await;
+                (deleted, asking().await)
+            };
+            blocked(2).await;
+            held.rollback().await.unwrap();
+
+            // The victim of a deadlock would hear of an error.
+            assert_eq!(deleted.await.unwrap()["status"], "applied", "{case}");
+            let ok = if method == "HEAD" {
+                StatusCode::OK
+            } else {
+                StatusCode::NO_CONTENT
+            };
+            assert_eq!(asked.await.unwrap(), ok, "{case}");
+            assert_eq!(joel.count("SELECT count(*) FROM messages").await, 0);
+            joel.clean_up().await;
+            assert!(joel.is_stored(&raw).await, "{case}");
+            sqlx::query("DELETE FROM jobs").execute(&db).await.unwrap();
+        }
+    }
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

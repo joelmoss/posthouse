@@ -835,11 +835,19 @@ async fn sent_mail_is_deleted_for_good_only_as_sent_mail(db: PgPool) {
     let text = String::from_utf8(raw.clone()).unwrap();
     sender.send(&text).await.unwrap();
     saved(&joel.delete(&[id], json!({})).await);
+    // As a draft may be on a Device that hasn't heard, so that only its Delivery says it was sent.
+    let file = |add: Uuid, remove: Uuid| json!({ "type": "change_labels", "message_ids": [id], "add": [add], "remove": [remove] });
+    let sent = sqlx::query_scalar("SELECT id FROM labels WHERE role = 'sent'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    saved(&joel.act(file(joel.drafts, sent)).await);
     assert!(joel.is_in_trash(id).await);
 
     joel.delete_forever(&[id], json!({ id.to_string(): hash(&raw) }))
         .await;
     assert!(joel.has(id).await);
+    saved(&joel.act(file(sent, joel.drafts)).await);
     joel.delete_forever(&[id], json!({})).await;
 
     assert!(!joel.has(id).await);

@@ -30,7 +30,8 @@ A raw message is kept:
 The first two are one rule in the database, the view `needed_raw`, and `missing-raw` [goes by it
 too](#finding-a-messages-object). The third is the table `uploads`: a row for each raw message
 that is about to be stored or named, or has stopped being named, and when. It covers arriving mail
-as well as uploads. The job goes by those rows and never lists the bucket, so it only ever removes
+as well as uploads. Deleting a message for good writes its row in the transaction that deletes it,
+and never touches the bucket. The job goes by those rows and never lists the bucket, so it only ever removes
 an object whose hash it knows. Once it has looked at one that a Message names, it drops the row,
 and deleting that Message writes a new one.
 

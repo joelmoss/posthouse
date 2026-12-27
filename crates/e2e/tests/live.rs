@@ -246,6 +246,22 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
     mac.write_draft(mailbox, draft, content).await.unwrap();
     mac.save_draft(mailbox, draft).await.unwrap();
     heard.wait_for(is_settled).await;
+    // Or it might come once the draft has gone, and then stay until the phone next syncs.
+    let hash: Vec<u8> = sqlx::query_scalar("SELECT raw_hash FROM messages WHERE id <> $1")
+        .bind(message)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let hash = posthouse_server::storage::hex(&hash);
+    let has_body = || phone.store().unwrap().has_body(&hash).unwrap();
+    tokio::time::timeout(PATIENCE, async {
+        // The app isn't told of a body that is prefetched.
+        while !has_body() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the phone never had the draft's body");
     mac.delete_emptied_draft(mailbox, draft).await.unwrap();
     heard.wait_for(is_settled).await;
     let phone_store = phone.store().unwrap();

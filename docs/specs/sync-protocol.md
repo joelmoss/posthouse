@@ -689,7 +689,9 @@ after its last byte arrived or a `HEAD` last answered `200` for it. If it has
 gone by the time an Action names it, that Action is rejected with
 `raw-not-uploaded`. The engine then uploads it again and queues the same Action
 under a new ID, because the server remembers the rejection under the old one.
-The raw message that a draft's save replaces is kept for 24 hours from then too.
+The raw message that a draft's save replaces is kept for 24 hours from then too, and so is that of
+a Message [deleted for good](#deleting-for-good). Each gets the same record that an upload does, in
+the transaction that stops naming it.
 
 After that a clean-up job removes it, unless a Message or an unfinished Delivery in the Workspace
 names it ([deleted mail](../deleted-mail.md#what-the-server-removes-and-when)). For a few minutes after a
