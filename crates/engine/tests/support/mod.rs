@@ -1705,6 +1705,7 @@ fn change(
             }
         }
         Change::SaveDraft { .. } => unreachable!("save_draft makes it"),
+        Change::Send { .. } => unreachable!("the engine doesn't send one yet"),
         Change::DeleteLabel { label_id } => {
             if known.contains(label_id) {
                 mailbox.remove_label(*label_id);

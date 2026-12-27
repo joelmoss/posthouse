@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM deliveries\n                          WHERE mailbox_id = $1\n                            AND (message_id = $2 OR ($3 AND raw_hash = $4))) AS \"sent!\",\n                  EXISTS (SELECT 1 FROM deletion_markers\n                          WHERE mailbox_id = $1 AND kind = 'message' AND id = $2) AS \"deleted!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sent!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "deleted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "87322b6444c697cc95053d968f8ce35de5860a8af34e212a092f54eff4a62697"
+}

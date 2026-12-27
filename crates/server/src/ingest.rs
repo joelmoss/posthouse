@@ -84,6 +84,8 @@ struct Recipient {
 pub(crate) enum Filed {
     Inbox,
     Junk,
+    /// One being written, which its writer has read.
+    Drafts,
     /// One the Mailbox sent itself, so it is Read from the start.
     Sent,
 }
@@ -93,6 +95,7 @@ impl Filed {
         match self {
             Self::Inbox => "inbox",
             Self::Junk => "junk",
+            Self::Drafts => "drafts",
             Self::Sent => "sent",
         }
     }
@@ -383,7 +386,7 @@ pub(crate) async fn file(
     thread_id: Option<Uuid>,
 ) -> Result<Uuid, jobs::Error> {
     let mailbox_id = write.mailbox_id();
-    let label_id = label(write, filed).await?;
+    let label_id = label(write, mailbox_id, filed).await?;
     let thread_id = match thread_id {
         Some(id) => id,
         None => {
@@ -478,7 +481,9 @@ pub(crate) async fn replace_raw(
     mailbox_id: Uuid,
     message_id: Uuid,
     version: i64,
-    Upload { hash, size, parsed }: &Upload,
+    Upload {
+        hash, size, parsed, ..
+    }: &Upload,
 ) -> sqlx::Result<()> {
     sqlx::query!(
         "UPDATE messages
@@ -580,12 +585,12 @@ pub(crate) async fn thread_draft(
 /// draft no more, and keeps its other Labels. One that all this is so of already
 /// takes no new version, so no Device fetches it again.
 pub(crate) async fn file_under_sent(
-    write: &mut MailboxWrite,
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    version: i64,
     message_id: Uuid,
-) -> Result<(), jobs::Error> {
-    let label_id = label(write, Filed::Sent).await?;
-    let mailbox_id = write.mailbox_id();
-    let version = write.version();
+) -> sqlx::Result<()> {
+    let label_id = label(held, mailbox_id, Filed::Sent).await?;
     let added = sqlx::query!(
         "INSERT INTO message_labels (mailbox_id, message_id, label_id) VALUES ($1, $2, $3)
          ON CONFLICT DO NOTHING",
@@ -593,7 +598,7 @@ pub(crate) async fn file_under_sent(
         message_id,
         label_id
     )
-    .execute(&mut **write)
+    .execute(&mut *held)
     .await?
     .rows_affected()
         > 0;
@@ -604,7 +609,7 @@ pub(crate) async fn file_under_sent(
         mailbox_id,
         message_id
     )
-    .execute(&mut **write)
+    .execute(&mut *held)
     .await?
     .rows_affected()
         > 0;
@@ -616,22 +621,28 @@ pub(crate) async fn file_under_sent(
         version,
         added || removed
     )
-    .execute(&mut **write)
+    .execute(held)
     .await?;
     Ok(())
 }
 
 /// The Mailbox's Label that a message filed this way goes under.
-async fn label(write: &mut MailboxWrite, filed: Filed) -> Result<Uuid, jobs::Error> {
-    let mailbox_id = write.mailbox_id();
+pub(crate) async fn label(
+    held: &mut PgConnection,
+    mailbox_id: Uuid,
+    filed: Filed,
+) -> sqlx::Result<Uuid> {
     sqlx::query_scalar!(
         "SELECT id FROM labels WHERE mailbox_id = $1 AND role = $2",
         mailbox_id,
         filed.role()
     )
-    .fetch_optional(&mut **write)
+    .fetch_optional(held)
     .await?
-    .ok_or_else(|| format!("Mailbox {mailbox_id} has no {} label", filed.role()).into())
+    .ok_or_else(|| {
+        let missing = format!("Mailbox {mailbox_id} has no {} label", filed.role());
+        sqlx::Error::Decode(missing.into())
+    })
 }
 
 /// The most `References` IDs followed: the nearest ancestors.

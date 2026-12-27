@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE messages SET answered = true, version = $3\n             WHERE mailbox_id = $1 AND id = $2 AND NOT answered",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bcc1c34e300311dcc59d0091d61f3da2f6a179b4f9cdb908533b3b88ab1d3f82"
+}

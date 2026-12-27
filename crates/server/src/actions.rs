@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::audit::Actor;
 use crate::auth::guard::SignedIn;
 use crate::deleting;
+use crate::deliver;
 use crate::drafts;
 use crate::history;
 use crate::ingest;
@@ -82,7 +83,9 @@ async fn apply(
 ) -> Result<ActionResult, Problem> {
     // Before the Mailbox is held, since it reads the object storage.
     let upload = match &action.change {
-        Change::SaveDraft { raw, .. } => uploads::load(state, mailbox_id, raw).await?,
+        Change::SaveDraft { raw, .. } | Change::Send { raw, .. } => {
+            uploads::load(state, mailbox_id, raw).await?
+        }
         _ => None,
     };
     let mut held = HeldMailbox::begin(&state.db, mailbox_id, actor)
@@ -108,11 +111,15 @@ async fn apply(
             outcome: ActionOutcome::Duplicate { original },
         });
     }
-    let outcome = match change(&mut held, &action.change, upload.as_ref()).await? {
-        Ok(saved) => ActionOutcome::Applied {
-            version: held.version(),
-            saved,
-        },
+    let mut delivery = None;
+    let outcome = match change(&mut held, &action.change, upload.as_ref(), history).await? {
+        Ok(done) => {
+            delivery = done.delivery;
+            ActionOutcome::Applied {
+                version: held.version(),
+                saved: done.saved,
+            }
+        }
         Err(rejection) => ActionOutcome::Rejected {
             problem: rejection.into(),
         },
@@ -127,17 +134,31 @@ async fn apply(
     .execute(&mut *held)
     .await?;
     held.commit().await?;
+    if let Some(delivery) = delivery {
+        delivery.log();
+    }
     Ok(result)
+}
+
+/// What an Action that was applied did, beyond the Mailbox's version.
+#[derive(Default)]
+struct Done {
+    /// The Message that a draft was saved or sent as, if not the one named.
+    saved: Option<SavedAs>,
+    /// To log once it is committed.
+    delivery: Option<deliver::Made>,
 }
 
 /// Makes the change, or says why it can't be made. A rejection comes before
 /// anything is written, since its result is committed all the same. `upload` is the raw message
-/// that a `save_draft` names, if the Mailbox has it.
+/// that a `save_draft` or a `send` names, if the Mailbox has it, and `history` the one the server
+/// is in.
 async fn change(
     held: &mut HeldMailbox,
     change: &Change,
     upload: Option<&Upload>,
-) -> sqlx::Result<Result<Option<SavedAs>, Problem>> {
+    history: Uuid,
+) -> Result<Result<Done, Problem>, Problem> {
     if change.message_ids().len() > MAX_ACTION_MESSAGES {
         return Ok(Err(Problem::too_many_messages()));
     }
@@ -172,10 +193,35 @@ async fn change(
             let Some(upload) = upload else {
                 return Ok(Err(Problem::raw_not_uploaded()));
             };
-            return drafts::save(held, *message_id, base_raw.as_deref(), upload).await;
+            let saved = drafts::save(held, *message_id, base_raw.as_deref(), upload).await?;
+            return Ok(saved.map(|saved| Done {
+                saved,
+                delivery: None,
+            }));
+        }
+        Change::Send {
+            message_id,
+            raw,
+            answers,
+            first_tried_in,
+        } => {
+            let send = drafts::Send {
+                message_id: *message_id,
+                raw,
+                answers: *answers,
+                may_have_gone: *first_tried_in != history,
+            };
+            return match drafts::send(held, &send, upload).await {
+                Ok(sent) => Ok(Ok(Done {
+                    saved: sent.sent_as,
+                    delivery: Some(sent.delivery),
+                })),
+                Err(problem) if problem.is_ours() => Err(problem),
+                Err(rejection) => Ok(Err(rejection)),
+            };
         }
     };
-    Ok(done.map(|()| None))
+    Ok(done.map(|()| Done::default()))
 }
 
 /// Makes a Label with the ID the Device chose. One that is there already, or has been deleted, is

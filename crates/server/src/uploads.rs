@@ -209,6 +209,8 @@ pub struct Upload {
     pub hash: Hash,
     pub size: usize,
     pub parsed: ParsedMessage,
+    /// Whether every line before its text belongs to a header, without which it is never sent.
+    pub only_headers: bool,
 }
 
 /// Reads the raw message with this hash, or nothing if the Mailbox doesn't have it.
@@ -229,8 +231,16 @@ pub(crate) async fn load(
         .await
         .map_err(Problem::internal)?;
     let size = raw.len();
-    let parsed = tokio::task::spawn_blocking(move || ingest::read(&raw))
-        .await
-        .map_err(Problem::internal)?;
-    Ok(Some(Upload { hash, size, parsed }))
+    let (parsed, only_headers) = tokio::task::spawn_blocking(move || {
+        let only_headers = posthouse_mime::only_headers_before_the_body(&raw);
+        (ingest::read(&raw), only_headers)
+    })
+    .await
+    .map_err(Problem::internal)?;
+    Ok(Some(Upload {
+        hash,
+        size,
+        parsed,
+        only_headers,
+    }))
 }

@@ -377,6 +377,17 @@ pub enum Change {
         /// The content hash of the raw message to keep.
         raw: String,
     },
+    /// Sends a draft. It becomes the sent Message: it loses Drafts and gains Sent.
+    Send {
+        /// The draft, which must be saved already.
+        message_id: Uuid,
+        /// The `raw` it must still have, which is the whole message to send.
+        raw: String,
+        /// The Message this replies to, which gains Answered.
+        answers: Option<Uuid>,
+        /// The history the Device was in when it first tried this send, on every retry.
+        first_tried_in: Uuid,
+    },
 }
 
 impl Change {
@@ -386,7 +397,9 @@ impl Change {
             Change::ChangeLabels { message_ids, .. }
             | Change::ChangeFlags { message_ids, .. }
             | Change::DeleteForever { message_ids, .. } => message_ids,
-            Change::SaveDraft { message_id, .. } => std::slice::from_ref(message_id),
+            Change::SaveDraft { message_id, .. } | Change::Send { message_id, .. } => {
+                std::slice::from_ref(message_id)
+            }
             Change::CreateLabel { .. }
             | Change::RenameLabel { .. }
             | Change::DeleteLabel { .. } => &[],

@@ -23,7 +23,7 @@ of `workspaces` hold this:
 A message is sent only if:
 
 - its From header names one person, at the Address it is sent from;
-- that Address delivers into a Mailbox of the Workspace, at a Domain that is
+- that Address delivers into the Mailbox it is sent from, at a Domain that is
   Sending-ready or Receiving;
 - the Workspace is allowed to send;
 - it names somebody in To, Cc or Bcc, and every address there can be put on an
@@ -39,6 +39,11 @@ A message is sent only if:
   puts first is never text, so it is allowed, and isn't sent;
 - it has at most 1,000 recipients, each counted once. Postfix takes no more for
   one message (`smtpd_recipient_limit`), so more could never go.
+
+An operator's `send-file` and a Device's `send` go by the same checks (`Envelope` and `may_send` in
+`crates/server/src/deliver.rs`). What the Address, the Domain and the Workspace allow is asked with
+the Mailbox held, in the transaction that makes the Delivery. So a pause that came first refuses it,
+and one that comes later holds the Delivery.
 
 ### Operator commands
 
@@ -103,7 +108,8 @@ sending is off then as well.
    uses those numbers again, so later the log can have two messages with one name:
    if either was taken, it has gone. If the log was lost with the server, nobody
    can know: close it as not sent, unless a second copy does less harm than none.
-   The sender is then told that, as far as we can tell, it didn't arrive.
+   The sender is then told that, as far as we can tell, it didn't arrive. More may
+   come as Devices sync, [each with an alert](#one-a-device-tried-before-a-restore).
 4. Run `turn-sending-on "restored on <date>"`. It says how many Deliveries were
    waiting: those made since the restore, and any sent again in step 3.
 
@@ -119,7 +125,24 @@ sudo systemd-run --pipe --wait --collect --quiet \
 
 ## From a message to a Delivery
 
-Sending a message (`send` in `crates/server/src/deliver.rs`) does this:
+**From the app,** a message is a saved draft, and the Device sends it with a `send` Action
+([Sending](specs/sync-protocol.md#sending)). `send` in `crates/server/src/drafts.rs` applies it:
+
+1. Before the Mailbox is held, it reads the raw message from storage. That also
+   [keeps it](deleted-mail.md#what-the-server-removes-and-when) from the clean-up job for a day,
+   and from then on the Delivery does.
+2. In one transaction, with the Mailbox held, it checks that the draft has no Delivery, that it is
+   as the person sent it, and the rules above. Then it moves the Message from Drafts to Sent, adds the
+   Delivery, queues its `deliver` job, and keeps the Action's result. A crash leaves all of it or
+   none, and the Device sends the Action again.
+
+The Delivery has the draft's ID, and is what stops it being sent twice. Two Devices that send one
+draft at the same moment take turns, and the second is told it has been sent.
+
+The server is deployed before an app that sends, since an older one refuses the Action.
+
+**A message file,** which an operator sends with `send-file` (`send` in
+`crates/server/src/deliver.rs`), goes like this:
 
 1. It checks the rules above.
 2. It stores the raw message, encrypted, as a received one is
@@ -136,7 +159,7 @@ A Delivery is a row of `deliveries`:
 | Column | What |
 | --- | --- |
 | `id` | Random, since every recipient may come to see it. |
-| `message_id` | The Message, which keeps the ID its draft had. It isn't a foreign key, so it stays when the Message is deleted for good. |
+| `message_id` | The Message, which keeps the ID its draft had, but for a few [sent again after a restore](#one-a-device-tried-before-a-restore). It isn't a foreign key, so it stays when the Message is deleted for good. |
 | `raw_hash` | The hash of the raw message. |
 | `sender`, `recipients` | The envelope: the From Address, and everyone in To, Cc and Bcc, each once. |
 | `state`, `state_changed_at` | `waiting`, `handing_over`, `handed_over`, `uncertain` or `failed`, and since when. |
@@ -330,6 +353,24 @@ If Postfix [reports](#telling-the-sender) that it gave up on a Delivery's messag
 it must have had it. So one that is uncertain, or waiting to be resent, becomes
 handed over by itself, whichever handover the report names. After a restore, that
 can be one the database doesn't know.
+
+#### One a Device tried before a restore
+
+A Device can send a draft, hear no answer, and try again once the server has been restored. The
+server may have accepted the first try, and the record of that went with the restore. So the
+Delivery it makes now is uncertain from the start, as if at its first handover, and nobody is sent
+anything until Joel settles it. Its alert has `first_tried_before_a_restore=true`.
+
+**Postfix's log doesn't have this Delivery's ID,** since any that went had another. Look instead for
+handovers that the database knows nothing of:
+
+1. In the log from when the backup ends to the restore, list the IDs in the `X-Posthouse-Delivery`
+   lines.
+2. Look each up in `deliveries`. One that isn't there was made after the backup, and may be this
+   message.
+3. If all are there, this message never went: resend it. If any isn't, the log can't say whose it
+   was, since it names nobody. Unless its time or its number of recipients rules it out, close this
+   one as not sent. Its sender is then told that, as far as we can tell, it didn't arrive.
 
 ### The client and the log
 

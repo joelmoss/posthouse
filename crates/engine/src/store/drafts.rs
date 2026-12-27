@@ -1125,7 +1125,8 @@ impl Writes<'_> {
                     }
                 }
                 Change::ChangeFlags { message_ids, .. } => rename(message_ids),
-                Change::CreateLabel { .. }
+                Change::Send { .. }
+                | Change::CreateLabel { .. }
                 | Change::RenameLabel { .. }
                 | Change::DeleteLabel { .. } => {}
             }

@@ -98,6 +98,7 @@ pub(super) fn labels_before(
             Change::ChangeLabels { .. }
             | Change::ChangeFlags { .. }
             | Change::SaveDraft { .. }
+            | Change::Send { .. }
             | Change::DeleteForever { .. } => {}
         }
     }

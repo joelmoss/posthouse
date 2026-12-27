@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::device::{Device, send_draft};
 use common::mail::{history, restore};
 use common::postfix::{OnData, TAKEN};
 use common::reports::{Listening, postfix_report, report_on};
@@ -268,6 +269,49 @@ async fn joel_is_told_of_each_uncertain_failed_or_jobless_delivery(db: PgPool) {
     let alerts = logs.alerts();
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert!(alerts[0].contains("lost their jobs"), "{alerts:?}");
+}
+
+/// Once it is committed, and once however often the Device tries. What is refused says nothing.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_devices_send_logs_its_delivery_and_nothing_of_the_message(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let mac = Device::new(&joel).await;
+    let again = MESSAGE.replace("Elephant", "Elephant again");
+    let ids = [
+        mac.draft(MESSAGE.as_bytes()).await,
+        mac.draft(again.as_bytes()).await,
+    ];
+    let before = history(&db).await;
+    restore(&db).await;
+    let now = history(&db).await;
+    let logs = Logs::default();
+    let _logging = logs.catch();
+
+    joel.pause().await;
+    mac.send(ids[0], MESSAGE.as_bytes()).await;
+    joel.allow().await;
+    assert!(!logs.text().contains("a Delivery is"), "{}", logs.text());
+    mac.act(send_draft(ids[0], MESSAGE.as_bytes(), now)).await;
+    let text = logs.text();
+    assert!(text.contains("a Delivery is waiting"), "{text}");
+    assert_eq!(logs.alerts(), Vec::<String>::new());
+    let send = send_draft(ids[1], again.as_bytes(), before);
+    let action = Uuid::now_v7();
+    for id in [action, action, Uuid::now_v7()] {
+        mac.act_as(id, send.clone()).await;
+    }
+
+    let later = logs.text();
+    let alerts = logs.alerts();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0].contains("a Delivery is uncertain"), "{alerts:?}");
+    let uncertain = "SELECT id FROM deliveries WHERE state = 'uncertain'";
+    let uncertain: Uuid = sqlx::query_scalar(uncertain).fetch_one(&db).await.unwrap();
+    assert!(alerts[0].contains(&uncertain.to_string()), "{alerts:?}");
+    let text = (text + &later).to_lowercase();
+    for secret in SECRETS {
+        assert!(!text.contains(&secret.to_lowercase()), "{secret}: {text}");
+    }
 }
 
 /// Not one for each Delivery, nor one each time the server starts.

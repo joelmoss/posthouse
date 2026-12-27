@@ -15,11 +15,8 @@ enum Example {
     Is(&'static str),
     /// Apple's envelope around a shared type, which is at this JSON pointer.
     Holds(&'static str, &'static str),
-    /// A type that isn't built yet, and why. No shared type may read it and know any field of it
-    /// but `id`.
-    NotBuilt(&'static str),
 }
-use Example::{Holds, Is, NotBuilt};
+use Example::{Holds, Is};
 
 /// Each example in the spec, in order, under the heading it follows.
 const EXAMPLES: &[(&str, Example)] = &[
@@ -45,7 +42,7 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("Labels made on two Devices", Is("ActionResult")),
     ("Drafts", Is("Action")),
     ("Drafts", Is("ActionResult")),
-    ("Sending", NotBuilt("`send` comes in #143")),
+    ("Sending", Is("Action")),
     ("10. Errors and busy servers", Is("Problem")),
 ];
 
@@ -57,8 +54,7 @@ macro_rules! types {
     };
 }
 
-/// Every shared type, so an example listed as not built is tried against all of them.
-/// `every_shared_type_is_listed` keeps it whole.
+/// Every shared type. `every_shared_type_is_listed` keeps it whole.
 const TYPES: &[(&str, Rewrite)] = types![
     Action,
     ActionOutcome,
@@ -116,23 +112,6 @@ fn reads_as(name: &str, example: &Value) -> Result<(), String> {
     } else {
         Err(format!("it comes back as {written:#}"))
     }
-}
-
-/// The example's own fields that a type reading it knows: those it writes back. None if it can't
-/// read it.
-///
-/// `id` doesn't count. Almost every object has one, so a type such as `UserSummary`, which needs
-/// nothing else, reads them all by accident. Any other field says the type is for this example,
-/// even if it loses the rest, which is the drift to find.
-fn fields_known(rewrite: Rewrite, example: &Value) -> Vec<&str> {
-    let (Some(fields), Ok(written)) = (example.as_object(), rewrite(example)) else {
-        return vec![];
-    };
-    fields
-        .keys()
-        .map(String::as_str)
-        .filter(|field| *field != "id" && written.get(field).is_some())
-        .collect()
 }
 
 struct Found {
@@ -209,50 +188,12 @@ fn every_example_in_the_spec_reads_into_its_type_and_back() {
                     wrong.push(format!("{at}: no {name} at {pointer}: {why}"));
                 }
             }
-            NotBuilt(reason) => {
-                for (name, rewrite) in TYPES {
-                    let known = fields_known(*rewrite, &found.json);
-                    if !known.is_empty() {
-                        wrong.push(format!(
-                            "{at}: listed as not built ({reason}), but {name} reads its {} now; \
-                             list it as Is(\"{name}\")",
-                            known.join(", ")
-                        ));
-                    }
-                }
-            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A type for an example listed as not built is noticed even if it loses a field, and one that
-/// reads only its `id` isn't taken for it.
-#[test]
-fn a_type_that_loses_a_field_is_still_noticed() {
-    #[derive(Serialize, serde::Deserialize)]
-    struct Forgetful {
-        id: String,
-        status: String,
-        version: i64,
-    }
-    let result = serde_json::json!({
-        "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d33",
-        "status": "applied",
-        "version": 1046,
-        "saved_as": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d14"
-    });
-
-    assert_eq!(
-        fields_known(rewrite::<Forgetful>, &result),
-        ["status", "version"]
-    );
-    assert!(rewrite::<UserSummary>(&result).is_ok());
-    assert!(fields_known(rewrite::<UserSummary>, &result).is_empty());
-}
-
-/// Without this, a type built for an example listed as not built could go unnoticed. `label.rs` has
-/// only rules, which nothing sends.
+/// So that an example can be listed as any of them. `label.rs` has only rules, which nothing sends.
 #[test]
 fn every_shared_type_is_listed() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

@@ -119,6 +119,7 @@ impl Shown {
             Change::CreateLabel { .. }
             | Change::RenameLabel { .. }
             | Change::SaveDraft { .. }
+            | Change::Send { .. }
             | Change::DeleteForever { .. } => {}
             Change::ChangeFlags { add, remove, .. } => {
                 for flag in add {
@@ -218,7 +219,7 @@ impl Waiting {
                 }
                 Change::RenameLabel { .. } => continue,
                 // It says what the changes around it were meant for.
-                Change::SaveDraft { .. } | Change::DeleteForever { .. } => {}
+                Change::SaveDraft { .. } | Change::Send { .. } | Change::DeleteForever { .. } => {}
                 Change::DeleteLabel { label_id } => deleted.push(*label_id),
             }
             changes.push((change, result));
@@ -459,6 +460,7 @@ impl Held {
                 Change::DeleteLabel { .. } => !self.changed.is_empty() || !self.used.is_empty(),
                 Change::ChangeFlags { .. }
                 | Change::SaveDraft { .. }
+                | Change::Send { .. }
                 | Change::DeleteForever { .. } => false,
             }
     }
@@ -486,6 +488,7 @@ fn labels_changed(change: &Change) -> Vec<Uuid> {
         Change::ChangeLabels { .. }
         | Change::ChangeFlags { .. }
         | Change::SaveDraft { .. }
+        | Change::Send { .. }
         | Change::DeleteForever { .. } => Vec::new(),
     }
 }
@@ -533,6 +536,7 @@ fn labels_named(change: &Change) -> Vec<&Uuid> {
         Change::ChangeFlags { .. }
         | Change::CreateLabel { .. }
         | Change::SaveDraft { .. }
+        | Change::Send { .. }
         | Change::DeleteForever { .. } => Vec::new(),
         Change::RenameLabel { label_id, .. } | Change::DeleteLabel { label_id } => vec![label_id],
     }

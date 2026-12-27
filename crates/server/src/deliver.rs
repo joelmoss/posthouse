@@ -1,6 +1,7 @@
 //! Sending a message to the outside world (docs/sending-mail.md): [`send`]
-//! files it in the sender's Mailbox and makes its Delivery, and the
-//! `deliver` job hands that to the outbound Postfix.
+//! files a message file in the sender's Mailbox and makes its Delivery, and the
+//! `deliver` job hands that to the outbound Postfix. A Device's send
+//! (`drafts::send`) goes by the same checks, and makes its Delivery here too.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -65,7 +66,7 @@ pub enum Refused {
     TooManyRecipients(usize),
     /// This many of its recipients have an address mail can't be sent to.
     BadRecipients(usize),
-    /// The From Address delivers into no Mailbox.
+    /// The From Address delivers into no Mailbox, or not into the one it is sent from.
     NoSuchAddress,
     /// The From Address's Domain isn't Sending-ready or later.
     NotSendingReady,
@@ -125,6 +126,163 @@ impl From<jobs::Error> for Refused {
     }
 }
 
+/// What a message says of who sends it and who gets it. There is none for a message that could
+/// never be sent, whoever may send.
+pub(crate) struct Envelope {
+    /// The From Address, as the message has it.
+    sender: String,
+    /// The Address whose Mailbox and Domain it is sent from.
+    base: BaseAddress,
+    recipients: Vec<String>,
+}
+
+impl Envelope {
+    /// The message's, or why it can't be sent. `only_headers` is what
+    /// `posthouse_mime::only_headers_before_the_body` says of it.
+    pub(crate) fn of(
+        parsed: &posthouse_mime::ParsedMessage,
+        only_headers: bool,
+    ) -> Result<Self, Refused> {
+        let [from] = &parsed.from[..] else {
+            return Err(Refused::From);
+        };
+        let sender = from.address.clone();
+        let base = BaseAddress::of(&sender)
+            .filter(|_| sendable(&sender))
+            .ok_or(Refused::From)?;
+        let recipients = recipients(parsed)?;
+        if !only_headers {
+            return Err(Refused::NotAHeader);
+        }
+        Ok(Self {
+            sender,
+            base,
+            recipients,
+        })
+    }
+}
+
+/// Where a From Address delivers, and so whose mail is sent from it.
+pub(crate) struct SentFrom {
+    workspace_id: Uuid,
+    mailbox_id: Uuid,
+}
+
+/// Checks that the message may be sent now, from this Mailbox if one is given, and says where it is
+/// sent from. Whatever makes a Delivery asks this in the transaction that makes it, so that a pause
+/// or a Domain dropping back that came first counts. One that comes later holds the Delivery.
+pub(crate) async fn may_send(
+    conn: &mut PgConnection,
+    envelope: &Envelope,
+    mailbox_id: Option<Uuid>,
+) -> Result<SentFrom, Refused> {
+    // Several Workspaces can have one Unverified Domain, so without a Mailbox it is nobody's.
+    let from = sqlx::query!(
+        r#"SELECT a.workspace_id, a.mailbox_id, w.sending_allowed,
+                  d.stage IN ('sending_ready', 'receiving') AS "sending_ready!"
+           FROM addresses a
+           JOIN domains d ON d.id = a.domain_id
+           JOIN workspaces w ON w.id = a.workspace_id
+           WHERE d.name = $1 AND a.local_part = $2
+             AND CASE WHEN $3::uuid IS NULL THEN d.stage <> 'unverified'
+                      ELSE a.mailbox_id = $3 END"#,
+        envelope.base.domain,
+        envelope.base.local_part,
+        mailbox_id
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or(Refused::NoSuchAddress)?;
+    if !from.sending_allowed {
+        return Err(Refused::NotAllowed);
+    }
+    if !from.sending_ready {
+        return Err(Refused::NotSendingReady);
+    }
+    Ok(SentFrom {
+        workspace_id: from.workspace_id,
+        mailbox_id: from.mailbox_id,
+    })
+}
+
+/// A Delivery just made. It is logged only once it is committed.
+pub(crate) struct Made {
+    id: Uuid,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+    recipients: usize,
+    may_have_gone: bool,
+}
+
+impl Made {
+    pub(crate) fn log(&self) {
+        let Self {
+            id: delivery_id,
+            mailbox_id,
+            message_id,
+            recipients,
+            may_have_gone,
+        } = self;
+        if *may_have_gone {
+            tracing::error!(
+                %delivery_id, handover = FIRST_HANDOVER, first_tried_before_a_restore = true,
+                "{UNCERTAIN}"
+            );
+        } else {
+            tracing::info!(
+                %delivery_id, %mailbox_id, %message_id, recipients,
+                "a Delivery is waiting"
+            );
+        }
+    }
+}
+
+const FIRST_HANDOVER: i32 = 1;
+
+/// Makes the Delivery that takes a Message to its recipients, and queues its job. The Mailbox must
+/// be held.
+///
+/// One that `may_have_gone` already, in a history that a restore ended, is uncertain from the start
+/// and has no job, so only Joel can have it sent. The handover in doubt is its first.
+pub(crate) async fn make(
+    conn: &mut PgConnection,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+    raw_hash: &Hash,
+    envelope: &Envelope,
+    may_have_gone: bool,
+) -> sqlx::Result<Made> {
+    let (state, handovers) = match may_have_gone {
+        true => ("uncertain", FIRST_HANDOVER),
+        false => ("waiting", 0),
+    };
+    let id = sqlx::query_scalar!(
+        "INSERT INTO deliveries (workspace_id, mailbox_id, message_id, raw_hash, sender,
+                                 recipients, state, handovers)
+         SELECT workspace_id, id, $2, $3, $4, $5, $6, $7 FROM mailboxes WHERE id = $1
+         RETURNING id",
+        mailbox_id,
+        message_id,
+        &raw_hash[..],
+        envelope.sender,
+        &envelope.recipients,
+        state,
+        handovers
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !may_have_gone {
+        jobs::queue(conn, job(id, Duration::ZERO)).await?;
+    }
+    Ok(Made {
+        id,
+        mailbox_id,
+        message_id,
+        recipients: envelope.recipients.len(),
+        may_have_gone,
+    })
+}
+
 /// Sends a raw message, whose lines end in CRLF, from this Address: files it
 /// in the Mailbox the Address delivers into, under Sent, and makes the
 /// Delivery that takes it to everyone in its To, Cc and Bcc. What is stored
@@ -137,37 +295,13 @@ pub async fn send(
     raw: Vec<u8>,
 ) -> Result<Uuid, Refused> {
     let parsed = ingest::read(&raw);
-    let sender = match &parsed.from[..] {
-        [from] if from.address.eq_ignore_ascii_case(address) => from.address.clone(),
-        _ => return Err(Refused::From),
-    };
-    let base = BaseAddress::of(&sender)
-        .filter(|_| sendable(&sender))
-        .ok_or(Refused::From)?;
-    let recipients = recipients(&parsed)?;
-    if !posthouse_mime::only_headers_before_the_body(&raw) {
-        return Err(Refused::NotAHeader);
+    let only_headers = posthouse_mime::only_headers_before_the_body(&raw);
+    let envelope = Envelope::of(&parsed, only_headers)?;
+    if !envelope.sender.eq_ignore_ascii_case(address) {
+        return Err(Refused::From);
     }
-
-    let from = sqlx::query!(
-        r#"SELECT a.workspace_id, a.mailbox_id, w.sending_allowed,
-                  d.stage IN ('sending_ready', 'receiving') AS "sending_ready!"
-           FROM addresses a
-           JOIN domains d ON d.id = a.domain_id
-           JOIN workspaces w ON w.id = a.workspace_id
-           WHERE d.name = $1 AND d.stage <> 'unverified' AND a.local_part = $2"#,
-        base.domain,
-        base.local_part
-    )
-    .fetch_optional(db)
-    .await?
-    .ok_or(Refused::NoSuchAddress)?;
-    if !from.sending_ready {
-        return Err(Refused::NotSendingReady);
-    }
-    if !from.sending_allowed {
-        return Err(Refused::NotAllowed);
-    }
+    // Before anything is stored, and again once the Mailbox is held.
+    let from = may_send(&mut *db.acquire().await?, &envelope, None).await?;
 
     // If the database was just restored, this makes its older Deliveries
     // uncertain, before there is a new one among them.
@@ -183,6 +317,7 @@ pub async fn send(
     let mut write = MailboxWrite::begin(db, from.mailbox_id, actor)
         .await?
         .ok_or(Refused::NoSuchAddress)?;
+    may_send(&mut write, &envelope, Some(from.mailbox_id)).await?;
     // A file the Mailbox has already, sent before or received, is the same
     // Message, with another Delivery.
     let there = sqlx::query_scalar!(
@@ -194,7 +329,8 @@ pub async fn send(
     .await?;
     let message_id = match there {
         Some(id) => {
-            ingest::file_under_sent(&mut write, id).await?;
+            let version = write.version();
+            ingest::file_under_sent(&mut write, from.mailbox_id, version, id).await?;
             id
         }
         None => {
@@ -202,29 +338,18 @@ pub async fn send(
             ingest::file(&mut write, &parsed, &hash, size, Filed::Sent, &[], None).await?
         }
     };
-    let delivery_id = sqlx::query_scalar!(
-        "INSERT INTO deliveries (workspace_id, mailbox_id, message_id, raw_hash, sender, recipients)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id",
-        from.workspace_id,
+    let made = make(
+        &mut write,
         from.mailbox_id,
         message_id,
-        &hash[..],
-        sender,
-        &recipients
+        &hash,
+        &envelope,
+        false,
     )
-    .fetch_one(&mut *write)
     .await?;
-    jobs::queue(&mut write, job(delivery_id, Duration::ZERO)).await?;
     write.commit().await?;
-    tracing::info!(
-        %delivery_id,
-        mailbox_id = %from.mailbox_id,
-        %message_id,
-        recipients = recipients.len(),
-        "a Delivery is waiting"
-    );
-    Ok(delivery_id)
+    made.log();
+    Ok(made.id)
 }
 
 /// Everyone in the message's To, Cc and Bcc, each once whatever its case. It

@@ -634,7 +634,9 @@ impl From<engine_store::DroppedAction> for DroppedAction {
         let mut reason = dropped.reason.into();
         let own_name = || dropped.labels.first().map(|label| label.name.clone());
         match dropped.change {
-            protocol::Change::SaveDraft { .. } | protocol::Change::DeleteForever { .. } => {}
+            protocol::Change::SaveDraft { .. }
+            | protocol::Change::Send { .. }
+            | protocol::Change::DeleteForever { .. } => {}
             protocol::Change::ChangeFlags {
                 add: set,
                 remove: cleared,

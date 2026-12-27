@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod checks;
+pub mod device;
 pub mod live;
 pub mod mail;
 pub mod passkey;

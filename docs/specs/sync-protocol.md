@@ -1253,28 +1253,65 @@ What the raw message of a draft holds, and what makes the same draft give the sa
 
 - `message_id` is a saved draft, and `raw` is its `raw`: the complete message
   the engine built. The draft becomes the sent Message: it loses Drafts and
-  gains Sent.
+  gains Sent, and is Read. It keeps its ID, its `received_at`, its Thread and its other
+  Labels and Flags. In the same transaction the server makes the
+  [Delivery](../sending-mail.md#from-a-message-to-a-delivery), to everyone in To, Cc and Bcc.
 - **After its save's result:** the engine posts a `send` only once it has the
   result of that draft's last `save_draft`, so never in the same batch. A
   rejected or conflicting save doesn't stop the Actions after it, and only its
   result says which draft the send is for.
-- **The server checks the draft** in the transaction that sends it. If
-  `message_id` has already been sent, the send is rejected with `already-sent`,
-  even if the sent Message has since been deleted for good. If the draft is
-  gone, or its `raw` isn't the one named, it is rejected with `draft-changed`.
-  Either way the engine saves the `raw` it holds as a new draft, so no text is
-  lost, and tells the person.
-- `answers` is the Message this one replies to, which gains Answered, or `null`.
+- **The server checks the draft** in the transaction that sends it, in this order:
+  1. If `message_id` has already been sent, the send is rejected with `already-sent`,
+     even if the sent Message has since been deleted for good.
+  2. If the draft is gone, no longer carries Drafts, or has a `raw` that isn't the one named, it is
+     rejected with `draft-changed`. After this or `already-sent`, the engine saves the `raw` it
+     holds as a new draft, so no text is lost, and tells the person.
+  3. If the draft is in Trash, it is rejected with `draft-in-trash`, and stays there. The server
+     can't tell whether the person chose to send it before or after someone deleted it. A deletion
+     can be undone and a send can't, so the app says how to take it out of Trash.
+  4. If the server doesn't have the raw message, it is rejected with `raw-not-uploaded`, as a save
+     is.
+- **Then it checks the message,** and whether it [may be sent](../sending-mail.md#who-may-send).
+  If not, the send is rejected for one of the [reasons in section
+  10](#10-errors-and-busy-servers), the draft stays as it was, and the app says why. These are
+  checked in that transaction too, so a Workspace paused before then doesn't send. Sending that is
+  off for the whole server is no reason to refuse: the Delivery waits.
+- **A rejected send writes nothing** but its result, which its ID keeps. Trying again takes a new
+  ID.
+- `answers` is the Message this one replies to, which gains Answered, or `null`. One that is gone
+  is passed over, and the message goes all the same.
 - `first_tried_in` is the [History](#histories) the Device was in when it first
-  tried this send, and stays the same on every retry, even under a new ID. If
-  the server is in another History, a restore may have lost the record of
-  accepting it. The Delivery is then made uncertain instead of going out. If
-  the restore lost the draft too, the server creates the Message from `raw`
-  instead of rejecting the send.
+  tried this send, and stays the same on every retry, even under a new ID. A batch refused because
+  the server was restored counts as a try, since an earlier one may have been accepted without the
+  Device hearing. See [below](#a-send-first-tried-before-a-restore).
 - The app shows "Waiting to send" until the Action is `applied`. `applied`
   means the server has accepted the message for delivery, not that it has
   been delivered; a later bounce reaches the Mailbox as new mail.
-- The Action's ID means a retry over a flaky connection never sends twice.
+- The Action's ID means a retry over a flaky connection never sends twice. The Delivery keeps the
+  draft's ID, so neither does a send of the same draft under another ID or from another Device.
+- **The server is updated before the app.** One from before `send` answers the whole batch with
+  `bad-request`.
+
+#### A send first tried before a restore
+
+If `first_tried_in` isn't the server's History, a restore may have lost the record of accepting the
+send, and the message may have gone. So the server never lets it go out by itself. It makes the sent
+Message, and a Delivery that is [uncertain](../sending-mail.md#uncertain-deliveries) from the start,
+which an operator settles.
+
+- **It isn't rejected for what the restore may have changed,** since the person would then send the
+  message again, and it could arrive twice. So never with `draft-changed`, `draft-in-trash`,
+  `sending-not-allowed` or `domain-not-ready`. The last two are checked again if an operator has it
+  sent.
+- **It is still rejected** with `already-sent` if there is a Delivery of the draft, or of the same
+  `raw` in the Mailbox. It is too for what the message itself says, for a From that isn't an Address
+  of the Mailbox, and with `raw-not-uploaded`.
+- **Which Message it is:** the draft, if it has that `raw`, wherever it is. If the draft is lost,
+  the server makes the Message from `raw`, with the draft's ID.
+- **Otherwise the result names it,** in `saved_as`. `saved_because` is `changed` if `message_id`
+  holds another text, which stays the draft it was. It is `deleted` if the draft was deleted for
+  good, or is no draft any more. Unlike a save's, this `saved_as` is a Message that was sent, so the
+  Device makes no other draft of its text.
 
 ## 10. Errors and busy servers
 
@@ -1310,9 +1347,25 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 
 **Action rejections** carry a problem with one of these types:
 `label-name-taken`, `label-name-invalid` (nothing is left of it once tidied, or it is
-too long), `system-label`, `raw-not-uploaded`, `draft-changed`,
-`already-sent`, `sending-not-allowed` (the Workspace can't send, for example
-during the receive-only trial) and `too-large`.
+too long), `system-label`, `raw-not-uploaded` and `too-large`. A [`send`](#sending) has these
+too:
+
+| `type` (after `/problems/`) | The send is rejected because |
+| --- | --- |
+| `already-sent` | The draft has a Delivery, even if the sent Message was deleted for good. |
+| `draft-changed` | The draft is gone, is no draft any more, or has another `raw`. |
+| `draft-in-trash` | The draft is in Trash. |
+| `sending-not-allowed` | The Workspace can't send, for example during the receive-only trial, or its sending is paused. |
+| `from-not-allowed` | From isn't exactly one Address that delivers into this Mailbox. |
+| `domain-not-ready` | That Address's Domain isn't Sending-ready or Receiving. |
+| `no-recipients` | Nobody is in To, Cc or Bcc. |
+| `bad-recipients` | Somebody there has no address, or one that mail can't be sent to. |
+| `too-many-recipients` | There are over 1,000. |
+| `bad-message` | A line among its headers is no header. The engine never builds such a message, so this is a bug. |
+
+Neither `title` nor `detail` ever holds an address, or anything a message says. A later server will
+have more reasons, so the engine takes one it doesn't know as it does the others: nothing was sent,
+and the draft stays as it was.
 
 **Backing off.** On `429` or `503` the engine waits for `Retry-After`. With no
 `Retry-After`, and after network errors and other `5xx`, it waits
@@ -1346,9 +1399,7 @@ Every JSON example in this document is also a test fixture in
 `crates/protocol`: each is read into the shared types and written back out,
 and must come out the same. A change to this spec or to those types that
 breaks an example fails the build, so the two can't drift apart.
-The test finds the examples in this document itself. An example whose type
-isn't built yet is on a short list in the test, with the reason, and the test
-fails once the types can read it.
+The test finds the examples in this document itself.
 
 How the server and the engine behave (versions, paging, conflict rules,
 replaying the outbox) is tested in those crates, where the behaviour lives.

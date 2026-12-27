@@ -383,16 +383,31 @@ impl Joel {
                 StatusCode::NOT_FOUND => false,
                 other => panic!("{other}"),
             },
-            Relying::Saving => {
-                let result = self.save(Uuid::now_v7(), None, raw).await;
-                if result["status"] == "applied" {
-                    return true;
-                }
-                let kind = result["problem"]["type"].as_str().unwrap();
-                assert!(kind.ends_with("raw-not-uploaded"), "{result}");
-                false
+            Relying::Saving => self.was_applied(&self.save(Uuid::now_v7(), None, raw).await),
+            Relying::SendingAgain => {
+                let send = json!({ "type": "send", "message_id": Uuid::now_v7(),
+                                   "raw": storage::hex(&storage::hash(raw)), "answers": null,
+                                   "first_tried_in": Uuid::now_v7() });
+                let was_sent = self.was_applied(&self.act(send).await);
+                // Only its Delivery keeps it from here on.
+                sqlx::query("DELETE FROM messages WHERE raw_hash = $1")
+                    .bind(&storage::hash(raw)[..])
+                    .execute(&mut setup(&self.db).await)
+                    .await
+                    .unwrap();
+                was_sent
             }
         }
+    }
+
+    /// Whether the Action was, or was told that the raw message isn't there.
+    fn was_applied(&self, result: &Value) -> bool {
+        if result["status"] == "applied" {
+            return true;
+        }
+        let kind = result["problem"]["type"].as_str().unwrap();
+        assert!(kind.ends_with("raw-not-uploaded"), "{result}");
+        false
     }
 
     async fn count(&self, sql: &'static str) -> i64 {
@@ -408,14 +423,17 @@ enum Relying {
     Uploading,
     Asking,
     Saving,
+    /// A draft that a restore lost, first sent before that, so that only an upload has its text.
+    SendingAgain,
 }
 
-const EVERY_WAY: [Relying; 5] = [
+const EVERY_WAY: [Relying; 6] = [
     Relying::Arriving,
     Relying::Sending,
     Relying::Uploading,
     Relying::Asking,
     Relying::Saving,
+    Relying::SendingAgain,
 ];
 
 #[sqlx::test(migrator = "MIGRATOR")]

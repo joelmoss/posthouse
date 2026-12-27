@@ -11,6 +11,8 @@ use posthouse_protocol::{LabelNameRefusal, PROBLEM_PREFIX};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
+use crate::deliver::Refused;
+
 #[derive(Debug)]
 pub struct Problem {
     status: StatusCode,
@@ -172,6 +174,33 @@ impl Problem {
         )
     }
 
+    /// A send's rejection: that draft has a Delivery.
+    pub const fn already_sent() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "already-sent",
+            "This message was sent already",
+        )
+    }
+
+    /// A send's rejection: the draft is gone, is no draft any more, or says something else.
+    pub const fn draft_changed() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "draft-changed",
+            "The draft isn't as it was when it was sent",
+        )
+    }
+
+    /// A send's rejection: someone deleted the draft, and can still take it out of Trash.
+    pub const fn draft_in_trash() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "draft-in-trash",
+            "The draft is in Trash",
+        )
+    }
+
     /// An Action's rejection: it names more Messages than one may.
     pub const fn too_many_messages() -> Self {
         Self::new(
@@ -252,6 +281,34 @@ impl Problem {
 impl From<sqlx::Error> for Problem {
     fn from(error: sqlx::Error) -> Self {
         Self::internal(error)
+    }
+}
+
+/// A send's rejection, or our own failure if something broke. The detail is the operator's wording,
+/// which holds no address.
+impl From<Refused> for Problem {
+    fn from(refused: Refused) -> Self {
+        let detail = Some(refused.to_string());
+        let (kind, title) = match refused {
+            Refused::Failed(error) => return Self::internal(error),
+            Refused::NotAllowed => ("sending-not-allowed", "Sending isn't allowed"),
+            Refused::From | Refused::NoSuchAddress => (
+                "from-not-allowed",
+                "This message can't be sent from its From address",
+            ),
+            Refused::NotSendingReady => ("domain-not-ready", "The domain isn't ready to send"),
+            Refused::NoRecipients => ("no-recipients", "The message is to nobody"),
+            Refused::WithoutAddress(_) | Refused::BadRecipients(_) => (
+                "bad-recipients",
+                "Somebody it is to has an address that mail can't be sent to",
+            ),
+            Refused::TooManyRecipients(_) => ("too-many-recipients", "The message is to too many"),
+            Refused::NotAHeader => ("bad-message", "The message's headers can't be read"),
+        };
+        Self {
+            detail,
+            ..Self::new(StatusCode::UNPROCESSABLE_ENTITY, kind, title)
+        }
     }
 }
 
