@@ -222,9 +222,7 @@ public final class DraftKeeper {
     /// nowhere. Returns once that is done or can't be.
     public func finish() async {
         repeat {
-            keeping?.cancel()
-            saving?.cancel()
-            (keeping, saving) = (nil, nil)
+            endPauses()
             await enqueue { await $0.save() }.value
         } while !content().isSame(as: written) && problem == nil && !hasEnded
     }
@@ -233,10 +231,14 @@ public final class DraftKeeper {
     /// now, is taken out of Drafts instead, as if it had never been begun.
     public func finishToLeave() async {
         guard isNew, content().isSame(as: Self.nothing) else { return await finish() }
+        endPauses()
+        await enqueue { await $0.takeOut() }.value
+    }
+
+    private func endPauses() {
         keeping?.cancel()
         saving?.cancel()
         (keeping, saving) = (nil, nil)
-        await enqueue { await $0.takeOut() }.value
     }
 
     private func takeOut() async {
@@ -344,12 +346,7 @@ public final class DraftKeeper {
             Task { @MainActor in
                 guard let self else { return }
                 self.refresh()
-                if self.hasEnded {
-                    self.keeping?.cancel()
-                    self.saving?.cancel()
-                } else {
-                    self.observe()
-                }
+                if self.hasEnded { self.endPauses() } else { self.observe() }
             }
         }
     }

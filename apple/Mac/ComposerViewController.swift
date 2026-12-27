@@ -60,15 +60,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     }
 
     override func loadView() {
-        textView.isContinuousSpellCheckingEnabled = true
-        textView.isAutomaticSpellingCorrectionEnabled =
-            NSSpellChecker.isAutomaticSpellingCorrectionEnabled
-        textView.isAutomaticQuoteSubstitutionEnabled =
-            NSSpellChecker.isAutomaticQuoteSubstitutionEnabled
-        textView.isAutomaticDashSubstitutionEnabled =
-            NSSpellChecker.isAutomaticDashSubstitutionEnabled
-        textView.isAutomaticTextReplacementEnabled =
-            NSSpellChecker.isAutomaticTextReplacementEnabled
+        textView.correctsWords(true)
         textView.usesFindBar = true
         textView.isIncrementalSearchingEnabled = true
         textView.setAccessibilityLabel("Message")

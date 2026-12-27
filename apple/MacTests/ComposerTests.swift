@@ -95,12 +95,6 @@ private final class Desk {
     }
 }
 
-/// Types into a view as the keyboard does.
-@MainActor
-private func type(_ text: String, into view: NSTextView) {
-    view.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
-}
-
 @MainActor
 @Test func aNewMessageOpensWithTheKeyboardInWhoItIsTo() throws {
     let desk = try Desk()
@@ -114,7 +108,7 @@ private func type(_ text: String, into view: NSTextView) {
     #expect(window.styleMask.contains(.resizable))
     // Nothing typed, so nothing is kept, and it closes without a word.
     #expect(desk.engine.draftCalls.isEmpty)
-    type("Lunch", into: controller.composer.subject.textView)
+    typeIn("Lunch", into: controller.composer.subject.textView)
     #expect(window.title == "Lunch")
 }
 
@@ -134,7 +128,7 @@ private func type(_ text: String, into view: NSTextView) {
         composer.fields.map(\.textView) + [composer.textView],
         ["ada@example.org", "bob@example.org", "eve@example.org", "Lunch", "At one?\n\nJoel"])
     {
-        type(text, into: view)
+        typeIn(text, into: view)
     }
 
     #expect(!controller.windowShouldClose(try #require(controller.window)))
@@ -158,7 +152,7 @@ private func type(_ text: String, into view: NSTextView) {
     let controller = desk.shown[0]
     let view = controller.composer.textView
     view.setSelectedRange(NSRange(location: 5, length: 0))
-    type(",", into: view)
+    typeIn(",", into: view)
 
     await controller.keeper.finish()
     #expect(controller.keeper.status == .saved)
@@ -181,13 +175,11 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let controller = try desk.begin()
     let view = controller.composer.textView
-    type("前", into: view)
+    typeIn("前", into: view)
     var kept = "前"
     // One word after another, with no pause between them long enough to find none on its way.
     for word in ["日本", "語", "です"] {
-        view.setMarkedText(
-            "にほ", selectedRange: NSRange(location: 2, length: 0),
-            replacementRange: NSRange(location: NSNotFound, length: 0))
+        composeWord("にほ", in: view)
         #expect(controller.keeper.status == .edited)
         let marked = view.markedRange()
         try await until { desk.keep.count == 1 }
@@ -203,7 +195,7 @@ private func type(_ text: String, into view: NSTextView) {
         #expect(view.hasMarkedText())
         #expect(view.markedRange() == marked)
 
-        type(word, into: view)
+        typeIn(word, into: view)
         #expect(!view.hasMarkedText())
         kept += word
     }
@@ -216,10 +208,8 @@ private func type(_ text: String, into view: NSTextView) {
 @Test func closingTakesAWordBeingComposedAsItShows() async throws {
     let desk = try Desk()
     let controller = try desk.begin()
-    type("前", into: controller.composer.textView)
-    controller.composer.textView.setMarkedText(
-        "にほん", selectedRange: NSRange(location: 3, length: 0),
-        replacementRange: NSRange(location: NSNotFound, length: 0))
+    typeIn("前", into: controller.composer.textView)
+    composeWord("にほん", in: controller.composer.textView)
 
     // Kept once already, without the word.
     controller.keeper.changed()
@@ -238,8 +228,8 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let composer = try desk.begin().composer
 
-    type("Lunch\nBcc: eve@example.org\u{2028}x\n", into: composer.subject.textView)
-    type("a\nb", into: composer.textView)
+    typeIn("Lunch\nBcc: eve@example.org\u{2028}x\n", into: composer.subject.textView)
+    typeIn("a\nb", into: composer.textView)
 
     #expect(composer.subject.textView.string == "Lunch Bcc: eve@example.org x")
     #expect(composer.textView.string == "a\nb")
@@ -252,16 +242,16 @@ private func type(_ text: String, into view: NSTextView) {
     let to = try desk.begin().composer.to.textView
 
     // A line at a time, each with its line break, as a triple-click copies it.
-    type("\nada@example.org\r\n", into: to)
-    type("bob@example.org\n", into: to)
+    typeIn("\nada@example.org\r\n", into: to)
+    typeIn("bob@example.org\n", into: to)
     #expect(to.string == "ada@example.org\nbob@example.org\n")
 
     to.string = "ada@example.org"
-    type("\n\n  bob@example.org\u{2028} \n\u{b}cy@example.org", into: to)
+    typeIn("\n\n  bob@example.org\u{2028} \n\u{b}cy@example.org", into: to)
     #expect(to.string == "ada@example.org\nbob@example.org\ncy@example.org")
 
     to.string = ""
-    type("\"Ann <ann@example.org>\nBob\" <bob@example.org>", into: to)
+    typeIn("\"Ann <ann@example.org>\nBob\" <bob@example.org>", into: to)
     #expect(to.string == "\"Ann <ann@example.org>\nBob\" <bob@example.org>")
 }
 
@@ -276,7 +266,7 @@ private func type(_ text: String, into view: NSTextView) {
         to.breakUndoCoalescing()
         to.undo.endUndoGrouping()
     }
-    step { type("ada@example.org\nbob@example.org\n", into: to) }
+    step { typeIn("ada@example.org\nbob@example.org\n", into: to) }
     // Between the two, so that what is deleted next begins and ends with a space.
     step { to.insertText("  ", replacementRange: NSRange(location: 15, length: 0)) }
     step { to.insertText(" ", replacementRange: NSRange(location: 18, length: 0)) }
@@ -381,7 +371,7 @@ private func type(_ text: String, into view: NSTextView) {
 @Test func aDraftWhoseMessageHasChangedIsStillTheSameWindow() async throws {
     let desk = try Desk()
     let controller = try desk.begin()
-    type("Hello", into: controller.composer.textView)
+    typeIn("Hello", into: controller.composer.textView)
     await controller.keeper.finish()
     let copy = UUID()
     desk.engine.draftStates[controller.keeper.id]?.messageId = copy
@@ -415,8 +405,8 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let (first, second) = (try desk.begin(), try desk.begin())
     #expect(first !== second)
-    type("one", into: first.composer.textView)
-    type("two", into: second.composer.textView)
+    typeIn("one", into: first.composer.textView)
+    typeIn("two", into: second.composer.textView)
 
     #expect(await desk.leaving.quit())
     // Nothing more can be typed while the app quits.
@@ -432,7 +422,7 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let controller = try desk.begin()
     desk.engine.writeError = .Bug(reason: "the disk is full")
-    type("Hello", into: controller.composer.textView)
+    typeIn("Hello", into: controller.composer.textView)
 
     #expect(await !desk.leaving.quit())
     #expect(controller.composer.isEditable, "writing goes on")
@@ -453,7 +443,7 @@ private func type(_ text: String, into view: NSTextView) {
     let view = controller.composer.textView
     let slow = ManualPause()
     desk.engine.onWrite = { try? await slow.wait() }
-    type("Hello", into: view)
+    typeIn("Hello", into: view)
 
     let closing = Task { await controller.finishAndClose() }
     try await until { slow.count == 1 }
@@ -470,7 +460,7 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let controller = try desk.begin()
     desk.engine.saveError = .DraftTooLarge
-    type("Hello", into: controller.composer.textView)
+    typeIn("Hello", into: controller.composer.textView)
 
     #expect(await !controller.finishAndClose())
     #expect(desk.asked == ["Close this draft for good?"])
@@ -486,7 +476,7 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let composer = try desk.begin().composer
     let (to, subject, text) = (composer.to.textView, composer.subject.textView, composer.textView)
-    for view in [to, subject, text] { type("typed", into: view) }
+    for view in [to, subject, text] { typeIn("typed", into: view) }
 
     to.undoManager?.undo()
 
@@ -545,7 +535,7 @@ private func type(_ text: String, into view: NSTextView) {
 @Test func signingOutKeepsTheTextFirstThenClosesTheWindows() async throws {
     let desk = try Desk()
     let controller = try desk.begin()
-    type("Hello", into: controller.composer.textView)
+    typeIn("Hello", into: controller.composer.textView)
 
     let signingOut = Task { await desk.leaving.signOut() }
     try await until { desk.engine.signOutCalls == 1 }
@@ -564,7 +554,7 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let controller = try desk.begin()
     desk.engine.writeError = .Bug(reason: "the disk is full")
-    type("Hello", into: controller.composer.textView)
+    typeIn("Hello", into: controller.composer.textView)
 
     await desk.leaving.signOut()
     #expect(desk.asked == ["Close this draft without saving it?"])
@@ -597,7 +587,7 @@ private func type(_ text: String, into view: NSTextView) {
     try await until { desk.shown.count == 1 }
     let safe = desk.shown[0]
     let unsafe = try desk.begin()
-    type("Hello", into: unsafe.composer.textView)
+    typeIn("Hello", into: unsafe.composer.textView)
     let slow = ManualPause()
     desk.engine.onWrite = { try? await slow.wait() }
 
@@ -650,7 +640,7 @@ private func type(_ text: String, into view: NSTextView) {
     let desk = try Desk()
     let (first, second) = (try desk.begin(), try desk.begin())
     desk.engine.writeError = .Bug(reason: "the disk is full")
-    for controller in [first, second] { type("Hello", into: controller.composer.textView) }
+    for controller in [first, second] { typeIn("Hello", into: controller.composer.textView) }
     desk.composers.ask = nil
     for (controller, answer) in [(first, 1), (second, 0)] {
         controller.ask = { alert, _ in
@@ -766,7 +756,7 @@ enum Standing: CaseIterable {
         case .waiting: desk.engine.savesReachServer = false
         case .onServer, .replaced: break
         }
-        type("Hello", into: controller.composer.textView)
+        typeIn("Hello", into: controller.composer.textView)
         await controller.keeper.finish()
         if self == .tooLargeAndListed {
             desk.engine.draftStates[controller.keeper.id]?.isListed = true
@@ -821,18 +811,17 @@ enum Standing: CaseIterable {
     let desk = try Desk()
     let composer = try desk.begin().composer
     let view = composer.textView
-    type("keep this", into: view)
+    typeIn("keep this", into: view)
     var changes = 0
     composer.onChange = { changes += 1 }
     // In place of what was selected, which goes with it.
     view.setSelectedRange(NSRange(location: 4, length: 5))
-    let none = NSRange(location: NSNotFound, length: 0)
-    view.setMarkedText("x", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+    composeWord("x", in: view)
     let before = changes
-    view.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: none)
+    composeWord("", in: view)
     #expect(view.string == "keep")
     #expect(changes == before + 1)
-    view.setMarkedText("ん", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+    composeWord("ん", in: view)
     view.unmarkText()
     #expect(changes > before + 1)
 }
@@ -865,7 +854,7 @@ enum Standing: CaseIterable {
 @Test func aSignInTheServerEndsLeavesTheTextToBeCopied() async throws {
     let desk = try Desk()
     let controller = try desk.begin()
-    type("Hello", into: controller.composer.textView)
+    typeIn("Hello", into: controller.composer.textView)
 
     desk.events.yield(.signedOut(.deviceRevoked(lost: 1)))
     try await until { controller.keeper.status == .ended }
@@ -943,7 +932,7 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
     defer { controller.close() }
     desk.composers.open(draft: draft.id, in: desk.engine.mailbox.id)
     try await until { desk.shown.count == 1 }
-    type("More. ", into: desk.shown[0].composer.textView)
+    typeIn("More. ", into: desk.shown[0].composer.textView)
 
     controller.trashThread(nil)
     await desk.session.actions.finish()
@@ -962,7 +951,7 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
     desk.composers.open(draft: draft.id, in: desk.engine.mailbox.id)
     try await until { desk.shown.count == 1 }
     let composer = desk.shown[0]
-    type("More. ", into: composer.composer.textView)
+    typeIn("More. ", into: composer.composer.textView)
     let item = NSMenuItem(
         title: "", action: #selector(ComposerWindowController.trashThread(_:)), keyEquivalent: "")
     #expect(composer.validateMenuItem(item))
@@ -985,7 +974,7 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
     desk.composers.open(draft: draft.id, in: desk.engine.mailbox.id)
     try await until { desk.shown.count == 1 }
     desk.engine.writeError = .Bug(reason: "the disk is full")
-    type("More. ", into: desk.shown[0].composer.textView)
+    typeIn("More. ", into: desk.shown[0].composer.textView)
     let isDeleted = {
         desk.engine.threadMessages[draft.threadId]?[0].labels.contains(desk.trash.id) == true
     }

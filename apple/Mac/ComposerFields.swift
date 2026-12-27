@@ -33,20 +33,11 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
         line = ceil(NSLayoutManager().defaultLineHeight(for: font))
         evenLines = EvenLines(line)
         super.init(frame: .zero)
-        let checksSpelling = kind == .words
         contentView = WholeLinesClipView(line: line)
         textView.setUp(font: font, inset: .zero)
         textView.layoutManager?.delegate = evenLines
-        textView.isContinuousSpellCheckingEnabled = checksSpelling
-        textView.isAutomaticSpellingCorrectionEnabled =
-            checksSpelling && NSSpellChecker.isAutomaticSpellingCorrectionEnabled
         // A curly quote round a name isn't one that a header reads.
-        textView.isAutomaticQuoteSubstitutionEnabled =
-            checksSpelling && NSSpellChecker.isAutomaticQuoteSubstitutionEnabled
-        textView.isAutomaticDashSubstitutionEnabled =
-            checksSpelling && NSSpellChecker.isAutomaticDashSubstitutionEnabled
-        textView.isAutomaticTextReplacementEnabled =
-            checksSpelling && NSSpellChecker.isAutomaticTextReplacementEnabled
+        textView.correctsWords(kind == .words)
         // Nobody wants an address rewritten.
         if kind == .people { textView.writingToolsBehavior = .none }
         textView.setAccessibilityLabel(label)
@@ -235,6 +226,18 @@ final class ComposerTextView: NSTextView {
         textContainer?.containerSize = NSSize(
             width: 0, height: CGFloat.greatestFiniteMagnitude)
         textContainer?.lineFragmentPadding = 0
+    }
+
+    /// Whether it checks spelling and corrects what is typed, as the system's settings say.
+    func correctsWords(_ corrects: Bool) {
+        typealias Checker = NSSpellChecker
+        isContinuousSpellCheckingEnabled = corrects
+        isAutomaticSpellingCorrectionEnabled =
+            corrects && Checker.isAutomaticSpellingCorrectionEnabled
+        isAutomaticQuoteSubstitutionEnabled =
+            corrects && Checker.isAutomaticQuoteSubstitutionEnabled
+        isAutomaticDashSubstitutionEnabled = corrects && Checker.isAutomaticDashSubstitutionEnabled
+        isAutomaticTextReplacementEnabled = corrects && Checker.isAutomaticTextReplacementEnabled
     }
 
     /// Keeps the start on show. AppKit scrolls to the caret whenever the window's width changes.
