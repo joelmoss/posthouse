@@ -28,7 +28,7 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -843,12 +843,23 @@ async fn what_is_about_to_hold_it_is_passed_over(db: PgPool) {
 }
 
 async fn arrives_as_it_is_removed(joel: &Joel, times: usize) {
+    joel.left_behind(joel.mailbox, &raw("alone"), DAY_OLD).await;
+    let started = Instant::now();
+    let alone = joel.start_clean_up().await.await.unwrap();
+    assert!(matches!(alone, Some(Ran::Finished(_))));
+    let takes = started.elapsed();
+    let removed = &joel.blobs.deletes;
+    assert_eq!(removed.swap(0, Ordering::Relaxed), 1);
+    sqlx::query("DELETE FROM jobs")
+        .execute(&joel.db)
+        .await
+        .unwrap();
     for time in 0..times {
         let raw = raw(&format!("{} {time}", joel.workspace));
         joel.left_behind(joel.mailbox, &raw, DAY_OLD).await;
         let job = joel.start_clean_up().await;
-        // From before the job begins to after it ends.
-        tokio::time::sleep(Duration::from_micros(400 * (time as u64 % 40))).await;
+        // From before the job begins to after it ends, however fast this machine is.
+        tokio::time::sleep(takes * (time as u32 % 40) / 30).await;
 
         assert_eq!(joel.arrive(&raw).await, Outcome::Delivered);
         assert!(matches!(job.await.unwrap(), Some(Ran::Finished(_))));

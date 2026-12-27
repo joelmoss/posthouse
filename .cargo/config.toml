@@ -7,3 +7,9 @@
 [env]
 DATABASE_URL = "postgres://posthouse:posthouse@127.0.0.1:55432/posthouse_dev"
 SQLX_OFFLINE = "true"
+
+# How many tests run at once. sqlx's tests share 20 connections in each test program, and one test
+# can hold 5 of them. With more tests than those are enough for, each can hold one and wait for
+# another until all of them give up, with `PoolTimedOut`. Every program obeys it, since Cargo has no
+# such setting for one crate.
+RUST_TEST_THREADS = "4"
