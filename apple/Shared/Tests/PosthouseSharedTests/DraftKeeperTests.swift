@@ -230,15 +230,14 @@ private final class Writing {
 }
 
 @MainActor
-@Test func aDraftInTrashWhoseSaveHasntGoneIsNotSaved() async throws {
+@Test func aDraftInTrashWhoseSaveHasntGoneIsLostWithTheSignIn() async throws {
     let writing = try Writing()
     writing.engine.savesReachServer = false
     writing.type("Hello")
     await writing.keeper.finish()
     writing.engine.draftStates[writing.keeper.id]?.inTrash = true
     writing.events.yield(.viewsChanged([writing.engine.inbox]))
-    writing.events.yield(.status(.offline(retryAt: .now)))
-    await waitUntil { writing.keeper.status == .offline }
+    await waitUntil { writing.keeper.status == .inTrash }
 
     writing.events.yield(.signedOut(.deviceRevoked(lost: 1)))
     await waitUntil { writing.keeper.status == .ended }

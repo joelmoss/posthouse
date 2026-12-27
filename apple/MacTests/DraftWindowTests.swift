@@ -420,6 +420,101 @@ func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
     #expect(office.engine.drafts[id]?.text == text + "z")
 }
 
+// MARK: - In Trash
+
+/// A draft that Drafts shows, saved, with its Message, which a test moves to Trash and back.
+@MainActor
+private func aSavedDraft() async throws -> (Office, ComposerWindowController, (Bool) -> Void) {
+    let office = try Office()
+    let controller = try office.begin()
+    typeIn("Hello", into: controller.composer.textView)
+    await controller.keeper.finish()
+    let drafts = try #require(Office.labels.first { $0.role == .drafts })
+    let trash = try #require(Office.labels.first { $0.role == .trash })
+    var message = aMessage(labels: [drafts.id])
+    message.id = try #require(office.engine.draftStates[controller.keeper.id]).messageId
+    let move = { (toTrash: Bool) in
+        message.labels = toTrash ? [drafts.id, trash.id] : [drafts.id]
+        office.engine.threadMessages[message.threadId] = [message]
+        office.events.yield(.viewsChanged([office.engine.inbox]))
+    }
+    return (office, controller, move)
+}
+
+@MainActor
+@Test func aDraftInTrashCanBeReadAndCopiedAndIsWrittenOnOnceItIsOut() async throws {
+    let (_, controller, move) = try await aSavedDraft()
+    let composer = controller.composer
+    let view = composer.textView
+    view.setSelectedRange(NSRange(location: 1, length: 3))
+    var said: [String] = []
+    composer.announce = { said.append($0) }
+
+    move(true)
+    try await until { !view.isEditable }
+    #expect(composer.fields.allSatisfy { !$0.textView.isEditable })
+    let why = "This draft is in Trash, with all you typed. Move it out of Trash to edit it."
+    #expect(composer.statusLine.stringValue == why)
+    #expect(said == [why])
+    #expect(view.string == "Hello" && view.selectedRange() == NSRange(location: 1, length: 3))
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+    #expect(view.isSelectable)
+    #expect(view.writeSelection(to: pasteboard, types: view.writablePasteboardTypes))
+    #expect(pasteboard.string(forType: .string) == "ell")
+
+    move(false)
+    try await until { view.isEditable }
+    #expect(view.selectedRange() == NSRange(location: 1, length: 3))
+    #expect(composer.statusLine.stringValue == DraftStatus.saved.text)
+    #expect(said.count == 1)
+    typeIn("i", into: view)
+    #expect(view.string == "Hio")
+}
+
+/// Another Mac deletes it before what was typed last is kept. The word goes as it shows.
+@MainActor
+@Test func whatWasTypedAsADraftWentToTrashGoesWithIt() async throws {
+    let (office, controller, move) = try await aSavedDraft()
+    let view = controller.composer.textView
+    typeIn(", you ", into: view)
+    composeWord("にほ", in: view)
+
+    move(true)
+    try await until { controller.keeper.status == .inTrash }
+
+    #expect(!view.isEditable && !view.hasMarkedText())
+    #expect(view.string == "Hello, you にほ")
+    #expect(office.engine.drafts[controller.keeper.id]?.text == "Hello, you にほ")
+    #expect(office.engine.draftStates[controller.keeper.id]?.place == .server)
+}
+
+/// What is wrong with it still shows, with why it takes no text.
+@MainActor
+@Test(arguments: [DraftStatus.tooLarge, .failed])
+func aDraftInTrashStillSaysWhatIsWrong(status: DraftStatus) async throws {
+    let (office, controller, move) = try await aSavedDraft()
+    if status == .failed {
+        office.engine.writeError = .Bug(reason: "the disk is full")
+    } else {
+        office.engine.saveError = .DraftTooLarge
+    }
+    typeIn("!", into: controller.composer.textView)
+
+    move(true)
+    try await until { controller.keeper.status == status }
+
+    let line = controller.composer.statusLine
+    #expect(!controller.composer.isEditable)
+    #expect(line.stringValue == status.text + " This draft is in Trash, so it can’t be edited.")
+    let item = NSMenuItem(
+        title: "", action: #selector(ComposerWindowController.trashThread(_:)), keyEquivalent: "")
+    #expect(!controller.validateMenuItem(item))
+    move(false)
+    try await until { controller.composer.isEditable }
+    #expect(line.stringValue == status.text)
+}
+
 // MARK: - What the system writes by itself
 
 /// AppKit's grey guesses go into the text as a half-composed word does, with nothing to tell them

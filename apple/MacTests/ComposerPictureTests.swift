@@ -90,3 +90,39 @@ func aComposerLooksRight(appearance: NSAppearance.Name) {
 
     expectLooksRight(all, in: appearance, testName: "aComposerLooksRight")
 }
+
+/// Two composers whose drafts are in Trash, where they can be read but not edited: one with all
+/// that was typed, and one at its smallest whose latest text is too large to save.
+@MainActor
+@Test(
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
+func aDraftInTrashLooksRight(appearance: NSAppearance.Name) {
+    _ = NSApplication.shared
+    let content = DraftContent(
+        to: "Ada Lovelace <ada@example.org>", cc: "", bcc: "", subject: "Lunch on Thursday?",
+        text: "Hello Ada,\n\nShall we say one o’clock?\n\nJoel")
+    let all = NSView(frame: NSRect(x: 0, y: 0, width: 1021, height: 380))
+    all.appearance = NSAppearance(named: appearance)
+    all.wantsLayer = true
+    all.effectiveAppearance.performAsCurrentDrawingAppearance {
+        all.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    }
+    for (x, width, status) in [(0, 640, DraftStatus.inTrash), (641, 380, .tooLarge)] {
+        let composer = ComposerViewController(
+            content: content, from: "joel@example.com", font: .systemFont(ofSize: 13))
+        composer.announce = { _ in }
+        composer.view.frame = NSRect(x: x, y: 0, width: width, height: 380)
+        for view in composer.fields.map(\.textView) + [composer.textView] {
+            view.isContinuousSpellCheckingEnabled = false
+        }
+        composer.show(status, isInTrash: true)
+        composer.isEditable = false
+        all.addSubview(composer.view)
+        for _ in 0..<3 { composer.view.layoutSubtreeIfNeeded() }
+    }
+
+    expectLooksRight(all, in: appearance, testName: "aDraftInTrashLooksRight")
+}

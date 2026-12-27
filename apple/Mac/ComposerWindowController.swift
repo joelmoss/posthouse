@@ -66,22 +66,21 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     private func showStatus() {
-        composer.show(keeper.status)
+        composer.show(keeper.status, isInTrash: keeper.isInTrash)
         showEditable()
     }
 
+    /// As it stops taking text, a word still being composed is taken as it shows.
     private func showEditable() {
-        let editable = holds == 0 && keeper.status != .ended
-        if composer.isEditable != editable { composer.isEditable = editable }
+        let editable = holds == 0 && keeper.status != .ended && !keeper.isInTrash
+        guard composer.isEditable != editable else { return }
+        // AppKit takes the word as editing goes off. This tells the input method too.
+        if !editable { composer.endComposing() }
+        composer.isEditable = editable
     }
 
-    /// Lets nothing more be typed until as many `release()`s, and takes a word still being composed as
-    /// it shows.
-    func hold() {
-        // AppKit takes the word as editing goes off. This tells the input method too.
-        composer.endComposing()
-        holds += 1
-    }
+    /// Lets nothing more be typed until as many `release()`s.
+    func hold() { holds += 1 }
 
     func release() { holds -= 1 }
 
@@ -197,8 +196,9 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     private var canDelete: Bool {
-        switch keeper.status {
-        case .new, .inTrash, .ended, .replaced: false
+        if keeper.isInTrash { return false }
+        return switch keeper.status {
+        case .new, .ended, .replaced: false
         // What was typed since it was replaced can't be saved apart from the other's.
         case .tooLarge where keeper.isReplaced: false
         default: closing == nil

@@ -18,7 +18,7 @@ public enum DraftStatus: Equatable, Sendable {
     /// The server had it, and another Device has replaced or deleted it since.
     case replaced
     case saved
-    /// Saved, and in Trash, as when another Mac deleted it.
+    /// In Trash with all of its text, as when another Mac deleted it. It can't be edited there.
     case inTrash
     /// The server takes no message this large. It is kept on this Mac.
     case tooLarge
@@ -38,7 +38,8 @@ public enum DraftStatus: Equatable, Sendable {
         case .here: "Kept on this Mac only. Choose File > Save to try again."
         case .replaced: "Changed or deleted on another device. Keep writing to keep this too."
         case .saved: "Saved in Drafts"
-        case .inTrash: "Saved. This draft is in Trash."
+        case .inTrash:
+            "This draft is in Trash, with all you typed. Move it out of Trash to edit it."
         case .tooLarge: "Too large to sync. It’s kept on this Mac only."
         case .failed: "Couldn’t be saved. Copy your text somewhere safe."
         case .ended: "You’re signed out, so this can’t be saved. Copy what you need."
@@ -48,7 +49,7 @@ public enum DraftStatus: Equatable, Sendable {
     /// Whether the person has something to do about it.
     public var isWarning: Bool {
         switch self {
-        case .here, .tooLarge, .failed, .ended: true
+        case .here, .inTrash, .tooLarge, .failed, .ended: true
         default: false
         }
     }
@@ -93,7 +94,11 @@ public final class DraftKeeper {
     /// too.
     public var isComposing: () -> Bool = { false }
     public private(set) var status = DraftStatus.new
-    /// Called when `status` changes.
+    /// Whether it is in Trash, where it can't be edited (ADR 0038). `status` says so unless it has
+    /// a problem to tell of. One that another Device has replaced isn't there: what is there is the
+    /// other's.
+    public private(set) var isInTrash = false
+    /// Called when `status` or `isInTrash` changes.
     public var onStatus: () -> Void = {}
 
     private weak var session: Session?
@@ -370,10 +375,23 @@ public final class DraftKeeper {
     }
 
     private func showStatus() {
+        let wasInTrash = isInTrash
+        isInTrash = isInTrashNow
         let now = statusNow
-        guard now != status else { return }
+        guard now != status || isInTrash != wasInTrash else { return }
         status = now
         onStatus()
+        // No more can be typed, so what was goes to Trash with it, without waiting for a pause.
+        if isInTrash, !wasInTrash { Task { await finish() } }
+    }
+
+    private var isInTrashNow: Bool {
+        guard !hasEnded else { return false }
+        return switch state {
+        case .unknown: isInTrash
+        case .none: false
+        case .kept(let kept): kept.inTrash && !kept.isReplaced
+        }
     }
 
     private var statusNow: DraftStatus {
@@ -390,8 +408,9 @@ public final class DraftKeeper {
         case .unknown: return .edited
         case .none: return .new
         case .kept(let kept):
+            if isInTrash, kept.place != .here { return .inTrash }
             switch kept.place {
-            case .server: return kept.inTrash ? .inTrash : .saved
+            case .server: return .saved
             case .here: return .here
             case .replaced: return .replaced
             case .waiting: break

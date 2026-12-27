@@ -15,11 +15,11 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     /// Says a line through VoiceOver.
     var announce: (String) -> Void = { VoiceOver.say($0, quietly: true) }
     private let statusSymbol = NSImageView()
-    /// The address it is from. It has a line of its own, since the title bar has no room for it beside
-    /// a long subject.
+    private var isWarning = false
+    /// The address it is from. It has a line of its own, since the title bar has no room for it
+    /// beside a long subject.
     let from: NSTextField
     private let font: NSFont
-    private var status = DraftStatus.new
 
     /// The four lines above the text, in order.
     var fields: [ComposerField] { [to, cc, bcc, subject] }
@@ -104,6 +104,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         statusSymbol.image = NSImage(
             systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
         statusSymbol.contentTintColor = .systemOrange
+        statusSymbol.isHidden = !isWarning
         statusSymbol.setAccessibilityElement(false)
         statusSymbol.setContentHuggingPriority(.required, for: .horizontal)
         let footer = NSStackView(views: [statusSymbol, statusLine])
@@ -157,7 +158,6 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         for (view, next) in zip(textViews, textViews.dropFirst() + textViews.prefix(1)) {
             view.nextKeyView = next
         }
-        show(status)
     }
 
     /// Where the keyboard goes as the window opens: who a new draft is to, or the text of one that
@@ -200,13 +200,18 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         return true
     }
 
-    /// Says how far the draft has got. VoiceOver hears it only if there is something to do about it.
-    func show(_ status: DraftStatus) {
-        let isNews = status != self.status
-        self.status = status
-        statusLine.stringValue = status.text
-        statusLine.textColor = status.isWarning ? .labelColor : .secondaryLabelColor
-        statusSymbol.isHidden = !status.isWarning
-        if isNews, status.isWarning { announce(status.text) }
+    /// Says how far the draft has got, and why it can't be edited if it is in Trash. VoiceOver
+    /// hears it only if there is something to do about it.
+    func show(_ status: DraftStatus, isInTrash: Bool = false) {
+        var line = status.text
+        if isInTrash, status.isWarning, status != .inTrash {
+            line += " This draft is in Trash, so it can’t be edited."
+        }
+        let isNews = line != statusLine.stringValue
+        isWarning = status.isWarning
+        statusLine.stringValue = line
+        statusLine.textColor = isWarning ? .labelColor : .secondaryLabelColor
+        statusSymbol.isHidden = !isWarning
+        if isNews, isWarning { announce(line) }
     }
 }
