@@ -148,7 +148,7 @@ impl Uploads {
         self.wanted.notify_one();
     }
 
-    /// Ends the waits after failures.
+    /// Ends the waits after failures. The next one begins short again, as the loop's does.
     pub(crate) fn retry_now(&self) {
         let now = Instant::now();
         let mut state = self.state();
@@ -158,6 +158,7 @@ impl Uploads {
             .flat_map(|saving| saving.failed.values_mut());
         for failed in failed.chain(hold) {
             failed.retry = now;
+            failed.attempts = 0;
         }
         self.wanted.notify_one();
     }
