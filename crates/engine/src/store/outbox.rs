@@ -871,7 +871,7 @@ impl Writes<'_> {
                 if !sends.is_empty() {
                     let send = sends.iter().find(|send| raw.as_ref() == Some(&send.raw));
                     let is_deleted = roles.trash.is_some_and(|trash| adding.contains(&trash));
-                    match send.filter(|send| is_deleted && !send.is_tried) {
+                    match send.filter(|send| is_deleted && !send.is_tried()) {
                         Some(send) => self.withdraw_send(mailbox_id, message_id, send.position)?,
                         None => continue,
                     }
@@ -1247,11 +1247,14 @@ impl Writes<'_> {
     /// were any. A save of a draft is never one: it goes as a new Action, taken `now`.
     pub fn drop_old_actions(&self, mailbox_id: Uuid, then: i64, now: i64) -> Result<bool> {
         self.renew_old_saves(mailbox_id, then, now)?;
-        self.drop_actions(
+        let dropped = self.drop_actions(
             &DropReason::TooOld,
             "mailbox_id = ?1 AND queued_at < ?2 AND result_version IS NULL",
             params![mailbox_id, then],
-        )
+        )?;
+        // What a `send` given up leaves to be saved is as old as that was.
+        self.renew_old_saves(mailbox_id, then, now)?;
+        Ok(dropped)
     }
 
     /// Gives up what waits for a Mailbox that is going. What has a result was

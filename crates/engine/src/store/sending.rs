@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::drafts::{DraftContent, Written, draft_raw, message_of, new_header, waiting_for};
 use super::meant::Texts;
 use super::outbox::{DropReason, Position};
-use super::reads::system_label;
+use super::reads::{synced_history, system_label};
 use super::{Error, Result, Store, Writes};
 
 /// The most people one message may be sent to, as on the server.
@@ -50,8 +50,8 @@ pub(super) struct Sending {
     /// The row of `drafts` that holds what it sends.
     pub(super) draft: Uuid,
     pub(super) raw: String,
-    /// Whether the server may have it.
-    pub(super) is_tried: bool,
+    /// The History the server was in as it was first tried, if the server may have it.
+    first_tried_in: Option<Uuid>,
     pub(super) is_answered: bool,
     queued_at: i64,
 }
@@ -62,10 +62,15 @@ impl Sending {
             position: row.get(0)?,
             draft: row.get(1)?,
             raw: row.get(2)?,
-            is_tried: row.get(3)?,
+            first_tried_in: row.get(3)?,
             is_answered: row.get(4)?,
             queued_at: row.get(5)?,
         })
+    }
+
+    /// Whether the server may have it.
+    pub(super) fn is_tried(&self) -> bool {
+        self.first_tried_in.is_some()
     }
 
     /// Those of the Message, in order. There is more than one only when two windows came to write
@@ -77,7 +82,7 @@ impl Sending {
     ) -> Result<Vec<Sending>> {
         Ok(conn
             .prepare_cached(
-                "SELECT d.position, d.draft, d.raw, d.first_tried_in IS NOT NULL,
+                "SELECT d.position, d.draft, d.raw, d.first_tried_in,
                    o.result_version IS NOT NULL, o.queued_at
                  FROM outbox_drafts d JOIN outbox o ON o.position = d.position
                  WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.draft IS NOT NULL
@@ -397,10 +402,17 @@ impl Writes<'_> {
         let Some(written) = Written::by_id(self.tx, mailbox_id, send.draft)? else {
             return Ok(None);
         };
-        // Otherwise its save was given up too, and it is to be saved.
-        if written.raw.as_ref() == Some(&send.raw)
-            && (has_parted(reason) || !self.is_kept_as(&written, &send.raw)?)
-        {
+        // Its save was given up too, so it is to be saved as it is.
+        if written.raw.as_ref() != Some(&send.raw) {
+            return Ok(Some(written.id));
+        }
+        if !has_parted(reason) && self.is_kept_as(&written, &send.raw)? {
+            if self.may_be_outdated(mailbox_id, &send, reason)?
+                && !self.untried_or_waiting(&written)?
+            {
+                self.save_again(&written, &send.raw, true, send.queued_at)?;
+            }
+        } else {
             self.begin_again(&written)?;
             if *reason != DropReason::MailboxGone {
                 match self.save_text(mailbox_id, written.id, send.queued_at) {
@@ -416,6 +428,24 @@ impl Writes<'_> {
             }
         }
         Ok(Some(written.id))
+    }
+
+    /// Whether the draft may have become another Device's, or gone, with the store yet to hear. Not
+    /// if the server has just looked at it, which it doesn't for a send first tried before a
+    /// restore. Of a Mailbox that has gone, nothing can be saved.
+    fn may_be_outdated(
+        &self,
+        mailbox_id: Uuid,
+        send: &Sending,
+        reason: &DropReason,
+    ) -> Result<bool> {
+        Ok(match reason {
+            DropReason::Rejected(_) => send.first_tried_in != synced_history(self.tx, mailbox_id)?,
+            DropReason::TooOld => true,
+            DropReason::MailboxGone | DropReason::SentElsewhere | DropReason::DeletedElsewhere => {
+                false
+            }
+        })
     }
 
     /// Whether the Message is a draft with this text, here or once a save that waits is there.
@@ -527,7 +557,8 @@ impl Writes<'_> {
         };
         let mut any = false;
         for send in Sending::waiting(self.tx, mailbox_id, message_id)? {
-            if !moved.contains(&send.position) || (send.is_tried && because != SavedBecause::Sent) {
+            if !moved.contains(&send.position) || (send.is_tried() && because != SavedBecause::Sent)
+            {
                 continue;
             }
             let written = Written::by_id(self.tx, mailbox_id, send.draft)?;
@@ -568,7 +599,7 @@ impl Writes<'_> {
         raw: &str,
     ) -> Result<()> {
         for send in Sending::waiting(self.tx, mailbox_id, message_id)? {
-            if send.raw == raw && !send.is_tried {
+            if send.raw == raw && !send.is_tried() {
                 self.send_later(mailbox_id, message_id, &send)?;
             }
         }

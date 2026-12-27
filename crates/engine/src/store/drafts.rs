@@ -904,6 +904,25 @@ impl Writes<'_> {
         Ok(())
     }
 
+    /// Saves the text of the draft again as it is, in case the server hasn't got it. If the server
+    /// has this very text, it does nothing. If the draft `may_be_there` with another, or be
+    /// deleted, the server keeps this as another draft. Otherwise it is that draft again.
+    pub(super) fn save_again(
+        &self,
+        written: &Written,
+        hash: &str,
+        may_be_there: bool,
+        now: i64,
+    ) -> Result<()> {
+        let Some(raw) = draft_raw(self.tx, hash)? else {
+            return Ok(());
+        };
+        let message = message_of(&raw, hash, written.message_id, now);
+        // With a base, the server never puts this in the draft of that ID.
+        let base = may_be_there.then(|| hash.to_owned());
+        self.queue_save_change(written.mailbox_id, base, &message, now)
+    }
+
     /// Puts a save at the end of the outbox, of the draft that `message` is, with what that says.
     fn queue_save_change(
         &self,
@@ -1377,13 +1396,7 @@ impl Writes<'_> {
         {
             return Ok(());
         }
-        let Some(bytes) = draft_raw(self.tx, hash)? else {
-            return Ok(());
-        };
-        let message = message_of(&bytes, hash, message_id, now);
-        // With a base, the server never puts this in the draft of that ID.
-        let base = raw.map(|_| hash.to_owned());
-        self.queue_save_change(mailbox_id, base, &message, now)?;
+        self.save_again(written, hash, raw.is_some(), now)?;
         self.send_once_saved_again(mailbox_id, message_id, hash)
     }
 

@@ -540,6 +540,11 @@ draft again takes it off the list.
 - After any other rejection, one it doesn't know included, the draft is where it was. The same goes
   for one that has waited over 90 days. If the draft isn't there any more, as after a restore, the
   text is saved as a new one.
+- Another Device may have changed or deleted the draft with the store yet to hear, as when the Mac
+  was away for those 90 days. So the text is then saved again as it is. The server does nothing if
+  it still has that text, in Drafts or in Trash, and otherwise keeps it as a draft beside the other.
+  This isn't needed after a rejection, since the server has just looked at the draft, but for a
+  `send` first tried before a restore: then it doesn't look.
 - If the Mailbox has gone, the text stays here, as for [any draft](#drafts).
 
 **After a restore of the server,** one that had been tried goes again with the `first_tried_in` it

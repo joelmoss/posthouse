@@ -809,6 +809,62 @@ async fn a_send_that_waited_over_90_days_is_told_of_and_kept() {
     assert_eq!(dropped[0].draft.as_ref().unwrap().id, draft);
 }
 
+/// The server had the text, so no save waited with the `send`. By the time that is given up, another
+/// Mac has changed or deleted the draft, which this one hears before its text is saved again or
+/// after, or not before the app is killed.
+#[tokio::test(start_paused = true)]
+async fn a_send_given_up_for_its_age_leaves_its_text_under_drafts() {
+    for theirs in ["nothing", "changed", "deleted", "deleted long ago"] {
+        for order in ["saved first", "pulled first", "killed between"] {
+            let mut mac = Mac::new().await;
+            let draft = mac.saved("hello").await;
+            let original = mac.message(draft);
+            mac.go_offline().await;
+            mac.send(draft).await.unwrap();
+            match theirs {
+                "nothing" => {}
+                "changed" => mac.save_elsewhere(original, "theirs"),
+                _ => mac.server.delete(mac.mailbox, original),
+            }
+            if theirs == "deleted long ago" {
+                mac.server.expire_changes(mac.mailbox);
+            }
+            mac.clock.sleep_through(Duration::from_secs(91 * 86_400));
+            let held = if order == "saved first" {
+                to("/changes")
+            } else {
+                to("/actions")
+            };
+            let (arrived, go_on) = mac.server.gate(held);
+            mac.server.set_offline(false);
+            mac.engine.sync_now();
+            // Nothing is there to hold if no save goes.
+            let _ = tokio::time::timeout(Duration::from_secs(5), arrived).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if order == "killed between" {
+                mac.killed().await;
+                mac.engine.start();
+            }
+            let _ = go_on.send(());
+            mac.settle().await;
+
+            let case = format!("{theirs}, {order}");
+            println!("{case}");
+            assert_eq!(mac.went_out(), [""; 0], "{case}");
+            mac.assert_kept_as_draft("hello");
+            mac.assert_told(draft, "hello", &DropReason::TooOld);
+            let theirs = mac.on_server().iter().filter(|t| *t == "theirs").count();
+            assert_eq!(mac.on_server().len(), 1 + theirs, "{case}");
+            // A launch forgets the drafts that have gone.
+            mac.killed().await;
+            mac.engine.start();
+            mac.settle().await;
+            mac.assert_kept_as_draft("hello");
+            mac.assert_told(draft, "hello", &DropReason::TooOld);
+        }
+    }
+}
+
 /// Whether the server had the draft or not.
 #[tokio::test(start_paused = true)]
 async fn a_send_whose_mailbox_goes_leaves_its_text_here() {
@@ -1224,6 +1280,34 @@ async fn a_send_tried_before_a_restore_is_looked_into_though_the_draft_was_delet
     assert_eq!(mac.uncertain(), ["hello"]);
     assert_eq!(mac.dropped(), []);
     assert_eq!(mac.on_server(), [""; 0]);
+}
+
+/// After a restore the server doesn't look at the draft before it refuses the message, and another
+/// Mac has changed that by then.
+#[tokio::test(start_paused = true)]
+async fn a_send_refused_after_a_restore_is_kept_beside_another_macs_text() {
+    let mac = Mac::new().await;
+    let draft = mac.saved("hello").await;
+    let (backup, original) = (mac.backup(), mac.message(draft));
+    mac.server.fail_next(sends, Err(support::mac::cut()));
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    mac.server.set_offline(true);
+    mac.server.set_offline(false);
+    let (sending, go_on) = mac.server.gate(sends);
+    let change = async {
+        sending.await.unwrap();
+        mac.save_elsewhere(original, "theirs");
+        mac.server.reject_next("from-not-allowed");
+        go_on.send(()).unwrap();
+    };
+    tokio::join!(mac.restored_with(backup), change);
+    mac.settle().await;
+
+    assert_eq!(mac.dropped().len(), 1);
+    mac.assert_kept_as_draft("hello");
+    assert_eq!(mac.on_server(), ["hello", "theirs"]);
+    assert_eq!(mac.went_out(), [""; 0]);
 }
 
 /// The restore lost the draft, and the server then refuses the message itself. The text is only
