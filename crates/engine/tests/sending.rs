@@ -532,6 +532,7 @@ async fn a_refused_send_leaves_the_text_a_draft() {
         }
         // And can be sent.
         mac.send(open.id).await.unwrap();
+        assert_eq!(mac.dropped(), [], "it has been seen to");
         mac.settle().await;
         assert_eq!(mac.went_out(), ["hello"], "{name}");
     }

@@ -476,7 +476,8 @@ message goes out once or not at all, and until the server has taken it, its text
 - **What is checked first.** It fails with `SendRefused`, and changes nothing, if nobody is named,
   if somebody isn't an address that mail can be sent to, if there are over 1,000 people, if it is
   too large, or if it is in Trash. For a bad address it says which field and what was typed there.
-  What only the server knows, such as whether the Workspace may send, comes as a rejection.
+  `send_refusal(content)` says so of the people alone, before anything is asked or kept. What only
+  the server knows, such as whether the Workspace may send, comes as a rejection.
 - **One write** queues the last save, if there is anything to save, and the `send` behind it. So if
   the app is killed, there is either an open draft with all its text or a `send` that waits.
 - **It is dated when the person sends it.** A draft last changed over a minute before is saved again
@@ -520,7 +521,8 @@ shows here even if another Device has changed or deleted the draft meanwhile.
 - **If the save is rejected,** the `send` is dropped with it, and the person is told once, of that.
 
 **A `send` that is given up** always leaves a draft. Its row in `drafts` stays until the answer to
-the `send` has synced, and `dropped_actions` names that row, so the app can open it.
+the `send` has synced, and `dropped_actions` names that row, so the app can open it. Sending that
+draft again takes it off the list.
 
 - After `already-sent` and `draft-changed`, the text is saved as a new draft with another
   `Message-ID`. The Flags set on it as it waited go with it.
@@ -773,7 +775,8 @@ The `Observer` hears:
 
 Calls fail with one `EngineError`: `Offline`, `SignedOut`,
 `UpgradeRequired`, `NotFound`, `TryLater { retry_at }`, `StoreTooNew`,
-`StoreNotConfirmed` or `Bug`. Problems in the background loop only change the status.
+`StoreNotConfirmed` or `Bug`. Those for drafts also fail as [Drafts](#drafts) and
+[Sending](#sending) say. Problems in the background loop only change the status.
 
 ### Signing out
 
@@ -1143,6 +1146,9 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
   thread_id)`, the Thread's Messages, with `unsent_actions()`, `dropped_actions()`, `draft_of()`,
   `draft_state()`, `outbox_position()` and `messages_now()`. The app reads through `Engine`, with no
   store object.
+- `send_draft()` and `send_refusal()`, to [send a draft](#sending). `is_sending` on a row and on a
+  Message says that it waits to be sent. A dropped `send` has `unsent`, with why it wasn't sent and
+  the draft that has its text.
 - `TokenStore`, `Observer` and `EngineLogger`, as traits the app implements.
   `TokenStore.save` throws a `TokenSaveError` when it can't keep a pair.
 - Records for the token pair, Mailboxes, Labels (`MailLabel`), Views
@@ -1207,7 +1213,8 @@ Device ID, never a token.
    `thread` for a Thread's Messages, and `body` and `part` for the reader.
 6. **Write.** Pick a new ID for a new draft, or call `openDraft` for one in Drafts. Call
    `writeDraft` as the person types and `saveDraft` once they pause. `draftState` says how far it
-   has got. Before quitting, call `finishSaves()`, then `stop()`. Every call that opens a Message or
+   has got. `sendDraft` sends it, online or offline. Before quitting, call `finishSaves()`, then
+   `stop()`. Every call that opens a Message or
    a draft names its Mailbox too, because two Mailboxes can hold the same ID.
 7. **Sign out.** Call `signOut()`. The engine deletes its data and the
    stream hears `signedOut`. After `signedOut(.signInAgain)` the data is still
@@ -1326,6 +1333,15 @@ reading:
   closes. It stays with the engine it began with, so its text never goes to the next sign-in.
   `loss` compares what is on screen with what the engine has confirmed, and says what closing the
   window would lose. `isInTrash` makes the window read-only, once what was typed is saved.
+- **Sending.** `DraftKeeper.send()` keeps what was last typed, then calls `sendDraft`. The window
+  closes only once that has worked, so if it fails the text is still on screen. The keeper writes
+  nothing after it, or closing the window would make the message a draft again. A bad address is
+  named under its field. The Mac app asks once about an empty subject. It sends nothing while a word
+  is still being composed, since that word isn't in the text yet.
+- **A message that waits to be sent** says so in the list and the reader, and opens in the reader,
+  not in a composer. Deleting it stops it, and if it is too late for that the app says so.
+- **A message that wasn't sent** comes first in `DroppedActionsView`, with why, and with a button
+  that opens the draft. The Mac app also asks for attention, since its window closed long before.
 - **Deleting for good** is `actions.deleteForever`, for Messages that `inTrash` gave as the question
   was put. `stillInTrash` says which are still so at the answer, and the engine has the last word:
   the app hears how many went, and says so if that isn't all. Each change that can be undone is a

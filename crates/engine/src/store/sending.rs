@@ -4,13 +4,13 @@
 //! Until its own answer has synced, a row of `drafts` holds what it sends. So whatever becomes of
 //! it, the text is either sent or a draft.
 
-use posthouse_mime::{named_in, read_draft};
+use posthouse_mime::{Draft, named_in, read_draft};
 use posthouse_protocol::{Action, Change, LabelRole, SavedAs, SavedBecause};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-use super::drafts::{Written, draft_raw, message_of, new_header, waiting_for};
+use super::drafts::{DraftContent, Written, draft_raw, message_of, new_header, waiting_for};
 use super::meant::Texts;
 use super::outbox::{DropReason, Position};
 use super::reads::system_label;
@@ -112,14 +112,19 @@ pub(super) fn sending_in(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<(Uui
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Whether the draft can go to everyone it names, as the server will ask.
-fn check_recipients(written: &Written) -> Result<(), SendRefusal> {
-    let draft = &written.draft;
+/// Why what is typed can't be sent to those it names, if it can't. [`Writes::send_draft`] asks this
+/// too, and more.
+pub fn send_refusal(content: &DraftContent) -> Option<SendRefusal> {
+    check_recipients(&content.to, &content.cc, &content.bcc).err()
+}
+
+/// Whether a draft can go to everyone it names, as the server will ask.
+fn check_recipients(to: &str, cc: &str, bcc: &str) -> Result<(), SendRefusal> {
     let mut people = HashSet::new();
     for (field, list) in [
-        (RecipientField::To, &draft.to),
-        (RecipientField::Cc, &draft.cc),
-        (RecipientField::Bcc, &draft.bcc),
+        (RecipientField::To, to),
+        (RecipientField::Cc, cc),
+        (RecipientField::Bcc, bcc),
     ] {
         for named in named_in(list) {
             match named {
@@ -169,7 +174,8 @@ impl Writes<'_> {
         if sends.iter().any(|s| written.raw.as_ref() == Some(&s.raw)) {
             return Ok(false);
         }
-        check_recipients(&written).map_err(Error::SendRefused)?;
+        let Draft { to, cc, bcc, .. } = &written.draft;
+        check_recipients(to, cc, bcc).map_err(Error::SendRefused)?;
         let trash = system_label(self.tx, mailbox_id, LabelRole::Trash)?;
         let shown = self.shown(mailbox_id, written.message_id)?;
         if trash
@@ -197,6 +203,10 @@ impl Writes<'_> {
             saved => saved?,
         };
         self.queue_send(mailbox_id, id, now)?;
+        // Whoever was told that it wasn't sent has seen to it.
+        self.tx
+            .prepare_cached("DELETE FROM dropped_actions WHERE draft = ?1")?
+            .execute([id])?;
         Ok(true)
     }
 

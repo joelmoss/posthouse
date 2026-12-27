@@ -34,7 +34,7 @@ pub use drafts::{DraftContent, DraftPlace, DraftState, OpenDraft};
 pub use labels::LabelRefusal;
 pub(crate) use outbox::NextSave;
 pub use outbox::{DropReason, DroppedAction, FlagDone, LabelChange, LabelsDone, Position};
-pub use sending::{RecipientField, SendRefusal};
+pub use sending::{RecipientField, SendRefusal, send_refusal};
 pub use writes::Writes;
 
 /// The migrations, in order. A store's `user_version` is how many of them it

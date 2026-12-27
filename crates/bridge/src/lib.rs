@@ -20,7 +20,7 @@ use std::sync::Arc;
 use posthouse_engine::auth as engine_auth;
 use posthouse_engine::engine as eng;
 use posthouse_engine::lost_changes as engine_lost;
-use posthouse_engine::store::Store;
+use posthouse_engine::store::{self as engine_store, Store};
 use uuid::Uuid;
 
 pub use callbacks::{EngineLogger, Observer, TokenSaveError, TokenStore};
@@ -442,6 +442,12 @@ impl Engine {
     /// Fails with `SendRefused` if it can't be sent as it is, and then nothing has changed.
     pub async fn send_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
         Ok(self.inner.send_draft(mailbox_id, id).await?)
+    }
+
+    /// Why this can't be sent to those it names, if it can't, before anything is asked of the
+    /// person or kept. `send_draft` asks the same again.
+    pub fn send_refusal(&self, content: DraftContent) -> Option<SendRefusal> {
+        engine_store::send_refusal(&content.into()).map(Into::into)
     }
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if it isn't here.
