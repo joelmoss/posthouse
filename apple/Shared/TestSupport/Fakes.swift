@@ -220,7 +220,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var unsent: Result<UInt32, EngineError> = .success(0)
     public var dropped: [DroppedAction] = []
 
-    /// How many changes were made, which the last is named by.
+    /// How many changes were made and answers heard, which the last is named by.
     private var changesMade: Int64 = 0
     /// Each draft kept as another, with how many changes had been made by then.
     private var keptAs: [(old: Uuid, new: Uuid, after: Int64)] = []
@@ -244,17 +244,25 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                 _draftStates[id]?.messageId = new
             }
             keptAs.append((old, new, changesMade))
+            // The answer counts too, so what is chosen next is after it.
+            changesMade += 1
             return new
         }
     }
 
+    /// Whether the store has forgotten which drafts were kept as others, up to now.
+    public var forgetsKept = false
+
     /// With the lock held.
     private func now(_ messageIDs: [Uuid], at: Int64?) -> [Uuid] {
         guard let at else { return messageIDs }
+        if forgetsKept { return [] }
         return keptAs.filter { at <= $0.after }.reduce(messageIDs) { ids, kept in
             ids.map { $0 == kept.old ? kept.new : $0 }
         }
     }
+
+    public override func outboxPosition() throws -> Int64 { lock.withLock { changesMade } }
 
     public override func messagesNow(
         mailboxId: Uuid, messageIds: [Uuid], at: Int64
@@ -264,11 +272,11 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     /// Changes `threadMessages`, but not the rows, and says nothing: a test yields `viewsChanged`.
     public override func setFlag(
-        mailboxId: Uuid, messageIds: [Uuid], flag: Flag, set: Bool, undoing: Int64? = nil
+        mailboxId: Uuid, messageIds: [Uuid], flag: Flag, set: Bool, asOf: Int64? = nil
     ) async throws -> FlagDone {
         await onFlag()
         return try lock.withLock {
-            let messageIds = now(messageIds, at: undoing)
+            let messageIds = now(messageIds, at: asOf)
             if flagsRefused { throw EngineError.SignedOut }
             if failNextFlag {
                 failNextFlag = false
@@ -292,7 +300,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             _flagChanges.append(FlagChange(changed, flag, set))
             changesMade += 1
             return FlagDone(
-                messageIds: changed, at: changed.isEmpty ? nil : undoing ?? changesMade)
+                messageIds: changed, at: changed.isEmpty ? nil : asOf ?? changesMade)
         }
     }
 
@@ -304,7 +312,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     /// Changes `threadMessages` as `setFlag` does.
     public override func changeLabels(
-        mailboxId: Uuid, changes: [LabelChange], undoing: Int64? = nil
+        mailboxId: Uuid, changes: [LabelChange], asOf: Int64? = nil
     ) async throws -> LabelsDone {
         onLabels(changes)
         return try lock.withLock {
@@ -314,7 +322,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             }
             var done: [LabelChange] = []
             for change in changes {
-                let messageIDs = now(change.messageIds, at: undoing)
+                let messageIDs = now(change.messageIds, at: asOf)
                 for (thread, var messages) in _threadMessages {
                     for index in messages.indices
                     where messageIDs.contains(messages[index].id) {
@@ -334,7 +342,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             }
             _labelChanges.append(done)
             changesMade += 1
-            return LabelsDone(changes: done, at: done.isEmpty ? nil : undoing ?? changesMade)
+            return LabelsDone(changes: done, at: done.isEmpty ? nil : asOf ?? changesMade)
         }
     }
 

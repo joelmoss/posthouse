@@ -515,18 +515,19 @@ impl Engine {
     /// those, for an undo to put back. The Action is in the outbox before this returns, so it
     /// outlasts the app, and every read shows it. The server is told once it can be reached.
     ///
-    /// An undo or a redo of a change names that as `undoing`, by the `at` it returned. It is then for
-    /// whichever Messages that change came to be for, should the server keep a draft as another.
+    /// The server can keep a draft as another Message at any time. So `as_of` says when these were what
+    /// the person meant: `outbox_position()` as they chose them, or for an undo or a redo, the `at` of
+    /// the change it is of. It is then for what they are by now. With none, it is for these.
     pub async fn set_flag(
         &self,
         mailbox_id: Uuid,
         message_ids: Vec<Uuid>,
         flag: Flag,
         set: bool,
-        undoing: Option<i64>,
+        as_of: Option<i64>,
     ) -> Result<FlagDone, EngineError> {
         let done = self.queue(mailbox_id, move |w, now| {
-            let done = w.set_flag(mailbox_id, &message_ids, flag, set, undoing, now)?;
+            let done = w.set_flag(mailbox_id, &message_ids, flag, set, as_of, now)?;
             Ok(done.at.map(|_| done).into_iter().collect())
         });
         Ok(done.await?.pop().unwrap_or_default())
@@ -534,16 +535,16 @@ impl Engine {
 
     /// Makes each change to those of its Messages that it alters, and returns what that did to
     /// them, whose opposite is an undo. An undo of several changes that touch the same Messages
-    /// must also reverse their order. All of it is in the outbox before this returns, and `undoing`
-    /// says what it undoes, as for [`Engine::set_flag`].
+    /// must also reverse their order. All of it is in the outbox before this returns, and `as_of`
+    /// is as for [`Engine::set_flag`] too.
     pub async fn change_labels(
         &self,
         mailbox_id: Uuid,
         changes: Vec<LabelChange>,
-        undoing: Option<i64>,
+        as_of: Option<i64>,
     ) -> Result<LabelsDone, EngineError> {
         let done = self.queue(mailbox_id, move |w, now| {
-            let done = w.change_labels(mailbox_id, &changes, undoing, now)?;
+            let done = w.change_labels(mailbox_id, &changes, as_of, now)?;
             Ok(done.at.map(|_| done).into_iter().collect())
         });
         Ok(done.await?.pop().unwrap_or_default())

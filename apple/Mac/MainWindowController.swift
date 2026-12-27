@@ -498,8 +498,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     private var movableMessages: MailActions.Movable {
         let reader = readerController.reader
         guard session.takesChanges, let shown = reader.shown else { return .init() }
-        return session.actions.movable(
-            reader.messages, mailboxID: shown.mailboxID, threadID: shown.threadID)
+        return session.actions.movable(reader.messages, mailboxID: shown.mailboxID)
     }
 
     /// Sets or clears the Flag, or switches it when `set` is nil.

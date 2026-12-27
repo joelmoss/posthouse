@@ -19,8 +19,8 @@ use super::outbox::{LabelChange, LabelsDone, RESULT_HERE, Shown};
 use super::reads::system_label;
 use super::{Error, Result, Store, Writes, role_name};
 
-/// How many times the server kept a save as another draft are remembered, for an undo: more than
-/// anyone goes back over.
+/// How many times the server kept a save as another draft are remembered, for an undo. One from
+/// before those does nothing.
 const SAVED_AS_KEPT: i64 = 1000;
 
 /// What a person types into a draft. Recipients are people between commas, semicolons or line
@@ -336,12 +336,19 @@ impl Written {
 
 /// What these Messages are by now, which the change `at` this position in the outbox was for. It is
 /// what [`Writes::draft_saved_as`] made of that change's own Action, whether or not that has left.
+/// None of them, if that has been forgotten: one may be another Device's by now.
 pub(super) fn messages_now(
     conn: &Connection,
     mailbox_id: Uuid,
     message_ids: &[Uuid],
     at: i64,
 ) -> Result<Vec<Uuid>> {
+    let is_forgotten = conn
+        .prepare_cached("SELECT 1 FROM drafts_forgotten WHERE to_position >= ?1")?
+        .exists([at])?;
+    if is_forgotten {
+        return Ok(Vec::new());
+    }
     let mut message_ids = message_ids.to_vec();
     let mut saved = conn.prepare_cached(
         "SELECT old, new FROM drafts_saved_as
@@ -929,9 +936,12 @@ impl Writes<'_> {
                  VALUES (?1, ?2, ?3, ?4, (SELECT seq FROM sqlite_sequence WHERE name = 'outbox'))",
             )?
             .execute(params![mailbox_id, old, new, first])?;
+        let last = self.tx.last_insert_rowid();
+        self.forget_saved_as("id <= ?1", [last - SAVED_AS_KEPT])?;
+        // The answer takes a position of its own, so what is chosen next is after it.
         self.tx
-            .prepare_cached("DELETE FROM drafts_saved_as WHERE id <= ?1")?
-            .execute([self.tx.last_insert_rowid() - SAVED_AS_KEPT])?;
+            .prepare_cached("UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'outbox'")?
+            .execute([])?;
         let named = self
             .tx
             .prepare_cached(
@@ -1011,6 +1021,23 @@ impl Writes<'_> {
             }
         }
         self.touch_draft(mailbox_id, new)
+    }
+
+    /// Forgets the rows of `drafts_saved_as` that `which` picks, and notes how far they went.
+    fn forget_saved_as(&self, which: &str, params: impl rusqlite::Params + Clone) -> Result<()> {
+        self.tx
+            .prepare_cached(&format!(
+                "INSERT INTO drafts_forgotten (one, to_position)
+                 SELECT 1, max(last_position) FROM drafts_saved_as WHERE {which}
+                 HAVING max(last_position) IS NOT NULL
+                 ON CONFLICT (one) DO UPDATE SET
+                   to_position = max(to_position, excluded.to_position)"
+            ))?
+            .execute(params.clone())?;
+        self.tx
+            .prepare_cached(&format!("DELETE FROM drafts_saved_as WHERE {which}"))?
+            .execute(params)?;
+        Ok(())
     }
 
     /// Gives a save built before its draft became another the draft's `Message-ID` too.
@@ -1184,12 +1211,10 @@ impl Writes<'_> {
                 "DELETE FROM drafts WHERE EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)",
             )?
             .execute([user_id])?;
-        self.tx
-            .prepare_cached(
-                "DELETE FROM drafts_saved_as
-                 WHERE EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)",
-            )?
-            .execute([user_id])?;
+        self.forget_saved_as(
+            "EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)",
+            [user_id],
+        )?;
         self.forget_raws()
     }
 }

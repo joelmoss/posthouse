@@ -202,17 +202,12 @@ public final class MailActions {
 
     private struct Pending {
         let id = UUID()
-        /// Two Mailboxes can each have a Thread with this ID, since a new draft's has the draft's.
+        /// Two Mailboxes can each have a Message with one ID, since a Device chooses a new draft's.
+        /// It names no Thread: what it is for can be in another by now, and in more than one.
         var mailboxID: Uuid
-        /// Nil when only its Messages say, as they do for a draft being written, an undo and a redo.
-        /// They can be in other Threads by now, and in more than one.
-        var threadID: Uuid?
-        /// What it does to the Thread's Messages, once those before it have been made.
+        /// What it does to those of these Messages that it is for, once those before it have been
+        /// made.
         var changes: ([Message], SystemLabels) -> [LabelChange]
-
-        func isFor(_ threadID: Uuid, in mailboxID: Uuid) -> Bool {
-            self.mailboxID == mailboxID && (self.threadID ?? threadID) == threadID
-        }
     }
 
     init(session: Session) {
@@ -227,23 +222,28 @@ public final class MailActions {
         undo: UndoManager?
     ) {
         // Settled now, since a change on its way can move them to another part, or the server to
-        // another Thread.
+        // another Thread. It can keep a draft among them as another Message too.
+        let at = position
         let targets = markable(part, of: threadID, in: mailboxID)
         enqueue(byPerson: true) { actions, engine in
             // Their Flags are read once the changes before this one show.
-            let threadID = try engine.thread(of: targets.first, in: mailboxID) ?? threadID
-            let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
-                .filter { targets.contains($0.id) }
-            let set = set ?? !thread.shows(flag)
+            let now = try engine.now(targets, asOf: at, in: mailboxID)
+            let messages = try engine.messages(now, in: mailboxID)
+            let set = set ?? !messages.shows(flag)
             let change = Change(
                 mailboxID: mailboxID,
-                what: .flag(flag, set: set, messageIDs: flag.targets(in: thread, set: set)))
+                what: .flag(flag, set: set, messageIDs: flag.targets(in: messages, set: set)),
+                at: at)
             let changed = try await actions.make(change, engine: engine, quietly: false)
             if let undo, !changed.isEmpty {
                 actions.offer(toUndo: changed, called: flag.title(set: set), in: undo)
             }
         }
     }
+
+    /// Where the engine's outbox stands, as the person chooses something. It is read before the
+    /// Messages that is for, or an answer that came between would be taken for an older one.
+    private var position: Int64? { try? session?.engine?.outboxPosition() }
 
     /// The Messages that marking this part of the Thread is for. When a change on its way leaves
     /// none in Junk, that is those it takes out, and never the others, which are genuine. When none
@@ -253,7 +253,7 @@ public final class MailActions {
             let labels = try? engine.systemLabels(of: mailboxID),
             let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
         else { return [] }
-        let after = afterPending(thread, of: threadID, in: mailboxID, labels: labels)
+        let after = afterPending(thread, in: mailboxID, labels: labels)
         let held = after.filter { part.holds($0, labels) }
         if part == .trash || !held.isEmpty { return held.map(\.id) }
         if part == .rest { return after.filter { ThreadPart.junk.holds($0, labels) }.map(\.id) }
@@ -269,7 +269,7 @@ public final class MailActions {
             let labels = try? engine.systemLabels(of: mailboxID),
             let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
         else { return nil }
-        return afterPending(thread, of: threadID, in: mailboxID, labels: labels)
+        return afterPending(thread, in: mailboxID, labels: labels)
             .first { $0.id == messageID }
             .map { ThreadPart(of: $0, labels) }
     }
@@ -307,7 +307,7 @@ public final class MailActions {
         guard let engine = session?.engine,
             let labels = try? engine.systemLabels(of: mailboxID)
         else { return false }
-        if messageID == nil, !isPending(threadID, in: mailboxID) {
+        if messageID == nil, !isPending(in: mailboxID) {
             switch move {
             case .delete, .takeOutOfTrash:
                 // Whether it has mail in Trash, or not there, is for the caller to know.
@@ -324,7 +324,7 @@ public final class MailActions {
         guard let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID) else {
             return false
         }
-        let messages = afterPending(thread, of: threadID, in: mailboxID, labels: labels).filter {
+        let messages = afterPending(thread, in: mailboxID, labels: labels).filter {
             messageID == nil ? part?.holds($0, labels) ?? true : $0.id == messageID
         }
         return !move.changes(to: messages, labels: labels).isEmpty
@@ -356,7 +356,7 @@ public final class MailActions {
             let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
         else { return nil }
         let labels = SystemLabels(held)
-        let messages = afterPending(thread, of: threadID, in: mailboxID, labels: labels)
+        let messages = afterPending(thread, in: mailboxID, labels: labels)
             .filter { part.holds($0, labels) }
         guard !messages.isEmpty else { return nil }
         return held.filter { $0.role == nil }
@@ -415,10 +415,10 @@ public final class MailActions {
     /// Which of these Messages of the Thread, as the reader has them, can be moved to the other
     /// side of Trash, and into Junk or out of it. The rest are on their way there. It reads the
     /// Labels once, and no Message.
-    public func movable(_ messages: [Message], mailboxID: Uuid, threadID: Uuid) -> Movable {
+    public func movable(_ messages: [Message], mailboxID: Uuid) -> Movable {
         guard let engine = session?.engine, let labels = try? engine.systemLabels(of: mailboxID)
         else { return Movable() }
-        let after = afterPending(messages, of: threadID, in: mailboxID, labels: labels)
+        let after = afterPending(messages, in: mailboxID, labels: labels)
         func staying(_ label: Uuid?, _ which: (Message) -> Bool = { _ in true }) -> Set<Uuid> {
             guard let label else { return [] }
             return Set(
@@ -435,29 +435,29 @@ public final class MailActions {
     public func isLeaving(_ view: MailView, threadID: Uuid) -> Bool {
         guard let engine = session?.engine else { return false }
         let mailboxID = view.mailboxId
-        guard isPending(threadID, in: mailboxID) else {
+        guard isPending(in: mailboxID) else {
             let carried = try? engine.threadLabels(mailboxId: mailboxID, threadId: threadID)
             return carried.map { !$0.contains(view.labelId) } ?? false
         }
         guard let labels = try? engine.systemLabels(of: mailboxID),
             let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
         else { return false }
-        return !afterPending(thread, of: threadID, in: mailboxID, labels: labels).contains {
+        return !afterPending(thread, in: mailboxID, labels: labels).contains {
             $0.isIn(labels.trash)
                 ? view.labelId == labels.trash : $0.labels.contains(view.labelId)
         }
     }
 
-    private func isPending(_ threadID: Uuid, in mailboxID: Uuid) -> Bool {
-        pending.contains { $0.isFor(threadID, in: mailboxID) }
+    private func isPending(in mailboxID: Uuid) -> Bool {
+        pending.contains { $0.mailboxID == mailboxID }
     }
 
     /// The Thread's Messages as they will be once the moves asked for are made. One that the store
     /// has made already changes nothing more.
-    private func afterPending(
-        _ messages: [Message], of threadID: Uuid, in mailboxID: Uuid, labels: SystemLabels
-    ) -> [Message] {
-        let pending = pending.filter { $0.isFor(threadID, in: mailboxID) }
+    private func afterPending(_ messages: [Message], in mailboxID: Uuid, labels: SystemLabels)
+        -> [Message]
+    {
+        let pending = pending.filter { $0.mailboxID == mailboxID }
         return pending.reduce(into: messages) { messages, move in
             for change in move.changes(messages, labels) {
                 for index in messages.indices
@@ -479,21 +479,35 @@ public final class MailActions {
         _ move: MailMove, mailboxID: Uuid, threadID: Uuid, messageID: Uuid? = nil,
         part: ThreadPart? = nil, undo: UndoManager?
     ) {
-        let changes = { (thread: [Message], labels: SystemLabels) in
+        let at = position
+        let thread = try? session?.engine?.thread(mailboxId: mailboxID, threadId: threadID)
+        let chosen = messageID.map { [$0] } ?? thread?.map(\.id) ?? []
+        // One for the Thread is for what comes to it meanwhile too.
+        let isNew = { (message: Message) in
+            messageID == nil && message.threadId == threadID && !chosen.contains(message.id)
+        }
+        let changes = { (messages: [Message], now: [Uuid], labels: SystemLabels) in
             move.changes(
-                to: thread.filter {
-                    messageID == nil ? part?.holds($0, labels) ?? true : $0.id == messageID
+                to: messages.filter {
+                    (now.contains($0.id) || isNew($0))
+                        && (messageID != nil || part?.holds($0, labels) ?? true)
                 }, labels: labels)
         }
-        let pending = Pending(mailboxID: mailboxID, threadID: threadID, changes: changes)
+        let pending = Pending(mailboxID: mailboxID) { [weak engine = session?.engine] in
+            let now = try? engine?.now(chosen, asOf: at, in: mailboxID)
+            return changes($0, now ?? chosen, $1)
+        }
         enqueue(byPerson: true, pending: pending) { actions, engine in
-            // Read once the changes before this one show. The server may have moved the Message to
-            // another Thread since.
-            let threadID = try engine.thread(of: messageID, in: mailboxID) ?? threadID
+            // Read once the changes before this one show. The server may have moved one to another
+            // Thread since, or kept a draft as another Message, which has a Thread of its own.
+            let now = try engine.now(chosen, asOf: at, in: mailboxID)
             let thread = try engine.thread(mailboxId: mailboxID, threadId: threadID)
-            let labels = changes(thread, try engine.systemLabels(of: mailboxID))
+            let new = thread.filter { isNew($0) && !now.contains($0.id) }
+            let messages = try engine.messages(now, in: mailboxID) + new
+            let labels = changes(messages, now, try engine.systemLabels(of: mailboxID))
             guard !labels.isEmpty else { return }
-            let change = Change(mailboxID: mailboxID, what: .labels(labels, move, undone: false))
+            let change = Change(
+                mailboxID: mailboxID, what: .labels(labels, move, undone: false), at: at)
             let changed = try await actions.make(change, engine: engine, quietly: false)
             if let undo, !changed.isEmpty {
                 let name = move.title(oneMessage: messageID != nil)
@@ -533,9 +547,10 @@ public final class MailActions {
     /// Marks a Message as read because its body was on screen, and says whether that was kept.
     /// There is nothing to undo.
     func markRead(mailboxID: Uuid, messageID: Uuid) async -> Bool {
+        let at = position
         let kept = enqueue(byPerson: false) { actions, engine in
-            let change = Change(
-                mailboxID: mailboxID, what: .flag(.read, set: true, messageIDs: [messageID]))
+            let read = Change.What.flag(.read, set: true, messageIDs: [messageID])
+            let change = Change(mailboxID: mailboxID, what: read, at: at)
             _ = try await actions.make(change, engine: engine, quietly: true)
         }
         return await kept?.value ?? false
@@ -557,9 +572,10 @@ public final class MailActions {
         }
         var mailboxID: Uuid
         var what: What
-        /// What the engine calls it once it has been made, which undoing it or making it again names.
-        /// The server can keep a draft as another Message at any time, so only the engine knows which
-        /// Messages those are for.
+        /// Where the outbox stood when its Messages were what the person meant: as they chose them, or
+        /// as the engine says once it has been made. Undoing it and making it again name the same. The
+        /// server can keep a draft as another Message at any time, so only the engine knows which
+        /// Messages it is for by now.
         var at: Int64?
 
         var isEmpty: Bool {
@@ -577,10 +593,7 @@ public final class MailActions {
             return Pending(mailboxID: mailboxID) { _, labels in
                 resolved(changes, labels).map { change in
                     var change = change
-                    let now = at.flatMap {
-                        try? engine?.messagesNow(
-                            mailboxId: mailboxID, messageIds: change.messageIds, at: $0)
-                    }
+                    let now = try? engine?.now(change.messageIds, asOf: at, in: mailboxID)
                     change.messageIds = now ?? change.messageIds
                     return change
                 }
@@ -705,14 +718,14 @@ public final class MailActions {
         case .flag(let flag, let set, let messageIDs):
             let done = try await engine.setFlag(
                 mailboxId: change.mailboxID, messageIds: messageIDs, flag: flag.flag, set: set,
-                undoing: change.at)
+                asOf: change.at)
             changed.what = .flag(flag, set: set, messageIDs: done.messageIds)
             changed.at = done.at
         case .labels(let changes, let move, let undone):
             let labels = try engine.systemLabels(of: change.mailboxID)
             let done = try await engine.changeLabels(
                 mailboxId: change.mailboxID, changes: change.resolved(changes, labels),
-                undoing: change.at)
+                asOf: change.at)
             changed.what = .labels(done.changes, move, undone: undone)
             changed.at = done.at
         }
@@ -745,6 +758,24 @@ extension Engine {
     /// The Thread the Message is in now, if there is a Message and the store holds it.
     func thread(of messageID: Uuid?, in mailboxID: Uuid) throws -> Uuid? {
         try messageID.flatMap { try threadOf(mailboxId: mailboxID, messageId: $0) }
+    }
+
+    /// What these Messages are by now, which the person meant when the outbox stood there.
+    func now(_ messageIDs: [Uuid], asOf at: Int64?, in mailboxID: Uuid) throws -> [Uuid] {
+        guard let at else { return messageIDs }
+        return try messagesNow(mailboxId: mailboxID, messageIds: messageIDs, at: at)
+    }
+
+    /// Those of these Messages that the store holds, in this order, whichever Threads they are in.
+    func messages(_ messageIDs: [Uuid], in mailboxID: Uuid) throws -> [Message] {
+        var held: [Uuid: Message] = [:]
+        for id in messageIDs where held[id] == nil {
+            guard let thread = try thread(of: id, in: mailboxID) else { continue }
+            for message in try self.thread(mailboxId: mailboxID, threadId: thread) {
+                held[message.id] = message
+            }
+        }
+        return messageIDs.compactMap { held[$0] }
     }
 }
 

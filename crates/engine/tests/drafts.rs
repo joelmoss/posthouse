@@ -3038,8 +3038,8 @@ impl Mac {
         (draft, original)
     }
 
-    async fn change(&self, changes: Vec<LabelChange>, undoing: Option<i64>) -> LabelsDone {
-        let done = self.engine.change_labels(self.mailbox, changes, undoing);
+    async fn change(&self, changes: Vec<LabelChange>, as_of: Option<i64>) -> LabelsDone {
+        let done = self.engine.change_labels(self.mailbox, changes, as_of);
         done.await.unwrap()
     }
 
@@ -3063,12 +3063,12 @@ impl Mac {
         self.settle().await;
     }
 
-    async fn star(&self, message: Uuid, set: bool, undoing: Option<i64>) -> FlagDone {
+    async fn star(&self, message: Uuid, set: bool, as_of: Option<i64>) -> FlagDone {
         let ids = vec![message];
         let flag = Flag::Starred;
         let done = self
             .engine
-            .set_flag(self.mailbox, ids, flag, set, undoing)
+            .set_flag(self.mailbox, ids, flag, set, as_of)
             .await;
         done.unwrap()
     }
@@ -3371,4 +3371,88 @@ async fn a_draft_is_deleted_though_the_store_has_yet_to_hear_of_its_last_save() 
     mac.idle_after(|| release.send(()).unwrap()).await;
     mac.settle().await;
     assert!(mac.is_in_trash(mac.message(draft)));
+}
+
+impl Mac {
+    fn position(&self) -> i64 {
+        self.store().outbox_position().unwrap()
+    }
+}
+
+/// The change waits its turn in the app, and nothing else is done before the server answers.
+#[tokio::test(start_paused = true)]
+async fn what_was_chosen_before_an_answer_and_made_after_it_follows_the_copy() {
+    let mac = Mac::new().await;
+    let (_, original) = mac.torn().await;
+    let theirs = mac.held(original);
+    let chosen = Some(mac.position());
+    mac.go_online().await;
+    let copy = mac.saying("mine");
+
+    let starred = mac.star(original, true, chosen).await;
+    assert_eq!(starred.message_ids, [copy]);
+    let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+    let change = LabelChange {
+        message_ids: vec![original],
+        add: vec![trash],
+        remove: vec![],
+    };
+    let deleted = mac.change(vec![change], chosen).await;
+    mac.settle().await;
+    assert!(mac.is_starred(copy) && mac.is_in_trash(copy));
+
+    mac.star(original, false, starred.at).await;
+    mac.undo(&deleted).await;
+    assert!(!mac.is_starred(copy) && !mac.is_in_trash(copy));
+    // As the app has them, by the ID that the change came back with.
+    mac.star(copy, true, starred.at).await;
+    mac.redo(&deleted).await;
+    assert!(mac.is_starred(copy) && mac.is_in_trash(copy));
+    assert_eq!(mac.held(original), theirs);
+}
+
+/// Nothing is done between the answer and the choice either, so only the answer tells the two apart.
+#[tokio::test(start_paused = true)]
+async fn what_was_chosen_after_an_answer_is_for_the_message_named() {
+    let mac = Mac::new().await;
+    let (_, original) = mac.torn().await;
+    let before = mac.position();
+    mac.go_online().await;
+    let copy = mac.held(mac.saying("mine"));
+    let chosen = mac.position();
+    assert!(chosen > before);
+
+    let starred = mac.star(original, true, Some(chosen)).await;
+    mac.settle().await;
+    assert!(mac.is_starred(original));
+    mac.star(original, false, starred.at).await;
+    mac.settle().await;
+    assert!(!mac.is_starred(original));
+    assert_eq!(mac.held(copy.id), copy);
+}
+
+/// It was chosen for the draft both Macs had, and is made once a save waits, answered or not.
+#[tokio::test(start_paused = true)]
+async fn what_was_chosen_before_the_save_stays_with_the_first_message() {
+    for is_answered in [true, false] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "start").await;
+        let original = mac.message(draft);
+        mac.go_offline().await;
+        let chosen = Some(mac.position());
+        mac.save_elsewhere(original, "theirs");
+        mac.write(draft, "mine").await;
+        mac.save(draft).await;
+        if is_answered {
+            mac.go_online().await;
+        }
+        mac.star(original, true, chosen).await;
+        if !is_answered {
+            mac.go_online().await;
+        }
+        mac.settle().await;
+        assert!(mac.is_starred(original), "answered: {is_answered}");
+        assert!(!mac.is_starred(mac.saying("mine")));
+    }
 }

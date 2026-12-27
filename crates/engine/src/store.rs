@@ -526,7 +526,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use posthouse_protocol::{MailboxSummary, Message};
+    use posthouse_protocol::{Flag, MailboxSummary, Message, SavedAs, SavedBecause};
     use tempfile::TempDir;
 
     use super::*;
@@ -918,6 +918,125 @@ mod tests {
             assert_eq!(version_on_disk(&copy).unwrap(), known.len() as i64);
             let store = Store::open_at(&copy, &known).unwrap();
             assert_eq!(store.thread(MAILBOX, THREAD).unwrap(), [message()]);
+        }
+    }
+
+    /// A store for a User, with one Mailbox.
+    fn store_of(user_id: Uuid) -> (TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store.sqlite")).unwrap();
+        store
+            .write(move |w| {
+                w.set_last_me(LastMe {
+                    user_id,
+                    history: Uuid::from_u128(0xc1),
+                })?;
+                w.put_mailbox(&MailboxSummary {
+                    id: MAILBOX,
+                    workspace_id: Uuid::from_u128(0xa4),
+                    primary_address: None,
+                    version: 1,
+                })
+            })
+            .unwrap();
+        (dir, store)
+    }
+
+    /// Saves a new draft. Returns the Action's ID, and the Message it is.
+    fn saved_draft(w: &Writes<'_>) -> Result<(Uuid, Uuid)> {
+        let draft = Uuid::from_u128(0xd1);
+        let content = DraftContent {
+            text: "Hello".into(),
+            ..DraftContent::default()
+        };
+        w.write_draft(MAILBOX, draft, &content, 0)?;
+        w.save_draft(MAILBOX, draft, 0)?;
+        Ok(w.tx.query_row(
+            "SELECT o.id, d.message_id FROM outbox_drafts d
+             JOIN outbox o ON o.position = d.position",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    fn saved_as(saved_as: Uuid) -> SavedAs {
+        let saved_because = SavedBecause::Changed;
+        SavedAs {
+            saved_as,
+            saved_because,
+        }
+    }
+
+    /// Which Message the star came to be for is forgotten by the time that it is undone. The one it was
+    /// put on is another Device's now, and shows a star of that one's own.
+    #[test]
+    fn an_undo_does_nothing_once_what_it_is_for_is_forgotten() {
+        let (_dir, store) = store_of(Uuid::from_u128(0xe1));
+        let ids = |n: u128| Uuid::from_u128(0x1000 + n);
+        let star = |ids: &[Uuid], set, as_of| {
+            let ids = ids.to_vec();
+            let starred =
+                store.write(move |w| w.set_flag(MAILBOX, &ids, Flag::Starred, set, as_of, 0));
+            starred.unwrap()
+        };
+        let (action, message) = store.write(saved_draft).unwrap();
+        let starred = star(&[message], true, None);
+        let answer = |ids: std::ops::Range<u128>| {
+            store
+                .write(move |w| {
+                    for n in ids {
+                        w.draft_saved_as(action, saved_as(Uuid::from_u128(0x1000 + n)))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+        answer(0..1000);
+        let theirs = Message {
+            id: message,
+            thread_id: message,
+            flags: vec![Flag::Starred],
+            ..self::message()
+        };
+        store
+            .write(move |w| w.apply_message(MAILBOX, &theirs))
+            .unwrap();
+        let now = |at: Option<i64>| {
+            let now = store.messages_now(MAILBOX, &[message], at.unwrap());
+            now.unwrap()
+        };
+        assert_eq!(now(starred.at), [ids(999)]);
+        let later = star(&[ids(999)], false, None);
+
+        answer(1000..1001);
+
+        let waiting = store.unsent_actions().unwrap();
+        assert_eq!(now(starred.at), [] as [Uuid; 0]);
+        assert_eq!(star(&[message], false, starred.at), FlagDone::default());
+        assert_eq!(store.unsent_actions().unwrap(), waiting);
+        // What was done since is remembered still.
+        let undone = star(&later.message_ids, true, later.at);
+        assert_eq!(undone.message_ids, [ids(1000)]);
+    }
+
+    #[test]
+    fn another_users_store_remembers_no_draft_kept_as_another() {
+        let (user, other) = (Uuid::from_u128(0xe1), Uuid::from_u128(0xe2));
+        let (_dir, store) = store_of(user);
+        let copy = Uuid::from_u128(0x1000);
+        let (action, message) = store.write(saved_draft).unwrap();
+        let at = store.outbox_position().unwrap();
+        store
+            .write(move |w| w.draft_saved_as(action, saved_as(copy)))
+            .unwrap();
+        // An undo from before does nothing there.
+        for (user_id, expected) in [(user, vec![copy]), (other, vec![])] {
+            let history = Uuid::from_u128(0xc1);
+            store
+                .write(move |w| w.set_last_me(LastMe { user_id, history }))
+                .unwrap();
+            let now = store.messages_now(MAILBOX, &[message], at).unwrap();
+            assert_eq!(now, expected);
         }
     }
 

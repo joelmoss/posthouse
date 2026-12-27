@@ -475,7 +475,7 @@ private struct Deletable {
     let reads = engine.labelReads
 
     let movable = mail.mail.session.actions.movable(
-        messages, mailboxID: engine.mailbox.id, threadID: messages[0].threadId)
+        messages, mailboxID: engine.mailbox.id)
 
     #expect(movable == .init(trash: [messages[0].id, messages[2].id]))
     #expect(engine.labelReads == reads + 1)
@@ -817,7 +817,7 @@ private struct Junkable {
     engine.threadMessages[mail.thread]! += others
     func movable() -> MailActions.Movable {
         mail.actions.movable(
-            engine.threadMessages[mail.thread]!, mailboxID: mail.mailbox, threadID: mail.thread)
+            engine.threadMessages[mail.thread]!, mailboxID: mail.mailbox)
     }
     let all = Set([mail.message.id] + others.map(\.id))
     #expect(movable() == .init(trash: all, junk: [mail.message.id, others[0].id]))
@@ -1092,7 +1092,7 @@ private func dropped(
     #expect(!actions.canMove(.archive, mailboxID: mailbox, threadID: thread))
     #expect(!actions.canMove(.junk, mailboxID: mailbox, threadID: thread, messageID: draft.id))
     #expect(actions.canMove(.delete, mailboxID: mailbox, threadID: thread))
-    let movable = actions.movable([draft], mailboxID: mailbox, threadID: thread)
+    let movable = actions.movable([draft], mailboxID: mailbox)
     #expect(movable == .init(trash: [draft.id]))
 
     actions.move(.junk, mailboxID: mailbox, threadID: thread, undo: mail.undo)
@@ -1259,4 +1259,126 @@ private func aRedoFollowsADraftKeptAsAnotherSinceTheUndo(way: TornDraft.Way) asy
     #expect(torn.isTheirsUntouched)
     #expect(!torn.mail.undo.canUndo)
     #expect(!torn.mail.said.lines.contains("Moved to Trash"))
+}
+
+extension TornDraft {
+    /// Asks for it and doesn't wait, as from the list, or for the draft alone, as from the reader.
+    enum Command: CaseIterable { case thread, message, star, unread }
+
+    func ask(_ command: Command) {
+        let mailbox = engine.mailbox.id
+        switch command {
+        case .thread: actions.move(.delete, mailboxID: mailbox, threadID: thread, undo: mail.undo)
+        case .message:
+            actions.move(
+                .delete, mailboxID: mailbox, threadID: thread, messageID: draft.id, undo: mail.undo)
+        case .star:
+            actions.mark(.starred, set: nil, mailboxID: mailbox, threadID: thread, undo: mail.undo)
+        case .unread:
+            actions.mark(.read, set: false, mailboxID: mailbox, threadID: thread, undo: mail.undo)
+        }
+    }
+
+    func isDone(_ command: Command, _ message: Uuid) -> Bool {
+        let found = engine.threadMessages.values.joined().first { $0.id == message }
+        guard let found else { return false }
+        return switch command {
+        case .thread, .message: found.labels.contains(trash.id)
+        case .star: found.flags.contains(.starred)
+        case .unread: !found.flags.contains(.read)
+        }
+    }
+
+    /// Holds every change behind one to another Thread, until it is ended.
+    func hold() async -> ManualPause {
+        let gate = ManualPause()
+        engine.onFlag = { try? await gate.wait() }
+        let other = aMessage(labels: [engine.inboxLabel.id])
+        engine.threadMessages[other.threadId] = [other]
+        actions.mark(
+            .starred, set: true, mailboxID: engine.mailbox.id, threadID: other.threadId, undo: nil)
+        await waitUntil { gate.count == 1 }
+        engine.onFlag = {}
+        return gate
+    }
+}
+
+/// The server answers while the command waits for a change before it.
+@MainActor
+@Test(arguments: TornDraft.Command.allCases)
+private func aCommandThatWaitsFollowsADraftKeptAsAnother(command: TornDraft.Command) async throws {
+    let torn = try TornDraft()
+    let beside = aMessage(threadID: torn.thread, labels: [torn.engine.inboxLabel.id])
+    torn.engine.threadMessages[torn.thread] = [beside, torn.draft]
+    let gate = await torn.hold()
+    torn.ask(command)
+
+    let ours = torn.engine.keepAsAnother(torn.draft.id, theirs: [torn.drafts.id])
+
+    if command == .thread || command == .message {
+        let drafts = MailView(mailboxId: torn.engine.mailbox.id, labelId: torn.drafts.id)
+        #expect(torn.actions.isLeaving(drafts, threadID: ours))
+        #expect(!torn.actions.isLeaving(drafts, threadID: torn.thread))
+    }
+    gate.end()
+    await torn.actions.finish()
+    #expect(torn.isDone(command, ours) && torn.isTheirsUntouched)
+    // The rest of the Thread goes with it, if it was for all of that.
+    #expect(torn.isDone(.thread, beside.id) == (command == .thread))
+    await torn.undo()
+    #expect(!torn.isDone(command, ours) && torn.isTheirsUntouched)
+    await torn.redo()
+    #expect(torn.isDone(command, ours) && torn.isTheirsUntouched)
+}
+
+@MainActor
+@Test(arguments: TornDraft.Command.allCases)
+private func aCommandOnTheOtherMacsDraftIsForThatOne(command: TornDraft.Command) async throws {
+    let torn = try TornDraft()
+    let ours = torn.engine.keepAsAnother(torn.draft.id, theirs: [torn.drafts.id])
+    let gate = await torn.hold()
+
+    torn.ask(command)
+
+    gate.end()
+    await torn.actions.finish()
+    #expect(torn.isDone(command, torn.draft.id) && !torn.isDone(command, ours))
+    await torn.undo()
+    #expect(torn.isTheirsUntouched && !torn.isDone(command, ours))
+    await torn.redo()
+    #expect(torn.isDone(command, torn.draft.id) && !torn.isDone(command, ours))
+}
+
+/// New mail comes to the Thread while a command on all of it waits.
+@MainActor
+@Test func aCommandThatWaitsIsForWhatComesToTheThreadMeanwhile() async throws {
+    let torn = try TornDraft()
+    let gate = await torn.hold()
+    torn.ask(.thread)
+    let new = aMessage(threadID: torn.thread, labels: [torn.engine.inboxLabel.id])
+    torn.engine.threadMessages[torn.thread]?.append(new)
+
+    let inbox = torn.engine.inbox
+    #expect(torn.actions.isLeaving(inbox, threadID: torn.thread))
+    gate.end()
+    await torn.actions.finish()
+
+    #expect(torn.isDone(.thread, new.id) && torn.isDone(.thread, torn.draft.id))
+}
+
+/// Too much has happened since for the engine to say which Message it is for.
+@MainActor
+@Test(arguments: TornDraft.Way.allCases)
+private func anUndoOfWhatIsForgottenDoesNothingAndSaysNothing(way: TornDraft.Way) async throws {
+    let torn = try TornDraft()
+    await torn.act(way)
+    let ours = torn.engine.keepAsAnother(torn.draft.id, theirs: [torn.drafts.id])
+    torn.engine.forgetsKept = true
+    let said = torn.mail.said.lines
+
+    await torn.undo()
+    #expect(torn.isDone(ours) && torn.isTheirsUntouched)
+    await torn.redo()
+    #expect(torn.isDone(ours) && torn.isTheirsUntouched)
+    #expect(torn.mail.said.lines == said)
 }

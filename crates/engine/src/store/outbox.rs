@@ -488,22 +488,25 @@ impl Writes<'_> {
     }
 
     /// Sets or clears the Flag on each of these Messages that doesn't show it
-    /// so already, by queueing an Action, and returns those. An undo or a redo of
-    /// a change names that as `undoing`, and is for the Messages it was for by now
-    /// ([`Store::messages_now`]). `now` is in seconds since 1970.
+    /// so already, by queueing an Action, and returns those. `now` is in seconds since 1970.
+    ///
+    /// The server can keep a draft as another Message at any time. So `as_of` says when these were
+    /// what the person meant: [`Store::outbox_position`] as they chose them, or for an undo or a
+    /// redo, the `at` of the change it is of. It is then for what they are by now
+    /// ([`Store::messages_now`]). With none, it is for these.
     pub fn set_flag(
         &self,
         mailbox_id: Uuid,
         message_ids: &[Uuid],
         flag: Flag,
         set: bool,
-        undoing: Option<i64>,
+        as_of: Option<i64>,
         now: i64,
     ) -> Result<FlagDone> {
         self.require_mailbox(mailbox_id)?;
         let mut at = None;
         let mut changing = Vec::new();
-        for message_id in self.aimed_at(mailbox_id, message_ids, undoing)? {
+        for message_id in self.aimed_at(mailbox_id, message_ids, as_of)? {
             let shown = self.shown(mailbox_id, message_id)?;
             if shown.is_some_and(|mut shown| *shown.flag(flag) != set) {
                 changing.push(message_id);
@@ -520,7 +523,7 @@ impl Writes<'_> {
                 add,
                 remove,
             };
-            at = Some(self.queue_aimed(mailbox_id, change, undoing, now)?);
+            at = Some(self.queue_aimed(mailbox_id, change, as_of, now)?);
         }
         Ok(FlagDone {
             message_ids: changing,
@@ -532,7 +535,7 @@ impl Writes<'_> {
     /// what that did to them, so the opposite puts each one's Labels back as they were: a Label a
     /// Message carried already isn't among those it gained. An undo of several changes that touch
     /// the same Messages must also reverse their order, since each was made over the one before it.
-    /// `undoing` is as for [`Writes::set_flag`]. `now` is in seconds since 1970.
+    /// `as_of` is as for [`Writes::set_flag`]. `now` is in seconds since 1970.
     ///
     /// What it returns is what the Messages show, so one that would have been left with no Label has
     /// gained Inbox. A Label that has been replaced since is found by its old ID. One to add that
@@ -541,7 +544,7 @@ impl Writes<'_> {
         &self,
         mailbox_id: Uuid,
         changes: &[LabelChange],
-        undoing: Option<i64>,
+        as_of: Option<i64>,
         now: i64,
     ) -> Result<LabelsDone> {
         self.require_mailbox(mailbox_id)?;
@@ -553,7 +556,7 @@ impl Writes<'_> {
         let mut done = LabelsDone::default();
         for change in changes {
             let change = LabelChange {
-                message_ids: self.aimed_at(mailbox_id, &change.message_ids, undoing)?,
+                message_ids: self.aimed_at(mailbox_id, &change.message_ids, as_of)?,
                 add: self.current_labels(mailbox_id, &change.add)?,
                 remove: self.current_labels(mailbox_id, &change.remove)?,
             };
@@ -597,21 +600,21 @@ impl Writes<'_> {
                     add: change.add.clone(),
                     remove: change.remove.clone(),
                 };
-                done.at = Some(self.queue_aimed(mailbox_id, change, undoing, now)?);
+                done.at = Some(self.queue_aimed(mailbox_id, change, as_of, now)?);
             }
             done.changes.append(&mut altered);
         }
         Ok(done)
     }
 
-    /// The Messages that a change to these is for: those, or for an undo, what they are by now.
+    /// The Messages that a change to these is for: what they are by now, if they were named before.
     fn aimed_at(
         &self,
         mailbox_id: Uuid,
         message_ids: &[Uuid],
-        undoing: Option<i64>,
+        as_of: Option<i64>,
     ) -> Result<Vec<Uuid>> {
-        match undoing {
+        match as_of {
             Some(at) => messages_now(self.tx, mailbox_id, message_ids, at),
             None => Ok(message_ids.to_vec()),
         }
@@ -669,12 +672,13 @@ impl Writes<'_> {
         self.queue_aimed(mailbox_id, change, None, now)
     }
 
-    /// [`Writes::queue`], for one that undoes the change at `undoing`, if it does.
+    /// [`Writes::queue`], for one whose Messages were named `as_of` an earlier position, if it was.
+    /// Returns what an undo of it names it by, which is that one.
     fn queue_aimed(
         &self,
         mailbox_id: Uuid,
         change: Change,
-        undoing: Option<i64>,
+        as_of: Option<i64>,
         now: i64,
     ) -> Result<i64> {
         let action = Action {
@@ -691,7 +695,7 @@ impl Writes<'_> {
                 mailbox_id,
                 serde_json::to_string(&action)?,
                 now,
-                undoing
+                as_of
             ])?;
         let position = self.tx.last_insert_rowid();
         let mut name = self.tx.prepare_cached(
@@ -713,7 +717,7 @@ impl Writes<'_> {
                 .execute(params![mailbox_id, position, label_id])?;
         }
         self.touch_under("position = ?1", params![position])?;
-        Ok(position)
+        Ok(as_of.unwrap_or(position))
     }
 
     fn shown(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<Shown>> {
@@ -1004,6 +1008,18 @@ impl Writes<'_> {
 }
 
 impl Store {
+    /// Where the outbox stands: every Action and every answer to a save so far is before this, and
+    /// all to come are after it. What a person chooses now is `as_of` it.
+    pub fn outbox_position(&self) -> Result<i64> {
+        self.readers.read(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'outbox'), 0)",
+                )?
+                .query_row([], |row| row.get(0))?)
+        })
+    }
+
     /// What these Messages are by now, which the change `at` this position was for.
     pub fn messages_now(
         &self,

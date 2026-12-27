@@ -300,38 +300,45 @@ impl Engine {
     /// server once it can be reached. Calls made one after another, each
     /// awaited, are applied in that order.
     ///
-    /// An undo or a redo of a change names that as `undoing`, by the `at` it returned. It is then for
-    /// whichever Messages that change came to be for, should the server keep a draft as another.
-    #[uniffi::method(default(undoing = None))]
+    /// The server can keep a draft as another Message at any time. So `as_of` says when these were what
+    /// the person meant: `outbox_position()` as they chose them, or for an undo or a redo, the `at` of
+    /// the change it is of. It is then for what they are by now. With none, it is for these.
+    #[uniffi::method(default(as_of = None))]
     pub async fn set_flag(
         &self,
         mailbox_id: Uuid,
         message_ids: Vec<Uuid>,
         flag: Flag,
         set: bool,
-        undoing: Option<i64>,
+        as_of: Option<i64>,
     ) -> Result<FlagDone, EngineError> {
         let flag = flag.into();
         let done = self
             .inner
-            .set_flag(mailbox_id, message_ids, flag, set, undoing);
+            .set_flag(mailbox_id, message_ids, flag, set, as_of);
         Ok(done.await?.into())
     }
 
     /// Makes each change to those of its Messages that it alters, and returns what that did to
     /// them, whose opposite is an undo. It is kept, shown and sent as `set_flag`'s is, all of it or
     /// none. An undo of several changes that touch the same Messages must reverse their order too.
-    /// `undoing` is as for `set_flag`.
-    #[uniffi::method(default(undoing = None))]
+    /// `as_of` is as for `set_flag`.
+    #[uniffi::method(default(as_of = None))]
     pub async fn change_labels(
         &self,
         mailbox_id: Uuid,
         changes: Vec<LabelChange>,
-        undoing: Option<i64>,
+        as_of: Option<i64>,
     ) -> Result<LabelsDone, EngineError> {
         let changes = changes.into_iter().map(Into::into).collect();
-        let done = self.inner.change_labels(mailbox_id, changes, undoing);
+        let done = self.inner.change_labels(mailbox_id, changes, as_of);
         Ok(done.await?.into())
+    }
+
+    /// Where the outbox stands, for `as_of` in a change that the person chooses now, and that is made
+    /// after those before it.
+    pub fn outbox_position(&self) -> Result<i64, EngineError> {
+        Ok(self.store()?.outbox_position()?)
     }
 
     /// What these Messages are by now, which the change that returned `at` was for: an undo of it is
