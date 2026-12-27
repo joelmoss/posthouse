@@ -488,12 +488,11 @@ impl Writes<'_> {
         }
         // Another Device may have sent it, which only the server can say. So it stays the draft it
         // was until that has answered a save.
-        let is_kept = self.is_kept_as(&written, &send.raw)?;
         if *reason == DropReason::MailboxGone {
-            if !is_kept {
-                self.unsave(written.id)?;
-            }
-        } else if (!is_kept || self.may_be_outdated(mailbox_id, &send, reason)?)
+            // Once the Mailbox is back.
+            self.unsave(written.id)?;
+        } else if (!self.is_kept_as(&written, &send.raw)?
+            || self.may_be_outdated(mailbox_id, &send, reason)?)
             && !self.untried_or_waiting(&written)?
         {
             self.save_again(&written, &send.raw, true, send.queued_at)?;

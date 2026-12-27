@@ -1229,8 +1229,9 @@ new raw message first, then names it:
   message has already gone out once. After `deleted`, nobody can tell whether whoever deleted it
   wanted it sent, and a send can't be undone. A send goes on after `deleted` in two cases: it was
   first tried before a restore, so it may have gone already, or the Device knew that the draft had
-  gone when the person sent it, so they meant to. The Device must still save the draft under its old
-  ID first. Only the server knows whether it was `sent` before it went.
+  gone when the person sent it, so they meant to. What it knew no longer counts once the server has
+  been restored, which may have lost that the draft was sent. The Device must still save the draft
+  under its old ID first. Only the server knows whether it was `sent` before it went.
 
 - **After a restore that lost a draft,** the Device saves it again, with the same ID and `base_raw`
   `null`, if it was written or opened there and isn't in Trash. A Resync into another History finds

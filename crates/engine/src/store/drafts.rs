@@ -806,10 +806,12 @@ impl Writes<'_> {
 
     /// Whether the store knows that the server's Message has gone, or goes before a save queued now
     /// gets there. It doesn't know if that was sent first. So what is saved still names it, and the
-    /// server says.
+    /// server says. Until a Mailbox that returned has synced, it knows nothing of its Messages.
     pub(super) fn is_gone(&self, written: &Written) -> Result<bool> {
         let shown = self.shown(written.mailbox_id, written.message_id)?;
-        Ok(shown.is_none() && written.is_replaced(self.tx)?)
+        Ok(shown.is_none()
+            && synced_history(self.tx, written.mailbox_id)?.is_some()
+            && written.is_replaced(self.tx)?)
     }
 
     fn queue_save(&self, written: &Written, raw: &[u8], hash: &str, now: i64) -> Result<()> {
@@ -1185,6 +1187,8 @@ impl Writes<'_> {
         // From where to where in the outbox the last save of `old` was one of those.
         let mut runs = vec![(first, Position::END)];
         let mut sends = Vec::new();
+        // What the save was written from, which the server's Message doesn't say any more.
+        let mut outdated: Option<String> = None;
         for (position, chosen, action) in named {
             let mut action: Action = serde_json::from_str(&action)?;
             let is_for_new = match &action.change {
@@ -1237,7 +1241,7 @@ impl Writes<'_> {
                     *message_id = new;
                     if position == first {
                         // Sent again after a restore that lost it, it makes this draft again.
-                        *base_raw = None;
+                        outdated = base_raw.take();
                     }
                 }
                 Change::ChangeLabels {
@@ -1275,14 +1279,11 @@ impl Writes<'_> {
         self.move_texts(mailbox_id, old, new, &raws)?;
         self.note_saved_as(mailbox_id, old, new, runs)?;
         let all = Written::all_of_message(self.tx, mailbox_id, old)?;
-        for written in all {
-            if !written
-                .base_raw
-                .as_ref()
-                .is_some_and(|base| raws.contains(base))
-            {
-                continue;
-            }
+        let (moved, others): (Vec<Written>, Vec<Written>) = all.into_iter().partition(|written| {
+            let base = written.base_raw.as_ref();
+            base.is_some_and(|base| raws.contains(base))
+        });
+        for written in &moved {
             // Its next save is of another message, not a second one with this Message-ID.
             let header = new_header(&written.draft.from);
             self.tx
@@ -1295,6 +1296,7 @@ impl Writes<'_> {
             }
         }
         let mut is_dropped = self.follow_saved_as(mailbox_id, new, &sends, saved.saved_because)?;
+        self.take_along(&moved, &others, outdated.as_deref())?;
         // That was known of the old one.
         self.tx
             .prepare_cached(
@@ -1303,24 +1305,55 @@ impl Writes<'_> {
             )?
             .execute([mailbox_id, new])?;
         if saved.saved_because == SavedBecause::Sent {
-            // A `send` given up for its age left this to be saved, and the person was told only that.
+            // A `send` that was given up left this to be saved, and the person was told only why
+            // that was.
             let is_told_more = self
                 .tx
                 .prepare_cached(
-                    "UPDATE dropped_actions SET reason = ?3
-                     WHERE reason = ?4 AND draft IN (SELECT id FROM drafts
+                    "UPDATE dropped_actions SET reason = ?3, problem = NULL
+                     WHERE reason <> ?3 AND draft IN (SELECT id FROM drafts
                                                      WHERE mailbox_id = ?1 AND message_id = ?2)",
                 )?
-                .execute(params![
-                    mailbox_id,
-                    new,
-                    DropReason::SentElsewhere.name(),
-                    DropReason::TooOld.name()
-                ])?;
+                .execute(params![mailbox_id, new, DropReason::SentElsewhere.name()])?;
             is_dropped |= is_told_more > 0;
         }
         self.touch_draft(mailbox_id, new)?;
         Ok(is_dropped)
+    }
+
+    /// The server kept what `moved` say as another draft. A window among `others`, on the draft they
+    /// were, that says the same and is as `outdated` as they were is on that one with them from now
+    /// on. Left where it was, it would be saved as one more, and could be sent as a second message.
+    fn take_along(
+        &self,
+        moved: &[Written],
+        others: &[Written],
+        outdated: Option<&str>,
+    ) -> Result<()> {
+        for other in others {
+            let Some(with) = moved.iter().find(|one| one.content() == other.content()) else {
+                continue;
+            };
+            let (mailbox_id, old) = (other.mailbox_id, other.message_id);
+            let base = other.base_raw.as_deref();
+            let is_outdated = match base {
+                Some(raw) => base == outdated || !Texts::of(self.tx, mailbox_id, old)?.has(raw),
+                None => false,
+            };
+            let sends = Sending::all_of(self.tx, mailbox_id, old)?;
+            if !is_outdated || sends.iter().any(|send| send.draft == other.id) {
+                continue;
+            }
+            self.tx
+                .prepare_cached(
+                    "UPDATE drafts SET (message_id, message_id_header, date, raw, base_raw, history)
+                       = (SELECT message_id, message_id_header, date, raw, base_raw, history
+                          FROM drafts WHERE id = ?2)
+                     WHERE id = ?1",
+                )?
+                .execute([other.id, with.id])?;
+        }
+        Ok(())
     }
 
     /// Notes that what was done to `old` in these runs of the outbox is for `new` now, for an undo.
@@ -1528,6 +1561,16 @@ impl Writes<'_> {
             .query_map([mailbox_id], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<Uuid>>>()?;
         let synced = synced_history(self.tx, mailbox_id)?;
+        if synced != Some(history) {
+            // The restored server may have forgotten that such a draft was sent, so its answer that
+            // it was deleted stops a `send` that waits, and the person is asked.
+            self.tx
+                .prepare_cached(
+                    "UPDATE outbox_drafts SET knew_gone = NULL
+                     WHERE mailbox_id = ?1 AND knew_gone IS NOT NULL",
+                )?
+                .execute([mailbox_id])?;
+        }
         for message_id in written {
             if !listed.contains(&message_id) {
                 // Not one that the store knew had gone before the restore. The server may say that

@@ -53,6 +53,7 @@ trait Sends {
     fn sent_actions(&self) -> Vec<(Uuid, String, Uuid)>;
     async fn trash(&self, message: Uuid) -> LabelsDone;
     async fn settle(&self);
+    async fn settle_once(&self);
     fn assert_kept_as_draft(&self, text: &str);
     async fn saved(&self, text: &str) -> Uuid;
     fn assert_told(&self, id: Uuid, text: &str, why: &DropReason);
@@ -135,6 +136,12 @@ impl Sends for Mac {
                 break;
             }
         }
+        self.engine.sync_now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    /// One sync, and what that begins.
+    async fn settle_once(&self) {
         self.engine.sync_now();
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -826,6 +833,137 @@ async fn a_send_given_up_is_no_second_message_when_it_is_sent_from_the_notice() 
     }
 }
 
+/// The save and the send behind it are given up, so the text is only here. It is saved at the next
+/// launch, and the answer is that another Mac had sent the draft. The notice says so by then, since
+/// the text is a draft of its own that would go as a second message.
+#[tokio::test(start_paused = true)]
+async fn a_notice_says_that_the_draft_was_sent_once_a_later_save_finds_that_out() {
+    for has_lost_mailbox in [true, false] {
+        let mut mac = Mac::new().await;
+        let draft = mac.saved("first").await;
+        mac.go_offline().await;
+        mac.write_and_send(draft, "typed since").await;
+        send_elsewhere(&mac, mac.message(draft));
+        if has_lost_mailbox {
+            mac.server.hide_mailbox(mac.mailbox);
+            mac.server.set_offline(false);
+            mac.idle_after(|| mac.engine.refresh_mailboxes()).await;
+            mac.server.return_mailbox(mac.mailbox);
+        } else {
+            mac.server.reject_next("too-large");
+            mac.server.set_offline(false);
+        }
+        mac.engine.refresh_mailboxes();
+        mac.settle_once().await;
+        let dropped = mac.dropped();
+        assert_eq!(dropped.iter().filter(|d| d.draft.is_some()).count(), 1);
+        assert!(dropped.iter().all(|d| !says_sent(&d.reason)), "{dropped:?}");
+        mac.killed().await;
+        mac.engine.start();
+        mac.settle().await;
+
+        println!("lost its Mailbox: {has_lost_mailbox}");
+        mac.assert_kept_as_draft("typed since");
+        let dropped = mac.dropped().into_iter().filter(|d| d.draft.is_some());
+        let reasons: Vec<DropReason> = dropped.map(|dropped| dropped.reason).collect();
+        assert_eq!(reasons, [DropReason::SentElsewhere]);
+        assert_eq!(*mac.recorder.dropped.lock().unwrap(), 1, "they hear of it");
+        assert_eq!(mac.went_out(), [""; 0]);
+    }
+}
+
+/// The server had the text, so no save waited with the send. While the Mailbox was away, another Mac
+/// changed or deleted the draft. The text is saved again at the next launch, which would otherwise
+/// forget it.
+#[tokio::test(start_paused = true)]
+async fn a_send_given_up_with_its_mailbox_leaves_its_text_whatever_became_of_the_draft() {
+    for theirs in ["nothing", "changed", "deleted"] {
+        let mut mac = Mac::new().await;
+        let draft = mac.saved("hello").await;
+        let message = mac.message(draft);
+        mac.go_offline().await;
+        mac.send(draft).await.unwrap();
+        mac.server.hide_mailbox(mac.mailbox);
+        mac.server.set_offline(false);
+        mac.idle_after(|| mac.engine.refresh_mailboxes()).await;
+        mac.server.return_mailbox(mac.mailbox);
+        match theirs {
+            "nothing" => {}
+            "changed" => mac.save_elsewhere(message, "theirs"),
+            _ => mac.server.delete(mac.mailbox, message),
+        }
+        mac.idle_after(|| mac.engine.refresh_mailboxes()).await;
+        mac.settle_once().await;
+        for _ in 0..2 {
+            mac.killed().await;
+            mac.engine.start();
+            mac.settle().await;
+        }
+
+        println!("{theirs}");
+        mac.assert_kept_as_draft("hello");
+        mac.assert_told(draft, "hello", &DropReason::MailboxGone);
+        assert_eq!(mac.went_out(), [""; 0]);
+        let others = usize::from(theirs == "changed");
+        assert_eq!(mac.on_server().len(), 1 + others);
+    }
+}
+
+/// Until the Mailbox has synced since it returned, the store holds none of its Messages. That says
+/// nothing of a draft that another Mac deleted meanwhile, so the send is dropped.
+#[tokio::test(start_paused = true)]
+async fn a_send_from_a_mailbox_yet_to_sync_knows_of_no_deletion() {
+    for text in ["first", "typed since"] {
+        let mac = Mac::new().await;
+        let draft = mac.saved("first").await;
+        let message = mac.message(draft);
+        mac.server.hide_mailbox(mac.mailbox);
+        mac.idle_after(|| mac.engine.refresh_mailboxes()).await;
+        mac.server.return_mailbox(mac.mailbox);
+        mac.server.delete(mac.mailbox, message);
+        let (syncing, go_on) = mac.server.gate(to("/messages"));
+        mac.engine.refresh_mailboxes();
+        syncing.await.unwrap();
+        assert_eq!(mac.store().synced_history(mac.mailbox).unwrap(), None);
+        mac.clock.sleep_through(Duration::from_secs(3600));
+        mac.type_letter(draft, text).await;
+        mac.send(draft).await.unwrap();
+        go_on.send(()).unwrap();
+        mac.settle().await;
+
+        println!("{text}");
+        assert_eq!(mac.went_out(), [""; 0]);
+        mac.assert_kept_as_draft(text);
+        mac.assert_told(draft, text, &DropReason::DeletedElsewhere);
+    }
+}
+
+/// The server knew that another Mac had sent the draft, and a restore lost that. What this Mac knew
+/// was of before, so the person is asked before the message goes, perhaps for the second time.
+#[tokio::test(start_paused = true)]
+async fn a_send_of_a_draft_known_to_have_gone_asks_first_after_a_restore() {
+    let mac = Mac::new().await;
+    let none = mac.backup();
+    let draft = mac.saved("first").await;
+    mac.sent_and_deleted_elsewhere(draft).await;
+    mac.go_offline().await;
+    mac.write_and_send(draft, "typed since").await;
+    mac.server.set_offline(false);
+    mac.server.edit(mac.mailbox, |mailbox| {
+        mailbox.sent.clear();
+        mailbox.deleted.clear();
+    });
+    mac.restored_with(none).await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0]);
+    mac.assert_kept_as_draft("typed since");
+    mac.assert_told(draft, "typed since", &DropReason::DeletedElsewhere);
+    mac.send(draft).await.unwrap();
+    mac.settle().await;
+    assert_eq!(mac.went_out(), ["typed since"]);
+}
+
 /// The person deleted the draft for good at this Mac, and goes on in the window that was open on
 /// it. They know that it had gone as they send what it says.
 #[tokio::test(start_paused = true)]
@@ -1088,9 +1226,12 @@ async fn a_send_whose_mailbox_goes_leaves_its_text_here() {
         mac.idle_after(|| mac.engine.start()).await;
         mac.settle().await;
         assert_eq!(mac.went_out(), [""; 0]);
-        if saved {
-            mac.assert_kept_as_draft("hello");
-        }
+        // It couldn't be saved until the Mailbox was back.
+        mac.killed().await;
+        mac.engine.start();
+        mac.settle().await;
+        mac.assert_kept_as_draft("hello");
+        assert_eq!(mac.went_out(), [""; 0]);
     }
 }
 
@@ -1285,6 +1426,38 @@ async fn a_draft_sent_from_two_windows_goes_once() {
             mac.assert_kept_as_draft("mine");
             mac.assert_told(second, "mine", &DropReason::SentElsewhere);
         }
+    }
+}
+
+/// Both show the same text of a draft that another Mac deleted or changed. The server keeps what the
+/// first sends as a draft of its own, and the second window is on that from then on.
+#[tokio::test(start_paused = true)]
+async fn two_windows_with_one_text_stay_on_one_draft_when_the_server_keeps_it_as_another() {
+    for (is_deleted, wait) in [(true, 0), (true, 3600), (false, 0), (false, 3600)] {
+        let mac = Mac::new().await;
+        let (first, second, copy) = mac.two_windows_on(letter("mine")).await;
+        if is_deleted {
+            mac.server.delete(mac.mailbox, copy);
+        } else {
+            mac.save_elsewhere(copy, "theirs too");
+        }
+        mac.go_online().await;
+        mac.settle().await;
+        mac.clock.sleep_through(Duration::from_secs(3600));
+        mac.send(first).await.unwrap();
+        mac.settle().await;
+        assert_eq!(mac.went_out(), ["mine"]);
+        mac.clock.sleep_through(Duration::from_secs(wait));
+        mac.send(second).await.unwrap();
+        mac.settle().await;
+
+        println!("deleted {is_deleted}, waited {wait}");
+        assert_eq!(mac.went_out(), ["mine"], "not again");
+        mac.assert_kept_as_draft("mine");
+        let dropped = mac.dropped();
+        assert_eq!(dropped.len(), 1);
+        assert!(says_sent(&dropped[0].reason), "{dropped:?}");
+        assert_eq!(dropped[0].draft.as_ref().unwrap().id, second);
     }
 }
 
@@ -1797,7 +1970,7 @@ impl Drop for Seed {
 }
 
 /// Offline, somebody sends a draft. Until the Mac is back other Devices do things to that draft,
-/// the server is restored, and the Mac may sleep for months. Then the network and the app fail as
+/// the server is restored, the Mailbox goes for a while, and the Mac may sleep for months. Then the network and the app fail as
 /// it catches up. The message goes once, or is a draft that they are told of, for the right reason.
 /// `POSTHOUSE_SEND_SEEDS` says which runs.
 #[tokio::test(start_paused = true)]
@@ -1911,9 +2084,9 @@ async fn wait_at_random(mut random: fastrand::Rng) {
 
     // And what goes wrong as the Mac comes back.
     mac.server.set_offline(false);
-    let (mut is_calm, mut is_heard) = (true, true);
+    let (mut is_calm, mut is_heard, mut has_lost_mailbox) = (true, true, false);
     for _ in 0..random.usize(..4) {
-        let what = random.u8(..7);
+        let what = random.u8(..8);
         println!("trouble {what}");
         is_heard &= !matches!(what, 0 | 1 | 3);
         match what {
@@ -1932,6 +2105,14 @@ async fn wait_at_random(mut random: fastrand::Rng) {
                 mac.server.restore_after(random.usize(..8), to);
                 (is_restored, is_calm) = (true, false);
             }
+            7 => {
+                mac.server.hide_mailbox(mac.mailbox);
+                mac.engine.refresh_mailboxes();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                mac.server.return_mailbox(mac.mailbox);
+                mac.engine.refresh_mailboxes();
+                has_lost_mailbox = true;
+            }
             _ => mac.server.set_offline(false),
         }
         mac.engine.sync_now();
@@ -1946,10 +2127,15 @@ async fn wait_at_random(mut random: fastrand::Rng) {
             mac.killed().await;
             mac.engine.start();
             mac.settle().await;
+        } else if has_lost_mailbox {
+            // The next launch saves what was given up with the Mailbox.
+            continue;
         }
         assert_eq!(mac.unsent(), 0);
         assert_eq!(mac.waits(), [] as [Uuid; 0]);
         let (went, uncertain, told) = (mac.went_out(), mac.uncertain(), mac.dropped());
+        let is_send = |dropped: &DroppedAction| matches!(dropped.change, Change::Send { .. });
+        let told: Vec<DroppedAction> = told.into_iter().filter(is_send).collect();
         println!("{went:?} {uncertain:?} {told:?} {:?}", mac.on_server());
         assert!(went.len() <= 1 && went.iter().chain(&uncertain).all(|said| said == text));
         // A second restore can forget that one was made.
@@ -1983,25 +2169,27 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         let is_untouched = !is_changed && !is_deleted && !is_binned && !is_sent_elsewhere;
         if is_old {
             let is_told_sent = is_sent_elsewhere && told.iter().any(|d| says_sent(&d.reason));
-            assert!(is_told_of(&DropReason::TooOld) || is_told_sent || !is_calm);
+            let is_told_of_mailbox = is_told_of(&DropReason::MailboxGone);
+            let is_told_why = is_told_of(&DropReason::TooOld) || is_told_sent || is_told_of_mailbox;
+            assert!(is_told_why || !is_calm);
             assert!(went.is_empty() || !is_calm);
-        } else if is_untouched {
+        } else if is_untouched && !has_lost_mailbox {
             assert_eq!(told, [], "a restore alone stops nothing");
         }
         if is_calm && is_heard {
             assert_eq!(uncertain, [""; 0], "every try was answered");
         }
-        if !is_restored && !is_old && is_untouched {
+        if !is_restored && !is_old && is_untouched && !has_lost_mailbox {
             assert_eq!((went.len(), uncertain.len()), (1, 0));
         }
         if is_sent_elsewhere && !is_restored {
             assert_eq!((went.len(), uncertain.len()), (0, 0), "it was sent already");
-            assert!(is_old || says_sent(&told[0].reason));
-        } else if knew_gone && is_left_alone && !is_restored && !is_old {
+            assert!(is_old || has_lost_mailbox || says_sent(&told[0].reason));
+        } else if knew_gone && is_left_alone && !is_restored && !is_old && !has_lost_mailbox {
             assert_eq!(told, [], "whoever sent it knew that it had gone");
             assert_eq!((went.len(), uncertain.len()), (1, 0));
         }
-        let is_plain = !is_sent_elsewhere && !knew_gone;
+        let is_plain = !is_sent_elsewhere && !knew_gone && !has_lost_mailbox;
         if is_plain && has_save && is_calm && !is_old && !is_there {
             if is_known_deleted {
                 assert!(is_told_of(&DropReason::DeletedElsewhere));
@@ -2010,5 +2198,14 @@ async fn wait_at_random(mut random: fastrand::Rng) {
                 assert_eq!(told, [], "the restore lost it, whoever had deleted it");
             }
         }
+    }
+    // Whoever isn't told that it was sent may send it again.
+    if is_sent_elsewhere && !is_restored {
+        let told = mac.dropped().into_iter().filter(|d| !says_sent(&d.reason));
+        for open in told.filter_map(|dropped| dropped.draft) {
+            mac.send(open.id).await.unwrap();
+        }
+        mac.settle().await;
+        assert_eq!(mac.went_out(), [""; 0], "it was sent already");
     }
 }
