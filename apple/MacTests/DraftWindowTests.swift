@@ -37,13 +37,7 @@ enum Loss: CaseIterable { case mail, label }
 @Test(.enabled(if: windowsMayShow), arguments: Loss.allCases)
 func aHeldSpaceNeverAgreesToALoss(_ loss: Loss) async throws {
     let office = try Office(isReal: true)
-    let wasOn = NSApp.isFullKeyboardAccessEnabled
-    UserDefaults.standard.set(2, forKey: "AppleKeyboardUIMode")
-    defer {
-        UserDefaults.standard.set(wasOn ? 2 : 0, forKey: "AppleKeyboardUIMode")
-        #expect(NSApp.isFullKeyboardAccessEnabled == wasOn)
-    }
-    try #require(NSApp.isFullKeyboardAccessEnabled)
+    try #require(NSApp.isFullKeyboardAccessEnabled, "bin/test-mac-vm turns it on")
     NSApp.setActivationPolicy(.regular)
     NSApp.finishLaunching()
     NSApp.activate(ignoringOtherApps: true)
@@ -54,6 +48,11 @@ func aHeldSpaceNeverAgreesToALoss(_ loss: Loss) async throws {
     office.engine.threadMessages[message.threadId] = [message]
     let main = try #require(office.windows.main)
     let window = try #require(main.window)
+    defer {
+        window.closeWithItsSheets()
+        // One still to come would be a key press in whichever test is next.
+        NSApp.discardEvents(matching: [.keyDown, .keyUp], before: nil)
+    }
     let label = loss == .mail ? trash : own
     let view = MailView(mailboxId: office.engine.mailbox.id, labelId: label.id)
     office.engine.viewRows[view] = [
@@ -126,7 +125,6 @@ func aHeldSpaceNeverAgreesToALoss(_ loss: Loss) async throws {
     try post(.keyDown, " ", code: 49)
     try post(.keyUp, " ", code: 49)
     try await pump { !isKept() }
-    window.closeWithItsSheets()
 }
 
 /// A real app in front, with a Thread selected in Inbox, and a draft being written over it.

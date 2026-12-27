@@ -105,6 +105,44 @@ private func aRow() -> Row {
     #expect(window.firstResponder === outline)
 }
 
+/// With full keyboard access, in a window on screen.
+@MainActor
+@Test(.enabled(if: windowsMayShow))
+func tabReachesEveryPaneAndItsButtons() async throws {
+    try #require(NSApp.isFullKeyboardAccessEnabled, "bin/test-mac-vm turns it on")
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.window.orderFront(nil)
+    window.select(0)
+    window.controller.listController.openSelected()
+    let view = try window.messageView(2)
+    try await until { !view.moveButton.isHidden && view.moveButton.isEnabled }
+    let sidebar = window.controller.sidebarController
+    window.window.makeFirstResponder(sidebar.outlineView)
+
+    var reached: [NSResponder?] = []
+    repeat {
+        window.window.selectNextKeyView(nil)
+        reached.append(window.window.firstResponder)
+    } while reached.last! !== sidebar.outlineView && reached.count < 30
+
+    // In this order, and back to where it began.
+    let expected: [NSResponder] = [
+        sidebar.newLabelButton, window.table, window.pane.documentView, view.header,
+        view.moveButton, sidebar.outlineView,
+    ]
+    let places = expected.map { one in reached.firstIndex { $0 === one } ?? -1 }
+    #expect(places == places.sorted() && !places.contains(-1), "\(places)")
+}
+
+/// That `bin/test-mac-vm` did as it says, or its two runs would be the same.
+@MainActor
+@Test(.enabled(if: ProcessInfo.processInfo.environment["POSTHOUSE_FULL_KEYBOARD"] != nil))
+func fullKeyboardAccessIsAsTheRunAskedFor() {
+    let wanted = ProcessInfo.processInfo.environment["POSTHOUSE_FULL_KEYBOARD"] == "on"
+    #expect(NSApplication.shared.isFullKeyboardAccessEnabled == wanted)
+}
+
 // MARK: - Marking mail
 
 /// What a window that expects no change to fail does with the alert that says one did. A test that

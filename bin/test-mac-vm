@@ -4,7 +4,8 @@
 # the snapshots were recorded on. The tests are built here, the built
 # products and the snapshots are copied in, and the guest is deleted after.
 #
-#   bin/test-mac-vm            run the tests in a guest
+#   bin/test-mac-vm            run the tests in a guest, with full keyboard access on, then
+#                              the keyboard's again with it off
 #   bin/test-mac-vm --record   record the snapshots afresh in a guest, and
 #                              copy them back into apple/MacTests
 #
@@ -117,11 +118,35 @@ if [ -n "$record" ]; then
 else
   say "running the tests"
 fi
+# Runs the tests, given which, with full keyboard access on or off: whether Tab goes to every button
+# or only to text and lists. The guest is thrown away, so nothing is left with it.
+run_tests() {
+  local access="$1" mode=0
+  shift
+  [ "$access" = on ] && mode=2
+  tart exec "$vm" defaults write -g AppleKeyboardUIMode -int "$mode"
+  tart exec "$vm" env TEST_RUNNER_POSTHOUSE_SNAPSHOTS="$guest_home/snapshots" \
+    TEST_RUNNER_POSTHOUSE_FULL_KEYBOARD="$access" xcodebuild test-without-building \
+    -xctestrun "$guest_home/products/$xctestrun" -destination 'platform=macOS' \
+    -resultBundlePath "$share/Tests-$access.xcresult" "$@"
+}
 status=0
-tart exec "$vm" env TEST_RUNNER_POSTHOUSE_SNAPSHOTS="$guest_home/snapshots" \
-  xcodebuild test-without-building \
-  -xctestrun "$guest_home/products/$xctestrun" -destination 'platform=macOS' \
-  -resultBundlePath "$share/Tests.xcresult" ${only[@]+"${only[@]}"} || status=$?
+run_tests on ${only[@]+"${only[@]}"} || status=$?
+if [ -z "$record" ]; then
+  # What says where the keyboard is, or where Tab goes.
+  focus=(
+    fullKeyboardAccessIsAsTheRunAskedFor
+    tabMovesBetweenTheSidebarAndTheThreadList
+    tabMovesOnFromTheReader
+    tabReachesAnEarlierMessageAndReturnOpensIt
+    theKeyboardComesBackToADraftAfterAQuestion
+    theKeyboardComesBackAfterAQuitIsCalledOff
+    signInComesUpWithoutTheKeyboardOfADraft
+  )
+  for test in "${focus[@]}"; do only+=("-only-testing:PosthouseMacTests/$test()"); done
+  say "running the keyboard's tests with full keyboard access off"
+  run_tests off "${only[@]}" || status=$?
+fi
 tart exec "$vm" sh -c "cp -R '$guest_home/snapshots/.' '$share/snapshots/'" || true
 
 if [ -n "$record" ]; then
