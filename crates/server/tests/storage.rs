@@ -659,6 +659,10 @@ impl Blobs for SlowPuts {
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
         self.blobs.delete(name)
     }
+
+    fn delete_once<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
+        self.blobs.delete_once(name)
+    }
 }
 
 /// Stores a message whose Workspace is deleted, and its objects removed, just before it is written.

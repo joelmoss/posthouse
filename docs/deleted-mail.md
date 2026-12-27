@@ -164,7 +164,10 @@ other object that has an `uploads` row over a day old.
      to the Inbox if it has none. It is threaded as arriving mail is, so it
      joins any reply that came while it was gone. Junk stays in a Thread of its
      own.
-  3. Run `missing-raw` on the live server, and bring back what it names.
+     It waits for the clean-up job if that is removing the same raw message, and refuses for 5
+     minutes after a removal that stopped part-way: run it again then.
+  3. Run `missing-raw` on the live server, and bring back what it names. Run it again 5 minutes
+     later, in case a delete the server had already sent landed after the first time.
 
   The Mailbox and its Workspace must still exist.
 
@@ -201,7 +204,6 @@ its object.
   was queued by then is for a Workspace that was already gone.
 - **Deletions people made after that point are undone too.** Their mail, and any
   Workspace they deleted, come back, and they must delete them again.
-
 - **The clean-up job removes nothing for 15 days** after the restored server first
   starts. The rows it would go by are older than the bucket: they can say that nothing
   needs an object which mail that came after that point does need. For those 15 days a

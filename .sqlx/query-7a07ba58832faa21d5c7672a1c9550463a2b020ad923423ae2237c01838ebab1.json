@@ -1,23 +1,24 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT pg_try_advisory_lock($1) AS \"locked!\"",
+  "query": "SELECT pg_advisory_unlock(raw_lock($1, $2))",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "locked!",
+        "name": "pg_advisory_unlock",
         "type_info": "Bool",
         "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8"
+        "Uuid",
+        "Bytea"
       ]
     },
     "nullable": [
       null
     ]
   },
-  "hash": "a7ebf2b984ba41056d794295439d40b108d6332d77af6cbfc052f9def7d5a9e5"
+  "hash": "7a07ba58832faa21d5c7672a1c9550463a2b020ad923423ae2237c01838ebab1"
 }

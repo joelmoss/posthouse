@@ -28,10 +28,13 @@
 //!
 //! **The lock can be lost** before the delete ends, when the job's connection fails or the server
 //! stops, and a delete with no answer may still land. The row in `raw_removals`, committed first,
-//! stands in for the lock then: until [`UNSURE_SECS`] have passed a hold is refused, and what asked
-//! for it tries again later.
+//! stands in for the lock then: for 5 minutes a hold is refused, and what asked for it tries again
+//! later. That is why the delete is sent only once: a try that failed could land after the next one
+//! had succeeded, and the record of it had gone.
+//!
+//! `infra/recovery/paste-message.sql` names a raw message by hand, and keeps to all of this. So the
+//! lock and those 5 minutes are the database's functions `raw_lock` and `may_still_land`.
 
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -50,23 +53,10 @@ const BATCH: i64 = 100;
 const RUN_FOR: Duration = Duration::from_secs(3 * 60);
 /// How long one delete may take.
 const DELETE_LIMIT: Duration = Duration::from_secs(30);
-/// How long after it began a delete that had no answer might still land: far longer than
-/// [`DELETE_LIMIT`].
-const UNSURE_SECS: f64 = 5.0 * 60.0;
 /// How long a raw message is needed after it was last held.
 const HELD_HOURS: i32 = 24;
 /// How long after a restore nothing is removed, as long as the bucket hides what is deleted.
 const RESTORED_DAYS: i32 = 15;
-
-/// The advisory lock of a Workspace's raw message. Two that share one only wait for each other.
-fn lock_of(workspace_id: Uuid, hash: &[u8]) -> i64 {
-    let digest = Sha256::new()
-        .chain_update(b"posthouse raw message")
-        .chain_update(workspace_id)
-        .chain_update(hash)
-        .finalize();
-    i64::from_be_bytes(*digest.first_chunk().expect("32 bytes"))
-}
 
 /// Keeps a raw message for 24 hours from now, stored already or about to be, so that a Message or a
 /// Delivery of the Mailbox may name it. Returns false if the Mailbox is gone. Waits while the
@@ -79,8 +69,9 @@ pub(crate) async fn hold(
 ) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
     sqlx::query!(
-        "SELECT pg_advisory_xact_lock_shared($1)",
-        lock_of(workspace_id, hash)
+        "SELECT pg_advisory_xact_lock_shared(raw_lock($1, $2))",
+        workspace_id,
+        &hash[..]
     )
     .execute(&mut *tx)
     .await?;
@@ -99,17 +90,16 @@ pub(crate) async fn hold(
         r#"SELECT EXISTS (
                SELECT 1 FROM raw_removals
                WHERE workspace_id = $1 AND raw_hash = $2
-                 AND began_at > now() - make_interval(secs => $3)
+                 AND may_still_land(began_at)
            ) AS "unsure!""#,
         workspace_id,
-        &hash[..],
-        UNSURE_SECS
+        &hash[..]
     )
     .fetch_one(&mut *tx)
     .await?;
     if unsure {
         return Err(sqlx::Error::Io(std::io::Error::other(
-            "a raw message's removal stopped part-way: it can be stored again in a few minutes",
+            "a raw message's removal stopped part-way: it can be stored again in 5 minutes",
         )));
     }
     uploads::note(&mut *tx, mailbox_id, hash).await?;
@@ -130,7 +120,7 @@ pub fn kinds(kinds: Kinds, db: &PgPool, storage: &Storage) -> Kinds {
 /// Queues the job if there is anything for it to look at.
 pub(crate) async fn queue(db: &PgPool) -> sqlx::Result<()> {
     let mut conn = db.acquire().await?;
-    if !due(&mut conn, 1).await?.is_empty() {
+    if !due(&mut conn, &[], 1).await?.is_empty() {
         jobs::queue(&mut conn, next()).await?;
     }
     Ok(())
@@ -147,8 +137,9 @@ struct Due {
 }
 
 /// Raw messages last held over 24 hours ago, or whose removal stopped part-way, the oldest first.
-/// Without its Workspace's key an object can't be found, so none of those.
-async fn due(conn: &mut PgConnection, limit: i64) -> sqlx::Result<Vec<Due>> {
+/// Without its Workspace's key an object can't be found, so none of those, nor of the Workspaces
+/// `except`.
+async fn due(conn: &mut PgConnection, except: &[Uuid], limit: i64) -> sqlx::Result<Vec<Due>> {
     sqlx::query_as!(
         Due,
         r#"(SELECT b.workspace_id AS "workspace_id!", u.raw_hash AS "raw_hash!"
@@ -156,56 +147,76 @@ async fn due(conn: &mut PgConnection, limit: i64) -> sqlx::Result<Vec<Due>> {
             JOIN mailboxes b ON b.id = u.mailbox_id
             JOIN workspace_keys k ON k.workspace_id = b.workspace_id
             WHERE u.held_at < now() - make_interval(hours => $1)
+              AND b.workspace_id <> ALL ($2)
             ORDER BY u.held_at LIMIT $3)
            UNION
            (SELECT r.workspace_id, r.raw_hash
             FROM raw_removals r
             JOIN workspace_keys k ON k.workspace_id = r.workspace_id
-            WHERE r.began_at < now() - make_interval(secs => $2)
+            WHERE NOT may_still_land(r.began_at) AND r.workspace_id <> ALL ($2)
             ORDER BY r.began_at LIMIT $3)"#,
         HELD_HOURS,
-        UNSURE_SECS,
+        except,
         limit
     )
     .fetch_all(conn)
     .await
 }
 
-/// Removes a batch, and queues the next while there is progress to be made. It logs how many it
-/// removed, and neither its logs nor its errors say anything of which.
+/// Removes a batch, and queues the next while there is progress to be made. One that fails holds up
+/// no other: the job fails only once nothing else is left to do. It logs how many it removed, and
+/// neither its logs nor its errors say anything of which.
 async fn run(conn: &mut PgConnection, db: &PgPool, storage: &Storage) -> Result<(), jobs::Error> {
     if restored_lately(conn, db).await? {
         tracing::info!("the database was restored lately: no stored messages are removed yet");
         return Ok(());
     }
     let started = Instant::now();
-    let due = due(conn, BATCH).await?;
     // Out of the pool, so that if this stops anywhere the connection closes, and the lock goes.
     let mut own = db.acquire().await?.detach();
     let (mut removed, mut looked_at) = (0, 0);
-    let mut outcome = Ok(());
-    for raw in &due {
-        if started.elapsed() > RUN_FOR {
-            break;
+    let mut failed: Option<jobs::Error> = None;
+    // The Workspaces whose keys can't be read. What is due of theirs stays due, so they are left
+    // out of the next look, or it would never get past them.
+    let mut unreadable = Vec::new();
+    'looking: loop {
+        let known = unreadable.len();
+        for raw in due(conn, &unreadable, BATCH).await? {
+            if started.elapsed() > RUN_FOR {
+                break 'looking;
+            }
+            if unreadable.contains(&raw.workspace_id) {
+                continue;
+            }
+            match look_at(&mut own, storage, &raw).await {
+                Ok(Looked::Removed) => {
+                    removed += 1;
+                    looked_at += 1;
+                }
+                Ok(Looked::Kept) => looked_at += 1,
+                Ok(Looked::PassedOver) => {}
+                Ok(Looked::Unreadable) => {
+                    unreadable.push(raw.workspace_id);
+                    failed.get_or_insert_with(|| "a Workspace's key can't be read".into());
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
+            }
         }
-        match look_at(&mut own, storage, raw).await {
-            Ok(Looked::Removed) => {
-                removed += 1;
-                looked_at += 1;
-            }
-            Ok(Looked::Kept) => looked_at += 1,
-            Ok(Looked::PassedOver) => {}
-            Err(error) => {
-                outcome = Err(error);
-                break;
-            }
+        if unreadable.len() == known {
+            break;
         }
     }
     drop(own);
     if removed > 0 {
         tracing::info!(removed, "removed stored messages that nothing needs");
     }
-    outcome?;
+    match failed {
+        Some(error) if looked_at == 0 => return Err(error),
+        Some(error) => tracing::warn!(%error, "some stored messages couldn't be removed"),
+        None => {}
+    }
     if looked_at > 0 {
         jobs::queue(conn, next()).await?;
     }
@@ -234,6 +245,8 @@ enum Looked {
     Kept,
     /// Someone else has it, or has dealt with it.
     PassedOver,
+    /// Its Workspace's key can't be read, so its object can't be found.
+    Unreadable,
 }
 
 /// Removes the raw message if nothing needs it, with its lock held throughout.
@@ -242,17 +255,24 @@ async fn look_at(
     storage: &Storage,
     raw: &Due,
 ) -> Result<Looked, jobs::Error> {
-    let lock = lock_of(raw.workspace_id, &raw.raw_hash);
-    let locked = sqlx::query_scalar!(r#"SELECT pg_try_advisory_lock($1) AS "locked!""#, lock)
-        .fetch_one(&mut *conn)
-        .await?;
+    let locked = sqlx::query_scalar!(
+        r#"SELECT pg_try_advisory_lock(raw_lock($1, $2)) AS "locked!""#,
+        raw.workspace_id,
+        raw.raw_hash
+    )
+    .fetch_one(&mut *conn)
+    .await?;
     if !locked {
         return Ok(Looked::PassedOver);
     }
     let looked = remove_unneeded(conn, storage, raw).await;
-    sqlx::query!("SELECT pg_advisory_unlock($1)", lock)
-        .fetch_one(conn)
-        .await?;
+    sqlx::query!(
+        "SELECT pg_advisory_unlock(raw_lock($1, $2))",
+        raw.workspace_id,
+        raw.raw_hash
+    )
+    .fetch_one(conn)
+    .await?;
     looked
 }
 
@@ -265,10 +285,9 @@ async fn remove_unneeded(
     }: &Due,
 ) -> Result<Looked, jobs::Error> {
     let hash = Hash::try_from(&raw_hash[..])?;
-    let key = storage
-        .key(conn, *workspace_id)
-        .await
-        .map_err(|_| "a Workspace's key can't be read")?;
+    let Ok(key) = storage.key(conn, *workspace_id).await else {
+        return Ok(Looked::Unreadable);
+    };
     let Some(key) = key else {
         // Its Workspace is being deleted, and `raw-delete` removes its objects.
         return Ok(Looked::PassedOver);
@@ -283,13 +302,20 @@ async fn remove_unneeded(
                           WHERE workspace_id = $1 AND raw_hash = $2) AS "needed!",
                   EXISTS (SELECT 1 FROM uploads u JOIN mailboxes b ON b.id = u.mailbox_id
                           WHERE b.workspace_id = $1 AND u.raw_hash = $2
-                            AND u.held_at >= now() - make_interval(hours => $3)) AS "held!""#,
+                            AND u.held_at >= now() - make_interval(hours => $3)) AS "held!",
+                  EXISTS (SELECT 1 FROM raw_removals
+                          WHERE workspace_id = $1 AND raw_hash = $2 AND may_still_land(began_at))
+                      AS "unsure!""#,
         workspace_id,
         raw_hash,
         HELD_HOURS
     )
     .fetch_one(&mut *tx)
     .await?;
+    if found.unsure {
+        // Another worker's delete failed since this one read what is due. Its record must stay.
+        return Ok(Looked::PassedOver);
+    }
     if found.needed && !found.named && !found.held {
         // Only a Delivery needs it, and nothing notes when that is done with it, so it is looked
         // at again tomorrow.
@@ -342,7 +368,7 @@ async fn remove_unneeded(
     tx.commit().await?;
 
     let name = key.object_name(&hash);
-    tokio::time::timeout_at(began + DELETE_LIMIT, storage.blobs.delete(&name))
+    tokio::time::timeout_at(began + DELETE_LIMIT, storage.blobs.delete_once(&name))
         .await
         .map_err(|_| "deleting a stored message took too long")?
         // The storage's own words may quote the name, which holds the Workspace's ID.

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM raw_removals\n               WHERE workspace_id = $1 AND raw_hash = $2\n                 AND may_still_land(began_at)\n           ) AS \"unsure!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "unsure!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5771363474810900c39d353e5bdf0f17b1386232cd38ca6f85a970dc35e48c53"
+}

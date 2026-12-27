@@ -10,6 +10,11 @@
 --
 -- It is threaded as `thread` in crates/server/src/ingest.rs threads mail that
 -- arrives, since replies may have come, and Threads merged, while it was gone.
+--
+-- It holds the raw message as the server does before naming one
+-- (crates/server/src/storage/clean_up.rs), so the clean-up can't remove that at the
+-- same moment. It waits for a removal under way, and refuses for 5 minutes after one
+-- that stopped part-way.
 BEGIN;
 SET LOCAL posthouse.actor = 'operator: bring back a deleted message';
 DO $$
@@ -20,7 +25,17 @@ DECLARE
     new_version bigint;
     own         bytea;
     linked      uuid[] := '{}';
+    workspace   uuid := (SELECT workspace_id FROM mailboxes WHERE id = message.mailbox_id);
 BEGIN
+    -- Before the Mailbox, as the server takes them.
+    PERFORM pg_advisory_xact_lock_shared(raw_lock(workspace, message.raw_hash));
+    IF EXISTS (
+        SELECT 1 FROM raw_removals r
+        WHERE r.workspace_id = workspace AND r.raw_hash = message.raw_hash
+          AND may_still_land(r.began_at)
+    ) THEN
+        RAISE EXCEPTION 'the raw message is being removed: run this again in 5 minutes';
+    END IF;
     UPDATE mailboxes SET version = version + 1 WHERE id = message.mailbox_id
     RETURNING version INTO new_version;
     IF NOT FOUND THEN
@@ -67,6 +82,9 @@ BEGIN
         DELETE FROM threads
         WHERE mailbox_id = message.mailbox_id AND id = ANY(linked[2:]);
     END IF;
+
+    INSERT INTO uploads (mailbox_id, raw_hash) VALUES (message.mailbox_id, message.raw_hash)
+    ON CONFLICT ON CONSTRAINT uploads_pkey DO UPDATE SET held_at = now();
 
     message.id := uuidv7();
     message.version := new_version;

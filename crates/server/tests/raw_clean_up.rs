@@ -23,7 +23,7 @@ use posthouse_server::state::{AppState, Settings};
 use posthouse_server::storage::blobs::{Memory, S3, S3Settings};
 use posthouse_server::storage::{self, BlobError, Blobs, Storage, clean_up};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -125,10 +125,14 @@ impl Blobs for Held {
     }
 
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
+        self.blobs.delete(name)
+    }
+
+    fn delete_once<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
         Box::pin(async move {
             self.pass(Moment::BeforeDelete).await;
             self.deletes.fetch_add(1, Ordering::Relaxed);
-            let deleted = self.blobs.delete(name).await;
+            let deleted = self.blobs.delete_once(name).await;
             self.pass(Moment::AfterDelete).await;
             deleted
         })
@@ -703,6 +707,9 @@ async fn on_s3_mail_arriving_as_the_same_message_is_removed_never_loses_its_copy
     arrives_as_it_is_removed(&joel, 100).await;
 
     let prefix = format!("workspaces/{}/raw/", joel.workspace);
+    // One that isn't there is deleted.
+    let gone = format!("{prefix}gone");
+    joel.blobs.delete_once(&gone).await.unwrap();
     assert_eq!(joel.blobs.list(&prefix, 1000).await.unwrap().len(), 100);
     delete_every_message(&joel).await;
     joel.clean_up().await;
@@ -950,4 +957,216 @@ async fn many_are_looked_at_a_batch_at_a_time(db: PgPool) {
     // Three with something to do, and one that finds nothing.
     assert_eq!(joel.clean_up().await, 4);
     assert!(joel.memory.objects().is_empty());
+}
+
+/// An S3 that answers its first request `503`, and then deletes whatever it is asked to. Returns
+/// where it is, and how many requests it has had.
+async fn failing_once() -> (S3, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let app = Router::new().fallback(move || {
+        let first = count.fetch_add(1, Ordering::Relaxed) == 0;
+        async move {
+            if first {
+                return (StatusCode::SERVICE_UNAVAILABLE, "");
+            }
+            let done = "<DeleteResult><Deleted><Key>it</Key></Deleted></DeleteResult>";
+            (StatusCode::OK, done)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let s3 = S3::new(&S3Settings {
+        endpoint,
+        ..S3Settings::local()
+    });
+    (s3.unwrap(), requests)
+}
+
+impl Joel {
+    /// As if this many raw messages had been stored a day ago, whose objects nothing looks for.
+    async fn noted_a_day_ago(&self, count: usize) {
+        let storage = self.storage();
+        storage
+            .key_for_delivery(&self.db, &Actor::Operator("test".into()), self.workspace)
+            .await
+            .unwrap();
+        for i in 0..count {
+            let hash = storage::hash(&raw(&i.to_string()));
+            self.held(self.mailbox, &hash, DAY_OLD).await;
+        }
+    }
+}
+
+/// The one that failed may still be waiting behind the gateway, and land after a later one has
+/// succeeded, and the same message has been stored again.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_delete_with_no_clear_answer_is_not_sent_again_at_once(db: PgPool) {
+    let (s3, requests) = failing_once().await;
+    let joel = Joel::storing_in(&db, Arc::new(s3), Arc::default()).await;
+    joel.noted_a_day_ago(1).await;
+
+    joel.queue_clean_up().await;
+    let ran = jobs::run_next(&db, &joel.kinds()).await.unwrap();
+
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert_eq!(joel.count("SELECT count(*) FROM raw_removals").await, 1);
+    assert!(matches!(ran, Some(Ran::Failed { .. })), "{ran:?}");
+    assert_eq!(joel.arrive(&raw("0")).await, Outcome::TryLater);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_delete_that_fails_holds_up_no_other(db: PgPool) {
+    let (s3, requests) = failing_once().await;
+    let joel = Joel::storing_in(&db, Arc::new(s3), Arc::default()).await;
+    joel.noted_a_day_ago(3).await;
+
+    joel.clean_up().await;
+
+    assert_eq!(requests.load(Ordering::Relaxed), 3);
+    assert_eq!(joel.count("SELECT count(*) FROM raw_removals").await, 1);
+    assert_eq!(joel.count("SELECT count(*) FROM uploads").await, 0);
+}
+
+/// The second worker read what is due before the first one's delete failed, which may yet land.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_removal_that_has_just_failed_is_passed_over_by_who_heard_of_it_before(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    for text in ["1", "2"] {
+        joel.left_behind(joel.mailbox, &raw(text), DAY_OLD).await;
+    }
+    let stop = joel.blobs.stop_at(Moment::BeforeDelete);
+    let second = joel.start_clean_up().await;
+    stop.reached().await;
+    joel.memory.refuse_deletes(true);
+    joel.queue_clean_up().await;
+    let first = jobs::run_next(&db, &joel.kinds()).await.unwrap();
+    assert!(matches!(first, Some(Ran::Failed { .. })), "{first:?}");
+    assert_eq!(joel.blobs.deletes.load(Ordering::Relaxed), 1);
+    joel.memory.refuse_deletes(false);
+
+    stop.go_on();
+    second.await.unwrap();
+
+    assert_eq!(joel.blobs.deletes.load(Ordering::Relaxed), 2);
+    assert_eq!(joel.count("SELECT count(*) FROM raw_removals").await, 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn workspaces_whose_keys_cant_be_read_hold_up_no_other(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    // Each has two that are older than Joel's, under a master key this server hasn't got.
+    sqlx::raw_sql(
+        "WITH w AS (
+             INSERT INTO workspaces (name) SELECT 'w' || i FROM generate_series(1, 120) i
+             RETURNING id
+         ), b AS (
+             INSERT INTO mailboxes (workspace_id) SELECT id FROM w RETURNING id
+         ), k AS (
+             INSERT INTO workspace_keys (workspace_id, key, nonce, master_key_version)
+             SELECT id, 'x', '123456789012', 99 FROM w
+         )
+         INSERT INTO uploads
+         SELECT b.id, sha256(i::text::bytea), now() - interval '3 days'
+         FROM b, generate_series(1, 2) i",
+    )
+    .execute(&mut setup(&db).await)
+    .await
+    .unwrap();
+    joel.left_behind(joel.mailbox, &raw("1"), DAY_OLD).await;
+
+    joel.queue_clean_up().await;
+    let failed = loop {
+        match jobs::run_next(&db, &joel.kinds()).await.unwrap() {
+            Some(Ran::Finished(_)) => {}
+            other => break other,
+        }
+    };
+
+    assert!(!joel.is_stored(&raw("1")).await);
+    assert!(matches!(failed, Some(Ran::Failed { .. })), "{failed:?}");
+    let error: String = sqlx::query_scalar("SELECT last_error FROM jobs")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(error, "a Workspace's key can't be read");
+    assert_eq!(joel.count("SELECT count(*) FROM uploads").await, 240);
+}
+
+/// A Message of Joel's, copied by the runbook's SQL and then deleted for good a day ago.
+async fn copied_and_deleted(joel: &Joel, raw: &[u8]) -> String {
+    assert_eq!(joel.arrive(raw).await, Outcome::Delivered);
+    let mut conn = joel.db.acquire().await.unwrap().detach();
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM messages")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    for (name, value) in [
+        ("posthouse.mailbox", joel.mailbox),
+        ("posthouse.message", id),
+    ] {
+        sqlx::query("SELECT set_config($1, $2, false)")
+            .bind(name)
+            .bind(value.to_string())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let copy = include_str!("../../../infra/recovery/copy-message.sql");
+    let copied = sqlx::query_scalar(copy).fetch_one(&mut conn).await.unwrap();
+    delete_every_message(joel).await;
+    copied
+}
+
+async fn paste(db: PgPool, copied: String) -> sqlx::Result<()> {
+    let mut conn = db.acquire().await?.detach();
+    let paste = include_str!("../../../infra/recovery/paste-message.sql");
+    sqlx::raw_sql(AssertSqlSafe(format!("{copied}\n{paste}")))
+        .execute(&mut conn)
+        .await?;
+    Ok(())
+}
+
+/// It has the lock the server takes, or it wouldn't wait.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_pasted_as_its_raw_message_is_removed_is_named_missing(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let raw = raw("1");
+    let copied = copied_and_deleted(&joel, &raw).await;
+    let stop = joel.blobs.stop_at(Moment::BeforeDelete);
+    let job = joel.start_clean_up().await;
+    stop.reached().await;
+
+    let pasting = tokio::spawn(paste(db.clone(), copied));
+    let waiting = tokio::time::timeout(Duration::from_secs(20), until_blocked(&db, 1)).await;
+    waiting.expect("it didn't wait for the removal");
+    stop.go_on();
+    assert!(matches!(job.await.unwrap(), Some(Ran::Finished(_))));
+    pasting.await.unwrap().unwrap();
+
+    assert!(!joel.is_stored(&raw).await);
+    assert_eq!(joel.storage().missing(&db).await.unwrap().len(), 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_cant_be_pasted_just_after_a_removal_stopped_part_way(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let raw = raw("1");
+    let copied = copied_and_deleted(&joel, &raw).await;
+    joel.memory.refuse_deletes(true);
+    joel.queue_clean_up().await;
+    jobs::run_next(&db, &joel.kinds()).await.unwrap();
+    joel.memory.refuse_deletes(false);
+
+    let refused = paste(db.clone(), copied.clone()).await.unwrap_err();
+    assert!(refused.to_string().contains("in 5 minutes"), "{refused}");
+    assert_eq!(joel.count("SELECT count(*) FROM messages").await, 0);
+
+    joel.a_day_passes().await;
+    paste(db.clone(), copied).await.unwrap();
+    let held = "SELECT count(*) FROM uploads WHERE held_at > now() - interval '1 minute'";
+    assert_eq!(joel.count(held).await, 1);
+    joel.clean_up().await;
+    assert!(joel.is_stored(&raw).await);
 }

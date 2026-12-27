@@ -14,6 +14,18 @@ CREATE TABLE raw_removals (
     PRIMARY KEY (workspace_id, raw_hash)
 );
 
+-- Whether a delete that began then and had no answer might still land. It is given 30 seconds to
+-- answer, so this is long enough.
+CREATE FUNCTION may_still_land(began_at timestamptz) RETURNS boolean
+LANGUAGE sql STABLE AS $$ SELECT began_at > now() - interval '5 minutes' $$;
+
+-- The advisory lock of a Workspace's raw message, which whoever is about to name it shares, and the
+-- clean-up has alone as it removes it. Two that have one lock only wait for each other.
+CREATE FUNCTION raw_lock(workspace_id uuid, raw_hash bytea) RETURNS bigint
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT hashtextextended('raw message ' || workspace_id || ' ' || encode(raw_hash, 'hex'), 0)
+$$;
+
 -- What must be in object storage, and why: the one rule for what the clean-up keeps for as long as
 -- it takes, and for what `missing-raw` looks for after a restore. A Delivery needs its raw message
 -- even once its Message has been deleted for good.

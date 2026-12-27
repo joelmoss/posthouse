@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload, RetryConfig};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
@@ -55,8 +55,13 @@ pub trait Blobs: Send + Sync {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<String>, BlobError>>;
 
-    /// Deletes an object. One already gone is deleted.
+    /// Deletes an object. One already gone is deleted. A try that fails may be followed by another,
+    /// and may itself land after that, so this is only for a name nothing is stored under again.
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>>;
+
+    /// Deletes an object as [`Blobs::delete`] does, but asks only once. So once this succeeds, no
+    /// delete it sent can land later. If it fails, one may.
+    fn delete_once<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>>;
 }
 
 /// Where an S3-compatible store is, and the bucket the server uses.
@@ -97,7 +102,11 @@ impl S3Settings {
 }
 
 /// An S3-compatible store, addressed by path, as SeaweedFS needs.
-pub struct S3(AmazonS3);
+pub struct S3 {
+    store: AmazonS3,
+    /// The same store, for what mustn't be tried again by the client itself.
+    once: AmazonS3,
+}
 
 impl S3 {
     pub fn new(settings: &S3Settings) -> Result<Self, BlobError> {
@@ -105,23 +114,29 @@ impl S3 {
             .map_err(|error| BlobError(format!("the endpoint isn't a URL: {error}")))?
             .scheme()
             == "http";
-        let store = AmazonS3Builder::new()
+        let builder = AmazonS3Builder::new()
             .with_endpoint(&settings.endpoint)
             .with_region(&settings.region)
             .with_bucket_name(&settings.bucket)
             .with_access_key_id(&settings.access_key)
             .with_secret_access_key(&settings.secret_key)
             .with_allow_http(plain_http)
-            .with_virtual_hosted_style_request(false)
-            .build()?;
-        Ok(Self(store))
+            .with_virtual_hosted_style_request(false);
+        let no_retries = RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        };
+        Ok(Self {
+            store: builder.clone().build()?,
+            once: builder.with_retry(no_retries).build()?,
+        })
     }
 }
 
 impl Blobs for S3 {
     fn size<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<u64>, BlobError>> {
         Box::pin(async move {
-            match self.0.head(&Path::from(name)).await {
+            match self.store.head(&Path::from(name)).await {
                 Ok(meta) => Ok(Some(meta.size)),
                 Err(object_store::Error::NotFound { .. }) => Ok(None),
                 Err(error) => Err(error.into()),
@@ -131,7 +146,7 @@ impl Blobs for S3 {
 
     fn put<'a>(&'a self, name: &'a str, bytes: Bytes) -> BoxFuture<'a, Result<(), BlobError>> {
         Box::pin(async move {
-            self.0
+            self.store
                 .put(&Path::from(name), PutPayload::from_bytes(bytes))
                 .await?;
             Ok(())
@@ -143,7 +158,7 @@ impl Blobs for S3 {
         name: &'a str,
         range: Range<u64>,
     ) -> BoxFuture<'a, Result<Bytes, BlobError>> {
-        Box::pin(async move { Ok(self.0.get_range(&Path::from(name), range).await?) })
+        Box::pin(async move { Ok(self.store.get_range(&Path::from(name), range).await?) })
     }
 
     fn list<'a>(
@@ -154,7 +169,7 @@ impl Blobs for S3 {
         Box::pin(async move {
             let prefix = Path::from(prefix.trim_end_matches('/'));
             let names = self
-                .0
+                .store
                 .list(Some(&prefix))
                 .take(limit)
                 .map_ok(|meta| meta.location.to_string())
@@ -165,12 +180,18 @@ impl Blobs for S3 {
     }
 
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
-        Box::pin(async move {
-            match self.0.delete(&Path::from(name)).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-                Err(error) => Err(error.into()),
-            }
-        })
+        Box::pin(delete_from(&self.store, name))
+    }
+
+    fn delete_once<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
+        Box::pin(delete_from(&self.once, name))
+    }
+}
+
+async fn delete_from(store: &AmazonS3, name: &str) -> Result<(), BlobError> {
+    match store.delete(&Path::from(name)).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -278,5 +299,9 @@ impl Blobs for Memory {
         }
         self.objects.lock().unwrap().remove(name);
         Box::pin(async { Ok(()) })
+    }
+
+    fn delete_once<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
+        self.delete(name)
     }
 }
