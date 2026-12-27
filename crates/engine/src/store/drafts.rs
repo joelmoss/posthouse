@@ -815,6 +815,20 @@ impl Writes<'_> {
         Ok(())
     }
 
+    /// Notes the Threads that drafts with a save waiting have here, as Drafts comes or gets another
+    /// ID.
+    pub(super) fn touch_waiting_drafts(&self, mailbox_id: Uuid) -> Result<()> {
+        let drafts = self
+            .tx
+            .prepare_cached("SELECT DISTINCT message_id FROM outbox_drafts WHERE mailbox_id = ?1")?
+            .query_map([mailbox_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+        for message_id in drafts {
+            self.touch_draft(mailbox_id, message_id)?;
+        }
+        Ok(())
+    }
+
     /// Notes the Thread that a draft with a save waiting has here, as its Message comes or goes.
     pub(super) fn touch_if_waiting(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<()> {
         let waits = self

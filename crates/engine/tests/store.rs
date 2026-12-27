@@ -3,7 +3,7 @@
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use posthouse_engine::store::{Error, Row, Store, View};
+use posthouse_engine::store::{DraftContent, Error, Row, Store, View};
 use posthouse_protocol::{
     Deleted, DeletedKind, Flag, Label, LabelRole, MailboxSummary, Message, Person,
 };
@@ -819,4 +819,36 @@ fn replacing_keeps_the_given_copy_whatever_version_is_held() {
     assert_eq!(f.store.labels(mailbox).unwrap(), vec![restored_label]);
     assert_eq!(f.rows(INBOX)[0].subject, "Restored");
     assert!(f.rows(INBOX)[0].unread);
+}
+
+/// A draft saved before the first sync has brought the Labels, and one in a Mailbox whose Drafts a
+/// restored server makes again under another ID.
+#[test]
+fn a_new_draft_shows_once_drafts_comes_or_gets_another_id() {
+    let f = fixture();
+    let mailbox = f.mailbox;
+    let content = DraftContent {
+        subject: "Lunch".into(),
+        ..DraftContent::default()
+    };
+    f.store
+        .write(move |w| {
+            let id = Uuid::now_v7();
+            w.write_draft(mailbox, id, &content, 0)?;
+            w.save_draft(mailbox, id, 0)
+        })
+        .unwrap();
+    for id in [Uuid::from_u128(0x3), Uuid::from_u128(0x4)] {
+        let drafts = Label {
+            id,
+            version: 1,
+            name: "Drafts".into(),
+            role: Some(LabelRole::Drafts),
+        };
+        f.store
+            .write(move |w| w.replace_label(mailbox, &drafts))
+            .unwrap();
+        let subjects: Vec<String> = f.rows(id).into_iter().map(|row| row.subject).collect();
+        assert_eq!(subjects, ["Lunch"], "{id}");
+    }
 }

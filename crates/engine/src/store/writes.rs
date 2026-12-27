@@ -233,6 +233,9 @@ impl<'a> Writes<'a> {
             // It may not have been the Trash until now.
             self.touch_carrying(mailbox_id, label.id)?;
         }
+        if label.role == Some(LabelRole::Drafts) {
+            self.touch_waiting_drafts(mailbox_id)?;
+        }
         self.tx
             .prepare_cached("DELETE FROM replaced_labels WHERE mailbox_id = ?1 AND old = ?2")?
             .execute(params![mailbox_id, label.id])?;
