@@ -39,14 +39,14 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         from.isHidden = address == nil
         func people(_ label: String, _ text: String) -> ComposerField {
             let field = ComposerField(label: label, font: font, kind: .people)
-            field.textView.string = text
+            field.open(with: text)
             return field
         }
         to = people("To", content.to)
         cc = people("Cc", content.cc)
         bcc = people("Bcc", content.bcc)
         subject = ComposerField(label: "Subject", font: font, kind: .words)
-        subject.textView.string = content.subject
+        subject.open(with: content.subject)
         super.init(nibName: nil, bundle: nil)
         textView.setUp(font: font, inset: NSSize(width: 15, height: 12))
         // Only what shows is laid out, or a very long draft would take a minute to open.

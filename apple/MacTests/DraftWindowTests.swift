@@ -152,6 +152,38 @@ func signInComesUpWithoutTheKeyboardOfADraft() async throws {
     #expect(office.asked == ["Sign out of Posthouse on this Mac?"])
 }
 
+/// The delete of an emptied draft is no save, so the engine doesn't wait for it as it does for those.
+@MainActor
+@Test func signingOutWaitsForEveryOtherChangeToo() async throws {
+    let office = try Office()
+    office.leaving.patience = .seconds(3)
+    office.engine.unsent = .success(1)
+    let signingOut = Work { await office.leaving.signOut() }
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(office.asked.isEmpty)
+    office.engine.unsent = .success(0)
+    try await office.answer(false)
+    _ = try await signingOut.end()
+    #expect(office.asked == ["Sign out of Posthouse on this Mac?"])
+
+    // Not while it can't get there, nor for ever.
+    office.engine.unsent = .success(1)
+    office.events.yield(.status(.offline(retryAt: .now)))
+    try await until { office.session.status != .syncing }
+    office.leaving.patience = .seconds(60)
+    let offline = Work { await office.leaving.signOut() }
+    try await office.answer(false)
+    _ = try await offline.end()
+    office.events.yield(.status(.idle))
+    try await until { office.session.status == .idle }
+    office.leaving.patience = .milliseconds(100)
+    let waiting = Work { await office.leaving.signOut() }
+    try await office.answer(false)
+    _ = try await waiting.end()
+    #expect(office.asked.dropFirst() == Array(
+        repeating: "A change you made hasn’t reached the server", count: 2)[...])
+}
+
 /// Where the text had got before it was erased.
 enum Erased: CaseIterable { case unkept, kept, saved }
 
@@ -188,6 +220,60 @@ func aDraftErasedBeforeItsWindowClosesIsTakenOut(erased: Erased) async throws {
         try #require(engine.threadMessages[$0.threadId]?.first).labels.contains(trash.id)
     }
     #expect(isInTrash == [.unkept: nil, .kept: false, .saved: true][erased])
+}
+
+/// When another Device saves the draft: this window can hear of it, or have text of its own to be saved,
+/// and then the engine says only that. The window closes with its empty text not yet kept, kept, or saved.
+@MainActor
+@Test(arguments: [true, false], ["not kept", "kept", "saved"])
+func whatAnotherDeviceMadeOfADraftNeverGoesToTrash(isHeardOf: Bool, emptyIs: String) async throws {
+    let office = try Office()
+    let engine = office.engine
+    let controller = try office.begin()
+    let (view, keeper) = (controller.composer.textView, controller.keeper)
+    typeIn("oops", into: view)
+    await keeper.finish()
+    let drafts = try #require(Office.labels.first { $0.role == .drafts })
+    var message = aMessage(raw: "from here", labels: [drafts.id])
+    message.id = try #require(engine.draftStates[keeper.id]).messageId
+    engine.threadMessages[message.threadId] = [message]
+    #expect(keeper.loss == .nothing)
+
+    message.raw = "from there"
+    if isHeardOf {
+        engine.draftStates[keeper.id]?.place = .replaced
+        engine.threadMessages[message.threadId] = [message]
+        office.events.yield(.viewsChanged([engine.inbox]))
+        try await until { keeper.status == .replaced }
+    } else {
+        engine.saveError = .Bug(reason: "busy")
+        typeIn("!", into: view)
+        await keeper.finish()
+        engine.saveError = nil
+        engine.threadMessages[message.threadId] = [message]
+    }
+    view.selectAll(nil)
+    view.delete(nil)
+    if emptyIs == "kept" {
+        engine.saveError = .Bug(reason: "busy")
+        await keeper.finish()
+        engine.saveError = nil
+    } else if emptyIs == "saved" {
+        await keeper.finish()
+        // The server keeps it as a draft of its own.
+        var copy = aMessage(raw: "empty", labels: [drafts.id])
+        copy.id = UUID()
+        engine.threadMessages[copy.threadId] = [copy]
+        engine.draftStates[keeper.id]?.messageId = copy.id
+    }
+
+    let closing = Work { await controller.finishAndClose() }
+    #expect(try await closing.end())
+    #expect(engine.threadMessages[message.threadId] == [message])
+    if isHeardOf {
+        #expect(engine.labelChanges.isEmpty)
+        #expect(engine.draftCalls.last == "save", "it closes the ordinary way")
+    }
 }
 
 @MainActor
@@ -231,7 +317,57 @@ func aDraftErasedBeforeItsWindowClosesIsTakenOut(erased: Erased) async throws {
     #expect(office.engine.drafts[id]?.text == text + "z")
 }
 
+// MARK: - What the system writes by itself
+
+/// AppKit's grey guesses go into the text as a half-composed word does, with nothing to tell them by, so
+/// none may be made. Writing Tools show what they would write beside the text.
+@MainActor
+@Test func nothingIsWrittenIntoADraftThatThePersonHasntTaken() throws {
+    let composer = try Office().begin().composer
+    for view in composer.fields.map(\.textView) + [composer.textView] {
+        #expect(view.inlinePredictionType == .no)
+        #expect(view.mathExpressionCompletionType == .no)
+        #expect(view.allowedWritingToolsResultOptions == .plainText)
+    }
+    for field in [composer.to, composer.cc, composer.bcc] {
+        #expect(field.textView.writingToolsBehavior == .none)
+    }
+    #expect(composer.subject.textView.writingToolsBehavior == .limited)
+    #expect(composer.textView.writingToolsBehavior == .limited)
+}
+
 // MARK: - The lines above the text
+
+/// Until the person comes to a line, which goes on from its end. AppKit scrolls to the caret only in a
+/// window that shows.
+@MainActor
+@Test(.enabled(if: windowsMayShow))
+func aLongLineOpensAtItsStart() async throws {
+    let office = try Office(isReal: true)
+    let people = (1...20).map { "Person \($0) <person\($0)@example.org>" }.joined(separator: "\n")
+    let id = UUID()
+    let content = DraftContent(
+        to: people, cc: people, bcc: people, subject: String(repeating: "long ", count: 200),
+        text: "Hello")
+    office.engine.openable[[office.engine.mailbox.id, id]] = .success(
+        OpenDraft(id: id, content: content))
+    office.composers.open(draft: id, in: office.engine.mailbox.id)
+    try await until { office.composers.windows.count == 1 }
+    let composer = office.composers.windows[0].composer
+    let window = try #require(office.composers.windows[0].window)
+    for width in [640, 380, 900] {
+        window.setContentSize(NSSize(width: width, height: 520))
+        try await Task.sleep(for: .milliseconds(200))
+        for field in composer.fields { #expect(field.contentView.bounds.minY == 0) }
+    }
+
+    window.makeFirstResponder(composer.to.textView)
+    typeIn("!", into: composer.to.textView)
+    #expect(composer.to.textView.string == people + "!")
+    #expect(composer.to.contentView.bounds.minY > 0)
+    window.closeWithItsSheets()
+    office.windows.main?.close()
+}
 
 /// Wherever it is scrolled to, and in any script.
 @MainActor

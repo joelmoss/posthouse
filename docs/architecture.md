@@ -656,11 +656,15 @@ supports macOS 26 and later.
   be lost.
 - **One begun and then emptied** goes as its window closes, as if it had never been begun. What had
   already been saved of it goes to Trash, since the server can't be asked to forget it. One opened
-  from Drafts and emptied stays.
+  from Drafts and emptied stays, and so does one that another Device has changed.
 - **Nothing that syncs changes an open draft.** Its text is set once, as the window opens.
 - **An input method's unfinished word** is left alone. It is kept on this Mac as it shows, within the
   same second as other typing. Nothing is saved to the server until it is done, and until then the
   line at the foot says "Edited". Closing the window takes it as it shows.
+- **macOS writes nothing into a draft by itself.** Its grey guess at the next words, or at a sum, is
+  off: it goes into the text as an unfinished word does, with no mark to tell it by, so it would be
+  kept, and would hold up saving. Writing Tools show what they would write in a panel, and aren't
+  offered in To, Cc and Bcc. Spelling, quotes and dashes are corrected as the person has set.
 - **In To, Cc and Bcc** nothing is corrected or replaced as it is typed: a curly quote isn't one that a
   header reads. Each field undoes only its own typing.
 - **The keyboard stays with the draft.** After a question on another window, such as whether to sign

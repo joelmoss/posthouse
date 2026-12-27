@@ -47,6 +47,8 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
             checksSpelling && NSSpellChecker.isAutomaticDashSubstitutionEnabled
         textView.isAutomaticTextReplacementEnabled =
             checksSpelling && NSSpellChecker.isAutomaticTextReplacementEnabled
+        // Nobody wants an address rewritten.
+        if kind == .people { textView.writingToolsBehavior = .none }
         textView.setAccessibilityLabel(label)
         textView.delegate = self
         documentView = textView
@@ -67,6 +69,12 @@ final class ComposerField: NSScrollView, NSTextViewDelegate {
     override func layout() {
         super.layout()
         fit()
+    }
+
+    /// Puts in what the draft opens with. Its first line shows until the person comes to it.
+    func open(with text: String) {
+        textView.string = text
+        textView.opensAtStart()
     }
 
     /// Makes it as tall as what it holds, up to the most lines.
@@ -191,6 +199,8 @@ private final class WholeLinesClipView: NSClipView {
 final class ComposerTextView: NSTextView {
     /// Its own, so that undoing in one never changes another. Its delegate gives it to it.
     let undo = UndoManager()
+    /// Whether the keyboard has yet to come here, when it goes on from the end.
+    private var goesToEnd = false
 
     convenience init() {
         self.init(usingTextLayoutManager: false)
@@ -203,6 +213,14 @@ final class ComposerTextView: NSTextView {
         drawsBackground = false
         usesFontPanel = false
         isAutomaticLinkDetectionEnabled = false
+        // AppKit puts its grey guess at the next words, or at a sum, in the text as it does a word being
+        // composed, and nothing it documents tells the two apart. So a guess that nobody took would be
+        // kept, keep the rest from being saved, and be accepted as the window closes.
+        inlinePredictionType = .no
+        mathExpressionCompletionType = .no
+        // These show what they would write in a panel, until the person takes it.
+        writingToolsBehavior = .limited
+        allowedWritingToolsResultOptions = .plainText
         self.font = font
         textColor = .labelColor
         insertionPointColor = .controlAccentColor
@@ -217,6 +235,22 @@ final class ComposerTextView: NSTextView {
         textContainer?.containerSize = NSSize(
             width: 0, height: CGFloat.greatestFiniteMagnitude)
         textContainer?.lineFragmentPadding = 0
+    }
+
+    /// Keeps the start on show. AppKit scrolls to the caret whenever the window's width changes.
+    func opensAtStart() {
+        setSelectedRange(NSRange(location: 0, length: 0))
+        goesToEnd = true
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let becomes = super.becomeFirstResponder()
+        if becomes, goesToEnd {
+            goesToEnd = false
+            setSelectedRange(NSRange(location: (string as NSString).length, length: 0))
+            scrollRangeToVisible(selectedRange())
+        }
+        return becomes
     }
 
     /// AppKit says when a marked word is taken as it is, but not as it is composed, nor when it goes
