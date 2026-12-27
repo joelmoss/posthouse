@@ -587,6 +587,96 @@ async fn a_draft_that_replies_to_other_mail_joins_its_thread(db: PgPool) {
     );
 }
 
+impl Joel {
+    /// Moves these to Trash, each draft among them only if it has the text named.
+    async fn delete(&self, messages: &[Uuid], drafts: Value) -> Value {
+        let change = json!({ "type": "change_labels", "message_ids": messages,
+                             "add": [self.trash], "remove": [], "drafts": drafts });
+        self.act(change).await
+    }
+
+    async fn is_in_trash(&self, id: Uuid) -> bool {
+        let message = self.message(id).await;
+        message["labels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(self.trash))
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_change_of_labels_meant_for_other_text_leaves_a_draft_alone(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let mail = message(&db, joel.mailbox, "Lunch", "2026-12-01T08:00:00Z", &[]).await;
+    let id = Uuid::now_v7();
+    let (first, theirs) = (raw("One", "1"), raw("Two", "2"));
+    saved(&joel.save(id, None, &first).await);
+    saved(&joel.save(id, Some(&first), &theirs).await);
+    let held = joel.message(id).await;
+    let before = version(&db, joel.mailbox).await;
+
+    // By itself it changes nothing, and is applied.
+    let skipped = joel
+        .delete(&[id], json!({ id.to_string(): hash(&first) }))
+        .await;
+    saved(&skipped);
+    assert_eq!(skipped["version"], before);
+    // Mail that isn't a draft goes all the same, though another Message's text is named.
+    let both = joel
+        .delete(&[id, mail], json!({ id.to_string(): hash(&first) }))
+        .await;
+    saved(&both);
+    assert_eq!(joel.message(id).await, held);
+    assert!(joel.is_in_trash(mail).await);
+
+    saved(
+        &joel
+            .delete(&[id], json!({ id.to_string(): hash(&theirs) }))
+            .await,
+    );
+    assert!(joel.is_in_trash(id).await);
+}
+
+/// As an app from before this sends it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_change_of_labels_that_names_no_text_is_for_any(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let id = Uuid::now_v7();
+    saved(&joel.save(id, None, &raw("One", "1")).await);
+    let change = json!({ "type": "change_labels", "message_ids": [id], "add": [joel.trash],
+                         "remove": [] });
+    saved(&joel.act(change).await);
+    assert!(joel.is_in_trash(id).await);
+}
+
+/// It has the very text that the change was meant for. One that only lost its Drafts label was
+/// never sent, and is still that draft.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_change_of_labels_meant_for_a_draft_leaves_a_sent_message_alone(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let sent_label = label(&db, joel.mailbox, "Sent", Some("sent")).await;
+    let work = label(&db, joel.mailbox, "Work", None).await;
+    for (label, is_moved) in [(sent_label, false), (work, true)] {
+        let id = Uuid::now_v7();
+        let raw = raw("One", &id.to_string());
+        saved(&joel.save(id, None, &raw).await);
+        sqlx::query("UPDATE message_labels SET label_id = $1 WHERE message_id = $2")
+            .bind(label)
+            .bind(id)
+            .execute(&mut setup(&db).await)
+            .await
+            .unwrap();
+
+        saved(
+            &joel
+                .delete(&[id], json!({ id.to_string(): hash(&raw) }))
+                .await,
+        );
+
+        assert_eq!(joel.is_in_trash(id).await, is_moved);
+    }
+}
+
 /// The clean-up job hears only of what has a row, so there is one before there is an object.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_upload_is_noted_before_it_is_stored(db: PgPool) {

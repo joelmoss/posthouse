@@ -19,8 +19,8 @@ use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
 use crate::store::{
-    self, DraftContent, FlagDone, LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft, Store,
-    View, Writes,
+    self, DraftContent, FlagDone, LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft,
+    Position, Store, View, Writes,
 };
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
@@ -515,16 +515,17 @@ impl Engine {
     /// those, for an undo to put back. The Action is in the outbox before this returns, so it
     /// outlasts the app, and every read shows it. The server is told once it can be reached.
     ///
-    /// The server can keep a draft as another Message at any time. So `as_of` says when these were what
-    /// the person meant: `outbox_position()` as they chose them, or for an undo or a redo, the `at` of
-    /// the change it is of. It is then for what they are by now. With none, it is for these.
+    /// The server can keep a draft as another Message at any time. So `as_of` says when these were
+    /// what the person meant: `outbox_position()` as they chose them, or for an undo or a redo, the
+    /// `at` of the change it is of. It is then for what they are by now. With none, it is for
+    /// these.
     pub async fn set_flag(
         &self,
         mailbox_id: Uuid,
         message_ids: Vec<Uuid>,
         flag: Flag,
         set: bool,
-        as_of: Option<i64>,
+        as_of: Option<Position>,
     ) -> Result<FlagDone, EngineError> {
         let done = self.queue(mailbox_id, move |w, now| {
             let done = w.set_flag(mailbox_id, &message_ids, flag, set, as_of, now)?;
@@ -541,7 +542,7 @@ impl Engine {
         &self,
         mailbox_id: Uuid,
         changes: Vec<LabelChange>,
-        as_of: Option<i64>,
+        as_of: Option<Position>,
     ) -> Result<LabelsDone, EngineError> {
         let done = self.queue(mailbox_id, move |w, now| {
             let done = w.change_labels(mailbox_id, &changes, as_of, now)?;
@@ -631,8 +632,8 @@ impl Engine {
     }
 
     /// Queues a save of what has been typed into the draft since the last one, if anything. It is
-    /// kept, shown and sent as [`Engine::set_flag`]'s Actions are. Fails with `DraftTooLarge` if the
-    /// server wouldn't take it, and then it stays on this Device.
+    /// kept, shown and sent as [`Engine::set_flag`]'s Actions are. Fails with `DraftTooLarge` if
+    /// the server wouldn't take it, and then it stays on this Device.
     pub async fn save_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
         let saved = self
             .queue(mailbox_id, move |w, now| {
@@ -669,9 +670,9 @@ impl Engine {
         }
     }
 
-    /// Opens a draft of this Mailbox to go on writing it, downloading it first if this Device hasn't
-    /// got it. What was last typed here is there, saved or not. Fails with `DraftNotPlain` if it
-    /// holds more than plain text.
+    /// Opens a draft of this Mailbox to go on writing it, downloading it first if this Device
+    /// hasn't got it. What was last typed here is there, saved or not. Fails with `DraftNotPlain`
+    /// if it holds more than plain text.
     pub async fn open_draft(
         &self,
         mailbox_id: Uuid,
@@ -797,9 +798,10 @@ impl Engine {
 }
 
 /// Opens the store, and says what it last heard of the Device. At a sign-in it opens only if it is
-/// this User's, or holds nothing that is only there, and records who signed in: `Auth::kept_store` said so earlier, but the file
-/// may have changed or stopped reading since. Nothing that opening the engine does after this can
-/// fail, so a store that won't do is left as it was.
+/// this User's, or has neither mail nor text that may be nowhere else, and records who signed in:
+/// `Auth::kept_store` said so earlier, but the file may have changed or stopped reading since.
+/// Nothing that opening the engine does after this can fail, so a store that won't do is left as it
+/// was.
 fn open_store(path: &Path, config: &EngineConfig) -> Result<(Store, Option<LastMe>), EngineError> {
     // A path that can't be looked at may hold one.
     let existed = store::is_there(path).unwrap_or(true);
@@ -1216,8 +1218,8 @@ impl Core {
                 )
             };
             if work.is_empty() {
-                // A save has ended with nothing to fetch, or it is a wake whose work an earlier pass
-                // did.
+                // A save has ended with nothing to fetch, or it is a wake whose work an earlier
+                // pass did.
                 self.tell_progress(&mut told);
                 tokio::select! {
                     () = stop.notify.notified() => {}

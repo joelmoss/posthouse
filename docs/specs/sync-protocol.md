@@ -912,7 +912,7 @@ POST /v1/mailboxes/{mailbox_id}/actions
 
 | `type` | Fields | Does |
 | --- | --- | --- |
-| `change_labels` | `message_ids`, `add`, `remove` (Label IDs) | Adds and removes Labels on each Message |
+| `change_labels` | `message_ids`, `add`, `remove` (Label IDs), `drafts` | Adds and removes Labels on each Message. `drafts` says which text of a draft it is for ([below](#changing-the-labels-of-a-draft)) |
 | `change_flags` | `message_ids`, `add`, `remove` (Flags) | Sets and clears Flags on each Message |
 | `delete_forever` | `message_ids` | Removes Messages for good, leaving deletion markers |
 | `save_draft` | `message_id`, `base_raw`, `raw` | Creates or updates a draft (see [Drafts](#drafts)) |
@@ -973,6 +973,49 @@ applies the `change_labels`, whatever other Labels the Message carries, Trash
 included. A Thread left with no Messages is gone. A Message that carries Junk
 already stays in its Thread. A Device replaying the Action changes only the
 Labels, and gets the new `thread_id` with the changes.
+
+### Changing the Labels of a draft
+
+Two Devices, or two windows of one, can each have a text of their own for one draft. A person who
+deletes theirs doesn't mean the other. So for each draft that a `change_labels` names, `drafts`
+gives the `raw` of the text that the person saw or wrote:
+
+```json
+{
+  "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d38",
+  "type": "change_labels",
+  "message_ids": [
+    "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d13",
+    "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d10"
+  ],
+  "add": ["0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d24"],
+  "remove": [],
+  "drafts": {
+    "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d13": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+  }
+}
+```
+
+- **The server passes over a draft that has another `raw`,** as it applies the Action, and changes
+  the other Messages. The Action is `applied`, as when a Message is gone. So the other Device's text
+  stays where it was, even if it was saved just before the Action came.
+- **It passes over one that has been sent too,** whatever its `raw`: a Message with Sent and without
+  Drafts. One that has lost its Drafts label in any other way is still that draft, if it has that
+  `raw`.
+- **It is left out** for mail that isn't a draft. A `change_labels` from an app that knows nothing
+  of it is for whatever text the draft has.
+- **The Device keeps it right** until the Action is sent. If a save that the change came after is
+  replaced by a later one or gets another `Message-ID`, the change is for the new `raw`. If that
+  save is rejected, it is for the save's `base_raw`.
+- **A Device replaying it** applies it only over the text it names, so the person sees what the
+  server will do.
+- **An undo or a redo** is for the text that the first change was for, or what that Device has saved
+  in its place since. If the draft has another Device's text by now, it does nothing.
+- **After a restore** the same rule holds. If the server went back to an older text of the draft,
+  the change does nothing, and the draft is there to be deleted again.
+
+The engine names up to 100 drafts in one Action, to stay within the size of a batch, and splits what
+is larger. A Flag is on the Message, whatever its text, so a `change_flags` has no such list.
 
 ### Renaming a Label
 
@@ -1123,12 +1166,13 @@ new raw message first, then names it:
   carries Drafts, and `sent` if it was sent. It is `sent` whenever the draft has been sent, even if
   the sent Message has since been deleted for good. The server keeps the draft's ID with its
   Delivery for at least 90 days after the send, as long as an outbox can wait.
-- On replay, the Device moves any later outbox Actions for that draft to the
-  new ID, and gives its next save another `Message-ID`, so that the two drafts are two
-  messages if both are sent. An undo counts as later only if what it undoes was, even when it is
-  made after the answer. The exception is a `send` when `saved_because` is `sent`: the message
-  has already gone out once, so the Device drops the send, keeps the new draft,
-  and tells the person.
+- On replay, the Device moves to the new ID the later saves that were written from this one, and the
+  changes of Labels [meant for](#changing-the-labels-of-a-draft) any of their texts. It moves a
+  change of Flags chosen while one of them was the draft's last save, and an undo goes by when what
+  it undoes was chosen. Another window's saves, and what was done to them, stay with the old ID. The
+  Device gives its next save another `Message-ID`, so that the two drafts are two messages if both
+  are sent. The exception is a `send` when `saved_because` is `sent`: the message has already gone
+  out once, so the Device drops the send, keeps the new draft, and tells the person.
 
 - **After a restore that lost a draft,** the Device saves it again, with the same ID and
   `base_raw` `null`, if it was written or opened there and isn't in Trash. A Resync into another

@@ -17,7 +17,7 @@ use posthouse_protocol::{
     DeletedKind, Flag, Label, LabelNameRefusal, LabelRole, Labels, MailboxSummary, Me, Message,
     Messages, NewName, Nudge, PasskeyOptions, PasswordSignIn, Person, Problem, PublicKeyOptions,
     Refresh, SavedAs, SavedBecause, TokenPair, UserSummary, WorkspaceSummary, change_labels_of,
-    free_label_name, rename_labels,
+    free_label_name, is_meant_for, rename_labels,
 };
 use serde::Serialize;
 use tokio::sync::{Barrier, Notify, mpsc, oneshot};
@@ -117,6 +117,8 @@ pub struct FakeMailbox {
     pub uploads: BTreeSet<String>,
     /// The Messages that have been sent.
     pub sent: BTreeSet<Uuid>,
+    /// The hashes of the raw messages that an Action has moved to Trash.
+    pub binned: BTreeSet<String>,
 }
 
 impl FakeMailbox {
@@ -391,6 +393,7 @@ impl FakeServer {
             left: BTreeMap::new(),
             uploads: BTreeSet::new(),
             sent: BTreeSet::new(),
+            binned: BTreeSet::new(),
         };
         for (name, role) in [
             ("Inbox", LabelRole::Inbox),
@@ -428,8 +431,8 @@ impl FakeServer {
         self.state().upload_time = long;
     }
 
-    /// Every request that matches fails, from now on: with this status and `Retry-After`, or with no
-    /// answer at all.
+    /// Every request that matches fails, from now on: with this status and `Retry-After`, or with
+    /// no answer at all.
     pub fn fail_always(
         &self,
         matches: impl Fn(&Request) -> bool + Send + 'static,
@@ -1602,6 +1605,8 @@ fn change(
     }
     let known: Vec<Uuid> = mailbox.labels.iter().map(|label| label.id).collect();
     let (inbox, junk) = (with_role(LabelRole::Inbox), with_role(LabelRole::Junk));
+    let (drafts_label, sent) = (with_role(LabelRole::Drafts), with_role(LabelRole::Sent));
+    let trash = with_role(LabelRole::Trash);
     let version = mailbox.bump();
     match change {
         Change::ChangeFlags { add, remove, .. } => {
@@ -1614,15 +1619,31 @@ fn change(
                 }
             }
         }
-        Change::ChangeLabels { add, remove, .. } => {
+        Change::ChangeLabels {
+            add,
+            remove,
+            drafts,
+            ..
+        } => {
             let add: Vec<_> = add.iter().copied().filter(|l| known.contains(l)).collect();
             let in_junk = |m: &Message| junk.is_some_and(|junk| m.labels.contains(&junk));
             for message in &mut mailbox.messages {
                 if !message_ids.contains(&message.id) {
                     continue;
                 }
+                let is_for = |meant: &String| {
+                    is_meant_for(meant, &message.raw, &message.labels, drafts_label, sent)
+                };
+                if !drafts.get(&message.id).is_none_or(is_for) {
+                    continue;
+                }
                 let was = in_junk(message);
+                let in_trash = |m: &Message| trash.is_some_and(|trash| m.labels.contains(&trash));
+                let was_in_trash = in_trash(message);
                 change_labels_of(&mut message.labels, &add, remove, inbox);
+                if in_trash(message) && !was_in_trash {
+                    mailbox.binned.insert(message.raw.clone());
+                }
                 message.version = version;
                 // Which Thread it joins is for the server's own tests.
                 match (was, in_junk(message)) {

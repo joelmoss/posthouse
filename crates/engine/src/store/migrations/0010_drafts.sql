@@ -48,12 +48,12 @@ CREATE TABLE outbox_drafts (
 CREATE INDEX outbox_drafts_by_message ON outbox_drafts (mailbox_id, message_id);
 
 -- The History that the server's copy of a Message is of, if it is known. While a Resync runs, some
--- are of the one before. Whether the server lost a draft's text or another Device replaced it is the
--- difference between the two.
+-- are of the one before. Whether the server lost a draft's text or another Device replaced it is
+-- the difference between the two.
 ALTER TABLE messages ADD COLUMN history BLOB;
 
--- The raw messages built or opened here, by content hash, while a save in the outbox or a draft names
--- them.
+-- The raw messages built or opened here, by content hash, while a save in the outbox or a draft
+-- names them.
 CREATE TABLE draft_raws (
     hash TEXT PRIMARY KEY,
     raw BLOB NOT NULL

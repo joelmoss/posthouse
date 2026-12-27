@@ -16,7 +16,7 @@ use posthouse_engine::engine::{
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
     DraftContent, DraftPlace, DraftState, DropReason, FlagDone, LabelChange, LabelsDone, OpenDraft,
-    Row, Store, View,
+    Position, Row, Store, View,
 };
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
@@ -224,7 +224,8 @@ impl Mac {
         self.idle_after(|| self.engine.network_changed()).await;
     }
 
-    /// The app is killed: nothing stops or finishes first. Then it is opened again, and not started.
+    /// The app is killed: nothing stops or finishes first. Then it is opened again, and not
+    /// started.
     async fn killed(&mut self) {
         let elsewhere = tempfile::tempdir().unwrap();
         self.engine = open(&self.server, elsewhere.path(), &self.clock).0;
@@ -256,11 +257,15 @@ impl Mac {
         recorder.until(|| recorder.count(true) > idles).await;
     }
 
+    /// Types into the draft and saves it, and waits for nothing.
+    async fn write_and_save_as(&self, id: Uuid, text: &str) {
+        self.write(id, text).await;
+        self.save(id).await;
+    }
+
     /// Types into a new draft and saves it, with nobody to tell.
     async fn write_and_save_offline(&self, text: &str) {
-        let draft = Uuid::now_v7();
-        self.write(draft, text).await;
-        self.save(draft).await;
+        self.write_and_save_as(Uuid::now_v7(), text).await;
     }
 
     fn view(&self, role: LabelRole) -> View {
@@ -553,8 +558,8 @@ async fn what_waits_behind_a_conflict_follows_the_copy() {
     assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
 }
 
-/// As the app does when a draft begun in a window is emptied and closed: the empty text is saved, then
-/// deleted. Another Mac has gone on with the draft, and this one hasn't heard.
+/// As the app does when a draft begun in a window is emptied and closed: the empty text is saved,
+/// then deleted. Another Mac has gone on with the draft, and this one hasn't heard.
 #[tokio::test(start_paused = true)]
 async fn a_draft_emptied_and_deleted_takes_nothing_of_another_macs() {
     for is_offline in [true, false] {
@@ -1627,6 +1632,10 @@ struct Office {
     superseded: HashSet<String>,
     /// Those that were put in Trash on some Mac, from where nothing is brought back.
     trashed: HashSet<String>,
+    /// What each Mac showed of a draft as it deleted that, by the Mac.
+    deleted: HashSet<(usize, String)>,
+    /// What was typed over what on each Mac: the Mac, what was there, and what is now.
+    typed_over: Vec<(usize, String, String)>,
     /// Those of the two that the last restore brought back. Once a Mac knows, they must stay.
     returned: HashSet<String>,
     /// The server's, when that was last noted.
@@ -1659,7 +1668,8 @@ impl Office {
         store.draft_state(desk.mailbox, desk.id).unwrap()
     }
 
-    /// Learns what the server has had, and says which texts it has lost otherwise than by a restore.
+    /// Learns what the server has had, and says which texts it has lost otherwise than by a
+    /// restore.
     fn learn(&mut self) -> (Past, HashSet<String>) {
         let past = self.server.past();
         for (_, raw) in &past.held {
@@ -1671,6 +1681,25 @@ impl Office {
         let gone = past.gone.iter().chain(&past.trashed);
         let gone = gone.map(|raw| self.raws[raw].text.clone()).collect();
         (past, gone)
+    }
+
+    /// Nothing was moved to Trash but what a Mac showed as it deleted that, or what was typed over that
+    /// on the same Mac.
+    fn check_trash(&mut self) {
+        self.learn();
+        let mut may_be = self.deleted.clone();
+        for (mac, before, after) in &self.typed_over {
+            if may_be.contains(&(*mac, before.clone())) {
+                may_be.insert((*mac, after.clone()));
+            }
+        }
+        for mailbox in self.mailboxes {
+            for raw in copy_of(&self.server, mailbox).binned {
+                let text = &self.raws[&raw].text;
+                let is_meant = may_be.iter().any(|(_, may)| may == text);
+                assert!(is_meant, "nobody deleted {text}: {:?}", self.deleted);
+            }
+        }
     }
 
     /// Notes which texts the last restore brought back.
@@ -1776,6 +1805,8 @@ async fn write_at_random(mut random: fastrand::Rng) {
         desks: Vec::new(),
         superseded: HashSet::new(),
         trashed: HashSet::new(),
+        deleted: HashSet::new(),
+        typed_over: Vec::new(),
         returned: HashSet::new(),
         history: server.past().history,
         raws: HashMap::new(),
@@ -1805,6 +1836,8 @@ async fn write_at_random(mut random: fastrand::Rng) {
             macs,
             desks,
             superseded,
+            deleted,
+            typed_over,
             returned,
             ..
         } = &mut office;
@@ -1838,6 +1871,8 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 writing.await.unwrap();
                 let before = std::mem::replace(&mut desk.content, content);
                 returned.remove(&before.text);
+                let after = desk.content.text.clone();
+                typed_over.push((at, before.text.clone(), after));
                 superseded.insert(before.text);
             }
             (6..=9, Some(n)) => {
@@ -1848,7 +1883,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 assert!(saved.is_ok() || !is_there, "{saved:?}");
                 desks[n].is_open = what.0 != 9;
             }
-            (2..=6, None) | (10..=12, _) if has(mailbox) => {
+            (2..=6, None) | (10..=12 | 26, _) if has(mailbox) => {
                 let view = View {
                     mailbox_id: mailbox,
                     label_id: server.label(mailbox, LabelRole::Drafts),
@@ -1861,13 +1896,23 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 let message = mac.store().listed_message(view, row.thread_id);
                 // A sync may have changed the list since.
                 let Ok(Some(message)) = message else { continue };
-                if what.0 == 12 {
+                if [12, 26].contains(&what.0) {
+                    // A sync may change what it says from here on, and then this isn't for it.
+                    let chosen = mac.store().outbox_position().unwrap();
+                    let thread = mac.store().thread(mailbox, row.thread_id).unwrap();
+                    let Some(shown) = thread.into_iter().find(|shown| shown.id == message) else {
+                        continue;
+                    };
+                    deleted.insert((at, shown.snippet));
                     let change = LabelChange {
                         message_ids: vec![message],
                         add: vec![server.label(mailbox, LabelRole::Trash)],
                         remove: vec![],
                     };
-                    let _ = mac.engine.change_labels(mailbox, vec![change], None).await;
+                    let changing = mac
+                        .engine
+                        .change_labels(mailbox, vec![change], Some(chosen));
+                    let _ = changing.await;
                 } else if let Ok(opened) = mac.engine.open_draft(mailbox, message).await {
                     let desk = desks.iter_mut().find(|d| d.mac == at && d.id == opened.id);
                     if let Some(desk) = desk {
@@ -1993,6 +2038,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
         office.note_returned();
         office.check_places();
         office.check_texts(launches == 2);
+        office.check_trash();
     }
 
     let drafts = mailboxes.map(|mailbox| (mailbox, server.drafts(mailbox)));
@@ -2238,44 +2284,53 @@ async fn a_restore_between_two_pages_loses_no_draft() {
     assert_eq!(mac.place(draft).0, DraftPlace::Server);
 }
 
+impl Mac {
+    /// Two windows that came to write the same draft, since the server kept the first one's text as
+    /// it and the second was opened from that. Returns both, and that Message. The Mac is offline.
+    async fn two_windows(&self) -> (Uuid, Uuid, Uuid) {
+        let draft = Uuid::now_v7();
+        self.write_and_save(draft, "start").await;
+        let original = self.message(draft);
+        self.save_elsewhere(original, "theirs");
+        self.server.lose_next_results();
+        // The answer is lost, and the save doesn't go again until a pull has brought the copy.
+        let asked = AtomicUsize::new(0);
+        let second = move |r: &Request| {
+            r.method == Method::Head && asked.fetch_add(1, Ordering::SeqCst) == 1
+        };
+        self.server
+            .fail_next(second, Ok(problem(502, "bad-gateway", None)));
+        self.write(draft, "mine").await;
+        let failed = self.recorder.count(false);
+        self.save(draft).await;
+        let recorder = &self.recorder;
+        recorder.until(|| recorder.count(false) > failed).await;
+        self.engine.sync_now();
+        let copy = || {
+            let drafts = self.server.drafts(self.mailbox);
+            let mut copies = drafts.iter().filter(|(_, raw)| read(raw).text == "mine");
+            copies.next().map(|(id, _)| *id)
+        };
+        let shows =
+            || copy().is_some_and(|id| self.store().thread(self.mailbox, id).unwrap().len() == 1);
+        self.recorder.until(shows).await;
+        let copy = copy().unwrap();
+        let second = self.open(copy).await.id;
+        assert_ne!(second, draft);
+        self.recorder.until(|| self.message(draft) == copy).await;
+        self.go_offline().await;
+        (draft, second, copy)
+    }
+}
+
 /// Two windows came to write the same draft, since the server kept the first one's text as it.
 #[tokio::test(start_paused = true)]
 async fn two_windows_on_one_draft_each_keep_what_they_say() {
     let mac = Mac::new().await;
-    let draft = Uuid::now_v7();
-    mac.write_and_save(draft, "start").await;
-    let original = mac.message(draft);
-    mac.save_elsewhere(original, "theirs");
-    mac.server.lose_next_results();
-    // The answer is lost, and the save doesn't go again until a pull has brought the copy.
-    let asked = AtomicUsize::new(0);
-    let second =
-        move |r: &Request| r.method == Method::Head && asked.fetch_add(1, Ordering::SeqCst) == 1;
-    mac.server
-        .fail_next(second, Ok(problem(502, "bad-gateway", None)));
-    mac.write(draft, "mine").await;
-    let failed = mac.recorder.count(false);
-    mac.save(draft).await;
-    let recorder = &mac.recorder;
-    recorder.until(|| recorder.count(false) > failed).await;
-    mac.engine.sync_now();
-    let copy = || {
-        let drafts = mac.server.drafts(mac.mailbox);
-        let mut copies = drafts.iter().filter(|(_, raw)| read(raw).text == "mine");
-        copies.next().map(|(id, _)| *id)
-    };
-    let shows = || copy().is_some_and(|id| mac.store().thread(mac.mailbox, id).unwrap().len() == 1);
-    mac.recorder.until(shows).await;
-    let copy = copy().unwrap();
-    let second = mac.open(copy).await.id;
-    assert_ne!(second, draft);
-    mac.recorder.until(|| mac.message(draft) == copy).await;
-    mac.go_offline().await;
+    let (draft, second, _) = mac.two_windows().await;
 
-    mac.write(second, "in the second window").await;
-    mac.save(second).await;
-    mac.write(draft, "in the first window").await;
-    mac.save(draft).await;
+    mac.write_and_save_as(second, "in the second window").await;
+    mac.write_and_save_as(draft, "in the first window").await;
     mac.go_online().await;
 
     let texts = ["in the first window", "in the second window", "theirs"];
@@ -3045,7 +3100,7 @@ impl Mac {
         (draft, original)
     }
 
-    async fn change(&self, changes: Vec<LabelChange>, as_of: Option<i64>) -> LabelsDone {
+    async fn change(&self, changes: Vec<LabelChange>, as_of: Option<Position>) -> LabelsDone {
         let done = self.engine.change_labels(self.mailbox, changes, as_of);
         done.await.unwrap()
     }
@@ -3070,7 +3125,7 @@ impl Mac {
         self.settle().await;
     }
 
-    async fn star(&self, message: Uuid, set: bool, as_of: Option<i64>) -> FlagDone {
+    async fn star(&self, message: Uuid, set: bool, as_of: Option<Position>) -> FlagDone {
         let ids = vec![message];
         let flag = Flag::Starred;
         let done = self
@@ -3381,7 +3436,7 @@ async fn a_draft_is_deleted_though_the_store_has_yet_to_hear_of_its_last_save() 
 }
 
 impl Mac {
-    fn position(&self) -> i64 {
+    fn position(&self) -> Position {
         self.store().outbox_position().unwrap()
     }
 }
@@ -3418,7 +3473,8 @@ async fn what_was_chosen_before_an_answer_and_made_after_it_follows_the_copy() {
     assert_eq!(mac.held(original), theirs);
 }
 
-/// Nothing is done between the answer and the choice either, so only the answer tells the two apart.
+/// Nothing is done between the answer and the choice either, so only the answer tells the two
+/// apart.
 #[tokio::test(start_paused = true)]
 async fn what_was_chosen_after_an_answer_is_for_the_message_named() {
     let mac = Mac::new().await;
@@ -3461,6 +3517,415 @@ async fn what_was_chosen_before_the_save_stays_with_the_first_message() {
         mac.settle().await;
         assert!(mac.is_starred(original), "answered: {is_answered}");
         assert!(!mac.is_starred(mac.saying("mine")));
+    }
+}
+
+impl Mac {
+    /// Moves the draft to Trash from its window, or as the list does.
+    async fn delete_from(&self, window: Option<Uuid>, message: Uuid) -> LabelsDone {
+        match window {
+            Some(draft) => {
+                let deleted = self.engine.trash_draft(self.mailbox, draft).await;
+                deleted.unwrap()
+            }
+            None => self.delete(vec![message]).await,
+        }
+    }
+
+    /// Undoes the change, makes it again and undoes it, and none of it touches this Message.
+    async fn undo_and_redo_leave(&self, done: &LabelsDone, message: &Message) {
+        self.undo(done).await;
+        assert_eq!(self.held(message.id), *message, "undone");
+        self.redo(done).await;
+        assert_eq!(self.held(message.id), *message, "made again");
+        self.undo(done).await;
+        assert_eq!(self.held(message.id), *message, "undone again");
+    }
+}
+
+/// All that this Mac has of the draft is saved, and it hasn't heard that another has gone on with
+/// it.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_draft_never_moves_what_another_mac_has_saved_in_it() {
+    for (from_its_window, is_offline) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "start").await;
+        let original = mac.message(draft);
+        let other = Mac::on(&mac.server, mac.mailbox).await;
+        let opened = other.open(original).await;
+        if is_offline {
+            mac.go_offline().await;
+            mac.server.set_offline(false);
+            other.write_and_save(opened.id, "theirs").await;
+            mac.server.set_offline(true);
+        } else {
+            other.write_and_save(opened.id, "theirs").await;
+        }
+        let theirs = mac.held(original);
+
+        let window = from_its_window.then_some(draft);
+        let deleted = mac.delete_from(window, original).await;
+        assert_eq!(deleted.changes.len(), 1, "for all this Mac knows");
+        let discarded = mac.engine.discard_draft(mac.mailbox, draft);
+        discarded.await.unwrap();
+        if is_offline {
+            mac.go_online().await;
+        }
+        mac.settle().await;
+
+        assert_eq!(mac.held(original), theirs);
+        assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
+        assert_eq!(mac.listed(LabelRole::Trash), [""; 0]);
+        assert_eq!(
+            (mac.unsent(), *mac.recorder.dropped.lock().unwrap()),
+            (0, 0)
+        );
+        mac.undo_and_redo_leave(&deleted, &theirs).await;
+        // The other Mac deletes it, which this one's undo has nothing to do with.
+        let trashed = other.delete(vec![original]).await;
+        assert_eq!(trashed.changes.len(), 1);
+        other.settle().await;
+        mac.idle_after(|| mac.engine.sync_now()).await;
+        let theirs = mac.held(original);
+        mac.undo_and_redo_leave(&deleted, &theirs).await;
+    }
+}
+
+/// With what was typed last, or with nothing, as when its window was emptied and closed. The server
+/// has taken the save when the other Mac's comes, just before the move.
+#[tokio::test(start_paused = true)]
+async fn a_save_from_elsewhere_between_a_save_and_its_move_stays_in_drafts() {
+    for content in [typed("mine"), DraftContent::default()] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "start").await;
+        let original = mac.message(draft);
+        let written = mac.engine.write_draft(mac.mailbox, draft, content);
+        written.await.unwrap();
+        let (answered, release) = mac.server.gate_answer(saves);
+        let deleted = mac.delete_from(Some(draft), original).await;
+        let discarded = mac.engine.discard_draft(mac.mailbox, draft);
+        discarded.await.unwrap();
+        answered.await.unwrap();
+        mac.save_elsewhere(original, "theirs");
+        let theirs = mac.held(original);
+        mac.idle_after(|| release.send(()).unwrap()).await;
+        mac.settle().await;
+
+        assert_eq!(mac.held(original), theirs);
+        assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
+        mac.undo_and_redo_leave(&deleted, &theirs).await;
+    }
+}
+
+/// Either window saves first, and either is deleted, before the server has heard of any of it.
+#[tokio::test(start_paused = true)]
+async fn deleting_one_of_two_windows_drafts_leaves_the_others() {
+    for (is_first_saved_first, is_first_deleted) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let mac = Mac::new().await;
+        let (first, second, copy) = mac.two_windows().await;
+        let mut windows = [(first, "first"), (second, "second")];
+        if !is_first_saved_first {
+            windows.reverse();
+        }
+        for (draft, text) in windows {
+            mac.write_and_save_as(draft, text).await;
+        }
+        let (window, gone, stays) = if is_first_deleted {
+            (first, "first", "second")
+        } else {
+            (second, "second", "first")
+        };
+        let deleted = mac.delete_from(Some(window), copy).await;
+        assert_eq!(deleted.changes.len(), 1);
+        mac.go_online().await;
+        mac.settle().await;
+
+        let (gone, stays) = (mac.saying(gone), mac.held(mac.saying(stays)));
+        let case = format!("{is_first_saved_first} {is_first_deleted}");
+        assert!(mac.is_in_trash(gone), "{case}");
+        assert!(!mac.is_in_trash(stays.id), "{case}");
+        mac.undo(&deleted).await;
+        assert!(!mac.is_in_trash(gone), "{case}");
+        mac.redo(&deleted).await;
+        assert!(mac.is_in_trash(gone), "{case}");
+        assert_eq!(mac.held(stays.id), stays, "{case}");
+    }
+}
+
+/// Both windows' drafts are deleted. The second is a change though the Message shows as in Trash.
+#[tokio::test(start_paused = true)]
+async fn deleting_both_of_two_windows_drafts_moves_both() {
+    let mac = Mac::new().await;
+    let (first, second, copy) = mac.two_windows().await;
+    mac.write_and_save_as(first, "first").await;
+    mac.write_and_save_as(second, "second").await;
+    for window in [second, first] {
+        let deleted = mac.delete_from(Some(window), copy).await;
+        assert_eq!(deleted.changes.len(), 1);
+    }
+    mac.go_online().await;
+    mac.settle().await;
+
+    assert!(mac.is_in_trash(mac.saying("first")));
+    assert!(mac.is_in_trash(mac.saying("second")));
+}
+
+/// What the list showed was the window's that saved last, whichever the server then kept as
+/// another.
+#[tokio::test(start_paused = true)]
+async fn what_the_list_does_with_two_windows_open_is_for_the_draft_it_showed() {
+    for is_first_last in [true, false] {
+        let mac = Mac::new().await;
+        let (first, second, copy) = mac.two_windows().await;
+        let mut windows = [(second, "second"), (first, "first")];
+        if !is_first_last {
+            windows.reverse();
+        }
+        for (draft, text) in windows {
+            mac.write_and_save_as(draft, text).await;
+        }
+        let chosen = Some(mac.position());
+        let starred = mac.star(copy, true, None).await;
+        let deleted = mac.delete(vec![copy]).await;
+        mac.go_online().await;
+        mac.settle().await;
+
+        let (shown, other) = (mac.saying(windows[1].1), mac.saying(windows[0].1));
+        assert!(mac.is_in_trash(shown) && mac.is_starred(shown));
+        assert!(!mac.is_in_trash(other) && !mac.is_starred(other));
+        mac.star(copy, false, starred.at).await;
+        mac.undo(&deleted).await;
+        assert!(!mac.is_in_trash(shown) && !mac.is_starred(shown));
+        // Chosen then, and made only now.
+        let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+        let change = LabelChange {
+            message_ids: vec![copy],
+            add: vec![trash],
+            remove: vec![],
+        };
+        mac.change(vec![change], chosen).await;
+        mac.settle().await;
+        assert!(mac.is_in_trash(shown) && !mac.is_in_trash(other));
+    }
+}
+
+/// The save behind the first is built again as that comes back, so its hash is another by then.
+#[tokio::test(start_paused = true)]
+async fn a_draft_deleted_between_two_conflicts_is_the_one_that_goes() {
+    for is_answered in [false, true] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "start").await;
+        let original = mac.message(draft);
+        mac.save_elsewhere(original, "theirs");
+        let (answered, release) = mac.server.gate_answer(saves);
+        mac.write_and_save_as(draft, "mine").await;
+        answered.await.unwrap();
+        let first = mac.saying("mine");
+        mac.write_and_save_as(draft, "mine, longer").await;
+        let deleted = if is_answered {
+            let (arrived, go_on) = mac.server.gate(saves);
+            release.send(()).unwrap();
+            arrived.await.unwrap();
+            let deleted = mac.delete_from(Some(draft), original).await;
+            mac.save_elsewhere(first, "theirs too");
+            go_on.send(()).unwrap();
+            deleted
+        } else {
+            let deleted = mac.delete_from(Some(draft), original).await;
+            mac.save_elsewhere(first, "theirs too");
+            release.send(()).unwrap();
+            deleted
+        };
+        mac.settle().await;
+
+        let second = mac.saying("mine, longer");
+        assert!(![original, first].contains(&second));
+        assert!(mac.is_in_trash(second), "answered: {is_answered}");
+        let theirs = [original, first].map(|id| mac.held(id));
+        mac.undo(&deleted).await;
+        assert!(!mac.is_in_trash(second));
+        mac.redo(&deleted).await;
+        assert!(mac.is_in_trash(second));
+        assert_eq!([original, first].map(|id| mac.held(id)), theirs);
+    }
+}
+
+/// Another Mac has sent it, with the text that this one shows or with another.
+#[tokio::test(start_paused = true)]
+async fn a_draft_since_sent_is_not_deleted() {
+    for is_changed in [false, true] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "start").await;
+        let original = mac.message(draft);
+        if is_changed {
+            mac.save_elsewhere(original, "theirs");
+        }
+        mac.server.edit(mac.mailbox, |mailbox| {
+            mailbox.sent.insert(original);
+        });
+        let sent = mac.server.label(mac.mailbox, LabelRole::Sent);
+        let become_sent = |message: &mut Message| message.labels = vec![sent];
+        mac.server.change(mac.mailbox, original, become_sent);
+        let message = mac.held(original);
+
+        let deleted = mac.delete(vec![original]).await;
+        mac.settle().await;
+
+        assert_eq!(mac.held(original), message);
+        assert_eq!(mac.shown(original).labels, [sent]);
+        mac.undo_and_redo_leave(&deleted, &message).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mail_deleted_along_with_a_draft_goes_whatever_became_of_that() {
+    let mac = Mac::new().await;
+    let mail = [mac.deliver("one"), mac.deliver("two")];
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let original = mac.message(draft);
+    mac.save_elsewhere(original, "theirs");
+    let theirs = mac.held(original);
+
+    let deleted = mac.delete(vec![mail[0], original, mail[1]]).await;
+    mac.settle().await;
+
+    assert_eq!(mail.map(|id| mac.is_in_trash(id)), [true; 2]);
+    assert_eq!(mac.held(original), theirs);
+    assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
+    mac.undo(&deleted).await;
+    assert_eq!(mail.map(|id| mac.is_in_trash(id)), [false; 2]);
+    mac.redo(&deleted).await;
+    assert_eq!(mail.map(|id| mac.is_in_trash(id)), [true; 2]);
+    assert_eq!(mac.held(original), theirs);
+}
+
+/// The other Mac's text came between the choice and the change. One chosen after that is for it.
+#[tokio::test(start_paused = true)]
+async fn a_draft_replaced_since_it_was_chosen_is_not_deleted() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let original = mac.message(draft);
+    let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+    let change = LabelChange {
+        message_ids: vec![original],
+        add: vec![trash],
+        remove: vec![],
+    };
+    let before = Some(mac.position());
+    mac.save_elsewhere(original, "theirs");
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    let theirs = mac.held(original);
+
+    let deleted = mac.change(vec![change.clone()], before).await;
+    assert_eq!(deleted, LabelsDone::default());
+    mac.settle().await;
+    assert_eq!(mac.held(original), theirs);
+
+    let after = Some(mac.position());
+    mac.change(vec![change], after).await;
+    mac.settle().await;
+    assert!(mac.is_in_trash(original));
+}
+
+/// Text of this Mac's own that the server has since taken is still the same draft.
+#[tokio::test(start_paused = true)]
+async fn an_undo_after_a_later_save_is_for_the_same_draft() {
+    let mac = Mac::new().await;
+    let work = mac.server.add_label(mac.mailbox, "Work");
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let message = mac.message(draft);
+    let change = LabelChange {
+        message_ids: vec![message],
+        add: vec![work],
+        remove: vec![],
+    };
+    let chosen = Some(mac.position());
+    let labelled = mac.change(vec![change], None).await;
+    mac.write_and_save(draft, "more").await;
+    mac.write_and_save(draft, "more still").await;
+    mac.settle().await;
+    let has_work = || mac.held(message).labels.contains(&work);
+    assert!(has_work());
+
+    mac.undo(&labelled).await;
+    assert!(!has_work());
+    mac.go_offline().await;
+    mac.write_and_save_as(draft, "and more").await;
+    mac.redo(&labelled).await;
+    mac.go_online().await;
+    mac.settle().await;
+    assert!(has_work());
+
+    // Chosen before all of those, and made only now.
+    let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+    let change = LabelChange {
+        message_ids: vec![message],
+        add: vec![trash],
+        remove: vec![],
+    };
+    mac.change(vec![change], chosen).await;
+    mac.settle().await;
+    assert!(mac.is_in_trash(message));
+}
+
+/// What it was written from is what the server still has, and that is deleted.
+#[tokio::test(start_paused = true)]
+async fn a_draft_whose_last_save_is_rejected_is_deleted_all_the_same() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "start").await;
+    let message = mac.message(draft);
+    mac.go_offline().await;
+    mac.write(draft, "mine").await;
+    let deleted = mac.delete_from(Some(draft), message).await;
+    mac.server.reject_next("too-large");
+    mac.go_online().await;
+    mac.settle().await;
+
+    assert!(mac.is_in_trash(message));
+    mac.undo(&deleted).await;
+    assert!(!mac.is_in_trash(message));
+}
+
+/// The move was answered, and hadn't synced, when the server was restored. It goes again, for the
+/// text that it was meant for and no other.
+#[tokio::test(start_paused = true)]
+async fn a_delete_sent_again_after_a_restore_is_still_for_the_same_text() {
+    for is_theirs in [false, true] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "start").await;
+        let original = mac.message(draft);
+        let start = mac.backup();
+        let (answered, release) = mac.server.gate_answer(to("/actions"));
+        mac.delete(vec![original]).await;
+        answered.await.unwrap();
+        mac.server.restore();
+        mac.server.edit(mac.mailbox, |mailbox| {
+            mailbox.messages = start;
+            mailbox.acted.clear();
+        });
+        if is_theirs {
+            mac.save_elsewhere(original, "theirs");
+        }
+        let _ = release.send(());
+        mac.engine.refresh_mailboxes();
+        mac.settle().await;
+        mac.idle_after(|| mac.engine.sync_now()).await;
+
+        assert_eq!(mac.is_in_trash(original), !is_theirs);
+        assert_eq!(mac.unsent(), 0);
     }
 }
 

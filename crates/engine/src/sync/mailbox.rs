@@ -193,8 +193,8 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
     }
 }
 
-/// The History the server is in, if the store's copy of the Mailbox is of it. Until it is, no Action
-/// goes.
+/// The History the server is in, if the store's copy of the Mailbox is of it. Until it is, no
+/// Action goes.
 pub(super) async fn sendable_in(cx: &Context, mailbox_id: Uuid) -> Result<Option<Uuid>, Failure> {
     let last = last_history(cx).await?;
     let synced = read(&cx.store, move |s| s.synced_history(mailbox_id)).await?;

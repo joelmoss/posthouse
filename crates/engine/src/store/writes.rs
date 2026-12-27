@@ -11,7 +11,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::drafts::{shown_new, waiting_in_thread};
-use super::outbox::{Shown, waiting_on_thread};
+use super::outbox::{Position, Shown, waiting_on_thread};
 use super::reads::{LABELS_OF, labels_of, system_label};
 use super::{Error, LastMe, Result, View, role_name};
 
@@ -303,9 +303,9 @@ impl<'a> Writes<'a> {
         self.put_message(mailbox_id, message, true)
     }
 
-    /// Keeps a page of Messages from the server in this History, at `now`, and whatever text a draft
-    /// here has that they show the server to have lost. With `replace`, whatever version the store
-    /// holds, as [`Writes::replace_message`] does.
+    /// Keeps a page of Messages from the server in this History, at `now`, and whatever text a
+    /// draft here has that they show the server to have lost. With `replace`, whatever version the
+    /// store holds, as [`Writes::replace_message`] does.
     pub(crate) fn take_page(
         &self,
         mailbox_id: Uuid,
@@ -328,30 +328,37 @@ impl<'a> Writes<'a> {
 
     fn put_message(&self, mailbox_id: Uuid, message: &Message, replace: bool) -> Result<()> {
         self.require_mailbox(mailbox_id)?;
-        let held: Option<(i64, Uuid)> = self
+        let held: Option<(i64, Uuid, bool, Position)> = self
             .tx
             .prepare_cached(
-                "SELECT version, thread_id FROM messages WHERE mailbox_id = ?1 AND id = ?2",
+                "SELECT version, thread_id, raw = ?3, raw_since FROM messages
+                 WHERE mailbox_id = ?1 AND id = ?2",
             )?
-            .query_row(params![mailbox_id, message.id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+            .query_row(params![mailbox_id, message.id, message.raw], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .optional()?;
         if !replace
-            && let Some((version, _)) = held
+            && let Some((version, ..)) = held
             && version >= message.version
         {
             return Ok(());
         }
+        let raw_since = match held {
+            None => Position::START,
+            Some((_, _, true, since)) => since,
+            Some((.., since)) if self.is_own_text(mailbox_id, message)? => since,
+            Some(_) => self.take_position()?,
+        };
 
         self.tx
             .prepare_cached(
                 r#"INSERT OR REPLACE INTO messages (
                      mailbox_id, id, thread_id, version, raw, size, received_at, date,
                      "from", "to", cc, reply_to, subject, message_id, snippet,
-                     attachments, read, starred, answered)
+                     attachments, read, starred, answered, raw_since)
                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19)"#,
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20)"#,
             )?
             .execute(params![
                 mailbox_id,
@@ -373,6 +380,7 @@ impl<'a> Writes<'a> {
                 message.flags.contains(&Flag::Read),
                 message.flags.contains(&Flag::Starred),
                 message.flags.contains(&Flag::Answered),
+                raw_since,
             ])?;
 
         // Its Labels replace the ones held.
@@ -389,7 +397,7 @@ impl<'a> Writes<'a> {
 
         self.touch(mailbox_id, message.thread_id);
         match held {
-            Some((_, old_thread)) => {
+            Some((_, old_thread, ..)) => {
                 self.touch(mailbox_id, old_thread);
                 Ok(())
             }
@@ -515,7 +523,7 @@ impl<'a> Writes<'a> {
             .tx
             .prepare_cached(
                 r#"SELECT received_at, subject, snippet, "from", "to", cc, read,
-                     starred, answered, id, version
+                     starred, answered, id, version, raw
                    FROM messages WHERE mailbox_id = ?1 AND thread_id = ?2
                    ORDER BY received_at, id"#,
             )?
@@ -527,6 +535,7 @@ impl<'a> Writes<'a> {
                     people: [row.get(3)?, row.get(4)?, row.get(5)?],
                     shown: Shown {
                         version: row.get(10)?,
+                        raw: row.get(11)?,
                         read: row.get(6)?,
                         starred: row.get(7)?,
                         answered: row.get(8)?,

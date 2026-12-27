@@ -670,8 +670,8 @@ mod tests {
         sent.map(|response| response.status)
     }
 
-    /// The whole of a small body is handed over at once, to a server that never says a word, or that
-    /// stops part-way through its answer.
+    /// The whole of a small body is handed over at once, to a server that never says a word, or
+    /// that stops part-way through its answer.
     #[tokio::test]
     async fn a_small_upload_is_given_up_as_soon_as_a_large_one() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

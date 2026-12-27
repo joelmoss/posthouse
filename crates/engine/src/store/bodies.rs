@@ -43,9 +43,9 @@ pub(super) fn body_source(
 }
 
 impl Store {
-    /// Where the Message's raw message comes from, or `None` if the Mailbox has no Message with this
-    /// ID. A Device chooses the ID of a draft, so another Mailbox may have one too. For a draft with
-    /// a save waiting, that is the save's, which [`Store::draft_raw`] holds.
+    /// Where the Message's raw message comes from, or `None` if the Mailbox has no Message with
+    /// this ID. A Device chooses the ID of a draft, so another Mailbox may have one too. For a
+    /// draft with a save waiting, that is the save's, which [`Store::draft_raw`] holds.
     pub fn body_source(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<BodySource>> {
         self.readers.read(|conn| {
             let conn = conn.unchecked_transaction()?;

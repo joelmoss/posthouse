@@ -57,7 +57,7 @@ store.write(move |w| {
 | `last_me` | What the last `/v1/me` said: the User the store belongs to, and the server's History. A sign-in records it before the first sync. It is empty in an older store until its next `/v1/me` |
 | `mailboxes` | Each Mailbox from `/v1/me`, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
 | `labels` | Each Label, as the protocol sends it, and after which Action it came |
-| `messages` | Each Message as the server last described it, with every field in section 6 of the sync spec, and the History that says so |
+| `messages` | Each Message as the server last described it, with every field in section 6 of the sync spec, the History that says so, and where the outbox stood when another Device's text came into a draft |
 | `message_labels` | The Labels each Message carries |
 | `threads` | One row for a Thread's Messages in Trash and one for the rest, if it has any, with the outbox laid over them |
 | `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages, and which of the Thread's rows the View lists. A Message in Trash counts only towards Trash |
@@ -65,8 +65,9 @@ store.write(move |w| {
 | `outbox_messages` | The Messages each Action in the outbox names |
 | `outbox_drafts` | The `save_draft`s in the outbox, with what each one's Message says, and whether it has been tried |
 | `drafts` | Each draft being written here, as typed, the hash of the raw message that holds all of it, if one was queued or opened, that of the one it was written from, and the History the server had it in, if its Mailbox has gone |
-| `drafts_saved_as` | The last 1,000 times that the server kept a save as another Message: which it was and is, and the positions in the outbox of what had been done to it since that save, for what was chosen before the answer and for an undo |
-| `drafts_forgotten` | The last position in the outbox that a row since dropped from `drafts_saved_as` was for |
+| `drafts_meant` | Which text of a draft each of the last 1,000 changes of drafts' Labels was for, and what it is by now, for an undo |
+| `drafts_saved_as` | The last 1,000 times that the server kept a save as another Message: which it was and is, and the positions in the outbox where what it showed was that save or one written from it |
+| `drafts_forgotten` | The last position in the outbox that a row since dropped from `drafts_meant` or `drafts_saved_as` was for |
 | `draft_raws` | The raw messages of the drafts written or opened here, while a draft or a save names them |
 | `outbox_labels` | The Actions in the outbox that make, rename or delete a Label, and which |
 | `replaced_labels` | The IDs that Labels were known by here before the server's took their place |
@@ -205,8 +206,8 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
 - **When it was chosen.** A draft among the Messages [may be another by now](#drafts). So the app
   reads `outbox_position()` as the person chooses something, and gives that as `as_of` once the
   changes before it have been made.
-- **Undoing one,** or making it again, is another Action. It gives the Messages as the first did, and
-  as `as_of` the `at` that `set_flag`, `change_labels` or `trash_draft` returned for that.
+- **Undoing one,** or making it again, is another Action. It gives the Messages as the first did,
+  and as `as_of` the `at` that `set_flag`, `change_labels` or `trash_draft` returned for that.
 - **Labels.** `Engine::change_labels(mailbox, changes)` queues a `change_labels` for
   the Messages that each `LabelChange` alters, all in one write. It returns what
   that did to them, with one `LabelChange` for each set of Labels that came and
@@ -246,14 +247,13 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
   does to a Message on the Device. It passes over a Message whose stored version is the one in
   the Action's result or later, in the same History: that copy has the change already, and may
   have later ones that the Action would undo.
-- **Sending.** A Mailbox's sync sends its outbox first, in order, a batch at a
-  time, then pulls changes. A [draft's save](#drafts) goes by itself. It pulls first if the store's copy isn't of the History
-  the server is in, as before a first sync has ended or after a restore. An Action
-  taken while the loop is idle wakes it. One taken while the loop waits after a
-  failure doesn't cut that wait short. When the server can't take a batch (a `400`
-  or a `500`), the Mailbox still pulls changes, so mail keeps arriving, and the
-  batch is tried again on the next pass. When it answers for only the first of them, those
-  results are kept and the rest go in the next batch.
+- **Sending.** A Mailbox's sync sends its outbox first, in order, a batch at a time, then pulls
+  changes. A [draft's save](#drafts) goes by itself. It pulls first if the store's copy isn't of the
+  History the server is in, as before a first sync has ended or after a restore. An Action taken
+  while the loop is idle wakes it. One taken while the loop waits after a failure doesn't cut that
+  wait short. When the server can't take a batch (a `400` or a `500`), the Mailbox still pulls
+  changes, so mail keeps arriving, and the batch is tried again on the next pass. When it answers
+  for only the first of them, those results are kept and the rest go in the next batch.
 - **Leaving.** An Action leaves once the store has synced the version in its
   result, in the same History, in the write that brings that version in.
 - **A Resync** keeps the outbox.
@@ -273,19 +273,20 @@ spec, [section 9](specs/sync-protocol.md#9-actions)). The code is in
 - **A Label that is gone** is passed over, as on the server. A move already waiting
   when its Label goes shows as the server will leave it: out of where it was, and in the
   Inbox if it has nothing else.
-- **Given up.** An Action the server rejects, one that has waited over 90 days, and
-  one for a Mailbox the User can't open any more move to `dropped_actions`, and
-  their effect goes. A draft's save that has waited so long isn't given up: it goes under a new ID.
-  Nor is one rejected with `raw-not-uploaded`, which is uploaded and tried again. The observer hears `actions_dropped`. The app says which and
-  why, then calls `forget_dropped_actions`. A store that becomes another User's
+- **Given up.** An Action the server rejects, one that has waited over 90 days, and one for a
+  Mailbox the User can't open any more move to `dropped_actions`, and their effect goes. A draft's
+  save that has waited so long isn't given up: it goes under a new ID. Nor is one rejected with
+  `raw-not-uploaded`, which is uploaded and tried again. The observer hears `actions_dropped`. The
+  app says which and why, then calls `forget_dropped_actions`. A store that becomes another User's
   forgets them.
 - **An older engine** can't read an Action added since, so the store's version went up with
-  `change_labels`, again with those that change a Label, and again with `save_draft`. An older app then says to update,
-  and nothing waiting is lost.
-- **Deleting the store** loses what hasn't been sent. `unsent_actions()` says how
-  many, drafts with something typed since their last save included, so the app can warn before a sign-out. A `device-revoked` still deletes it
-  ([ADR 0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)), and
-  `signed_out` [says how many went](#signing-out).
+  `change_labels`, again with those that change a Label, and again with `save_draft`. An older app
+  then says to update, and nothing waiting is lost.
+- **Deleting the store** loses what hasn't been sent. `unsent_actions()` says how many, drafts with
+  something typed since their last save included, so the app can warn before a sign-out. A
+  `device-revoked` still deletes it ([ADR
+  0027](adr/0027-keep-the-store-until-someone-says-otherwise.md)), and `signed_out` [says how many
+  went](#signing-out).
 
 `crates/engine/tests/outbox.rs` tests this against `FakeServer`, and `crates/e2e`
 runs two Devices against the real server.
@@ -296,119 +297,134 @@ A person writes a draft in the app, and the engine keeps it. The code is in
 `crates/engine/src/store/drafts.rs`, and `crates/mime/src/draft.rs` builds the raw message and reads
 it back.
 
-- **Writing.** `write_draft(mailbox, id, content)` keeps what has been typed, in the store, before it
-  returns. The app does this within a second or so of a change, so little is lost if it is killed. It
-  chooses `id` for a new draft, and calls it that from then on. That isn't the Message's ID, which
-  [can change](specs/sync-protocol.md#drafts). A new draft with nothing in it isn't begun. It works
-  even if the Mailbox has gone meanwhile.
-- **Saving.** `save_draft(mailbox, id)` builds the raw message and queues a `save_draft`, if anything
-  has changed since the last one. The app calls it after a pause and as the window closes. Until the
-  save is tried, the next one takes its place in the outbox, with the same ID and `base_raw`. A save is
-  marked as tried in the write that begins its upload, so one that is on its way always gets there,
-  even if the person goes on typing for longer than an upload takes. What is typed meanwhile is one
-  more save, behind it. A save only ever takes the place of one of the same open draft: two windows
-  can come to write one Message, when the server kept a save of the first as the draft the second has.
-- **Sending a save** is in `crates/engine/src/sync/uploads.rs`. Each Mailbox saves one draft at a time,
-  uploading its raw message and then sending its Action, beside the passes that send every other Action
-  and fetch mail. So neither waits for the other, however slow the server is to take one. A save goes
-  once whatever was done to the draft before it has been answered. The status stays `Syncing` until
-  all are done.
-- **A save that fails,** in its upload or as the server applies it, waits by itself, longer each time,
-  and the status says why. If the server said when to come back, with `Retry-After`, or the store
-  takes no writes, as on a full disk, every save waits. `sync_now()`, `network_changed()` and
-  `woke()` end the waits.
-- **What may pass a save that waits** is said in one place, `Held::stops` in `store/outbox.rs`. What is
-  done to a Message keeps its order. Labels compete for names, so making, renaming and deleting them
-  keeps its order too. Putting a Label on mail comes after the change that made, renamed or deleted
-  it. Mail that loses its last Label goes to the Inbox, so deleting any Label keeps its order with every
-  change of the Labels on mail. Everything else goes ahead, so deleting a draft that waits holds up
-  no other delete.
-- **How long an upload takes** doesn't matter, but it ends once a minute passes with none of it sent.
-  Once the last of it is handed over, the answer has a minute, and up to four more for a large one,
-  which the network may still be sending.
-- **Quitting.** `finish_saves()` is for an app that is quitting: it gives the saves up to three seconds
-  to go before `stop()`. It doesn't wait for those that wait after a failure.
+- **Writing.** `write_draft(mailbox, id, content)` keeps what has been typed, in the store, before
+  it returns. The app does this within a second or so of a change, so little is lost if it is
+  killed. It chooses `id` for a new draft, and calls it that from then on. That isn't the Message's
+  ID, which [can change](specs/sync-protocol.md#drafts). A new draft with nothing in it isn't begun.
+  It works even if the Mailbox has gone meanwhile.
+- **Saving.** `save_draft(mailbox, id)` builds the raw message and queues a `save_draft`, if
+  anything has changed since the last one. The app calls it after a pause and as the window closes.
+  Until the save is tried, the next one takes its place in the outbox, with the same ID and
+  `base_raw`. A save is marked as tried in the write that begins its upload, so one that is on its
+  way always gets there, even if the person goes on typing for longer than an upload takes. What is
+  typed meanwhile is one more save, behind it. A save only ever takes the place of one of the same
+  open draft: two windows can come to write one Message, when the server kept a save of the first as
+  the draft the second has.
+- **Sending a save** is in `crates/engine/src/sync/uploads.rs`. Each Mailbox saves one draft at a
+  time, uploading its raw message and then sending its Action, beside the passes that send every
+  other Action and fetch mail. So neither waits for the other, however slow the server is to take
+  one. A save goes once whatever was done to the draft before it has been answered. The status stays
+  `Syncing` until all are done.
+- **A save that fails,** in its upload or as the server applies it, waits by itself, longer each
+  time, and the status says why. If the server said when to come back, with `Retry-After`, or the
+  store takes no writes, as on a full disk, every save waits. Neither a save that was under way nor
+  a shorter wait asked of another ends that sooner. `sync_now()`, `network_changed()` and `woke()`
+  end the waits.
+- **What may pass a save that waits** is said in one place, `Held::stops` in `store/outbox.rs`. What
+  is done to a Message keeps its order. Labels compete for names, so making, renaming and deleting
+  them keeps its order too. Putting a Label on mail comes after the change that made, renamed or
+  deleted it. Mail that loses its last Label goes to the Inbox, so deleting any Label keeps its
+  order with every change of the Labels on mail. Everything else goes ahead, so deleting a draft
+  that waits holds up no other delete.
+- **How long an upload takes** doesn't matter, but it ends once a minute passes with none of it
+  sent. Once the last of it is handed over, the answer has a minute, and up to four more for a large
+  one, which the network may still be sending.
+- **Quitting.** `finish_saves()` is for an app that is quitting: it gives the saves up to three
+  seconds to go before `stop()`. It doesn't wait for those that wait after a failure.
 - **Where its text is** is never noted, only worked out, by one question that everything else asks
   before it forgets a draft, saves it or says that it is safe. A draft with no `raw` has text to be
   saved, and is here alone, as when it is too large, was rejected or has lost its Mailbox. Otherwise
   it is on the server if the server's Message has that very `raw`, or the server has answered a save
   of it. It is on its way if a save waits. If none of these is so, another Device has replaced or
-  deleted it since, which `draft_state` says too. A copy from before a restore says only that the next
-  sync will tell, or that the text is here alone if the Mailbox has gone.
-- **Deleting one from its window** is `trash_draft`, which names the draft, not its Message. It queues
-  the last save and the move to Trash in one write, so if the server keeps that save as another
-  Message, the move is for that one, and what another Device wrote stays in Drafts. If another Device
-  has already replaced the draft, and nothing written here since is on its way, as when nothing was or
-  it is too large, `trash_draft` moves nothing. It asks whether the server has what the draft was
-  written from, which `is_replaced` in `draft_state` says too, so the window then offers no Delete.
-- **One that shows nowhere,** such as a new one too large to save, can't be found again. The app asks
-  before its window closes, and `discard_draft` then forgets it. `stranded_drafts` names any left when
-  the app was killed, whose draft was deleted elsewhere, or that a restore lost with its Mailbox, and
-  the app opens their windows.
+  deleted it since, which `draft_state` says too. A copy from before a restore says only that the
+  next sync will tell, or that the text is here alone if the Mailbox has gone.
+- **A change of Labels is for one text of a draft,** and [names
+  it](specs/sync-protocol.md#changing-the-labels-of-a-draft). So nothing that is done to what one
+  Mac or window has of a draft is done to what another has, in whatever order the server hears of
+  them. The code is in `crates/engine/src/store/meant.rs`. From a list, the text is the one that
+  showed `as_of` the choice, or what was saved here in its place since. If another Device's came
+  between, nothing is queued. A draft that a sync has given another Device's text says in
+  `raw_since` when that was.
+- **Deleting one from its window** is `trash_draft`, which names the draft, not its Message. It
+  queues the last save and the move to Trash, which is for the text of that save. If the server
+  keeps that as another Message, the move is for that one. If the text is too large to save, the
+  move is for what the draft was written from, and the rest stays here until `discard_draft`, so the
+  app asks first. Where another Device, or another window's save, is known to have replaced what the
+  draft was written from, `trash_draft` moves nothing. `is_replaced` in `draft_state` says so too,
+  and the window then offers no Delete.
+- **One that shows nowhere,** such as a new one too large to save, can't be found again. The app
+  asks before its window closes, and `discard_draft` then forgets it. `stranded_drafts` names any
+  left when the app was killed, whose draft was deleted elsewhere, or that a restore lost with its
+  Mailbox, and the app opens their windows.
 - **Showing it.** What the last save says is laid over the server's copy, as the rest of the outbox
-  is. One the server has yet to hear of shows in a Thread with its own ID, under Drafts, and is Read.
-  Every other Action works on it as on any Message.
+  is. One the server has yet to hear of shows in a Thread with its own ID, under Drafts, and is
+  Read. Every other Action works on it as on any Message.
 - **Opening.** `open_draft(mailbox, message)` gives the draft and what to call it. What was written
   here is what opens, if it isn't saved yet or the server's copy is still that. Otherwise its raw
   message is read, downloaded first if need be, with its Bcc. `draft_of` says which draft a Message
-  is, so that the app can bring its window forward. A draft that holds more than plain text, such
-  as an attachment, HTML or what it replies to, fails with `DraftNotPlain`, since a save would lose
-  that. One that was deleted while it downloaded fails with `NotFound`, and one that changed is read
-  again.
+  is, so that the app can bring its window forward. A draft that holds more than plain text, such as
+  an attachment, HTML or what it replies to, fails with `DraftNotPlain`, since a save would lose
+  that. One that is in Trash, or was deleted while it downloaded, fails with `NotFound`, and one
+  that changed is read again.
 - **Nothing is written over.** The engine never changes the text of an open draft. If another Device
   has saved it, the next save here comes back with `saved_as`, and `draft_saved_as` points the draft
   and whatever waits for it at the copy. A save already waiting is built again, with the copy's own
   `Message-ID`.
-- **What was done to a draft** is for whichever Message the person meant. What they chose since the
-  save that came back with `saved_as` is for the copy. What they chose before it, or once the answer
-  was here, is for the Message it named. That goes by where the outbox stood as they chose it, not by
-  when the change is made, both while it waits in the outbox and as it joins it. An answer takes a
-  position of its own, so a choice is always before it or after it. An undo or a redo goes by when
-  the first change was chosen. `drafts_saved_as` keeps what that takes, since an undo can come long
-  after the Action and the draft's window have gone. Only the last 1,000 are kept, since the engine
-  can't tell which undos the app still holds. An undo from before those does nothing, as it could be
-  for another Device's draft. `drafts_forgotten` says where that begins.
-  `messages_now(mailbox, messages, at)` says which Messages a change is for, so that the app can show
-  one that has yet to be made.
-- **What isn't lost.** On `start()`, a draft typed and never saved is saved. A save waits however long
-  the Mac is offline. If the server rejects one, or its Mailbox goes, the person is told, and the text
-  stays in `drafts` to be saved again. A draft over 25 MB fails with `DraftTooLarge` and stays here.
-- **After a restore of the server,** a draft written or opened here that it lost is saved again as the
-  Resync ends, under the ID it had. If the server has it with an older text, both are kept. A
-  Message's row says which History it came from. So as it is replaced or goes, in that same write, the
-  store can tell a restore from another Device's save: if the History is the same, it was the other
-  Device, and there is nothing to keep. When a whole Mailbox goes, each draft notes its Message's
-  History first, so the same question has its answer should the Mailbox return.
-- **Two things are accepted** when a Mailbox goes from here, which only a restore or lost access does:
+- **What was done to a draft** follows the text it was for. A change of Labels that waits is for the
+  raw message it names: it goes with the save of that, or of one written from it, to the copy. An
+  undo or a redo of one is for the text that `drafts_meant` has, which follows each save made here.
+- **A change of Flags** names no text, so it goes by where the outbox stood as it was chosen. If
+  what the draft showed then was the save that came back with `saved_as`, or one written from it, it
+  is for the copy. If it was chosen before that save, once the answer was here, or while another
+  window's save was the last, it is for the Message it named. An answer takes a position of its own,
+  so a choice is always before it or after it. An undo or a redo goes by when the first change was
+  chosen.
+- **What an undo needs** is kept apart from the outbox, since it can come long after the Action and
+  the draft's window have gone. Only the last 1,000 are kept, since the engine can't tell which
+  undos the app still holds. An undo from before those does nothing, as it could be for another
+  Device's draft. `drafts_forgotten` says where that begins. `messages_now(mailbox, messages, at)`
+  says which Messages a change is for, so that the app can show one that has yet to be made.
+- **What isn't lost.** On `start()`, a draft typed and never saved is saved. A save waits however
+  long the Mac is offline. If the server rejects one, or its Mailbox goes, the person is told, and
+  the text stays in `drafts` to be saved again. A draft over 25 MB fails with `DraftTooLarge` and
+  stays here.
+- **After a restore of the server,** a draft written or opened here that it lost is saved again as
+  the Resync ends, under the ID it had. If the server has it with an older text, both are kept. A
+  Message's row says which History it came from. So as it is replaced or goes, in that same write,
+  the store can tell a restore from another Device's save: if the History is the same, it was the
+  other Device, and there is nothing to keep. When a whole Mailbox goes, each draft notes its
+  Message's History first, so the same question has its answer should the Mailbox return.
+- **Two things are accepted** when a Mailbox goes from here, which only a restore or lost access
+  does:
   - If the answer to a save was lost and more was typed after it, and then the Mailbox goes and
     returns, both texts can be there as two drafts. The store can't know whether the server applied
     the first one, and nothing is lost.
-  - The drafts of a Mailbox that never returns stay in the store. After a later restore they count as
-    here alone, so the app opens their windows. Nothing takes a User's access to a Mailbox away yet.
-    What does will have to say when these go.
+  - The drafts of a Mailbox that never returns stay in the store. After a later restore they count
+    as here alone, so the app opens their windows. Nothing takes a User's access to a Mailbox away
+    yet. What does will have to say when these go.
 - **Its raw message** is plain text in UTF-8, in ASCII lines that end in CRLF. They are at most 78
   characters, but for an address or a quoted name that is longer. So no mail server on the way has a
-  reason to change it, which would break its signature. A name or a
-  subject that isn't plain is in encoded words, and a control character or a line break in one is a
-  space, so nothing pasted can begin a header. Someone who isn't an address yet, such as `ann`, is kept
-  in the header as a name with no address, and comes back as typed. So is an address with letters
-  outside ASCII, which mail can't yet be sent to from here.
-- **The same draft gives the same bytes.** Its `Date` is when it was last changed. Its `Message-ID` is
-  made once, and again only when a save becomes another draft. Both are kept with it.
+  reason to change it, which would break its signature. A name or a subject that isn't plain is in
+  encoded words, and a control character or a line break in one is a space, so nothing pasted can
+  begin a header. Someone who isn't an address yet, such as `ann`, is kept in the header as a name
+  with no address, and comes back as typed. So is an address with letters outside ASCII, which mail
+  can't yet be sent to from here.
+- **The same draft gives the same bytes.** Its `Date` is when it was last changed. Its `Message-ID`
+  is made once, and again only when a save becomes another draft. Both are kept with it.
 - **Recipients** are parted by commas, semicolons and line breaks. Only a quoted part holds any of
   those: one that opens where a recipient begins, and closes before an address, a separator or the
   end. Any other quote or bracket is a character like the rest, so it takes nobody with it. A name
   that isn't quoted can't hold someone else's address, as `Ann <ann@example.org> Bob
-  <bob@example.org>` does with its comma forgotten. That is kept as typed, like `ann`, and the server
-  refuses to send it.
+  <bob@example.org>` does with its comma forgotten. That is kept as typed, like `ann`, and the
+  server refuses to send it.
 - **Its bytes**, whether built or opened here, are in `draft_raws`, in the store, so they are there
   exactly when the save is. The files in `bodies/` are for what has been downloaded.
 
-`crates/engine/tests/drafts.rs` tests this against `FakeServer`, and `crates/mime/tests/drafts.rs` the
-raw message. Each has a test that does things at random and checks that nothing typed is lost.
-Another does things to Labels, mail and drafts at random on two
-Macs, one whose saves are slow and fail, and checks that both end the same.
-`POSTHOUSE_DRAFT_SEEDS=0..1000`, `POSTHOUSE_ORDER_SEEDS=0..1000` and `POSTHOUSE_RECIPIENT_RUNS=1000000` run more of them.
+`crates/engine/tests/drafts.rs` tests this against `FakeServer`, and `crates/mime/tests/drafts.rs`
+the raw message. Each has a test that does things at random and checks that nothing typed is lost.
+Another does things to Labels, mail and drafts at random on two Macs, one whose saves are slow and
+fail, and checks that both end the same. `POSTHOUSE_DRAFT_SEEDS=0..1000`,
+`POSTHOUSE_ORDER_SEEDS=0..1000` and `POSTHOUSE_RECIPIENT_RUNS=1000000` run more of them.
 
 ## Sync
 
@@ -1005,11 +1021,11 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
 
 ### What it exports
 
-- `Auth` and `Engine`, as objects. `Engine` takes the engine's calls and its
-  reads: `mailboxes()`, `labels(mailbox_id)`, `row_count(view)`,
-  `rows(view, offset, limit)` and `thread(mailbox_id, thread_id)`, the
-  Thread's Messages, with `unsent_actions()`, `dropped_actions()`, `draft_of()`,
-  `draft_state()`, `outbox_position()` and `messages_now()`. The app reads through `Engine`, with no store object.
+- `Auth` and `Engine`, as objects. `Engine` takes the engine's calls and its reads: `mailboxes()`,
+  `labels(mailbox_id)`, `row_count(view)`, `rows(view, offset, limit)` and `thread(mailbox_id,
+  thread_id)`, the Thread's Messages, with `unsent_actions()`, `dropped_actions()`, `draft_of()`,
+  `draft_state()`, `outbox_position()` and `messages_now()`. The app reads through `Engine`, with no
+  store object.
 - `TokenStore`, `Observer` and `EngineLogger`, as traits the app implements.
   `TokenStore.save` throws a `TokenSaveError` when it can't keep a pair.
 - Records for the token pair, Mailboxes, Labels (`MailLabel`), Views
@@ -1074,8 +1090,8 @@ Device ID, never a token.
    `thread` for a Thread's Messages, and `body` and `part` for the reader.
 6. **Write.** Pick a new ID for a new draft, or call `openDraft` for one in Drafts. Call
    `writeDraft` as the person types and `saveDraft` once they pause. `draftState` says how far it
-   has got. Before quitting, call `finishSaves()`, then `stop()`. Every call that opens a Message or a draft names its Mailbox too, because two
-   Mailboxes can hold the same ID.
+   has got. Before quitting, call `finishSaves()`, then `stop()`. Every call that opens a Message or
+   a draft names its Mailbox too, because two Mailboxes can hold the same ID.
 7. **Sign out.** Call `signOut()`. The engine deletes its data and the
    stream hears `signedOut`. After `signedOut(.signInAgain)` the data is still
    there, so don't delete it.

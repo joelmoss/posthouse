@@ -29,6 +29,20 @@ fn tidy_label_name(name: &str) -> String {
         .join("/")
 }
 
+/// Whether a change of Labels is for a Message with this raw message and these Labels, when it was
+/// meant for a draft that said `meant`. It is for no other text, nor for mail that has been sent,
+/// whatever it says. `drafts` and `sent` are the Mailbox's Labels with those roles.
+pub fn is_meant_for(
+    meant: &str,
+    raw: &str,
+    labels: &[Uuid],
+    drafts: Option<Uuid>,
+    sent: Option<Uuid>,
+) -> bool {
+    let has = |label: Option<Uuid>| label.is_some_and(|label| labels.contains(&label));
+    meant == raw && (has(drafts) || !has(sent))
+}
+
 /// Why a Label can't have a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabelNameRefusal<'l> {

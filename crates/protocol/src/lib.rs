@@ -6,12 +6,14 @@
 
 mod label;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use label::{
-    LabelNameRefusal, change_labels_of, free_label_name, kept_label_name, label_name_key,
-    rename_labels,
+    LabelNameRefusal, change_labels_of, free_label_name, is_meant_for, kept_label_name,
+    label_name_key, rename_labels,
 };
 
 /// `GET /v1/me`: what the User can open (section 3).
@@ -332,6 +334,11 @@ pub enum Change {
         message_ids: Vec<Uuid>,
         add: Vec<Uuid>,
         remove: Vec<Uuid>,
+        /// The `raw` that each draft among them had for the person who chose this. One with another
+        /// by now, or that has been sent, is passed over ([`is_meant_for`]). An app from before
+        /// this leaves it out.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        drafts: BTreeMap<Uuid, String>,
     },
     /// Sets and clears Flags on each Message. A Flag in both lists is
     /// cleared.
@@ -351,8 +358,8 @@ pub enum Change {
     },
     /// Takes the Label off every Message, and removes it.
     DeleteLabel { label_id: Uuid },
-    /// Makes a draft, or puts a new raw message in the place of the one it has. The raw message must
-    /// be uploaded already.
+    /// Makes a draft, or puts a new raw message in the place of the one it has. The raw message
+    /// must be uploaded already.
     SaveDraft {
         /// The draft's ID, which the Device chose.
         message_id: Uuid,

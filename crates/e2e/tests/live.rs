@@ -213,8 +213,8 @@ async fn what_two_devices_do_to_a_message_reaches_both(db: PgPool) {
     }
 }
 
-/// One Device writes a draft, and the other opens it, Bcc and all, and saves it over. The first then
-/// saves what it had meanwhile, and both are kept.
+/// One Device writes a draft, and the other opens it, Bcc and all, and saves it over. The first
+/// then saves what it had meanwhile, and both are kept.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_draft_is_written_on_one_device_and_opened_on_another(db: PgPool) {
     let mailbox = mailbox_at(&db, ADDRESS).await;

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, role FROM labels\n         WHERE mailbox_id = $1 AND (id = ANY($2) OR id = ANY($3) OR role = 'inbox')",
+  "query": "SELECT id, role FROM labels\n         WHERE mailbox_id = $1\n           AND (id = ANY($2) OR id = ANY($3) OR role IN ('inbox', 'drafts', 'sent'))",
   "describe": {
     "columns": [
       {
@@ -38,5 +38,5 @@
       true
     ]
   },
-  "hash": "2400cc8a855701dd1ed8e8f7348e55665ff453aa9910241939bf6141871b687d"
+  "hash": "77caf5d9b380ecae5c2821c33bd10eb019d0354ff2c1b752fbc542e3bfea8426"
 }

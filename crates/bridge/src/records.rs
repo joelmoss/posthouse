@@ -545,7 +545,7 @@ impl From<engine_store::LabelsDone> for LabelsDone {
     fn from(done: engine_store::LabelsDone) -> LabelsDone {
         LabelsDone {
             changes: done.changes.into_iter().map(Into::into).collect(),
-            at: done.at,
+            at: done.at.map(Into::into),
         }
     }
 }
@@ -563,7 +563,7 @@ impl From<engine_store::FlagDone> for FlagDone {
     fn from(done: engine_store::FlagDone) -> FlagDone {
         FlagDone {
             message_ids: done.message_ids,
-            at: done.at,
+            at: done.at.map(Into::into),
         }
     }
 }
@@ -842,8 +842,8 @@ pub struct DraftState {
     /// Whether it shows in the Mailbox, so that it can be opened from there again.
     pub is_listed: bool,
     pub in_trash: bool,
-    /// Whether the Message is what another Device made of the draft, or has gone. It is so until
-    /// something written here is saved, whatever `place` says.
+    /// Whether the Message is what another Device or window made of the draft, or has gone. It is
+    /// so until something written here is saved, whatever `place` says.
     #[uniffi(default = false)]
     pub is_replaced: bool,
 }
@@ -974,10 +974,12 @@ impl From<engine_lost::LostChanges> for LostChanges {
 /// whom `signed_in` names for `EngineConfig`.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum KeptStore {
-    /// The store is this User's, or was empty or missing. An engine may open.
+    /// The store is this User's, or missing, or holds nothing that is only there. An engine may
+    /// open.
     Usable { signed_in: SignedIn },
     /// It is another User's, and deleting it loses whatever the server
-    /// hasn't got. These are its Mailboxes' primary addresses.
+    /// hasn't got. These are its Mailboxes' primary addresses. There are none
+    /// when only text typed into drafts is left.
     SomeoneElses {
         signed_in: SignedIn,
         addresses: Vec<String>,

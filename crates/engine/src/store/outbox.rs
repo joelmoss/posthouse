@@ -7,23 +7,71 @@
 //! the Labels themselves. A write to the outbox works out the rows of the Threads it touches again,
 //! so listing a View costs the same however many Actions wait.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use posthouse_protocol::{
     Action, ActionOutcome, ActionResult, Change, Flag, Label, LabelRole, MAX_ACTION_MESSAGES,
-    MAX_ACTIONS, Problem, change_labels_of,
+    MAX_ACTIONS, Problem, change_labels_of, is_meant_for,
 };
+use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use super::drafts::{messages_now, shown_new, waiting_for};
 use super::labels::{current_label, labels_before, labels_now};
+use super::meant::{Meant, Texts, meant_by, messages_meant};
 use super::reads::{LABELS_OF, labels_of, system_label};
 use super::{Error, Result, Store, Writes};
 
 /// The most bytes of Actions sent in one batch: the server takes 64 KiB, and
 /// this leaves room for what surrounds them. One Action always fits.
 pub(super) const BATCH_BYTES: usize = 60 * 1024;
+
+/// The most drafts one Action names, each with its hash, so that it fits in a batch however many
+/// other Messages it names.
+const MAX_ACTION_DRAFTS: usize = 100;
+
+/// A place in the outbox. Every Action takes the next, and so does whatever an earlier choice has
+/// to be told apart from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Position(i64);
+
+impl Position {
+    /// Before every Action.
+    pub(super) const START: Position = Position(0);
+    /// After every Action.
+    pub(super) const END: Position = Position(i64::MAX);
+
+    /// The one before this.
+    pub(super) fn before(self) -> Position {
+        Position(self.0 - 1)
+    }
+}
+
+/// For the bridge, which hands an app the number to give back.
+impl From<i64> for Position {
+    fn from(position: i64) -> Position {
+        Position(position)
+    }
+}
+
+impl From<Position> for i64 {
+    fn from(position: Position) -> i64 {
+        position.0
+    }
+}
+
+impl ToSql for Position {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        self.0.to_sql()
+    }
+}
+
+impl FromSql for Position {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Position> {
+        i64::column_result(value).map(Position)
+    }
+}
 
 /// The version in the result of an Action `o` of the Mailbox `?1`, if it is of the History the
 /// store's copy is of.
@@ -35,6 +83,8 @@ pub(super) const RESULT_HERE: &str = "CASE WHEN o.result_history =
 pub(super) struct Shown {
     /// The version of the server's copy that the changes are laid over.
     pub(super) version: i64,
+    /// Its raw message's hash, which says whether a change was meant for it.
+    pub(super) raw: String,
     pub(super) read: bool,
     pub(super) starred: bool,
     pub(super) answered: bool,
@@ -105,7 +155,7 @@ pub struct LabelsDone {
     pub changes: Vec<LabelChange>,
     /// What an undo or a redo of it names it by: its position in the outbox. `None` if it altered
     /// nothing.
-    pub at: Option<i64>,
+    pub at: Option<Position>,
 }
 
 /// What setting or clearing a Flag did, for an undo.
@@ -114,7 +164,7 @@ pub struct FlagDone {
     /// Those that didn't show it so already.
     pub message_ids: Vec<Uuid>,
     /// As in [`LabelsDone`].
-    pub at: Option<i64>,
+    pub at: Option<Position>,
 }
 
 /// The changes waiting on some Messages, in order, as the server will make them.
@@ -123,6 +173,9 @@ pub(super) struct Waiting {
     changes: Vec<(Change, Option<i64>)>,
     /// Where a Message goes that one of them leaves with no Label.
     inbox: Option<Uuid>,
+    /// Which are drafts and which have been sent, if any of them is meant for a draft.
+    drafts: Option<Uuid>,
+    sent: Option<Uuid>,
 }
 
 impl Waiting {
@@ -157,17 +210,24 @@ impl Waiting {
                     made.push(*label_id);
                     continue;
                 }
-                Change::RenameLabel { .. } | Change::SaveDraft { .. } => continue,
+                Change::RenameLabel { .. } => continue,
+                // It says what the changes around it were meant for.
+                Change::SaveDraft { .. } => {}
                 Change::DeleteLabel { label_id } => deleted.push(*label_id),
             }
             changes.push((change, result));
         }
-        let inbox = if changes.is_empty() {
-            None
-        } else {
-            system_label(conn, mailbox_id, LabelRole::Inbox)?
+        let with_role = |role, is_wanted: bool| match is_wanted {
+            true => system_label(conn, mailbox_id, role),
+            false => Ok(None),
         };
-        Ok(Waiting { changes, inbox })
+        let is_any_meant = changes.iter().any(|(change, _)| names_text(change));
+        Ok(Waiting {
+            inbox: with_role(LabelRole::Inbox, !changes.is_empty())?,
+            drafts: with_role(LabelRole::Drafts, is_any_meant)?,
+            sent: with_role(LabelRole::Sent, is_any_meant)?,
+            changes,
+        })
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -178,22 +238,94 @@ impl Waiting {
     /// the server applied before it sent the Message is in that already, with whatever came after,
     /// so making it again could leave the Message as the server never had it.
     pub(super) fn lay_over(&self, messages: &mut HashMap<Uuid, &mut Shown>) {
-        for (change, result) in &self.changes {
+        self.lay_over_text(messages, None);
+    }
+
+    /// [`Waiting::lay_over`], with each draft as it is with this text, which may be another
+    /// window's than the last one saved.
+    fn lay_over_text(&self, messages: &mut HashMap<Uuid, &mut Shown>, text: Option<&str>) {
+        let (mut texts, saves) = self.first_texts(messages, text);
+        for (at, (change, result)) in self.changes.iter().enumerate() {
+            if let Change::SaveDraft {
+                message_id, raw, ..
+            } = change
+            {
+                if saves.contains(&at) {
+                    texts.insert(*message_id, raw.clone());
+                }
+                continue;
+            }
             let replay = |shown: &mut Shown| {
                 if result.is_none_or(|version| shown.version < version) {
                     shown.replay(change, self.inbox);
                 }
             };
-            if let Change::DeleteLabel { .. } = change {
-                messages.values_mut().for_each(|shown| replay(shown));
-            }
+            let drafts = match change {
+                Change::DeleteLabel { .. } => {
+                    messages.values_mut().for_each(|shown| replay(shown));
+                    continue;
+                }
+                Change::ChangeLabels { drafts, .. } => Some(drafts),
+                _ => None,
+            };
             for message_id in change.message_ids() {
-                if let Some(shown) = messages.get_mut(message_id) {
+                let Some(shown) = messages.get_mut(message_id) else {
+                    continue;
+                };
+                let is_for = |meant: &String| {
+                    let now = texts.get(message_id).map(String::as_str);
+                    let now = now.or(text).unwrap_or(&shown.raw);
+                    is_meant_for(meant, now, &shown.labels, self.drafts, self.sent)
+                };
+                let meant = drafts.and_then(|drafts| drafts.get(message_id));
+                if meant.is_none_or(is_for) {
                     replay(shown);
                 }
             }
         }
     }
+
+    /// What each draft said before the first of its saves here that made what it says now, or
+    /// `text`, and where among the changes those saves are. Any other save is another window's.
+    fn first_texts(
+        &self,
+        messages: &HashMap<Uuid, &mut Shown>,
+        text: Option<&str>,
+    ) -> (HashMap<Uuid, String>, HashSet<usize>) {
+        let (mut texts, mut saves) = (HashMap::new(), HashSet::new());
+        if !self.changes.iter().any(|(change, _)| names_text(change)) {
+            return (texts, saves);
+        }
+        for (at, (change, result)) in self.changes.iter().enumerate().rev() {
+            let Change::SaveDraft {
+                message_id,
+                base_raw,
+                raw,
+            } = change
+            else {
+                continue;
+            };
+            let Some(shown) = messages.get(message_id) else {
+                continue;
+            };
+            let said = texts.entry(*message_id).or_insert_with(|| {
+                // The last save is what it says, unless the server's copy came after that.
+                let is_last = result.is_none_or(|version| shown.version < version);
+                let last = if is_last { raw } else { &shown.raw };
+                text.unwrap_or(last).to_owned()
+            });
+            if said == raw {
+                *said = base_raw.clone().unwrap_or_default();
+                saves.insert(at);
+            }
+        }
+        (texts, saves)
+    }
+}
+
+/// Whether the change is only for a draft that has the text it names.
+fn names_text(change: &Change) -> bool {
+    matches!(change, Change::ChangeLabels { drafts, .. } if !drafts.is_empty())
 }
 
 /// The changes waiting on any of the Thread's Messages.
@@ -223,7 +355,8 @@ pub(super) fn waiting_on_thread(
 /// An Action the outbox gave up, which the person is to be told of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DroppedAction {
-    /// Which one, for [`Writes::forget_dropped`].
+    /// Which one, for [`Writes::forget_dropped`]. It is no [`Position`]: these have their own
+    /// order.
     pub position: i64,
     pub change: Change,
     /// The Labels it names that the store held.
@@ -277,9 +410,10 @@ impl Held {
     /// the person saw. This is the one place that says what may pass what:
     /// - What is done to a Message keeps its order. That is all a Flag or a save depends on.
     /// - Labels compete for names, so making, renaming and deleting them keeps its order.
-    /// - Putting a Label on mail comes after the change that made it, or that renames or deletes it.
-    /// - Mail that loses its last Label goes to the Inbox. So deleting a Label, which may do that to
-    ///   any Message, keeps its order with every change of the Labels on mail.
+    /// - Putting a Label on mail comes after the change that made it, or that renames or deletes
+    ///   it.
+    /// - Mail that loses its last Label goes to the Inbox. So deleting a Label, which may do that
+    ///   to any Message, keeps its order with every change of the Labels on mail.
     fn stops(&self, change: &Change) -> bool {
         let is_used = |id| self.used.contains(id);
         let is_changed = |id| self.changed.contains(id);
@@ -387,7 +521,7 @@ fn next_save(
     conn: &Connection,
     mailbox_id: Uuid,
     waiting: &HashSet<Uuid>,
-) -> Result<Option<(i64, Uuid)>> {
+) -> Result<Option<(Position, Uuid)>> {
     let mut saves = conn.prepare_cached(
         "SELECT d.position, d.message_id FROM outbox_drafts d
          JOIN outbox o ON o.position = d.position
@@ -413,9 +547,19 @@ pub(super) fn shown(
     mailbox_id: Uuid,
     message_id: Uuid,
 ) -> Result<Option<Shown>> {
+    shown_with(conn, mailbox_id, message_id, None)
+}
+
+/// [`shown`], for a draft with this text, which may be another window's than the last one saved.
+fn shown_with(
+    conn: &Connection,
+    mailbox_id: Uuid,
+    message_id: Uuid,
+    text: Option<&str>,
+) -> Result<Option<Shown>> {
     let held = conn
         .prepare_cached(
-            "SELECT read, starred, answered, version FROM messages
+            "SELECT read, starred, answered, version, raw FROM messages
              WHERE mailbox_id = ?1 AND id = ?2",
         )?
         .query_row(params![mailbox_id, message_id], |row| {
@@ -424,6 +568,7 @@ pub(super) fn shown(
                 starred: row.get(1)?,
                 answered: row.get(2)?,
                 version: row.get(3)?,
+                raw: row.get(4)?,
                 labels: Vec::new(),
             })
         })
@@ -449,14 +594,22 @@ pub(super) fn shown(
         Ok((row.get(0)?, row.get(1)?))
     })?;
     Waiting::read(conn, mailbox_id, actions)?
-        .lay_over(&mut HashMap::from([(message_id, &mut shown)]));
+        .lay_over_text(&mut HashMap::from([(message_id, &mut shown)]), text);
     Ok(Some(shown))
 }
 
+fn outbox_position(conn: &Connection) -> Result<Position> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'outbox'), 0)",
+        )?
+        .query_row([], |row| row.get(0))?)
+}
+
 impl Writes<'_> {
-    /// Takes the next save to send, but for the drafts `waiting`. The server may have it from now on,
-    /// so what is typed next is another save: one that is on its way always gets there, however slow
-    /// its upload is.
+    /// Takes the next save to send, but for the drafts `waiting`. The server may have it from now
+    /// on, so what is typed next is another save: one that is on its way always gets there, however
+    /// slow its upload is.
     pub(crate) fn begin_save(
         &self,
         mailbox_id: Uuid,
@@ -493,20 +646,25 @@ impl Writes<'_> {
     /// The server can keep a draft as another Message at any time. So `as_of` says when these were
     /// what the person meant: [`Store::outbox_position`] as they chose them, or for an undo or a
     /// redo, the `at` of the change it is of. It is then for what they are by now
-    /// ([`Store::messages_now`]). With none, it is for these.
+    /// ([`Store::messages_now`]). With none, it is for these. A draft that was chosen before a save
+    /// stays the Message it was, whatever the server then makes of that save.
     pub fn set_flag(
         &self,
         mailbox_id: Uuid,
         message_ids: &[Uuid],
         flag: Flag,
         set: bool,
-        as_of: Option<i64>,
+        as_of: Option<Position>,
         now: i64,
     ) -> Result<FlagDone> {
         self.require_mailbox(mailbox_id)?;
         let mut at = None;
         let mut changing = Vec::new();
-        for message_id in self.aimed_at(mailbox_id, message_ids, as_of)? {
+        let message_ids = match as_of {
+            Some(at) => messages_now(self.tx, mailbox_id, message_ids, at)?,
+            None => message_ids.to_vec(),
+        };
+        for message_id in message_ids {
             let shown = self.shown(mailbox_id, message_id)?;
             if shown.is_some_and(|mut shown| *shown.flag(flag) != set) {
                 changing.push(message_id);
@@ -537,6 +695,10 @@ impl Writes<'_> {
     /// the same Messages must also reverse their order, since each was made over the one before it.
     /// `as_of` is as for [`Writes::set_flag`]. `now` is in seconds since 1970.
     ///
+    /// For a draft it is for the text that the person saw, or what this Device has saved in its
+    /// place since. So nothing is done to a draft that another Device's text has come into, here or
+    /// once the server finds that.
+    ///
     /// What it returns is what the Messages show, so one that would have been left with no Label has
     /// gained Inbox. A Label that has been replaced since is found by its old ID. One to add that
     /// isn't there is passed over, as on the server.
@@ -544,37 +706,57 @@ impl Writes<'_> {
         &self,
         mailbox_id: Uuid,
         changes: &[LabelChange],
-        as_of: Option<i64>,
+        as_of: Option<Position>,
         now: i64,
     ) -> Result<LabelsDone> {
         self.require_mailbox(mailbox_id)?;
+        let mut meant = Vec::with_capacity(changes.len());
+        for change in changes {
+            let messages = meant_by(self.tx, mailbox_id, &change.message_ids, as_of)?;
+            meant.push((messages, &change.add[..], &change.remove[..]));
+        }
+        self.change_meant(mailbox_id, meant, as_of, now)
+    }
+
+    /// Makes each change, which is some Messages with the Labels to add and to remove, for
+    /// [`Writes::change_labels`].
+    pub(super) fn change_meant(
+        &self,
+        mailbox_id: Uuid,
+        changes: Vec<(Vec<Meant>, &[Uuid], &[Uuid])>,
+        as_of: Option<Position>,
+        now: i64,
+    ) -> Result<LabelsDone> {
         let known: Vec<Uuid> = labels_now(self.tx, mailbox_id)?
             .iter()
             .map(|label| label.id)
             .collect();
-        let inbox = system_label(self.tx, mailbox_id, LabelRole::Inbox)?;
+        let role = |role| system_label(self.tx, mailbox_id, role);
+        let inbox = role(LabelRole::Inbox)?;
+        let roles = (role(LabelRole::Drafts)?, role(LabelRole::Sent)?);
         let mut done = LabelsDone::default();
-        for change in changes {
-            let change = LabelChange {
-                message_ids: self.aimed_at(mailbox_id, &change.message_ids, as_of)?,
-                add: self.current_labels(mailbox_id, &change.add)?,
-                remove: self.current_labels(mailbox_id, &change.remove)?,
-            };
-            let mut adding = change.add.clone();
+        // Every draft altered, with the text that was for.
+        let mut drafts = Vec::new();
+        for (messages, add, remove) in changes {
+            let add = self.current_labels(mailbox_id, add)?;
+            let remove = self.current_labels(mailbox_id, remove)?;
+            let mut adding = add.clone();
             adding.retain(|label| known.contains(label));
             let mut altering = Vec::new();
             // One for each set of Labels that came and went.
             let mut altered: Vec<LabelChange> = Vec::new();
-            for &message_id in &change.message_ids {
-                let Some(Shown { labels: before, .. }) = self.shown(mailbox_id, message_id)? else {
+            for Meant { message_id, raw } in messages {
+                let meant = Meant { message_id, raw };
+                let Some((before, raw)) = self.labels_meant(mailbox_id, meant, as_of, roles)?
+                else {
                     continue;
                 };
                 let mut after = before.clone();
-                change_labels_of(&mut after, &adding, &change.remove, inbox);
+                change_labels_of(&mut after, &adding, &remove, inbox);
                 if after == before {
                     continue;
                 }
-                altering.push(message_id);
+                altering.push((message_id, raw));
                 let only_in = |these: &[Uuid], those: &[Uuid]| -> Vec<Uuid> {
                     let mut only = these.to_vec();
                     only.retain(|label| !those.contains(label));
@@ -594,30 +776,73 @@ impl Writes<'_> {
                 }
             }
             // The whole change goes to the server, which may know of others to these Messages.
-            for message_ids in altering.chunks(MAX_ACTION_MESSAGES) {
+            let mut altering = altering.into_iter().peekable();
+            while altering.peek().is_some() {
+                let (mut message_ids, mut texts) = (Vec::new(), BTreeMap::new());
+                while message_ids.len() < MAX_ACTION_MESSAGES
+                    && texts.len() < MAX_ACTION_DRAFTS
+                    && let Some((message_id, raw)) = altering.next()
+                {
+                    message_ids.push(message_id);
+                    if let Some(raw) = raw {
+                        drafts.push((message_id, raw.clone()));
+                        texts.insert(message_id, raw);
+                    }
+                }
                 let change = Change::ChangeLabels {
-                    message_ids: message_ids.to_vec(),
-                    add: change.add.clone(),
-                    remove: change.remove.clone(),
+                    message_ids,
+                    add: add.clone(),
+                    remove: remove.clone(),
+                    drafts: texts,
                 };
                 done.at = Some(self.queue_aimed(mailbox_id, change, as_of, now)?);
             }
             done.changes.append(&mut altered);
         }
+        if let Some(at) = done.at.filter(|_| !drafts.is_empty()) {
+            self.note_meant(mailbox_id, at, &drafts)?;
+            // Whoever chooses something next doesn't name this change by it.
+            self.take_position()?;
+        }
         Ok(done)
     }
 
-    /// The Messages that a change to these is for: what they are by now, if they were named before.
-    fn aimed_at(
+    /// The Labels that a Message shows, for a change `as_of` this position, and for a draft the
+    /// text that the change is for: `raw`, or what it showed then. `None` if there is nothing to
+    /// change: it isn't here, or it has another text by now, or was sent. `drafts` and `sent` are
+    /// the Labels.
+    fn labels_meant(
         &self,
         mailbox_id: Uuid,
-        message_ids: &[Uuid],
-        as_of: Option<i64>,
-    ) -> Result<Vec<Uuid>> {
-        match as_of {
-            Some(at) => messages_now(self.tx, mailbox_id, message_ids, at),
-            None => Ok(message_ids.to_vec()),
-        }
+        Meant { message_id, raw }: Meant,
+        as_of: Option<Position>,
+        (drafts, sent): (Option<Uuid>, Option<Uuid>),
+    ) -> Result<Option<(Vec<Uuid>, Option<String>)>> {
+        let raw = match raw {
+            Some(raw) => {
+                if !Texts::of(self.tx, mailbox_id, message_id)?.has(&raw) {
+                    return Ok(None);
+                }
+                raw
+            }
+            None => {
+                let Some(shown) = self.shown(mailbox_id, message_id)? else {
+                    return Ok(None);
+                };
+                if !drafts.is_some_and(|drafts| shown.labels.contains(&drafts)) {
+                    return Ok(Some((shown.labels, None)));
+                }
+                match Texts::of(self.tx, mailbox_id, message_id)?.chosen(as_of) {
+                    Some(raw) => raw.to_owned(),
+                    None => return Ok(None),
+                }
+            }
+        };
+        let Some(shown) = shown_with(self.tx, mailbox_id, message_id, Some(&raw))? else {
+            return Ok(None);
+        };
+        let is_for = is_meant_for(&raw, &raw, &shown.labels, drafts, sent);
+        Ok(is_for.then_some((shown.labels, Some(raw))))
     }
 
     /// These Labels, each once, with any that was replaced under the ID it has now.
@@ -643,7 +868,7 @@ impl Writes<'_> {
             .tx
             .prepare_cached("SELECT position, action FROM outbox WHERE mailbox_id = ?1")?
             .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+            .collect::<rusqlite::Result<Vec<(Position, String)>>>()?;
         for (position, action) in waiting {
             let mut action: Action = serde_json::from_str(&action)?;
             let mut named: Vec<&mut Uuid> = match &mut action.change {
@@ -668,8 +893,25 @@ impl Writes<'_> {
     }
 
     /// Puts an Action at the end of the outbox, under a new ID, and returns its position.
-    pub(super) fn queue(&self, mailbox_id: Uuid, change: Change, now: i64) -> Result<i64> {
+    pub(super) fn queue(&self, mailbox_id: Uuid, change: Change, now: i64) -> Result<Position> {
         self.queue_aimed(mailbox_id, change, None, now)
+    }
+
+    /// Takes the next position for something that isn't an Action, so that whatever is chosen
+    /// before it can be told from what is chosen after.
+    pub(super) fn take_position(&self) -> Result<Position> {
+        let taken = self
+            .tx
+            .prepare_cached("UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'outbox'")?
+            .execute([])?;
+        if taken == 0 {
+            // SQLite makes the row with the first Action.
+            self.tx.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('outbox', 1)",
+                [],
+            )?;
+        }
+        outbox_position(self.tx)
     }
 
     /// [`Writes::queue`], for one whose Messages were named `as_of` an earlier position, if it was.
@@ -678,9 +920,9 @@ impl Writes<'_> {
         &self,
         mailbox_id: Uuid,
         change: Change,
-        as_of: Option<i64>,
+        as_of: Option<Position>,
         now: i64,
-    ) -> Result<i64> {
+    ) -> Result<Position> {
         let action = Action {
             id: Uuid::now_v7(),
             change,
@@ -697,7 +939,7 @@ impl Writes<'_> {
                 now,
                 as_of
             ])?;
-        let position = self.tx.last_insert_rowid();
+        let position = Position(self.tx.last_insert_rowid());
         let mut name = self.tx.prepare_cached(
             "INSERT OR IGNORE INTO outbox_messages (mailbox_id, message_id, position)
              VALUES (?1, ?2, ?3)",
@@ -926,7 +1168,7 @@ impl Writes<'_> {
                 "SELECT position, mailbox_id FROM outbox WHERE {which} ORDER BY position"
             ))?
             .query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<(i64, Uuid)>>>()?;
+            .collect::<rusqlite::Result<Vec<(Position, Uuid)>>>()?;
         let mut waits = self
             .tx
             .prepare("SELECT action FROM outbox WHERE position = ?1")?;
@@ -968,7 +1210,8 @@ impl Writes<'_> {
                 raw,
             } = &change
             {
-                self.unsave_draft(*mailbox_id, *message_id, base_raw.as_deref(), raw)?;
+                let base_raw = base_raw.as_deref();
+                self.unsave_draft(*mailbox_id, *message_id, *position, base_raw, raw)?;
             }
             self.tx
                 .prepare_cached(
@@ -1008,27 +1251,25 @@ impl Writes<'_> {
 }
 
 impl Store {
-    /// Where the outbox stands: every Action and every answer to a save so far is before this, and
-    /// all to come are after it. What a person chooses now is `as_of` it.
-    pub fn outbox_position(&self) -> Result<i64> {
-        self.readers.read(|conn| {
-            Ok(conn
-                .prepare_cached(
-                    "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'outbox'), 0)",
-                )?
-                .query_row([], |row| row.get(0))?)
-        })
+    /// Where the outbox stands: every Action, every answer to a save and every text of another
+    /// Device's so far is before this, and all to come are after it. What a person chooses now is
+    /// `as_of` it.
+    pub fn outbox_position(&self) -> Result<Position> {
+        self.readers.read(outbox_position)
     }
 
-    /// What these Messages are by now, which the change `at` this position was for.
+    /// What these Messages are by now, which the change `at` this position was for. Not a draft
+    /// that was moved or labelled then and has another Device's text by now.
     pub fn messages_now(
         &self,
         mailbox_id: Uuid,
         message_ids: &[Uuid],
-        at: i64,
+        at: Position,
     ) -> Result<Vec<Uuid>> {
-        self.readers
-            .read(|conn| messages_now(conn, mailbox_id, message_ids, at))
+        self.readers.read(|conn| {
+            let conn = conn.unchecked_transaction()?;
+            messages_meant(&conn, mailbox_id, message_ids, at)
+        })
     }
 
     /// When the oldest of the Mailbox's Actions with no result was queued, in
@@ -1071,8 +1312,8 @@ impl Store {
     }
 
     /// How many changes the server hasn't answered, in every Mailbox: what deleting the store would
-    /// lose. They are the outbox's Actions, and each draft with text the server may not have, unless
-    /// a save of it still waits, which would count it twice.
+    /// lose. They are the outbox's Actions, and each draft with text the server may not have,
+    /// unless a save of it still waits, which would count it twice.
     pub fn unsent_actions(&self) -> Result<u32> {
         self.readers.read(|conn| {
             let conn = conn.unchecked_transaction()?;
@@ -1084,10 +1325,10 @@ impl Store {
     }
 
     /// The Mailbox's next Actions to send, in order: as many as one batch may
-    /// hold, but no save of a draft, which goes by itself. One that names a Label waits for the result
-    /// of the Action that makes it, which may be that another Label has the name. One that names a
-    /// draft waits for the result of the save before it, which may be that the server kept that as
-    /// another draft.
+    /// hold, but no save of a draft, which goes by itself. One that names a Label waits for the
+    /// result of the Action that makes it, which may be that another Label has the name. One that
+    /// names a draft waits for the result of the save before it, which may be that the server kept
+    /// that as another draft.
     pub fn next_batch(&self, mailbox_id: Uuid) -> Result<Vec<Action>> {
         self.readers.read(|conn| next_batch(conn, mailbox_id))
     }

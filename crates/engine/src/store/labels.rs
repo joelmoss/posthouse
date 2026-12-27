@@ -10,7 +10,7 @@ use posthouse_protocol::{
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use super::outbox::{BATCH_BYTES, DropReason, RESULT_HERE};
+use super::outbox::{BATCH_BYTES, DropReason, Position, RESULT_HERE};
 use super::reads::label_from;
 use super::{Error, Result, Store, Writes};
 
@@ -50,7 +50,7 @@ impl From<LabelNameRefusal<'_>> for LabelRefusal {
 pub(super) fn labels_before(
     conn: &Connection,
     mailbox_id: Uuid,
-    position: i64,
+    position: Position,
 ) -> Result<Vec<Label>> {
     let mut labels = conn
         .prepare_cached("SELECT id, version, name, role FROM labels WHERE mailbox_id = ?1")?
@@ -105,7 +105,7 @@ pub(super) fn labels_before(
 
 /// The Mailbox's Labels by name, with the whole outbox laid over them.
 pub(super) fn labels_now(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Label>> {
-    labels_before(conn, mailbox_id, i64::MAX)
+    labels_before(conn, mailbox_id, Position::END)
 }
 
 /// The ID the Label has now, if the server's has taken its place.
@@ -283,7 +283,7 @@ impl Writes<'_> {
     pub(super) fn label_name_was_taken(
         &self,
         mailbox_id: Uuid,
-        position: i64,
+        position: Position,
         label_id: Uuid,
         name: String,
         problem: &Problem,
@@ -342,7 +342,7 @@ impl Writes<'_> {
 
     /// Whether the person has had the Label and the one that the Action at `position` makes at once:
     /// it was here when that was taken, or something else that waits names it.
-    fn has_both(&self, mailbox_id: Uuid, id: Uuid, position: i64) -> Result<bool> {
+    fn has_both(&self, mailbox_id: Uuid, id: Uuid, position: Position) -> Result<bool> {
         let both = self
             .tx
             .prepare_cached(
@@ -361,7 +361,7 @@ impl Writes<'_> {
     pub(super) fn is_superseded(
         &self,
         mailbox_id: Uuid,
-        position: i64,
+        position: Position,
         change: &Change,
     ) -> Result<bool> {
         let Change::RenameLabel {
@@ -376,7 +376,7 @@ impl Writes<'_> {
     }
 
     /// What the Actions after `position` that make, rename or delete Labels do, in order.
-    fn label_changes_after(&self, mailbox_id: Uuid, position: i64) -> Result<Vec<Change>> {
+    fn label_changes_after(&self, mailbox_id: Uuid, position: Position) -> Result<Vec<Change>> {
         self.tx
             .prepare_cached(
                 "SELECT o.action FROM outbox_labels l JOIN outbox o ON o.position = l.position
@@ -396,7 +396,7 @@ impl Writes<'_> {
             .query_map([mailbox_id], |row| row.get::<_, String>(0))?
             .map(|name| Ok(label_name_key(&name?)))
             .collect::<Result<_>>()?;
-        for change in self.label_changes_after(mailbox_id, 0)? {
+        for change in self.label_changes_after(mailbox_id, Position::START)? {
             match change {
                 Change::CreateLabel { name, .. } => drop(used.insert(label_name_key(&name))),
                 Change::RenameLabel { name, nested, .. } => {

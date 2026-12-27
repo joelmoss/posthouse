@@ -20,6 +20,11 @@ The app offers Labels, Star, Read and Delete for a draft, as for any Message. It
 which would take it out of Drafts, nor Archive, which is for mail in the Inbox. Deleting one puts it
 in Trash, and it can't be edited there until it is moved out.
 
+Whatever changes a draft's Labels names the text it is for, by its content hash, and the server
+passes over a draft that has another. Deleting is the case that matters: a person deletes the text
+they see, and another Device may have saved a newer one a moment before. The Device can't know that,
+however it orders what it sends, so only the server can decide.
+
 ## Considered options
 
 - **Only the outbox:** one place to look, but every few letters would build and hash a message, and
@@ -27,8 +32,11 @@ in Trash, and it can't be edited there until it is moved out.
 - **Files beside the store,** as downloaded messages are: right for attachments, but a file and the
   row that names it can't be written at once. The bytes of a plain-text draft are in the store until
   attachments come (POST-79).
-- **Ask when a draft has changed on another Device.** It stops the person as they write. Keeping both
-  loses nothing, as the protocol already decided.
+- **Ask when a draft has changed on another Device.** It stops the person as they write. Keeping
+  both loses nothing, as the protocol already decided.
+
+- **Reject a change meant for another text.** The person would be told of a failure when nothing
+  they had was lost, and the other Messages in the same change would have to be sent again.
 
 ## Consequences
 

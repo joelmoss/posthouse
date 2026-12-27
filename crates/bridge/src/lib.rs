@@ -8,8 +8,8 @@
 //! `open_draft`, `trash_draft`, `discard_draft`, `finish_saves`,
 //! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
 //! onto the engine's own runtime and await its `JoinHandle`, which any executor
-//! can poll, and `stop` only sets a flag and awaits a channel. So the bridge needs neither UniFFI's tokio
-//! feature nor a runtime of its own, and it must never call tokio itself.
+//! can poll, and `stop` only sets a flag and awaits a channel. So the bridge needs neither UniFFI's
+//! tokio feature nor a runtime of its own, and it must never call tokio itself.
 
 mod callbacks;
 mod records;
@@ -300,9 +300,10 @@ impl Engine {
     /// server once it can be reached. Calls made one after another, each
     /// awaited, are applied in that order.
     ///
-    /// The server can keep a draft as another Message at any time. So `as_of` says when these were what
-    /// the person meant: `outbox_position()` as they chose them, or for an undo or a redo, the `at` of
-    /// the change it is of. It is then for what they are by now. With none, it is for these.
+    /// The server can keep a draft as another Message at any time. So `as_of` says when these were
+    /// what the person meant: `outbox_position()` as they chose them, or for an undo or a redo, the
+    /// `at` of the change it is of. It is then for what they are by now. With none, it is for
+    /// these.
     #[uniffi::method(default(as_of = None))]
     pub async fn set_flag(
         &self,
@@ -315,7 +316,7 @@ impl Engine {
         let flag = flag.into();
         let done = self
             .inner
-            .set_flag(mailbox_id, message_ids, flag, set, as_of);
+            .set_flag(mailbox_id, message_ids, flag, set, as_of.map(Into::into));
         Ok(done.await?.into())
     }
 
@@ -331,25 +332,30 @@ impl Engine {
         as_of: Option<i64>,
     ) -> Result<LabelsDone, EngineError> {
         let changes = changes.into_iter().map(Into::into).collect();
-        let done = self.inner.change_labels(mailbox_id, changes, as_of);
+        let done = self
+            .inner
+            .change_labels(mailbox_id, changes, as_of.map(Into::into));
         Ok(done.await?.into())
     }
 
-    /// Where the outbox stands, for `as_of` in a change that the person chooses now, and that is made
-    /// after those before it.
+    /// Where the outbox stands, for `as_of` in a change that the person chooses now, and that is
+    /// made after those before it.
     pub fn outbox_position(&self) -> Result<i64, EngineError> {
-        Ok(self.store()?.outbox_position()?)
+        Ok(self.store()?.outbox_position()?.into())
     }
 
-    /// What these Messages are by now, which the change that returned `at` was for: an undo of it is
-    /// for those. One differs once the server has kept a draft among them as another.
+    /// What these Messages are by now, which the change that returned `at` was for: an undo of it
+    /// is for those. One differs once the server has kept a draft among them as another. A draft
+    /// that was moved or labelled then, and has another Device's text by now, isn't among them.
     pub fn messages_now(
         &self,
         mailbox_id: Uuid,
         message_ids: Vec<Uuid>,
         at: i64,
     ) -> Result<Vec<Uuid>, EngineError> {
-        Ok(self.store()?.messages_now(mailbox_id, &message_ids, at)?)
+        Ok(self
+            .store()?
+            .messages_now(mailbox_id, &message_ids, at.into())?)
     }
 
     /// Makes a Label, and returns its ID, which can be put on mail at once. Fails with
@@ -406,9 +412,9 @@ impl Engine {
         Ok(self.inner.open_draft(mailbox_id, message_id).await?.into())
     }
 
-    /// Moves a draft being written to Trash, with what was last typed into it, and returns what that
-    /// did, as `change_labels` does. Its Message can change at any time, so only this is sure to move
-    /// this draft, and not what another Device made of it.
+    /// Moves a draft being written to Trash, with what was last typed into it, and returns what
+    /// that did, as `change_labels` does. Its Message can change at any time, so only this is sure
+    /// to move this draft, and not what another Device made of it.
     pub async fn trash_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<LabelsDone, EngineError> {
         Ok(self.inner.trash_draft(mailbox_id, id).await?.into())
     }

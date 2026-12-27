@@ -10,12 +10,14 @@
 //! restore that is another one, and nothing in the batch is applied: Actions
 //! taken before these may have been lost, and must be sent again first.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use posthouse_protocol::{
     ACTION_DAYS, Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Flag, Label,
     MAX_ACTION_MESSAGES, MAX_ACTIONS, NewName, SavedAs, change_labels_of, free_label_name,
-    rename_labels,
+    is_meant_for, rename_labels,
 };
 use sqlx::PgPool;
 use sqlx::types::Json as Jsonb;
@@ -29,6 +31,7 @@ use crate::ingest;
 use crate::mailbox::HeldMailbox;
 use crate::problem::{ApiJson, Problem};
 use crate::state::AppState;
+use crate::storage;
 use crate::sync;
 use crate::uploads::{self, Upload};
 
@@ -127,8 +130,8 @@ async fn apply(
 }
 
 /// Makes the change, or says why it can't be made. A rejection comes before
-/// anything is written, since its result is committed all the same. `upload` is the raw message that
-/// a `save_draft` names, if the Mailbox has it.
+/// anything is written, since its result is committed all the same. `upload` is the raw message
+/// that a `save_draft` names, if the Mailbox has it.
 async fn change(
     held: &mut HeldMailbox,
     change: &Change,
@@ -142,7 +145,8 @@ async fn change(
             message_ids,
             add,
             remove,
-        } => Ok(change_labels(held, message_ids, add, remove).await?),
+            drafts,
+        } => Ok(change_labels(held, message_ids, add, remove, drafts).await?),
         Change::ChangeFlags {
             message_ids,
             add,
@@ -343,17 +347,19 @@ async fn delete_label(held: &mut HeldMailbox, label_id: Uuid) -> sqlx::Result<Re
 /// carries them so already is left alone. When that is all of them, the Mailbox keeps its version.
 /// A Message left with no Label goes to the Inbox, whatever took the last one off. One that gains
 /// Junk leaves its Thread for one of its own, and one that loses it is threaded as if it had just
-/// arrived.
+/// arrived. One in `drafts` that the change isn't meant for any more is passed over too.
 async fn change_labels(
     held: &mut HeldMailbox,
     message_ids: &[Uuid],
     add: &[Uuid],
     remove: &[Uuid],
+    drafts: &BTreeMap<Uuid, String>,
 ) -> sqlx::Result<()> {
     let mailbox_id = held.mailbox_id();
     let known = sqlx::query!(
         "SELECT id, role FROM labels
-         WHERE mailbox_id = $1 AND (id = ANY($2) OR id = ANY($3) OR role = 'inbox')",
+         WHERE mailbox_id = $1
+           AND (id = ANY($2) OR id = ANY($3) OR role IN ('inbox', 'drafts', 'sent'))",
         mailbox_id,
         add,
         remove
@@ -367,10 +373,11 @@ async fn change_labels(
             .map(|l| l.id)
     };
     let (inbox, junk) = (with_role("inbox"), with_role("junk"));
+    let (drafts_label, sent) = (with_role("drafts"), with_role("sent"));
     let known = known.iter().map(|label| label.id);
     let add: Vec<Uuid> = known.filter(|label| add.contains(label)).collect();
     let messages = sqlx::query!(
-        r#"SELECT m.id, ARRAY(SELECT c.label_id FROM message_labels c
+        r#"SELECT m.id, m.raw_hash, ARRAY(SELECT c.label_id FROM message_labels c
                               WHERE c.mailbox_id = m.mailbox_id AND c.message_id = m.id
                              ) AS "labels!"
            FROM messages m WHERE m.mailbox_id = $1 AND m.id = ANY($2)"#,
@@ -386,6 +393,13 @@ async fn change_labels(
     let mut threading = Vec::new();
     let mut to_junk = false;
     for message in messages {
+        let is_for = |meant: &String| {
+            let raw = storage::hex(&message.raw_hash);
+            is_meant_for(meant, &raw, &message.labels, drafts_label, sent)
+        };
+        if !drafts.get(&message.id).is_none_or(is_for) {
+            continue;
+        }
         let mut labels = message.labels.clone();
         change_labels_of(&mut labels, &add, remove, inbox);
         if labels == message.labels {

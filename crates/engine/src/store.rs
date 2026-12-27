@@ -8,6 +8,7 @@
 mod bodies;
 mod drafts;
 mod labels;
+mod meant;
 mod outbox;
 mod reads;
 mod writes;
@@ -29,7 +30,7 @@ pub use bodies::BodySource;
 pub use drafts::{DraftContent, DraftPlace, DraftState, OpenDraft};
 pub use labels::LabelRefusal;
 pub(crate) use outbox::NextSave;
-pub use outbox::{DropReason, DroppedAction, FlagDone, LabelChange, LabelsDone};
+pub use outbox::{DropReason, DroppedAction, FlagDone, LabelChange, LabelsDone, Position};
 pub use writes::Writes;
 
 /// The migrations, in order. A store's `user_version` is how many of them it
@@ -46,6 +47,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0009_outbox_labels.sql"),
     include_str!("store/migrations/0010_drafts.sql"),
     include_str!("store/migrations/0011_undos.sql"),
+    include_str!("store/migrations/0012_meant.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -967,8 +969,8 @@ mod tests {
         }
     }
 
-    /// Which Message the star came to be for is forgotten by the time that it is undone. The one it was
-    /// put on is another Device's now, and shows a star of that one's own.
+    /// Which Message the star came to be for is forgotten by the time that it is undone. The one it
+    /// was put on is another Device's now, and shows a star of that one's own.
     #[test]
     fn an_undo_does_nothing_once_what_it_is_for_is_forgotten() {
         let (_dir, store) = store_of(Uuid::from_u128(0xe1));
@@ -1001,7 +1003,7 @@ mod tests {
         store
             .write(move |w| w.apply_message(MAILBOX, &theirs))
             .unwrap();
-        let now = |at: Option<i64>| {
+        let now = |at: Option<Position>| {
             let now = store.messages_now(MAILBOX, &[message], at.unwrap());
             now.unwrap()
         };
@@ -1040,8 +1042,8 @@ mod tests {
         }
     }
 
-    /// The server's copy of a draft arrives and its save leaves the outbox in one write. Whoever asks
-    /// as that commits finds the one or the other.
+    /// The server's copy of a draft arrives and its save leaves the outbox in one write. Whoever
+    /// asks as that commits finds the one or the other.
     #[test]
     fn a_draft_always_has_a_thread_as_the_server_gets_it() {
         use std::sync::atomic::{AtomicBool, Ordering};
