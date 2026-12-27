@@ -570,9 +570,9 @@ pub(crate) async fn thread_draft(
     .await
 }
 
-/// Puts a Message the Mailbox has already under Sent and makes it Read,
-/// keeping its other Labels. One that is both already takes no new version, so
-/// no Device fetches it again.
+/// Puts a Message the Mailbox has already under Sent and makes it Read. It is a
+/// draft no more, and keeps its other Labels. One that all this is so of already
+/// takes no new version, so no Device fetches it again.
 pub(crate) async fn file_under_sent(
     write: &mut MailboxWrite,
     message_id: Uuid,
@@ -591,13 +591,24 @@ pub(crate) async fn file_under_sent(
     .await?
     .rows_affected()
         > 0;
+    let removed = sqlx::query!(
+        "DELETE FROM message_labels c USING labels l
+         WHERE c.mailbox_id = $1 AND c.message_id = $2
+           AND l.mailbox_id = c.mailbox_id AND l.id = c.label_id AND l.role = 'drafts'",
+        mailbox_id,
+        message_id
+    )
+    .execute(&mut **write)
+    .await?
+    .rows_affected()
+        > 0;
     sqlx::query!(
         "UPDATE messages SET read = true, version = $3
          WHERE mailbox_id = $1 AND id = $2 AND ($4 OR NOT read)",
         mailbox_id,
         message_id,
         version,
-        added
+        added || removed
     )
     .execute(&mut **write)
     .await?;

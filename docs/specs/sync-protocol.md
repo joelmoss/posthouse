@@ -999,9 +999,9 @@ gives the `raw` of the text that the person saw or wrote:
 - **The server passes over a draft that has another `raw`,** as it applies the Action, and changes
   the other Messages. The Action is `applied`, as when a Message is gone. So the other Device's text
   stays where it was, even if it was saved just before the Action came.
-- **It passes over one that has been sent too,** whatever its `raw`: a Message with Sent and without
-  Drafts. One that has lost its Drafts label in any other way is still that draft, if it has that
-  `raw`.
+- **It passes over one that has been sent too,** whatever its `raw`. That is a Message with a
+  Delivery, as for a `save_draft`, or one with Sent and without Drafts, which is what a Device goes by.
+  One that has lost its Drafts label in any other way is still that draft, if it has that `raw`.
 - **It is left out** for mail that isn't a draft. A `change_labels` from an app that knows nothing
   of it is for whatever text the draft has.
 - **The Device keeps it right** until the Action is sent. If a save that the change came after is

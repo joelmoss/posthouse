@@ -1632,7 +1632,8 @@ fn change(
                     continue;
                 }
                 let is_for = |meant: &String| {
-                    is_meant_for(meant, &message.raw, &message.labels, drafts_label, sent)
+                    !mailbox.sent.contains(&message.id)
+                        && is_meant_for(meant, &message.raw, &message.labels, drafts_label, sent)
                 };
                 if !drafts.get(&message.id).is_none_or(is_for) {
                     continue;

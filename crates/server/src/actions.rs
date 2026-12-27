@@ -347,7 +347,8 @@ async fn delete_label(held: &mut HeldMailbox, label_id: Uuid) -> sqlx::Result<Re
 /// carries them so already is left alone. When that is all of them, the Mailbox keeps its version.
 /// A Message left with no Label goes to the Inbox, whatever took the last one off. One that gains
 /// Junk leaves its Thread for one of its own, and one that loses it is threaded as if it had just
-/// arrived. One in `drafts` that the change isn't meant for any more is passed over too.
+/// arrived. One in `drafts` that the change isn't meant for any more is passed over too, and so is
+/// one with a Delivery: that says it was sent, as it does to a save.
 async fn change_labels(
     held: &mut HeldMailbox,
     message_ids: &[Uuid],
@@ -376,13 +377,19 @@ async fn change_labels(
     let (drafts_label, sent) = (with_role("drafts"), with_role("sent"));
     let known = known.iter().map(|label| label.id);
     let add: Vec<Uuid> = known.filter(|label| add.contains(label)).collect();
+    let named: Vec<Uuid> = drafts.keys().copied().collect();
     let messages = sqlx::query!(
-        r#"SELECT m.id, m.raw_hash, ARRAY(SELECT c.label_id FROM message_labels c
+        r#"SELECT m.id, m.raw_hash,
+                  m.id = ANY($3) AND EXISTS (
+                      SELECT 1 FROM deliveries d
+                      WHERE d.mailbox_id = m.mailbox_id AND d.message_id = m.id) AS "is_sent!",
+                  ARRAY(SELECT c.label_id FROM message_labels c
                               WHERE c.mailbox_id = m.mailbox_id AND c.message_id = m.id
                              ) AS "labels!"
            FROM messages m WHERE m.mailbox_id = $1 AND m.id = ANY($2)"#,
         mailbox_id,
-        message_ids
+        message_ids,
+        &named
     )
     .fetch_all(&mut **held)
     .await?;
@@ -397,7 +404,7 @@ async fn change_labels(
             let raw = storage::hex(&message.raw_hash);
             is_meant_for(meant, &raw, &message.labels, drafts_label, sent)
         };
-        if !drafts.get(&message.id).is_none_or(is_for) {
+        if message.is_sent || !drafts.get(&message.id).is_none_or(is_for) {
             continue;
         }
         let mut labels = message.labels.clone();

@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use common::checks::StandIns;
 use common::mail::*;
+use common::sender::Sender;
 use common::*;
 use posthouse_mime::{Draft, build_draft};
 use posthouse_protocol::MAX_RAW_BYTES;
@@ -649,8 +650,48 @@ async fn a_change_of_labels_that_names_no_text_is_for_any(db: PgPool) {
     assert!(joel.is_in_trash(id).await);
 }
 
+/// The operator sends the very file that a draft holds, while a change meant for the draft waits.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_that_is_sent_is_no_draft_and_not_to_be_deleted_as_one(db: PgPool) {
+    let sender = Sender::allowed(&db).await;
+    let mut joel = Joel::new(&db).await;
+    member(&db, sender.workspace, joel.user).await;
+    give_access(&db, sender.workspace, sender.mailbox, joel.user).await;
+    joel.app = app_checked(db.clone(), &sender.stand_ins);
+    joel.mailbox = sender.mailbox;
+    joel.drafts = label(&db, sender.mailbox, "Drafts", Some("drafts")).await;
+    joel.trash = label(&db, sender.mailbox, "Trash", Some("trash")).await;
+    let (id, raw) = (Uuid::now_v7(), raw("Lunch", "Are we still on?"));
+    saved(&joel.save(id, None, &raw).await);
+    let text = String::from_utf8(raw.clone()).unwrap();
+    sender.send(&text).await.unwrap();
+    let delete = async || {
+        joel.delete(&[id], json!({ id.to_string(): hash(&raw) }))
+            .await
+    };
+
+    saved(&delete().await);
+
+    assert!(!joel.is_in_trash(id).await);
+    let sent = joel.message(id).await;
+    assert!(
+        !sent["labels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(joel.drafts))
+    );
+    // Nor if it is under Drafts again: its Delivery says that it was sent, as it does to a save.
+    add_label(&db, joel.mailbox, id, joel.drafts).await;
+    saved(&delete().await);
+    assert!(!joel.is_in_trash(id).await);
+    let later = joel
+        .save(id, Some(&raw), &self::raw("Lunch", "Later"))
+        .await;
+    saved_as(&later, "sent");
+}
+
 /// It has the very text that the change was meant for. One that only lost its Drafts label was
-/// never sent, and is still that draft.
+/// never sent, and is still that draft. So is one that somebody put under Sent and left in Drafts.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_change_of_labels_meant_for_a_draft_leaves_a_sent_message_alone(db: PgPool) {
     let joel = Joel::new(&db).await;
@@ -675,6 +716,16 @@ async fn a_change_of_labels_meant_for_a_draft_leaves_a_sent_message_alone(db: Pg
 
         assert_eq!(joel.is_in_trash(id).await, is_moved);
     }
+    let id = Uuid::now_v7();
+    let raw = raw("One", "by hand");
+    saved(&joel.save(id, None, &raw).await);
+    add_label(&db, joel.mailbox, id, sent_label).await;
+    saved(
+        &joel
+            .delete(&[id], json!({ id.to_string(): hash(&raw) }))
+            .await,
+    );
+    assert!(joel.is_in_trash(id).await);
 }
 
 /// The clean-up job hears only of what has a row, so there is one before there is an object.

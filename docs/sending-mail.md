@@ -129,7 +129,7 @@ Sending a message (`send` in `crates/server/src/deliver.rs`) does this:
    Read and in its Thread, adds the Delivery, and queues its `deliver` job. The
    same file sent twice is one Message with two Deliveries. A file the Mailbox
    had already received is put under Sent and made Read too, and keeps its other
-   Labels.
+   Labels. If that is a draft, it leaves Drafts, since it is the sent Message now.
 
 A Delivery is a row of `deliveries`:
 

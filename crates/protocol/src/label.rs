@@ -32,6 +32,9 @@ fn tidy_label_name(name: &str) -> String {
 /// Whether a change of Labels is for a Message with this raw message and these Labels, when it was
 /// meant for a draft that said `meant`. It is for no other text, nor for mail that has been sent,
 /// whatever it says. `drafts` and `sent` are the Mailbox's Labels with those roles.
+///
+/// Sending a draft takes it out of Drafts and puts it under Sent, which is how a Device knows. One
+/// in both is a draft that somebody put under Sent. The server also goes by its Deliveries.
 pub fn is_meant_for(
     meant: &str,
     raw: &str,
