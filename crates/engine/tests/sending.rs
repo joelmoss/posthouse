@@ -8,12 +8,13 @@ use std::time::Duration;
 use posthouse_engine::engine::EngineError;
 use posthouse_engine::store::{
     DraftContent, DropReason, DroppedAction, LabelChange, LabelsDone, RecipientField, SendRefusal,
+    Unwanted,
 };
 use posthouse_engine::sync::transport::{Method, Request};
 use posthouse_mime::{Draft, build_draft, read_draft};
 use posthouse_protocol::{Change, Flag, LabelRole, Message};
 use support::mac::{Mac, read};
-use support::{problem, sends, sha256, to};
+use support::{problem, saves, sends, sha256, to};
 use uuid::Uuid;
 
 /// Something that can be sent.
@@ -53,6 +54,8 @@ trait Sends {
     async fn trash(&self, message: Uuid) -> LabelsDone;
     async fn settle(&self);
     fn assert_kept_as_draft(&self, text: &str);
+    async fn saved(&self, text: &str) -> Uuid;
+    fn assert_told(&self, id: Uuid, text: &str, why: &DropReason);
 }
 
 impl Sends for Mac {
@@ -144,6 +147,24 @@ impl Sends for Mac {
         let subject = format!("About {text}");
         let listed = self.listed(LabelRole::Drafts);
         assert_eq!(listed.iter().filter(|s| **s == subject).count(), 1);
+    }
+
+    /// A draft that the server has.
+    async fn saved(&self, text: &str) -> Uuid {
+        let draft = Uuid::now_v7();
+        self.type_letter(draft, text).await;
+        self.save(draft).await;
+        self.settle().await;
+        draft
+    }
+
+    /// The person is told once that it wasn't sent, and can open what they wrote from there.
+    fn assert_told(&self, id: Uuid, text: &str, why: &DropReason) {
+        let dropped = self.dropped();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(&dropped[0].reason, why);
+        let open = dropped[0].draft.clone().unwrap();
+        assert_eq!((open.id, open.content), (id, letter(text)));
     }
 }
 
@@ -566,36 +587,102 @@ async fn a_send_the_server_has_no_upload_for_is_uploaded_again() {
 /// that is what goes, as a message of its own.
 #[tokio::test(start_paused = true)]
 async fn after_a_conflict_the_copy_is_what_is_sent() {
-    for deleted in [false, true] {
+    let mac = Mac::new().await;
+    let draft = mac.saved("first").await;
+    let original = mac.message(draft);
+    let first = mac.headers();
+    mac.save_elsewhere(original, "theirs");
+    mac.write_and_send(draft, "mine").await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), ["mine"]);
+    assert_eq!(mac.on_server(), ["theirs"]);
+    assert_eq!(mac.dropped(), []);
+    let sent = mac.sent_actions();
+    assert_eq!(sent.len(), 1);
+    assert_ne!(sent[0].0, original);
+    let header = read(&String::from_utf8(mac.server.raw(&sent[0].1)).unwrap()).message_id;
+    assert_ne!(
+        [header].as_slice(),
+        first,
+        "whoever gets both can tell them apart"
+    );
+    assert_eq!(mac.listed(LabelRole::Sent), ["About mine"]);
+}
+
+/// Another Mac deleted the draft for good before the last save came. Nobody can tell whether the
+/// person would still send it, and a send can't be undone, so it doesn't go.
+#[tokio::test(start_paused = true)]
+async fn a_draft_deleted_elsewhere_before_its_last_save_isnt_sent() {
+    // The last save has more typed in it, or only a new `Date`.
+    for text in ["typed since", "first"] {
         let mac = Mac::new().await;
-        let draft = Uuid::now_v7();
-        mac.type_letter(draft, "first").await;
-        mac.save(draft).await;
-        mac.settle().await;
-        let original = mac.message(draft);
-        let first = mac.headers();
-        if deleted {
-            mac.server.delete(mac.mailbox, original);
-        } else {
-            mac.save_elsewhere(original, "theirs");
-        }
-        mac.write_and_send(draft, "mine").await;
+        let draft = mac.saved("first").await;
+        mac.clock.sleep_through(Duration::from_secs(3600));
+        mac.server.delete(mac.mailbox, mac.message(draft));
+        mac.write_and_send(draft, text).await;
         mac.settle().await;
 
-        assert_eq!(mac.went_out(), ["mine"]);
-        let theirs: &[&str] = if deleted { &[] } else { &["theirs"] };
-        assert_eq!(mac.on_server(), theirs);
+        assert_eq!(mac.went_out(), [""; 0]);
+        assert_eq!(mac.sent_actions(), []);
+        mac.assert_kept_as_draft(text);
+        mac.assert_told(draft, text, &DropReason::DeletedElsewhere);
+        assert_eq!(*mac.recorder.dropped.lock().unwrap(), 1);
+
+        // Whoever sends it all the same means to.
+        mac.send(draft).await.unwrap();
+        mac.settle().await;
+        assert_eq!(mac.went_out(), [text]);
+        assert_eq!(mac.on_server(), [""; 0]);
         assert_eq!(mac.dropped(), []);
-        let sent = mac.sent_actions();
-        assert_eq!(sent.len(), 1);
-        assert_ne!(sent[0].0, original);
-        let header = read(&String::from_utf8(mac.server.raw(&sent[0].1)).unwrap()).message_id;
-        assert_ne!(
-            [header].as_slice(),
-            first,
-            "whoever gets both can tell them apart"
-        );
-        assert_eq!(mac.listed(LabelRole::Sent), ["About mine"]);
+    }
+}
+
+/// The person deleted the draft for good at this Mac, and goes on in the window that was open on
+/// it. They know that it had gone as they send what it says.
+#[tokio::test(start_paused = true)]
+async fn a_draft_deleted_here_and_then_sent_from_its_window_goes() {
+    // Sent before the server hears of the delete, or after, with a save in between or none.
+    for (synced, saved, text) in [
+        (false, false, "typed since"),
+        (false, true, "typed since"),
+        (true, false, "typed since"),
+        (true, true, "typed since"),
+        (false, false, "first"),
+        (true, false, "first"),
+    ] {
+        let mac = Mac::new().await;
+        let draft = mac.saved("first").await;
+        let message = mac.message(draft);
+        mac.trash(message).await;
+        mac.settle().await;
+        mac.go_offline().await;
+        let one = Unwanted {
+            message_id: message,
+            draft: Some(mac.shown(message).raw),
+        };
+        let deleting = mac
+            .engine
+            .delete_forever(mac.mailbox, vec![one], vec![draft]);
+        assert_eq!(deleting.await.unwrap(), [message]);
+        if synced {
+            mac.go_online().await;
+            mac.settle().await;
+            mac.go_offline().await;
+        }
+        mac.type_letter(draft, text).await;
+        if saved {
+            mac.save(draft).await;
+        }
+        mac.send(draft).await.unwrap();
+        mac.go_online().await;
+        mac.settle().await;
+
+        let case = format!("synced {synced}, saved {saved}, {text}");
+        assert_eq!(mac.went_out(), [text], "{case}");
+        assert_eq!(mac.dropped(), [], "{case}");
+        assert_eq!(mac.on_server(), [""; 0], "{case}");
+        assert_eq!(mac.unsent(), 0, "{case}");
     }
 }
 
@@ -1021,6 +1108,122 @@ async fn a_send_not_tried_before_a_restore_goes() {
         };
         assert_eq!(mac.on_server(), kept, "{backup_at}");
     }
+}
+
+/// The restore lost the draft, while more had been typed than the server had. Nobody deleted it, so
+/// it goes.
+#[tokio::test(start_paused = true)]
+async fn a_send_behind_a_save_goes_after_a_restore_that_lost_the_draft() {
+    for (typed, sent) in [
+        ("before", "before"),
+        ("before", "after"),
+        ("after", "after"),
+        ("before", "after the Mailbox came back"),
+    ] {
+        let mac = Mac::new().await;
+        let none = mac.backup();
+        let draft = mac.saved("first").await;
+        mac.go_offline().await;
+        if typed == "before" {
+            mac.type_letter(draft, "typed since").await;
+        }
+        if sent == "before" {
+            mac.send(draft).await.unwrap();
+        }
+        mac.server.set_offline(false);
+        if sent == "after the Mailbox came back" {
+            mac.server.hide_mailbox(mac.mailbox);
+            mac.idle_after(|| mac.engine.refresh_mailboxes()).await;
+            mac.server.return_mailbox(mac.mailbox);
+        }
+        mac.restored_with(none).await;
+        if sent != "before" {
+            mac.write_and_send(draft, "typed since").await;
+        }
+        mac.settle().await;
+
+        let case = format!("typed {typed}, sent {sent}");
+        assert_eq!(mac.went_out(), ["typed since"], "{case}");
+        assert_eq!(mac.uncertain(), [""; 0], "{case}");
+        assert_eq!(mac.dropped(), [], "{case}");
+        assert_eq!(mac.on_server(), [""; 0], "{case}");
+        assert_eq!(mac.unsent(), 0, "{case}");
+    }
+}
+
+/// The save's answer was lost, and then the server lost the draft and the save. Both saves go again
+/// in order, and the message goes once.
+#[tokio::test(start_paused = true)]
+async fn a_send_behind_two_saves_goes_after_a_restore_that_lost_both() {
+    let mac = Mac::new().await;
+    let none = mac.backup();
+    let draft = mac.saved("first").await;
+    mac.server.lose_next_results();
+    mac.type_letter(draft, "second").await;
+    mac.save(draft).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    mac.server.set_offline(true);
+    assert_eq!(mac.on_server(), ["second"]);
+    mac.write_and_send(draft, "third").await;
+    mac.server.set_offline(false);
+    mac.restored_with(none).await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), ["third"]);
+    assert_eq!(mac.dropped(), []);
+    assert_eq!(mac.on_server(), [""; 0]);
+}
+
+/// The draft was deleted before the backup, so the server still knows that somebody did.
+#[tokio::test(start_paused = true)]
+async fn a_draft_deleted_before_the_backup_isnt_sent_after_the_restore() {
+    let mac = Mac::new().await;
+    let draft = mac.saved("first").await;
+    mac.go_offline().await;
+    mac.write_and_send(draft, "typed since").await;
+    mac.server.delete(mac.mailbox, mac.message(draft));
+    let backup = mac.backup();
+    mac.server.set_offline(false);
+    mac.restored_with(backup).await;
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0]);
+    mac.assert_kept_as_draft("typed since");
+    mac.assert_told(draft, "typed since", &DropReason::DeletedElsewhere);
+}
+
+/// It may have gone before the restore, so a person has to look into it, though another Mac deleted
+/// the draft since.
+#[tokio::test(start_paused = true)]
+async fn a_send_tried_before_a_restore_is_looked_into_though_the_draft_was_deleted() {
+    let mac = Mac::new().await;
+    let draft = mac.saved("first").await;
+    let backup = mac.backup();
+    mac.type_letter(draft, "hello").await;
+    mac.server.fail_next(sends, Err(support::mac::cut()));
+    // The save's answer has yet to sync, so the save goes again after the restore.
+    let (pulled, go_on) = mac.server.gate(to("/changes"));
+    mac.send(draft).await.unwrap();
+    pulled.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    mac.server.set_offline(true);
+    go_on.send(()).unwrap();
+    assert_eq!(mac.waits().len(), 1);
+    let original = mac.message(draft);
+    let (saving, go_on) = mac.server.gate(saves);
+    mac.server.set_offline(false);
+    let delete = async {
+        saving.await.unwrap();
+        mac.server.delete(mac.mailbox, original);
+        go_on.send(()).unwrap();
+    };
+    tokio::join!(mac.restored_with(backup), delete);
+    mac.settle().await;
+
+    assert_eq!(mac.went_out(), [""; 0]);
+    assert_eq!(mac.uncertain(), ["hello"]);
+    assert_eq!(mac.dropped(), []);
+    assert_eq!(mac.on_server(), [""; 0]);
 }
 
 /// The restore lost the draft, and the server then refuses the message itself. The text is only

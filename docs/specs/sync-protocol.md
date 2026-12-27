@@ -1224,16 +1224,21 @@ new raw message first, then names it:
   change of Flags chosen while one of them was the draft's last save, and an undo goes by when what
   it undoes was chosen. Another window's saves, and what was done to them, stay with the old ID. The
   Device gives its next save another `Message-ID`, so that the two drafts are two messages if both
-  are sent. The exception is a `send` when `saved_because` is `sent`: the message has already gone
-  out once, so the Device drops the send, keeps the new draft, and tells the person.
+  are sent. The exception is a `send` that waits behind the save, unless `saved_because` is
+  `changed`: the Device drops it, keeps the new draft, and tells the person. After `sent`, the
+  message has already gone out once. After `deleted`, nobody can tell whether whoever deleted it
+  wanted it sent, and a send can't be undone. Only a send first tried before a restore goes on after
+  `deleted`, since it may have gone already.
 
-- **After a restore that lost a draft,** the Device saves it again, with the same ID and
-  `base_raw` `null`, if it was written or opened there and isn't in Trash. A Resync into another
-  History finds that out. If the draft is there with an older text, `base_raw` is the `raw` this
-  Device has, so the server keeps both. If another Device had saved the draft over this one's text
-  before the restore, that Device brings back what it typed, and this one does nothing. It may bring
-  back a draft that another Device had deleted for good, which is better than losing one that nobody
-  had.
+- **After a restore that lost a draft,** the Device saves it again, with the same ID and `base_raw`
+  `null`, if it was written or opened there and isn't in Trash. A Resync into another History finds
+  that out. A save that waits, or is still to come, changes too if it was written from what the
+  restore lost: its `base_raw` becomes `null`, or the server would take that for a deletion. A
+  deletion that the server still knows of is `deleted` all the same. If the draft is there with an
+  older text, `base_raw` is the `raw` this Device has, so the server keeps both. If another Device
+  had saved the draft over this one's text before the restore, that Device brings back what it
+  typed, and this one does nothing. It may bring back a draft that another Device had deleted for
+  good, which is better than losing one that nobody had.
 
 What the raw message of a draft holds, and what makes the same draft give the same one, is in
 [the engine's page](../engine.md#drafts).

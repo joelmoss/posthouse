@@ -435,6 +435,10 @@ it back.
   the store can tell a restore from another Device's save: if the History is the same, it was the
   other Device, and there is nothing to keep. When a whole Mailbox goes, each draft notes its
   Message's History first, so the same question has its answer should the Mailbox return.
+- **A save written from what the restore lost,** waiting or still to come, gets a `base_raw` of
+  `null` as the Resync ends. The server then makes the draft again under its ID, or says `deleted`
+  if it knows that somebody deleted it. It can't know that of a draft that was both written and
+  deleted after the backup, so that one comes back.
 - **Two things are accepted** when a Mailbox goes from here, which only a restore or lost access
   does:
   - If a save has no answer when its Mailbox goes, as when that was lost or the save was still
@@ -513,11 +517,18 @@ shows here even if another Device has changed or deleted the draft meanwhile.
 
 **The last save's result** says which draft the `send` is for:
 
-- **With `saved_as`,** since another Device changed or deleted the draft, the `send` goes to the
-  copy. That is saved once more first, with a `Message-ID` of its own: if both drafts are sent, a
-  mail server that gets both could otherwise drop one as a repeat.
+- **With `saved_as` since another Device `changed` the draft,** the `send` goes to the copy. That is
+  saved once more first, with a `Message-ID` of its own: if both drafts are sent, a mail server that
+  gets both could otherwise drop one as a repeat.
 - **With `saved_as` since the draft was `sent`,** the message has gone already, from another Device.
   The `send` is dropped (`SentElsewhere`), the copy stays a draft, and the person is told.
+- **With `saved_as` since the draft was `deleted` for good,** whoever did that may not want it sent.
+  So the `send` is dropped too (`DeletedElsewhere`), and the person can send the copy if they still
+  mean to. The app says the same as after `draft-changed`. Only one that was tried before a restore
+  goes on, since it may have gone already.
+- **If the store knew that the draft had gone** as the person pressed Send, as when they had deleted
+  it here with its window open, they mean to send it. It is saved as a new draft from the start, so
+  nothing stops it.
 - **If the save is rejected,** the `send` is dropped with it, and the person is told once, of that.
 
 **A `send` that is given up** always leaves a draft. Its row in `drafts` stays until the answer to
@@ -535,7 +546,8 @@ draft again takes it off the list.
 had, and the server makes the sent Message with a Delivery that a person settles. The result can say
 in `saved_as` that this is another Message than the draft. That is no conflict: no other draft is
 made. One that had never been tried can't have gone. If the restore lost its draft, that is saved
-again, and then it is sent.
+again, and then it is sent. A save of it that was already waiting becomes one from nothing, as said
+under [Drafts](#drafts), so it isn't taken for one of a draft that somebody deleted.
 
 `crates/engine/tests/sending.rs` tests this against `FakeServer`, which counts what goes out. The
 random tests of drafts send too. They check that nothing goes out twice or without anyone sending

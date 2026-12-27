@@ -195,7 +195,9 @@ impl Writes<'_> {
                 .prepare_cached("UPDATE drafts SET date = ?2 WHERE id = ?1")?
                 .execute(params![id, now])?;
         }
-        if !is_dated || !has_header {
+        // One that the store knows has gone is saved as another, or the server would refuse this as
+        // if the person hadn't known.
+        if !is_dated || !has_header || self.is_gone(&written)? {
             self.unsave(id)?;
         }
         match self.save_draft(mailbox_id, id, now) {
@@ -363,7 +365,7 @@ impl Writes<'_> {
     }
 
     /// Makes what was written a new draft, to be saved, which nobody has heard of.
-    fn begin_again(&self, written: &Written) -> Result<()> {
+    pub(super) fn begin_again(&self, written: &Written) -> Result<()> {
         self.tx
             .prepare_cached(
                 "UPDATE drafts SET message_id = ?2, message_id_header = ?3, raw = NULL,
@@ -505,9 +507,12 @@ impl Writes<'_> {
     }
 
     /// The server kept a save as the draft `message_id`, and these sends were behind it. If it did
-    /// since the draft had been sent, they aren't to go: the message would go out twice. Otherwise
-    /// they go for that draft, once it has a `Message-ID` of its own, unless the server may have
-    /// one of them already.
+    /// since the draft had been sent, they aren't to go: the message would go out twice. Nor are
+    /// they if it had been deleted for good, perhaps by someone who didn't want it sent. Otherwise
+    /// they go for that draft, once it has a `Message-ID` of its own.
+    ///
+    /// One that was tried before a restore may have gone out already. So it is given up only if
+    /// the draft was sent, and otherwise goes as it is, for the server to have it looked into.
     pub(super) fn follow_saved_as(
         &self,
         mailbox_id: Uuid,
@@ -515,9 +520,14 @@ impl Writes<'_> {
         moved: &[Position],
         because: SavedBecause,
     ) -> Result<bool> {
+        let given_up = match because {
+            SavedBecause::Sent => Some(DropReason::SentElsewhere),
+            SavedBecause::Deleted => Some(DropReason::DeletedElsewhere),
+            SavedBecause::Changed => None,
+        };
         let mut any = false;
         for send in Sending::waiting(self.tx, mailbox_id, message_id)? {
-            if !moved.contains(&send.position) {
+            if !moved.contains(&send.position) || (send.is_tried && because != SavedBecause::Sent) {
                 continue;
             }
             let written = Written::by_id(self.tx, mailbox_id, send.draft)?;
@@ -525,14 +535,10 @@ impl Writes<'_> {
                 Some(written) => self.has_own_header(&written, &send.raw)?,
                 None => true,
             };
-            if because == SavedBecause::Sent {
-                any |= self.drop_actions(
-                    &DropReason::SentElsewhere,
-                    "position = ?1",
-                    [send.position],
-                )?;
+            if let Some(reason) = &given_up {
+                any |= self.drop_actions(reason, "position = ?1", [send.position])?;
             }
-            if has_header || (send.is_tried && because != SavedBecause::Sent) {
+            if has_header {
                 continue;
             }
             self.unsave(send.draft)?;
@@ -540,7 +546,7 @@ impl Writes<'_> {
                 Err(Error::DraftTooLarge) => continue,
                 saved => saved?,
             };
-            if because != SavedBecause::Sent {
+            if given_up.is_none() {
                 self.send_later(mailbox_id, message_id, &send)?;
             }
         }

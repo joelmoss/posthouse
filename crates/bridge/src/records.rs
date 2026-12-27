@@ -673,6 +673,7 @@ impl From<&engine_store::DropReason> for UnsentReason {
             engine_store::DropReason::MailboxGone => return UnsentReason::MailboxGone,
             engine_store::DropReason::TooOld => return UnsentReason::TooOld,
             engine_store::DropReason::SentElsewhere => return UnsentReason::AlreadySent,
+            engine_store::DropReason::DeletedElsewhere => return UnsentReason::DraftChanged,
         };
         match problem.name() {
             Some("already-sent") => UnsentReason::AlreadySent,
@@ -855,6 +856,9 @@ impl From<engine_store::DropReason> for DropReason {
             engine_store::DropReason::TooOld => DropReason::TooOld,
             engine_store::DropReason::SentElsewhere => DropReason::Rejected {
                 title: "The draft had been sent from another device".into(),
+            },
+            engine_store::DropReason::DeletedElsewhere => DropReason::Rejected {
+                title: "The draft had been deleted on another device".into(),
             },
         }
     }
@@ -1346,6 +1350,8 @@ mod tests {
             let title = "Because".into();
             assert_eq!(why(name), UnsentReason::Other { title });
         }
+        let deleted = UnsentReason::from(&engine_store::DropReason::DeletedElsewhere);
+        assert_eq!(deleted, UnsentReason::DraftChanged);
     }
 
     #[test]

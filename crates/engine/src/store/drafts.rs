@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::bodies::body_source;
 use super::meant::{Meant, Texts};
 use super::outbox::{LabelsDone, Position, RESULT_HERE, Shown};
-use super::reads::system_label;
+use super::reads::{synced_history, system_label};
 use super::sending::Sending;
 use super::{Error, Result, Store, Writes, role_name};
 
@@ -791,6 +791,10 @@ impl Writes<'_> {
         if raw.len() > MAX_RAW_BYTES {
             return Err(Error::DraftTooLarge);
         }
+        if self.is_gone(&written)? {
+            self.begin_again(&written)?;
+            return self.save_text(mailbox_id, id, now);
+        }
         let hash = hash_of(&raw);
         self.queue_save(&written, &raw, &hash, now)?;
         self.tx
@@ -800,6 +804,13 @@ impl Writes<'_> {
             .execute(params![id, hash])?;
         self.forget_raws()?;
         Ok(true)
+    }
+
+    /// Whether the store knows that the server's Message has gone, or goes before a save queued now
+    /// gets there. Then what is saved is a draft of its own from the start.
+    pub(super) fn is_gone(&self, written: &Written) -> Result<bool> {
+        let shown = self.shown(written.mailbox_id, written.message_id)?;
+        Ok(shown.is_none() && written.is_replaced(self.tx)?)
     }
 
     fn queue_save(&self, written: &Written, raw: &[u8], hash: &str, now: i64) -> Result<()> {
@@ -1392,6 +1403,35 @@ impl Writes<'_> {
         Ok(())
     }
 
+    /// A restore has lost this Message, so a save written from what it said is from nothing now. The
+    /// server then makes the draft again under its ID, and what waits behind the save goes on.
+    /// If it knows that somebody deleted the draft, it says so all the same.
+    fn save_from_nothing(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<()> {
+        // Not one written from another that waits, which goes first.
+        self.tx
+            .prepare_cached(
+                "UPDATE outbox SET action = json_set(action, '$.base_raw', NULL)
+                 WHERE result_version IS NULL AND position IN (
+                   SELECT d.position FROM outbox_drafts d
+                   WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.draft IS NULL
+                     AND NOT EXISTS (
+                       SELECT 1 FROM outbox_drafts e
+                       WHERE e.mailbox_id = ?1 AND e.message_id = ?2 AND e.draft IS NULL
+                         AND e.position < d.position AND e.raw = outbox.action ->> 'base_raw'))",
+            )?
+            .execute([mailbox_id, message_id])?;
+        self.tx
+            .prepare_cached(
+                "UPDATE drafts SET base_raw = NULL
+                 WHERE mailbox_id = ?1 AND message_id = ?2 AND raw IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM outbox_drafts o
+                                   WHERE o.mailbox_id = ?1 AND o.message_id = ?2
+                                     AND o.draft IS NULL AND o.raw = drafts.base_raw)",
+            )?
+            .execute([mailbox_id, message_id])?;
+        Ok(())
+    }
+
     /// [`Writes::keep_lost_draft`], for each draft written here that a Resync, as it ends, has not
     /// seen `listed`.
     pub(crate) fn keep_unlisted_drafts(
@@ -1406,8 +1446,12 @@ impl Writes<'_> {
             .prepare_cached("SELECT DISTINCT message_id FROM drafts WHERE mailbox_id = ?1")?
             .query_map([mailbox_id], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+        let is_restored = synced_history(self.tx, mailbox_id)? != Some(history);
         for message_id in written {
             if !listed.contains(&message_id) {
+                if is_restored {
+                    self.save_from_nothing(mailbox_id, message_id)?;
+                }
                 self.keep_lost_draft(mailbox_id, message_id, history, None, now)?;
             }
         }

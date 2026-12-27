@@ -51,6 +51,15 @@ pub(super) fn system_label(
     Ok(label)
 }
 
+/// As [`Store::synced_history`].
+pub(super) fn synced_history(conn: &Connection, mailbox_id: Uuid) -> Result<Option<Uuid>> {
+    let history = conn
+        .prepare_cached("SELECT synced_history FROM mailboxes WHERE id = ?1")?
+        .query_row([mailbox_id], |row| row.get(0))
+        .optional()?;
+    Ok(history.flatten())
+}
+
 /// The Labels that say what may be deleted for good, for those the store holds.
 pub(super) fn mailbox_roles(conn: &Connection, mailbox_id: Uuid) -> Result<MailboxRoles> {
     Ok(MailboxRoles {
@@ -131,13 +140,7 @@ impl Store {
     /// Mailbox's first sync has finished, if that was before the server named
     /// its histories, or if it isn't stored.
     pub fn synced_history(&self, mailbox_id: Uuid) -> Result<Option<Uuid>> {
-        self.readers.read(|conn| {
-            let history = conn
-                .prepare_cached("SELECT synced_history FROM mailboxes WHERE id = ?1")?
-                .query_row([mailbox_id], |row| row.get(0))
-                .optional()?;
-            Ok(history.flatten())
-        })
+        self.readers.read(|conn| synced_history(conn, mailbox_id))
     }
 
     /// The IDs of the Labels whose Views list the Thread, with the outbox laid over it: those of

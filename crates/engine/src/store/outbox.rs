@@ -424,6 +424,8 @@ pub enum DropReason {
     /// Of a `send`: the server kept the save before it as another draft, since another Device had
     /// sent this one.
     SentElsewhere,
+    /// Of a `send`: the same, since another Device had deleted this one for good.
+    DeletedElsewhere,
 }
 
 impl DropReason {
@@ -433,6 +435,7 @@ impl DropReason {
             DropReason::MailboxGone => "mailbox_gone",
             DropReason::TooOld => "too_old",
             DropReason::SentElsewhere => "sent_elsewhere",
+            DropReason::DeletedElsewhere => "deleted_elsewhere",
         }
     }
 }
@@ -1506,6 +1509,7 @@ impl Store {
                         ("mailbox_gone", _) => DropReason::MailboxGone,
                         ("too_old", _) => DropReason::TooOld,
                         ("sent_elsewhere", _) => DropReason::SentElsewhere,
+                        ("deleted_elsewhere", _) => DropReason::DeletedElsewhere,
                         _ => return Err(Error::UnknownDropReason),
                     },
                 })
