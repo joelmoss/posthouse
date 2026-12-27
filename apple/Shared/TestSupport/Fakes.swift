@@ -854,6 +854,8 @@ public final class ReadingTime: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: [Int: CheckedContinuation<Void, any Error>] = [:]
     private var _begun = 0
+    /// The last wait that had begun by the time the second was up.
+    private var ended = 0
     private var _cancelled = 0
 
     public init() {}
@@ -874,6 +876,9 @@ public final class ReadingTime: @unchecked Sendable {
                     if Task.isCancelled {
                         _cancelled += 1
                         continuation.resume(throwing: CancellationError())
+                    } else if id <= ended {
+                        // The test saw it begin, and ended it before it got here.
+                        continuation.resume()
                     } else {
                         waiting[id] = continuation
                     }
@@ -888,9 +893,10 @@ public final class ReadingTime: @unchecked Sendable {
         }
     }
 
-    /// The second is up for every wait under way.
+    /// The second is up for every wait that has begun.
     public func end() {
         lock.withLock {
+            ended = _begun
             for continuation in waiting.values { continuation.resume() }
             waiting = [:]
         }

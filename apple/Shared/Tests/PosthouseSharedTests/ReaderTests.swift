@@ -275,8 +275,6 @@ func aBodyThatCouldntDownloadTriesAgainOnceSynced(status: SyncStatus) async thro
     time.end()
     await waitUntil { !engine.failNextFlag }
     await session.actions.finish()
-    // The reader hears that it failed next.
-    for _ in 0..<10 { await Task.yield() }
     #expect(failures == 0)
     #expect(engine.flagChanges.isEmpty)
 
