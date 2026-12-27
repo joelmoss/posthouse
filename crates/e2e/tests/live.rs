@@ -1104,6 +1104,50 @@ async fn a_draft_sent_elsewhere_before_its_last_save_isnt_sent_again(db: PgPool)
     office.assert_went_once("hello").await;
 }
 
+/// The other Device sent it and then deleted the sent Message for good. This one hears only that it
+/// has gone, and its window is still open on it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_sent_elsewhere_and_deleted_for_good_isnt_sent_again(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone, draft) = office.saved_draft("hello").await;
+    let message = mac.message_of(draft);
+    let there = phone.open(message).await;
+    phone.send(there).await;
+    phone.until_it_shows(&[], &["hello"]).await;
+    phone
+        .change_labels(message, &[phone.label(LabelRole::Trash)], &[])
+        .await;
+    let one = Unwanted {
+        message_id: message,
+        draft: None,
+    };
+    let deleting = phone
+        .engine
+        .delete_forever(phone.mailbox, vec![one], vec![]);
+    assert_eq!(deleting.await.unwrap(), [message]);
+    let is_gone = || mac.store.thread_of(mac.mailbox, message).unwrap().is_none();
+    let hearing = async {
+        while !is_gone() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let heard = tokio::time::timeout(PATIENCE, hearing).await;
+    heard.expect("the deletion was never heard of");
+
+    mac.send(draft).await;
+
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["hello"], &[]).await;
+    }
+    let dropped = mac.store.dropped_actions().unwrap();
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0].reason, DropReason::SentElsewhere);
+    let kept = dropped[0].draft.as_ref().unwrap();
+    assert_eq!((kept.id, &kept.content), (draft, &letter("hello")));
+    assert_eq!(office.server.sends_heard(), 1);
+    office.assert_went_once("hello").await;
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_draft_refused_since_the_workspace_may_not_send_goes_once_it_may(db: PgPool) {
     let office = Office::open(&db).await;

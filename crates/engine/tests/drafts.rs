@@ -13,7 +13,9 @@ use posthouse_engine::store::{
 };
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
 use posthouse_mime::{Draft, build_draft, read_draft};
-use posthouse_protocol::{Action, Change, Flag, Label, LabelRole, Message};
+use posthouse_protocol::{
+    Action, ActionOutcome, Change, Flag, Label, LabelRole, Message, SavedBecause,
+};
 use support::mac::{Mac, elsewhere, is_put, read, server, typed};
 use support::{Backup, FakeMailbox, FakeServer, Past, problem, saves, to};
 use uuid::Uuid;
@@ -1431,6 +1433,29 @@ impl Office {
             .collect()
     }
 
+    /// The texts in Trash that the server had kept as another draft, since theirs had been sent. That
+    /// answer can come between the move to Trash and the delete, which is then for the first draft.
+    fn binned_since_sent(&self) -> HashSet<String> {
+        let mut texts = HashSet::new();
+        for mailbox in self.mailboxes {
+            let copy = copy_of(&self.server, mailbox);
+            for (action, result) in &copy.acted {
+                let outcome = match &result.outcome {
+                    ActionOutcome::Duplicate { original } => &original.outcome,
+                    outcome => outcome,
+                };
+                if let Change::SaveDraft { raw, .. } = &action.change
+                    && let ActionOutcome::Applied { saved, .. } = outcome
+                    && saved.is_some_and(|saved| saved.saved_because == SavedBecause::Sent)
+                    && copy.done.binned.contains(raw)
+                {
+                    texts.insert(content(&self.server.raw(raw)).text);
+                }
+            }
+        }
+        texts
+    }
+
     /// Restores the server, or has it restored after some requests.
     fn restore(&mut self, backup: Backup, after: Option<usize>) {
         match after {
@@ -1815,6 +1840,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
             (35..=39, Some(n)) => {
                 let desk = &mut desks[n];
                 let too_late = saved_too_late(&server, &mailboxes, &desk.content.text);
+                let was = mac.store().draft_state(desk.mailbox, desk.id).unwrap();
                 let sent = mac.engine.send_draft(desk.mailbox, desk.id).await;
                 if sent.is_err() {
                     let has_nobody = [&desk.content.to, &desk.content.cc, &desk.content.bcc]
@@ -1827,7 +1853,16 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     continue;
                 }
                 asked.push((at, desk.content.clone()));
-                too_late_before.insert(desk.content.text.clone(), too_late);
+                // Whoever's Mac had heard that it was deleted means to send it all the same.
+                let synced = mac.store().synced_version(desk.mailbox).unwrap();
+                let deleted = copy_of(&server, desk.mailbox).deleted;
+                let knew_gone = was.is_some_and(|was| {
+                    let mut markers = deleted.iter().filter(|gone| gone.id == was.message_id);
+                    markers.any(|gone| synced.is_some_and(|synced| gone.version <= synced))
+                });
+                if !knew_gone {
+                    too_late_before.insert(desk.content.text.clone(), too_late);
+                }
                 if what.0 == 39 {
                     texts += 1;
                     let content = typed_at_random(&mut random, format!("text {texts}"));
@@ -1897,10 +1932,16 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 }
             }
             (22, _) if !hidden.contains(&mailbox) => {
-                let drafts = server.drafts(mailbox);
-                let ids: Vec<&Uuid> = drafts.keys().collect();
+                // Often one that was sent, which another Mac may still have open as a draft.
+                let mut ids: Vec<Uuid> = server.drafts(mailbox).into_keys().collect();
+                let held = copy_of(&server, mailbox);
+                let sent = held.messages.iter().map(|message| message.id);
+                let sent: Vec<Uuid> = sent.filter(|id| held.sent.contains_key(id)).collect();
+                if !sent.is_empty() && random.bool() {
+                    ids = sent;
+                }
                 if let Some(id) = random.choice(ids) {
-                    server.delete(mailbox, *id);
+                    server.delete(mailbox, id);
                 }
             }
             (23, _) => {
@@ -2174,6 +2215,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
     let unanswered = office.dropped_with_a_mailbox();
     let given_up = office.deletes_given_up();
     let kept = office.kept_by_a_rejection();
+    let binned = office.binned_since_sent();
     for said in &held {
         let copies = held.iter().filter(|held| *held == said).count();
         let most = 1 + office.times_asked(&said.text);
@@ -2187,6 +2229,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
             || unanswered.contains(&said.text)
             || given_up.contains(&said.text)
             || kept.contains(&said.text)
+            || binned.contains(&said.text)
             || office.times_asked(&said.text) > 0
             || office.left_alone.contains(&said.text);
         assert!(!is_left || may_be, "{said:?}: {held:?}");

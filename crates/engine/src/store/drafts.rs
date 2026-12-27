@@ -8,7 +8,9 @@
 //! store holds: the server's copy of the Message, and the saves in the outbox.
 
 use posthouse_mime::{Draft, build_draft, read_draft};
-use posthouse_protocol::{Action, Change, LabelRole, MAX_RAW_BYTES, Message, SavedAs};
+use posthouse_protocol::{
+    Action, Change, LabelRole, MAX_RAW_BYTES, Message, SavedAs, SavedBecause,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -16,7 +18,7 @@ use uuid::Uuid;
 
 use super::bodies::body_source;
 use super::meant::{Meant, Texts};
-use super::outbox::{LabelsDone, Position, RESULT_HERE, Shown};
+use super::outbox::{DropReason, LabelsDone, Position, RESULT_HERE, Shown};
 use super::reads::{synced_history, system_label};
 use super::sending::Sending;
 use super::{Error, Result, Store, Writes, role_name};
@@ -257,7 +259,7 @@ impl Written {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    fn content(&self) -> DraftContent {
+    pub(super) fn content(&self) -> DraftContent {
         content(&self.draft)
     }
 
@@ -791,10 +793,6 @@ impl Writes<'_> {
         if raw.len() > MAX_RAW_BYTES {
             return Err(Error::DraftTooLarge);
         }
-        if self.is_gone(&written)? {
-            self.begin_again(&written)?;
-            return self.save_text(mailbox_id, id, now);
-        }
         let hash = hash_of(&raw);
         self.queue_save(&written, &raw, &hash, now)?;
         self.tx
@@ -807,7 +805,8 @@ impl Writes<'_> {
     }
 
     /// Whether the store knows that the server's Message has gone, or goes before a save queued now
-    /// gets there. Then what is saved is a draft of its own from the start.
+    /// gets there. It doesn't know if that was sent first. So what is saved still names it, and the
+    /// server says.
     pub(super) fn is_gone(&self, written: &Written) -> Result<bool> {
         let shown = self.shown(written.mailbox_id, written.message_id)?;
         Ok(shown.is_none() && written.is_replaced(self.tx)?)
@@ -828,7 +827,18 @@ impl Writes<'_> {
             self.replace_save(position, &message)?;
             return self.touch_draft(mailbox_id, message_id);
         }
-        self.queue_save_change(mailbox_id, written.base_raw.clone(), &message, now)
+        let knew_gone = self.is_gone(written)?;
+        self.queue_save_change(mailbox_id, written.base_raw.clone(), &message, now)?;
+        if knew_gone {
+            self.tx
+                .prepare_cached(
+                    "UPDATE outbox_drafts SET knew_gone = 1
+                     WHERE position = (SELECT max(position) FROM outbox_drafts
+                                       WHERE mailbox_id = ?1 AND message_id = ?2)",
+                )?
+                .execute([mailbox_id, message_id])?;
+        }
+        Ok(())
     }
 
     /// The last save of what was written, with what its Message says, if it hasn't been tried. A
@@ -1284,7 +1294,31 @@ impl Writes<'_> {
                 self.rebuild_untried_save(&written)?;
             }
         }
-        let is_dropped = self.follow_saved_as(mailbox_id, new, &sends, saved.saved_because)?;
+        let mut is_dropped = self.follow_saved_as(mailbox_id, new, &sends, saved.saved_because)?;
+        // That was known of the old one.
+        self.tx
+            .prepare_cached(
+                "UPDATE outbox_drafts SET knew_gone = NULL
+                 WHERE mailbox_id = ?1 AND message_id = ?2 AND knew_gone IS NOT NULL",
+            )?
+            .execute([mailbox_id, new])?;
+        if saved.saved_because == SavedBecause::Sent {
+            // A `send` given up for its age left this to be saved, and the person was told only that.
+            let is_told_more = self
+                .tx
+                .prepare_cached(
+                    "UPDATE dropped_actions SET reason = ?3
+                     WHERE reason = ?4 AND draft IN (SELECT id FROM drafts
+                                                     WHERE mailbox_id = ?1 AND message_id = ?2)",
+                )?
+                .execute(params![
+                    mailbox_id,
+                    new,
+                    DropReason::SentElsewhere.name(),
+                    DropReason::TooOld.name()
+                ])?;
+            is_dropped |= is_told_more > 0;
+        }
         self.touch_draft(mailbox_id, new)?;
         Ok(is_dropped)
     }
@@ -1442,6 +1476,14 @@ impl Writes<'_> {
         Ok(())
     }
 
+    /// Whether the store has the server's copy of the Message.
+    fn holds(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<bool> {
+        Ok(self
+            .tx
+            .prepare_cached("SELECT 1 FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
+            .exists([mailbox_id, message_id])?)
+    }
+
     /// A restore has lost this Message, so a save written from what it said is from nothing now. The
     /// server then makes the draft again under its ID, and what waits behind the save goes on.
     /// If it knows that somebody deleted the draft, it says so all the same.
@@ -1485,10 +1527,16 @@ impl Writes<'_> {
             .prepare_cached("SELECT DISTINCT message_id FROM drafts WHERE mailbox_id = ?1")?
             .query_map([mailbox_id], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<Uuid>>>()?;
-        let is_restored = synced_history(self.tx, mailbox_id)? != Some(history);
+        let synced = synced_history(self.tx, mailbox_id)?;
         for message_id in written {
             if !listed.contains(&message_id) {
-                if is_restored {
+                // Not one that the store knew had gone before the restore. The server may say that
+                // it was sent or deleted.
+                let is_lost = match synced {
+                    Some(synced) => synced != history && self.holds(mailbox_id, message_id)?,
+                    None => true,
+                };
+                if is_lost {
                     self.save_from_nothing(mailbox_id, message_id)?;
                 }
                 self.keep_lost_draft(mailbox_id, message_id, history, None, now)?;

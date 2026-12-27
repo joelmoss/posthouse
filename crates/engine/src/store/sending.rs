@@ -54,6 +54,8 @@ pub(super) struct Sending {
     first_tried_in: Option<Uuid>,
     pub(super) is_answered: bool,
     queued_at: i64,
+    /// Whether the store knew that the draft had gone as this was queued.
+    knew_gone: bool,
 }
 
 impl Sending {
@@ -65,6 +67,7 @@ impl Sending {
             first_tried_in: row.get(3)?,
             is_answered: row.get(4)?,
             queued_at: row.get(5)?,
+            knew_gone: row.get(6)?,
         })
     }
 
@@ -83,7 +86,7 @@ impl Sending {
         Ok(conn
             .prepare_cached(
                 "SELECT d.position, d.draft, d.raw, d.first_tried_in,
-                   o.result_version IS NOT NULL, o.queued_at
+                   o.result_version IS NOT NULL, o.queued_at, d.knew_gone IS NOT NULL
                  FROM outbox_drafts d JOIN outbox o ON o.position = d.position
                  WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.draft IS NOT NULL
                  ORDER BY d.position",
@@ -176,8 +179,14 @@ impl Writes<'_> {
             return Err(Error::SendRefused(SendRefusal::NobodyNamed));
         };
         let sends = Sending::all_of(self.tx, mailbox_id, written.message_id)?;
-        if sends.iter().any(|s| written.raw.as_ref() == Some(&s.raw)) {
-            return Ok(false);
+        for send in &sends {
+            // In another window, it may differ in its `Date` alone.
+            let is_same = written.raw.as_ref() == Some(&send.raw)
+                || Written::by_id(self.tx, mailbox_id, send.draft)?
+                    .is_some_and(|sent| sent.content() == written.content());
+            if is_same {
+                return Ok(false);
+            }
         }
         let Draft { to, cc, bcc, .. } = &written.draft;
         check_recipients(to, cc, bcc).map_err(Error::SendRefused)?;
@@ -200,21 +209,41 @@ impl Writes<'_> {
                 .prepare_cached("UPDATE drafts SET date = ?2 WHERE id = ?1")?
                 .execute(params![id, now])?;
         }
-        // One that the store knows has gone is saved as another, or the server would refuse this as
-        // if the person hadn't known.
-        if !is_dated || !has_header || self.is_gone(&written)? {
+        // One that has gone is saved first, for the server to say if it was sent.
+        let is_gone = self.is_gone(&written)?;
+        if !is_dated || !has_header || is_gone {
             self.unsave(id)?;
         }
-        match self.save_draft(mailbox_id, id, now) {
+        let saved = if written.raw.is_some() {
+            // Nothing was typed, so it is still the draft it was, though another window has sent
+            // that. The server says so.
+            self.save_text(mailbox_id, id, now)
+        } else {
+            self.save_draft(mailbox_id, id, now)
+        };
+        match saved {
             Err(Error::DraftTooLarge) => return Err(Error::SendRefused(SendRefusal::TooLarge)),
             saved => saved?,
         };
-        self.queue_send(mailbox_id, id, now)?;
+        let knew_gone = is_gone || self.has_save_of_gone(mailbox_id, written.message_id)?;
+        self.queue_send(mailbox_id, id, now, knew_gone)?;
         // Whoever was told that it wasn't sent has seen to it.
         self.tx
             .prepare_cached("DELETE FROM dropped_actions WHERE draft = ?1")?
             .execute([id])?;
         Ok(true)
+    }
+
+    /// Whether a save waits that was queued once the store knew that this draft had gone.
+    fn has_save_of_gone(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<bool> {
+        Ok(self
+            .tx
+            .prepare_cached(
+                "SELECT 1 FROM outbox_drafts d JOIN outbox o ON o.position = d.position
+                 WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.knew_gone IS NOT NULL
+                   AND o.result_version IS NULL",
+            )?
+            .exists([mailbox_id, message_id])?)
     }
 
     /// Whether the raw message has the `Message-ID` the draft is to be sent with. One that the
@@ -233,8 +262,9 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Puts a `send` of what the draft was last saved as at the end of the outbox.
-    fn queue_send(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<()> {
+    /// Puts a `send` of what the draft was last saved as at the end of the outbox. `knew_gone` says
+    /// that the store knows its Message has gone.
+    fn queue_send(&self, mailbox_id: Uuid, id: Uuid, now: i64, knew_gone: bool) -> Result<()> {
         let written = Written::by_id(self.tx, mailbox_id, id)?.ok_or(Error::DraftGone)?;
         let message_id = written.message_id;
         let hash = written.raw.ok_or(Error::DraftGone)?;
@@ -261,8 +291,9 @@ impl Writes<'_> {
         let position = self.queue(mailbox_id, change, now)?;
         self.tx
             .prepare_cached(
-                "INSERT INTO outbox_drafts (position, mailbox_id, message_id, raw, message, draft)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO outbox_drafts 
+                   (position, mailbox_id, message_id, raw, message, draft, knew_gone)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
             .execute(params![
                 position,
@@ -270,7 +301,8 @@ impl Writes<'_> {
                 message_id,
                 message.raw,
                 serde_json::to_string(&message)?,
-                id
+                id,
+                knew_gone.then_some(1)
             ])?;
         self.touch_draft(mailbox_id, message_id)
     }
@@ -405,7 +437,7 @@ impl Writes<'_> {
     }
 
     /// Makes what was written a new draft, to be saved, which nobody has heard of.
-    pub(super) fn begin_again(&self, written: &Written) -> Result<()> {
+    fn begin_again(&self, written: &Written) -> Result<()> {
         self.tx
             .prepare_cached(
                 "UPDATE drafts SET message_id = ?2, message_id_header = ?3, raw = NULL,
@@ -441,33 +473,37 @@ impl Writes<'_> {
         if written.raw.as_ref() != Some(&send.raw) {
             return Ok(Some(written.id));
         }
-        if !has_parted(reason) && self.is_kept_as(&written, &send.raw)? {
-            if self.may_be_outdated(mailbox_id, &send, reason)?
-                && !self.untried_or_waiting(&written)?
-            {
-                self.save_again(&written, &send.raw, true, send.queued_at)?;
-            }
-        } else {
+        if has_parted(reason) {
             self.begin_again(&written)?;
-            if *reason != DropReason::MailboxGone {
-                match self.save_text(mailbox_id, written.id, send.queued_at) {
-                    // It stays here, for when it can be saved.
-                    Ok(_) | Err(Error::DraftTooLarge) => {}
-                    Err(error) => return Err(error),
-                }
-                let now = Written::by_id(self.tx, mailbox_id, written.id)?;
-                if let Some(now) = now {
-                    let at = send.queued_at;
-                    self.move_flags(mailbox_id, message_id, now.message_id, position, at)?;
-                }
+            match self.save_text(mailbox_id, written.id, send.queued_at) {
+                // It stays here, for when it can be saved.
+                Ok(_) | Err(Error::DraftTooLarge) => {}
+                Err(error) => return Err(error),
             }
+            if let Some(now) = Written::by_id(self.tx, mailbox_id, written.id)? {
+                let at = send.queued_at;
+                self.move_flags(mailbox_id, message_id, now.message_id, position, at)?;
+            }
+            return Ok(Some(written.id));
+        }
+        // Another Device may have sent it, which only the server can say. So it stays the draft it
+        // was until that has answered a save.
+        let is_kept = self.is_kept_as(&written, &send.raw)?;
+        if *reason == DropReason::MailboxGone {
+            if !is_kept {
+                self.unsave(written.id)?;
+            }
+        } else if (!is_kept || self.may_be_outdated(mailbox_id, &send, reason)?)
+            && !self.untried_or_waiting(&written)?
+        {
+            self.save_again(&written, &send.raw, true, send.queued_at)?;
         }
         Ok(Some(written.id))
     }
 
     /// Whether the draft may have become another Device's, or gone, with the store yet to hear. Not
     /// if the server has just looked at it, which it doesn't for a send first tried before a
-    /// restore. Of a Mailbox that has gone, nothing can be saved.
+    /// restore.
     fn may_be_outdated(
         &self,
         mailbox_id: Uuid,
@@ -573,8 +609,9 @@ impl Writes<'_> {
 
     /// The server kept a save as the draft `message_id`, and these sends were behind it. If it did
     /// since the draft had been sent, they aren't to go: the message would go out twice. Nor are
-    /// they if it had been deleted for good, perhaps by someone who didn't want it sent. Otherwise
-    /// they go for that draft, once it has a `Message-ID` of its own.
+    /// they if it had been deleted for good, perhaps by someone who didn't want it sent, unless the
+    /// store knew that as the person sent it. Otherwise they go for that draft, once it has a
+    /// `Message-ID` of its own.
     ///
     /// One that was tried before a restore may have gone out already. So it is given up only if
     /// the draft was sent, and otherwise goes as it is, for the server to have it looked into.
@@ -585,17 +622,17 @@ impl Writes<'_> {
         moved: &[Position],
         because: SavedBecause,
     ) -> Result<bool> {
-        let given_up = match because {
-            SavedBecause::Sent => Some(DropReason::SentElsewhere),
-            SavedBecause::Deleted => Some(DropReason::DeletedElsewhere),
-            SavedBecause::Changed => None,
-        };
         let mut any = false;
         for send in Sending::waiting(self.tx, mailbox_id, message_id)? {
             if !moved.contains(&send.position) || (send.is_tried() && because != SavedBecause::Sent)
             {
                 continue;
             }
+            let given_up = match because {
+                SavedBecause::Sent => Some(DropReason::SentElsewhere),
+                SavedBecause::Deleted if !send.knew_gone => Some(DropReason::DeletedElsewhere),
+                SavedBecause::Deleted | SavedBecause::Changed => None,
+            };
             let written = Written::by_id(self.tx, mailbox_id, send.draft)?;
             let has_header = match written {
                 Some(written) => self.has_own_header(&written, &send.raw)?,
@@ -623,7 +660,8 @@ impl Writes<'_> {
     /// its draft, for what that says.
     fn send_later(&self, mailbox_id: Uuid, message_id: Uuid, send: &Sending) -> Result<()> {
         self.withdraw_send(mailbox_id, message_id, send.position)?;
-        self.queue_send(mailbox_id, send.draft, send.queued_at)
+        // Its draft is another by now, or one made again, and nothing is known of that.
+        self.queue_send(mailbox_id, send.draft, send.queued_at, false)
     }
 
     /// [`Writes::send_later`], for a draft that a restore lost and that was saved again as `raw`.

@@ -10,6 +10,10 @@ ALTER TABLE outbox_drafts ADD COLUMN draft BLOB;
 -- a server that was restored since can tell that the message may have gone out already.
 ALTER TABLE outbox_drafts ADD COLUMN first_tried_in BLOB;
 
+-- 1 for a save, or a `send`, queued once the store knew that the draft's Message had gone. Whoever
+-- sends it then means to, so the server's answer that it was deleted doesn't stop it. NULL otherwise.
+ALTER TABLE outbox_drafts ADD COLUMN knew_gone INTEGER;
+
 CREATE INDEX outbox_sends ON outbox_drafts (mailbox_id, message_id) WHERE draft IS NOT NULL;
 
 -- For a `send` given up, the row of `drafts` that has the text, so that the app can open it.

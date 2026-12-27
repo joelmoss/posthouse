@@ -436,9 +436,10 @@ it back.
   other Device, and there is nothing to keep. When a whole Mailbox goes, each draft notes its
   Message's History first, so the same question has its answer should the Mailbox return.
 - **A save written from what the restore lost,** waiting or still to come, gets a `base_raw` of
-  `null` as the Resync ends. The server then makes the draft again under its ID, or says `deleted`
-  if it knows that somebody deleted it. It can't know that of a draft that was both written and
-  deleted after the backup, so that one comes back.
+  `null` as the Resync ends, unless the store knew before the restore that the draft had gone. The
+  server then makes the draft again under its ID, or says `deleted` if it knows that somebody
+  deleted it. It can't know that of a draft that was both written and deleted after the backup, so
+  that one comes back.
 - **Two things are accepted** when a Mailbox goes from here, which only a restore or lost access
   does:
   - If a save has no answer when its Mailbox goes, as when that was lost or the save was still
@@ -513,7 +514,8 @@ shows here even if another Device has changed or deleted the draft meanwhile.
 - **Labels** can't be changed. The server would pass over a change meant for a draft that has since
   been sent.
 - **Flags** can, since they are the same on a draft and on what is sent.
-- **Sending it again** does nothing.
+- **Sending it again** does nothing. A second window can show an older text of it. If that is sent
+  too, with nothing typed, its save goes behind the first `send`, and the server answers `sent`.
 - **Typing in a window that is still open on it** begins another draft with what is typed. That is
   so for a second window on the same Message too. So nothing changes what goes out, and nothing
   typed is lost. The app closes the window, so this is only for what comes too late.
@@ -530,8 +532,11 @@ shows here even if another Device has changed or deleted the draft meanwhile.
   mean to. The app says the same as after `draft-changed`. Only one that was tried before a restore
   goes on, since it may have gone already.
 - **If the store knew that the draft had gone** as the person pressed Send, as when they had deleted
-  it here with its window open, they mean to send it. It is saved as a new draft from the start, so
-  nothing stops it.
+  it here with its window open, they mean to send it, so `deleted` doesn't stop it and the `send`
+  goes to the copy. But the store can't tell whether another Device had sent the draft before it
+  went, and only the server can. So the last save always goes first, under the ID the draft had, and
+  `sent` still drops the `send`. `knew_gone` in `outbox_drafts` notes what the store knew. It is for
+  that draft alone, not for the copy.
 - **If the save is rejected,** the `send` is dropped with it, and the person is told once, of that.
 
 **A `send` that is given up** always leaves a draft. Its row in `drafts` stays until the answer to
@@ -541,14 +546,18 @@ draft again takes it off the list.
 - After `already-sent` and `draft-changed`, the text is saved as a new draft with another
   `Message-ID`. The Flags set on it as it waited go with it.
 - After any other rejection, one it doesn't know included, the draft is where it was. The same goes
-  for one that has waited over 90 days. If the draft isn't there any more, as after a restore, the
-  text is saved as a new one.
-- Another Device may have changed or deleted the draft with the store yet to hear, as when the Mac
-  was away for those 90 days. So the text is then saved again as it is. The server does nothing if
-  it still has that text, in Drafts or in Trash, and otherwise keeps it as a draft beside the other.
+  for one that has waited over 90 days.
+- Another Device may have changed, sent or deleted the draft, as when the Mac was away for those 90
+  days. So the text is then saved again as it is, under the ID it had. The server does nothing if it
+  still has that text, in Drafts, in Trash or under Sent, and otherwise keeps it as a draft beside
+  the other. If it answers that the draft had been `sent`, the notice says that from then on.
   This isn't needed after a rejection, since the server has just looked at the draft, but for a
   `send` first tried before a restore: then it doesn't look.
-- If the Mailbox has gone, the text stays here, as for [any draft](#drafts).
+- If the Mailbox has gone, the text stays here, as for [any draft](#drafts), and is saved under the
+  ID it had should the Mailbox return.
+
+A draft gets another ID only once the server has said what became of the first, or when something is
+typed after it was sent from here. A new one before that could send the message twice.
 
 **After a restore of the server,** one that had been tried goes again with the `first_tried_in` it
 had, and the server makes the sent Message with a Delivery that a person settles. The result can say

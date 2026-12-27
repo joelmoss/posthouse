@@ -399,6 +399,12 @@ impl Mac {
     /// Two windows that came to write the same draft, since the server kept the first one's text as
     /// it and the second was opened from that. Returns both, and that Message. The Mac is offline.
     pub async fn two_windows(&self) -> (Uuid, Uuid, Uuid) {
+        self.two_windows_on(typed("mine")).await
+    }
+
+    /// The same, with this in both.
+    pub async fn two_windows_on(&self, content: DraftContent) -> (Uuid, Uuid, Uuid) {
+        let text = content.text.clone();
         let draft = Uuid::now_v7();
         self.write_and_save(draft, "start").await;
         let original = self.message(draft);
@@ -411,7 +417,8 @@ impl Mac {
         };
         self.server
             .fail_next(second, Ok(problem(502, "bad-gateway", None)));
-        self.write(draft, "mine").await;
+        let writing = self.engine.write_draft(self.mailbox, draft, content);
+        writing.await.unwrap();
         let failed = self.recorder.count(false);
         self.save(draft).await;
         let recorder = &self.recorder;
@@ -419,7 +426,7 @@ impl Mac {
         self.engine.sync_now();
         let copy = || {
             let drafts = self.server.drafts(self.mailbox);
-            let mut copies = drafts.iter().filter(|(_, raw)| read(raw).text == "mine");
+            let mut copies = drafts.iter().filter(|(_, raw)| read(raw).text == text);
             copies.next().map(|(id, _)| *id)
         };
         let shows =

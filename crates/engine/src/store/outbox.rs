@@ -429,7 +429,7 @@ pub enum DropReason {
 }
 
 impl DropReason {
-    fn name(&self) -> &'static str {
+    pub(super) fn name(&self) -> &'static str {
         match self {
             DropReason::Rejected(_) => "rejected",
             DropReason::MailboxGone => "mailbox_gone",
