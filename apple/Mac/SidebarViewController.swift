@@ -506,7 +506,7 @@ struct SyncStatusFooter: View {
     /// When the label would read differently with no new status: a retry's
     /// time gives way to "soon" a minute before it.
     private var labelChanges: [Date] {
-        guard case .offline(let retryAt) = session.status else { return [] }
+        guard let retryAt = session.status.retryAt else { return [] }
         return [retryAt.addingTimeInterval(-SyncStatus.retrySoonWindow)]
     }
 
@@ -520,7 +520,7 @@ struct SyncStatusFooter: View {
             Image(systemName: "wifi.slash")
         case .upgradeRequired:
             Image(systemName: "arrow.down.circle")
-        case .failing:
+        case .failing, .draftsWaiting:
             Image(systemName: "exclamationmark.triangle")
         }
     }

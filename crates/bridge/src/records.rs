@@ -867,6 +867,10 @@ pub enum SyncStatus {
     Offline {
         retry_at: SystemTime,
     },
+    /// All else is synced, but a draft couldn't be saved; the engine tries again then.
+    DraftsWaiting {
+        retry_at: SystemTime,
+    },
     /// The server no longer supports this app version.
     UpgradeRequired,
     /// Something went wrong that waiting may not fix.
@@ -881,6 +885,7 @@ impl From<eng::SyncStatus> for SyncStatus {
             eng::SyncStatus::Idle => SyncStatus::Idle,
             eng::SyncStatus::Syncing => SyncStatus::Syncing,
             eng::SyncStatus::Offline { retry_at } => SyncStatus::Offline { retry_at },
+            eng::SyncStatus::DraftsWaiting { retry_at } => SyncStatus::DraftsWaiting { retry_at },
             eng::SyncStatus::UpgradeRequired => SyncStatus::UpgradeRequired,
             eng::SyncStatus::Failing { reason } => SyncStatus::Failing { reason },
         }

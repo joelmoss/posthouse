@@ -123,6 +123,9 @@ private final class Writing {
     writing.events.yield(.status(.offline(retryAt: .now)))
     await waitUntil { writing.keeper.status == .offline }
     #expect(writing.keeper.loss == .nothing)
+    // Only drafts can't be saved, so it doesn't say that the Mac is offline.
+    writing.events.yield(.status(.draftsWaiting(retryAt: .now)))
+    await waitUntil { writing.keeper.status == .waiting }
     writing.events.yield(.status(.idle))
     await waitUntil { writing.keeper.status == .saving }
 
@@ -203,6 +206,27 @@ private final class Writing {
 
     #expect(writing.keeper.status == .saved)
     #expect(writing.engine.draftCalls == ["write Hello", "save", "save"])
+}
+
+@MainActor
+@Test func aDraftOpenedAgainThatIsTooLargeSaysSo() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    defer { events.finish() }
+    let (id, save) = (UUID(), ManualPause())
+    let opened = DraftContent(to: "", cc: "", bcc: "", subject: "", text: "Hello")
+    engine.draftStates[id] = DraftState(
+        messageId: UUID(), place: .here, isListed: true, inTrash: false)
+    engine.saveError = .DraftTooLarge
+    let keeper = DraftKeeper(
+        session: session, mailboxID: engine.mailbox.id, id: id, opened: opened,
+        pauses: .init(keep: {}, save: { try await save.wait() }))
+    #expect(keeper.status == .edited)
+
+    await waitUntil { save.count == 1 }
+    save.end()
+
+    await waitUntil { keeper.status == .tooLarge }
+    #expect(engine.draftCalls == ["save"], "nothing typed, so nothing to keep")
 }
 
 @MainActor

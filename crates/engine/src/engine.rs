@@ -89,6 +89,10 @@ pub enum SyncStatus {
     Offline {
         retry_at: SystemTime,
     },
+    /// All else is synced, but a draft couldn't be saved; the engine tries again then.
+    DraftsWaiting {
+        retry_at: SystemTime,
+    },
     /// The server no longer supports this app version.
     UpgradeRequired,
     /// Something went wrong that waiting may not fix. The reason is a
@@ -1280,7 +1284,7 @@ impl Core {
             Progress::Done if lock(&self.wanted).is_empty() => SyncStatus::Idle,
             // What follows says when all is done.
             Progress::Done | Progress::Saving => return,
-            Progress::Failed(failure, retry_at) => status_of(&failure, retry_at),
+            Progress::Failed(retry_at) => SyncStatus::DraftsWaiting { retry_at },
         };
         if told.as_ref() != Some(&status) {
             self.observer.status(status.clone());

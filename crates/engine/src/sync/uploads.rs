@@ -44,7 +44,6 @@ struct Saving {
 }
 
 struct Failed {
-    failure: Failure,
     attempts: u32,
     retry: Instant,
     retry_at: SystemTime,
@@ -56,7 +55,7 @@ pub(crate) enum Progress {
     Done,
     Saving,
     /// Some draft's save has failed, and is tried again then.
-    Failed(Failure, SystemTime),
+    Failed(SystemTime),
 }
 
 /// What the loop is to do once a save has ended.
@@ -71,17 +70,16 @@ pub(crate) enum Ended {
 }
 
 impl Failed {
-    fn new(cx: &Context, failure: Failure, before: Option<&Failed>) -> Failed {
+    fn new(cx: &Context, failure: &Failure, before: Option<&Failed>) -> Failed {
         let attempts = before.map_or(0, |failed| failed.attempts);
         let wait = match failure {
             Failure::Busy {
                 retry_after: Some(wait),
                 ..
-            } => wait.min(LONGEST_RETRY),
+            } => (*wait).min(LONGEST_RETRY),
             _ => backoff(attempts, (cx.jitter)()),
         };
         Failed {
-            failure,
             attempts: attempts.saturating_add(1),
             retry: Instant::now() + wait,
             retry_at: time_after((cx.clock)(), wait),
@@ -173,7 +171,7 @@ impl Uploads {
         let hold = state.hold.as_ref().filter(|_| state.is_busy());
         let failed = state.mailboxes.values().flat_map(|s| s.failed.values());
         if let Some(failed) = hold.or(failed.min_by_key(|failed| failed.retry)) {
-            Progress::Failed(failed.failure.clone(), failed.retry_at)
+            Progress::Failed(failed.retry_at)
         } else if state.is_busy() {
             Progress::Saving
         } else {
@@ -210,7 +208,7 @@ impl Uploads {
     }
 
     /// Everything waits after this failure, and the Mailbox goes on from here then.
-    fn hold(&self, cx: &Context, mailbox_id: Uuid, failure: Failure) {
+    fn hold(&self, cx: &Context, mailbox_id: Uuid, failure: &Failure) {
         tracing::warn!(%mailbox_id, ?failure, "couldn't save a draft; all of them wait");
         let mut state = self.state();
         state.hold = Some(Failed::new(cx, failure, state.hold.as_ref()));
@@ -219,7 +217,7 @@ impl Uploads {
         }
     }
 
-    fn fail(&self, cx: &Context, mailbox_id: Uuid, draft: Uuid, failure: Failure) {
+    fn fail(&self, cx: &Context, mailbox_id: Uuid, draft: Uuid, failure: &Failure) {
         tracing::warn!(%mailbox_id, ?failure, "couldn't save a draft; it waits");
         if let Some(saving) = self.state().mailboxes.get_mut(&mailbox_id) {
             let failed = Failed::new(cx, failure, saving.failed.get(&draft));
@@ -272,7 +270,7 @@ impl Uploads {
                     break;
                 }
                 Err(failure) => {
-                    self.hold(cx, mailbox_id, failure);
+                    self.hold(cx, mailbox_id, &failure);
                     break;
                 }
             };
@@ -286,7 +284,7 @@ impl Uploads {
                     break;
                 }
                 Err(failure) => {
-                    self.hold(cx, mailbox_id, failure);
+                    self.hold(cx, mailbox_id, &failure);
                     break;
                 }
             };
@@ -312,7 +310,7 @@ impl Uploads {
                     drop(state);
                     if !is_new {
                         let refused = "an upload is refused though it was taken";
-                        self.fail(cx, mailbox_id, draft, Failure::Bug(refused.into()));
+                        self.fail(cx, mailbox_id, draft, &Failure::Bug(refused.into()));
                     }
                 }
                 Err(failure) => {
@@ -329,9 +327,9 @@ impl Uploads {
                         }
                     );
                     if is_told_when {
-                        self.hold(cx, mailbox_id, failure);
+                        self.hold(cx, mailbox_id, &failure);
                     } else {
-                        self.fail(cx, mailbox_id, draft, failure);
+                        self.fail(cx, mailbox_id, draft, &failure);
                     }
                     cx.answered.notify_waiters();
                     if is_over {

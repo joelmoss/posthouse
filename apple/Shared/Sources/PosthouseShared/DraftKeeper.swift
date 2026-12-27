@@ -34,7 +34,7 @@ public enum DraftStatus: Equatable, Sendable {
         case .edited: "Edited"
         case .saving: "Saving…"
         case .offline: "Kept on this Mac until you’re back online"
-        case .waiting: "Kept on this Mac. Posthouse can’t sync right now."
+        case .waiting: "Kept on this Mac. Posthouse can’t save it to the server right now."
         case .here: "Kept on this Mac only. Choose File > Save to try again."
         case .replaced: "Changed or deleted on another device. Keep writing to keep this too."
         case .saved: "Saved in Drafts"
@@ -141,8 +141,14 @@ public final class DraftKeeper {
         written = opened
         content = { opened }
         self.pauses = pauses
-        refresh()
-        if case .none = state { isNew = true }
+        readState()
+        switch state {
+        case .none: isNew = true
+        // Its last save got nowhere, as when it is too large. Only another says why, or works.
+        case .kept(let kept) where kept.place == .here: saveLater()
+        case .kept, .unknown: break
+        }
+        showStatus()
         observe()
     }
 
@@ -415,7 +421,7 @@ public final class DraftKeeper {
         }
         return switch session?.status {
         case .offline: .offline
-        case .failing, .upgradeRequired: .waiting
+        case .draftsWaiting, .failing, .upgradeRequired: .waiting
         default: .saving
         }
     }

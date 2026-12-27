@@ -196,6 +196,7 @@ import Testing
 @Test(arguments: [
     (SyncStatus.syncing, true),
     (.offline(retryAt: .now), true),
+    (.draftsWaiting(retryAt: .now), false),
     (.upgradeRequired, false),
     (.failing(reason: "the store is broken"), false),
 ])

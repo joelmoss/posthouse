@@ -2520,7 +2520,10 @@ async fn an_upload_that_cant_be_begun_is_tried_again_after_a_wait() {
         tokio::time::sleep(Duration::from_secs(60)).await;
 
         let last = mac.recorder.statuses.lock().unwrap().last().cloned();
-        assert!(matches!(last, Some(SyncStatus::Failing { .. })), "{last:?}");
+        assert!(
+            matches!(last, Some(SyncStatus::DraftsWaiting { .. })),
+            "{last:?}"
+        );
         let logs = mac.recorder.logs.lock().unwrap().join("\n");
         let tries = logs.matches("couldn't").count();
         assert!((1..10).contains(&tries), "{tries}");
@@ -2605,7 +2608,10 @@ async fn retry_after_holds_every_upload_and_asks_nothing_else() {
     assert_eq!(mac.uploads(Method::Head), before + 1);
     assert_eq!(mac.server.requests().len(), asked);
     let last = mac.recorder.statuses.lock().unwrap().last().cloned();
-    assert!(matches!(last, Some(SyncStatus::Offline { .. })), "{last:?}");
+    assert!(
+        matches!(last, Some(SyncStatus::DraftsWaiting { .. })),
+        "{last:?}"
+    );
     mac.server.recover();
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(mac.on_server(), ["one", "three", "two"]);

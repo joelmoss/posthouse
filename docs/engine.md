@@ -610,7 +610,9 @@ The `Observer` hears:
   so a Thread whose row changes is named in every View that shows it. A page
   that changes nothing names none.
 - `status(status)`: `Idle`, `Syncing`, `Offline { retry_at }`,
-  `UpgradeRequired` or `Failing { reason }`.
+  `DraftsWaiting { retry_at }`, `UpgradeRequired` or `Failing { reason }`.
+  `DraftsWaiting` is for when only the save of a draft fails: mail and every
+  other change still sync, so it isn't `Offline`.
 - `actions_dropped()`: the [outbox](#the-outbox) gave up an Action.
 - `signed_out(reason)`, as below.
 

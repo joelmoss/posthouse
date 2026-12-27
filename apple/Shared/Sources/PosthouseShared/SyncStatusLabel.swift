@@ -20,17 +20,29 @@ extension SyncStatus {
         case .syncing:
             return "Syncing…"
         case .offline(let retryAt):
-            if retryAt.timeIntervalSince(now) <= Self.retrySoonWindow {
-                return "Offline, retrying soon"
-            }
-            var style = Date.FormatStyle(date: .omitted, time: .shortened)
-            style.timeZone = timeZone
-            style.locale = locale
-            return "Offline, retrying at \(retryAt.formatted(style))"
+            return "Offline, retrying \(retry(retryAt))"
+        case .draftsWaiting(let retryAt):
+            return "Draft not saved, retrying \(retry(retryAt))"
         case .upgradeRequired:
             return "Update Posthouse to keep syncing"
         case .failing:
             return "Can’t sync right now"
+        }
+
+        func retry(_ retryAt: Date) -> String {
+            if retryAt.timeIntervalSince(now) <= Self.retrySoonWindow { return "soon" }
+            var style = Date.FormatStyle(date: .omitted, time: .shortened)
+            style.timeZone = timeZone
+            style.locale = locale
+            return "at \(retryAt.formatted(style))"
+        }
+    }
+
+    /// When the engine tries again, if it is waiting to.
+    public var retryAt: Date? {
+        switch self {
+        case .offline(let retryAt), .draftsWaiting(let retryAt): retryAt
+        case .idle, .syncing, .upgradeRequired, .failing: nil
         }
     }
 }
