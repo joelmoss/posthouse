@@ -290,8 +290,12 @@ public final class DraftKeeper {
 
     /// What VoiceOver says once it has been sent, as its window closes.
     public var sentText: String {
-        if case .offline = session?.status { return "It will be sent once you’re back online" }
-        return "Sending message"
+        switch session?.status {
+        case .offline: "It will be sent once you’re back online"
+        case .upgradeRequired: "It will be sent once you update Posthouse"
+        case .draftsWaiting, .failing: "It’s waiting to be sent"
+        case .idle, .syncing, nil: "Sending message"
+        }
     }
 
     private func sendNow() async -> Sending {

@@ -716,6 +716,21 @@ private final class Counter { var count = 0 }
     #expect(
         reader.sendingText(of: message)
             == "Waiting to send. It goes once you’re back online. To stop it, delete it.")
+    // Nor is it on its way while the server fails, or takes nothing from this version.
+    let stuck: [(SyncStatus, String)] = [
+        (.failing(reason: "a 500"), "Posthouse can’t send it right now."),
+        (.draftsWaiting(retryAt: .now + 600), "Posthouse can’t send it right now."),
+        (.upgradeRequired, "It goes once you update Posthouse."),
+    ]
+    for (status, why) in stuck {
+        events.yield(.status(status))
+        await waitUntil { session.status == status }
+        #expect(
+            reader.sendingText(of: message) == "Waiting to send. \(why) To stop it, delete it.")
+    }
+    events.yield(.status(.syncing))
+    await waitUntil { session.status == .syncing }
+    #expect(reader.sendingText(of: message) == "Waiting to send")
 
     message.isSending = false
     engine.threadMessages[message.threadId] = [message]

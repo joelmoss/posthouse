@@ -22,7 +22,7 @@ extension SyncStatus {
         case .offline(let retryAt):
             return "Offline, retrying \(retry(retryAt))"
         case .draftsWaiting(let retryAt):
-            return "Draft waiting, retrying \(retry(retryAt))"
+            return "Mail waiting, retrying \(retry(retryAt))"
         case .upgradeRequired:
             return "Update Posthouse to keep syncing"
         case .failing:

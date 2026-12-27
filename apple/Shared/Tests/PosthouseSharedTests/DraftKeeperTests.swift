@@ -570,6 +570,25 @@ private final class Writing {
     #expect(writing.engine.sent.count == 1)
 }
 
+/// VoiceOver says this as the window goes, so it mustn't promise what can't be.
+@MainActor
+@Test func whatIsSaidOfASentMessageGoesByWhatSyncIsDoing() async throws {
+    let writing = try Writing()
+    let said: [(SyncStatus, String)] = [
+        (.syncing, "Sending message"),
+        (.offline(retryAt: .now), "It will be sent once you’re back online"),
+        (.failing(reason: "a 500"), "It’s waiting to be sent"),
+        (.draftsWaiting(retryAt: .now), "It’s waiting to be sent"),
+        (.upgradeRequired, "It will be sent once you update Posthouse"),
+        (.idle, "Sending message"),
+    ]
+    for (status, text) in said {
+        writing.events.yield(.status(status))
+        await waitUntil { writing.session.status == status }
+        #expect(writing.keeper.sentText == text)
+    }
+}
+
 @MainActor
 @Test func aRefusedSendGoesOnAsADraft() async throws {
     let writing = try Writing()

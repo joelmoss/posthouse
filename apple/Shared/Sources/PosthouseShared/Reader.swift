@@ -151,8 +151,15 @@ public final class Reader {
     /// What to say over a Message that waits to be sent, or nil for any other.
     public func sendingText(of message: Message) -> String? {
         guard message.isSending else { return nil }
-        guard case .offline = session.status else { return "Waiting to send" }
-        return "Waiting to send. It goes once you’re back online. To stop it, delete it."
+        let why =
+            switch session.status {
+            case .idle, .syncing: ""
+            case .offline: "It goes once you’re back online."
+            case .upgradeRequired: "It goes once you update Posthouse."
+            case .draftsWaiting, .failing: "Posthouse can’t send it right now."
+            }
+        guard !why.isEmpty else { return "Waiting to send" }
+        return "Waiting to send. \(why) To stop it, delete it."
     }
 
     /// Whether the Mailbox has a Junk to mark mail as.
