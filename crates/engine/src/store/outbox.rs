@@ -242,53 +242,101 @@ fn original(result: &ActionResult) -> &ActionOutcome {
     }
 }
 
-/// The next Actions to send. A save `can_go` turns down is passed over, with everything that shares a
-/// Message or a Label with it, so what is done to each of those keeps its order.
-fn next_batch(
-    conn: &Connection,
-    mailbox_id: Uuid,
-    can_go: impl Fn(&str, bool) -> bool,
-) -> Result<Vec<Action>> {
+/// What the Actions that stay behind touch, which says what must stay behind them.
+#[derive(Default)]
+struct Held {
+    messages: HashSet<Uuid>,
+    /// The Labels put on or taken off a Message.
+    used: HashSet<Uuid>,
+    /// The Labels made, renamed or deleted.
+    changed: HashSet<Uuid>,
+    has_deleted: bool,
+}
+
+impl Held {
+    /// Whether the server must apply this after something held, or the two would end otherwise than
+    /// the person saw. This is the one place that says what may pass what:
+    /// - What is done to a Message keeps its order. That is all a Flag or a save depends on.
+    /// - Labels compete for names, so making, renaming and deleting them keeps its order.
+    /// - Putting a Label on mail comes after the change that made it, or that renames or deletes it.
+    /// - Mail that loses its last Label goes to the Inbox. So deleting a Label, which may do that to
+    ///   any Message, keeps its order with every change of the Labels on mail.
+    fn stops(&self, change: &Change) -> bool {
+        let is_used = |id| self.used.contains(id);
+        let is_changed = |id| self.changed.contains(id);
+        change
+            .message_ids()
+            .iter()
+            .any(|id| self.messages.contains(id))
+            || match change {
+                Change::ChangeLabels { add, remove, .. } => {
+                    self.has_deleted || add.iter().chain(remove).any(is_changed)
+                }
+                Change::CreateLabel { .. } => !self.changed.is_empty(),
+                Change::RenameLabel { .. } => {
+                    !self.changed.is_empty() || labels_changed(change).iter().any(is_used)
+                }
+                Change::DeleteLabel { .. } => !self.changed.is_empty() || !self.used.is_empty(),
+                Change::ChangeFlags { .. } | Change::SaveDraft { .. } => false,
+            }
+    }
+
+    fn add(&mut self, change: &Change) {
+        self.messages.extend(change.message_ids());
+        self.changed.extend(labels_changed(change));
+        self.has_deleted |= matches!(change, Change::DeleteLabel { .. });
+        if let Change::ChangeLabels { add, remove, .. } = change {
+            self.used.extend(add.iter().chain(remove));
+        }
+    }
+}
+
+/// The Labels that a change makes, renames or deletes.
+fn labels_changed(change: &Change) -> Vec<Uuid> {
+    match change {
+        Change::CreateLabel { label_id, .. } | Change::DeleteLabel { label_id } => vec![*label_id],
+        Change::RenameLabel {
+            label_id, nested, ..
+        } => {
+            let nested = nested.iter().map(|new| new.label_id);
+            nested.chain([*label_id]).collect()
+        }
+        Change::ChangeLabels { .. } | Change::ChangeFlags { .. } | Change::SaveDraft { .. } => {
+            Vec::new()
+        }
+    }
+}
+
+/// The next Actions to send. Saves of drafts aren't among them, nor what must come after one that
+/// waits ([`Held::stops`]).
+fn next_batch(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Action>> {
     let mut unsent = conn.prepare_cached(
-        "SELECT o.action, d.raw, d.tried FROM outbox o
-         LEFT JOIN outbox_drafts d ON d.position = o.position
-         WHERE o.mailbox_id = ?1 AND o.result_version IS NULL
-         ORDER BY o.position",
+        "SELECT action FROM outbox WHERE mailbox_id = ?1 AND result_version IS NULL
+         ORDER BY position",
     )?;
     let mut rows = unsent.query(params![mailbox_id])?;
     let (mut batch, mut bytes) = (Vec::new(), 0);
-    // The Labels being made, and the drafts being saved.
+    let mut held = Held::default();
+    // The Labels being made.
     let mut unsettled: Vec<String> = Vec::new();
-    // The Messages and Labels that what is passed over names.
-    let mut held: Vec<String> = Vec::new();
-    let names = |action: &str, ids: &[String]| ids.iter().any(|id| action.contains(id));
     while batch.len() < MAX_ACTIONS
         && let Some(row) = rows.next()?
     {
         let json: String = row.get(0)?;
-        let raw: Option<String> = row.get(1)?;
         let action: Action = serde_json::from_str(&json)?;
-        let is_ready = match raw {
-            Some(raw) => can_go(&raw, row.get(2)?),
-            None => true,
-        };
-        if !is_ready || names(&json, &held) {
-            held.extend(action.change.message_ids().iter().map(Uuid::to_string));
-            held.extend(labels_named(&action.change).iter().map(|id| id.to_string()));
+        if matches!(action.change, Change::SaveDraft { .. }) || held.stops(&action.change) {
+            held.add(&action.change);
             continue;
         }
         bytes += json.len() + 1;
         if bytes > BATCH_BYTES && !batch.is_empty() {
             break;
         }
-        if names(&json, &unsettled) {
+        if unsettled.iter().any(|id| json.contains(id)) {
             break;
         }
-        match &action.change {
-            Change::CreateLabel { label_id: id, .. } | Change::SaveDraft { message_id: id, .. } => {
-                unsettled.push(id.to_string());
-            }
-            _ => {}
+        if let Change::CreateLabel { label_id, .. } = &action.change {
+            unsettled.push(label_id.to_string());
         }
         batch.push(action);
     }
@@ -306,25 +354,35 @@ fn labels_named(change: &Change) -> Vec<&Uuid> {
     }
 }
 
-/// The next save whose raw message is to be uploaded: its position, its draft and the hash. One
-/// behind another of the same draft waits for that one's result, which may change what it says.
-fn next_upload(
+/// A save of a draft to send, with the raw message it names.
+pub(crate) struct NextSave {
+    pub(crate) draft: Uuid,
+    pub(crate) hash: String,
+    pub(crate) raw: Vec<u8>,
+    pub(crate) action: Action,
+}
+
+/// The position of the next save to send, and its draft, but for the drafts `waiting`. One behind
+/// anything else done to the same draft goes after that, and the result may change what it says.
+fn next_save(
     conn: &Connection,
     mailbox_id: Uuid,
-    ready: &HashSet<String>,
-    held: &HashSet<Uuid>,
-) -> Result<Option<(i64, Uuid, String)>> {
+    waiting: &HashSet<Uuid>,
+) -> Result<Option<(i64, Uuid)>> {
     let mut saves = conn.prepare_cached(
-        "SELECT d.position, d.message_id, d.raw, d.tried FROM outbox_drafts d
+        "SELECT d.position, d.message_id FROM outbox_drafts d
          JOIN outbox o ON o.position = d.position
-         WHERE d.mailbox_id = ?1 AND o.result_version IS NULL ORDER BY d.position",
+         WHERE d.mailbox_id = ?1 AND o.result_version IS NULL AND NOT EXISTS (
+           SELECT 1 FROM outbox_messages n JOIN outbox p ON p.position = n.position
+           WHERE n.mailbox_id = d.mailbox_id AND n.message_id = d.message_id
+             AND n.position < d.position AND p.result_version IS NULL)
+         ORDER BY d.position",
     )?;
     let mut rows = saves.query([mailbox_id])?;
-    let mut seen = held.clone();
     while let Some(row) = rows.next()? {
-        let (draft, raw): (Uuid, String) = (row.get(1)?, row.get(2)?);
-        if seen.insert(draft) && !(row.get(3)? && ready.contains(&raw)) {
-            return Ok(Some((row.get(0)?, draft, raw)));
+        let draft: Uuid = row.get(1)?;
+        if !waiting.contains(&draft) {
+            return Ok(Some((row.get(0)?, draft)));
         }
     }
     Ok(None)
@@ -377,26 +435,37 @@ pub(super) fn shown(
 }
 
 impl Writes<'_> {
-    /// Takes the next raw message to upload, with its draft and its hash. The server may have it from
-    /// now on, so what is typed next is another save: one that is on its way always gets there,
-    /// however slow it is. `ready` has been uploaded, and the drafts `held` wait.
-    pub(crate) fn begin_upload(
+    /// Takes the next save to send, but for the drafts `waiting`. The server may have it from now on,
+    /// so what is typed next is another save: one that is on its way always gets there, however slow
+    /// its upload is.
+    pub(crate) fn begin_save(
         &self,
         mailbox_id: Uuid,
-        ready: &HashSet<String>,
-        held: &HashSet<Uuid>,
-    ) -> Result<Option<(Uuid, String, Vec<u8>)>> {
-        let Some((position, draft, hash)) = next_upload(self.tx, mailbox_id, ready, held)? else {
+        waiting: &HashSet<Uuid>,
+    ) -> Result<Option<NextSave>> {
+        let Some((position, draft)) = next_save(self.tx, mailbox_id, waiting)? else {
             return Ok(None);
         };
         self.tx
             .prepare_cached("UPDATE outbox_drafts SET tried = 1 WHERE position = ?1")?
             .execute([position])?;
-        let raw = self
+        let (hash, raw, action): (String, Vec<u8>, String) = self
             .tx
-            .prepare_cached("SELECT raw FROM draft_raws WHERE hash = ?1")?
-            .query_row([&hash], |row| row.get(0))?;
-        Ok(Some((draft, hash, raw)))
+            .prepare_cached(
+                "SELECT d.raw, r.raw, o.action FROM outbox_drafts d
+                 JOIN draft_raws r ON r.hash = d.raw JOIN outbox o ON o.position = d.position
+                 WHERE d.position = ?1",
+            )?
+            .query_row([position], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        let action = serde_json::from_str(&action)?;
+        Ok(Some(NextSave {
+            draft,
+            hash,
+            raw,
+            action,
+        }))
     }
 
     /// Sets or clears the Flag on each of these Messages that doesn't show it
@@ -658,12 +727,22 @@ impl Writes<'_> {
     /// rejected Action leaves the outbox for [`Store::dropped_actions`], but for a Label whose name
     /// another has, when [`Writes::label_name_was_taken`] says what to do.
     /// Returns whether there is one to tell the person of.
+    ///
+    /// Results from a History that the store has since heard is over say nothing of what the server
+    /// has now, so those Actions go again.
     pub fn record_results(
         &self,
         mailbox_id: Uuid,
         history: Uuid,
         results: &[ActionResult],
     ) -> Result<bool> {
+        let is_over = self
+            .tx
+            .prepare_cached("SELECT 1 FROM last_me WHERE history <> ?1")?
+            .exists([history])?;
+        if is_over {
+            return Ok(false);
+        }
         let mut rejected = false;
         for result in results {
             match original(result) {
@@ -887,15 +966,17 @@ impl Store {
         })
     }
 
-    /// Whether any save of a draft has yet to be answered.
-    pub(crate) fn has_unsent_saves(&self) -> Result<bool> {
+    /// The Mailbox and the draft of each save that has yet to be answered.
+    pub(crate) fn unsent_saves(&self) -> Result<Vec<(Uuid, Uuid)>> {
         self.readers.read(|conn| {
-            Ok(conn
+            let saves = conn
                 .prepare_cached(
-                    "SELECT 1 FROM outbox_drafts d JOIN outbox o ON o.position = d.position
-                     WHERE o.result_version IS NULL",
+                    "SELECT d.mailbox_id, d.message_id FROM outbox_drafts d
+                     JOIN outbox o ON o.position = d.position WHERE o.result_version IS NULL",
                 )?
-                .exists([])?)
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(saves)
         })
     }
 
@@ -924,34 +1005,22 @@ impl Store {
     }
 
     /// The Mailbox's next Actions to send, in order: as many as one batch may
-    /// hold. One that names a Label waits for the result of the Action that makes it, which may be
-    /// that another Label has the name. One that names a draft waits for the result of the save
-    /// before it, which may be that the server kept that as another draft.
+    /// hold, but no save of a draft, which goes by itself. One that names a Label waits for the result
+    /// of the Action that makes it, which may be that another Label has the name. One that names a
+    /// draft waits for the result of the save before it, which may be that the server kept that as
+    /// another draft.
     pub fn next_batch(&self, mailbox_id: Uuid) -> Result<Vec<Action>> {
-        self.readers
-            .read(|conn| next_batch(conn, mailbox_id, |_, _| true))
+        self.readers.read(|conn| next_batch(conn, mailbox_id))
     }
 
-    /// [`Store::next_batch`] without the saves whose raw message isn't `ready` on the server, nor
-    /// what must stay behind those.
-    pub(crate) fn ready_batch(
+    /// Whether [`Writes::begin_save`] would find anything.
+    pub(crate) fn has_save_to_send(
         &self,
         mailbox_id: Uuid,
-        ready: &HashSet<String>,
-    ) -> Result<Vec<Action>> {
-        self.readers
-            .read(|conn| next_batch(conn, mailbox_id, |raw, tried| tried && ready.contains(raw)))
-    }
-
-    /// Whether [`Writes::begin_upload`] would find anything.
-    pub(crate) fn has_upload(
-        &self,
-        mailbox_id: Uuid,
-        ready: &HashSet<String>,
-        held: &HashSet<Uuid>,
+        waiting: &HashSet<Uuid>,
     ) -> Result<bool> {
         self.readers
-            .read(|conn| Ok(next_upload(conn, mailbox_id, ready, held)?.is_some()))
+            .read(|conn| Ok(next_save(conn, mailbox_id, waiting)?.is_some()))
     }
 
     /// The Actions given up that the person hasn't been told of, oldest first.

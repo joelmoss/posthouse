@@ -20,8 +20,8 @@ use posthouse_engine::store::{
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
 use posthouse_mime::{Draft, build_draft, read_draft};
-use posthouse_protocol::{Change, Flag, LabelRole, Message, Platform, TokenPair};
-use support::{FakeMailbox, FakeServer, WallClock, nth_to, problem, to};
+use posthouse_protocol::{Action, Change, Flag, Label, LabelRole, Message, Platform, TokenPair};
+use support::{Backup, FakeMailbox, FakeServer, Past, WallClock, problem, saves, to};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -472,11 +472,8 @@ async fn an_upload_the_server_holds_is_skipped_and_one_it_lost_is_sent_again() {
     mac.server
         .fail_next(to("/actions"), Ok(problem(503, "unavailable", Some(1))));
     mac.write_and_save(draft, "first").await;
-    // The server has it, so it isn't even asked again.
-    assert_eq!(
-        (mac.uploads(Method::Head), mac.uploads(Method::Put)),
-        (1, 1)
-    );
+    let asked = (mac.uploads(Method::Head), mac.uploads(Method::Put));
+    assert_eq!(asked, (2, 1));
 
     // Gone between the upload and the Action.
     mac.server.reject_next("raw-not-uploaded");
@@ -665,7 +662,11 @@ async fn a_save_that_waited_over_90_days_is_sent_as_a_new_action() {
     mac.go_offline().await;
     mac.write(draft, "patient").await;
     mac.save(draft).await;
-    let before = mac.store().next_batch(mac.mailbox).unwrap().remove(0);
+    let store = mac.dir.path().join("engine").join("store.sqlite");
+    let store = rusqlite::Connection::open(store).unwrap();
+    let queued = "SELECT action FROM outbox";
+    let before: String = store.query_row(queued, [], |row| row.get(0)).unwrap();
+    let before: Action = serde_json::from_str(&before).unwrap();
 
     mac.clock.sleep_through(Duration::from_secs(100 * 86_400));
     mac.go_online().await;
@@ -1474,10 +1475,10 @@ async fn a_draft_that_shows_nowhere_is_named_until_it_is_let_go() {
 /// A draft a person has open on one of the Macs, or had.
 struct Desk {
     mac: usize,
+    mailbox: Uuid,
     id: Uuid,
     /// What it says there. Each `text` is typed once.
     content: DraftContent,
-    is_typed: bool,
     is_open: bool,
 }
 
@@ -1550,14 +1551,17 @@ async fn no_text_is_lost_whatever_happens() {
 /// What the people of one run did.
 struct Office {
     server: FakeServer,
-    mailbox: Uuid,
+    mailboxes: [Uuid; 2],
     macs: Vec<Mac>,
     desks: Vec<Desk>,
     /// Each text that was typed over. Whoever did knew what it said, so it asks for no copy.
     superseded: HashSet<String>,
-    /// Those that were in Trash on some Mac or the server, or were deleted for good, from where
-    /// nothing is brought back.
-    excused: HashSet<String>,
+    /// Those that were put in Trash on some Mac, from where nothing is brought back.
+    trashed: HashSet<String>,
+    /// Those of the two that the last restore brought back. Once a Mac knows, they must stay.
+    returned: HashSet<String>,
+    /// The server's, when that was last noted.
+    history: Uuid,
     /// What each raw message the server ever had says.
     raws: HashMap<String, DraftContent>,
 }
@@ -1569,25 +1573,25 @@ fn copy_of(server: &FakeServer, mailbox: Uuid) -> FakeMailbox {
 }
 
 impl Office {
+    fn backup(&self) -> Backup {
+        let copy = |id: Uuid| (id, copy_of(&self.server, id));
+        self.mailboxes.map(copy).to_vec()
+    }
+
     /// What each draft on the server says.
     fn held(&self) -> Vec<DraftContent> {
-        let drafts = self.server.drafts(self.mailbox);
-        drafts.values().map(|raw| content(raw.as_bytes())).collect()
+        let drafts = self.mailboxes.map(|mailbox| self.server.drafts(mailbox));
+        let raws = drafts.iter().flat_map(|drafts| drafts.values());
+        raws.map(|raw| content(raw.as_bytes())).collect()
     }
 
     fn state(&self, desk: &Desk) -> Option<DraftState> {
         let store = self.macs[desk.mac].store();
-        store.draft_state(self.mailbox, desk.id).unwrap()
+        store.draft_state(desk.mailbox, desk.id).unwrap()
     }
 
-    /// Whether the text must be somewhere.
-    fn is_wanted(&self, desk: &Desk) -> bool {
-        let text = &desk.content.text;
-        desk.is_typed && !self.excused.contains(text) && !self.superseded.contains(text)
-    }
-
-    /// No Mac says that a text is safe, or that another Device replaced it, when that isn't so.
-    fn check_places(&mut self) {
+    /// Learns what the server has had, and says which texts it has lost otherwise than by a restore.
+    fn learn(&mut self) -> (Past, HashSet<String>) {
         let past = self.server.past();
         for (_, raw) in &past.held {
             if !self.raws.contains_key(raw) {
@@ -1595,9 +1599,34 @@ impl Office {
                 self.raws.insert(raw.clone(), said);
             }
         }
-        for raw in &past.trashed {
-            self.excused.insert(self.raws[raw].text.clone());
+        let gone = past.gone.iter().chain(&past.trashed);
+        let gone = gone.map(|raw| self.raws[raw].text.clone()).collect();
+        (past, gone)
+    }
+
+    /// Notes which texts the last restore brought back.
+    fn note_returned(&mut self) {
+        let (past, gone) = self.learn();
+        if self.history != past.history {
+            self.history = past.history;
+            let now = past.now.iter().map(|raw| self.raws[raw].text.clone());
+            self.returned = now.collect();
         }
+        // Done again since.
+        self.returned.retain(|text| !gone.contains(text));
+    }
+
+    /// Restores the server, or has it restored after some requests.
+    fn restore(&mut self, backup: Backup, after: Option<usize>) {
+        match after {
+            Some(requests) => self.server.restore_after(requests, backup),
+            None => self.server.restore_to(backup),
+        }
+    }
+
+    /// No Mac says that a text is safe, or that another Device replaced it, when that isn't so.
+    fn check_places(&mut self) {
+        let (past, gone) = self.learn();
         for desk in &self.desks {
             // A write may be under way on a thread of its own, so all are read as of one moment.
             let store = self.macs[desk.mac].store();
@@ -1613,37 +1642,49 @@ impl Office {
                 continue;
             };
             let text = &desk.content.text;
-            if state.in_trash {
-                self.excused.insert(text.clone());
-            }
             let says = |raw: &String| self.raws[raw] == desk.content;
             match state.place {
                 DraftPlace::Server => {
                     let mut held = past.held.iter();
                     let had = held.any(|(history, raw)| *history == last.history && says(raw));
                     assert!(had, "Mac {} says the server has {text}", desk.mac);
+                    // It is back, and this Mac knows, so what was done before is no excuse now.
+                    if last.history == past.history && self.returned.remove(text) {
+                        self.superseded.remove(text);
+                        self.trashed.remove(text);
+                    }
                 }
                 DraftPlace::Replaced => {
-                    let is_gone = past.gone.iter().any(says) || self.excused.contains(text);
+                    let is_gone = gone.contains(text)
+                        || self.trashed.contains(text)
+                        || self.superseded.contains(text);
                     assert!(is_gone, "Mac {} says {text} was replaced", desk.mac);
                 }
                 DraftPlace::Here | DraftPlace::Waiting => {
                     assert!(unsent > 0, "{text} is counted");
                 }
             }
+            if state.in_trash {
+                self.trashed.insert(text.clone());
+            }
         }
     }
 
-    /// Each text is on the server once, or known to be here alone.
-    fn check_texts(&self, is_over: bool) {
+    /// Each text is on the server once, or known to be here alone. By the end it is on the server.
+    fn check_texts(&mut self, is_over: bool) {
         let held = self.held();
-        for desk in self.desks.iter().filter(|desk| self.is_wanted(desk)) {
+        let (_, gone) = self.learn();
+        for desk in &self.desks {
             let Desk { mac, content, .. } = desk;
+            let text = &content.text;
+            let is_excused = gone.contains(text)
+                || self.trashed.contains(text)
+                || self.superseded.contains(text);
             let copies = held.iter().filter(|held| *held == content).count();
             let place = self.state(desk).map(|state| state.place);
-            let is_here = matches!(place, Some(DraftPlace::Here | DraftPlace::Waiting));
+            let is_here = place == Some(DraftPlace::Here);
             assert!(
-                copies == 1 || (copies == 0 && is_here && !is_over),
+                copies == 1 || (copies == 0 && (is_excused || (is_here && !is_over))),
                 "{content:?} of Mac {mac}, {place:?}: {held:?}"
             );
         }
@@ -1652,6 +1693,8 @@ impl Office {
 
 async fn write_at_random(mut random: fastrand::Rng) {
     let (server, mailbox) = server();
+    let mailboxes = [mailbox, server.add_mailbox()];
+    server.add_drafts(mailboxes[1]);
     server.page_size(random.usize(1..4));
     let mut macs = Vec::new();
     for _ in 0..random.usize(2..4) {
@@ -1659,24 +1702,29 @@ async fn write_at_random(mut random: fastrand::Rng) {
     }
     let mut office = Office {
         server: server.clone(),
-        mailbox,
+        mailboxes,
         macs,
         desks: Vec::new(),
         superseded: HashSet::new(),
-        excused: HashSet::new(),
+        trashed: HashSet::new(),
+        returned: HashSet::new(),
+        history: server.past().history,
         raws: HashMap::new(),
     };
-    let mut backups = vec![copy_of(&server, mailbox)];
-    let (mut texts, mut is_hidden) = (0, false);
-    // Whether a restore, or losing the Mailbox, may have left a text beside what was typed over it.
-    let mut is_disturbed = false;
+    let mut backups = vec![office.backup()];
+    let mut texts = 0;
+    let mut hidden: HashSet<Uuid> = HashSet::new();
+    // What may leave a text beside what was typed over it: a restore that changes anything, or a
+    // Mailbox that goes with a save whose answer was lost.
+    let (mut is_restored, mut was_hidden, mut was_lost) = (false, false, false);
     for _ in 0..random.usize(10..45) {
         let at = random.usize(..office.macs.len());
         let mut open: Vec<usize> = (0..office.desks.len())
             .filter(|&n| office.desks[n].mac == at && office.desks[n].is_open)
             .collect();
         random.shuffle(&mut open);
-        let what = (random.u8(..26), open.first().copied());
+        let what = (random.u8(..28), open.first().copied());
+        let mailbox = mailboxes[usize::from(random.u8(..3) == 0)];
         let held = office.held();
         // Shown only if the run fails.
         println!(
@@ -1688,11 +1736,14 @@ async fn write_at_random(mut random: fastrand::Rng) {
             macs,
             desks,
             superseded,
-            excused,
+            returned,
             ..
         } = &mut office;
         let mac = &macs[at];
-        let has_mailbox = !mac.store().mailboxes().unwrap().is_empty();
+        let has = |mailbox: Uuid| {
+            let stored = macs[at].store().mailboxes().unwrap();
+            stored.iter().any(|stored| stored.id == mailbox)
+        };
         match what {
             (0..=1, _) => {
                 texts += 1;
@@ -1702,9 +1753,9 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 writing.await.unwrap();
                 desks.push(Desk {
                     mac: at,
+                    mailbox,
                     id,
                     content,
-                    is_typed: true,
                     is_open: true,
                 });
             }
@@ -1712,21 +1763,27 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 texts += 1;
                 let content = typed_at_random(&mut random, format!("text {texts}"));
                 let desk = &mut desks[n];
-                let writing = mac.engine.write_draft(mailbox, desk.id, content.clone());
+                let writing = mac
+                    .engine
+                    .write_draft(desk.mailbox, desk.id, content.clone());
                 writing.await.unwrap();
                 let before = std::mem::replace(&mut desk.content, content);
+                returned.remove(&before.text);
                 superseded.insert(before.text);
-                desk.is_typed = true;
             }
             (6..=9, Some(n)) => {
-                let saved = mac.engine.save_draft(mailbox, desks[n].id).await;
+                let has_mailbox = has(desks[n].mailbox);
+                let saved = mac.engine.save_draft(desks[n].mailbox, desks[n].id).await;
                 // The Mailbox may have gone while that was asked.
-                let is_gone = || mac.store().mailboxes().unwrap().is_empty();
-                assert!(saved.is_ok() || !has_mailbox || is_gone(), "{saved:?}");
+                let is_there = has_mailbox && has(desks[n].mailbox);
+                assert!(saved.is_ok() || !is_there, "{saved:?}");
                 desks[n].is_open = what.0 != 9;
             }
-            (2..=6, None) | (10..=12, _) if has_mailbox => {
-                let view = mac.view(LabelRole::Drafts);
+            (2..=6, None) | (10..=12, _) if has(mailbox) => {
+                let view = View {
+                    mailbox_id: mailbox,
+                    label_id: server.label(mailbox, LabelRole::Drafts),
+                };
                 // Nothing is listed between the Mailbox and its Labels.
                 let rows = mac.store().rows(view, 0, 10).unwrap_or_default();
                 let Some(row) = random.choice(&rows) else {
@@ -1750,16 +1807,22 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     } else {
                         desks.push(Desk {
                             mac: at,
+                            mailbox,
                             id: opened.id,
                             content: opened.content,
-                            is_typed: false,
                             is_open: true,
                         });
                     }
                 }
             }
-            (13, _) => server.cut_off_after(random.usize(..8)),
-            (14, _) => server.lose_next_results(),
+            (13, _) => {
+                server.cut_off_after(random.usize(..8));
+                was_lost = true;
+            }
+            (14, _) => {
+                server.lose_next_results();
+                was_lost = true;
+            }
             (15, _) => server.reject_next("too-large"),
             (16, _) => {
                 if random.bool() {
@@ -1767,51 +1830,53 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 }
                 macs[at].killed().await;
                 macs[at].engine.start();
+                was_lost = true;
                 // Its windows went with it.
                 for desk in desks.iter_mut().filter(|desk| desk.mac == at) {
                     desk.is_open = false;
                 }
             }
-            (17, _) => backups.push(copy_of(&server, mailbox)),
+            (17, _) => backups.push(office.backup()),
+            // Some come part way through a Resync.
             (18, _) if random.bool() && !server.is_restoring() => {
                 let point = random.usize(..backups.len());
                 backups.truncate(point + 1);
-                server.restore_to(mailbox, backups[point].clone());
-                is_disturbed = true;
+                office.restore(backups[point].clone(), None);
+                is_restored = true;
             }
-            // A Resync, some with a restore part way through.
             (19, _) if !server.is_restoring() => {
-                server.expire_changes(mailbox);
-                server.edit(mailbox, |mailbox| {
-                    mailbox.oldest = mailbox.bump();
-                });
+                for mailbox in mailboxes {
+                    server.expire_changes(mailbox);
+                    server.edit(mailbox, |mailbox| {
+                        mailbox.oldest = mailbox.bump();
+                    });
+                }
                 if random.bool() {
                     let point = random.usize(..backups.len());
                     backups.truncate(point + 1);
-                    server.restore_after(random.usize(..8), mailbox, backups[point].clone());
-                    is_disturbed = true;
+                    office.restore(backups[point].clone(), Some(random.usize(..8)));
+                    is_restored = true;
                 }
                 server.set_offline(false);
-                mac.engine.sync_now();
+                office.macs[at].engine.sync_now();
             }
             (20..=21, _) => {
-                if is_hidden {
+                if hidden.remove(&mailbox) {
                     server.return_mailbox(mailbox);
                 } else {
                     server.hide_mailbox(mailbox);
+                    hidden.insert(mailbox);
                 }
-                is_hidden = !is_hidden;
-                is_disturbed = true;
+                was_hidden = true;
                 if random.bool() {
                     server.set_offline(false);
                     mac.engine.refresh_mailboxes();
                 }
             }
-            (22, _) if !is_hidden => {
+            (22, _) if !hidden.contains(&mailbox) => {
                 let drafts = server.drafts(mailbox);
                 let ids: Vec<&Uuid> = drafts.keys().collect();
                 if let Some(id) = random.choice(ids) {
-                    excused.insert(content(drafts[id].as_bytes()).text);
                     server.delete(mailbox, *id);
                 }
             }
@@ -1819,26 +1884,29 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 server.set_offline(false);
                 mac.engine.refresh_mailboxes();
             }
+            (24, _) => server.slow_uploads(Duration::from_secs(random.u64(..40))),
+            (25, _) => server.refuse_uploads(random.bool().then_some(503)),
             _ => {
                 server.set_offline(false);
                 mac.engine.sync_now();
             }
         }
+        office.note_returned();
         office.check_places();
         // Often part-way through what that began.
         let wait = [0, 0, 3, 200, 30_000][random.usize(..5)];
         tokio::time::sleep(Duration::from_millis(wait)).await;
+        office.note_returned();
         office.check_places();
     }
 
-    if is_hidden {
+    for mailbox in hidden {
         server.return_mailbox(mailbox);
     }
     // First with no relaunch, which alone tries a save again that was rejected. Short of an hour in
     // all, since the server signs in only one of the Macs again.
+    server.calm();
     for launches in 0..3 {
-        // What a test asked for may have been left over.
-        server.set_offline(false);
         if launches > 0 {
             for mac in &mut office.macs {
                 mac.killed().await;
@@ -1849,22 +1917,23 @@ async fn write_at_random(mut random: fastrand::Rng) {
         for _ in 0..2 {
             for mac in &office.macs {
                 mac.engine.refresh_mailboxes();
+                mac.engine.sync_now();
                 tokio::time::sleep(Duration::from_secs(20)).await;
-                server.set_offline(false);
             }
         }
+        office.note_returned();
         office.check_places();
         office.check_texts(launches == 2);
     }
 
-    let drafts = server.drafts(mailbox);
+    let drafts = mailboxes.map(|mailbox| (mailbox, server.drafts(mailbox)));
+    let drafts = HashMap::from(drafts);
     for desk in &office.desks {
         let Some(state) = office.state(desk) else {
             continue;
         };
-        let said = drafts
-            .get(&state.message_id)
-            .map(|raw| content(raw.as_bytes()));
+        let said = drafts[&desk.mailbox].get(&state.message_id);
+        let said = said.map(|raw| content(raw.as_bytes()));
         match state.place {
             DraftPlace::Server => assert_eq!(said.as_ref(), Some(&desk.content)),
             DraftPlace::Replaced => assert_ne!(said.as_ref(), Some(&desk.content)),
@@ -1872,21 +1941,29 @@ async fn write_at_random(mut random: fastrand::Rng) {
         }
     }
     let listed = |mac: &Mac| {
-        let rows = mac.rows(LabelRole::Drafts).into_iter();
+        let rows = mailboxes.map(|mailbox_id| {
+            let label_id = server.label(mailbox_id, LabelRole::Drafts);
+            let view = View {
+                mailbox_id,
+                label_id,
+            };
+            mac.store().rows(view, 0, 50).unwrap()
+        });
+        let rows = rows.into_iter().flatten();
         rows.map(|row| row.thread_id).collect::<HashSet<_>>()
     };
     for mac in &office.macs {
         assert_eq!(mac.unsent(), 0);
         assert_eq!(listed(mac), listed(&office.macs[0]));
     }
-    if !is_disturbed {
+    let held = office.held();
+    for said in &held {
+        let copies = held.iter().filter(|held| *held == said).count();
+        assert_eq!(copies, 1, "{said:?}: {held:?}");
         // Nor does one stay beside what was typed over it.
-        let held = office.held();
-        for said in &held {
-            let copies = held.iter().filter(|held| *held == said).count();
-            let is_left = office.superseded.contains(&said.text);
-            assert!(copies == 1 && !is_left, "{said:?}: {held:?}");
-        }
+        let is_left = office.superseded.contains(&said.text);
+        let may_be = is_restored || (was_hidden && was_lost);
+        assert!(!is_left || may_be, "{said:?}: {held:?}");
     }
 }
 
@@ -1939,8 +2016,7 @@ async fn new_mail_comes_though_every_upload_fails() {
 #[tokio::test(start_paused = true)]
 async fn a_quit_waits_only_until_the_last_save_has_gone() {
     let mac = Mac::new().await;
-    // The first pull runs beside the upload. This is the one after the save has gone.
-    let (_arrived, _release) = mac.server.gate(nth_to(2, "/changes"));
+    let (_arrived, _release) = mac.server.gate(to("/changes"));
     mac.write_and_save_offline("last words").await;
     let began = tokio::time::Instant::now();
     mac.engine.finish_saves().await;
@@ -2109,7 +2185,11 @@ async fn two_windows_on_one_draft_each_keep_what_they_say() {
     mac.server
         .fail_next(second, Ok(problem(502, "bad-gateway", None)));
     mac.write(draft, "mine").await;
+    let failed = mac.recorder.count(false);
     mac.save(draft).await;
+    let recorder = &mac.recorder;
+    recorder.until(|| recorder.count(false) > failed).await;
+    mac.engine.sync_now();
     let copy = || {
         let drafts = mac.server.drafts(mac.mailbox);
         let mut copies = drafts.iter().filter(|(_, raw)| read(raw).text == "mine");
@@ -2302,4 +2382,550 @@ async fn new_mail_comes_though_a_save_is_never_answered() {
     let recorder = &mac.recorder;
     recorder.until(|| recorder.count(false) > failed).await;
     assert_eq!(mac.listed(LabelRole::Inbox), ["News"]);
+}
+
+impl Mac {
+    /// What the Labels with no role are called here, and on the server.
+    fn label_names(&self) -> [Vec<String>; 2] {
+        let names = |labels: Vec<Label>| {
+            let mut names: Vec<String> = labels
+                .into_iter()
+                .filter(|label| label.role.is_none())
+                .map(|label| label.name)
+                .collect();
+            names.sort();
+            names
+        };
+        [
+            names(self.store().labels(self.mailbox).unwrap()),
+            names(copy_of(&self.server, self.mailbox).labels),
+        ]
+    }
+
+    async fn put_on(&self, message: Uuid, label: Uuid) {
+        let change = LabelChange {
+            message_ids: vec![message],
+            add: vec![label],
+            remove: vec![],
+        };
+        let changed = self.engine.change_labels(self.mailbox, vec![change]).await;
+        assert_eq!(changed.unwrap().len(), 1);
+    }
+
+    fn deliver(&self, subject: &str) -> Uuid {
+        let inbox = self.server.label(self.mailbox, LabelRole::Inbox);
+        let mail = self
+            .server
+            .deliver(self.mailbox, subject, "ann@example.org", &[inbox]);
+        mail.id
+    }
+}
+
+/// Each names a Label that another change, held behind the draft's upload, touches or frees the
+/// name of.
+#[tokio::test(start_paused = true)]
+async fn changes_to_labels_keep_their_order_behind_a_save() {
+    let mac = Mac::new().await;
+    let (server, mailbox) = (&mac.server, mac.mailbox);
+    let work = server.add_label(mailbox, "Work");
+    let nested = server.add_label(mailbox, "Work/B");
+    let clients = server.add_label(mailbox, "Clients");
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    server.refuse_uploads(Some(503));
+    let draft = Uuid::now_v7();
+    mac.write(draft, "waits").await;
+    mac.save(draft).await;
+    mac.put_on(mac.message(draft), work).await;
+    let rename = |label, name: &str| mac.engine.rename_label(mailbox, label, name.into());
+    rename(work, "Job").await.unwrap();
+    rename(nested, "Job/C").await.unwrap();
+    rename(clients, "Work").await.unwrap();
+    mac.engine.delete_label(mailbox, work).await.unwrap();
+    let again = mac.engine.create_label(mailbox, "Job".into());
+    again.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    server.refuse_uploads(None);
+    mac.idle_after(|| mac.engine.sync_now()).await;
+
+    let names = ["Job", "Job/C", "Work"].map(String::from).to_vec();
+    assert_eq!(mac.label_names(), [names.clone(), names]);
+    assert_eq!(*mac.recorder.dropped.lock().unwrap(), 0);
+}
+
+/// Mail left with no Label goes to the Inbox, so it matters which of the two is first.
+#[tokio::test(start_paused = true)]
+async fn a_label_goes_after_what_was_put_on_its_mail_before() {
+    let mac = Mac::new().await;
+    let (server, mailbox) = (&mac.server, mac.mailbox);
+    let [only, other] = ["Only", "Other"].map(|name| server.add_label(mailbox, name));
+    let mail = server
+        .deliver(mailbox, "Filed", "ann@example.org", &[only])
+        .id;
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    server.refuse_uploads(Some(503));
+    let draft = Uuid::now_v7();
+    mac.write(draft, "waits").await;
+    mac.save(draft).await;
+    let both = LabelChange {
+        message_ids: vec![mac.message(draft), mail],
+        add: vec![other],
+        remove: vec![],
+    };
+    let changed = mac.engine.change_labels(mailbox, vec![both]).await;
+    changed.unwrap();
+    mac.engine.delete_label(mailbox, only).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    server.refuse_uploads(None);
+    mac.idle_after(|| mac.engine.sync_now()).await;
+
+    assert_eq!(server.labels(mailbox, mail), [other]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn deleting_a_draft_that_waits_holds_up_no_other_delete() {
+    let mac = Mac::new().await;
+    let mail = mac.deliver("Old");
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    mac.server.refuse_uploads(Some(503));
+    let draft = Uuid::now_v7();
+    mac.write(draft, "unwanted").await;
+    mac.save(draft).await;
+    let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+    mac.put_on(mac.message(draft), trash).await;
+    mac.put_on(mail, trash).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    assert!(mac.server.labels(mac.mailbox, mail).contains(&trash));
+}
+
+/// The store takes no write that begins an upload, as when the disk is full.
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_cant_be_begun_is_tried_again_after_a_wait() {
+    for has_failed_before in [false, true] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write(draft, "text").await;
+        if has_failed_before {
+            mac.server.refuse_uploads(Some(503));
+            mac.save(draft).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            mac.server.refuse_uploads(None);
+        }
+        let store = mac.dir.path().join("engine").join("store.sqlite");
+        let store = rusqlite::Connection::open(store).unwrap();
+        let full = "CREATE TRIGGER full BEFORE UPDATE OF tried ON outbox_drafts
+                    BEGIN SELECT raise(FAIL, 'disk full'); END";
+        store.execute_batch(full).unwrap();
+        mac.save(draft).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        let last = mac.recorder.statuses.lock().unwrap().last().cloned();
+        assert!(matches!(last, Some(SyncStatus::Failing { .. })), "{last:?}");
+        let logs = mac.recorder.logs.lock().unwrap().join("\n");
+        let tries = logs.matches("couldn't").count();
+        assert!((1..10).contains(&tries), "{tries}");
+        store.execute_batch("DROP TRIGGER full").unwrap();
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert_eq!(mac.on_server(), ["text"]);
+        let last = mac.recorder.statuses.lock().unwrap().last().cloned();
+        assert_eq!(last, Some(SyncStatus::Idle));
+    }
+}
+
+/// It is uploaded, but the server fails as it applies the save, or never says.
+#[tokio::test(start_paused = true)]
+async fn a_save_the_server_cant_apply_holds_up_nothing_else() {
+    for (after, answer) in [(0, Some((500, None))), (60, None)] {
+        let (server, mailbox) = server();
+        let other = server.add_mailbox();
+        let mac = Mac::on(&server, mailbox).await;
+        let mail = mac.deliver("Old");
+        mac.idle_after(|| mac.engine.sync_now()).await;
+        server.fail_always(saves, Duration::from_secs(after), answer);
+        let draft = Uuid::now_v7();
+        mac.write(draft, "stuck").await;
+        mac.save(draft).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let inbox = server.label(other, LabelRole::Inbox);
+        server.deliver(other, "News", "ann@example.org", &[inbox]);
+        let starred = mac
+            .engine
+            .set_flag(mailbox, vec![mail], Flag::Starred, true);
+        starred.await.unwrap();
+        mac.engine.sync_now();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert_eq!(server.flags(mailbox, mail), [Flag::Starred]);
+        let inbox = View {
+            mailbox_id: other,
+            label_id: inbox,
+        };
+        assert_eq!(mac.store().row_count(inbox).unwrap(), 1);
+        server.recover();
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        assert_eq!(mac.on_server(), ["stuck"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quit_waits_for_a_save_though_another_has_failed() {
+    let mac = Mac::new().await;
+    mac.server.refuse_uploads(Some(503));
+    mac.write_and_save_offline("stuck").await;
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    mac.server.refuse_uploads(None);
+    mac.write_and_save_offline("last words").await;
+    let began = tokio::time::Instant::now();
+    mac.engine.finish_saves().await;
+    mac.engine.stop().await;
+
+    assert_eq!(mac.on_server(), ["last words"]);
+    assert_eq!(began.elapsed().as_secs(), 0, "not for the one that waits");
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_holds_every_upload_and_asks_nothing_else() {
+    let mac = Mac::new().await;
+    mac.go_offline().await;
+    for text in ["one", "two", "three"] {
+        mac.write_and_save_offline(text).await;
+    }
+    let is_head = |r: &Request| r.method == Method::Head;
+    mac.server
+        .fail_always(is_head, Duration::from_secs(1), Some((429, Some(120))));
+    let before = mac.uploads(Method::Head);
+    mac.server.set_offline(false);
+    mac.engine.network_changed();
+    // The pass beside the upload is over before that is answered.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = mac.server.requests().len();
+    tokio::time::sleep(Duration::from_secs(100)).await;
+
+    assert_eq!(mac.uploads(Method::Head), before + 1);
+    assert_eq!(mac.server.requests().len(), asked);
+    let last = mac.recorder.statuses.lock().unwrap().last().cloned();
+    assert!(matches!(last, Some(SyncStatus::Offline { .. })), "{last:?}");
+    mac.server.recover();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(mac.on_server(), ["one", "three", "two"]);
+}
+
+/// A Mac whose Actions go in the order they were taken, or one whose saves are slow and fail. The
+/// same is done on both.
+struct World {
+    mac: Mac,
+    mail: Vec<Uuid>,
+    drafts: Vec<Uuid>,
+    /// What each change of Labels did, for an undo.
+    done: Vec<Vec<LabelChange>>,
+}
+
+/// One thing a person does. Labels go by name, since each Mac gives them IDs of its own.
+#[derive(Clone, Debug)]
+enum Deed {
+    Write(usize, String),
+    Flag(Vec<usize>, Flag, bool),
+    /// The Labels put on and taken off.
+    File(Vec<usize>, Vec<String>, Vec<String>),
+    Undo,
+    Create(String),
+    Rename(String, String),
+    Delete(String),
+}
+
+impl World {
+    async fn new() -> World {
+        let mac = Mac::new().await;
+        for name in ["A", "A/x", "B"] {
+            mac.server.add_label(mac.mailbox, name);
+        }
+        let mail = ["one", "two", "three", "four"].map(|subject| mac.deliver(subject));
+        mac.idle_after(|| mac.engine.sync_now()).await;
+        World {
+            mac,
+            mail: mail.to_vec(),
+            drafts: Vec::new(),
+            done: Vec::new(),
+        }
+    }
+
+    /// The Messages with these numbers: the mail, then the drafts.
+    fn messages(&self, numbers: &[usize]) -> Vec<Uuid> {
+        let drafts = self.drafts.iter().map(|draft| self.mac.message(*draft));
+        let all: Vec<Uuid> = self.mail.iter().copied().chain(drafts).collect();
+        numbers.iter().map(|n| all[*n]).collect()
+    }
+
+    fn label(&self, name: &str) -> Option<Uuid> {
+        let labels = self.mac.store().labels(self.mac.mailbox).unwrap();
+        let mut labels = labels.into_iter();
+        labels.find(|label| label.name == name).map(|l| l.id)
+    }
+
+    /// Does it, and returns whether that could be done.
+    async fn act(&mut self, deed: &Deed) -> bool {
+        let mailbox = self.mac.mailbox;
+        let engine = &self.mac.engine;
+        match deed {
+            Deed::Write(n, text) => {
+                if *n == self.drafts.len() {
+                    self.drafts.push(Uuid::now_v7());
+                }
+                let content = typed(text);
+                let written = engine.write_draft(mailbox, self.drafts[*n], content).await;
+                written.is_ok() && engine.save_draft(mailbox, self.drafts[*n]).await.is_ok()
+            }
+            Deed::Flag(on, flag, set) => {
+                let set = engine.set_flag(mailbox, self.messages(on), *flag, *set);
+                set.await.is_ok()
+            }
+            Deed::File(on, add, remove) => {
+                let ids = |names: &[String]| names.iter().filter_map(|n| self.label(n)).collect();
+                let change = LabelChange {
+                    message_ids: self.messages(on),
+                    add: ids(add),
+                    remove: ids(remove),
+                };
+                let changed = engine.change_labels(mailbox, vec![change]).await;
+                let is_ok = changed.is_ok();
+                self.done.push(changed.unwrap_or_default());
+                is_ok
+            }
+            Deed::Undo => {
+                let Some(done) = self.done.pop() else {
+                    return false;
+                };
+                let undo = |change: LabelChange| LabelChange {
+                    message_ids: change.message_ids,
+                    add: change.remove,
+                    remove: change.add,
+                };
+                let undone = done.into_iter().rev().map(undo).collect();
+                engine.change_labels(mailbox, undone).await.is_ok()
+            }
+            Deed::Create(name) => engine.create_label(mailbox, name.clone()).await.is_ok(),
+            Deed::Rename(from, to) => {
+                let label = self.label(from).unwrap();
+                engine
+                    .rename_label(mailbox, label, to.clone())
+                    .await
+                    .is_ok()
+            }
+            Deed::Delete(name) => {
+                let label = self.label(name).unwrap();
+                engine.delete_label(mailbox, label).await.is_ok()
+            }
+        }
+    }
+
+    /// The Labels' names, and each Message's Labels and Flags, from these.
+    fn described(&self, labels: Vec<Label>, messages: Vec<Option<Message>>) -> Vec<Vec<String>> {
+        let name = |id: &Uuid| labels.iter().find(|l| l.id == *id).map(|l| l.name.clone());
+        let mut names: Vec<String> = labels.iter().map(|l| l.name.clone()).collect();
+        names.sort();
+        let messages = messages.into_iter().map(|message| {
+            let Some(message) = message else {
+                return vec!["none".into()];
+            };
+            let mut said: Vec<String> = message.labels.iter().filter_map(name).collect();
+            said.extend(message.flags.iter().map(|flag| format!("{flag:?}")));
+            said.sort();
+            said.push(message.subject);
+            said
+        });
+        [names].into_iter().chain(messages).collect()
+    }
+
+    fn all(&self) -> Vec<Uuid> {
+        let numbers: Vec<usize> = (0..self.mail.len() + self.drafts.len()).collect();
+        self.messages(&numbers)
+    }
+
+    /// What the Mac shows.
+    fn shown(&self) -> Vec<Vec<String>> {
+        let (store, mailbox) = (self.mac.store(), self.mac.mailbox);
+        let file = self.mac.dir.path().join("engine").join("store.sqlite");
+        let file = rusqlite::Connection::open(file).unwrap();
+        let messages = self.all().into_iter().map(|id| {
+            let thread = "SELECT thread_id FROM messages WHERE id = ?1";
+            // A draft that the server has yet to hear of has a Thread of its own.
+            let thread = file.query_row(thread, [id], |row| row.get(0)).unwrap_or(id);
+            let thread = store.thread(mailbox, thread).unwrap();
+            thread.into_iter().find(|message| message.id == id)
+        });
+        let messages = messages.collect();
+        self.described(store.labels(mailbox).unwrap(), messages)
+    }
+
+    fn on_server(&self) -> Vec<Vec<String>> {
+        let held = copy_of(&self.mac.server, self.mac.mailbox);
+        let messages = self.all().into_iter();
+        let messages = messages.map(|id| held.messages.iter().find(|m| m.id == id).cloned());
+        let messages = messages.collect();
+        self.described(held.labels, messages)
+    }
+}
+
+fn some_deed(random: &mut fastrand::Rng, strict: &World, texts: usize) -> Deed {
+    const NAMES: [&str; 6] = ["A", "A/x", "B", "B/x", "C", "a"];
+    let name = |random: &mut fastrand::Rng| random.choice(NAMES).unwrap().to_string();
+    let drafts = strict.drafts.len();
+    let all = strict.mail.len() + drafts;
+    // Drafts more often than the rest, since they are what waits.
+    let mut on: Vec<usize> = (0..random.usize(1..3))
+        .map(|_| match drafts {
+            0 => random.usize(..all),
+            _ if random.bool() => all - 1 - random.usize(..drafts),
+            _ => random.usize(..all),
+        })
+        .collect();
+    on.sort();
+    on.dedup();
+    let labels = strict.mac.store().labels(strict.mac.mailbox).unwrap();
+    let (system, made): (Vec<Label>, Vec<Label>) =
+        labels.into_iter().partition(|label| label.role.is_some());
+    let made: Vec<String> = made.into_iter().map(|label| label.name).collect();
+    // A draft moved out of Drafts would be saved as another.
+    let drafts_label = strict
+        .mac
+        .server
+        .label(strict.mac.mailbox, LabelRole::Drafts);
+    let system: Vec<String> = system
+        .into_iter()
+        .filter(|label| label.id != drafts_label)
+        .map(|label| label.name)
+        .collect();
+    let some = |random: &mut fastrand::Rng| {
+        let from = if random.u8(..4) > 0 { &made } else { &system };
+        random.choice(from).cloned().into_iter().collect::<Vec<_>>()
+    };
+    match random.u8(..16) {
+        0..=2 => {
+            let n = random.usize(..=drafts.min(2));
+            Deed::Write(n, format!("text {texts}"))
+        }
+        3..=4 => {
+            let flag = *random.choice(&[Flag::Read, Flag::Starred]).unwrap();
+            Deed::Flag(on, flag, random.bool())
+        }
+        5..=8 => {
+            // Often out of the Inbox, so that some mail has one Label alone.
+            let mut remove = some(random);
+            if random.bool() {
+                remove.push("Inbox".into());
+            }
+            Deed::File(on, some(random), remove)
+        }
+        9 => Deed::Undo,
+        10..=11 => Deed::Create(name(random)),
+        12..=13 if !made.is_empty() => {
+            Deed::Rename(random.choice(&made).unwrap().clone(), name(random))
+        }
+        _ if !made.is_empty() => Deed::Delete(random.choice(&made).unwrap().clone()),
+        _ => Deed::Create(name(random)),
+    }
+}
+
+/// What people do ends the same however the saves of drafts fare: slow, failing, or cut off with
+/// the network. `POSTHOUSE_ORDER_SEEDS` says which runs.
+#[tokio::test(start_paused = true)]
+async fn whatever_passes_a_save_that_waits_the_end_is_the_same() {
+    let seeds = std::env::var("POSTHOUSE_ORDER_SEEDS").unwrap_or("0..60".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    for seed in from.parse().unwrap()..to.parse().unwrap() {
+        println!("order seed {seed}");
+        let mut random = fastrand::Rng::with_seed(seed);
+        let (mut strict, mut troubled) = (World::new().await, World::new().await);
+        if random.bool() {
+            troubled.mac.server.refuse_uploads(Some(503));
+        }
+        for texts in 0..random.usize(5..30) {
+            let server = &troubled.mac.server;
+            match random.u8(..8) {
+                0 => server.slow_uploads(Duration::from_secs(random.u64(..90))),
+                1 => server.refuse_uploads(random.choice([None, Some(503), Some(500)]).unwrap()),
+                2 => {
+                    let after = Duration::from_secs(random.u64(..60));
+                    let answer = random.choice([None, Some((500, None)), Some((503, Some(20)))]);
+                    server.fail_always(saves, after, answer.unwrap());
+                }
+                3 => server.recover(),
+                4 => server.set_offline(random.bool()),
+                5 => server.lose_next_results(),
+                _ => {}
+            }
+            let deed = some_deed(&mut random, &strict, texts);
+            println!("{deed:?}");
+            let idles = strict.mac.recorder.count(true);
+            let could = strict.act(&deed).await;
+            if strict.mac.unsent() > 0 {
+                let recorder = &strict.mac.recorder;
+                let mac = &strict.mac;
+                let is_over = || recorder.count(true) > idles && mac.unsent() == 0;
+                recorder.until(is_over).await;
+            }
+            assert_eq!(troubled.act(&deed).await, could);
+            assert_eq!(troubled.shown(), strict.shown(), "as the Mac shows it");
+            let wait = [0, 0, 1, 1000, 30_000][random.usize(..5)];
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+        let server = &troubled.mac.server;
+        server.recover();
+        server.refuse_uploads(None);
+        server.slow_uploads(Duration::ZERO);
+        server.set_offline(false);
+        for _ in 0..2 {
+            troubled.mac.engine.sync_now();
+            tokio::time::sleep(Duration::from_secs(100)).await;
+            troubled.mac.server.set_offline(false);
+        }
+        assert_eq!(troubled.mac.unsent(), 0);
+        assert_eq!(troubled.on_server(), strict.on_server(), "on the server");
+        assert_eq!(troubled.shown(), strict.on_server(), "on the Mac");
+        let dropped = |world: &World| *world.mac.recorder.dropped.lock().unwrap();
+        assert_eq!((dropped(&strict), dropped(&troubled)), (0, 0));
+    }
+}
+
+/// A restore, and then a Resync that keeps failing. Until it works no save can go.
+#[tokio::test(start_paused = true)]
+async fn a_save_that_failed_before_a_restore_waits_quietly_for_the_resync() {
+    let mac = Mac::new().await;
+    mac.server.refuse_uploads(Some(503));
+    mac.write_and_save_offline("patient").await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    mac.server.restore();
+    mac.server
+        .fail_always(to("/labels"), Duration::ZERO, Some((503, None)));
+    mac.engine.refresh_mailboxes();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    mac.server.calm();
+    mac.idle_after(|| mac.engine.sync_now()).await;
+
+    assert_eq!(mac.on_server(), ["patient"]);
+}
+
+/// The server took the save, and was restored before its answer came.
+#[tokio::test(start_paused = true)]
+async fn an_answer_from_before_a_restore_is_not_believed() {
+    let mac = Mac::new().await;
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "first").await;
+    let backup = mac.backup();
+    let (answered, release) = mac.server.gate_answer(saves);
+    mac.write(draft, "second").await;
+    mac.save(draft).await;
+    answered.await.unwrap();
+    mac.server.restore();
+    mac.server.edit(mac.mailbox, |mailbox| {
+        mailbox.messages = backup;
+        mailbox.acted.clear();
+    });
+    mac.engine.refresh_mailboxes();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    mac.idle_after(|| release.send(()).unwrap()).await;
+
+    assert_eq!(mac.on_server(), ["second"]);
+    assert_eq!(mac.place(draft), (DraftPlace::Server, true));
 }

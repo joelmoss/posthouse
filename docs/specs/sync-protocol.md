@@ -649,8 +649,9 @@ Both support `Range` requests, so a broken download resumes.
 
 Before a send or a draft save, the Device uploads the raw message it built,
 then the Action refers to it only by hash. Action batches stay small, a large
-attachment never holds up other Actions, and a retried upload is harmless. Only the
-Actions that share a Message or a Label with one that waits for its upload wait with it.
+attachment never holds up other Actions, and a retried upload is harmless. Only what
+depends on an Action that waits for its upload waits with it: what is done to the same Message, and
+the changes to Labels that must keep their order.
 
 ```
 HEAD /v1/mailboxes/{mailbox_id}/raw/{hash}

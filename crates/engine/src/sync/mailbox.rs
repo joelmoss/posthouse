@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use posthouse_protocol::{ACTION_DAYS, ActionOutcome, Change, Changes};
+use posthouse_protocol::{ACTION_DAYS, Action, ActionResult, Changes};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -128,8 +128,7 @@ pub(crate) async fn sync(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> 
                 }
                 continue;
             }
-            // The server can't take this batch, or applying a save took it too long to say. That mustn't
-            // stop mail arriving.
+            // The server can't take this batch. That mustn't stop mail arriving.
             Err(failure @ (Failure::Bug(_) | Failure::Busy { status: 500, .. })) => {
                 pull(cx, mailbox_id).await?;
                 return Err(failure);
@@ -158,8 +157,7 @@ async fn last_history(cx: &Context) -> Result<Option<Uuid>, Failure> {
 /// one before has its results. The server takes them only while it is in
 /// `history`. Returns whether anything was sent.
 ///
-/// A save whose raw message the server hasn't got stays, with what names the same draft, while that
-/// is uploaded beside this.
+/// Saves of drafts go beside this, in `uploads`. What must come after one that waits stays too.
 async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Failure> {
     let too_old = unix_seconds((cx.clock)() - LONGEST_WAIT);
     let oldest = read(&cx.store, move |s| s.oldest_unsent(mailbox_id)).await?;
@@ -176,70 +174,59 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
     let mut sent = false;
     loop {
         cx.check_stop()?;
-        let (ready, held) = cx.uploads.state(mailbox_id);
-        let (batch, uploads_wait) = read(&cx.store, move |s| {
+        let waiting = cx.uploads.waiting(mailbox_id);
+        let (batch, has_save) = read(&cx.store, move |s| {
             Ok((
-                s.ready_batch(mailbox_id, &ready)?,
-                s.has_upload(mailbox_id, &ready, &held)?,
+                s.next_batch(mailbox_id)?,
+                s.has_save_to_send(mailbox_id, &waiting)?,
             ))
         })
         .await?;
-        if uploads_wait {
+        if has_save {
             cx.uploads.start(mailbox_id);
         }
         if batch.is_empty() {
             return Ok(sent);
         }
-        let saves: Vec<Option<(Uuid, String)>> = batch
-            .iter()
-            .map(|action| match &action.change {
-                Change::SaveDraft {
-                    message_id, raw, ..
-                } => Some((*message_id, raw.clone())),
-                _ => None,
-            })
-            .collect();
-        let ids: Vec<Uuid> = batch.iter().map(|action| action.id).collect();
-        let results = match cx.session.act(mailbox_id, history, batch, &cx.stop).await {
-            Ok(answer) => answer.results,
-            // Applying a save takes the server longest, so its answer may be late each time. That
-            // mustn't stop mail arriving.
-            Err(failure @ (Failure::Offline(_) | Failure::Busy { .. }))
-                if saves.iter().any(Option::is_some) =>
-            {
-                if !matches!(failure, Failure::Busy { status: 500, .. }) {
-                    pull(cx, mailbox_id).await?;
-                }
-                return Err(failure);
-            }
-            Err(failure) => return Err(failure),
-        };
-        // There are fewer when the server failed part way. The rest are the next batch.
-        let answered = results.iter().map(|result| result.id);
-        if results.is_empty() || !answered.eq(ids.into_iter().take(results.len())) {
-            return Err(Failure::Bug("results for other Actions than sent".into()));
-        }
+        act(cx, mailbox_id, history, batch).await?;
         sent = true;
-        for (result, save) in results.iter().zip(saves) {
-            let Some((draft, raw)) = save else { continue };
-            match &result.outcome {
-                ActionOutcome::Rejected { problem }
-                    if problem.name() == Some("raw-not-uploaded") =>
-                {
-                    cx.uploads.refused(cx, mailbox_id, draft, raw);
-                }
-                _ => cx.uploads.answered(mailbox_id, &raw),
-            }
-        }
-        let rejected = cx
-            .write(move |w| w.record_results(mailbox_id, history, &results))
-            .await?;
-        cx.answered.notify_waiters();
-        if rejected {
-            tracing::warn!(%mailbox_id, "the server rejected an Action");
-            cx.observer.actions_dropped();
-        }
     }
+}
+
+/// The History the server is in, if the store's copy of the Mailbox is of it. Until it is, no Action
+/// goes.
+pub(super) async fn sendable_in(cx: &Context, mailbox_id: Uuid) -> Result<Option<Uuid>, Failure> {
+    let last = last_history(cx).await?;
+    let synced = read(&cx.store, move |s| s.synced_history(mailbox_id)).await?;
+    Ok(last.filter(|_| last == synced))
+}
+
+/// Has the server apply these Actions, which it does only while it is in `history`, and keeps the
+/// results.
+pub(super) async fn act(
+    cx: &Context,
+    mailbox_id: Uuid,
+    history: Uuid,
+    batch: Vec<Action>,
+) -> Result<Vec<ActionResult>, Failure> {
+    let ids: Vec<Uuid> = batch.iter().map(|action| action.id).collect();
+    let answer = cx.session.act(mailbox_id, history, batch, &cx.stop).await?;
+    let results = answer.results;
+    // There are fewer when the server failed part way. The rest are the next batch.
+    let answered = results.iter().map(|result| result.id);
+    if results.is_empty() || !answered.eq(ids.into_iter().take(results.len())) {
+        return Err(Failure::Bug("results for other Actions than sent".into()));
+    }
+    let keep = results.clone();
+    let rejected = cx
+        .write(move |w| w.record_results(mailbox_id, history, &keep))
+        .await?;
+    cx.answered.notify_waiters();
+    if rejected {
+        tracing::warn!(%mailbox_id, "the server rejected an Action");
+        cx.observer.actions_dropped();
+    }
+    Ok(results)
 }
 
 /// Brings the store's copy of the Mailbox up to date: a first sync if it has

@@ -28,6 +28,7 @@ use uuid::Uuid;
 pub use bodies::BodySource;
 pub use drafts::{DraftContent, DraftPlace, DraftState, OpenDraft};
 pub use labels::LabelRefusal;
+pub(crate) use outbox::NextSave;
 pub use outbox::{DropReason, DroppedAction, LabelChange};
 pub use writes::Writes;
 

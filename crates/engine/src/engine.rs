@@ -25,7 +25,7 @@ use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
 use crate::sync::mailbox::{self, Context};
 use crate::sync::transport::{ReqwestTransport, Transport};
-use crate::sync::uploads::{Progress, Uploads};
+use crate::sync::uploads::{Ended, Progress, Uploads};
 use crate::sync::{AppVersion, backoff};
 
 /// The folder, inside the data directory, that bodies are kept in.
@@ -621,11 +621,16 @@ impl Engine {
     /// kept, shown and sent as [`Engine::set_flag`]'s Actions are. Fails with `DraftTooLarge` if the
     /// server wouldn't take it, and then it stays on this Device.
     pub async fn save_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
-        self.queue(mailbox_id, move |w, now| {
-            let saved = w.save_draft(mailbox_id, id, now)?;
-            Ok(if saved { vec![id] } else { vec![] })
-        })
-        .await?;
+        let saved = self
+            .queue(mailbox_id, move |w, now| {
+                let saved = w.save_draft(mailbox_id, id, now)?;
+                Ok(if saved { vec![id] } else { vec![] })
+            })
+            .await?;
+        // It needn't wait for a pass to end. After a failure, it does.
+        if !saved.is_empty() && !self.core.is_waiting.load(Ordering::SeqCst) {
+            self.core.uploads.start(mailbox_id);
+        }
         Ok(())
     }
 
@@ -1107,21 +1112,25 @@ impl Core {
         }
     }
 
-    /// Returns once no save of a draft waits, or none can go for now.
+    /// Returns once no save of a draft waits, but for those that can't go for now.
     async fn saves_sent(&self) {
-        while self.running() && !self.is_waiting.load(Ordering::SeqCst) {
+        let mut is_started = false;
+        while self.running() {
             let answered = self.answered.notified();
-            if self.uploads.is_waiting() {
-                return;
-            }
             let Some(store) = self.store() else { return };
-            if !matches!(
-                mailbox::read(&store, |s| s.has_unsent_saves()).await,
-                Ok(true)
-            ) {
+            let Ok(saves) = mailbox::read(&store, |s| s.unsent_saves()).await else {
+                return;
+            };
+            drop(store);
+            if !is_started {
+                // The loop may be busy, or waiting after a failure.
+                saves.iter().for_each(|(id, _)| self.uploads.start(*id));
+                is_started = true;
+            }
+            let is_loop_waiting = self.is_waiting.load(Ordering::SeqCst);
+            if self.uploads.all_wait(&saves) || (is_loop_waiting && !self.uploads.is_busy()) {
                 return;
             }
-            drop(store);
             answered.await;
         }
     }
@@ -1158,6 +1167,8 @@ impl Core {
             () = tokio::time::sleep(FIRST_TRY_WAIT) => {}
         }
         let mut attempt: u32 = 0;
+        // What the last pass that worked, or the saves since, had the observer told.
+        let mut told = None;
         while !stop.is_set() {
             // The work and the wakes that asked for it, read together: a
             // wake adds its work and counts itself under the same lock.
@@ -1169,7 +1180,9 @@ impl Core {
                 )
             };
             if work.is_empty() {
-                // A wake whose work an earlier pass did.
+                // A save has ended with nothing to fetch, or it is a wake whose work an earlier pass
+                // did.
+                self.tell_progress(&mut told);
                 tokio::select! {
                     () = stop.notify.notified() => {}
                     () = self.queued.notified() => {}
@@ -1181,6 +1194,7 @@ impl Core {
                 return work.signed_out;
             }
             self.observer.status(SyncStatus::Syncing);
+            told = None;
             let outcome = self.pass(&stop, work).await;
             if let Err(failure) = &outcome
                 && let Some(reason) = failure.signs_out()
@@ -1190,16 +1204,7 @@ impl Core {
             let wait = match outcome {
                 Ok(()) => {
                     attempt = 0;
-                    match self.uploads.progress() {
-                        Progress::Done if lock(&self.wanted).is_empty() => {
-                            self.observer.status(SyncStatus::Idle);
-                        }
-                        // A pass follows, which says when all is done.
-                        Progress::Done | Progress::Uploading => {}
-                        Progress::Failed(failure, retry_at) => {
-                            self.observer.status(status_of(&failure, retry_at));
-                        }
-                    }
+                    self.tell_progress(&mut told);
                     None
                 }
                 Err(Failure::Stopped) => break,
@@ -1268,19 +1273,38 @@ impl Core {
         None
     }
 
-    /// Uploads what saves wait for until the run stops, waking the loop as each is done.
+    /// Says how things are once a pass has worked: all is synced, unless a save is under way or has
+    /// failed. The same isn't said twice.
+    fn tell_progress(&self, told: &mut Option<SyncStatus>) {
+        let status = match self.uploads.progress() {
+            Progress::Done if lock(&self.wanted).is_empty() => SyncStatus::Idle,
+            // What follows says when all is done.
+            Progress::Done | Progress::Saving => return,
+            Progress::Failed(failure, retry_at) => status_of(&failure, retry_at),
+        };
+        if told.as_ref() != Some(&status) {
+            self.observer.status(status.clone());
+            *told = Some(status);
+        }
+    }
+
+    /// Saves drafts on the server until the run stops, telling the loop as each has ended.
     async fn run_uploads(&self, stop: &Arc<Stop>) {
         let Some(store) = self.store() else { return };
         self.uploads.retry_now();
         let cx = self.context(store, stop);
-        let wake = |mailbox_id, me| {
-            self.want_again(Wanted {
-                me,
-                ..Wanted::mailbox(mailbox_id)
-            });
+        let tell = |ended| {
+            match ended {
+                Ended::Saved(mailbox_id) => self.want_again(Wanted::mailbox(mailbox_id)),
+                Ended::Gone(mailbox_id) => self.want_again(Wanted {
+                    me: true,
+                    ..Wanted::mailbox(mailbox_id)
+                }),
+                Ended::Failed => {}
+            }
             self.queued.notify_one();
         };
-        self.uploads.run(&cx, wake).await;
+        self.uploads.run(&cx, tell).await;
     }
 
     fn context(&self, store: Arc<Store>, stop: &Arc<Stop>) -> Context {

@@ -175,6 +175,8 @@ struct State {
     gates: Vec<Gate>,
     /// Signed-in requests to hold at the barrier, and the barrier.
     barrier: Option<(usize, Arc<Barrier>)>,
+    /// Answers to hold on their way back.
+    late: Vec<Gate>,
     seen: Vec<Seen>,
     clock: u32,
     /// Raw messages, by the hash they are served under.
@@ -186,9 +188,10 @@ struct State {
     hidden: BTreeMap<Uuid, FakeMailbox>,
     upload_time: Duration,
     refuse_uploads: Option<u16>,
+    trouble: Vec<Trouble>,
     past: Past,
     /// The restore to make once this many more requests have come.
-    restoring: Option<(usize, Uuid, FakeMailbox)>,
+    restoring: Option<(usize, Backup)>,
     /// How many requests are answered before it goes offline, if a test asked.
     answers_left: Option<usize>,
     lose_results: bool,
@@ -197,6 +200,18 @@ struct State {
     fail_after: Option<usize>,
     live: LiveState,
 }
+
+/// What goes wrong with every request that matches, until it is over.
+struct Trouble {
+    matches: Box<dyn Fn(&Request) -> bool + Send>,
+    /// How long the request goes unanswered first.
+    after: Duration,
+    /// A problem's status and its `Retry-After`, or none if no answer comes.
+    answer: Option<(u16, Option<u64>)>,
+}
+
+/// What some Mailboxes held.
+pub type Backup = Vec<(Uuid, FakeMailbox)>;
 
 /// Which raw messages the Mailboxes have held, by hash.
 #[derive(Clone, Default)]
@@ -207,8 +222,9 @@ pub struct Past {
     pub gone: BTreeSet<String>,
     /// Those that were in Trash.
     pub trashed: BTreeSet<String>,
-    now: BTreeSet<String>,
-    history: Uuid,
+    /// Those held now, in this History.
+    pub now: BTreeSet<String>,
+    pub history: Uuid,
 }
 
 impl State {
@@ -239,9 +255,15 @@ impl State {
         past.now = now;
     }
 
-    fn restore_to(&mut self, id: Uuid, held: FakeMailbox) {
+    fn restore_to(&mut self, backup: Backup) {
         self.history = Uuid::now_v7();
-        *self.mailbox(id) = held;
+        for (id, held) in backup {
+            for message in &held.messages {
+                self.past.gone.remove(&message.raw);
+                self.past.trashed.remove(&message.raw);
+            }
+            *self.mailbox(id) = held;
+        }
         self.note_past();
     }
 }
@@ -291,6 +313,7 @@ impl FakeServer {
                 scripted: Vec::new(),
                 gates: Vec::new(),
                 barrier: None,
+                late: Vec::new(),
                 seen: Vec::new(),
                 clock: 0,
                 raws: BTreeMap::new(),
@@ -299,6 +322,7 @@ impl FakeServer {
                 hidden: BTreeMap::new(),
                 upload_time: Duration::ZERO,
                 refuse_uploads: None,
+                trouble: Vec::new(),
                 past: Past::default(),
                 restoring: None,
                 answers_left: None,
@@ -402,6 +426,26 @@ impl FakeServer {
     /// Each upload takes this long, from now on.
     pub fn slow_uploads(&self, long: Duration) {
         self.state().upload_time = long;
+    }
+
+    /// Every request that matches fails, from now on: with this status and `Retry-After`, or with no
+    /// answer at all.
+    pub fn fail_always(
+        &self,
+        matches: impl Fn(&Request) -> bool + Send + 'static,
+        after: Duration,
+        answer: Option<(u16, Option<u64>)>,
+    ) {
+        self.state().trouble.push(Trouble {
+            matches: Box::new(matches),
+            after,
+            answer,
+        });
+    }
+
+    /// Ends what `fail_always` began.
+    pub fn recover(&self) {
+        self.state().trouble.clear();
     }
 
     /// Every upload is refused with this status, from now on, or none is.
@@ -606,18 +650,32 @@ impl FakeServer {
         state.note_past();
     }
 
-    /// The server is restored from a backup in which the Mailbox was as `held` says.
-    pub fn restore_to(&self, mailbox: Uuid, held: FakeMailbox) {
-        self.state().restore_to(mailbox, held);
+    /// The server is restored from this backup. What that brings back is neither gone nor in Trash,
+    /// unless it was then.
+    pub fn restore_to(&self, backup: Backup) {
+        self.state().restore_to(backup);
     }
 
     /// The same, once `requests` more have come.
-    pub fn restore_after(&self, requests: usize, mailbox: Uuid, held: FakeMailbox) {
-        self.state().restoring = Some((requests, mailbox, held));
+    pub fn restore_after(&self, requests: usize, backup: Backup) {
+        self.state().restoring = Some((requests, backup));
     }
 
     pub fn is_restoring(&self) -> bool {
         self.state().restoring.is_some()
+    }
+
+    /// Nothing goes wrong from now on, whatever a test asked for.
+    pub fn calm(&self) {
+        let mut state = self.state();
+        state.offline = false;
+        state.answers_left = None;
+        state.lose_results = false;
+        state.reject = None;
+        state.restoring = None;
+        state.trouble.clear();
+        state.refuse_uploads = None;
+        state.upload_time = Duration::ZERO;
     }
 
     pub fn past(&self) -> Past {
@@ -711,6 +769,18 @@ impl FakeServer {
             matches: Box::new(matches),
             answer,
         });
+    }
+
+    /// As `gate`, but holds the answer, once the server has done what was asked.
+    pub fn gate_answer(
+        &self,
+        matches: impl Fn(&Request) -> bool + Send + 'static,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (answered, release) = self.gate(matches);
+        let mut state = self.state();
+        let gate = state.gates.pop().unwrap();
+        state.late.push(gate);
+        (answered, release)
     }
 
     /// Holds the next `n` signed-in requests until all `n` have arrived.
@@ -873,6 +943,12 @@ pub fn nth_to(n: usize, suffix: &'static str) -> impl Fn(&Request) -> bool + Sen
     }
 }
 
+/// Whether the request has the server save a draft.
+pub fn saves(request: &Request) -> bool {
+    let body = request.body.as_deref().unwrap_or_default();
+    to("/actions")(request) && String::from_utf8_lossy(body).contains("save_draft")
+}
+
 /// An answer with a problem document.
 pub fn problem(status: u16, name: &str, retry_after: Option<u64>) -> Response {
     let body = Problem {
@@ -1001,37 +1077,57 @@ impl Transport for FakeServer {
                 let _ = gate.arrived.take().unwrap().send(());
                 let _ = gate.release.take().unwrap().await;
             }
+            let trouble = {
+                let state = server.state();
+                let mut trouble = state.trouble.iter();
+                let trouble = trouble.find(|trouble| (trouble.matches)(&request));
+                trouble.map(|trouble| (trouble.after, trouble.answer))
+            };
+            if let Some((after, answer)) = trouble {
+                tokio::time::sleep(after).await;
+                let silence = || TransportError("no answer".into());
+                let (status, retry_after) = answer.ok_or_else(silence)?;
+                return Ok(problem(status, "unavailable", retry_after));
+            }
             if request.method == Method::Put {
                 let long = server.state().upload_time;
                 tokio::time::sleep(long).await;
             }
             // Let other requests in before answering, as a network would.
             tokio::task::yield_now().await;
-            let mut state = server.state();
-            match &mut state.answers_left {
-                Some(0) => state.offline = true,
-                Some(left) => *left -= 1,
-                None => {}
+            let (answer, late) = {
+                let mut state = server.state();
+                match &mut state.answers_left {
+                    Some(0) => state.offline = true,
+                    Some(left) => *left -= 1,
+                    None => {}
+                }
+                if state.offline {
+                    return Err(TransportError("offline".into()));
+                }
+                if let Some(i) = state.scripted.iter().position(|s| (s.matches)(&request)) {
+                    return state.scripted.remove(i).answer;
+                }
+                match state.restoring.take() {
+                    Some((0, backup)) => state.restore_to(backup),
+                    Some((left, backup)) => state.restoring = Some((left - 1, backup)),
+                    None => {}
+                }
+                let answer = answer(&mut state, &request, bearer.as_deref());
+                if to("/actions")(&request) {
+                    state.note_past();
+                }
+                if to("/actions")(&request) && std::mem::take(&mut state.lose_results) {
+                    return Err(TransportError("the answer was lost".into()));
+                }
+                let late = state.late.iter().position(|g| (g.matches)(&request));
+                let late = late.map(|i| state.late.remove(i));
+                (answer, late)
+            };
+            if let Some(mut late) = late {
+                let _ = late.arrived.take().unwrap().send(());
+                let _ = late.release.take().unwrap().await;
             }
-            if state.offline {
-                return Err(TransportError("offline".into()));
-            }
-            if let Some(i) = state.scripted.iter().position(|s| (s.matches)(&request)) {
-                return state.scripted.remove(i).answer;
-            }
-            match state.restoring.take() {
-                Some((0, mailbox, held)) => state.restore_to(mailbox, held),
-                Some((left, mailbox, held)) => state.restoring = Some((left - 1, mailbox, held)),
-                None => {}
-            }
-            let answer = answer(&mut state, &request, bearer.as_deref());
-            if to("/actions")(&request) {
-                state.note_past();
-            }
-            if to("/actions")(&request) && std::mem::take(&mut state.lose_results) {
-                return Err(TransportError("the answer was lost".into()));
-            }
-            drop(state);
             if request.path == "/v1/auth/refresh" && answer.status == 200 {
                 let pair: TokenPair = serde_json::from_slice(&answer.body).unwrap();
                 server.event(format!("refreshed {}", pair.access_token));
@@ -1314,7 +1410,9 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
             if sha256(&raw) != **hash {
                 return problem(422, "hash-mismatch", None);
             }
-            let mailbox = state.mailboxes.get_mut(&id.parse().unwrap()).unwrap();
+            let Some(mailbox) = state.mailboxes.get_mut(&id.parse().unwrap()) else {
+                return problem(404, "not-found", None);
+            };
             mailbox.uploads.insert((*hash).to_owned());
             state.raws.insert((*hash).to_owned(), raw);
             Response {

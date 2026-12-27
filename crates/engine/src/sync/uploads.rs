@@ -1,5 +1,5 @@
-//! Uploading the raw messages of saves, beside the passes that send Actions and fetch mail, so
-//! neither waits for the other.
+//! Saving drafts on the server: uploading each one's raw message, then sending its Action. This goes
+//! on beside the passes that send every other Action and fetch mail, so neither waits for the other.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
@@ -7,32 +7,39 @@ use std::time::SystemTime;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use posthouse_protocol::{Action, ActionOutcome};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::client::Failure;
-use super::mailbox::Context;
-use crate::engine::{Jitter, LONGEST_RETRY, sleep_until, time_after};
+use super::mailbox::{self, Context};
+use crate::engine::{LONGEST_RETRY, sleep_until, time_after};
+use crate::store::NextSave;
 use crate::sync::backoff;
 
-/// What every Mailbox's uploads have come to.
+/// How every Mailbox's saves are getting on.
 #[derive(Default)]
 pub(crate) struct Uploads {
-    mailboxes: Mutex<HashMap<Uuid, Uploading>>,
-    /// A pass found something to upload, or a wait is over.
+    state: Mutex<State>,
+    /// There is something to save, or a wait is over.
     wanted: Notify,
 }
 
 #[derive(Default)]
-struct Uploading {
+struct State {
+    mailboxes: HashMap<Uuid, Saving>,
+    /// Everything waits: the server has said when to come back, or the store takes no writes.
+    hold: Option<Failed>,
+}
+
+#[derive(Default)]
+struct Saving {
     is_wanted: bool,
     is_running: bool,
-    /// The hashes of what the server has said it has, until their saves are answered.
-    ready: HashSet<String>,
-    /// Those it then said it hadn't.
+    /// The hashes the server has said it hasn't, just after it had taken them.
     refused: HashSet<String>,
-    /// The drafts whose upload failed. Each waits by itself.
+    /// The drafts whose save failed. Each waits by itself.
     failed: HashMap<Uuid, Failed>,
 }
 
@@ -43,124 +50,148 @@ struct Failed {
     retry_at: SystemTime,
 }
 
-/// How the uploads are getting on, taken together.
+/// How the saves are getting on, taken together.
 pub(crate) enum Progress {
-    /// Nothing is left to upload.
+    /// None is under way.
     Done,
-    Uploading,
-    /// Some draft's upload has failed, and is tried again then.
+    Saving,
+    /// Some draft's save has failed, and is tried again then.
     Failed(Failure, SystemTime),
 }
 
-impl Uploading {
-    fn held(&self) -> HashSet<Uuid> {
-        let now = Instant::now();
-        let held = self.failed.iter().filter(|(_, failed)| failed.retry > now);
-        held.map(|(id, _)| *id).collect()
-    }
+/// What the loop is to do once a save has ended.
+#[derive(Clone, Copy)]
+pub(crate) enum Ended {
+    /// Fetch what it did.
+    Saved(Uuid),
+    /// Fetch `/v1/me`, since the server says that the Mailbox or the sign-in has gone.
+    Gone(Uuid),
+    /// Only say how things are.
+    Failed,
+}
 
-    fn fail(&mut self, draft: Uuid, failure: Failure, jitter: &Jitter, now: SystemTime) {
-        let attempts = self.failed.get(&draft).map_or(0, |failed| failed.attempts);
+impl Failed {
+    fn new(cx: &Context, failure: Failure, before: Option<&Failed>) -> Failed {
+        let attempts = before.map_or(0, |failed| failed.attempts);
         let wait = match failure {
             Failure::Busy {
                 retry_after: Some(wait),
                 ..
             } => wait.min(LONGEST_RETRY),
-            _ => backoff(attempts, jitter()),
+            _ => backoff(attempts, (cx.jitter)()),
         };
-        let failed = Failed {
+        Failed {
             failure,
             attempts: attempts.saturating_add(1),
             retry: Instant::now() + wait,
-            retry_at: time_after(now, wait),
-        };
-        self.failed.insert(draft, failed);
+            retry_at: time_after((cx.clock)(), wait),
+        }
+    }
+
+    fn waits(&self) -> bool {
+        self.retry > Instant::now()
+    }
+}
+
+impl State {
+    fn is_held(&self) -> bool {
+        self.hold.as_ref().is_some_and(Failed::waits)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.mailboxes
+            .values()
+            .any(|saving| saving.is_wanted || saving.is_running)
     }
 }
 
 impl Uploads {
-    fn mailboxes(&self) -> MutexGuard<'_, HashMap<Uuid, Uploading>> {
-        self.mailboxes.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The hashes the server has, and the drafts whose upload waits after a failure.
-    pub(crate) fn state(&self, mailbox_id: Uuid) -> (HashSet<String>, HashSet<Uuid>) {
-        let mailboxes = self.mailboxes();
-        let uploading = mailboxes.get(&mailbox_id);
-        uploading.map_or_else(Default::default, |u| (u.ready.clone(), u.held()))
+    /// The drafts whose save waits after a failure.
+    pub(crate) fn waiting(&self, mailbox_id: Uuid) -> HashSet<Uuid> {
+        let state = self.state();
+        let failed = state
+            .mailboxes
+            .get(&mailbox_id)
+            .map(|saving| &saving.failed);
+        let failed = failed.into_iter().flatten();
+        let waiting = failed.filter(|(_, failed)| failed.waits());
+        waiting.map(|(draft, _)| *draft).collect()
     }
 
-    /// Uploads what the Mailbox's saves wait for, if that isn't under way.
+    /// Whether every one of these saves waits after a failure.
+    pub(crate) fn all_wait(&self, saves: &[(Uuid, Uuid)]) -> bool {
+        let state = self.state();
+        state.is_held()
+            || saves.iter().all(|(mailbox_id, draft)| {
+                let saving = state.mailboxes.get(mailbox_id);
+                let failed = saving.and_then(|saving| saving.failed.get(draft));
+                failed.is_some_and(Failed::waits)
+            })
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        let state = self.state();
+        state.is_busy() && !state.is_held()
+    }
+
+    /// Saves what waits in the Mailbox, if that isn't under way.
     pub(crate) fn start(&self, mailbox_id: Uuid) {
-        self.mailboxes().entry(mailbox_id).or_default().is_wanted = true;
+        self.state()
+            .mailboxes
+            .entry(mailbox_id)
+            .or_default()
+            .is_wanted = true;
         self.wanted.notify_one();
     }
 
     /// Ends the waits after failures.
     pub(crate) fn retry_now(&self) {
         let now = Instant::now();
-        for uploading in self.mailboxes().values_mut() {
-            for failed in uploading.failed.values_mut() {
-                failed.retry = now;
-            }
+        let mut state = self.state();
+        let State { mailboxes, hold } = &mut *state;
+        let failed = mailboxes
+            .values_mut()
+            .flat_map(|saving| saving.failed.values_mut());
+        for failed in failed.chain(hold) {
+            failed.retry = now;
         }
         self.wanted.notify_one();
     }
 
     /// The Mailbox has gone, and its saves with it.
     pub(crate) fn forget(&self, mailbox_id: Uuid) {
-        self.mailboxes().remove(&mailbox_id);
-    }
-
-    /// The server has answered the save of `raw`, so it matters no more.
-    pub(crate) fn answered(&self, mailbox_id: Uuid, raw: &str) {
-        if let Some(uploading) = self.mailboxes().get_mut(&mailbox_id) {
-            uploading.ready.remove(raw);
-            uploading.refused.remove(raw);
-        }
-    }
-
-    /// The server says it hasn't got `raw`, though it said it had. It is uploaded again: at once the
-    /// first time, and after a wait from then on.
-    pub(crate) fn refused(&self, cx: &Context, mailbox_id: Uuid, draft: Uuid, raw: String) {
-        let mut mailboxes = self.mailboxes();
-        let uploading = mailboxes.entry(mailbox_id).or_default();
-        uploading.ready.remove(&raw);
-        if !uploading.refused.insert(raw) {
-            let failure = Failure::Bug("an upload is refused though it was taken".into());
-            uploading.fail(draft, failure, &cx.jitter, (cx.clock)());
-        }
+        self.state().mailboxes.remove(&mailbox_id);
     }
 
     pub(crate) fn progress(&self) -> Progress {
-        let mailboxes = self.mailboxes();
-        let failed = mailboxes.values().flat_map(|u| u.failed.values());
-        if let Some(failed) = failed.min_by_key(|failed| failed.retry) {
-            return Progress::Failed(failed.failure.clone(), failed.retry_at);
-        }
-        if mailboxes.values().any(|u| u.is_wanted || u.is_running) {
-            Progress::Uploading
+        let state = self.state();
+        let hold = state.hold.as_ref().filter(|_| state.is_busy());
+        let failed = state.mailboxes.values().flat_map(|s| s.failed.values());
+        if let Some(failed) = hold.or(failed.min_by_key(|failed| failed.retry)) {
+            Progress::Failed(failed.failure.clone(), failed.retry_at)
+        } else if state.is_busy() {
+            Progress::Saving
         } else {
             Progress::Done
         }
     }
 
-    /// Whether nothing is uploading, and something waits after a failure.
-    pub(crate) fn is_waiting(&self) -> bool {
-        let mailboxes = self.mailboxes();
-        !mailboxes.values().any(|u| u.is_wanted || u.is_running)
-            && mailboxes.values().any(|u| !u.failed.is_empty())
-    }
-
     /// The Mailboxes to begin on now, each with one task at a time.
     fn take_due(&self) -> Vec<Uuid> {
-        let now = Instant::now();
         let mut due = Vec::new();
-        for (&mailbox_id, uploading) in self.mailboxes().iter_mut() {
-            let is_due = uploading.is_wanted || uploading.failed.values().any(|f| f.retry <= now);
-            if is_due && !uploading.is_running {
-                uploading.is_wanted = false;
-                uploading.is_running = true;
+        let mut state = self.state();
+        if state.is_held() {
+            return due;
+        }
+        for (&mailbox_id, saving) in &mut state.mailboxes {
+            let is_due = saving.is_wanted || saving.failed.values().any(|f| !f.waits());
+            if is_due && !saving.is_running {
+                saving.is_wanted = false;
+                saving.is_running = true;
                 due.push(mailbox_id);
             }
         }
@@ -168,18 +199,46 @@ impl Uploads {
     }
 
     fn next_retry(&self) -> Option<Instant> {
-        let mailboxes = self.mailboxes();
-        let idle = mailboxes.values().filter(|u| !u.is_running);
-        idle.flat_map(|u| u.failed.values().map(|f| f.retry)).min()
+        let state = self.state();
+        if let Some(hold) = state.hold.as_ref().filter(|hold| hold.waits()) {
+            return Some(hold.retry);
+        }
+        let idle = state.mailboxes.values().filter(|saving| !saving.is_running);
+        idle.flat_map(|saving| saving.failed.values().map(|failed| failed.retry))
+            .min()
     }
 
-    /// Uploads until the run stops. `wake` has a pass sync the Mailbox, and fetch `/v1/me` first if
-    /// it is told to.
-    pub(crate) async fn run(&self, cx: &Context, wake: impl Fn(Uuid, bool)) {
+    /// Everything waits after this failure, and the Mailbox goes on from here then.
+    fn hold(&self, cx: &Context, mailbox_id: Uuid, failure: Failure) {
+        tracing::warn!(%mailbox_id, ?failure, "couldn't save a draft; all of them wait");
+        let mut state = self.state();
+        state.hold = Some(Failed::new(cx, failure, state.hold.as_ref()));
+        if let Some(saving) = state.mailboxes.get_mut(&mailbox_id) {
+            saving.is_wanted = true;
+        }
+    }
+
+    fn fail(&self, cx: &Context, mailbox_id: Uuid, draft: Uuid, failure: Failure) {
+        tracing::warn!(%mailbox_id, ?failure, "couldn't save a draft; it waits");
+        if let Some(saving) = self.state().mailboxes.get_mut(&mailbox_id) {
+            let failed = Failed::new(cx, failure, saving.failed.get(&draft));
+            saving.failed.insert(draft, failed);
+        }
+    }
+
+    /// Nothing can be done now for the drafts whose wait is over, or they would be due for ever.
+    fn forget_ended_waits(&self, mailbox_id: Uuid) {
+        if let Some(saving) = self.state().mailboxes.get_mut(&mailbox_id) {
+            saving.failed.retain(|_, failed| failed.waits());
+        }
+    }
+
+    /// Saves drafts until the run stops, and tells the loop as each has ended.
+    pub(crate) async fn run(&self, cx: &Context, tell: impl Fn(Ended)) {
         let mut going = FuturesUnordered::new();
         while !cx.stop.is_set() {
             for mailbox_id in self.take_due() {
-                going.push(self.upload_all(cx, mailbox_id, &wake));
+                going.push(self.save_all(cx, mailbox_id, &tell));
             }
             tokio::select! {
                 Some(()) = going.next(), if !going.is_empty() => {}
@@ -192,56 +251,123 @@ impl Uploads {
         while going.next().await.is_some() {}
     }
 
-    /// Uploads what waits in the Mailbox, one after another.
-    async fn upload_all(&self, cx: &Context, mailbox_id: Uuid, wake: &impl Fn(Uuid, bool)) {
-        loop {
-            let (ready, held) = self.state(mailbox_id);
-            let next = cx
-                .write(move |w| w.begin_upload(mailbox_id, &ready, &held))
-                .await;
-            let (draft, hash, raw) = match next {
-                Ok(Some(next)) => next,
-                Ok(None) => break,
+    /// Saves what waits in the Mailbox, one after another.
+    async fn save_all(&self, cx: &Context, mailbox_id: Uuid, tell: &impl Fn(Ended)) {
+        while !cx.stop.is_set() {
+            if self.state().is_held() {
+                if let Some(saving) = self.state().mailboxes.get_mut(&mailbox_id) {
+                    saving.is_wanted = true;
+                }
+                break;
+            }
+            let history = match mailbox::sendable_in(cx, mailbox_id).await {
+                Ok(Some(history)) => history,
+                // The store's copy isn't of the server's History yet. The pass that brings it starts
+                // this again.
+                Ok(None) => {
+                    self.forget_ended_waits(mailbox_id);
+                    break;
+                }
                 Err(failure) => {
-                    // The next pass to come tries again. Waking one now would go round for ever.
-                    tracing::error!(%mailbox_id, ?failure, "couldn't read what to upload");
-                    if let Some(uploading) = self.mailboxes().get_mut(&mailbox_id) {
-                        uploading.is_running = false;
-                    }
-                    return;
+                    self.hold(cx, mailbox_id, failure);
+                    break;
                 }
             };
-            let outcome = cx.session.upload(mailbox_id, &hash, raw, &cx.stop).await;
-            let is_gone = outcome == Err(Failure::NotFound);
-            {
-                let mut mailboxes = self.mailboxes();
-                let Some(uploading) = mailboxes.get_mut(&mailbox_id) else {
-                    return;
-                };
-                match outcome {
-                    Ok(()) => {
-                        uploading.failed.remove(&draft);
-                        uploading.ready.insert(hash);
+            let waiting = self.waiting(mailbox_id);
+            let next = cx.write(move |w| w.begin_save(mailbox_id, &waiting)).await;
+            let next = match next {
+                Ok(Some(next)) => next,
+                Ok(None) => {
+                    self.forget_ended_waits(mailbox_id);
+                    break;
+                }
+                Err(failure) => {
+                    self.hold(cx, mailbox_id, failure);
+                    break;
+                }
+            };
+            let (draft, hash) = (next.draft, next.hash.clone());
+            match self.save(cx, mailbox_id, history, next).await {
+                Ok(true) => {
+                    let mut state = self.state();
+                    state.hold = None;
+                    if let Some(saving) = state.mailboxes.get_mut(&mailbox_id) {
+                        saving.failed.remove(&draft);
                     }
-                    Err(Failure::Stopped) => {
-                        uploading.is_running = false;
-                        return;
+                    drop(state);
+                    tell(Ended::Saved(mailbox_id));
+                }
+                Err(Failure::Stopped) => break,
+                Ok(false) => {
+                    let mut state = self.state();
+                    let Some(saving) = state.mailboxes.get_mut(&mailbox_id) else {
+                        break;
+                    };
+                    // Uploaded again at once the first time, and after a wait from then on.
+                    let is_new = saving.refused.insert(hash);
+                    drop(state);
+                    if !is_new {
+                        let refused = "an upload is refused though it was taken";
+                        self.fail(cx, mailbox_id, draft, Failure::Bug(refused.into()));
                     }
-                    Err(failure) => {
-                        tracing::warn!(%mailbox_id, ?failure, "upload failed; waiting");
-                        uploading.fail(draft, failure, &cx.jitter, (cx.clock)());
+                }
+                Err(failure) => {
+                    let is_over = failure.signs_out().is_some()
+                        || matches!(
+                            failure,
+                            Failure::NotFound | Failure::UpgradeRequired | Failure::ChangesExpired
+                        );
+                    let is_told_when = matches!(
+                        failure,
+                        Failure::Busy {
+                            retry_after: Some(_),
+                            ..
+                        }
+                    );
+                    if is_told_when {
+                        self.hold(cx, mailbox_id, failure);
+                    } else {
+                        self.fail(cx, mailbox_id, draft, failure);
+                    }
+                    cx.answered.notify_waiters();
+                    if is_over {
+                        tell(Ended::Gone(mailbox_id));
                     }
                 }
             }
-            wake(mailbox_id, is_gone);
         }
-        if let Some(uploading) = self.mailboxes().get_mut(&mailbox_id) {
-            uploading.is_running = false;
-            // Nothing was left of those whose wait was over.
-            let now = Instant::now();
-            uploading.failed.retain(|_, failed| failed.retry > now);
+        if let Some(saving) = self.state().mailboxes.get_mut(&mailbox_id) {
+            saving.is_running = false;
         }
         cx.answered.notify_waiters();
-        wake(mailbox_id, false);
+        tell(Ended::Failed);
+    }
+
+    /// Uploads the draft's raw message, and has the server save it. Returns whether it answered that:
+    /// it may say that it hasn't got the raw message after all.
+    async fn save(
+        &self,
+        cx: &Context,
+        mailbox_id: Uuid,
+        history: Uuid,
+        next: NextSave,
+    ) -> Result<bool, Failure> {
+        let session = &cx.session;
+        session
+            .upload(mailbox_id, &next.hash, next.raw, &cx.stop)
+            .await?;
+        let action: Action = next.action;
+        let results = mailbox::act(cx, mailbox_id, history, vec![action]).await?;
+        let is_missing = results.iter().any(|result| {
+            matches!(&result.outcome, ActionOutcome::Rejected { problem }
+                if problem.name() == Some("raw-not-uploaded"))
+        });
+        if is_missing {
+            return Ok(false);
+        }
+        if let Some(saving) = self.state().mailboxes.get_mut(&mailbox_id) {
+            saving.refused.remove(&next.hash);
+        }
+        Ok(true)
     }
 }
