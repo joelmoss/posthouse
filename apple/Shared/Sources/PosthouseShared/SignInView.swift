@@ -286,15 +286,17 @@ extension KeptMail {
             "Changes and drafts that haven’t reached the server yet are lost for good."
         switch self {
         case .someoneElses(let addresses):
-            let whose: String
+            let kept: String
             if addresses.isEmpty {
-                whose = "Someone else’s mail"
+                // Its Mailboxes may have gone, with only drafts left.
+                kept = "Mail or drafts from someone else’s sign-in are kept on this "
+                    + "\(Posthouse.device). To sign in, Posthouse has to delete them."
             } else {
-                whose = "Mail for \(addresses.formatted(.list(type: .and)))"
+                kept = "Mail for \(addresses.formatted(.list(type: .and))) is kept on this "
+                    + "\(Posthouse.device), from another person’s sign-in. To sign in, Posthouse "
+                    + "has to delete it."
             }
-            return "\(whose) is kept on this \(Posthouse.device), from another person’s "
-                + "sign-in. To sign in, Posthouse has to delete it. \(lost)\n\n"
-                + "To keep them, cancel, and have that person sign in."
+            return "\(kept) \(lost)\n\nTo keep them, cancel, and have that person sign in."
         case .unreadable:
             return "Posthouse can’t read the mail kept on this \(Posthouse.device), or can’t tell "
                 + "whose it is. This may pass: cancel to keep the mail, then sign in again.\n\n"

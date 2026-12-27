@@ -740,6 +740,18 @@ private func aSessionWhoseMailWontOpen(
     #expect(FileManager.default.fileExists(atPath: store.path))
 }
 
+/// The other User's Mailboxes can have gone while a draft of theirs is still here.
+@MainActor
+@Test func theQuestionAboutKeptMailReadsWithNoAddressToName() {
+    let text = KeptMail.someoneElses(addresses: []).text
+    #expect(
+        text.hasPrefix(
+            "Mail or drafts from someone else’s sign-in are kept on this Mac. To sign in, "
+                + "Posthouse has to delete them. Changes and drafts that haven’t reached the "
+                + "server yet are lost for good."))
+    #expect(!text.contains("  ") && !text.contains("for  "))
+}
+
 /// First it won't read, then it does: signing in again after Cancel is the
 /// retry. Until the store is known to be theirs, the person sees none of it
 /// and the pair isn't kept.
