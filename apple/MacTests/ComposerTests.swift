@@ -519,9 +519,8 @@ private func type(_ text: String, into view: NSTextView) {
     for _ in 0..<50 { await Task.yield() }
     #expect(desk.shown.isEmpty)
 
+    // It is here now, so it opens at once.
     desk.composers.open(draft: message, in: mailbox)
-    try await until { download.count == 1 }
-    download.end()
     try await until { desk.shown.count == 1 }
     #expect(desk.composers.windows.count == 1)
 }

@@ -127,6 +127,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         signOutCalls += 1
         await onSignOut()
         if let signOutError { throw signOutError }
+        if isStoreClosed { throw EngineError.SignedOut }
     }
 
     // MARK: Mail
@@ -232,16 +233,16 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public func keepAsAnother(_ old: Uuid, theirs: [Uuid]) -> Uuid {
         lock.withLock {
             let new = UUID()
-            for (thread, var messages) in _threadMessages {
+            for (key, var messages) in _threads where key[0] == mailbox.id {
                 guard let index = messages.firstIndex(where: { $0.id == old }) else { continue }
                 var ours = messages[index]
                 (ours.id, ours.threadId) = (new, new)
                 (messages[index].labels, messages[index].flags) = (theirs, [.read])
-                _threadMessages[thread] = messages
-                _threadMessages[new] = [ours]
+                _threads[key] = messages
+                _threads[[mailbox.id, new]] = [ours]
             }
-            for (id, state) in _draftStates where state.messageId == old {
-                _draftStates[id]?.messageId = new
+            for (key, state) in _draftStates where key[0] == mailbox.id && state.messageId == old {
+                _draftStates[key]?.messageId = new
             }
             keptAs.append((old, new, changesMade))
             // The answer counts too, so what is chosen next is after it.
@@ -283,7 +284,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                 throw EngineError.Bug(reason: "the disk is full")
             }
             var changed: [Uuid] = []
-            for (thread, var messages) in _threadMessages {
+            for (key, var messages) in _threads where key[0] == mailboxId {
                 for index in messages.indices
                 where messageIds.contains(messages[index].id)
                     && messages[index].flags.contains(flag) != set
@@ -295,7 +296,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                     }
                     changed.append(messages[index].id)
                 }
-                _threadMessages[thread] = messages
+                _threads[key] = messages
             }
             _flagChanges.append(FlagChange(changed, flag, set))
             changesMade += 1
@@ -323,7 +324,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             var done: [LabelChange] = []
             for change in changes {
                 let messageIDs = now(change.messageIds, at: asOf)
-                for (thread, var messages) in _threadMessages {
+                for (key, var messages) in _threads where key[0] == mailboxId {
                     for index in messages.indices
                     where messageIDs.contains(messages[index].id) {
                         let before = messages[index].labels
@@ -337,7 +338,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                         done.append(
                             LabelChange(messageIds: [messages[index].id], add: add, remove: remove))
                     }
-                    _threadMessages[thread] = messages
+                    _threads[key] = messages
                 }
             }
             _labelChanges.append(done)
@@ -424,7 +425,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     public override func unsentActions() throws -> UInt32 {
         if isStoreClosed { throw EngineError.SignedOut }
-        let drafts = draftStates.values.filter { $0.place == .here || $0.place == .waiting }.count
+        let states = lock.withLock { _draftStates.values }
+        let drafts = states.filter { $0.place == .here || $0.place == .waiting }.count
         return try unsent.get() + (countsDrafts ? UInt32(drafts) : 0)
     }
 
@@ -432,9 +434,12 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         lock.withLock { dropped }
     }
 
-    /// The Thread that `threadMessages` holds the Message in.
     public override func threadOf(mailboxId: Uuid, messageId: Uuid) throws -> Uuid? {
-        threadMessages.first { $0.value.contains { $0.id == messageId } }?.key
+        lock.withLock {
+            _threads.first { key, messages in
+                key[0] == mailboxId && messages.contains { $0.id == messageId }
+            }?.key[1]
+        }
     }
 
     public override func listedMessage(view: MailView, threadId: Uuid) throws -> Uuid? {
@@ -455,7 +460,15 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     /// The Threads and bodies of `moreMailboxes`, by Mailbox and Thread or Message.
-    public var moreThreads: [[Uuid]: [Message]] = [:]
+    public var moreThreads: [[Uuid]: [Message]] {
+        get { lock.withLock { _threads.filter { $0.key[0] != mailbox.id } } }
+        set {
+            lock.withLock {
+                _threads = _threads.filter { $0.key[0] == mailbox.id }
+                    .merging(newValue) { _, new in new }
+            }
+        }
+    }
     public var moreBodies: [[Uuid]: Body] = [:]
 
     // MARK: Drafts
@@ -463,24 +476,27 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     /// What was done to drafts, in order, such as `write Hello` and `save`.
     public var draftCalls: [String] { lock.withLock { _draftCalls } }
     private var _draftCalls: [String] = []
-    /// What each draft was last written as, by what the app calls it.
-    public var drafts: [Uuid: DraftContent] { lock.withLock { _drafts } }
-    private var _drafts: [Uuid: DraftContent] = [:]
-    /// How far each has got. One written gets a Message of its own.
+    /// What each draft of the first Mailbox was last written as, by what the app calls it.
+    public var drafts: [Uuid: DraftContent] { lock.withLock { ofFirst(_drafts) } }
+    /// Every Mailbox's, by Mailbox and ID.
+    private var _drafts: [[Uuid]: DraftContent] = [:]
+    /// How far each of those has got. One written gets a Message of its own.
     public var draftStates: [Uuid: DraftState] {
-        get { lock.withLock { _draftStates } }
-        set { lock.withLock { _draftStates = newValue } }
+        get { lock.withLock { ofFirst(_draftStates) } }
+        set { lock.withLock { setFirst(&_draftStates, to: newValue) } }
     }
-    private var _draftStates: [Uuid: DraftState] = [:]
-    /// What `openDraft` gives, by Mailbox and Message ID.
+    private var _draftStates: [[Uuid]: DraftState] = [:]
+    /// What the server's copy of a draft opens as, by Mailbox and Message ID.
     public var openable: [[Uuid]: Result<OpenDraft, EngineError>] = [:]
     /// Whether nobody can say how far a draft has got.
     public var failDraftStates = false
-    /// Runs before a draft opens, as its download does.
+    /// Runs before a draft that isn't kept here opens, as its download does.
     public var onOpenDraft: @Sendable () async -> Void = {}
     /// What each write, and each save, fails with.
     public var writeError: EngineError?
     public var saveError: EngineError?
+    /// What a save of one draft alone fails with, by what the app calls it.
+    public var saveErrors: [Uuid: EngineError] = [:]
     /// Whether a save gets to the server, or waits here.
     public var savesReachServer = true
     /// Runs before each save.
@@ -496,9 +512,12 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             if _isStoreClosed { throw EngineError.SignedOut }
             if let writeError { throw writeError }
             _draftCalls.append("write \(content.text)")
-            _drafts[id] = content
-            let before = _draftStates[id]
-            _draftStates[id] = DraftState(
+            let key = [mailboxId, id]
+            let before = _draftStates[key]
+            // Nothing in it, or nothing new.
+            if (before == nil ? DraftKeeper.nothing : _drafts[key]) == content { return }
+            _drafts[key] = content
+            _draftStates[key] = DraftState(
                 messageId: before?.messageId ?? UUID(), place: .here,
                 isListed: before?.isListed ?? false, inTrash: before?.inTrash ?? false,
                 isReplaced: before.map(isReplaced) ?? false)
@@ -510,40 +529,77 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }
             _draftCalls.append("save")
-            if let saveError { throw saveError }
-            _draftStates[id]?.place = savesReachServer ? .server : .waiting
-            _draftStates[id]?.isListed = true
-            _draftStates[id]?.isReplaced = false
+            try save([mailboxId, id])
         }
     }
 
+    /// Saves what has yet to be, if anything has. With the lock held.
+    private func save(_ key: [Uuid]) throws {
+        guard _draftStates[key]?.place == .here else { return }
+        if let error = saveErrors[key[1]] ?? saveError { throw error }
+        _draftStates[key]?.place = savesReachServer ? .server : .waiting
+        _draftStates[key]?.isListed = true
+        _draftStates[key]?.isReplaced = false
+    }
+
+    /// What was last written here is what opens, unless another Device has replaced it.
     public override func openDraft(mailboxId: Uuid, messageId: Uuid) async throws -> OpenDraft {
-        await onOpenDraft()
-        guard let draft = openable[[mailboxId, messageId]] else { throw EngineError.NotFound }
-        let opened = try draft.get()
-        lock.withLock {
-            _draftStates[opened.id] = DraftState(
-                messageId: messageId, place: .server, isListed: true, inTrash: false)
+        let kept = try lock.withLock { () -> OpenDraft? in
+            if _isStoreClosed { throw EngineError.SignedOut }
+            guard let id = written(as: messageId, in: mailboxId),
+                _draftStates[[mailboxId, id]]?.place != .replaced
+            else { return nil }
+            return _drafts[[mailboxId, id]].map { OpenDraft(id: id, content: $0) }
         }
-        return opened
+        if let kept { return kept }
+        await onOpenDraft()
+        return try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
+            guard let draft = openable[[mailboxId, messageId]] else { throw EngineError.NotFound }
+            var opened = try draft.get()
+            if let old = written(as: messageId, in: mailboxId) {
+                _draftStates[[mailboxId, old]] = nil
+                // What another Device made of it is called something else.
+                if opened.id == old { opened.id = UUID() }
+            }
+            _drafts[[mailboxId, opened.id]] = opened.content
+            _draftStates[[mailboxId, opened.id]] = DraftState(
+                messageId: messageId, place: .server, isListed: true, inTrash: false)
+            return opened
+        }
     }
 
     public override func draftOf(mailboxId: Uuid, messageId: Uuid) throws -> Uuid? {
-        let opened = try? openable[[mailboxId, messageId]]?.get().id
-        return lock.withLock {
-            opened.flatMap { _draftStates[$0] == nil ? nil : $0 }
-                ?? _draftStates.first { $0.value.messageId == messageId && opened == nil }?.key
+        try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
+            return written(as: messageId, in: mailboxId)
         }
     }
 
+    /// What the draft that is this Message now is called. With the lock held.
+    private func written(as messageID: Uuid, in mailboxID: Uuid) -> Uuid? {
+        _draftStates.first { $0.key[0] == mailboxID && $0.value.messageId == messageID }?.key[1]
+    }
+
+    /// One whose Message `threadMessages` holds is in Trash if that is.
     public override func draftState(mailboxId: Uuid, id: Uuid) throws -> DraftState? {
         try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }
             if failDraftStates { throw EngineError.Bug(reason: "the store is busy") }
-            guard var state = _draftStates[id] else { return nil }
+            guard var state = _draftStates[[mailboxId, id]] else { return nil }
+            let message = _threads.lazy.filter { $0.key[0] == mailboxId }.flatMap(\.value)
+                .first { $0.id == state.messageId }
+            if let message { state.inTrash = trash(in: mailboxId).map(message.isIn) ?? false }
             state.isReplaced = isReplaced(state)
             return state
         }
+    }
+
+    private func trash(in mailboxID: Uuid) -> Uuid? {
+        let labels =
+            mailboxID == mailbox.id
+            ? moreLabels : moreMailboxes.first { $0.0.id == mailboxID }?.1 ?? []
+        return labels.first { $0.role == .trash }?.id
     }
 
     /// The drafts that show nowhere.
@@ -556,35 +612,55 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         state.isReplaced || state.place == .replaced
     }
 
-    /// What was typed is in `drafts`, saved or not. One that is replaced stays, as in the store.
+    /// It saves what was typed first, unless that is too large. Then one that is replaced stays.
     public override func trashDraft(mailboxId: Uuid, id: Uuid) async throws -> LabelsDone {
-        let message = try lock.withLock {
+        let key = [mailboxId, id]
+        let message = try lock.withLock { () -> Uuid? in
             if _isStoreClosed { throw EngineError.SignedOut }
             _draftCalls.append("trash")
-            return _draftStates[id].flatMap { isReplaced($0) ? nil : $0.messageId }
+            do { try save(key) } catch EngineError.DraftTooLarge {}
+            return _draftStates[key].flatMap { isReplaced($0) ? nil : $0.messageId }
         }
-        let trash = try labels(mailboxId: mailboxId).first { $0.role == .trash }
-        guard let message, let trash else { return LabelsDone(changes: [], at: nil) }
-        let change = LabelChange(messageIds: [message], add: [trash.id], remove: [])
+        guard let message, let trash = trash(in: mailboxId) else {
+            return LabelsDone(changes: [], at: nil)
+        }
+        let change = LabelChange(messageIds: [message], add: [trash], remove: [])
         return try await changeLabels(mailboxId: mailboxId, changes: [change])
     }
 
+    /// Runs before a draft is forgotten.
+    public var onDiscard: @Sendable () async -> Void = {}
+
     public override func discardDraft(mailboxId: Uuid, id: Uuid) async throws {
+        await onDiscard()
         try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }
             _draftCalls.append("discard")
-            _draftStates[id] = nil
+            _draftStates[[mailboxId, id]] = nil
         }
     }
 
     // MARK: Reading
 
-    /// Each Thread's Messages, oldest first, by Thread ID.
+    /// The first Mailbox's Threads, each with its Messages, oldest first, by Thread ID.
     public var threadMessages: [Uuid: [Message]] {
-        get { lock.withLock { _threadMessages } }
-        set { lock.withLock { _threadMessages = newValue } }
+        get { lock.withLock { ofFirst(_threads) } }
+        set { lock.withLock { setFirst(&_threads, to: newValue) } }
     }
-    private var _threadMessages: [Uuid: [Message]] = [:]
+    /// Every Mailbox's, by Mailbox and Thread.
+    private var _threads: [[Uuid]: [Message]] = [:]
+
+    /// What is the first Mailbox's, of what is kept by Mailbox and ID.
+    private func ofFirst<Kept>(_ all: [[Uuid]: Kept]) -> [Uuid: Kept] {
+        let first = all.filter { $0.key[0] == mailbox.id }
+        return Dictionary(uniqueKeysWithValues: first.map { ($0.key[1], $0.value) })
+    }
+
+    private func setFirst<Kept>(_ all: inout [[Uuid]: Kept], to new: [Uuid: Kept]) {
+        all = all.filter { $0.key[0] != mailbox.id }
+        for (id, kept) in new { all[[mailbox.id, id]] = kept }
+    }
+
     /// Each Message's body. One with none can't be downloaded: `Offline`.
     public var bodies: [Uuid: Body] = [:]
     /// The bodies asked for, in order, with whether remote content was
@@ -601,11 +677,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var parts: [Uuid: [String: Part]] = [:]
 
     public override func thread(mailboxId: Uuid, threadId: Uuid) throws -> [Message] {
-        let thread =
-            if mailboxId == mailbox.id { threadMessages[threadId] } else {
-                moreThreads[[mailboxId, threadId]]
-            }
-        return thread ?? []
+        lock.withLock { _threads[[mailboxId, threadId]] ?? [] }
     }
 
     public override func body(

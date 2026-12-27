@@ -356,3 +356,98 @@ private final class Writing {
     await writing.keeper.finish()
     #expect(writing.keeper.status == .ended)
 }
+
+/// Two Mailboxes can each have a draft with one ID, and nothing done to the one is done to the
+/// other.
+@MainActor
+@Test func aDraftIsWrittenSavedAndDeletedInItsOwnMailbox() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    defer { events.finish() }
+    let other = Mailbox(
+        id: UUID(), workspaceId: UUID(), primaryAddress: "sales@example.com", version: 1)
+    let (drafts, trash) = (aLabel("Drafts", .drafts), aLabel("Trash", .trash))
+    engine.moreLabels = [drafts, trash]
+    let (theirDrafts, theirTrash) = (aLabel("Drafts", .drafts), aLabel("Trash", .trash))
+    engine.moreMailboxes = [(other, [theirDrafts, theirTrash])]
+    let id = UUID()
+    func write(_ text: String, in mailboxID: Uuid) async -> DraftKeeper {
+        let keeper = DraftKeeper(
+            session: session, mailboxID: mailboxID, id: id, opened: DraftKeeper.nothing)
+        keeper.content = { DraftContent(to: "", cc: "", bcc: "", subject: "", text: text) }
+        await keeper.finish()
+        return keeper
+    }
+    let ours = await write("ours", in: engine.mailbox.id)
+    let theirs = await write("theirs", in: other.id)
+    #expect(ours.status == .saved && theirs.status == .saved)
+    var (first, second) = (aMessage(labels: [drafts.id]), aMessage(labels: [theirDrafts.id]))
+    first.id = try #require(try engine.draftState(mailboxId: engine.mailbox.id, id: id)).messageId
+    second.id = try #require(try engine.draftState(mailboxId: other.id, id: id)).messageId
+    engine.threadMessages[first.threadId] = [first]
+    engine.moreThreads[[other.id, second.threadId]] = [second]
+    let opened = try await engine.openDraft(mailboxId: other.id, messageId: second.id)
+    #expect(opened.id == id && opened.content.text == "theirs")
+
+    session.actions.trash(draft: id, mailboxID: other.id, undo: nil)
+    await session.actions.finish()
+
+    #expect(
+        engine.moreThreads[[other.id, second.threadId]]?[0].labels
+            == [theirDrafts.id, theirTrash.id])
+    #expect(engine.threadMessages[first.threadId] == [first])
+    try await engine.discardDraft(mailboxId: other.id, id: id)
+    #expect(try engine.draftState(mailboxId: engine.mailbox.id, id: id)?.place == .server)
+    #expect(try engine.draftOf(mailboxId: other.id, messageId: second.id) == nil)
+}
+
+/// The fake opens a draft as the store does: what was last typed here, wherever it had got to, and
+/// what another Device wrote once that has replaced it.
+@MainActor
+@Test func aDraftOpensAsItWasLastTyped() async throws {
+    let writing = try Writing()
+    let (engine, id) = (writing.engine, writing.keeper.id)
+    writing.engine.savesReachServer = false
+    writing.type("Hello")
+    await writing.keeper.finish()
+    let (mailbox, message) = (engine.mailbox.id, try #require(engine.draftStates[id]).messageId)
+    let theirs = DraftContent(to: "", cc: "", bcc: "", subject: "", text: "Bye")
+    engine.openable[[mailbox, message]] = .success(OpenDraft(id: id, content: theirs))
+
+    let again = try await engine.openDraft(mailboxId: mailbox, messageId: message)
+    #expect(again.id == id && again.content.text == "Hello")
+    #expect(engine.draftStates[id]?.place == .waiting)
+
+    engine.draftStates[id]?.place = .replaced
+    let other = try await engine.openDraft(mailboxId: mailbox, messageId: message)
+    #expect(other.id != id && other.content == theirs)
+    #expect(try engine.draftOf(mailboxId: mailbox, messageId: message) == other.id)
+
+    // The server kept a save of it as another Message, so this one is no longer it.
+    engine.draftStates[other.id]?.messageId = UUID()
+    #expect(try engine.draftOf(mailboxId: mailbox, messageId: message) == nil)
+}
+
+/// What was typed since another Device replaced the draft sets it apart, and is what is deleted.
+@MainActor
+@Test func deletingADraftSavesWhatWasTypedFirst() async throws {
+    let writing = try Writing()
+    let (engine, id) = (writing.engine, writing.keeper.id)
+    let trash = aLabel("Trash", .trash)
+    engine.moreLabels = [trash]
+    writing.type("Hello")
+    await writing.keeper.finish()
+    var message = aMessage()
+    message.id = try #require(engine.draftStates[id]).messageId
+    engine.threadMessages[message.threadId] = [message]
+    let mailbox = engine.mailbox.id
+    engine.draftStates[id]?.place = .replaced
+    #expect(try await engine.trashDraft(mailboxId: mailbox, id: id).changes.isEmpty)
+
+    let more = DraftContent(to: "", cc: "", bcc: "", subject: "", text: "Hello again")
+    try await engine.writeDraft(mailboxId: mailbox, id: id, content: more)
+    engine.saveError = .DraftTooLarge
+    #expect(try await engine.trashDraft(mailboxId: mailbox, id: id).changes.isEmpty)
+    engine.saveError = nil
+    #expect(try await engine.trashDraft(mailboxId: mailbox, id: id).changes.count == 1)
+    #expect(engine.draftStates[id]?.place == .server)
+}

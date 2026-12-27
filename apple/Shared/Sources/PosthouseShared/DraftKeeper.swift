@@ -125,7 +125,8 @@ public final class DraftKeeper {
 
     private enum Problem { case tooLarge, failed }
 
-    public static let nothing = DraftContent(to: "", cc: "", bcc: "", subject: "", text: "")
+    public nonisolated static let nothing = DraftContent(
+        to: "", cc: "", bcc: "", subject: "", text: "")
 
     /// `opened` is what the engine has just given for it, or what a new one begins with: nothing.
     public init(
