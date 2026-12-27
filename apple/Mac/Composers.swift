@@ -170,7 +170,8 @@ final class Composers {
         show(controller)
     }
 
-    /// Says in the window that the draft was to open in why it can't.
+    /// Says in the window that the draft was to open in why it can't. Nothing here holds that any
+    /// more, but AppKit does for as long as it shows.
     private func say(_ error: any Error, in window: OpeningDraftWindowController) {
         let (failure, reason) = explanation(of: error)
         window.show(failure: failure, because: reason)

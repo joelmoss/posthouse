@@ -246,6 +246,13 @@ final class ComposerTextView: NSTextView {
         goesToEnd = true
     }
 
+    /// AppKit scrolls to the first line, which would leave the space above it out.
+    override func scrollToVisible(_ rect: NSRect) -> Bool {
+        guard rect.minY <= textContainerInset.height else { return super.scrollToVisible(rect) }
+        return super.scrollToVisible(
+            NSRect(x: rect.minX, y: 0, width: rect.width, height: max(rect.maxY, 0)))
+    }
+
     override func becomeFirstResponder() -> Bool {
         let becomes = super.becomeFirstResponder()
         if becomes, goesToEnd {

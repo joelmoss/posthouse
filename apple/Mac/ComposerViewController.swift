@@ -52,6 +52,8 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         // Only what shows is laid out, or a very long draft would take a minute to open.
         textView.layoutManager?.allowsNonContiguousLayout = true
         textView.string = content.text
+        // AppKit leaves the caret at the end, and would scroll there.
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
     }
 
     @available(*, unavailable)

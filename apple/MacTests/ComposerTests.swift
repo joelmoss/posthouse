@@ -529,6 +529,28 @@ private final class Desk {
     #expect(desk.composers.windows.isEmpty)
 }
 
+/// VoiceOver reads a window as it comes up, but not a line that changes in one that is up.
+@MainActor
+@Test func voiceOverHearsWhyADraftOnItsWayWontOpen() async throws {
+    let desk = try Desk()
+    let message = UUID()
+    desk.engine.openable[[desk.engine.mailbox.id, message]] = .failure(.DraftNotPlain)
+    let download = ManualPause()
+    desk.engine.onOpenDraft = { try? await download.wait() }
+    desk.composers.open(draft: message, in: desk.engine.mailbox.id)
+    desk.composers.open(draft: message, in: desk.engine.mailbox.id)
+    let window = try #require(desk.waiting.first)
+    var said: [String] = []
+    window.announce = { said.append($0) }
+
+    try await until { download.count == 1 }
+    download.end()
+    try await until { desk.waiting.count == 2 }
+
+    #expect(said == [window.label.stringValue])
+    #expect(said.first?.hasPrefix("This draft can’t be edited here. ") == true)
+}
+
 // MARK: - Signing out
 
 @MainActor

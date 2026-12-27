@@ -1,4 +1,5 @@
 import AppKit
+import PosthouseShared
 
 /// Stands in for a draft's window while the draft is downloaded, and says why if it can't be
 /// opened. Closing it gives up on that.
@@ -7,6 +8,8 @@ final class OpeningDraftWindowController: NSWindowController, NSWindowDelegate {
     /// Called once it has closed.
     var onClose: () -> Void = {}
     var isShown = false
+    /// Says a line through VoiceOver.
+    var announce: (String) -> Void = { VoiceOver.say($0, quietly: true) }
     let label = NSTextField(wrappingLabelWithString: "Opening draft…")
     private let spinner = NSProgressIndicator()
 
@@ -48,6 +51,8 @@ final class OpeningDraftWindowController: NSWindowController, NSWindowDelegate {
         spinner.isHidden = true
         label.textColor = .labelColor
         label.stringValue = "\(failure). \(reason)"
+        // VoiceOver reads a window as it comes up, but not what changes in one that is up.
+        if isShown { announce(label.stringValue) }
     }
 
     func windowWillClose(_ notification: Notification) {

@@ -515,6 +515,65 @@ func aDraftInTrashStillSaysWhatIsWrong(status: DraftStatus) async throws {
     #expect(line.stringValue == status.text)
 }
 
+// MARK: - As a draft opens
+
+/// Nothing in the app has it once it has failed, but the person has yet to read it.
+@MainActor
+@Test(.enabled(if: windowsMayShow), arguments: [true, false])
+func theWindowThatSaysWhyADraftWontOpenStays(isUpFirst: Bool) async throws {
+    let office = try Office(isReal: true)
+    let (mailbox, id) = (office.engine.mailbox.id, UUID())
+    office.engine.openable[[mailbox, id]] = .failure(.DraftNotPlain)
+    let download = ManualPause()
+    office.engine.onOpenDraft = { try? await download.wait() }
+    let mine = { NSApp.windows.filter { $0.title == "Draft" && $0.isVisible } }
+    var shows = 0
+    let show = office.composers.showOpening
+    office.composers.showOpening = {
+        shows += 1
+        show($0)
+    }
+    office.composers.open(draft: id, in: mailbox)
+    try await pump { download.count == 1 }
+    if isUpFirst { try await pump { shows == 1 } }
+    let before = shows
+    download.end()
+    try await pump { shows == before + 1 }
+    let settled = ContinuousClock.now + .milliseconds(300)
+    try await pump { ContinuousClock.now > settled }
+
+    #expect(mine().count == 1)
+    mine().first?.performClose(nil)
+    #expect(mine().isEmpty)
+    office.windows.main?.close()
+}
+
+@MainActor
+@Test(.enabled(if: windowsMayShow))
+func aLongDraftOpensAtItsStart() async throws {
+    let office = try Office(isReal: true)
+    let (mailbox, id) = (office.engine.mailbox.id, UUID())
+    let text = String(repeating: "The quick brown fox jumps over it.\n", count: 2_000)
+    let content = DraftContent(
+        to: "ada@example.org", cc: "", bcc: "", subject: "Long", text: text)
+    office.engine.openable[[mailbox, id]] = .success(OpenDraft(id: id, content: content))
+    office.composers.open(draft: id, in: mailbox)
+    try await until { office.composers.windows.count == 1 }
+    let controller = office.composers.windows[0]
+    let view = controller.composer.textView
+    let window = try #require(controller.window)
+    for width in [640, 400, 900] {
+        window.setContentSize(NSSize(width: width, height: 520))
+        try await pump { true }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(window.firstResponder === view)
+        #expect(view.selectedRange() == NSRange(location: 0, length: 0))
+        #expect((view.enclosingScrollView?.contentView.bounds.minY ?? 1) <= 0)
+    }
+    window.close()
+    office.windows.main?.close()
+}
+
 // MARK: - What the system writes by itself
 
 /// AppKit's grey guesses go into the text as a half-composed word does, with nothing to tell them
