@@ -957,8 +957,8 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
     typeIn("More. ", into: desk.shown[0].composer.textView)
 
     controller.trashThread(nil)
-    await desk.session.actions.finish()
     try await until { desk.composers.windows.isEmpty }
+    await desk.session.actions.finish()
 
     #expect(
         desk.engine.threadMessages[draft.threadId]?[0].labels.contains(desk.trash.id) == true)
@@ -1121,6 +1121,33 @@ func deletingADraftWhoseLatestTextIsTooLargeAsks(fromList: Bool, agrees: Bool) a
         try await until { composer.composer.isEditable }
         #expect(!engine.draftCalls.contains("trash") && !engine.draftCalls.contains("discard"))
     }
+}
+
+/// What was chosen in the list was for the text it showed, not for another Mac's that came since.
+@MainActor
+@Test func aDeleteFromTheListLeavesTextThatCameSince() async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    let engine = desk.engine
+    let gate = ManualPause()
+    engine.onFlag = { try? await gate.wait() }
+    desk.session.actions.mark(
+        .starred, set: true, mailboxID: engine.mailbox.id, threadID: draft.threadId, undo: nil)
+    try await until { gate.count == 1 }
+    controller.trashThread(nil)
+
+    engine.takeAnothersText(draft.id)
+    gate.end()
+    await desk.session.actions.finish()
+
+    #expect(engine.threadMessages[draft.threadId]?[0].labels == [desk.drafts.id])
+    #expect(controller.window?.undoManager?.undoMenuItemTitle.contains("Delete") != true)
+
+    // Chosen again, it is for what shows now.
+    controller.listController.tableView.selectRowIndexes([0], byExtendingSelection: false)
+    controller.trashThread(nil)
+    await desk.session.actions.finish()
+    #expect(engine.threadMessages[draft.threadId]?[0].labels == [desk.drafts.id, desk.trash.id])
 }
 
 /// The older text that Drafts has goes too, once the person has agreed to lose the newer.

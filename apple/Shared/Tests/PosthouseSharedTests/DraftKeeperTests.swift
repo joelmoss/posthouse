@@ -450,3 +450,28 @@ private final class Writing {
     #expect(try await engine.trashDraft(mailboxId: mailbox, id: id).changes.count == 1)
     #expect(engine.draftStates[id]?.place == .server)
 }
+
+/// Whether its text is here or has yet to be downloaded.
+@MainActor
+@Test func aDraftInTrashIsNotOpened() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    defer { events.finish() }
+    _ = session
+    let (drafts, trash) = (aLabel("Drafts", .drafts), aLabel("Trash", .trash))
+    engine.moreLabels = [drafts, trash]
+    let message = aMessage(labels: [drafts.id, trash.id])
+    engine.threadMessages[message.threadId] = [message]
+    let (mailbox, id) = (engine.mailbox.id, UUID())
+    let content = DraftContent(to: "", cc: "", bcc: "", subject: "", text: "Hello")
+    engine.openable[[mailbox, message.id]] = .success(OpenDraft(id: id, content: content))
+    await #expect(throws: EngineError.NotFound) {
+        try await engine.openDraft(mailboxId: mailbox, messageId: message.id)
+    }
+
+    engine.threadMessages[message.threadId]?[0].labels = [drafts.id]
+    #expect(try await engine.openDraft(mailboxId: mailbox, messageId: message.id).id == id)
+    engine.threadMessages[message.threadId]?[0].labels = [drafts.id, trash.id]
+    await #expect(throws: EngineError.NotFound) {
+        try await engine.openDraft(mailboxId: mailbox, messageId: message.id)
+    }
+}

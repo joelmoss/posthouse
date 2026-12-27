@@ -251,6 +251,30 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         }
     }
 
+    /// The drafts that another Device's text has come to, by Mailbox and Message, each with how
+    /// many changes had been made by then.
+    private var textsCame: [[Uuid]: Int64] = [:]
+
+    /// A sync brings what another Device wrote in this draft of the first Mailbox. A change of
+    /// Labels chosen before this was for what the draft said then.
+    public func takeAnothersText(_ messageID: Uuid) {
+        lock.withLock {
+            for key in _threads.keys where key[0] == mailbox.id {
+                guard let index = _threads[key]?.firstIndex(where: { $0.id == messageID })
+                else { continue }
+                _threads[key]?[index].raw = "theirs"
+            }
+            if let id = written(as: messageID, in: mailbox.id) {
+                let place = _draftStates[[mailbox.id, id]]?.place
+                _draftStates[[mailbox.id, id]]?.isReplaced = true
+                if place != .here { _draftStates[[mailbox.id, id]]?.place = .replaced }
+            }
+            textsCame[[mailbox.id, messageID]] = changesMade
+            // It counts too, so what is chosen next is after it.
+            changesMade += 1
+        }
+    }
+
     /// Whether the store has forgotten which drafts were kept as others, up to now.
     public var forgetsKept = false
 
@@ -323,7 +347,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             }
             var done: [LabelChange] = []
             for change in changes {
-                let messageIDs = now(change.messageIds, at: asOf)
+                let messageIDs = now(change.messageIds, at: asOf).filter { id in
+                    guard let asOf, let came = textsCame[[mailboxId, id]] else { return true }
+                    return asOf > came
+                }
                 for (key, var messages) in _threads where key[0] == mailboxId {
                     for index in messages.indices
                     where messageIDs.contains(messages[index].id) {
@@ -542,10 +569,12 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         _draftStates[key]?.isReplaced = false
     }
 
-    /// What was last written here is what opens, unless another Device has replaced it.
+    /// What was last written here is what opens, unless another Device has replaced it. Nothing in
+    /// Trash does.
     public override func openDraft(mailboxId: Uuid, messageId: Uuid) async throws -> OpenDraft {
         let kept = try lock.withLock { () -> OpenDraft? in
             if _isStoreClosed { throw EngineError.SignedOut }
+            if isInTrash(messageId, in: mailboxId) { throw EngineError.NotFound }
             guard let id = written(as: messageId, in: mailboxId),
                 _draftStates[[mailboxId, id]]?.place != .replaced
             else { return nil }
@@ -555,7 +584,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         await onOpenDraft()
         return try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }
-            guard let draft = openable[[mailboxId, messageId]] else { throw EngineError.NotFound }
+            guard let draft = openable[[mailboxId, messageId]],
+                !isInTrash(messageId, in: mailboxId)
+            else { throw EngineError.NotFound }
             var opened = try draft.get()
             if let old = written(as: messageId, in: mailboxId) {
                 _draftStates[[mailboxId, old]] = nil
@@ -587,12 +618,20 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             if _isStoreClosed { throw EngineError.SignedOut }
             if failDraftStates { throw EngineError.Bug(reason: "the store is busy") }
             guard var state = _draftStates[[mailboxId, id]] else { return nil }
-            let message = _threads.lazy.filter { $0.key[0] == mailboxId }.flatMap(\.value)
-                .first { $0.id == state.messageId }
-            if let message { state.inTrash = trash(in: mailboxId).map(message.isIn) ?? false }
+            state.inTrash = isInTrash(state.messageId, in: mailboxId)
             state.isReplaced = isReplaced(state)
             return state
         }
+    }
+
+    /// What the Message's Labels say, or what a test has said of a draft with none. With the lock
+    /// held.
+    private func isInTrash(_ messageID: Uuid, in mailboxID: Uuid) -> Bool {
+        let message = _threads.lazy.filter { $0.key[0] == mailboxID }.flatMap(\.value)
+            .first { $0.id == messageID }
+        if let message { return trash(in: mailboxID).map(message.isIn) ?? false }
+        let id = written(as: messageID, in: mailboxID)
+        return id.flatMap { _draftStates[[mailboxID, $0]]?.inTrash } ?? false
     }
 
     private func trash(in mailboxID: Uuid) -> Uuid? {
