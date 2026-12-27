@@ -228,9 +228,11 @@ impl Uploads {
     }
 
     /// Nothing can be done now for the drafts whose wait is over, or they would be due for ever.
-    fn forget_ended_waits(&self, mailbox_id: Uuid) {
+    /// Those `passed_over` were still waiting when the store was asked, so they are due next.
+    fn forget_ended_waits(&self, mailbox_id: Uuid, passed_over: &HashSet<Uuid>) {
         if let Some(saving) = self.state().mailboxes.get_mut(&mailbox_id) {
-            saving.failed.retain(|_, failed| failed.waits());
+            let failed = &mut saving.failed;
+            failed.retain(|draft, failed| failed.waits() || passed_over.contains(draft));
         }
     }
 
@@ -266,7 +268,7 @@ impl Uploads {
                 // The store's copy isn't of the server's History yet. The pass that brings it starts
                 // this again.
                 Ok(None) => {
-                    self.forget_ended_waits(mailbox_id);
+                    self.forget_ended_waits(mailbox_id, &HashSet::new());
                     break;
                 }
                 Err(failure) => {
@@ -275,11 +277,12 @@ impl Uploads {
                 }
             };
             let waiting = self.waiting(mailbox_id);
+            let passed_over = waiting.clone();
             let next = cx.write(move |w| w.begin_save(mailbox_id, &waiting)).await;
             let next = match next {
                 Ok(Some(next)) => next,
                 Ok(None) => {
-                    self.forget_ended_waits(mailbox_id);
+                    self.forget_ended_waits(mailbox_id, &passed_over);
                     break;
                 }
                 Err(failure) => {
