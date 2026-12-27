@@ -15,7 +15,8 @@ public enum DraftStatus: Equatable, Sendable {
     case waiting
     /// Kept on this Mac, and not on its way anywhere, as when the server rejected it.
     case here
-    /// The server had it, and another Device has replaced or deleted it since.
+    /// The server had it, and another Device has replaced or deleted it since, or it was deleted
+    /// for good here.
     case replaced
     case saved
     /// In Trash with all of its text, as when another Mac deleted it. It can't be edited there.
@@ -36,7 +37,7 @@ public enum DraftStatus: Equatable, Sendable {
         case .offline: "Kept on this Mac until you’re back online"
         case .waiting: "Kept on this Mac. Posthouse can’t save it to the server right now."
         case .here: "Kept on this Mac only. Choose File > Save to try again."
-        case .replaced: "Changed or deleted on another device. Keep writing to keep this too."
+        case .replaced: "Changed or deleted elsewhere. Keep writing to keep this too."
         case .saved: "Saved in Drafts"
         case .inTrash:
             "This draft is in Trash, with all you typed. Move it out of Trash to edit it."
@@ -260,7 +261,7 @@ public final class DraftKeeper {
     }
 
     /// As `finish()`, for a window that is about to go. A draft begun in it, with nothing in it
-    /// now, is taken out of Drafts instead, as if it had never been begun.
+    /// now, is deleted for good instead, as if it had never been begun.
     public func finishToLeave() async {
         guard isNew, content().isSame(as: Self.nothing) else { return await finish() }
         endPauses()
@@ -276,19 +277,15 @@ public final class DraftKeeper {
     private func takeOut() async {
         readState()
         guard content().isSame(as: Self.nothing), !hasEnded, let engine, let session,
-            case .kept(let kept) = state
+            case .kept = state
         else { return }
-        if kept.isListed, !kept.inTrash, !kept.isReplaced {
-            // The server can't be asked to forget it, so it goes to Trash, saved with nothing in
-            // it. If another Device has saved it meanwhile, which this Mac may not have heard of,
-            // the server keeps this one apart from that, and it is this one that goes.
-            await keep()
-            guard content().isSame(as: written), problem == nil else { return }
-            session.actions.trash(draft: id, mailboxID: mailboxID, undo: nil)
-            await session.actions.finish()
-        }
+        // The engine sees that only what was saved here goes, and not what another Device has made
+        // of it.
         do {
-            try await engine.discardDraft(mailboxId: mailboxID, id: id)
+            if await !session.actions.deleteEmptied(draft: id, mailboxID: mailboxID) {
+                // As while signing out. What has been typed since is still erased.
+                try await engine.discardDraft(mailboxId: mailboxID, id: id)
+            }
             written = Self.nothing
             problem = nil
         } catch {

@@ -215,25 +215,21 @@ func aDraftErasedBeforeItsWindowClosesIsTakenOut(erased: Erased) async throws {
     #expect(try await closing.end())
     #expect(office.asked.isEmpty)
     #expect(engine.draftStates[controller.keeper.id] == nil)
-    // Kept empty before it is deleted, which saves it, so the server can tell it from another
-    // Device's.
     let since = Array(engine.draftCalls.dropFirst(calls))
     let expected: [Erased: [String]] = [
-        .unkept: [], .kept: ["discard"], .saved: ["write ", "trash", "discard"],
+        .unkept: [], .kept: ["delete emptied"], .saved: ["delete emptied"],
     ]
     #expect(since == expected[erased])
-    let trash = try #require(Office.labels.first { $0.role == .trash })
-    let isInTrash = try message.map {
-        try #require(engine.threadMessages[$0.threadId]?.first).labels.contains(trash.id)
-    }
-    #expect(isInTrash == [.unkept: nil, .kept: false, .saved: true][erased])
+    // For good, and not to Trash.
+    if let message { #expect(engine.threadMessages[message.threadId] == []) }
+    #expect(engine.labelChanges.isEmpty)
 }
 
 /// The window closes with its empty text not yet kept, kept, or saved, which makes it a draft of
 /// its own. The engine sees to it when this Mac hasn't heard of the other Device's save.
 @MainActor
 @Test(arguments: ["not kept", "kept", "saved"])
-func whatAnotherDeviceMadeOfADraftNeverGoesToTrash(emptyIs: String) async throws {
+func whatAnotherDeviceMadeOfAnEmptiedDraftStays(emptyIs: String) async throws {
     let office = try Office()
     let engine = office.engine
     let controller = try office.begin()
@@ -266,8 +262,7 @@ func whatAnotherDeviceMadeOfADraftNeverGoesToTrash(emptyIs: String) async throws
     #expect(try await closing.end())
     #expect(engine.threadMessages[message.threadId] == [message])
     #expect(engine.draftStates[keeper.id] == nil)
-    let moved = engine.labelChanges.flatMap { $0 }.flatMap(\.messageIds)
-    #expect(moved == (emptyIs == "saved" ? [copy.id] : []))
+    #expect(engine.threadMessages[copy.threadId] == (emptyIs == "saved" ? [] : nil))
 }
 
 /// The server says that it kept a save as another Message while the delete waits for a change
@@ -296,7 +291,7 @@ func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
         view.selectAll(nil)
         view.delete(nil)
         Task { await controller.finishAndClose() }
-        try await until { engine.draftCalls.last == "write " }
+        for _ in 0..<50 { await Task.yield() }
     } else {
         controller.trashThread(nil)
         try await until { office.composers.windows.isEmpty }
@@ -306,11 +301,13 @@ func aDraftIsDeletedAsWhatItHasBecome(isEmptied: Bool) async throws {
     engine.threadMessages[ours.threadId] = [ours]
     engine.draftStates[keeper.id]?.messageId = ours.id
     gate.end()
-    try await until { engine.draftCalls.contains("trash") }
+    let call = isEmptied ? "delete emptied" : "trash"
+    try await until { engine.draftCalls.contains(call) }
     await office.session.actions.finish()
 
     #expect(engine.threadMessages[theirs.threadId]?[0].labels == [drafts.id])
-    #expect(engine.threadMessages[ours.threadId]?[0].labels == [drafts.id, trash.id])
+    let left = engine.threadMessages[ours.threadId]?.map(\.labels)
+    #expect(left == (isEmptied ? [] : [[drafts.id, trash.id]]))
     try await until { office.composers.windows.isEmpty }
 }
 

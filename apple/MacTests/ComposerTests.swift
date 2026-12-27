@@ -1087,10 +1087,41 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
     try await until { desk.composers.windows.isEmpty }
     await desk.session.actions.finish()
 
-    #expect(engine.threadMessages[draft.threadId]?[0].labels == [desk.drafts.id, desk.trash.id])
+    #expect(engine.threadMessages[draft.threadId] == [])
     #expect(engine.draftStates[composer.keeper.id] == nil)
     #expect(desk.asked.isEmpty)
-    #expect(Array(engine.draftCalls.suffix(2)) == ["trash", "discard"], "nothing saves it again")
+    #expect(engine.draftCalls.last == "delete emptied", "nothing saves it again")
+}
+
+/// Another Mac put it in Trash, and it is deleted for good here with its window open.
+@MainActor
+@Test func aDraftDeletedForGoodLeavesItsWindowWithItsText() async throws {
+    let (controller, desk, draft) = try aWindowOnDrafts()
+    defer { controller.close() }
+    let engine = desk.engine
+    desk.composers.open(draft: draft.id, in: engine.mailbox.id)
+    try await until { desk.shown.count == 1 }
+    let composer = desk.shown[0]
+    engine.threadMessages[draft.threadId]![0].labels.append(desk.trash.id)
+    desk.events.yield(.viewsChanged([]))
+    try await until { composer.keeper.status == .inTrash }
+    controller.readerController.reader.open(
+        mailboxID: engine.mailbox.id, threadID: draft.threadId, role: .trash)
+    controller.window?.makeFirstResponder(controller.readerController.documentView)
+    controller.ask = { alert, _, answered in
+        answered(.init(rawValue: alert.buttons.last?.tag ?? 0))
+    }
+
+    controller.deleteForever(nil)
+    await desk.session.actions.finish()
+    // As the store says of one that has gone.
+    engine.draftStates[composer.keeper.id]?.place = .replaced
+    desk.events.yield(.viewsChanged([]))
+    try await until { composer.keeper.status == .replaced }
+
+    #expect(engine.deletions == [[draft.id]] && engine.writing == [composer.keeper.id])
+    #expect(composer.composer.isEditable && composer.composer.textView.string == "Hello")
+    #expect(!composer.keeper.canBeDeleted)
 }
 
 /// Only the text that was saved before can go to Trash. The rest would be lost.
