@@ -37,7 +37,7 @@ public enum DraftStatus: Equatable, Sendable {
         case .offline: "Kept on this Mac until you’re back online"
         case .waiting: "Kept on this Mac. Posthouse can’t save it to the server right now."
         case .here: "Kept on this Mac only. Choose File > Save to try again."
-        case .replaced: "Changed or deleted elsewhere. Keep writing to keep this too."
+        case .replaced: "Changed or deleted outside this window. Keep writing to keep this too."
         case .saved: "Saved in Drafts"
         case .inTrash:
             "This draft is in Trash, with all you typed. Move it out of Trash to edit it."

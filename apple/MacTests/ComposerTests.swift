@@ -1120,7 +1120,10 @@ private func aWindowOnDrafts() throws -> (MainWindowController, Desk, Message) {
     try await until { composer.keeper.status == .replaced }
 
     #expect(engine.deletions == [[draft.id]] && engine.writing == [composer.keeper.id])
+    #expect(desk.composers.windows == [composer] && composer.window != nil)
     #expect(composer.composer.isEditable && composer.composer.textView.string == "Hello")
+    // It was this Mac that deleted it.
+    #expect(!composer.composer.statusLine.stringValue.contains("elsewhere"))
     #expect(!composer.keeper.canBeDeleted)
 }
 

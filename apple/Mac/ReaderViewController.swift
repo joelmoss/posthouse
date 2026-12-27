@@ -272,8 +272,7 @@ final class ReaderViewController: NSViewController {
         for view in messageViews {
             for (button, movable) in [
                 (view.moveButton, movable.trash), (view.junkButton, movable.junk),
-                (view.foreverButton, movable.trash),
-            ] as [(NSButton, Set<Uuid>)] {
+            ] {
                 let hadKeyboard = responder(isIn: button)
                 button.isEnabled = movable.contains(view.messageID)
                 if hadKeyboard, !button.isEnabled {
@@ -415,7 +414,7 @@ final class ReaderDocumentView: NSView, ChangesMail {
 /// One Message in the reader: its header, then, while it is open, the bar
 /// over hidden remote images and its body.
 @MainActor
-final class MessageView: NSView {
+final class MessageView: NSView, NSMenuDelegate {
     let messageID: Uuid
     var headerText: (Message) -> MessageHeaderText = {
         MessageHeaderText($0, primaryAddress: nil)
@@ -429,8 +428,6 @@ final class MessageView: NSView {
     let junkButton = MoveButton()
     /// Opens a draft to be written.
     let editButton = NSButton(title: "Edit Draft", target: nil, action: nil)
-    /// Asks to delete the Message for good, while it is open and in Trash.
-    let foreverButton = NSButton(title: "", target: nil, action: nil)
     var onMove: (MailMove) -> Void = { _ in }
     var onEdit: () -> Void = {}
     var onDeleteForever: () -> Void = {}
@@ -487,32 +484,29 @@ final class MessageView: NSView {
             ])
         }
 
-        // In place of the button for Junk, which neither a draft nor mail in Trash has. The filled
-        // symbol sets the one apart from the mark that the Message is in Trash, just beside it.
-        for (button, title, symbol, action) in [
-            (editButton, "Edit Draft", "square.and.pencil", #selector(edit)),
-            (
-                foreverButton, DeleteForeverAlert.title(oneMessage: true), "trash.fill",
-                #selector(deleteForever)
-            ),
-        ] {
-            button.bezelStyle = .accessoryBarAction
-            button.controlSize = .small
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            button.imagePosition = .imageOnly
-            button.showsBorderOnlyWhileMouseInside = true
-            button.contentTintColor = .secondaryLabelColor
-            button.toolTip = title
-            button.setAccessibilityLabel(title)
-            button.target = self
-            button.action = action
-            button.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(button)
-            NSLayoutConstraint.activate([
-                button.centerXAnchor.constraint(equalTo: junkButton.centerXAnchor),
-                button.centerYAnchor.constraint(equalTo: junkButton.centerYAnchor),
-            ])
-        }
+        // In place of the button for Junk, which a draft hasn't.
+        editButton.bezelStyle = .accessoryBarAction
+        editButton.controlSize = .small
+        editButton.image = NSImage(
+            systemSymbolName: "square.and.pencil", accessibilityDescription: nil)
+        editButton.imagePosition = .imageOnly
+        editButton.showsBorderOnlyWhileMouseInside = true
+        editButton.contentTintColor = .secondaryLabelColor
+        editButton.toolTip = "Edit Draft"
+        editButton.setAccessibilityLabel("Edit Draft")
+        editButton.target = self
+        editButton.action = #selector(edit)
+        editButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(editButton)
+        NSLayoutConstraint.activate([
+            editButton.centerXAnchor.constraint(equalTo: junkButton.centerXAnchor),
+            editButton.centerYAnchor.constraint(equalTo: junkButton.centerYAnchor),
+        ])
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        header.menu = menu
 
         header.onClick = { [weak self] in
             guard let self else { return }
@@ -534,7 +528,29 @@ final class MessageView: NSView {
     }
 
     @objc private func edit() { onEdit() }
-    @objc private func deleteForever() { onDeleteForever() }
+
+    /// What can be done to the Message while it is open. Deleting it for good is offered here and
+    /// in the menu bar, by name, and has no button: one beside the others would look like theirs,
+    /// and it can't be undone.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        if !editButton.isHidden {
+            menu.addItem(MenuItem("Edit Draft") { [weak self] in self?.onEdit() })
+        }
+        for button in [moveButton, junkButton] where !button.isHidden {
+            guard let move = button.move else { continue }
+            // It does what it said, even if the Message has moved since.
+            let item = MenuItem(move.title(oneMessage: true)) { [weak self] in self?.onMove(move) }
+            item.isEnabled = button.isEnabled
+            menu.addItem(item)
+        }
+        guard moveButton.move == .takeOutOfTrash, !moveButton.isHidden else { return }
+        menu.addItem(.separator())
+        let title = DeleteForeverAlert.title(oneMessage: true)
+        let item = MenuItem(title) { [weak self] in self?.onDeleteForever() }
+        item.isEnabled = moveButton.isEnabled
+        menu.addItem(item)
+    }
 
     /// Whether at least a line of the body is in view, in a window that may not be.
     var bodyIsInView: Bool {
@@ -546,10 +562,7 @@ final class MessageView: NSView {
 
     /// The buttons Tab can reach, in order.
     var keyViews: [NSView] {
-        [
-            header, junkButton, editButton, foreverButton, moveButton, remoteBar.button,
-            bodyState.retry,
-        ]
+        [header, junkButton, editButton, moveButton, remoteBar.button, bodyState.retry]
     }
 
     /// Shows what the buttons do.
@@ -559,7 +572,6 @@ final class MessageView: NSView {
         moveButton.offer(.trash(of: inTrash))
         let isDraft = reader.isDraft(message)
         editButton.isHidden = !open || !isDraft
-        foreverButton.isHidden = !open || !inTrash
         junkButton.isHidden = !open || inTrash || isDraft || !reader.hasJunk
         junkButton.offer(.junk(of: reader.isInJunk(message)))
     }
@@ -645,7 +657,7 @@ final class MessageView: NSView {
 final class MoveButton: NSButton {
     var onMove: (MailMove) -> Void = { _ in }
     /// What it offers, and does even if the Message has moved since.
-    private var move: MailMove?
+    private(set) var move: MailMove?
 
     init() {
         super.init(frame: .zero)

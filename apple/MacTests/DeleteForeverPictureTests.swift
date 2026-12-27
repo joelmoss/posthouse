@@ -15,6 +15,8 @@ func theDeleteForeverQuestionLooksRight(appearance: NSAppearance.Name) throws {
     let alert = DeleteForeverAlert.make([aMessage(), aMessage(), aMessage()], othersStay: true)
     // The app's own, which a test doesn't have.
     alert.icon = NSImage(systemSymbolName: "envelope", accessibilityDescription: nil)
+    // Return's button is in the accent colour, which is the person's own.
+    alert.buttons[0].keyEquivalent = ""
     alert.layout()
     let view = try #require(alert.window.contentView)
     alert.window.contentView = NSView()

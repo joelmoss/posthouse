@@ -701,8 +701,10 @@ supports macOS 26 and later.
 ### Deleting for good
 
 - **Only in Trash.** `#` in the Trash View, or Message > Delete Forever…, is for the Thread's
-  Messages in Trash, and leaves the rest of it. Delete Message Forever…, and a button on each open
-  Message in Trash, are for the one. The menu's two have no keys. There is no Empty Trash yet.
+  Messages in Trash, and leaves the rest of it. Delete Message Forever…, there and in the menu that
+  a right-click on an open Message's header shows, is for the one. Neither has a key or a button:
+  beside Move Out of Trash, one more bin would say too little of what can't be undone. There is no
+  Empty Trash yet.
 - **It asks first,** on the window, says how many go and that it can't be undone, and Return and
   Escape both cancel. Holding `#` down asks nothing.
 - **What goes** is what the person was asked about. Mail that has left Trash meanwhile stays, and so
@@ -715,7 +717,7 @@ supports macOS 26 and later.
 - **There is no undo.** What was done to the mail before leaves the Edit menu too, unless it was
   done to other mail as well. VoiceOver says "Deleted forever".
 - **A draft open in a window** can be deleted so once it is in Trash. The window stays, with its
-  text, and says that the draft was changed or deleted elsewhere. Nothing keeps the text unless the
+  text, and says that the draft was changed or deleted outside the window. Nothing keeps the text unless the
   person goes on writing, which makes a new draft.
 
 ### Archiving

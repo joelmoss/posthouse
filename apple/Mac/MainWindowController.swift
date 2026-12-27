@@ -143,6 +143,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
                 "Posthouse couldn’t save that change", because: "Nothing has changed. Try again.")
             self?.showMarks()
         }
+        // Its buttons went off as it was asked for, and what the engine left alone can go again.
+        session.actions.onSettled = { [weak self] in self?.showMarks() }
         session.actions.onLabelRefused = { [weak self] refusal in
             self?.say(
                 "Posthouse couldn’t save that label",

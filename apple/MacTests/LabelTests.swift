@@ -120,11 +120,11 @@ private final class LabelsWindow {
 
 extension NSMenu {
     @MainActor
-    fileprivate var titles: [String] { items.filter { !$0.isSeparatorItem }.map(\.title) }
+    var titles: [String] { items.filter { !$0.isSeparatorItem }.map(\.title) }
 
     /// Chooses the item with this title.
     @MainActor
-    fileprivate func choose(_ title: String) throws {
+    func choose(_ title: String) throws {
         let item = try #require(items.first { $0.title == title })
         _ = item.target?.perform(item.action, with: item)
     }

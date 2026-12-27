@@ -77,6 +77,50 @@ private struct Mail {
     #expect(mail.said.lines == ["Marked as read", "Marked as unread", "Marked as read"])
 }
 
+/// `UndoManager` drops the oldest once there are too many, and all of them when it is told to.
+@MainActor
+@Test func aChangeIsForgottenWithItsPlaceInTheUndoStack() async throws {
+    let mail = try Mail()
+    mail.undo.levelsOfUndo = 2
+    mail.undo.groupsByEvent = false
+    for _ in 0..<5 {
+        mail.undo.beginUndoGrouping()
+        await mail.mark(.starred)
+        mail.undo.endUndoGrouping()
+    }
+    #expect(mail.session.actions.undoable == 2)
+
+    mail.undo.undo()
+    await mail.session.actions.finish()
+    // The one before, and the redo.
+    #expect(mail.session.actions.undoable == 2)
+    #expect(mail.flags == [[], []])
+
+    mail.undo.removeAllActions()
+    #expect(mail.session.actions.undoable == 0)
+}
+
+/// One in Trash stays though it was emptied, and so does what can be undone of it.
+@MainActor
+@Test(arguments: [false, true])
+func anEmptiedDraftTakesWhatWasDoneToItOutOfTheUndoStack(stays: Bool) async throws {
+    let mail = try Mail()
+    let (engine, draft) = (mail.engine, UUID())
+    let trash = MailLabel(id: UUID(), version: 1, name: "Trash", role: .trash)
+    engine.moreLabels = [trash]
+    engine.threadMessages[mail.newest.threadId] = [mail.newest]
+    engine.draftStates[draft] = DraftState(
+        messageId: mail.newest.id, place: .server, isListed: true, inTrash: stays)
+    await mail.mark(.starred)
+    if stays { engine.threadMessages[mail.newest.threadId]![0].labels = [trash.id] }
+
+    let isDone = await mail.session.actions.deleteEmptied(
+        draft: draft, mailboxID: engine.mailbox.id)
+
+    #expect(isDone && engine.threadMessages[mail.newest.threadId]!.isEmpty != stays)
+    #expect(mail.undo.canUndo == stays)
+}
+
 @MainActor
 @Test func quickChangesEachBuildOnTheOneBefore() async throws {
     let mail = try Mail()

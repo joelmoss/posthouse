@@ -1149,6 +1149,13 @@ extension DeletingWindow {
         controller.validateMenuItem(NSMenuItem(title: "", action: action, keyEquivalent: ""))
     }
 
+    /// What the menu on the header of this one of `messages` offers.
+    fileprivate func messageMenu(_ index: Int) throws -> NSMenu {
+        let menu = try #require(try messageView(index).header.menu)
+        menu.delegate?.menuNeedsUpdate?(menu)
+        return menu
+    }
+
     /// How many of `messages` are left in each Thread.
     fileprivate var left: [Int] { threads.map { engine.threadMessages[$0]!.count } }
 }
@@ -1164,7 +1171,7 @@ private let messageForever = #selector(MainWindowController.deleteMessageForever
     window.controller.listController.openSelected()
     window.window.makeFirstResponder(try window.messageView(2).header)
     #expect(!window.isOffered(forever) && !window.isOffered(messageForever))
-    #expect(try window.messageView(2).foreverButton.isHidden)
+    #expect(try window.messageMenu(2).titles == ["Delete Message"])
 
     // One Message in Trash, shown among the others of its Thread.
     try window.messageView(2).moveButton.performClick(nil)
@@ -1173,11 +1180,14 @@ private let messageForever = #selector(MainWindowController.deleteMessageForever
     let view = try window.messageView(2)
     window.window.makeFirstResponder(view.header)
     #expect(!window.isOffered(forever) && window.isOffered(messageForever))
-    #expect(!view.foreverButton.isHidden && view.foreverButton.isEnabled)
-    #expect(view.junkButton.isHidden)
-    #expect(view.foreverButton.accessibilityLabel() == "Delete Message Forever…")
+    let menu = try window.messageMenu(2)
+    #expect(menu.titles == ["Move Message Out of Trash", "Delete Message Forever…"])
+    // A line sets it apart.
+    #expect(menu.items[1].isSeparatorItem && menu.items[2].isEnabled)
+    // Only the menus offer it, by name.
+    #expect(view.junkButton.isHidden && view.editButton.isHidden)
     let question = Question(window)
-    view.foreverButton.performClick(nil)
+    try menu.choose("Delete Message Forever…")
     try await window.settle()
 
     #expect(question.asked.map(\.messageText) == ["Delete this message forever?"])
@@ -1281,6 +1291,178 @@ func mailThatLeavesTrashWhileThePersonIsAskedStaysAndTheyAreTold(leaving: Int) a
     await window.session.actions.finish()
 
     #expect(window.left == [3, 1, 1] && question.told == ["Nothing was deleted"])
+}
+
+/// Nothing the engine did says so, as nothing changed.
+@MainActor
+@Test func whatTheEngineLeftInTrashCanBeActedOnAgain() async throws {
+    let window = try await DeletingWindow(trashed: [0])
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    let question = Question(window)
+    let (engine, thread) = (window.engine, window.threads[0])
+    window.window.makeFirstResponder(try window.messageView(1).header)
+    let button = try window.messageView(1).moveButton
+    engine.onFlag = { engine.threadMessages[thread]![1].labels.removeLast() }
+    window.controller.deleteMessageForever(nil)
+    #expect(!button.isEnabled && window.pane.reader.messages.count == 3)
+    await window.session.actions.finish()
+
+    #expect(window.left == [3, 1, 1] && question.told == ["Nothing was deleted"])
+    #expect(button.isEnabled)
+}
+
+@MainActor
+@Test func oneMessageIsDeletedForGoodFromTheMenuAndTheRestOfItsThreadStays() async throws {
+    let window = try await DeletingWindow(trashed: [0, 1])
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    let question = Question(window)
+    window.window.makeFirstResponder(try window.messageView(1).header)
+    #expect(window.isOffered(messageForever))
+
+    window.controller.deleteMessageForever(nil)
+    try await window.settle()
+
+    #expect(question.asked.map(\.messageText) == ["Delete this message forever?"])
+    #expect(window.left == [2, 1, 1] && window.engine.deletions == [[window.messages[1].id]])
+    #expect(window.pane.reader.shown?.threadID == window.threads[0])
+    #expect(window.pane.reader.messages.map(\.id) == [0, 2].map { window.messages[$0].id })
+    #expect(window.list.selectedThreadID == window.threads[0] && window.list.count == 2)
+}
+
+/// The Thread has mail in Trash and mail in the Inbox.
+@MainActor
+@Test(arguments: [true, false])
+func theQuestionSaysThatTheRestOfTheThreadStays(byKey: Bool) async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.engine.threadMessages[window.threads[0]]![0].labels.append(window.trash.id)
+    try await window.settle()
+    window.list.show(window.trashView)
+    window.window.makeFirstResponder(window.table)
+    window.select(0)
+    window.controller.listController.openSelected()
+    let question = Question(window)
+
+    if byKey {
+        window.table.keyDown(with: try key("#", code: 42))
+    } else {
+        window.controller.deleteForever(nil)
+    }
+    try await window.settle()
+
+    #expect(question.asked.count == 1)
+    let says = question.asked[0].informativeText
+    #expect(says.hasSuffix("The rest of the thread isn’t in Trash, and stays."))
+    #expect(window.left == [2, 1, 1])
+    #expect(window.engine.deletions == [[window.messages[0].id]])
+}
+
+@MainActor
+@Test func nothingIsDeletedForGoodWithNoTrashOrWhileSigningOut() async throws {
+    let window = try await DeletingWindow(trashed: [1])
+    defer { window.controller.close() }
+    window.select(0)
+    window.controller.listController.openSelected()
+    window.window.makeFirstResponder(window.pane.documentView)
+    func offered() throws -> [Bool] {
+        let menu = try window.messageMenu(3).items.last
+        return [window.isOffered(forever), window.isOffered(messageForever), menu!.isEnabled]
+    }
+    #expect(try offered() == [true, true, true])
+    var beeps = 0
+    window.controller.beep = { beeps += 1 }
+
+    let asking = ReadingTime()
+    window.engine.onSignOut = { try? await asking.wait() }
+    window.engine.signOutError = .Offline
+    let signOut = Task { try await window.session.signOut(warnedOf: 0) }
+    try await until { window.session.isSigningOut && asking.begun > 0 }
+    try await until { !((try? offered())?.contains(true) ?? true) }
+    // The window records a failure if it asks.
+    window.controller.deleteForever(nil)
+    window.controller.deleteMessageForever(nil)
+    try window.messageMenu(3).choose("Delete Message Forever…")
+    #expect(beeps == 3)
+    asking.end()
+    _ = try? await signOut.value
+    try await until { (try? offered()) == [true, true, true] }
+
+    window.engine.moreLabels = []
+    window.events.yield(.viewsChanged([window.engine.inbox, window.trashView]))
+    try await until {
+        !window.isOffered(forever) && !window.isOffered(messageForever)
+            && (try? window.messageMenu(3).titles.contains("Delete Message Forever…")) != true
+    }
+    window.controller.deleteForever(nil)
+    window.controller.deleteMessageForever(nil)
+    #expect(beeps == 5 && window.engine.deletions.isEmpty)
+}
+
+@MainActor
+@Test(.enabled(if: windowsMayShow))
+func aSecondQuestionIsRefusedWhileOneIsUp() async throws {
+    let window = try await DeletingWindow(trashed: [0])
+    window.select(0)
+    window.controller.ask = { $0.ask(on: $1, answered: $2) }
+    var beeps = 0
+    window.controller.beep = { beeps += 1 }
+    window.window.orderFront(nil)
+
+    window.controller.deleteForever(nil)
+    try await until { window.window.attachedSheet != nil }
+    let first = window.window.attachedSheet
+    #expect(!window.isOffered(forever) && !window.isOffered(messageForever))
+    window.controller.deleteForever(nil)
+
+    #expect(beeps == 1 && window.window.attachedSheet === first)
+    #expect(window.window.sheets.count == 1)
+    window.window.closeWithItsSheets()
+}
+
+/// It wasn't there when the person was asked how many should go.
+@MainActor
+@Test func mailThatReachesTrashWhileThePersonIsAskedStays() async throws {
+    let window = try DeletingWindow()
+    defer { window.controller.close() }
+    window.engine.threadMessages[window.threads[0]]![0].labels.append(window.trash.id)
+    try await window.settle()
+    window.list.show(window.trashView)
+    window.select(0)
+    let question = Question(window)
+    question.meanwhile = {
+        window.engine.threadMessages[window.threads[0]]![1].labels.append(window.trash.id)
+    }
+
+    window.controller.deleteForever(nil)
+    await window.session.actions.finish()
+
+    #expect(window.left == [2, 1, 1] && question.told == [])
+    #expect(window.engine.deletions == [[window.messages[0].id]])
+}
+
+@MainActor
+@Test func aDraftWhoseTextChangesWhileThePersonIsAskedStaysAndTheyAreTold() async throws {
+    let window = try await DeletingWindow(trashed: [1])
+    defer { window.controller.close() }
+    let drafts = aLabel("Drafts", .drafts)
+    window.engine.moreLabels.append(drafts)
+    window.engine.threadMessages[window.threads[1]]![0].labels.append(drafts.id)
+    try await window.settle()
+    window.select(0)
+    let question = Question(window)
+    question.meanwhile = {
+        window.engine.threadMessages[window.threads[1]]![0].raw = "what another Mac wrote"
+    }
+
+    window.controller.deleteForever(nil)
+    await window.session.actions.finish()
+
+    #expect(window.left == [3, 1, 1] && question.told == ["Nothing was deleted"])
+    #expect(window.engine.deletions.isEmpty)
 }
 
 @MainActor

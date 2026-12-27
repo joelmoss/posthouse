@@ -187,6 +187,9 @@ public enum VoiceOver {
 public final class MailActions {
     /// Called when a change the person asked for couldn't be kept, so it won't happen.
     public var onFailure: (() -> Void)?
+    /// Called once a move or a deletion that was asked for has been made, or won't be. If it
+    /// changed nothing, nothing else says so.
+    public var onSettled: (() -> Void)?
     /// Called when a Label couldn't have the name asked for after all, as when another Device's has
     /// just come with it.
     public var onLabelRefused: ((LabelRefusal) -> Void)?
@@ -212,8 +215,8 @@ public final class MailActions {
         var deletes: () -> Set<Uuid> = { [] }
     }
 
-    /// A change that can be undone, or made again. `UndoManager` keeps no hold of it, so `steps`
-    /// does.
+    /// A change that can be undone, or made again. What `UndoManager` was given to do holds it, and
+    /// nothing else, so it goes with that, whoever drops it.
     @MainActor
     private final class Step {
         let change: Change
@@ -224,7 +227,9 @@ public final class MailActions {
             self.undo = undo
         }
     }
-    private var steps: [Step] = []
+    private let steps = NSHashTable<Step>.weakObjects()
+    /// How many changes are kept to be undone, or made again.
+    var undoable: Int { autoreleasepool { steps.allObjects.count } }
 
     init(session: Session) {
         self.session = session
@@ -556,14 +561,12 @@ public final class MailActions {
 
     /// Takes out of the undo stack what is only for mail that has gone.
     private func forgetUndos(_ engine: Engine) {
-        steps.removeAll { step in
-            guard let undo = step.undo else { return true }
+        for step in steps.allObjects {
             let (change, mailboxID) = (step.change, step.change.mailboxID)
             guard let now = try? engine.now(change.messageIDs, asOf: change.at, in: mailboxID),
                 let held = try? engine.messages(now, in: mailboxID), held.isEmpty
-            else { return false }
-            undo.removeAllActions(withTarget: step)
-            return true
+            else { continue }
+            step.undo?.removeAllActions(withTarget: step)
         }
     }
 
@@ -579,8 +582,10 @@ public final class MailActions {
                 else { return [] }
                 return [now.messageId]
             })
-        let deleting = enqueue(byPerson: false, pending: pending) { _, engine in
+        let deleting = enqueue(byPerson: false, pending: pending) { actions, engine in
             try await engine.deleteEmptiedDraft(mailboxId: mailboxID, id: id)
+            // It may have stayed, as one in Trash does.
+            actions.forgetUndos(engine)
         }
         return await deleting?.value ?? false
     }
@@ -811,7 +816,9 @@ public final class MailActions {
             _ = await last?.value
             // Once the work is done, the store says where the mail is.
             @MainActor func settle() {
-                if let move { pending.removeAll { $0.id == move.id } }
+                guard let move else { return }
+                pending.removeAll { $0.id == move.id }
+                onSettled?()
             }
             guard let session else { return false }
             guard let engine = session.engine else {
@@ -865,11 +872,11 @@ public final class MailActions {
     /// to redo this one.
     private func offer(toUndo change: Change, called name: String, in undo: UndoManager) {
         let step = Step(change, in: undo)
-        steps.append(step)
-        undo.registerUndo(withTarget: step) { [weak undo, weak self] step in
-            guard let actions = self else { return }
-            actions.steps.removeAll { $0 === step }
-            guard actions.session?.takesChanges == true else { return }
+        steps.add(step)
+        // `UndoManager` keeps no hold of its target, but does of this.
+        undo.registerUndo(withTarget: step) { [weak undo, weak self, step] _ in
+            let change = step.change
+            guard let actions = self, actions.session?.takesChanges == true else { return }
             let opposite = change.opposite
             // At once, while the undo is under way, so that it is kept as the redo.
             if let undo { actions.offer(toUndo: opposite, called: name, in: undo) }
