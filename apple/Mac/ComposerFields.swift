@@ -247,6 +247,8 @@ final class ComposerTextView: NSTextView {
         let becomes = super.becomeFirstResponder()
         if becomes, goesToEnd {
             goesToEnd = false
+            // A click says where the caret goes, so what is under the pointer mustn't move first.
+            guard NSApplication.shared.currentEvent?.type != .leftMouseDown else { return becomes }
             setSelectedRange(NSRange(location: (string as NSString).length, length: 0))
             scrollRangeToVisible(selectedRange())
         }

@@ -100,10 +100,11 @@ public final class DraftKeeper {
     /// else's.
     private weak var engine: Engine?
     private let pauses: Pauses
-    /// It was begun with this, not opened from Drafts, and no other Device has been seen to change it.
+    /// It was begun with this, not opened from Drafts.
     private var isNew = false
-    /// The raw message its Message had when that last held what was written here.
-    private var ownRaw: String?
+    /// Its Message is another Device's now, until something written here is saved. Once this has text
+    /// to be saved, the engine says only that it is here.
+    private var isReplaced = false
     /// What the engine has confirmed that it holds.
     private var written: DraftContent
     /// Where it said that is, unless it has been given something since and hasn't said.
@@ -237,18 +238,17 @@ public final class DraftKeeper {
         guard content().isSame(as: Self.nothing), !hasEnded, let engine, let session,
             case .kept(let kept) = state
         else { return }
-        if kept.isListed {
-            // What another Device has made of it stays, and nothing typed here goes in its place.
-            guard isNew, let message = message(of: kept), message.raw == ownRaw else {
-                return await save()
-            }
-        }
-        if kept.isListed, !kept.inTrash,
-            let threadID = try? engine.threadOf(mailboxId: mailboxID, messageId: kept.messageId)
-        {
-            // The server can't be asked to forget it, so what it was given goes to Trash.
+        if kept.isListed, !kept.inTrash, !isReplaced {
+            // The server can't be asked to forget it, so it goes to Trash, once it is saved with nothing
+            // in it. If another Device has saved it meanwhile, which this Mac may not have heard of, the
+            // server keeps this one apart from that, and the delete goes with this one.
+            await save()
+            guard content().isSame(as: written), problem == nil, case .kept(let saved) = state,
+                let threadID = try? engine.threadOf(
+                    mailboxId: mailboxID, messageId: saved.messageId)
+            else { return }
             session.actions.move(
-                .delete, mailboxID: mailboxID, threadID: threadID, messageID: kept.messageId,
+                .delete, mailboxID: mailboxID, threadID: threadID, messageID: saved.messageId,
                 undo: nil)
             await session.actions.finish()
         }
@@ -359,31 +359,16 @@ public final class DraftKeeper {
         do {
             let kept = try engine.draftState(mailboxId: mailboxID, id: id)
             state = kept.map { .kept($0) } ?? .none
-            noteWhose()
+            switch kept?.place {
+            case .replaced: isReplaced = true
+            case .server, .waiting: isReplaced = false
+            case .here, nil: break
+            }
         } catch EngineError.SignedOut {
             isRefused = true
         } catch {
             session?.report(.warn, "couldn't read how far a draft has got: \(error)")
         }
-    }
-
-    /// Notes whose text its Message has. Once this has text to be saved, the engine says only that it
-    /// is here, and nothing of what another Device has done.
-    private func noteWhose() {
-        guard isNew, case .kept(let kept) = state else { return }
-        switch kept.place {
-        case .server, .waiting: ownRaw = message(of: kept)?.raw ?? ownRaw
-        case .replaced: isNew = false
-        case .here: break
-        }
-    }
-
-    private func message(of kept: DraftState) -> Message? {
-        guard let engine,
-            let threadID = try? engine.threadOf(mailboxId: mailboxID, messageId: kept.messageId),
-            let thread = try? engine.thread(mailboxId: mailboxID, threadId: threadID)
-        else { return nil }
-        return thread.first { $0.id == kept.messageId }
     }
 
     private func refresh() {

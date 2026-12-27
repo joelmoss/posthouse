@@ -654,9 +654,9 @@ supports macOS 26 and later.
   line at the foot says how far the draft has got, and why it waits. VoiceOver hears that line only
   when there is something to do. Signing out waits the same three seconds, before it counts what would
   be lost.
-- **One begun and then emptied** goes as its window closes, as if it had never been begun. What had
-  already been saved of it goes to Trash, since the server can't be asked to forget it. One opened
-  from Drafts and emptied stays, and so does one that another Device has changed.
+- **One begun and then emptied** goes as its window closes, as if it had never been begun. If it had
+  already been saved, an empty draft goes to Trash, since the server can't be asked to forget it. One
+  opened from Drafts and emptied stays, and so does what another Device has made of it.
 - **Nothing that syncs changes an open draft.** Its text is set once, as the window opens.
 - **An input method's unfinished word** is left alone. It is kept on this Mac as it shows, within the
   same second as other typing. Nothing is saved to the server until it is done, and until then the

@@ -373,10 +373,12 @@ public final class Reader {
         threadChanged()
         watchReading()
         // Back online: bodies that couldn't download try again.
-        if case .idle = session.status {
+        switch session.status {
+        case .idle, .draftsWaiting:
             for id in open where bodies[id] == .failed(.offline) {
                 retry(id)
             }
+        case .syncing, .offline, .upgradeRequired, .failing: break
         }
     }
 

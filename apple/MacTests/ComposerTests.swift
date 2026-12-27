@@ -802,7 +802,7 @@ enum Standing: CaseIterable {
 
     #expect(desk.composers.windows.count == 2)
     #expect(desk.composers.windows[0].composer.from.stringValue == "joel@example.com")
-    #expect(desk.composers.windows[0].keeper.status == .here)
+    #expect(desk.composers.windows[0].keeper.loss == .wayBack)
     #expect(desk.composers.windows[1].composer.from.isHidden)
 }
 

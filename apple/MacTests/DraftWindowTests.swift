@@ -208,13 +208,15 @@ func aDraftErasedBeforeItsWindowClosesIsTakenOut(erased: Erased) async throws {
     }
     view.selectAll(nil)
     view.delete(nil)
+    // Saved empty before it is deleted, so that the server can tell it from another Device's.
+    engine.onSave = { #expect(engine.labelChanges.isEmpty) }
 
     let closing = Work { await controller.finishAndClose() }
 
     #expect(try await closing.end())
     #expect(office.asked.isEmpty)
     #expect(engine.draftStates[controller.keeper.id] == nil)
-    #expect(engine.draftCalls.filter { $0 == "save" }.count == saves, "no empty draft is saved")
+    #expect(engine.draftCalls.filter { $0 == "save" }.count == saves + (erased == .saved ? 1 : 0))
     let trash = try #require(Office.labels.first { $0.role == .trash })
     let isInTrash = try message.map {
         try #require(engine.threadMessages[$0.threadId]?.first).labels.contains(trash.id)
@@ -222,11 +224,11 @@ func aDraftErasedBeforeItsWindowClosesIsTakenOut(erased: Erased) async throws {
     #expect(isInTrash == [.unkept: nil, .kept: false, .saved: true][erased])
 }
 
-/// When another Device saves the draft: this window can hear of it, or have text of its own to be saved,
-/// and then the engine says only that. The window closes with its empty text not yet kept, kept, or saved.
+/// The window closes with its empty text not yet kept, kept, or saved, which makes it a draft of its own.
+/// The engine sees to it when this Mac hasn't heard of the other Device's save.
 @MainActor
-@Test(arguments: [true, false], ["not kept", "kept", "saved"])
-func whatAnotherDeviceMadeOfADraftNeverGoesToTrash(isHeardOf: Bool, emptyIs: String) async throws {
+@Test(arguments: ["not kept", "kept", "saved"])
+func whatAnotherDeviceMadeOfADraftNeverGoesToTrash(emptyIs: String) async throws {
     let office = try Office()
     let engine = office.engine
     let controller = try office.begin()
@@ -234,46 +236,33 @@ func whatAnotherDeviceMadeOfADraftNeverGoesToTrash(isHeardOf: Bool, emptyIs: Str
     typeIn("oops", into: view)
     await keeper.finish()
     let drafts = try #require(Office.labels.first { $0.role == .drafts })
-    var message = aMessage(raw: "from here", labels: [drafts.id])
+    var message = aMessage(raw: "from there", labels: [drafts.id])
     message.id = try #require(engine.draftStates[keeper.id]).messageId
     engine.threadMessages[message.threadId] = [message]
-    #expect(keeper.loss == .nothing)
-
-    message.raw = "from there"
-    if isHeardOf {
-        engine.draftStates[keeper.id]?.place = .replaced
-        engine.threadMessages[message.threadId] = [message]
-        office.events.yield(.viewsChanged([engine.inbox]))
-        try await until { keeper.status == .replaced }
-    } else {
-        engine.saveError = .Bug(reason: "busy")
-        typeIn("!", into: view)
-        await keeper.finish()
-        engine.saveError = nil
-        engine.threadMessages[message.threadId] = [message]
-    }
+    engine.draftStates[keeper.id]?.place = .replaced
+    office.events.yield(.viewsChanged([engine.inbox]))
+    try await until { keeper.status == .replaced }
     view.selectAll(nil)
     view.delete(nil)
+    var copy = aMessage(raw: "empty", labels: [drafts.id])
+    copy.id = UUID()
     if emptyIs == "kept" {
         engine.saveError = .Bug(reason: "busy")
         await keeper.finish()
         engine.saveError = nil
     } else if emptyIs == "saved" {
         await keeper.finish()
-        // The server keeps it as a draft of its own.
-        var copy = aMessage(raw: "empty", labels: [drafts.id])
-        copy.id = UUID()
         engine.threadMessages[copy.threadId] = [copy]
         engine.draftStates[keeper.id]?.messageId = copy.id
     }
 
     let closing = Work { await controller.finishAndClose() }
+
     #expect(try await closing.end())
     #expect(engine.threadMessages[message.threadId] == [message])
-    if isHeardOf {
-        #expect(engine.labelChanges.isEmpty)
-        #expect(engine.draftCalls.last == "save", "it closes the ordinary way")
-    }
+    #expect(engine.draftStates[keeper.id] == nil)
+    let moved = engine.labelChanges.flatMap { $0 }.flatMap(\.messageIds)
+    #expect(moved == (emptyIs == "saved" ? [copy.id] : []))
 }
 
 @MainActor
@@ -365,6 +354,29 @@ func aLongLineOpensAtItsStart() async throws {
     typeIn("!", into: composer.to.textView)
     #expect(composer.to.textView.string == people + "!")
     #expect(composer.to.contentView.bounds.minY > 0)
+
+    // A click lands on what it was aimed at, since nothing moves under it.
+    NSApp.setActivationPolicy(.regular)
+    NSApp.finishLaunching()
+    NSApp.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
+    try await pump { NSApp.keyWindow === window }
+    let cc = composer.cc.textView
+    let aim = cc.convert(NSPoint(x: 30, y: 12), to: nil)
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let click = try #require(
+            NSEvent.mouseEvent(
+                with: type, location: aim, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        NSApp.postEvent(click, atStart: false)
+    }
+    let down = NSApp.nextEvent(
+        matching: .leftMouseDown, until: .now + 5, inMode: .default, dequeue: true)
+    window.sendEvent(try #require(down))
+    #expect(window.firstResponder === cc)
+    #expect(composer.cc.contentView.bounds.minY == 0)
+    #expect(cc.selectedRange().location < 20)
     window.closeWithItsSheets()
     office.windows.main?.close()
 }

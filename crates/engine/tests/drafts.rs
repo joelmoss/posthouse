@@ -547,6 +547,42 @@ async fn what_waits_behind_a_conflict_follows_the_copy() {
     assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
 }
 
+/// As the app does when a draft begun in a window is emptied and closed: the empty text is saved, then
+/// deleted. Another Mac has gone on with the draft, and this one hasn't heard.
+#[tokio::test(start_paused = true)]
+async fn a_draft_emptied_and_deleted_takes_nothing_of_another_macs() {
+    for is_offline in [true, false] {
+        let mac = Mac::new().await;
+        let draft = Uuid::now_v7();
+        mac.write_and_save(draft, "start").await;
+        let original = mac.message(draft);
+        if is_offline {
+            mac.go_offline().await;
+        }
+        mac.save_elsewhere(original, "theirs");
+        let nothing = DraftContent::default();
+        let written = mac.engine.write_draft(mac.mailbox, draft, nothing);
+        written.await.unwrap();
+        mac.save(draft).await;
+        mac.label(mac.message(draft), LabelRole::Trash).await;
+        let discarded = mac.engine.discard_draft(mac.mailbox, draft);
+        discarded.await.unwrap();
+
+        if is_offline {
+            mac.go_online().await;
+        } else {
+            mac.idle_after(|| mac.engine.sync_now()).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+        assert!(!mac.server.labels(mac.mailbox, original).contains(&trash));
+        assert_eq!(mac.on_server(), ["", "theirs"]);
+        assert_eq!(mac.listed(LabelRole::Drafts), ["About theirs"]);
+        assert_eq!(mac.listed(LabelRole::Trash), [""]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn deleting_a_draft_is_not_undone_by_a_save_on_its_way() {
     let mac = Mac::new().await;

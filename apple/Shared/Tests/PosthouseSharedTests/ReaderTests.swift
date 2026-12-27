@@ -128,8 +128,10 @@ import Testing
     #expect(reader.isOpen(older.id))
 }
 
+/// A draft that can't be saved keeps no mail from being read.
 @MainActor
-@Test func aBodyThatCouldntDownloadTriesAgainOnceSynced() async throws {
+@Test(arguments: [SyncStatus.idle, .draftsWaiting(retryAt: .now)])
+func aBodyThatCouldntDownloadTriesAgainOnceSynced(status: SyncStatus) async throws {
     let (session, engine, events) = try aSignedInSession()
     let message = aMessage()
     engine.threadMessages[message.threadId] = [message]
@@ -138,7 +140,7 @@ import Testing
     await waitUntil { reader.body(of: message.id) == .failed(.offline) }
 
     engine.bodies[message.id] = Body(html: "<p>Hi</p>", hasRemoteContent: false)
-    events.yield(.status(.idle))
+    events.yield(.status(status))
 
     await waitUntil { reader.body(of: message.id) != .failed(.offline) }
     await waitUntil { reader.body(of: message.id) != .loading }
