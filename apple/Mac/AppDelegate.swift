@@ -80,11 +80,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return .terminateLater
     }
 
-    /// A click in the Dock brings the mail back, or sign-in, when only a draft's window is open.
+    /// A click in the Dock brings the mail back, or sign-in, if its window was closed.
     func applicationShouldHandleReopen(
         _ sender: NSApplication, hasVisibleWindows: Bool
     ) -> Bool {
-        if !windows.isCurrentVisible { windows.showCurrent() }
+        windows.reopen()
         return true
     }
 

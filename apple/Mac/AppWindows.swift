@@ -88,8 +88,13 @@ final class AppWindows {
         if let current = main ?? small { show(current) }
     }
 
-    /// Whether that window is on screen.
-    var isCurrentVisible: Bool { (main ?? small)?.window?.isVisible == true }
+    /// Brings it back as the app is opened again, such as by a click in the Dock, if it was closed.
+    /// One in the Dock stays there, or it would take the keyboard from a draft.
+    func reopen() {
+        guard let window = (main ?? small)?.window, !window.isVisible, !window.isMiniaturized
+        else { return }
+        showCurrent()
+    }
 
     /// Quits from a button. AppKit would end the app at once if code asked it to again while it waits
     /// for an answer about a draft.
