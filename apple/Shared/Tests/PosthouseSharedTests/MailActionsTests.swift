@@ -1163,6 +1163,32 @@ private struct Outgoing {
     #expect(session.unsentActions == 0)
 }
 
+/// The app stays for one that waits, or it would go only once Posthouse was next opened.
+@MainActor
+@Test func aSessionKnowsWhetherAMessageWaitsToBeSent() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let drafts = aLabel("Drafts", .drafts)
+    engine.moreLabels = [drafts]
+    let view = MailView(mailboxId: engine.mailbox.id, labelId: drafts.id)
+    func row(isSending: Bool) -> Row {
+        Row(
+            threadId: UUID(), sortedAt: .now, receivedAt: .now, subject: "", snippet: "",
+            people: [], messageCount: 1, unread: false, starred: false, isSending: isSending)
+    }
+    engine.viewRows[view] = (1...60).map { _ in row(isSending: false) }
+    #expect(!session.hasMessageWaiting)
+    // Sending an old draft leaves it where it is in the list.
+    engine.viewRows[view]?.append(row(isSending: true))
+    #expect(session.hasMessageWaiting)
+    engine.viewRows[view] = []
+    engine.failNextRows = true
+    #expect(session.hasMessageWaiting, "one may")
+
+    events.yield(.signedOut(.signedOut))
+    await waitUntil { session.engine == nil }
+    #expect(!session.hasMessageWaiting)
+}
+
 @MainActor
 @Test func aDismissedChangeStaysGoneThoughAnotherIsGivenUpBeforeTheStoreForgetsIt() async throws {
     let engines = FakeEngines()

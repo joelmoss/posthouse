@@ -67,7 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        windows.quitsWithLastWindow
     }
 
     /// Keeps what has been typed into the drafts open, and asks about what can't be. AppKit waits,

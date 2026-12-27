@@ -31,6 +31,8 @@ final class AppWindows {
     private var toldUnsentUpTo: Int64 = 0
     /// Draws the person to the app, if they are in another.
     var attract: () -> Void = { NSApp.requestUserAttention(.informationalRequest) }
+    /// Puts this on the app's icon in the Dock, or takes it off.
+    var badge: (String?) -> Void = { NSApp.dockTile.badgeLabel = $0 }
 
     /// `device` is what this Mac signs in as.
     init(session: Session, device: NewDevice) {
@@ -40,7 +42,13 @@ final class AppWindows {
         leaving = Leaving(session: session, composers: composers)
         leaving.askToSignOut = { [weak self] in await self?.askToSignOut(unsent: $0) ?? false }
         leaving.onFailure = { [weak self] in await self?.signOutFailed($0) }
+        watchUnsent()
     }
+
+    /// Whether closing the last window quits the app. Not while a message waits to be sent, or it
+    /// would go only once the app was next opened. Nor until the person has read of one that
+    /// wasn't, which the app's icon tells of.
+    var quitsWithLastWindow: Bool { unsent.isEmpty && !session.hasMessageWaiting }
 
     /// Shows the window for the session's state, then watches for it to change.
     func showForState() {
@@ -62,7 +70,9 @@ final class AppWindows {
             small?.window?.closeWithItsSheets()
             small = nil
             composers.openStranded()
-            watchUnsent()
+            // Each store counts its own.
+            toldUnsentUpTo = 0
+            tellOfUnsent()
         case .signedOut:
             // A new screen each time, so no address or password is left over, unless only the line
             // saying why has changed.
@@ -81,19 +91,31 @@ final class AppWindows {
         }
     }
 
-    /// Whoever sent a message has long closed its window as the server refuses it. The main window
-    /// says so, and comes back for that if it was closed too, behind a draft being written.
+    /// The messages that weren't sent, which the person has yet to dismiss.
+    private var unsent: [DroppedAction] { session.droppedActions.filter { $0.unsent != nil } }
+
     private func watchUnsent() {
-        let unsent = withObservationTracking {
-            session.droppedActions.filter { $0.unsent != nil }.map(\.position)
+        withObservationTracking {
+            _ = session.droppedActions
         } onChange: { [weak self] in
-            Task { @MainActor in self?.watchUnsent() }
+            Task { @MainActor in
+                self?.watchUnsent()
+                self?.tellOfUnsent()
+            }
         }
-        guard let newest = unsent.max() else { return }
-        guard newest > toldUnsentUpTo else { return }
+    }
+
+    /// Whoever sent a message has long closed its window as the server refuses it. The main window
+    /// says so, and comes back for that if it was closed too, behind a draft being written. One in
+    /// the Dock stays there, so the app's icon says how many there are.
+    private func tellOfUnsent() {
+        let unsent = unsent
+        badge(unsent.isEmpty ? nil : unsent.count.formatted())
+        guard let main, let newest = unsent.map(\.position).max(), newest > toldUnsentUpTo
+        else { return }
         toldUnsentUpTo = newest
         attract()
-        if let main, let window = main.window, !window.isVisible, !window.isMiniaturized {
+        if let window = main.window, !window.isVisible, !window.isMiniaturized {
             showNew(main)
         }
     }

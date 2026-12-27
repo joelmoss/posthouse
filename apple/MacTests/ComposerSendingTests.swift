@@ -289,33 +289,131 @@ private final class Outbox {
     #expect(outbox.session.droppedActions.isEmpty)
 }
 
+/// A change to send a message that was given up, which is all the app is told.
+private func notSent(_ position: Int64, _ why: UnsentReason = .tooOld) -> DroppedAction {
+    DroppedAction(
+        position: position, add: [], remove: [], addLabels: [], removeLabels: [], labelChange: nil,
+        messageCount: 1, subject: "Lunch", savesDraft: false, reason: .tooOld,
+        unsent: Unsent(why: why, draft: nil))
+}
+
+/// The app's windows, and what the person is shown of messages that weren't sent.
+@MainActor
+private final class Told {
+    let office: Office
+    var attracted = 0
+    var badge: String?
+    var mains: Int { office.shown.count { $0 is MainWindowController } }
+
+    init() throws {
+        office = try Office()
+        office.windows.attract = { [weak self] in self?.attracted += 1 }
+        office.windows.badge = { [weak self] in self?.badge = $0 }
+    }
+
+    func drop(_ dropped: [DroppedAction]) {
+        office.engine.dropped = dropped
+        office.events.yield(.actionsDropped)
+    }
+}
+
 /// The main window was closed while another draft was written, so nothing else would say so.
 @MainActor
 @Test func aMessageThatWasntSentBringsBackTheMainWindow() async throws {
-    let outbox = try Outbox()
-    let device = NewDevice(name: "Mac", platform: .mac)
-    let windows = AppWindows(session: outbox.session, device: device)
-    var shown = 0
-    var attracted = 0
-    windows.show = { if $0 is MainWindowController { shown += 1 } }
-    windows.attract = { attracted += 1 }
-    windows.showForState()
-    #expect(shown == 1)
-    let unsent = DroppedAction(
-        position: 3, add: [], remove: [], addLabels: [], removeLabels: [], labelChange: nil,
-        messageCount: 1, subject: "Lunch", savesDraft: false, reason: .tooOld,
-        unsent: Unsent(why: .tooOld, draft: nil))
-    outbox.engine.dropped = [unsent]
-    outbox.events.yield(.actionsDropped)
-    try await until { attracted == 1 }
-    #expect(shown == 2)
+    let told = try Told()
+    #expect(told.mains == 1)
+    told.drop([notSent(3)])
+    try await until { told.attracted == 1 }
+    #expect(told.mains == 2)
     // Once for each.
-    outbox.events.yield(.actionsDropped)
-    outbox.events.yield(.viewsChanged([outbox.engine.inbox]))
+    told.office.events.yield(.actionsDropped)
+    told.office.events.yield(.viewsChanged([told.office.engine.inbox]))
     for _ in 0..<50 { await Task.yield() }
-    #expect((shown, attracted) == (2, 1))
-    outbox.controller.close()
-    windows.main?.close()
+    #expect((told.mains, told.attracted) == (2, 1))
+    told.office.windows.main?.close()
+}
+
+/// The window may be in the Dock, where it stays, and nothing bounces while the app is in front.
+@MainActor
+@Test func theDockSaysHowManyMessagesWerentSentUntilTheyAreRead() async throws {
+    let told = try Told()
+    let star = DroppedAction(
+        position: 1, add: [.starred], remove: [], addLabels: [], removeLabels: [],
+        labelChange: nil, messageCount: 1, subject: "Lunch", savesDraft: false, reason: .tooOld)
+    told.drop([star, notSent(2)])
+    try await until { told.badge == "1" }
+    told.drop([star, notSent(2), notSent(3)])
+    try await until { told.badge == "2" }
+    // One is sent again.
+    told.drop([star, notSent(3)])
+    try await until { told.badge == "1" }
+    told.office.session.dismissDroppedActions()
+    try await until { told.badge == nil }
+    told.office.windows.main?.close()
+}
+
+/// Each store counts from one again.
+@MainActor
+@Test func aMessageThatWasntSentIsToldOfAfterSigningInAgain() async throws {
+    let told = try Told()
+    told.drop([notSent(5)])
+    try await until { told.attracted == 1 }
+    told.office.endSignIn()
+    try await until { told.office.windows.small != nil }
+    #expect(told.badge == nil)
+    try await told.office.signInAgain()
+    try await until { told.office.windows.main != nil }
+    let mains = told.mains
+
+    told.drop([notSent(1)])
+    try await until { told.attracted == 2 }
+    #expect(told.mains == mains + 1)
+    #expect(told.badge == "1")
+    told.office.windows.main?.close()
+}
+
+/// The main window was closed as the message was written. Without the app, it would wait until
+/// Posthouse is next opened, and nobody would hear that it was refused.
+@MainActor
+@Test func sendingFromTheLastWindowDoesntQuitTheApp() async throws {
+    let told = try Told()
+    let (office, engine) = (told.office, told.office.engine)
+    #expect(office.windows.quitsWithLastWindow)
+    let controller = try office.begin()
+    controller.announce = { _ in }
+    typeIn("ada@example.org", into: controller.composer.to.textView)
+    typeIn("Lunch", into: controller.composer.subject.textView)
+    let drafts = try #require(engine.moreLabels.first { $0.role == .drafts })
+    let view = MailView(mailboxId: engine.mailbox.id, labelId: drafts.id)
+    engine.onSend = {
+        engine.viewRows[view] = [
+            Row(
+                threadId: UUID(), sortedAt: .now, receivedAt: .now, subject: "Lunch", snippet: "",
+                people: [], messageCount: 1, unread: false, starred: false, isSending: true)
+        ]
+    }
+    // AppKit asks as the window has closed.
+    var quits: [Bool] = []
+    let closing = NotificationCenter.default.addObserver(
+        forName: NSWindow.willCloseNotification, object: controller.window, queue: nil
+    ) { _ in
+        MainActor.assumeIsolated { quits.append(office.windows.quitsWithLastWindow) }
+    }
+    defer { NotificationCenter.default.removeObserver(closing) }
+
+    #expect(await controller.send()?.value == true)
+    #expect(quits == [false])
+    #expect(told.mains == 1, "nobody asked for it back")
+
+    // Refused, it is told of there and then, and the app stays until that has been read.
+    engine.viewRows[view] = []
+    told.drop([notSent(1, .sendingNotAllowed)])
+    try await until { told.mains == 2 }
+    #expect(told.badge == "1")
+    #expect(!office.windows.quitsWithLastWindow)
+    office.session.dismissDroppedActions()
+    #expect(office.windows.quitsWithLastWindow)
+    office.windows.main?.close()
 }
 
 /// A message that waits is read in the reader, and Return or a double-click doesn't write in it.

@@ -404,6 +404,28 @@ public final class Session {
         }
     }
 
+    /// Whether a message waits to be sent. If the store can't say, one may.
+    public var hasMessageWaiting: Bool {
+        guard let engine else { return false }
+        do {
+            return try engine.mailboxes().contains { mailbox in
+                guard let drafts = try engine.systemLabels(of: mailbox.id).drafts else {
+                    return false
+                }
+                let view = MailView(mailboxId: mailbox.id, labelId: drafts)
+                let count = try engine.rowCount(view: view)
+                return try engine.rows(view: view, offset: 0, limit: count)
+                    .contains(where: \.isSending)
+            }
+        } catch EngineError.SignedOut {
+            // The store has gone, and the message with it.
+            return false
+        } catch {
+            report(.error, "couldn't see whether a message waits to be sent: \(error)")
+            return true
+        }
+    }
+
     /// The person has read why each change was given up.
     public func dismissDroppedActions() {
         guard let engine, let last = droppedActions.last else { return }
