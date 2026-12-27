@@ -1244,8 +1244,9 @@ async fn a_draft_sent_offline_as_a_restore_loses_it_makes_one_delivery(db: PgPoo
 }
 
 /// The Device is offline from before the send until after the restore. It either hears of the
-/// restore first, and then the message goes, or tries the send in the old History, which counts as a
-/// try, and then the Delivery is uncertain.
+/// restore first, or tries the send in the old History. The server refuses that, which is no try.
+/// Either way the message can't have gone before, so it goes now, once, whether the backup has the
+/// draft or not.
 async fn a_send_not_tried_before_a_restore(db: PgPool, has_draft: bool) {
     let office = Office::open(&db).await;
     let (mac, phone, draft) = office.saved_draft("hello").await;
@@ -1260,15 +1261,7 @@ async fn a_send_not_tried_before_a_restore(db: PgPool, has_draft: bool) {
     phone.engine.sync_now();
     phone.until_it_shows(&[], &["hello"]).await;
     assert_eq!(mac.store.dropped_actions().unwrap(), []);
-    office.hand_over().await;
-    let deliveries = office.deliveries().await;
-    assert_eq!(deliveries.len(), 1, "{deliveries:?}");
-    let went = match &*deliveries[0].1 {
-        "uncertain" => 0,
-        "handed_over" => 1,
-        other => panic!("it is {other}"),
-    };
-    assert_eq!(office.handed().len(), went);
+    office.assert_went_once("hello").await;
 }
 
 /// A server with a Mailbox that may send, and a stand-in for the outbound Postfix.
