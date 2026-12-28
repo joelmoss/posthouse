@@ -463,6 +463,38 @@ impl Engine {
         Ok(self.inner.open_draft(mailbox_id, message_id).await?.into())
     }
 
+    /// Begins a reply to a Message, with the original under it. The app chooses `id` for it, as for
+    /// `write_draft`. `utc_offset` is this Mac's at the original's date, in seconds, for the line
+    /// that says when that was written. The original and its own pictures are downloaded first if
+    /// they aren't here.
+    ///
+    /// Nothing is kept as a draft until something in it changes, a file is attached or it is sent.
+    /// Fails with `Offline`, or with `NotFound` if the original is gone, in Trash or a draft.
+    pub async fn begin_reply(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        message_id: Uuid,
+        to: ReplyTo,
+        utc_offset: i32,
+    ) -> Result<OpenDraft, EngineError> {
+        let begun = self
+            .inner
+            .begin_reply(mailbox_id, id, message_id, to.into(), utc_offset);
+        Ok(begun.await?.into())
+    }
+
+    /// Whether a reply to everyone would reach anyone that a reply to the sender doesn't.
+    pub fn can_reply_to_everyone(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<bool, EngineError> {
+        Ok(self
+            .store()?
+            .can_reply_to_everyone(mailbox_id, message_id)?)
+    }
+
     /// Moves a draft being written to Trash, with what was last typed into it, and returns what
     /// that did, as `change_labels` does. Its Message can change at any time, so only this is sure
     /// to move this draft, and not what another Device made of it.

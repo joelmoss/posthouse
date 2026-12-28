@@ -22,8 +22,8 @@ use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
 use crate::store::{
     self, AttachedFile, DraftContent, FileRefusal, FileSource, FlagDone, GivenUp, LabelChange,
-    LabelRefusal, LabelsDone, LastMe, OpenDraft, Position, SendRefusal, Store, Unwanted, View,
-    Writes,
+    LabelRefusal, LabelsDone, LastMe, OpenDraft, Position, ReplyTo, SendRefusal, Store, Unwanted,
+    View, Writes,
 };
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
@@ -911,6 +911,19 @@ impl Engine {
                 }
             })
             .await
+    }
+
+    /// Begins a reply to a Message, which the app calls `id` from then on. Downloads the original
+    /// first if it isn't here, with its own pictures.
+    pub async fn begin_reply(
+        &self,
+        _mailbox_id: Uuid,
+        _id: Uuid,
+        _message_id: Uuid,
+        _to: ReplyTo,
+        _utc_offset: i32,
+    ) -> Result<OpenDraft, EngineError> {
+        Err(EngineError::bug("replies aren't built yet"))
     }
 
     /// Runs a write that queues Actions, given the time in seconds since 1970, and returns what it

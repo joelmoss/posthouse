@@ -53,6 +53,28 @@ pub struct OpenDraft {
     pub content: DraftContent,
     /// Those attached to it, in order.
     pub files: Vec<AttachedFile>,
+    /// What it answers, if it is a reply.
+    pub quote: Option<Quote>,
+}
+
+/// Whom a reply goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyTo {
+    /// Whoever sent the original.
+    Sender,
+    /// Everyone else it went to as well.
+    Everyone,
+}
+
+/// The original under a reply, to be shown and never changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quote {
+    /// Such as `On 28 Dec 2026 at 10:04, Grace Hopper <grace@example.org> wrote:`.
+    pub attribution: String,
+    /// A whole sanitised document, without the attribution. Its CSP blocks remote content. Its own
+    /// pictures are `posthouse-part:` URLs that name the draft, or `data:` ones.
+    pub html: String,
+    pub has_remote_content: bool,
 }
 
 /// What a draft says that is too large to save, which the person has agreed to lose.
@@ -299,6 +321,7 @@ impl Written {
             id: self.id,
             content: content(&self.draft),
             files: self.files.iter().map(Kept::attached).collect(),
+            quote: None,
         }
     }
 
@@ -510,6 +533,11 @@ impl Store {
         self.readers.read(|conn| {
             Ok(Written::by_message(conn, mailbox_id, message_id)?.map(|written| written.id))
         })
+    }
+
+    /// Whether a reply to everyone would reach anyone that a reply to the sender doesn't.
+    pub fn can_reply_to_everyone(&self, _mailbox_id: Uuid, _message_id: Uuid) -> Result<bool> {
+        Ok(false)
     }
 
     /// The draft as it was last written here, or `None` if it wasn't, or if another Device has

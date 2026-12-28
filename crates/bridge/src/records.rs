@@ -1013,6 +1013,49 @@ pub struct OpenDraft {
     /// Those attached to it, in order.
     #[uniffi(default = [])]
     pub files: Vec<AttachedFile>,
+    /// What it answers, if it is a reply.
+    #[uniffi(default = None)]
+    pub quote: Option<Quote>,
+}
+
+/// Whom a reply goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ReplyTo {
+    /// Whoever sent the original.
+    Sender,
+    /// Everyone else it went to as well.
+    Everyone,
+}
+
+impl From<ReplyTo> for engine_store::ReplyTo {
+    fn from(to: ReplyTo) -> engine_store::ReplyTo {
+        match to {
+            ReplyTo::Sender => engine_store::ReplyTo::Sender,
+            ReplyTo::Everyone => engine_store::ReplyTo::Everyone,
+        }
+    }
+}
+
+/// The original under a reply, to be shown and never changed.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Quote {
+    /// Such as `On 28 Dec 2026 at 10:04, Grace Hopper <grace@example.org> wrote:`.
+    pub attribution: String,
+    /// A whole sanitised document to show read-only, without the attribution. Its CSP blocks remote
+    /// content. Its own pictures are `data:` URLs, or `posthouse-part:` ones that name the draft:
+    /// `part` serves those, given the draft's ID as the Message's.
+    pub html: String,
+    pub has_remote_content: bool,
+}
+
+impl From<engine_store::Quote> for Quote {
+    fn from(quote: engine_store::Quote) -> Quote {
+        Quote {
+            attribution: quote.attribution,
+            html: quote.html,
+            has_remote_content: quote.has_remote_content,
+        }
+    }
 }
 
 /// A file attached to a draft.
@@ -1156,6 +1199,7 @@ impl From<engine_store::OpenDraft> for OpenDraft {
                 text: c.text,
             },
             files: draft.files.into_iter().map(Into::into).collect(),
+            quote: draft.quote.map(Into::into),
         }
     }
 }
@@ -1485,6 +1529,7 @@ mod tests {
                     id: Uuid::nil(),
                     content: engine_store::DraftContent::default(),
                     files: Vec::new(),
+                    quote: None,
                 }),
                 reason: engine_store::DropReason::Rejected(protocol::Problem {
                     kind: format!("{}{name}", protocol::PROBLEM_PREFIX),

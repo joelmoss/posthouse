@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 pub use bodies::BodySource;
 pub use deleting::Unwanted;
-pub use drafts::{DraftContent, DraftPlace, DraftState, GivenUp, OpenDraft};
+pub use drafts::{DraftContent, DraftPlace, DraftState, GivenUp, OpenDraft, Quote, ReplyTo};
 pub(crate) use files::Raw;
 pub use files::{AttachedFile, FILES_DIR, FileRefusal, FileSource};
 pub use labels::LabelRefusal;
