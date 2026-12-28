@@ -5,7 +5,8 @@
 //! runtime. Every async call here goes straight to an engine call that
 //! already runs where tokio is: `body`, `part`, `set_flag`, `change_labels`,
 //! `create_label`, `rename_label`, `delete_label`, `write_draft`, `save_draft`,
-//! `open_draft`, `trash_draft`, `discard_draft`, `finish_saves`,
+//! `open_draft`, `trash_draft`, `discard_draft`, `finish_saves`, `attach_file`, `remove_file`,
+//! `restore_file`, `forget_removed_files`,
 //! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
 //! onto the engine's own runtime and await its `JoinHandle`, which any executor
 //! can poll, and `stop` only sets a flag and awaits a channel. So the bridge needs neither UniFFI's
@@ -451,7 +452,7 @@ impl Engine {
     }
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if it isn't here.
-    /// Fails with `DraftNotPlain` if it holds more than plain text, and with `DraftSending` if it
+    /// Fails with `DraftNotPlain` if it holds more than plain text and files, and with `DraftSending` if it
     /// waits to be sent.
     pub async fn open_draft(
         &self,
@@ -465,7 +466,7 @@ impl Engine {
     /// that did, as `change_labels` does. Its Message can change at any time, so only this is sure
     /// to move this draft, and not what another Device made of it.
     ///
-    /// `giving_up` is what the draft says, if that is too large to save and the person has agreed
+    /// `giving_up` is what the draft says and has, if that is too large to save and the person has agreed
     /// to lose it. It is forgotten with the move. If nothing moves, or the draft says anything else
     /// by now, the text stays.
     #[uniffi::method(default(giving_up = None))]
@@ -473,7 +474,7 @@ impl Engine {
         &self,
         mailbox_id: Uuid,
         id: Uuid,
-        giving_up: Option<DraftContent>,
+        giving_up: Option<GivenUp>,
     ) -> Result<LabelsDone, EngineError> {
         let giving_up = giving_up.map(Into::into);
         Ok(self
@@ -481,6 +482,72 @@ impl Engine {
             .trash_draft(mailbox_id, id, giving_up)
             .await?
             .into())
+    }
+
+    /// Attaches a file to a draft, after those it has, and begins the draft if there is none. What
+    /// the file holds is copied and on the disk before this returns, so it outlasts the app and the
+    /// file it came from. It is saved to the server with the rest of the draft.
+    ///
+    /// Fails with `FileRefused`, and changes nothing, if the message would be larger than the server
+    /// takes, or the file can't be read or kept.
+    pub async fn attach_file(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        name: String,
+        content_type: String,
+        source: FileSource,
+    ) -> Result<AttachedFile, EngineError> {
+        let source = source.into();
+        let attaching = self
+            .inner
+            .attach_file(mailbox_id, id, name, content_type, source);
+        Ok(attaching.await?.into())
+    }
+
+    /// Takes a file out of a draft. `restore_file` puts it back, until `forget_removed_files`.
+    pub async fn remove_file(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        file: Uuid,
+    ) -> Result<(), EngineError> {
+        Ok(self.inner.remove_file(mailbox_id, id, file).await?)
+    }
+
+    /// Puts back a file taken out of a draft, where it was among the others. The draft can then be
+    /// too large to be saved, until something else goes. Fails with `NotFound` if it isn't here any
+    /// more.
+    pub async fn restore_file(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        file: Uuid,
+    ) -> Result<(), EngineError> {
+        Ok(self.inner.restore_file(mailbox_id, id, file).await?)
+    }
+
+    /// Lets go of the files taken out of a draft, as its window closes and with it the way to put
+    /// them back.
+    pub async fn forget_removed_files(&self, id: Uuid) -> Result<(), EngineError> {
+        Ok(self.inner.forget_removed_files(id).await?)
+    }
+
+    /// Where what a file attached to this draft holds is, to be copied and never written. It is
+    /// named by its hash, not as the person knows it.
+    pub fn file_path(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        file: Uuid,
+    ) -> Result<Option<String>, EngineError> {
+        let path = self.store()?.file_path(mailbox_id, id, file)?;
+        Ok(path.map(|path| path.to_string_lossy().into_owned()))
+    }
+
+    /// The large uploads under way, and those waiting to go on after a failure.
+    pub fn uploads(&self) -> Vec<DraftUpload> {
+        self.inner.uploads().into_iter().map(Into::into).collect()
     }
 
     /// Forgets what was typed into a draft, once the person has agreed to lose it. What the server

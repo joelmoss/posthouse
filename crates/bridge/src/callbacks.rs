@@ -42,6 +42,8 @@ pub trait Observer: Send + Sync {
     /// These Views have new rows, or rows that changed or went.
     fn views_changed(&self, views: Vec<MailView>);
     fn status(&self, status: SyncStatus);
+    /// A large upload has begun, got further or ended. `Engine.uploads` says how far each is.
+    fn uploads_changed(&self);
     /// The outbox gave up an Action, so its effect has gone.
     /// `Engine.dropped_actions` says which, and why.
     fn actions_dropped(&self);
@@ -78,6 +80,10 @@ impl eng::Observer for ToObserver {
 
     fn status(&self, status: eng::SyncStatus) {
         self.0.status(status.into());
+    }
+
+    fn uploads_changed(&self) {
+        self.0.uploads_changed();
     }
 
     fn actions_dropped(&self) {

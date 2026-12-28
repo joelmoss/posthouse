@@ -48,7 +48,7 @@ pub enum EngineError {
     /// The draft would be larger than the server takes. It is kept here.
     #[error("the draft is too large to save")]
     DraftTooLarge,
-    /// The draft holds more than plain text, such as an attachment, which this version would lose.
+    /// The draft holds more than plain text and files, such as HTML, which this version would lose.
     #[error("this version can't edit the draft")]
     DraftNotPlain,
     /// The draft waits to be sent, so it can't be written on.
@@ -57,6 +57,9 @@ pub enum EngineError {
     /// The draft can't be sent as it is. Nothing has changed.
     #[error("the draft can't be sent as it is")]
     SendRefused { refusal: SendRefusal },
+    /// The file wasn't attached, and the draft is as it was.
+    #[error("the file can't be attached")]
+    FileRefused { refusal: FileRefusal },
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -78,6 +81,9 @@ impl From<eng::EngineError> for EngineError {
             eng::EngineError::DraftNotPlain => EngineError::DraftNotPlain,
             eng::EngineError::DraftSending => EngineError::DraftSending,
             eng::EngineError::SendRefused(refusal) => EngineError::SendRefused {
+                refusal: refusal.into(),
+            },
+            eng::EngineError::FileRefused(refusal) => EngineError::FileRefused {
                 refusal: refusal.into(),
             },
             eng::EngineError::Bug { reason } => EngineError::Bug { reason },
@@ -992,6 +998,107 @@ pub struct OpenDraft {
     /// What to call it by from now on, whatever becomes of its Message.
     pub id: Uuid,
     pub content: DraftContent,
+    /// Those attached to it, in order.
+    #[uniffi(default = [])]
+    pub files: Vec<AttachedFile>,
+}
+
+/// A file attached to a draft.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AttachedFile {
+    pub id: Uuid,
+    pub name: String,
+    /// Its MIME type.
+    pub content_type: String,
+    /// In bytes.
+    pub size: u64,
+}
+
+impl From<engine_store::AttachedFile> for AttachedFile {
+    fn from(file: engine_store::AttachedFile) -> AttachedFile {
+        AttachedFile {
+            id: file.id,
+            name: file.name,
+            content_type: file.content_type,
+            size: file.size,
+        }
+    }
+}
+
+/// What a file to attach is copied from.
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum FileSource {
+    Path { path: String },
+    Bytes { bytes: Vec<u8> },
+}
+
+impl From<FileSource> for engine_store::FileSource {
+    fn from(source: FileSource) -> engine_store::FileSource {
+        match source {
+            FileSource::Path { path } => engine_store::FileSource::Path(path.into()),
+            FileSource::Bytes { bytes } => engine_store::FileSource::Bytes(bytes),
+        }
+    }
+}
+
+/// Why a file wasn't attached. The draft is as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FileRefusal {
+    /// The message would be larger than the server takes. A file of `room` bytes would fit.
+    TooLarge { room: u64 },
+    /// It can't be read: it has gone, is a folder, or belongs to someone else.
+    Unreadable,
+    /// This Device has no room to keep it.
+    DiskFull,
+}
+
+impl From<engine_store::FileRefusal> for FileRefusal {
+    fn from(refusal: engine_store::FileRefusal) -> FileRefusal {
+        match refusal {
+            engine_store::FileRefusal::TooLarge { room } => FileRefusal::TooLarge { room },
+            engine_store::FileRefusal::Unreadable => FileRefusal::Unreadable,
+            engine_store::FileRefusal::DiskFull => FileRefusal::DiskFull,
+        }
+    }
+}
+
+/// What a draft says and has that is too large to save, which the person has agreed to lose.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GivenUp {
+    pub content: DraftContent,
+    /// What each file it has is called, in order.
+    pub files: Vec<Uuid>,
+}
+
+impl From<GivenUp> for engine_store::GivenUp {
+    fn from(given_up: GivenUp) -> engine_store::GivenUp {
+        engine_store::GivenUp {
+            content: given_up.content.into(),
+            files: given_up.files,
+        }
+    }
+}
+
+/// How far the upload of a draft's raw message has got, if that is large.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DraftUpload {
+    pub mailbox_id: Uuid,
+    /// The draft's Message.
+    pub message_id: Uuid,
+    /// How many bytes of it the server holds.
+    pub held: u64,
+    pub total: u64,
+}
+
+impl From<eng::Upload> for DraftUpload {
+    fn from(upload: eng::Upload) -> DraftUpload {
+        DraftUpload {
+            mailbox_id: upload.mailbox_id,
+            message_id: upload.message_id,
+            held: upload.held,
+            total: upload.total,
+        }
+    }
 }
 
 impl From<engine_store::OpenDraft> for OpenDraft {
@@ -1006,6 +1113,7 @@ impl From<engine_store::OpenDraft> for OpenDraft {
                 subject: c.subject,
                 text: c.text,
             },
+            files: draft.files.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -1030,6 +1138,15 @@ pub struct DraftState {
     /// so until something written here is saved, whatever `place` says.
     #[uniffi(default = false)]
     pub is_replaced: bool,
+    /// How long its raw message is with all it has now, in bytes.
+    #[uniffi(default = 0)]
+    pub length: u64,
+    /// Whether that is more than the server takes, so that it can't be saved or sent.
+    #[uniffi(default = false)]
+    pub is_too_large: bool,
+    /// The size of the largest file there is still room for.
+    #[uniffi(default = 0)]
+    pub room: u64,
 }
 
 /// Where all that has been typed into a draft is.
@@ -1059,6 +1176,9 @@ impl From<engine_store::DraftState> for DraftState {
             },
             is_listed: state.is_listed,
             in_trash: state.in_trash,
+            length: state.length,
+            is_too_large: state.room.is_none(),
+            room: state.room.unwrap_or(0),
         }
     }
 }
@@ -1322,6 +1442,7 @@ mod tests {
                 draft: Some(engine_store::OpenDraft {
                     id: Uuid::nil(),
                     content: engine_store::DraftContent::default(),
+                    files: Vec::new(),
                 }),
                 reason: engine_store::DropReason::Rejected(protocol::Problem {
                     kind: format!("{}{name}", protocol::PROBLEM_PREFIX),
