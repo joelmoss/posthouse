@@ -718,7 +718,12 @@ async fn hand_over(
         }
     };
     let name = format!("{delivery_id}:{handover}");
-    let message = Bytes::from(as_sent(message, &name, &signer)?);
+    let named = name.clone();
+    // Signing 25 MB takes a moment: off the async threads.
+    let signing = tokio::task::spawn_blocking(move || {
+        as_sent(message, &named, &signer).map(|message| (Bytes::from(message), signer.public_key))
+    });
+    let (message, public_key) = signing.await??;
 
     let accepted = match edge
         .outbound
@@ -729,7 +734,7 @@ async fn hand_over(
         Err(error) if error.is_permanent() => return Err(error.into()),
         Err(error) => return Ok(Tried::NotYet(error.into())),
     };
-    if !mark(db, delivery_id, handover, &signer.public_key).await? {
+    if !mark(db, delivery_id, handover, &public_key).await? {
         return Ok(Tried::Changed);
     }
     match accepted.give(&message).await {

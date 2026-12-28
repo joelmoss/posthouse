@@ -93,10 +93,11 @@ pub async fn part(
                 .read(&stored, span.start..span.end)
                 .await
                 .map_err(Problem::internal)?;
-            let decoded =
-                tokio::task::spawn_blocking(move || posthouse_mime::decode_span(&span, &encoded))
-                    .await
-                    .map_err(Problem::internal)?;
+            let decoded = tokio::task::spawn_blocking(move || {
+                tagged(posthouse_mime::decode_span(&span, &encoded))
+            })
+            .await
+            .map_err(Problem::internal)?;
             Some(decoded)
         }
         None => {
@@ -105,12 +106,14 @@ pub async fn part(
                 .read(&stored, 0..stored.len())
                 .await
                 .map_err(Problem::internal)?;
-            tokio::task::spawn_blocking(move || posthouse_mime::decode_part(&raw, &number))
-                .await
-                .map_err(Problem::internal)?
+            tokio::task::spawn_blocking(move || {
+                posthouse_mime::decode_part(&raw, &number).map(tagged)
+            })
+            .await
+            .map_err(Problem::internal)?
         }
     };
-    let Some(decoded) = decoded else {
+    let Some((decoded, part_tag)) = decoded else {
         return Err(Problem::not_found());
     };
     let content_type = match &decoded.charset {
@@ -119,7 +122,7 @@ pub async fn part(
     };
     let content_type = HeaderValue::from_str(&content_type)
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
-    let tag = etag(&format!("{}/{}", storage::hex(&hash), part_tag(&decoded)));
+    let tag = etag(&format!("{}/{part_tag}", storage::hex(&hash)));
     let body = Bytes::from(decoded.body);
     let len = body.len() as u64;
     let Some((status, range)) = sending(&headers, len, &tag) else {
@@ -133,10 +136,11 @@ pub async fn part(
     Ok(response)
 }
 
-/// What a part's ETag adds to its message's hash: the part's own hash, so
-/// a tag never names two different bodies.
-fn part_tag(decoded: &posthouse_mime::DecodedPart) -> String {
-    storage::hex(&storage::hash(&decoded.body)[..8])
+/// A part, and what its ETag adds to its message's hash: the part's own hash,
+/// so a tag never names two different bodies.
+fn tagged(decoded: posthouse_mime::DecodedPart) -> (posthouse_mime::DecodedPart, String) {
+    let tag = storage::hex(&storage::hash(&decoded.body)[..8]);
+    (decoded, tag)
 }
 
 /// The span ingest recorded for `part` of a message `len` bytes long, if it
