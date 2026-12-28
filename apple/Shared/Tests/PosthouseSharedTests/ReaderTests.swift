@@ -628,7 +628,9 @@ private struct Reading {
     reader.open(mailboxID: engine.mailbox.id, threadID: draft.threadId)
     await waitUntil { reader.body(of: draft.id) != .loading }
     #expect(reader.body(of: draft.id) == .loaded(Body(html: "mine", hasRemoteContent: false)))
+    #expect(reader.primaryAddress == "joel@example.com")
     reader.open(mailboxID: other.id, threadID: draft.threadId)
+    #expect(reader.primaryAddress == "sales@example.com", "whom its headers call me")
     await waitUntil { reader.body(of: draft.id) != .loading }
     #expect(reader.body(of: draft.id) == .loaded(Body(html: "theirs", hasRemoteContent: false)))
 }

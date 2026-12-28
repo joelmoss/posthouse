@@ -145,6 +145,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var moreLabels: [MailLabel] = []
     /// Mailboxes after the first, with their Labels.
     public var moreMailboxes: [(Mailbox, [MailLabel])] = []
+    /// Those of them whose first sync is done.
+    public var syncedMailboxes: Set<Uuid> = []
+    /// Whether they are listed before the first.
+    public var listsFirstLast = false
     /// The Threads of Views other than the Inbox.
     public var viewRows: [MailView: [Row]] = [:]
     /// The next page read throws, as a busy store's can.
@@ -155,11 +159,13 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var afterRowCount: () -> Void = {}
 
     public override func mailboxes() throws -> [Mailbox] {
-        hasMailbox ? [mailbox] + moreMailboxes.map(\.0) : []
+        guard hasMailbox else { return [] }
+        let others = moreMailboxes.map(\.0)
+        return listsFirstLast ? others + [mailbox] : [mailbox] + others
     }
 
     public override func firstSyncDone(mailboxId: Uuid) throws -> Bool {
-        mailboxId == mailbox.id && firstSyncDone
+        mailboxId == mailbox.id ? firstSyncDone : syncedMailboxes.contains(mailboxId)
     }
 
     /// How many times the Labels were read.
@@ -846,6 +852,33 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             throw EngineError.NotFound
         }
         return found
+    }
+}
+
+/// A second Workspace's Mailbox, with the usual Labels and its first sync done.
+public struct SecondMailbox {
+    public let mailbox: Mailbox
+    public let inbox = aLabel("Inbox", .inbox)
+    public let archive = aLabel("Archive", .archive)
+    public let sent = aLabel("Sent", .sent)
+    public let drafts = aLabel("Drafts", .drafts)
+    public let junk = aLabel("Junk", .junk)
+    public let trash = aLabel("Trash", .trash)
+
+    public init(_ address: String = "hello@posthouse.example") {
+        mailbox = Mailbox(id: UUID(), workspaceId: UUID(), primaryAddress: address, version: 1)
+    }
+
+    public func view(of label: MailLabel) -> MailView {
+        MailView(mailboxId: mailbox.id, labelId: label.id)
+    }
+
+    /// As once the engine has it. `more` are Labels that the person made.
+    public func join(_ engine: FakeEngine, more: [MailLabel] = []) {
+        engine.moreMailboxes = [
+            (mailbox, [inbox, archive, sent, drafts, junk, trash] + more)
+        ]
+        engine.syncedMailboxes = [mailbox.id]
     }
 }
 

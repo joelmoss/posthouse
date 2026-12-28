@@ -95,9 +95,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         windows.showCurrent()
     }
 
-    /// With no window open that says which Mailbox.
+    /// With no window in front that says which Mailbox.
     @objc func newMessage(_ sender: Any?) {
-        windows.composers.newMessage(in: nil)
+        windows.newMessage()
     }
 
     // MARK: - Syncing
@@ -117,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return session.canSignOut
         }
         if menuItem.action == #selector(newMessage(_:)) {
-            return windows.composers.canCompose(in: nil)
+            return windows.canCompose
         }
         if menuItem.action == #selector(syncNow(_:)) {
             return session.engine != nil && !session.isSigningOut

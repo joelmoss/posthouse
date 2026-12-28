@@ -455,6 +455,15 @@ public final class Session {
         }
     }
 
+    /// Each Mailbox's primary address, for a line that has to say which one it is about. None while
+    /// there is only one.
+    public var addressesToTellApart: [Uuid: String] {
+        guard let mailboxes = try? engine?.mailboxes(), mailboxes.count > 1 else { return [:] }
+        return Dictionary(uniqueKeysWithValues: mailboxes.compactMap { mailbox in
+            mailbox.primaryAddress.map { (mailbox.id, $0) }
+        })
+    }
+
     /// Whether there is a sign-in to end, and no sign-out on its way.
     public var canSignOut: Bool { engine != nil && !isSigningOut }
 

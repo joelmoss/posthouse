@@ -280,6 +280,24 @@ func withNoMailboxTheListGetsMailOnlyWhileItCan(status: SyncStatus, gettingMail:
     #expect(list.view == engine.inbox)
 }
 
+/// As when the User is given one that was made before their own.
+@MainActor
+@Test func aMailboxThatComesDoesntTakeThePlaceOfTheOneOnShow() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let list = ThreadList(session: session)
+    var reads = 0
+    list.onReload = { reads += 1 }
+
+    let second = SecondMailbox()
+    second.join(engine)
+    engine.listsFirstLast = true
+    events.yield(.viewsChanged([engine.inbox, second.view(of: second.inbox)]))
+
+    await waitUntil { reads == 1 }
+    #expect(list.view == engine.inbox)
+    #expect(list.primaryAddress == "joel@example.com")
+}
+
 @MainActor
 @Test func aPickedLabelThatASyncRemovesFallsBackToTheInboxAndSaysSo() async throws {
     let (session, engine, events) = try aSignedInSession()

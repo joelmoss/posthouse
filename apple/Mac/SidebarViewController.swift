@@ -226,6 +226,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
                 outlineView.makeView(withIdentifier: HeaderCell.identifier, owner: self)
                 as? HeaderCell ?? HeaderCell()
             cell.textField?.stringValue = mailbox.title
+            // One too long to fit has its middle left out.
+            cell.toolTip = mailbox.title
             return cell
         case let label as LabelItem:
             let cell =

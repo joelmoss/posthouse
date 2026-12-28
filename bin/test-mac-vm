@@ -112,6 +112,7 @@ tests=(
   ComposerPictureTests/aDraftThatCantBeSentLooksRight
   ComposerPictureTests/aDraftsWindowLooksRight
   ComposerPictureTests/aMessageThatWasntSentLooksRight
+  TwoMailboxesTests/twoMailboxesLookRight
 )
 only=()
 if [ -n "$record" ]; then

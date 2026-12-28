@@ -59,7 +59,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         sidebar.canCollapse = true
 
         // The reader shows the Thread opened from the list until another is, even after it leaves
-        // the View, unless it was archived or deleted here.
+        // the View, unless it was archived or deleted here, or the list shows another Mailbox.
         readerController = ReaderViewController(session: session, reader: Reader(session: session))
         listController.onOpen = { [readerController] view, threadID, role in
             readerController.reader.open(
@@ -139,7 +139,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         listController.list.onFollow = { [weak self] in
             self?.readerController.reader.follow(in: $0, from: $1, to: $2)
         }
-        listController.onChange = { [weak self] in self?.showToolbar() }
+        listController.onChange = { [weak self] in
+            self?.closeAnotherMailboxsThread()
+            self?.showToolbar()
+        }
         readerController.onChange = { [weak self] in self?.showToolbar() }
         session.actions.onFailure = { [weak self] in
             self?.say(
@@ -506,7 +509,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
     }
 
     private func askForNewLabel(in mailboxID: Uuid, under parent: String?) {
-        let naming = LabelNameAlert.toMake(under: parent, refusal: refusal(in: mailboxID))
+        let naming = LabelNameAlert.toMake(
+            under: parent, in: session.addressesToTellApart[mailboxID],
+            refusal: refusal(in: mailboxID))
         ask(naming) { [weak self] name in
             self?.session.actions.makeLabel(named: name, in: mailboxID) {
                 self?.sidebarController.reveal($0.id)
@@ -578,6 +583,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         if hadKeyboard {
             let pane = next == nil ? listController.tableView : readerController.documentView
             window?.makeFirstResponder(pane)
+        }
+    }
+
+    /// Empties the reader once the list shows another Mailbox. Nothing in it says which Mailbox its
+    /// Thread is in, and with none selected in the list, a key would change that one.
+    private func closeAnotherMailboxsThread() {
+        let (list, reader) = (listController.list, readerController.reader)
+        if let view = list.view, let shown = reader.shown, shown.mailboxID != view.mailboxId {
+            reader.close()
         }
     }
 

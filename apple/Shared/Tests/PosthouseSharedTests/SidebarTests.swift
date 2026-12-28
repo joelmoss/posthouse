@@ -75,3 +75,26 @@ import Testing
     #expect(names == ["Inbox", "Archive", "Sent", "Accounts"])
     #expect(canArchive)
 }
+
+@MainActor
+@Test func aMailboxThatComesOrGoesWhileTheAppRunsDoesSoInTheSidebar() async throws {
+    let (session, engine, events) = try aSignedInSession()
+    let sidebar = Sidebar(session: session)
+    var titles: [String] { sidebar.sections.map(\.title) }
+    let second = SecondMailbox()
+
+    // Each Mailbox has a Label of this name, and they are two Labels.
+    engine.moreLabels = [aLabel("Work")]
+    second.join(engine, more: [aLabel("Work")])
+    events.yield(.status(.idle))
+    await waitUntil { titles == ["joel@example.com", "hello@posthouse.example"] }
+    let work = sidebar.sections.map { section in
+        section.labels.last.flatMap(\.label).map(section.view(of:))
+    }
+    #expect(work.map { $0?.mailboxId } == [engine.mailbox.id, second.mailbox.id])
+    #expect(work[0]?.labelId != work[1]?.labelId)
+
+    engine.moreMailboxes = []
+    events.yield(.viewsChanged([second.view(of: second.inbox)]))
+    await waitUntil { titles == ["joel@example.com"] }
+}

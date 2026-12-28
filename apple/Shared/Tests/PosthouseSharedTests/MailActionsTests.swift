@@ -877,19 +877,21 @@ private func dropped(
     _ position: Int64 = 1, add: [Flag] = [.starred], remove: [Flag] = [], count: UInt32 = 1,
     subject: String? = "Lunch", reason: DropReason = .tooOld,
     addLabels: [MailLabel] = [], removeLabels: [MailLabel] = [],
-    labelChange: DroppedLabelChange? = nil, savesDraft: Bool = false, deletesForever: Bool = false
+    labelChange: DroppedLabelChange? = nil, savesDraft: Bool = false, deletesForever: Bool = false,
+    in mailboxID: Uuid? = nil
 ) -> DroppedAction {
     DroppedAction(
         position: position, add: add, remove: remove, addLabels: addLabels,
         removeLabels: removeLabels, labelChange: labelChange, messageCount: count, subject: subject,
-        savesDraft: savesDraft, deletesForever: deletesForever, reason: reason)
+        savesDraft: savesDraft, deletesForever: deletesForever, reason: reason,
+        mailboxId: mailboxID)
 }
 
 @MainActor
 @Test func aRejectionSaysWhatCouldntBeDoneAndWhy() {
     let title = "Too many messages to change at once"
     #expect(
-        dropped(reason: .rejected(title: title)).explanation
+        dropped(reason: .rejected(title: title)).explanation()
             == "Posthouse couldn’t star “Lunch”. The server refused it: "
             + "Too many messages to change at once.")
     let others = [
@@ -898,7 +900,7 @@ private func dropped(
         dropped(add: [], remove: [.read], subject: nil, reason: .mailboxGone),
     ]
     #expect(
-        others.map(\.explanation) == [
+        others.map { $0.explanation() } == [
             "Posthouse couldn’t remove the star from “No Subject”. "
                 + "It waited over 90 days to reach the server.",
             "Posthouse couldn’t mark 12 messages as read. "
@@ -936,7 +938,7 @@ private func dropped(
     ]
     let why = "It waited over 90 days to reach the server."
     #expect(
-        changes.map(\.explanation) == [
+        changes.map { $0.explanation() } == [
             "Posthouse couldn’t delete “Lunch”. \(why)",
             "Posthouse couldn’t move 3 messages out of Trash. \(why)",
             "Posthouse couldn’t archive “Lunch”. \(why)",
@@ -957,7 +959,7 @@ private func dropped(
         ])
     let taken = dropped(add: [], reason: .otherLabelUsed, labelChange: .make(name: "Work"))
     #expect(
-        taken.explanation
+        taken.explanation()
             == "Posthouse couldn’t make the label “Work”. Another device had already made one called "
             + "that. Mail you added to yours has that one instead.")
 }
@@ -979,7 +981,8 @@ private func dropped(
 @MainActor
 @Test func aChangeGivenUpNamesNoMoreThanTheStartOfALongSubject() {
     let long = String(repeating: "A subject that goes on ", count: 40)
-    for said in [dropped(subject: long).explanation, unsent(.tooOld, subject: long).explanation] {
+    for action in [dropped(subject: long), unsent(.tooOld, subject: long)] {
+        let said = action.explanation()
         #expect(said.contains("“A subject that goes on "))
         #expect(said.contains("…”"))
         #expect(said.count < 200)
@@ -987,14 +990,110 @@ private func dropped(
 }
 
 private func unsent(
-    _ why: UnsentReason, at position: Int64 = 1, subject: String? = "Lunch", hasDraft: Bool = true
+    _ why: UnsentReason, at position: Int64 = 1, subject: String? = "Lunch", hasDraft: Bool = true,
+    in mailboxID: Uuid? = nil
 ) -> DroppedAction {
     let content = DraftContent(to: "ada@example.org", cc: "", bcc: "", subject: "", text: "Hi")
     let draft = StrandedDraft(mailboxId: UUID(), draft: OpenDraft(id: UUID(), content: content))
     return DroppedAction(
         position: position, add: [], remove: [], addLabels: [], removeLabels: [], labelChange: nil,
         messageCount: 1, subject: subject, savesDraft: false, reason: .tooOld,
-        unsent: Unsent(why: why, draft: hasDraft ? draft : nil))
+        unsent: Unsent(why: why, draft: hasDraft ? draft : nil), mailboxId: mailboxID)
+}
+
+/// One Mailbox needs no name. One that has gone has none that anybody knows.
+@MainActor
+@Test func aChangeGivenUpNamesItsMailboxWhenThereAreTwo() throws {
+    let (session, engine, _) = try aSignedInSession()
+    let (second, first) = (SecondMailbox(), engine.mailbox.id)
+    #expect(session.addressesToTellApart.isEmpty)
+    second.join(engine)
+    let addresses = session.addressesToTellApart
+    func said(_ dropped: DroppedAction...) -> [String] {
+        DroppedActionsView.lines(for: dropped, addresses: addresses).map(\.text)
+    }
+
+    let why = "It waited over 90 days to reach the server."
+    #expect(
+        said(dropped(1, in: first), dropped(2, in: second.mailbox.id)) == [
+            "Posthouse couldn’t star “Lunch” in hello@posthouse.example. \(why)",
+            "Posthouse couldn’t star “Lunch” in joel@example.com. \(why)",
+        ])
+    #expect(
+        said(dropped(reason: .mailboxGone, in: UUID())) == [
+            "Posthouse couldn’t star “Lunch”. You can’t open its mailbox any more."
+        ])
+    let unsent = said(
+        unsent(.noRecipients, at: 1, in: first),
+        unsent(.noRecipients, at: 2, in: second.mailbox.id),
+        unsent(.noRecipients, at: 3, in: second.mailbox.id))
+    #expect(unsent[0].hasPrefix("“Lunch” wasn’t sent from hello@posthouse.example. It isn’t to "))
+    #expect(
+        unsent[1]
+            == "2 other messages weren’t sent either. Look in Drafts of hello@posthouse.example "
+            + "and joel@example.com.")
+}
+
+/// Even when both have a Message of the one ID, as two drafts can.
+@MainActor
+@Test func deletingForGoodInOneMailboxLeavesTheOther() async throws {
+    let mail = try Mail()
+    let (engine, actions, second) = (mail.engine, mail.session.actions, SecondMailbox())
+    let trash = aLabel("Trash", .trash)
+    engine.moreLabels = [trash]
+    second.join(engine)
+    let ours = aMessage(labels: [trash.id])
+    var theirs = ours
+    theirs.labels = [second.trash.id]
+    let (thread, key) = (ours.threadId, [second.mailbox.id, ours.threadId])
+    engine.threadMessages[thread] = [ours]
+    engine.moreThreads[key] = [theirs]
+
+    let unwanted = actions.inTrash(mailboxID: second.mailbox.id, threadID: thread)
+    #expect(unwanted == [theirs])
+    actions.deleteForever(unwanted, mailboxID: second.mailbox.id, writing: [])
+    await actions.finish()
+
+    #expect(engine.moreThreads[key] == [])
+    #expect(engine.threadMessages[thread] == [ours])
+}
+
+/// Both have the message, under IDs of their own, and either can be undone after the other.
+@MainActor
+@Test func whatIsDoneInOneMailboxIsUndoneThere() async throws {
+    let mail = try Mail()
+    let (engine, actions, second) = (mail.engine, mail.session.actions, SecondMailbox())
+    let archive = aLabel("Archive", .archive)
+    engine.moreLabels = [archive]
+    second.join(engine)
+    let (ours, theirs) = (
+        aMessage(labels: [engine.inboxLabel.id]), aMessage(labels: [second.inbox.id])
+    )
+    engine.threadMessages[ours.threadId] = [ours]
+    let key = [second.mailbox.id, theirs.threadId]
+    engine.moreThreads[key] = [theirs]
+    var labels: [[Uuid]?] {
+        [engine.threadMessages[ours.threadId]?[0].labels, engine.moreThreads[key]?[0].labels]
+    }
+
+    actions.move(
+        .archive, mailboxID: second.mailbox.id, threadID: theirs.threadId, undo: mail.undo)
+    await actions.finish()
+    #expect(labels == [[engine.inboxLabel.id], [second.archive.id]])
+    // An undo group closes as the run loop turns.
+    try await Task.sleep(for: .milliseconds(10))
+    actions.move(
+        .archive, mailboxID: engine.mailbox.id, threadID: ours.threadId, undo: mail.undo)
+    await actions.finish()
+    #expect(labels == [[archive.id], [second.archive.id]])
+    try await Task.sleep(for: .milliseconds(10))
+
+    mail.undo.undo()
+    await actions.finish()
+    #expect(labels == [[engine.inboxLabel.id], [second.archive.id]])
+    mail.undo.undo()
+    await actions.finish()
+    #expect(labels == [[engine.inboxLabel.id], [second.inbox.id]])
 }
 
 /// Each says what happened and what to do about it, and no two say the same.
@@ -1005,7 +1104,7 @@ private func unsent(
         .domainNotReady, .noRecipients, .badRecipients, .tooManyRecipients, .tooLarge, .mailboxGone,
         .tooOld, .other(title: "That address is blocked"),
     ]
-    let said = reasons.map { unsent($0).explanation }
+    let said = reasons.map { unsent($0).explanation() }
     #expect(Set(said).count == reasons.count)
     #expect(said.allSatisfy { $0.hasPrefix("“Lunch” wasn’t sent. ") })
     #expect(
@@ -1014,8 +1113,8 @@ private func unsent(
             + "Trash, choose Message > Move Out of Trash, then send it.")
     #expect(said[3].contains("Write to postmaster@posthouse.email"))
     #expect(said[12].contains("The server refused it: That address is blocked."))
-    #expect(unsent(.tooOld, subject: "").explanation.hasPrefix("“No Subject” wasn’t sent. "))
-    #expect(unsent(.tooOld, subject: nil).explanation.hasPrefix("A message wasn’t sent. "))
+    #expect(unsent(.tooOld, subject: "").explanation().hasPrefix("“No Subject” wasn’t sent. "))
+    #expect(unsent(.tooOld, subject: nil).explanation().hasPrefix("A message wasn’t sent. "))
 }
 
 /// A message that somebody thinks has gone matters more than a star, however many of those came
@@ -1059,13 +1158,13 @@ private func unsent(
     func news(_ now: [DroppedAction], after before: [DroppedAction]) -> [String] {
         DroppedActionsView.news(in: now, after: before).map(\.text)
     }
-    #expect(news([first, second], after: []) == [second.explanation, first.explanation])
-    #expect(news([first, second], after: [first]) == [second.explanation])
+    #expect(news([first, second], after: []) == [second.explanation(), first.explanation()])
+    #expect(news([first, second], after: [first]) == [second.explanation()])
     // One sent again. The line for the next may never have shown, but isn't new.
     #expect(news([first], after: [first, second]).isEmpty)
     #expect(news([first, second], after: [first, second, third]).isEmpty)
     // One goes as another comes.
-    #expect(news([first, change], after: [first, second]) == [change.explanation])
+    #expect(news([first, change], after: [first, second]) == [change.explanation()])
 }
 
 /// A Thread of one draft that waits to be sent.
@@ -1331,14 +1430,14 @@ private struct Outgoing {
 
 @MainActor
 @Test func aSaveThatCouldntReachTheServerSaysItsTextIsKept() {
-    #expect(
-        dropped(add: [], savesDraft: true).explanation.hasSuffix("Its text is still on this Mac."))
-    #expect(dropped(add: [], savesDraft: true).explanation.contains("save the draft"))
+    let said = dropped(add: [], savesDraft: true).explanation()
+    #expect(said.hasSuffix("Its text is still on this Mac."))
+    #expect(said.contains("save the draft"))
 }
 
 @MainActor
 @Test func aDeleteForeverThatWasGivenUpIsTold() {
-    let explanation = dropped(add: [], count: 3, deletesForever: true).explanation
+    let explanation = dropped(add: [], count: 3, deletesForever: true).explanation()
     #expect(explanation.hasPrefix("Posthouse couldn’t delete 3 messages forever."))
 }
 

@@ -899,6 +899,11 @@ arrive in M2.
 - **Keys:** `j`/`k` and the arrows move, Return or Space opens, Tab moves
   between panes, `⇧⌘N` syncs now (as Mail's Get All New Mail), leaving `⌘R`
   for Reply.
+- **Several Mailboxes**, in one Workspace or more, are listed in the order they were made. The app
+  opens at the first one's Inbox. A new message is from the Mailbox on show, or the last on show if
+  the main window is closed, and its From line says which. The reader empties as another Mailbox is
+  picked. A notice of a change given up, and the question for a new Label's name, name the Mailbox
+  when there is more than one.
 - **The sidebar** heads each Mailbox with its primary address ("Mailbox"
   without one), then lists its System labels in a fixed order (Inbox,
   Archive, Sent, Drafts, Junk, Trash) and its Labels A–Z, [nested](#labels), with no counts.
@@ -906,8 +911,8 @@ arrive in M2.
   "No Mail in Junk" and so on.
 - **Live changes** keep the selection on the same Thread and hold the
   scroll position. A Thread that leaves the View stays in the reader until
-  another is picked, unless it was [archived](#archiving), [marked as Junk or as not
-  Junk](#junk), or [deleted or moved out of Trash](#deleting) here.
+  another is picked, or another Mailbox, unless it was [archived](#archiving), [marked as Junk or as
+  not Junk](#junk), or [deleted or moved out of Trash](#deleting) here.
 - **Dark mode** applies everywhere but mail bodies, which keep a white page.
 - **Sync status** sits at the foot of the sidebar, never as an alert. A
   revoked Device returns to the sign-in screen with a line saying why.

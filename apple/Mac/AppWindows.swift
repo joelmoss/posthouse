@@ -138,6 +138,13 @@ final class AppWindows {
         controller.window?.order(.below, relativeTo: draft.windowNumber)
     }
 
+    /// Opens a new message from the Mailbox that the main window shows, or did as it was closed.
+    func newMessage() { composers.newMessage(in: shownMailbox) }
+
+    var canCompose: Bool { composers.canCompose(in: shownMailbox) }
+
+    private var shownMailbox: Uuid? { main?.listController.list.view?.mailboxId }
+
     /// Brings back the window for the session's state, which can be closed while a draft is open.
     func showCurrent() {
         if let current = main ?? small { show(current) }

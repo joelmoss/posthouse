@@ -47,7 +47,9 @@ public struct DroppedActionsView: View {
             .padding(10)
             .onChange(of: session.droppedActions, initial: true) { before, now in
                 // As it comes up, the two are the same.
-                let news = Self.news(in: now, after: before == now ? [] : before)
+                let news = Self.news(
+                    in: now, after: before == now ? [] : before,
+                    addresses: session.addressesToTellApart)
                 guard !news.isEmpty else { return }
                 let said = news.map(\.text).joined(separator: " ")
                 AccessibilityNotification.Announcement(said).post()
@@ -62,26 +64,37 @@ public struct DroppedActionsView: View {
         var id: String { "\(draft ?? 0) \(text)" }
     }
 
-    private var lines: [Line] { Self.lines(for: session.droppedActions) }
+    private var lines: [Line] {
+        Self.lines(for: session.droppedActions, addresses: session.addressesToTellApart)
+    }
 
     /// The lines that say something new, for VoiceOver. None does if changes have only gone, as
     /// when a message is sent again.
-    static func news(in now: [DroppedAction], after before: [DroppedAction]) -> [Line] {
+    static func news(
+        in now: [DroppedAction], after before: [DroppedAction], addresses: [Uuid: String] = [:]
+    ) -> [Line] {
         let known = Set(before.map(\.position))
         guard now.contains(where: { !known.contains($0.position) }) else { return [] }
-        let read = lines(for: before)
-        return lines(for: now).filter { !read.contains($0) }
+        let read = lines(for: before, addresses: addresses)
+        return lines(for: now, addresses: addresses).filter { !read.contains($0) }
     }
 
     /// One line for each, the messages that weren't sent first, and then the newest first. Past a
-    /// few, the last says how many more there were.
-    static func lines(for dropped: [DroppedAction]) -> [Line] {
+    /// few, the last says how many more there were. `addresses` are those of the Mailboxes to name.
+    static func lines(
+        for dropped: [DroppedAction], addresses: [Uuid: String] = [:]
+    ) -> [Line] {
+        func address(of action: DroppedAction) -> String? {
+            action.mailboxId.flatMap { addresses[$0] }
+        }
         let newest = Array(dropped.reversed())
         let inOrder = newest.filter { $0.unsent != nil } + newest.filter { $0.unsent == nil }
         let shown = dropped.count > mostLines ? mostLines - 1 : dropped.count
         var lines = inOrder.prefix(shown).map { action in
             let hasDraft = action.unsent?.draft != nil
-            return Line(text: action.explanation, draft: hasDraft ? action.position : nil)
+            return Line(
+                text: action.explanation(in: address(of: action)),
+                draft: hasDraft ? action.position : nil)
         }
         let rest = inOrder.dropFirst(shown)
         guard !rest.isEmpty else { return lines }
@@ -90,7 +103,9 @@ public struct DroppedActionsView: View {
         var more: [String] = []
         if unsent > 0 {
             let others = unsent == 1 ? "1 other message wasn’t" : "\(unsent) other messages weren’t"
-            more.append("\(others) sent either. Look in Drafts.")
+            let places = Set(rest.filter { $0.unsent != nil }.compactMap(address)).sorted()
+            let whose = places.isEmpty ? "" : " of \(places.formatted(.list(type: .and)))"
+            more.append("\(others) sent either. Look in Drafts\(whose).")
         }
         if changes > 0 {
             let others = changes == 1 ? "1 other change" : "\(changes) other changes"
@@ -103,9 +118,12 @@ public struct DroppedActionsView: View {
 
 extension DroppedAction {
     /// What couldn't be done, and why, such as "Posthouse couldn’t star “Lunch”. Too many messages
-    /// to change at once."
-    var explanation: String {
-        if let unsent { return "\(quoted ?? "A message") wasn’t sent. \(unsent.why.explanation)" }
+    /// to change at once." `address` is its Mailbox's, if that is to be named.
+    func explanation(in address: String? = nil) -> String {
+        if let unsent {
+            let from = address.map { " from \($0)" } ?? ""
+            return "\(quoted ?? "A message") wasn’t sent\(from). \(unsent.why.explanation)"
+        }
         let why =
             switch reason {
             case .rejected(let title): "The server refused it: \(title)."
@@ -117,7 +135,8 @@ extension DroppedAction {
             }
         // Of a Mailbox that has gone, there is nothing to open it from.
         let kept = savesDraft && reason != .mailboxGone ? " Its text is still on this Mac." : ""
-        return "Posthouse couldn’t \(what). \(why)\(kept)"
+        let place = address.map { " in \($0)" } ?? ""
+        return "Posthouse couldn’t \(what)\(place). \(why)\(kept)"
     }
 
     /// Its subject, if anybody knows that.

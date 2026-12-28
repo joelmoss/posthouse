@@ -625,6 +625,9 @@ pub struct DroppedAction {
     /// What became of a message that wasn't sent, if it was to send one.
     #[uniffi(default = None)]
     pub unsent: Option<Unsent>,
+    /// Whose mail it was for. `None` for one from an engine that didn't note it.
+    #[uniffi(default = None)]
+    pub mailbox_id: Option<Uuid>,
 }
 
 /// A message that wasn't sent.
@@ -830,6 +833,7 @@ impl From<engine_store::DroppedAction> for DroppedAction {
             deletes_forever,
             reason,
             unsent,
+            mailbox_id: dropped.mailbox_id,
         }
     }
 }
@@ -1327,6 +1331,7 @@ mod tests {
                     label_id: None,
                 }),
             });
+            assert_eq!(dropped.mailbox_id, Some(Uuid::max()));
             let unsent = dropped.unsent.unwrap();
             assert_eq!(unsent.draft.unwrap().mailbox_id, Uuid::max());
             unsent.why

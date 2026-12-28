@@ -16,12 +16,14 @@ final class LabelNameAlert: NSObject, NSTextFieldDelegate {
 
     var name: String { field.stringValue }
 
-    /// For a new Label, nested under the one of this name if there is one.
+    /// For a new Label, nested under the one of this name if there is one. `address` is that of the
+    /// Mailbox it is for, if there are others.
     static func toMake(
-        under parent: String?, refusal: @escaping (String) -> LabelRefusal?
+        under parent: String?, in address: String? = nil,
+        refusal: @escaping (String) -> LabelRefusal?
     ) -> LabelNameAlert {
         LabelNameAlert(
-            title: "New Label",
+            title: address.map { "New Label in \($0)" } ?? "New Label",
             explanation: "A slash nests it under another label, as in Work/Clients.",
             button: "Create", name: parent.map { "\($0)/" } ?? "", refusal: refusal)
     }

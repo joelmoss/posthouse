@@ -37,7 +37,8 @@ public final class ThreadList {
     public var onViewChange: (() -> Void)?
 
     private let session: Session
-    /// The View picked in the sidebar, shown while its Label is there.
+    /// The View picked in the sidebar, or else the one shown first. It stays while its Label is
+    /// there, though a Mailbox that is listed before its own may come.
     private var picked: MailView?
     private let pageSize: Int
     /// Pages read since the last reload, by page number.
@@ -262,13 +263,9 @@ public final class ThreadList {
                 mailbox in labels(of: mailbox).first { $0.role == .inbox }.map { (mailbox, $0) }
             }
         guard !failed, session.engine != nil else { return }
-        if pickedLabel == nil, let picked {
-            // It stays in that Mailbox.
-            let inbox = shown.flatMap { $0.0.id == picked.mailboxId ? $0.1.id : nil }
-            self.picked = inbox.map { MailView(mailboxId: picked.mailboxId, labelId: $0) }
-        }
         let mailbox = shown?.0 ?? mailboxes.first
         view = shown.map { MailView(mailboxId: $0.0.id, labelId: $0.1.id) }
+        picked = view
         labelName = shown?.1.name
         labelRole = shown?.1.role
         primaryAddress = mailbox?.primaryAddress
