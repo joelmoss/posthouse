@@ -273,6 +273,26 @@ deploys() {
     { echo "migrate didn't run as posthouse_admin." >&2; exit 1; }
   ship v2
   expect_health "v2 posthouse"
+  echo "A deploy stops before it changes anything on a server that wasn't provisioned for it:"
+  local env=/etc/posthouse/server.env unit=/etc/systemd/system/posthouse-server.service lacks change builds_before
+  builds_before="$(docker exec "$container" sh -c 'ls -li /usr/local/lib/posthouse')"
+  for lacks in "POSTHOUSE_UPLOADS_FOLDER in $env" "CacheDirectory in posthouse-server.service"; do
+    case "$lacks" in
+      POSTHOUSE*) change="sed -i /POSTHOUSE_UPLOADS_FOLDER/d $env" ;;
+      *) change="sed -i /^CacheDirectory/d $unit && systemctl daemon-reload" ;;
+    esac
+    docker exec "$container" sh -c "cp -p $env /root/env && cp -p $unit /root/unit && $change"
+    expect_failure "The server lacks $lacks, which this build needs. Run bin/provision" ship v1
+    docker exec "$container" sh -c "mv /root/env $env && mv /root/unit $unit && systemctl daemon-reload"
+    expect_health "v2 posthouse"
+  done
+  if [[ "$builds_before" != "$(docker exec "$container" sh -c 'ls -li /usr/local/lib/posthouse')" ]]; then
+    echo "It changed the server's builds." >&2
+    exit 1
+  fi
+  echo "The running server has the folder for uploads, its own alone:"
+  [[ "$(docker exec "$container" stat -c '%U %a' /var/cache/posthouse)" == "posthouse 700" ]] ||
+    { echo "It hasn't." >&2; exit 1; }
   echo "A rollback switches to the previous build:"
   deploy --rollback
   expect_health "v1 posthouse"

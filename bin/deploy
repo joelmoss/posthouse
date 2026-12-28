@@ -8,6 +8,8 @@
 #                          role, restart the server, and check
 #                          https://<website>/health for 30 seconds. If that
 #                          fails, switch back to the previous build and stop.
+#                          It stops before any of that if the server lacks a
+#                          setting this build needs, which bin/provision adds.
 #                          Whatever fails, warn if the build left running
 #                          doesn't know a migration the database now holds.
 #   bin/deploy --rollback  switch to the previous build by hand (a second
@@ -146,6 +148,8 @@ if [[ "$action" == rollback ]]; then
   exit 0
 fi
 
+# Before the build, which takes minutes. Shipping checks again.
+play check
 build_it
 if ! shipped="$(play ship | tee /dev/stderr)"; then
   warn_if_refused "$shipped"

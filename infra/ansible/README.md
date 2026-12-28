@@ -397,11 +397,15 @@ asks the build left running to `migrate`, which refuses a database holding a
 migration it doesn't have. So it can also warn about a migration that build
 would have worked with. A `--rollback` by hand isn't checked.
 
-**A build that needs a new setting** needs `bin/provision` first. The server won't start without the
-setting, so the deploy fails and the previous build is put back. The builds that keep unfinished
-uploads ([ADR 0039](../../docs/adr/0039-unfinished-uploads-on-the-servers-disk.md)) need
-`POSTHOUSE_UPLOADS_FOLDER`, and the folder that the service's `CacheDirectory` makes. An older build
-passes over both.
+**A build that needs a new setting** needs `bin/provision` first. `bin/deploy` looks for the setting
+before it builds, and again before it copies anything, and stops if it is missing. The builds that
+hold unfinished uploads ([ADR 0039](../../docs/adr/0039-unfinished-uploads-on-the-servers-disk.md))
+need `POSTHOUSE_UPLOADS_FOLDER`, and the `CacheDirectory` in the service that makes the folder.
+
+An older build runs with both, and touches neither, so `--rollback` works. What the newer build held
+stays in the folder, encrypted, until a newer build runs again and clears what is a day old. An
+older build keeps no part of an upload, so until then an app that sends in parts can't send a
+message larger than one part.
 
 ## Checking it
 

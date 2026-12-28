@@ -3,7 +3,9 @@
 # posthouse-server first and checks /health from the Mac afterwards
 # (README.md, "Deploying").
 #
-#   deploy_action=ship         copy deploy_build in beside the running build,
+#   deploy_action=check        stop if bin/provision hasn't given the server what
+#                              this build needs, and change nothing
+#   deploy_action=ship         do that check, then copy deploy_build in beside the running build,
 #                              migrate with it as the admin role, switch to
 #                              it and restart the server; if the restart
 #                              fails, put the previous build back
@@ -31,6 +33,7 @@
     deploy_current: "{{ posthouse_server_binary }}"
     deploy_previous: "{{ posthouse_server_binary }}.previous"
     deploy_new: "{{ posthouse_server_binary }}.new"
+    deploy_environment_file: /etc/posthouse/server.env
     deploy_migrate_url: postgres:///posthouse?host=/var/run/postgresql&user=posthouse_admin
     # bin/deploy looks for the first sentence, to say so itself.
     deploy_running_refused: >-
@@ -49,9 +52,9 @@
     - name: Check what to do
       ansible.builtin.assert:
         that:
-          - deploy_action | default('') in ['ship', 'rollback', 'switch_back']
+          - deploy_action | default('') in ['check', 'ship', 'rollback', 'switch_back']
           - deploy_action != 'ship' or deploy_build | default('') | length > 0
-        fail_msg: Set deploy_action to ship (with deploy_build), rollback or switch_back.
+        fail_msg: Set deploy_action to check, ship (with deploy_build), rollback or switch_back.
         quiet: true
 
     - name: Check for the server's service
@@ -63,6 +66,28 @@
       ansible.builtin.assert:
         that: deploy_service.stat.exists
         fail_msg: The server has no posthouse-server service yet. Run bin/provision first.
+        quiet: true
+
+    # The backend role sets both. The folder itself is made as the service
+    # starts, so it isn't there before the first build that needs it.
+    - name: Look for the settings the build needs
+      when: deploy_action in ['check', 'ship']
+      ansible.builtin.shell: |
+        set -e
+        grep -q '^POSTHOUSE_UPLOADS_FOLDER=.' {{ deploy_environment_file | quote }} ||
+          echo "POSTHOUSE_UPLOADS_FOLDER in {{ deploy_environment_file }}"
+        [ -n "$(systemctl show --property=CacheDirectory --value posthouse-server.service)" ] ||
+          echo "CacheDirectory in posthouse-server.service"
+      register: deploy_missing
+      changed_when: false
+
+    - name: Stop if bin/provision must run first
+      when: deploy_action in ['check', 'ship']
+      ansible.builtin.assert:
+        that: deploy_missing.stdout_lines | length == 0
+        fail_msg: >-
+          Nothing was changed. The server lacks {{ deploy_missing.stdout_lines | join(' and ') }},
+          which this build needs. Run bin/provision, then bin/deploy again.
         quiet: true
 
     - name: Ship a new build
