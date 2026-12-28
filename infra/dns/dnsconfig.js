@@ -10,6 +10,7 @@
 // The server's addresses aren't in this repository. bin/dns passes the path
 // of a JSON file holding them, as the variable `addresses`:
 // dns/addresses.json in posthouse-ops, or test-addresses.json here for CI.
+// The file may also hold what posthouse.email's own mail needs (ownMail).
 
 var server = require(addresses);
 if (!server.ipv4 || !server.ipv6) {
@@ -32,12 +33,49 @@ function serverAddresses(name) {
 // Only Let's Encrypt, which Caddy uses, may issue certificates.
 var LETS_ENCRYPT_ONLY = CAA("@", "issue", "letsencrypt.org");
 
+// The records Posthouse asks of any Domain, for our own mail at posthouse.email
+// (README.md). `domain` is the entry `posthouse-server add-own-domain` prints:
+// the Domain's ID, which its DKIM keys are published under, and its ownership
+// token. Without that entry there are none of these records. All of them can be
+// published at once: until the Domain is Verified its mail is refused, but so it
+// is with no MX, since senders then try the website's address, the same server.
+function ownMail(domain) {
+  if (!domain) {
+    return [];
+  }
+  // A slip in copying them would publish records that never work.
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(domain.domain_id)) {
+    throw "posthouse.email's domain_id in the addresses file isn't a Domain's ID.";
+  }
+  if (!/^[0-9a-f]{32}$/.test(domain.ownership_token)) {
+    throw "posthouse.email's ownership_token in the addresses file isn't an ownership token.";
+  }
+  var keys = "." + domain.domain_id + ".dkim.posthousemail.net.";
+  return [
+    TXT("_posthouse", "posthouse-verification=" + domain.ownership_token),
+    // -all, where the records page suggests ~all. A customer may have forgotten
+    // something else that sends as their domain, and ~all is kinder to that. We
+    // know nothing else sends as this one, and it is a name worth forging, so
+    // receivers are told to refuse the rest. The cost is that a strict one may
+    // refuse our mail when somebody else's server forwards it.
+    TXT("@", "v=spf1 include:_spf.posthousemail.net -all"),
+    CNAME("ph1._domainkey", "ph1" + keys),
+    CNAME("ph2._domainkey", "ph2" + keys),
+    // postmaster@ is one of the Domain's Required addresses, so it exists as
+    // soon as the Domain is Verified.
+    TXT("_dmarc", "v=DMARC1; p=none; rua=mailto:postmaster@posthouse.email"),
+    MX("@", 10, "mx1.posthousemail.net."),
+    MX("@", 20, "mx2.posthousemail.net."),
+  ];
+}
+
 D("posthouse.email", REG_NONE, DnsProvider(DSP_CLOUDFLARE),
   DefaultTTL(3600),
   // The website. No www yet: it would need Caddy's certificate and a
   // redirect too.
   serverAddresses("@"),
-  LETS_ENCRYPT_ONLY
+  LETS_ENCRYPT_ONLY,
+  ownMail(server["posthouse.email"])
 );
 
 D("posthousemail.net", REG_NONE, DnsProvider(DSP_CLOUDFLARE),

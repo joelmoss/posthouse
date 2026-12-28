@@ -447,10 +447,13 @@ beta as customers are let in gradually, under the sending limits.
    move the real domain until they reach the inbox. If neither works, Joel
    decides what to do; we send with no relay.
 5. **Set up `posthouse.email`'s own mail, before the beta.** An operator
-   command makes its Workspace, since sign-up refuses our own domains. It is
-   needed for system mail, `abuse@` and `postmaster@`. Publish its MX, DKIM,
-   SPF (including `_spf.posthousemail.net`) and DMARC at `p=none` with
-   reports, and MTA-STS and TLS-RPT for both domains.
+   command, `add-own-domain`, makes its Workspace for Joel's User, since
+   sign-up refuses our own domains. It is needed for system mail, `abuse@` and
+   `postmaster@`. Its MX, DKIM, SPF (including `_spf.posthousemail.net`) and
+   DMARC at `p=none` with reports are in `infra/dns/dnsconfig.js`.
+   [The steps](../infra/dns/README.md#posthouseemails-own-mail) are for Joel to
+   run. No account that Posthouse runs on may depend on an address there.
+   MTA-STS and TLS-RPT for both domains are still to build.
 6. **Register with the mailbox providers, before the beta.** Google Postmaster
    Tools, Microsoft SNDS and JMRP, and Yahoo's complaint feedback loop. Their
    dashboards may show nothing at low volume, so having data isn't a
