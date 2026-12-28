@@ -111,6 +111,17 @@ private func aPicture() -> NSImage {
     let link = try #require(URL(string: "https://example.org")) as NSURL
     #expect(Attachable(aPasteboard([link])) == nil)
 
+    // One copied from a web page, with no words of its own.
+    for (kind, holds) in [
+        (NSPasteboard.PasteboardType.html, "<img src=\"https://example.org/a.png\">"),
+        (.URL, "https://example.org/a.png"), (.string, "\u{FFFC}\n"),
+    ] {
+        let item = NSPasteboardItem()
+        item.setString(holds, forType: kind)
+        item.setData(png, forType: .png)
+        #expect(Attachable(aPasteboard([item]))?.picture == png)
+    }
+
     // A file comes with its name as text, and is still a file.
     let file = URL(filePath: "/tmp/a.txt") as NSURL
     let files = try #require(Attachable(aPasteboard([file])))
@@ -161,6 +172,12 @@ private func aPicture() -> NSImage {
 
     await bench.controller.attach([alias]).value
     #expect(bench.names == ["original.txt"], "what it is of goes, under its own name")
+
+    // As the sandbox has it, for one in a folder that the person didn't choose.
+    try files.setAttributes(
+        [.posixPermissions: 0], ofItemAtPath: original.path(percentEncoded: false))
+    await bench.controller.attach([alias]).value
+    #expect(bench.line == "“alias” wasn’t added. It’s an alias. Add the original instead.")
 
     try files.removeItem(at: original)
     for (url, line) in [
@@ -268,8 +285,12 @@ private func aPicture() -> NSImage {
     try bench.press("\r")
     try await until { bench.opened.count == 2 }
 
-    let copy = bench.opened[0]
+    var copy = bench.opened[0]
     #expect(bench.opened[1] == copy, "one copy, however often")
+    try FileManager.default.removeItem(at: copy)
+    try bench.press("\r")
+    try await until { bench.opened.count == 3 }
+    copy = bench.opened[2]
     #expect(copy.lastPathComponent == "a.txt")
     #expect(try Data(contentsOf: copy) == Data("holds".utf8))
     #expect(!FileManager.default.isWritableFile(atPath: copy.path(percentEncoded: false)))
@@ -315,6 +336,144 @@ private func aPicture() -> NSImage {
             bench.controller.close()
         }
     }
+}
+
+/// Closing, quitting and signing out would leave the person thinking that the draft has it.
+@MainActor
+@Test func aFileRefusedAsItsWindowGoesKeepsTheWindow() async throws {
+    for leave in ["close", "quit", "sign out"] {
+        let office = try Office()
+        let window = try office.begin()
+        let copying = ManualPause()
+        office.engine.onAttach = { try? await copying.wait() }
+        office.engine.attachErrors["a.txt"] = .FileRefused(refusal: .diskFull)
+        let file = FileManager.default.temporaryDirectory.appending(path: "\(UUID())/a.txt")
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("holds".utf8).write(to: file)
+        window.attach([file])
+        try await until { copying.count == 1 }
+
+        let leaving = Task {
+            switch leave {
+            case "close": return await window.finishAndClose()
+            case "quit": return await office.leaving.quit()
+            default:
+                await office.leaving.signOut()
+                return office.session.engine == nil
+            }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        copying.end()
+
+        #expect(await !leaving.value, "\(leave)")
+        #expect(office.composers.windows.contains { $0 === window })
+        #expect(window.composer.statusLine.stringValue.hasPrefix("“a.txt” wasn’t added."))
+        #expect(window.composer.isEditable)
+        // They have been told, so the next time it goes.
+        #expect(await window.finishAndClose())
+    }
+}
+
+/// Files that another app has promised, which it writes on a thread of its own.
+@MainActor
+private final class Promise: PromisedFiles {
+    private(set) var fileNames: [String] = []
+    private let names: [String]
+    private let written: Int
+
+    init(_ names: [String], written: Int) { (self.names, self.written) = (names, written) }
+
+    func receivePromisedFiles(
+        atDestination folder: URL, options: [AnyHashable: Any], operationQueue: OperationQueue,
+        reader: @escaping (URL, (any Error)?) -> Void
+    ) {
+        fileNames = names
+        nonisolated(unsafe) let reader = reader
+        for name in names.prefix(written) {
+            operationQueue.addOperation {
+                let url = folder.appending(path: name)
+                let failure: (any Error)?
+                do {
+                    try Data("\(name) in \(folder.lastPathComponent)".utf8).write(to: url)
+                    failure = nil
+                } catch { failure = error }
+                reader(url, failure)
+            }
+        }
+        operationQueue.waitUntilAllOperationsAreFinished()
+    }
+}
+
+/// They are asked for before `attach` returns, since AppKit takes that only during the drop.
+@MainActor
+@Test func promisedFilesAreAskedForAtOnceAndAllAttached() async throws {
+    let bench = try Bench()
+    let promises = [
+        Promise(["a.txt", "b.txt"], written: 2), Promise(["a.txt"], written: 1),
+    ]
+    bench.controller.attach(promises)
+    #expect(promises.allSatisfy { !$0.fileNames.isEmpty })
+
+    try await until { bench.names.count == 3 }
+    #expect(bench.names.sorted() == ["a.txt", "a.txt", "b.txt"])
+    #expect(bench.line.isEmpty || !bench.line.contains("couldn’t"))
+}
+
+@MainActor
+@Test func aPromiseThatIsNeverKeptIsSaidAndHoldsUpClosingNoLonger() async throws {
+    let bench = try Bench()
+    let limit = ManualPause()
+    bench.controller.promisePause = { try await limit.wait() }
+    bench.controller.attach([Promise(["a.txt", "b.txt"], written: 1)])
+    try await until { limit.count == 1 }
+    let closing = Task { await bench.controller.finishAndClose() }
+    try await Task.sleep(for: .milliseconds(50))
+    limit.end()
+
+    #expect(await !closing.value)
+    #expect(bench.names == ["a.txt"])
+    #expect(bench.line == "Something you dropped couldn’t be added. Try again.")
+    #expect(await bench.controller.finishAndClose())
+}
+
+/// AppKit throws if a promise is asked for outside a drop.
+@MainActor
+@Test func aPromiseIsTakenWhenDroppedAndNotWhenPasted() {
+    final class Writer: NSObject, NSFilePromiseProviderDelegate {
+        func filePromiseProvider(
+            _ provider: NSFilePromiseProvider, fileNameForType fileType: String
+        ) -> String { "a.txt" }
+        func filePromiseProvider(
+            _ provider: NSFilePromiseProvider, writePromiseTo url: URL
+        ) async throws {}
+    }
+    let writer = Writer()
+    let pasteboard = aPasteboard([
+        NSFilePromiseProvider(fileType: UTType.plainText.identifier, delegate: writer)
+    ])
+    #expect(Attachable(pasteboard) == nil)
+    #expect(Attachable(pasteboard, isDropped: true)?.promises.count == 1)
+}
+
+/// As a photo taken with an iPhone does.
+@MainActor
+@Test func aPictureFromAServiceIsAttached() async throws {
+    let bench = try Bench()
+    let text = bench.composer.textView
+    typeIn("Hello", into: text)
+    #expect(text.readSelection(from: aPasteboard([aPicture()])))
+    try await until { bench.names == ["Pasted Image.png"] }
+    #expect(text.string == "Hello")
+    #expect(text.readSelection(from: aPasteboard([" there" as NSString])))
+    #expect(text.string == "Hello there")
+}
+
+@Test func aNoticeShowsBothEndsOfALongName() {
+    let long = "A report that nobody could ever want to read to the end of, 2026.pages"
+    let said = NotAttached.unreadable.text(of: [long])
+    let shown = "“A report that nobod…e end of, 2026.pages”"
+    #expect(said == "\(shown) wasn’t added. Posthouse can’t open it.")
 }
 
 /// Only for an upload that goes on for a while, and only while it does.

@@ -154,8 +154,9 @@ extension AttachmentsList: NSMenuItemValidation {
 private final class AttachmentCell: NSTableCellView {
     init(_ file: AttachedFile, font: NSFont) {
         super.init(frame: .zero)
+        let mimeType = String(file.contentType.prefix { $0 != ";" })
         let kind = UTType(filenameExtension: (file.name as NSString).pathExtension)
-            ?? UTType(mimeType: file.contentType) ?? .data
+            ?? UTType(mimeType: mimeType) ?? .data
         let icon = NSImageView(image: NSWorkspace.shared.icon(for: kind))
         icon.setAccessibilityElement(false)
         let name = NSTextField(labelWithString: file.name)
@@ -319,7 +320,7 @@ final class DropView: NSView {
 
     init() {
         super.init(frame: .zero)
-        registerForDraggedTypes(Attachable.types)
+        registerForDraggedTypes(Attachable.droppedTypes)
     }
 
     @available(*, unavailable)
@@ -346,7 +347,7 @@ final class DropView: NSView {
 
     /// Whether these can be let go here.
     func enter(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        isHighlighted = takesFiles() && Attachable(sender.draggingPasteboard) != nil
+        isHighlighted = takesFiles() && Attachable(sender.draggingPasteboard, isDropped: true) != nil
         return isHighlighted ? .copy : []
     }
 
@@ -354,7 +355,8 @@ final class DropView: NSView {
 
     func take(_ sender: any NSDraggingInfo) -> Bool {
         defer { leave() }
-        guard takesFiles(), let files = Attachable(sender.draggingPasteboard) else { return false }
+        guard takesFiles(), let files = Attachable(sender.draggingPasteboard, isDropped: true)
+        else { return false }
         onDrop(files)
         return true
     }

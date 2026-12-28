@@ -16,6 +16,8 @@ enum NotAttached: Error, Equatable {
     case package
     /// An alias whose file has gone.
     case lostOriginal
+    /// An alias of a file that macOS lets the app open only if it is chosen itself.
+    case closedOriginal
     /// It is in iCloud, and not on this Mac yet.
     case inICloud
     case unreadable
@@ -38,7 +40,7 @@ enum NotAttached: Error, Equatable {
 
     /// What the window says of these files, which weren't attached for this reason.
     func text(of names: [String]) -> String {
-        let shown = names.prefix(2).map { "“\($0.shortened(to: 40))”" }
+        let shown = names.prefix(2).map { "“\($0.shortenedInside(to: 40))”" }
         let more = names.count - shown.count
         let list = shown + (more > 0 ? [more == 1 ? "1 other" : "\(more) others"] : [])
         let one = names.count == 1
@@ -53,6 +55,10 @@ enum NotAttached: Error, Equatable {
             return one
                 ? "\(wasnt) It’s an alias, and its original can’t be found."
                 : "\(wasnt) They’re aliases, and their originals can’t be found."
+        case .closedOriginal:
+            return one
+                ? "\(wasnt) It’s an alias. Add the original instead."
+                : "\(wasnt) They’re aliases. Add the originals instead."
         case .inICloud:
             return "\(wasnt) \(one ? "It’s" : "They’re") still downloading from iCloud. Try again "
                 + "in a moment."
@@ -112,6 +118,9 @@ extension NewFile {
             try? FileManager.default.startDownloadingUbiquitousItem(at: file)
             throw NotAttached.inICloud
         }
+        if file != url, (try? FileHandle(forReadingFrom: file).close()) == nil {
+            throw NotAttached.closedOriginal
+        }
         return NewFile(
             // As other systems write an accent.
             name: file.lastPathComponent.precomposedStringWithCanonicalMapping,
@@ -133,18 +142,28 @@ extension NewFile {
 @MainActor
 struct Attachable {
     private let pasteboard: NSPasteboard
+    private let isDropped: Bool
 
-    static let types: [NSPasteboard.PasteboardType] =
-        [.fileURL, .png, .tiff]
+    static let pastedTypes: [NSPasteboard.PasteboardType] = [.fileURL, .png, .tiff]
+    static let droppedTypes =
+        pastedTypes
         + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
 
     /// `nil` if there is nothing to attach. Text is pasted as text, whatever else comes with it: a
-    /// browser or a spreadsheet gives a picture of it too. But a file comes with its name.
-    init?(_ pasteboard: NSPasteboard) {
+    /// browser or a spreadsheet gives a picture of it too. But a file comes with its name, and a
+    /// picture with its address, or with HTML that only says where it is from.
+    init?(_ pasteboard: NSPasteboard, isDropped: Bool = false) {
         self.pasteboard = pasteboard
-        guard !hasFiles else { return }
-        let hasText = pasteboard.availableType(from: [.string, .rtf, .html, .URL]) != nil
-        guard hasPromises || !hasText && hasPicture else { return nil }
+        self.isDropped = isDropped
+        guard !hasFiles, !hasPromises else { return }
+        guard hasPicture, !hasText else { return nil }
+    }
+
+    private var hasText: Bool {
+        // A picture in rich text is this character.
+        let nothing = CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\u{FFFC}"))
+        let text = pasteboard.string(forType: .string) ?? ""
+        return !text.trimmingCharacters(in: nothing).isEmpty
     }
 
     private var hasFiles: Bool {
@@ -152,8 +171,9 @@ struct Attachable {
             forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
     }
 
+    /// Only what is dropped can be asked for.
     private var hasPromises: Bool {
-        pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self])
+        isDropped && pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self])
     }
 
     private var hasPicture: Bool { pasteboard.availableType(from: [.png, .tiff]) != nil }
@@ -167,7 +187,7 @@ struct Attachable {
 
     /// Those that another app has yet to write, such as a photo dragged from Photos.
     var promises: [NSFilePromiseReceiver] {
-        guard !hasFiles else { return [] }
+        guard !hasFiles, hasPromises else { return [] }
         return pasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self])
             as? [NSFilePromiseReceiver] ?? []
     }
@@ -190,28 +210,57 @@ struct Attachable {
     }
 }
 
-/// Has another app write the files it promised, each to `folder`.
+/// Files that another app has yet to write, as AppKit gives them.
+@MainActor
+protocol PromisedFiles {
+    /// Empty until they have been asked for.
+    var fileNames: [String] { get }
+    func receivePromisedFiles(
+        atDestination destinationDir: URL, options: [AnyHashable: Any],
+        operationQueue: OperationQueue, reader: @escaping (URL, (any Error)?) -> Void)
+}
+
+extension NSFilePromiseReceiver: PromisedFiles {}
+
+/// Has another app write the files it promised, in `folder`. It must be called as they are dropped,
+/// or AppKit throws. What it returns waits for them, each for no longer than `pause` after the one
+/// before: an app that never writes one mustn't keep the window from closing.
 @MainActor
 func receive(
-    _ promises: [NSFilePromiseReceiver], in folder: URL
-) async -> [Result<URL, any Error>] {
-    var received: [Result<URL, any Error>] = []
-    for promise in promises {
-        let count = max(promise.fileTypes.count, 1)
-        let (files, continuation) = AsyncStream.makeStream(of: Result<URL, any Error>.self)
-        promise.receivePromisedFiles(
-            atDestination: folder, options: [:], operationQueue: OperationQueue()
-        ) { url, error in
+    _ promises: [any PromisedFiles], in folder: URL,
+    pause: @escaping @Sendable () async throws -> Void
+) -> @MainActor () async -> [Result<URL, any Error>] {
+    let (files, continuation) = AsyncStream.makeStream(of: Result<URL, any Error>.self)
+    let queue = OperationQueue()
+    var count = 0
+    for (index, promise) in promises.enumerated() {
+        // Each to its own, since two can have the same name.
+        let own = folder.appending(path: "\(index)", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+        // It is called on the queue.
+        promise.receivePromisedFiles(atDestination: own, options: [:], operationQueue: queue) {
+            @Sendable url, error in
             continuation.yield(error.map { .failure($0) } ?? .success(url))
         }
-        var left = count
-        for await file in files {
-            received.append(file)
-            left -= 1
-            if left == 0 { break }
-        }
+        // One promise can be of several files.
+        count += max(promise.fileNames.count, 1)
     }
-    return received
+    return {
+        var received: [Result<URL, any Error>] = []
+        var waiting = files.makeAsyncIterator()
+        while received.count < count {
+            let limit = Task {
+                try await pause()
+                continuation.finish()
+            }
+            let file = await waiting.next()
+            limit.cancel()
+            guard let file else { break }
+            received.append(file)
+        }
+        let missing = count - received.count
+        return received + Array(repeating: .failure(NotAttached.unreadable), count: missing)
+    }
 }
 
 /// The copies that files are opened as, in other apps or Quick Look.

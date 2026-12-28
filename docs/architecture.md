@@ -698,10 +698,14 @@ supports macOS 26 and later.
   window opened again at launch.
 - **Attaching.** File > Attach Files… (`⇧⌘A`) or the paperclip chooses files. They can also be
   dropped anywhere in the window, or pasted into any field. A pasted picture becomes a file, unless
-  what was copied has text too, which is pasted as text. A file is copied into the engine's folder
+  what was copied has words too, which are pasted as text. A file is copied into the engine's folder
   before it shows in the list, so the original can then be moved or deleted. A folder, an app or
   other package, and a file that iCloud hasn't downloaded are refused, and the line at the foot says
-  why. So is the same file twice. An alias attaches what it stands for.
+  why. So is the same file twice. An alias that is chosen attaches what it stands for. macOS often
+  lets the app read only the alias if one is dropped, and then the line asks for the original. A
+  file that another app has yet to write, such as a photo dragged from Photos, is waited for, for a
+  minute at most. If a file can't be added as its window closes, or the app quits, the window stays
+  to say so.
 - **Too large.** A file is measured with the rest of the message, as it would be sent. If it doesn't
   fit in 25 MB, it isn't added, and the line at the foot names it and says how large a file still
   fits. Text typed later can still take the message over the limit, and Send then says so and puts

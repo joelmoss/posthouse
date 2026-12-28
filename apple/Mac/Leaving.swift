@@ -32,13 +32,18 @@ final class Leaving {
         private(set) var windows: [ComposerWindowController] = []
         private var agreed: Set<ObjectIdentifier> = []
 
-        /// Holds these too, and keeps what is typed in all of them.
-        func finish(_ open: [ComposerWindowController]) async {
+        /// Holds these too, and keeps what is typed in all of them. If a file that was still being
+        /// added couldn't be, it returns that window, which says so.
+        func finish(_ open: [ComposerWindowController]) async -> ComposerWindowController? {
             for window in open where !windows.contains(where: { $0 === window }) {
                 window.hold()
                 windows.append(window)
             }
+            for window in windows {
+                guard await window.addsAll() else { return window }
+            }
             for window in windows { await window.keeper.finishToLeave() }
+            return nil
         }
 
         /// Whether losing this window's draft would lose nothing, or has been agreed to.
@@ -95,7 +100,10 @@ final class Leaving {
     /// Returns whether the person agrees to lose what can't be kept, if anything can't.
     private func finishToQuit(_ attempt: Attempt) async -> Bool {
         repeat {
-            await attempt.finish(composers.windows)
+            if let refused = await attempt.finish(composers.windows) {
+                composers.show(refused)
+                return false
+            }
             // A draft that couldn't be opened again counts too.
             guard await attempt.ask(about: [.text, .wayBack]) else { return false }
             // The last saves get a moment to reach the server.
@@ -124,7 +132,7 @@ final class Leaving {
             isSigningOut = false
             attempt.end()
         }
-        await attempt.finish(composers.windows)
+        if let refused = await attempt.finish(composers.windows) { return composers.show(refused) }
         let agreed = await agreeAndSignOut(attempt)
         while session.isSigningOut, session.engine != nil { await sessionChange() }
         guard session.engine == nil else { return }

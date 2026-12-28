@@ -334,7 +334,7 @@ final class ComposerTextView: NSTextView {
 
     /// Files and pictures too, or Paste would be off for them.
     override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
-        super.readablePasteboardTypes + (onAttach == nil ? [] : Attachable.types)
+        super.readablePasteboardTypes + (onAttach == nil ? [] : Attachable.pastedTypes)
     }
 
     /// Text goes in as text. A file or a picture is attached.
@@ -345,13 +345,22 @@ final class ComposerTextView: NSTextView {
         onAttach(files)
     }
 
+    /// What a service gives comes in here, such as a photo taken with an iPhone.
+    override func readSelection(from pboard: NSPasteboard) -> Bool {
+        guard isEditable, let onAttach, let files = Attachable(pboard) else {
+            return super.readSelection(from: pboard)
+        }
+        onAttach(files)
+        return true
+    }
+
     override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
-        super.acceptableDragTypes + (drop == nil ? [] : Attachable.types)
+        super.acceptableDragTypes + (drop == nil ? [] : Attachable.droppedTypes)
     }
 
     /// The window's own, if files are what is dragged. The text would take their names.
     private func drop(for sender: any NSDraggingInfo) -> DropView? {
-        Attachable(sender.draggingPasteboard) == nil ? nil : drop
+        Attachable(sender.draggingPasteboard, isDropped: true) == nil ? nil : drop
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {

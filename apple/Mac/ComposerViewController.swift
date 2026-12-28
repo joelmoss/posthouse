@@ -358,7 +358,8 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     private func showLine() {
         let isWarning = explanation != nil || line.isWarning
         // What couldn't be added can take more to say.
-        statusLine.maximumNumberOfLines = explanation == nil ? 2 : 4
+        statusLine.maximumNumberOfLines = explanation == nil ? 2 : 6
+        statusLine.toolTip = explanation
         let uploading = isWarning || status != .saving ? nil : upload
         progress.isHidden = uploading == nil
         if let uploading {

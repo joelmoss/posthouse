@@ -39,8 +39,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        // What an alias is of is looked for as it is added, which can say that it has gone.
-        panel.resolvesAliases = false
+        // Only then does macOS let the app open the original.
+        panel.resolvesAliases = true
         panel.prompt = "Attach"
         panel.message = "Choose files to attach."
         return await panel.beginSheetModal(for: window) == .OK ? panel.urls : []
@@ -52,6 +52,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
     /// How long an upload goes on before it is worth showing.
     var uploadPause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
+    /// How long another app has to write the next file it promised.
+    var promisePause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(60)) }
     private var showingUpload: Task<Void, Never>?
     private var showsUpload = false
     /// The copy each file has been opened as.
@@ -184,13 +186,12 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     /// They are written to a folder of ours, and that goes once each has been copied.
-    private func attach(_ promises: [NSFilePromiseReceiver]) {
+    func attach(_ promises: [any PromisedFiles]) {
+        let folder = OpenedCopies.folder.appending(
+            path: "Dropped \(UUID().uuidString)", directoryHint: .isDirectory)
+        let files = receive(promises, in: folder, pause: promisePause)
         keeper.add { [weak self] in
-            let folder = OpenedCopies.folder.appending(
-                path: "Dropped \(UUID().uuidString)", directoryHint: .isDirectory)
-            try? FileManager.default.createDirectory(
-                at: folder, withIntermediateDirectories: true)
-            let received = await receive(promises, in: folder)
+            let received = await files()
             await self?.add(received.compactMap { try? $0.get() })
             if received.contains(where: { (try? $0.get()) == nil }) {
                 self?.failures += 1
@@ -198,6 +199,14 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             }
             try? FileManager.default.removeItem(at: folder)
         }
+    }
+
+    /// Waits for all that is still being added. Returns whether all of it was. If not, the line at the
+    /// foot says why, and the window must stay for that to be read.
+    func addsAll() async -> Bool {
+        let before = failures
+        await keeper.addAll()
+        return failures == before
     }
 
     private typealias Added = [AttachedFile]
@@ -294,7 +303,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     /// A copy of the file to look at, made once.
     private func copy(of file: AttachedFile) async -> URL? {
-        if let copy = copies[file.id] { return copy }
+        // Another app can have moved it since.
+        if let copy = copies[file.id], (try? copy.checkResourceIsReachable()) == true { return copy }
         guard let path = keeper.path(of: file) else { return nil }
         let copy = try? await OpenedCopies.make(of: path, called: file.name)
         copies[file.id] = copy
@@ -304,7 +314,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     private func open(_ file: AttachedFile) {
         Task {
             guard let copy = await copy(of: file), await openCopy(copy) else {
-                let name = file.name.shortened(to: 40)
+                let name = file.name.shortenedInside(to: 40)
                 return composer.explain("“\(name)” can’t be opened. No app here may know its kind.")
             }
         }
@@ -350,6 +360,11 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         if let closing { return await closing.value }
         let task = Task {
             hold()
+            guard await addsAll() || deleting else {
+                closing = nil
+                release()
+                return false
+            }
             await keeper.finishToLeave()
             // Read before the question, since what comes later wasn't agreed to.
             let agreed = loss != .nothing
@@ -496,9 +511,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// Sends it, and returns nil, or what says why it wasn't once the window takes text again.
     private func sendNow() async -> (() -> Void)? {
         // What is still being copied goes with it. If some of it can't, the line below says so.
-        let before = failures
-        await keeper.addAll()
-        if failures != before { return {} }
+        guard await addsAll() else { return {} }
         let content = composer.content
         if let refusal = refusal(content) { return { [composer] in composer.show(refusal) } }
         let subject = content.subject.trimmingCharacters(in: .whitespacesAndNewlines)
