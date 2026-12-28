@@ -23,6 +23,35 @@ opt-level = 3
 [profile.dev.package.crypto-bigint]
 opt-level = 3
 
+# So is encrypting and hashing a message at the 25 MB limit. Generic code is built where it is used,
+# so what these call is here too.
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.crypto-common]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.hybrid-array]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 # Line tables, so the stack traces Sentry gets from a release build name
 # each frame's file and line, not only its function.
 [profile.release]

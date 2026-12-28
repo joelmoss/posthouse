@@ -63,8 +63,9 @@ const ADDRESS: &str = "joel@example.com";
 /// second leaves room for a busy machine.
 const PING: Duration = Duration::from_secs(1);
 
-/// How long the test waits for something that should happen.
-const PATIENCE: Duration = Duration::from_secs(20);
+/// How long the test waits for something that should happen. Unoptimised, a message at the 25 MB
+/// limit takes over 10 seconds to upload, and longer on a busy machine.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// How many servers run at once. Each has up to [`CONNECTIONS`] to Postgres, which takes 100.
 static SERVERS: Semaphore = Semaphore::const_new(4);
