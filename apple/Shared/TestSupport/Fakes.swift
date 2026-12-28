@@ -1206,7 +1206,8 @@ public func aMessage(
 /// A reply to Ada, with what she wrote under it.
 public func aReply(
     to: String = "Ada Lovelace <ada@example.org>", subject: String = "Re: Hello",
-    html: String = "<p>Shall we say one o’clock?</p>", hasRemoteContent: Bool = false
+    html: String = "<p>Shall we say one o’clock?</p>", hasRemoteContent: Bool = false,
+    isShortened: Bool = false
 ) -> OpenDraft {
     OpenDraft(
         id: UUID(),
@@ -1214,7 +1215,7 @@ public func aReply(
         quote: Quote(
             attribution: "On 28 Dec 2026 at 10:04, Ada Lovelace <ada@example.org> wrote:",
             html: "<!DOCTYPE html><html><body>\(html)</body></html>",
-            hasRemoteContent: hasRemoteContent))
+            hasRemoteContent: hasRemoteContent, isShortened: isShortened))
 }
 
 /// A Session signed in to a `FakeEngine`, with its tokens in an in-memory

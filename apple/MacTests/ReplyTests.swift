@@ -274,6 +274,17 @@ private final class ReplyDesk {
 }
 
 @MainActor
+@Test func aQuoteThatIsntAllOfTheOriginalSaysSo() async throws {
+    let desk = try ReplyDesk()
+    let whole = try #require(try await desk.begin().composer.page)
+    #expect(whole.shortened.isHidden)
+    let page = try #require(try await desk.begin(aReply(isShortened: true)).composer.page)
+    #expect(!page.shortened.isHidden)
+    #expect(page.shortened.frame.minY > page.attribution.frame.maxY)
+    #expect(page.quote.frame.minY > page.shortened.frame.maxY)
+}
+
+@MainActor
 @Test func anEmptyQuoteLeavesOnlyWhoWroteIt() async throws {
     let desk = try ReplyDesk()
     let controller = try await desk.begin(aReply(html: ""))

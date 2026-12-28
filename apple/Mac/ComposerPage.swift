@@ -13,6 +13,10 @@ final class ComposerPage: ScrollingPage {
     let hiddenImages = NSTextField(
         wrappingLabelWithString:
             "Remote images are hidden here. The people you write to can load them.")
+    /// Says that the quote isn't the whole of the message.
+    let shortened = NSTextField(
+        wrappingLabelWithString:
+            "Some of the original is left out, since it’s too large to send.")
     /// The message quoted, which can be read and copied but not changed.
     let quote: MessageWebView
     /// In its place while it loads.
@@ -41,15 +45,21 @@ final class ComposerPage: ScrollingPage {
         attribution.maximumNumberOfLines = 3
         attribution.cell?.truncatesLastVisibleLine = true
         attribution.toolTip = quote.attribution
-        hiddenImages.font = .preferredFont(forTextStyle: .subheadline)
         hiddenImages.isHidden = !quote.hasRemoteContent
-        for label in [attribution, hiddenImages] {
+        shortened.isHidden = !quote.isShortened
+        for label in [shortened, hiddenImages] {
+            label.font = .preferredFont(forTextStyle: .subheadline)
+        }
+        for label in [attribution, shortened, hiddenImages] {
             label.isSelectable = false
             label.textColor = .secondaryLabelColor
         }
         self.line.boxType = .separator
         webView.isHidden = true
-        for view in [textView, self.line, attribution, hiddenImages, loading, webView] as [NSView] {
+        let views: [NSView] = [
+            textView, self.line, attribution, shortened, hiddenImages, loading, webView,
+        ]
+        for view in views {
             addSubview(view)
         }
 
@@ -137,7 +147,7 @@ final class ComposerPage: ScrollingPage {
         }
         put(line, height: 1, inset: Self.inset)
         y += Self.gap
-        for label in [attribution, hiddenImages] where !label.isHidden {
+        for label in [attribution, shortened, hiddenImages] where !label.isHidden {
             let room = NSSize(width: width - 2 * Self.inset + 4, height: .greatestFiniteMagnitude)
             // A label draws its words this far in from its side, and the text above doesn't.
             put(label, height: ceil(label.sizeThatFits(room).height), inset: Self.inset - 2)

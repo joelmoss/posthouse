@@ -751,8 +751,9 @@ supports macOS 26 and later.
 - **A reply that nobody touched** closes without a question and leaves nothing. Any change to it, its
   recipients alone too, is kept as for any draft, and one put back as it began goes as its window
   closes.
-- **Too large.** The quote counts towards the 25 MB. It can't be taken out, so if it alone is too
-  large the reply can't be sent, and the line at the foot says that the quote counts.
+- **Too large.** The quote counts towards the 25 MB, and it can't be taken out. An original too large
+  to send back is quoted in part, and a line above it says so. If the reply is still too large, the
+  line at the foot says that the quote counts.
 
 ### The attachments of a message
 
