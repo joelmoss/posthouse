@@ -905,8 +905,9 @@ arrive in M2.
   picked. A notice of a change given up, and the question for a new Label's name, name the Mailbox
   when there is more than one.
 - **The sidebar** heads each Mailbox with its primary address ("Mailbox"
-  without one), then lists its System labels in a fixed order (Inbox,
-  Archive, Sent, Drafts, Junk, Trash) and its Labels A–Z, [nested](#labels), with no counts.
+  without one), on two lines where one is too narrow, then lists its System
+  labels in a fixed order (Inbox, Archive, Sent, Drafts, Junk, Trash) and its
+  Labels A–Z, [nested](#labels), with no counts.
 - **Empty Views** say "Getting your mail…" until first sync is done, then
   "No Mail in Junk" and so on.
 - **Live changes** keep the selection on the same Thread and hold the

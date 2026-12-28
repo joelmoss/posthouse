@@ -44,8 +44,7 @@ private final class TwoMailboxes {
     /// What each row of the sidebar says.
     var titles: [String] {
         (0..<outline.numberOfRows).map { row in
-            let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true)
-            return (cell as? NSTableCellView)?.textField?.stringValue ?? ""
+            title(of: outline.view(atColumn: 0, row: row, makeIfNecessary: true)) ?? ""
         }
     }
     var headings: [String] { titles.filter { $0.contains("@") } }
@@ -64,6 +63,13 @@ private final class TwoMailboxes {
             engine.moreThreads[[second.mailbox.id, theirs.threadId]]?[0].labels,
         ]
     }
+}
+
+/// What a row of the sidebar says.
+@MainActor
+func title(of cell: NSView?) -> String? {
+    if let heading = cell as? HeadingCell { return heading.label.stringValue }
+    return (cell as? NSTableCellView)?.textField?.stringValue
 }
 
 private func aRow(_ message: Message) -> Row {
@@ -236,8 +242,59 @@ private func aRow(_ message: Message) -> Row {
     #expect(draft.composer.textView.string == "Hello", "nothing typed is lost")
 }
 
-/// The sidebar at its narrowest, with an address that fits and one that doesn't, beside the list in
-/// the smallest window as it says what was given up in each Mailbox.
+/// Two addresses that are alike but for their middle can be told apart, at any size of text.
+@MainActor
+@Test(arguments: [11, 20])
+func aHeadingTakesASecondLineWhereOneIsTooNarrow(size: CGFloat) throws {
+    _ = NSApplication.shared
+    let (session, engine, _) = try aSignedInSession()
+    let second = SecondMailbox("accounts.payable@southern-office.example")
+    second.join(engine)
+    let sidebar = SidebarViewController(
+        session: session, list: ThreadList(session: session),
+        headingFont: .systemFont(ofSize: size, weight: .bold))
+    let outline = sidebar.outlineView
+    /// How tall the second heading's row is, once all of its text is in it.
+    func height(width: CGFloat) throws -> CGFloat {
+        sidebar.view.frame = NSRect(x: 0, y: 0, width: width, height: 600)
+        sidebar.view.layoutSubtreeIfNeeded()
+        let headings = (0..<outline.numberOfRows).filter {
+            outline.view(atColumn: 0, row: $0, makeIfNecessary: true) is HeadingCell
+        }
+        #expect(headings.count == 2)
+        let cell = outline.view(atColumn: 0, row: headings[1], makeIfNecessary: true)
+        let heading = try #require(cell as? HeadingCell)
+        heading.layoutSubtreeIfNeeded()
+        #expect(heading.bounds.contains(heading.label.frame))
+        return outline.rect(ofRow: headings[1]).height
+    }
+
+    let wide = try height(width: 700)
+    if size == 11 { #expect(wide == 19, "as tall as AppKit's own") }
+    #expect(try height(width: 180) > wide + size)
+    #expect(try height(width: 700) == wide)
+}
+
+/// AppKit draws a heading's `textField` too faint to read easily. VoiceOver needs none: it reads
+/// the text in the cell.
+@MainActor
+@Test func aHeadingIsAsDarkAsTheLabelsAndIsReadAsText() async throws {
+    let two = try await TwoMailboxes()
+    defer { two.main.close() }
+    let cell = two.outline.view(atColumn: 0, row: 0, makeIfNecessary: true)
+    let heading = try #require(cell as? HeadingCell)
+
+    #expect(heading.textField == nil)
+    #expect(heading.label.textColor == .labelColor)
+    let read = try #require(heading.accessibilityChildren()?.first as? any NSAccessibilityProtocol)
+    #expect(heading.accessibilityChildren()?.count == 1)
+    #expect(read.isAccessibilityElement())
+    #expect(read.accessibilityRole() == .staticText)
+    #expect(read.accessibilityValue() as? String == "joel@example.com")
+}
+
+/// The sidebar at its narrowest, with an address that fits on a line and one that doesn't, beside
+/// the list in the smallest window as it says what was given up in each Mailbox.
 @MainActor
 @Test(
     .disabled(

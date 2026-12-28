@@ -85,7 +85,7 @@ private final class LabelsWindow {
     var rows: [String] {
         (0..<outline.numberOfRows).map { row in
             let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true)
-            let name = (cell as? NSTableCellView)?.textField?.stringValue ?? "?"
+            let name = title(of: cell) ?? "?"
             return String(repeating: "  ", count: outline.level(forRow: row)) + name
         }
     }

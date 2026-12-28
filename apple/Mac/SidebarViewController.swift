@@ -36,10 +36,17 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     private var revealing: Uuid?
     /// How many times the rows were rebuilt after a change.
     private(set) var reloads = 0
+    /// Works out how tall a Mailbox's heading is.
+    private let measured: HeadingCell
+    private let headingFont: NSFont
+    /// How wide a heading is, once that is known.
+    private var headingWidth: CGFloat = 0
 
-    init(session: Session, list: ThreadList) {
+    init(session: Session, list: ThreadList, headingFont: NSFont = HeadingCell.font) {
         self.session = session
         self.list = list
+        self.headingFont = headingFont
+        measured = HeadingCell(font: headingFont)
         sidebar = Sidebar(session: session)
         super.init(nibName: nil, bundle: nil)
     }
@@ -111,6 +118,26 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
         reload()
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        fitHeadings()
+    }
+
+    func outlineViewColumnDidResize(_ notification: Notification) { fitHeadings() }
+
+    /// Gives each heading the lines it needs once the sidebar's width has changed.
+    private func fitHeadings() {
+        guard outlineView.numberOfRows > 0 else { return }
+        let width = outlineView.frameOfCell(atColumn: 0, row: 0).width
+        guard width != headingWidth else { return }
+        headingWidth = width
+        let rows = mailboxItems.map(outlineView.row(forItem:)).filter { $0 >= 0 }
+        NSAnimationContext.runAnimationGroup {
+            $0.duration = 0
+            outlineView.noteHeightOfRows(withIndexesChanged: IndexSet(rows))
+        }
+    }
+
     // MARK: - Reloading
 
     private func reload() {
@@ -133,6 +160,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
         outlineView.reloadData()
         mailboxItems.forEach(expand)
         isRestoring = false
+        fitHeadings()
         selectShownView()
         showNewLabelButton()
         if let revealing, let item = allLabels.first(where: { $0.node.label?.id == revealing }) {
@@ -213,6 +241,11 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
         item is MailboxItem
     }
 
+    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        guard let mailbox = item as? MailboxItem else { return outlineView.rowHeight }
+        return measured.height(for: mailbox.title, width: headingWidth)
+    }
+
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
         (item as? LabelItem)?.view != nil
     }
@@ -223,10 +256,10 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
         switch item {
         case let mailbox as MailboxItem:
             let cell =
-                outlineView.makeView(withIdentifier: HeaderCell.identifier, owner: self)
-                as? HeaderCell ?? HeaderCell()
-            cell.textField?.stringValue = mailbox.title
-            // One too long to fit has its middle left out.
+                outlineView.makeView(withIdentifier: HeadingCell.identifier, owner: self)
+                as? HeadingCell ?? HeadingCell(font: headingFont)
+            cell.label.stringValue = mailbox.title
+            // One too long for two lines is cut short.
             cell.toolTip = mailbox.title
             return cell
         case let label as LabelItem:
@@ -390,29 +423,48 @@ private final class LabelItem: SidebarItem {
     }
 }
 
-/// A Mailbox's heading: its primary address.
+/// A Mailbox's heading: its primary address, on two lines if one is too narrow.
 @MainActor
-private final class HeaderCell: NSTableCellView {
+final class HeadingCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("Mailbox")
+    /// As AppKit's own headings, at the size the person reads at.
+    static var font: NSFont {
+        let font = NSFont.preferredFont(forTextStyle: .subheadline)
+        return .systemFont(ofSize: font.pointSize, weight: .bold)
+    }
 
-    init() {
+    /// Not the cell's `textField`, which AppKit draws too faint to read easily in a heading.
+    let label = NSTextField(wrappingLabelWithString: "")
+    private static let inset: CGFloat = 2
+
+    init(font: NSFont) {
         super.init(frame: .zero)
         identifier = Self.identifier
-        let text = NSTextField(labelWithString: "")
-        text.lineBreakMode = .byTruncatingMiddle
-        text.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(text)
-        textField = text
+        label.font = font
+        label.textColor = .labelColor
+        label.isSelectable = false
+        label.maximumNumberOfLines = 2
+        label.cell?.truncatesLastVisibleLine = true
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
         NSLayoutConstraint.activate([
-            text.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            text.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            text.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.inset),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.inset),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("not from a nib")
+    }
+
+    /// How tall a row that says this is, with the space AppKit leaves around a heading of one line.
+    func height(for title: String, width: CGFloat) -> CGFloat {
+        label.stringValue = title
+        label.preferredMaxLayoutWidth = max(0, width - 2 * Self.inset)
+        return ceil(label.intrinsicContentSize.height) + 5
     }
 }
 
