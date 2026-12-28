@@ -647,10 +647,11 @@ supports macOS 26 and later.
 
 - **A new message** opens in a window of its own: File > New Message (`⌘N`) or the toolbar. It is
   from the Mailbox on show, whose primary address is on a line of its own below the subject. It has
-  To, Cc, Bcc, a subject and plain text. Nothing sends yet.
+  To, Cc, Bcc, a subject, plain text and attachments.
 - **It is kept** in the engine's store within a second of a change, and saved to the server four
   seconds after the last one, on `⌘S`, and when its window closes or the app quits ([ADR
-  0038](adr/0038-a-draft-is-kept-where-it-is-written.md)). Quitting waits up to three seconds for
+  0038](adr/0038-a-draft-is-kept-where-it-is-written.md)). One with attachments waits a second more
+  for each 250 KB, since every save uploads all of it. Quitting waits up to three seconds for
   the last saves to reach the server, if it can be reached. The rest go at the next launch. The line
   at the foot says how far the draft has got, and why it waits. VoiceOver hears that line only when
   there is something to do. Signing out waits the same three seconds, before it counts what would be
@@ -678,8 +679,8 @@ supports macOS 26 and later.
 - **The Drafts View:** a double-click, Return or File > Edit Draft (`⌘O`) opens the draft to be
   written, and a click or Space shows it in the reader, which has a button to edit it. Opening one
   that has a window brings that forward. One that is still downloading says so in a small window,
-  and closing that gives up on it. One with formatting, attachments or a quoted message can't be
-  edited yet, and says so.
+  and closing that gives up on it. One with formatting or a quoted message can't be edited yet, and
+  says so.
 - **Commands:** a draft can be starred, labelled, marked as read and deleted. It can't be archived
   or marked as Junk. Deleting one, from its window (`⌃⌘⌫`), the list or the reader, keeps what was
   typed, closes the window and puts the draft in Trash. If its latest text is too large to save, it
@@ -695,8 +696,26 @@ supports macOS 26 and later.
   a quit is called off, the next asks again. A window has one question up at most.
 - **A draft that shows nowhere,** as when the app was killed with one over 25 MB open, has its
   window opened again at launch.
-- **Not yet:** attachments ([POST-79](build-plan.md)), and a word when another Device's version was
-  kept as a second draft (POST-80).
+- **Attaching.** File > Attach Files… (`⇧⌘A`) or the paperclip chooses files. They can also be
+  dropped anywhere in the window, or pasted into any field. A pasted picture becomes a file, unless
+  what was copied has text too, which is pasted as text. A file is copied into the engine's folder
+  before it shows in the list, so the original can then be moved or deleted. A folder, an app or
+  other package, and a file that iCloud hasn't downloaded are refused, and the line at the foot says
+  why. So is the same file twice. An alias attaches what it stands for.
+- **Too large.** A file is measured with the rest of the message, as it would be sent. If it doesn't
+  fit in 25 MB, it isn't added, and the line at the foot names it and says how large a file still
+  fits. Text typed later can still take the message over the limit, and Send then says so and puts
+  the keyboard on the attachments.
+- **The attachments** are a list below the text, with four lines at most before it scrolls. Tab goes
+  from the text to it. Return or a double-click opens one, Space shows it in Quick Look, and Delete
+  takes it out. `⌘Z` in the text or the list undoes adding or taking out a file, in turn with the
+  typing. What opens is a locked copy, so that nobody edits it and thinks that the draft has the
+  change. The copies go at the next launch.
+- **While a large draft uploads,** the line at the foot says how much of it the server holds, with a
+  bar. Everything else goes on, and closing the window or quitting stops nothing: it goes on from
+  there, at the next launch if need be ([engine.md](engine.md#uploading-a-large-draft)).
+- **Not yet:** the attachments of a received message, or of a draft in the reader, don't show. Nor
+  is there a word when another Device's version was kept as a second draft (POST-80).
 
 ### Deleting for good
 

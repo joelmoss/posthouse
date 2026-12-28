@@ -1437,8 +1437,14 @@ reading:
 - **Drafts.** A `DraftKeeper` for each open draft reads what has been typed, and calls `writeDraft`
   and `saveDraft` one at a time, in order. Its `finish()` does both at once, for a window that
   closes. It stays with the engine it began with, so its text never goes to the next sign-in.
+  It saves four seconds after the last change, and a second later for each 250 KB of the message.
   `loss` compares what is on screen with what the engine has confirmed, and says what closing the
   window would lose. `isInTrash` makes the window read-only, once what was typed is saved.
+- **Files.** `DraftKeeper` holds the draft's list of files. The app adds them with `attach`, which
+  throws if one is refused, from work it gives to `add(by:)`. That work is done one piece at a time,
+  in order, and closing, sending and quitting wait for all of it. `remove` and `restore` are for
+  undo, and `forgetRemovedFiles` is for when the window has gone and nothing can be undone. Its
+  `upload` is read again at each `uploadsChanged`.
 - **Sending.** `DraftKeeper.send()` keeps what was last typed, then calls `sendDraft`. The window
   closes only once that has worked, so if it fails the text is still on screen. The keeper writes
   nothing after it, or closing the window would make the message a draft again. A bad address is
