@@ -142,13 +142,15 @@ postfix_listen() { # port
 # nameservers, and DKIM keys are only logged, not published through
 # Cloudflare (docs/domain-checks.md). The master key is a fixed one, no
 # secret, the same as MasterKey::local(). Mail is stored in the local
-# SeaweedFS.
+# SeaweedFS, and unfinished uploads in a temporary folder, which every
+# server here may share.
 server_settings() {
   server_env=(
     POSTHOUSE_DBL_SERVER=127.0.0.1:5354 POSTHOUSE_RDAP=stand-in POSTHOUSE_CHECKER_DNS=127.0.0.1:5354
     POSTHOUSE_DKIM_PUBLISH=log POSTHOUSE_MASTER_KEY=1:cG9zdGhvdXNlLWxvY2FsLW1hc3Rlci1rZXktMDAwMDE=
     POSTHOUSE_S3_ENDPOINT=$s3_endpoint POSTHOUSE_S3_REGION=us-east-1 POSTHOUSE_S3_BUCKET=posthouse
     POSTHOUSE_S3_ACCESS_KEY=posthouse POSTHOUSE_S3_SECRET_KEY=posthouse-local-only
+    POSTHOUSE_UPLOADS_FOLDER="${TMPDIR:-/tmp}/posthouse-uploads"
     POSTHOUSE_SOCKETMAP_LISTEN="$(postfix_listen $socketmap_port)"
     POSTHOUSE_LMTP_LISTEN="$(postfix_listen $lmtp_port)"
     POSTHOUSE_REPORTS_LISTEN="$(postfix_listen $reports_port)" DATABASE_URL=$database_url
@@ -410,6 +412,52 @@ value = json.load(sys.stdin)
 for key in sys.argv[1:]:
     value = value[int(key) if isinstance(value, list) else key]
 print(value)' "$@"
+}
+
+# Uploads a raw message as the app does, in a connection that is cut off, then
+# from a new server, and saves it as a draft with its file in it
+# (docs/adr/0039). Needs smoke's server.
+smoke_resuming() {
+  local token auth mailbox history hash size offset=0 tries=0 path batch found
+  token=$(api POST /auth/password -d "{\"sign_in_address\":\"app@smoke-sending.posthouse.test\",\"password\":\"posthouse-local-only\",
+    \"device\":{\"name\":\"bin/dev smoke\",\"platform\":\"mac\"}}" | json access_token) || fail "Couldn't sign in as the app does"
+  auth=(-H "authorization: Bearer $token")
+  found=$(api GET /me "${auth[@]}") || fail "The app couldn't ask what it can open"
+  mailbox=$(json mailboxes 0 id <<<"$found")
+  history=$(json history <<<"$found")
+  python3 - "$tmp" "$(uuidgen)" <<'MESSAGE'
+import base64, os, sys
+folder, name = sys.argv[1:]
+file = os.urandom(6_000_000)
+open(f"{folder}/file", "wb").write(file)
+head = ["From: app@smoke-sending.posthouse.test", "Subject: A large file", f"Message-ID: <{name}@smoke-sending.posthouse.test>",
+        "MIME-Version: 1.0", 'Content-Type: multipart/mixed; boundary="part"', "",
+        "--part", "Content-Type: text/plain", "", "marker-body", "--part", "Content-Type: application/zip",
+        "Content-Transfer-Encoding: base64", 'Content-Disposition: attachment; filename="file.zip"', "", ""]
+body = base64.encodebytes(file).replace(b"\n", b"\r\n")
+open(f"{folder}/large.eml", "wb").write("\r\n".join(head).encode() + body + b"--part--\r\n")
+MESSAGE
+  hash=$(shasum -a 256 "$tmp/large.eml" | cut -d ' ' -f 1)
+  size=$(wc -c < "$tmp/large.eml" | tr -d ' ')
+  path="/mailboxes/$mailbox/raw/$hash"
+  # Slow enough to be cut off long before its end.
+  api PUT "$path" "${auth[@]}" -H "content-range: bytes 0-$((size - 1))/$size" --limit-rate 1M --max-time 3 \
+    -T "$tmp/large.eml" >/dev/null && fail "An upload was to be cut off, and wasn't"
+  stop_server
+  start_server
+  offset=$(curl -s --head "http://127.0.0.1:8090/v1$path" -H "posthouse-app: mac 1.0.0 (1)" "${auth[@]}" \
+    | tr -d '\r' | awk 'tolower($1) == "upload-offset:" { print $2 }')
+  [ "${offset:-0}" -gt 0 ] && [ "$offset" -lt "$size" ] || fail "An upload cut off goes on from \"$offset\" of $size bytes"
+  tail -c "+$((offset + 1))" "$tmp/large.eml" > "$tmp/rest"
+  api PUT "$path" "${auth[@]}" -H "content-range: bytes $offset-$((size - 1))/$size" -T "$tmp/rest" \
+    || fail "Couldn't go on with an upload that was cut off"
+  batch="{\"history\":\"$history\",\"actions\":[{\"id\":\"$(uuidgen)\",\"type\":\"save_draft\",
+    \"message_id\":\"$(uuidgen)\",\"base_raw\":null,\"raw\":\"$hash\"}]}"
+  [ "$(api POST "/mailboxes/$mailbox/actions" "${auth[@]}" -d "$batch" | json results 0 status)" = applied ] \
+    || fail "Couldn't save the draft that was uploaded in parts"
+  api GET "$path/parts/2" "${auth[@]}" > "$tmp/got" || fail "Couldn't download the draft's file"
+  cmp -s "$tmp/file" "$tmp/got" || fail "The draft's file isn't as it was sent"
+  pass "An upload cut off goes on from byte $offset of $size on a new server, and its file is whole"
 }
 
 # Saves a draft and sends it as the app does, and sends it again as one that
@@ -824,6 +872,7 @@ smoke() {
   smoke_sending
   smoke_reports
   smoke_routing
+  smoke_resuming
 
   stop_server
   expect_rcpt hello@smoke.posthouse.test "$tmp/ok.eml" 4 \

@@ -27,6 +27,7 @@ const SEALED_CHUNK: u64 = CHUNK + TAG;
 const HEADER: u64 = 1;
 
 /// The key one object is sealed with.
+#[derive(Clone)]
 pub struct ObjectKey(pub(super) [u8; 32]);
 
 /// Never shows the key.
@@ -37,7 +38,7 @@ impl fmt::Debug for ObjectKey {
 }
 
 impl ObjectKey {
-    fn cipher(&self) -> Aes256Gcm {
+    pub(super) fn cipher(&self) -> Aes256Gcm {
         Aes256Gcm::new_from_slice(&self.0).expect("a 32-byte key")
     }
 }
@@ -188,10 +189,12 @@ impl Layout {
                 .map_err(|_| Broken)?;
             plain.extend_from_slice(&opened);
         }
-        plain
-            .get(span.within.clone())
-            .map(<[u8]>::to_vec)
-            .ok_or(Broken)
+        if span.within.end > plain.len() {
+            return Err(Broken);
+        }
+        plain.truncate(span.within.end);
+        plain.drain(..span.within.start);
+        Ok(plain)
     }
 }
 

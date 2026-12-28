@@ -8,7 +8,8 @@
 //! for any Domain past Unverified left without them (step 6), and a job for
 //! any Delivery left without one, and tells Joel again of any first tried
 //! before a restore (docs/sending-mail.md). Last, it queues the
-//! job that removes stored messages nothing needs (`storage::clean_up`).
+//! job that removes stored messages nothing needs (`storage::clean_up`). It
+//! also drops the uploads that were never finished (`storage::partials`).
 
 use sqlx::PgPool;
 use std::time::Duration;
@@ -153,6 +154,13 @@ pub async fn every_hour(state: AppState) {
             tracing::error!("clean-up failed: {error}");
         }
         state.limiter.prune();
+        let partials = state.partials.clone();
+        match tokio::task::spawn_blocking(move || partials.remove_old()).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(removed)) => tracing::info!(removed, "dropped unfinished uploads a day old"),
+            Ok(Err(error)) => tracing::error!("dropping unfinished uploads failed: {error}"),
+            Err(error) => tracing::error!("dropping unfinished uploads failed: {error}"),
+        }
         if let Err(error) = heartbeat::beat(&state.db, heartbeat::CLEAN_UP).await {
             tracing::warn!(%error, "couldn't record the clean-up's heartbeat");
         }

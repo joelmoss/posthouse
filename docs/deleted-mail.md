@@ -49,6 +49,11 @@ keeps the mail and tries again, and so does a Device.
 
 It logs how many it removed, and nothing about them.
 
+**An upload that was never finished** isn't in the bucket. The part that came is on the server's own
+disk, encrypted under the Workspace's key
+([ADR 0039](adr/0039-unfinished-uploads-on-the-servers-disk.md)). The hourly clean-up removes it once no
+byte has come for 24 hours. It is in no backup, and nothing hides it for 15 days.
+
 ## How the bucket hides and removes
 
 - **Versioning** is on. Deleting an object puts a delete marker on top of it.
@@ -91,6 +96,7 @@ Counted from when a person deletes it, or their Workspace:
 | For each report from our own Postfix that it gave up on a message: each recipient's address, and why (`failed_recipients`) | The live database | As long as its Delivery, so as long as its Mailbox exists, then in backups for up to about 32 days |
 | For each report we put in the sender's Inbox: its hash and when it came, with no address (`delivery_reports`) | The live database | The same |
 | The deletion marker, which holds only IDs | The database | 30 days, then in backups for up to about 32 more |
+| Part of a message whose upload was cut off | The server's disk, encrypted, and unreadable once its Workspace is deleted | Up to 25 hours after its last byte came |
 | A Device's own copy | That Device | Until it next syncs |
 
 A message deleted for good loses its database row first. Its object goes later,

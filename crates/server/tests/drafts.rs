@@ -189,7 +189,7 @@ fn one_byte_off(raw: &[u8]) -> Vec<u8> {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_part_of_an_upload_is_answered_with_where_to_go_on_from(db: PgPool) {
+async fn an_upload_that_isnt_the_range_it_says_is_refused(db: PgPool) {
     let joel = Joel::new(&db).await;
     let raw = raw("Lunch", "Are we still on?");
     let (hash, len) = (hash(&raw), raw.len());
@@ -200,14 +200,6 @@ async fn a_part_of_an_upload_is_answered_with_where_to_go_on_from(db: PgPool) {
                 .await
         }
     };
-    for (range, body) in [
-        (format!("bytes 0-9/{len}"), raw[..10].to_vec()),
-        (format!("bytes 10-{}/{len}", len - 1), raw[10..].to_vec()),
-    ] {
-        let part = put(range, body).await;
-        assert_eq!(part.status, StatusCode::ACCEPTED);
-        assert_eq!(part.headers["upload-offset"], "0");
-    }
     let ten = raw[..10].to_vec();
     for (range, body) in [
         (format!("bytes 0-9/{len}"), &raw),

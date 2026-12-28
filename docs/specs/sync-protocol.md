@@ -672,10 +672,34 @@ Sends the raw message, whole or from `Upload-Offset` onwards. With no
 byte arrives, the server checks the bytes match the hash, and answers `204` if they
 do. If they don't, it discards the upload and answers `422` with the
 [`hash-mismatch` problem](#10-errors-and-busy-servers). While any are missing, it
-answers `202` with `Upload-Offset`, which says where to go on from. That may be less
-than what was sent, since the server needn't keep a part: until resuming is built
-(POST-79) it keeps none, and the offset is always 0. Unfinished uploads are
-discarded after 24 hours.
+answers `202` with `Upload-Offset`, which says where to go on from.
+
+- **The offset is always the truth, and may be less than what was sent.** The server keeps whole
+  chunks of 65,536 bytes, as they arrive, so it has them even if the connection then drops. It never
+  keeps the chunk with the last byte, so the offset is always less than the total. A part that
+  doesn't reach the end of a chunk makes no progress, so the Device never sends less than a chunk
+  unless it is the rest of the message.
+- **A part that doesn't begin at the offset** changes nothing, whether it begins before or after.
+  The answer is `202` with the offset. So several uploads of one message at once can't spoil each
+  other.
+- **A `204` answers any part** if the Mailbox has the whole message by then, as when another upload
+  has just finished it.
+- **The total can't change.** A part that gives another one discards what is held.
+- **An offset can fall,** to 0 even, since the server may lose an unfinished upload at any time or
+  drop it to make room. The Device goes by the last answer. If it gets no further, it waits longer
+  before each try.
+- **The answer can come before the body has been read,** as for a wrong offset or a `413`, and the
+  connection then closes. A Device that couldn't read it asks with `HEAD`.
+- **An upload that sends nothing for 2 minutes** is ended, and so is one under way as the server
+  stops. What came before is kept.
+- **Without `Content-Range`** nothing is kept of an upload that is cut off.
+- **Too many at once:** a Mailbox may have only so many unfinished uploads. The one that has waited
+  longest is dropped for a new one. If all are in use the answer is `503` with no `Retry-After`,
+  and only that upload waits.
+
+Unfinished uploads are discarded once no byte has come for 24 hours, by a clean-up that runs every
+hour. They are the Mailbox's, whichever of its Devices sent them, and are held
+[on the server's own disk](../adr/0039-unfinished-uploads-on-the-servers-disk.md).
 
 A raw message may be up to 25 MB (26,214,400 bytes). A larger one, by its
 `Content-Range` or its body, is answered `413` with `too-large`.

@@ -43,3 +43,4 @@ record instead.
 | [0036](0036-junk-keeps-no-other-label-but-sent.md) | Marking mail as Junk takes off every other Label but Sent |
 | [0037](0037-a-message-with-no-label-goes-to-the-inbox.md) | A Message that a change would leave with no Label goes to the Inbox, and the server decides, superseding part of 0035 |
 | [0038](0038-a-draft-is-kept-where-it-is-written.md) | A draft is kept where it is written until the server has it, and its text is never dropped |
+| [0039](0039-unfinished-uploads-on-the-servers-disk.md) | Unfinished uploads are held on the server's own disk, encrypted, and may be lost |

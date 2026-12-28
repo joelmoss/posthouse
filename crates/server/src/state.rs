@@ -7,9 +7,12 @@ use crate::dkim::cloudflare::{self, Cloudflare};
 use crate::dkim::{Dkim, MasterKey};
 use crate::storage::Storage;
 use crate::storage::blobs::{S3, S3Settings};
+use crate::storage::partials::{Limits as PartialLimits, Partials};
 use sqlx::PgPool;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::watch;
 use url::Url;
 use webauthn_rs::prelude::{Webauthn, WebauthnBuilder};
 
@@ -86,6 +89,8 @@ pub struct Settings {
     pub dkim: DkimPublishing,
     /// Where stored mail lives.
     pub s3: S3Settings,
+    /// The folder on this machine that holds unfinished uploads (docs/adr/0039).
+    pub uploads_folder: PathBuf,
 }
 
 impl Default for Settings {
@@ -101,6 +106,7 @@ impl Default for Settings {
             master_key: MasterKey::local(),
             dkim: DkimPublishing::Log,
             s3: S3Settings::local(),
+            uploads_folder: std::env::temp_dir().join("posthouse-uploads"),
         }
     }
 }
@@ -125,7 +131,8 @@ impl Settings {
     ///
     /// Nor does object storage: stored mail needs `POSTHOUSE_S3_ENDPOINT`,
     /// `POSTHOUSE_S3_REGION`, `POSTHOUSE_S3_BUCKET`,
-    /// `POSTHOUSE_S3_ACCESS_KEY` and `POSTHOUSE_S3_SECRET_KEY`.
+    /// `POSTHOUSE_S3_ACCESS_KEY` and `POSTHOUSE_S3_SECRET_KEY`. Nor does the
+    /// folder for unfinished uploads, `POSTHOUSE_UPLOADS_FOLDER`.
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -167,6 +174,10 @@ impl Settings {
         };
         let dkim = dkim_publishing(&var)?;
         let s3 = s3(&var)?;
+        let uploads_folder = var("POSTHOUSE_UPLOADS_FOLDER")
+            .map(PathBuf::from)
+            .filter(|folder| folder.is_absolute())
+            .ok_or("POSTHOUSE_UPLOADS_FOLDER isn't set to a full path, so uploads can't be taken. Set it to a folder of the server's own, such as /var/cache/posthouse.")?;
         let mut settings = Self {
             dbl,
             rdap,
@@ -174,6 +185,7 @@ impl Settings {
             master_key,
             dkim,
             s3,
+            uploads_folder,
             ..Self::default()
         };
         match var("POSTHOUSE_RP_ID") {
@@ -290,6 +302,11 @@ pub struct AppState {
     pub checks: Checks,
     /// Stored mail.
     pub storage: Storage,
+    /// What there is of uploads that aren't finished.
+    pub partials: Partials,
+    /// Turns true as the server stops, and uploads under way then end. Nothing
+    /// ever stops it unless `main` puts its own here.
+    pub stopping: watch::Receiver<bool>,
     /// The open live connections.
     pub live: Arc<crate::live::Live>,
 }
@@ -302,6 +319,8 @@ impl AppState {
         crate::auth::password::prepare();
         let checks = checks(&settings)?;
         let storage = settings.storage()?;
+        let partials = Partials::open(&settings.uploads_folder, PartialLimits::default())
+            .map_err(|error| format!("couldn't make the folder for unfinished uploads: {error}"))?;
         let webauthn = WebauthnBuilder::new(&settings.rp_id, &settings.origin)?
             .rp_name("Posthouse")
             .build()?;
@@ -312,6 +331,8 @@ impl AppState {
             limiter: Arc::new(Limiter::new(settings.limits)),
             website_origin: settings.origin.origin().ascii_serialization().into(),
             storage,
+            partials,
+            stopping: watch::channel(false).1,
             checks,
             live: Arc::default(),
         })

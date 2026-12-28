@@ -12,9 +12,12 @@
 //! for its first 15 days (docs/deleted-mail.md).
 //!
 //! In a Workspace that stays, [`clean_up`] removes what nothing needs any more.
+//!
+//! What a Device has uploaded only part of is on the server's own disk instead ([`partials`]).
 
 pub mod blobs;
 pub mod clean_up;
+pub mod partials;
 pub mod sealed;
 
 use bytes::Bytes;
@@ -30,6 +33,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub use blobs::{BlobError, Blobs};
+use partials::Slot;
 use sealed::{Layout, ObjectKey};
 
 use crate::audit::{self, Actor};
@@ -90,6 +94,8 @@ impl fmt::Debug for WorkspaceKey {
 /// Labels that keep the keys derived from a Workspace's key apart.
 const NAME_LABEL: &[u8] = b"posthouse raw name";
 const CONTENT_LABEL: &[u8] = b"posthouse raw content";
+const PARTIAL_NAME_LABEL: &[u8] = b"posthouse partial name";
+const PARTIAL_CONTENT_LABEL: &[u8] = b"posthouse partial content";
 
 impl WorkspaceKey {
     fn derive(&self, info: &[&[u8]]) -> [u8; 32] {
@@ -104,19 +110,31 @@ impl WorkspaceKey {
     /// `workspaces/<workspace id>/raw/<name>`, the name being an HMAC of the
     /// hash under a key derived from the Workspace's.
     pub fn object_name(&self, hash: &Hash) -> String {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.derive(&[NAME_LABEL]))
-            .expect("HMAC takes any key");
-        mac.update(hash);
         format!(
             "{}{}",
             prefix(self.workspace_id),
-            hex(&mac.finalize().into_bytes())
+            self.hidden(NAME_LABEL, hash)
         )
+    }
+
+    /// The hash as a name that hides it, a different one for each label.
+    fn hidden(&self, label: &[u8], hash: &Hash) -> String {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.derive(&[label])).expect("HMAC takes any key");
+        mac.update(hash);
+        hex(&mac.finalize().into_bytes())
     }
 
     /// The key the message with this hash is sealed with, its own.
     fn object_key(&self, hash: &Hash) -> ObjectKey {
         ObjectKey(self.derive(&[CONTENT_LABEL, hash]))
+    }
+
+    /// Where a Mailbox's unfinished upload of the message with this hash is, and its own key.
+    pub fn partial(&self, mailbox_id: Uuid, hash: &Hash) -> Slot {
+        let key = self.derive(&[PARTIAL_CONTENT_LABEL, mailbox_id.as_bytes(), hash]);
+        let name = self.hidden(PARTIAL_NAME_LABEL, hash);
+        Slot::new(mailbox_id, &name, ObjectKey(key))
     }
 }
 
@@ -248,7 +266,20 @@ impl Storage {
         mailbox_id: Uuid,
         raw: Bytes,
     ) -> Result<Option<Hash>, jobs::Error> {
-        let hash = hash(&raw);
+        let hashed = raw.clone();
+        let hash = tokio::task::spawn_blocking(move || hash(&hashed)).await?;
+        self.store_hashed(db, key, mailbox_id, hash, raw).await
+    }
+
+    /// As [`Storage::store`], for a raw message whose hash has been worked out already.
+    pub(crate) async fn store_hashed(
+        &self,
+        db: &PgPool,
+        key: &WorkspaceKey,
+        mailbox_id: Uuid,
+        hash: Hash,
+        raw: Bytes,
+    ) -> Result<Option<Hash>, jobs::Error> {
         if !clean_up::hold(db, key.workspace_id, mailbox_id, &hash).await? {
             return Ok(None);
         }
@@ -352,7 +383,10 @@ impl Storage {
         }
         let span = stored.layout.span(range);
         let sealed = self.blobs.read(&stored.name, span.sealed.clone()).await?;
-        Ok(stored.layout.open(&stored.key, &span, &sealed)?)
+        let (layout, key) = (stored.layout, stored.key.clone());
+        // Opening 25 MB takes a moment too.
+        let opened = tokio::task::spawn_blocking(move || layout.open(&key, &span, &sealed));
+        Ok(opened.await??)
     }
 }
 

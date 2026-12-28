@@ -354,7 +354,9 @@ looks whether the message is stored. The row is needed for a day, and then the j
 Devices download stored mail as the sync spec's section 7 says:
 
 - `HEAD` and `PUT` on the same path are for [uploads](specs/sync-protocol.md#uploading-m2),
-  in `crates/server/src/uploads.rs`.
+  in `crates/server/src/uploads.rs`. What has come of an unfinished one is on the server's disk
+  until it is whole ([ADR 0039](adr/0039-unfinished-uploads-on-the-servers-disk.md)), in
+  `crates/server/src/storage/partials.rs`.
 - `GET /v1/mailboxes/{mailbox_id}/raw/{hash}` gives the raw message as
   `message/rfc822`. It reads and decrypts 1 MiB at a time, so memory stays
   small whatever the message's size.

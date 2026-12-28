@@ -259,6 +259,15 @@ impl Problem {
         }
     }
 
+    /// The server can't take this now. The Device waits longer each time, for this alone.
+    pub const fn unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "The server is busy",
+        )
+    }
+
     /// Whether something went wrong on our side, so it may work next time.
     pub fn is_ours(&self) -> bool {
         self.status == StatusCode::INTERNAL_SERVER_ERROR

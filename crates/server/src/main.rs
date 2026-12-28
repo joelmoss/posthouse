@@ -33,8 +33,9 @@
 //! `POSTHOUSE_MASTER_KEY`, and `POSTHOUSE_CLOUDFLARE_TOKEN` and
 //! `POSTHOUSE_CLOUDFLARE_ZONE_ID` to publish them, which the local stack
 //! replaces with `POSTHOUSE_DKIM_PUBLISH=log`. Stored mail needs the object
-//! storage's `POSTHOUSE_S3_*` settings (see `Settings::from_env`). The admin
-//! pages are off unless the `POSTHOUSE_ADMIN_*` settings are there (`admin`).
+//! storage's `POSTHOUSE_S3_*` settings, and unfinished uploads a folder,
+//! `POSTHOUSE_UPLOADS_FOLDER` (see `Settings::from_env`). The admin pages are
+//! off unless the `POSTHOUSE_ADMIN_*` settings are there (`admin`).
 //! Logs go to standard error, filtered by `RUST_LOG` (default `info`), and
 //! their warnings and errors, and any panic, to Sentry when `SENTRY_DSN` is
 //! set (`report`). The server never migrates on its own when it starts: the
@@ -177,8 +178,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     }
     let mut state = AppState::new(db, Settings::from_env()?).map_err(|error| error.to_string())?;
     state.audit_db = audit_db;
-    tokio::spawn(cleanup::every_hour(state.clone()));
     let (stop, stopping) = watch::channel(false);
+    state.stopping = stopping.clone();
+    tokio::spawn(cleanup::every_hour(state.clone()));
     let edge = Edge {
         outbound: Outbound::at(
             &std::env::var("POSTHOUSE_OUTBOUND").unwrap_or_else(|_| "127.0.0.1:2526".into()),

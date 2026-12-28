@@ -27,8 +27,10 @@ const S3: [(&str, &str); 5] = [
     ("POSTHOUSE_S3_SECRET_KEY", "s3-secret-456"),
 ];
 
-/// The settings from these variables, and production's DKIM and object
-/// storage ones unless they name their own.
+const UPLOADS: (&str, &str) = ("POSTHOUSE_UPLOADS_FOLDER", "/var/cache/posthouse");
+
+/// The settings from these variables, and production's DKIM, object storage
+/// and uploads ones unless they name their own.
 fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
     let dkim = [
         ("POSTHOUSE_MASTER_KEY", MASTER_KEY),
@@ -47,6 +49,9 @@ fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
         .any(|(name, _)| name.starts_with("POSTHOUSE_S3_"))
     {
         all.extend_from_slice(&S3);
+    }
+    if !vars.iter().any(|(name, _)| *name == UPLOADS.0) {
+        all.push(UPLOADS);
     }
     all.extend_from_slice(vars);
     exactly(&all)
@@ -143,6 +148,17 @@ fn without_all_of_its_object_storage_settings_the_server_refuses_to_start() {
     vars.push(("POSTHOUSE_DQS_KEY", "abc123"));
     let error = settings(&vars).unwrap_err();
     assert!(error.contains("POSTHOUSE_S3_ENDPOINT"), "{error}");
+}
+
+#[test]
+fn unfinished_uploads_need_a_folder_with_a_full_path() {
+    let dqs = ("POSTHOUSE_DQS_KEY", "abc123");
+    let held = settings(&[dqs]).unwrap().uploads_folder;
+    assert_eq!(held.to_str(), Some("/var/cache/posthouse"));
+    for wrong in ["", "uploads"] {
+        let error = settings(&[dqs, (UPLOADS.0, wrong)]).unwrap_err();
+        assert!(error.contains("POSTHOUSE_UPLOADS_FOLDER"), "{error}");
+    }
 }
 
 #[test]
