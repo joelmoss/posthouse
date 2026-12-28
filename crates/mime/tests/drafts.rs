@@ -1,6 +1,10 @@
 //! Building a draft's raw message and reading it back (docs/engine.md, "Drafts").
 
-use posthouse_mime::{Draft, build_draft, lay_out, parse, read_draft, strip_headers, with_crlf};
+use posthouse_mime::{
+    BodyText, Draft, DraftFile, LINE_BYTES, LINE_LEN, body, build_draft, decode_part, encode_lines,
+    encoded_len, frame_draft, largest_file, lay_out, parse, read_draft, read_draft_and_files,
+    strip_headers, with_crlf,
+};
 
 fn draft() -> Draft {
     Draft {
@@ -195,6 +199,233 @@ fn the_same_draft_gives_the_same_bytes_and_bcc_can_be_taken_out() {
     strip_headers(&mut raw, &["Bcc"]);
     assert!(!text(&raw).contains("secret"));
     assert_travels_unchanged(&raw);
+}
+
+fn file(name: &str, content_type: &str, holds: &[u8]) -> DraftFile {
+    DraftFile {
+        name: name.into(),
+        content_type: content_type.into(),
+        size: holds.len() as u64,
+    }
+}
+
+/// The raw message, once it has been seen to travel unchanged and to come back as it was.
+fn build_with(draft: &Draft, files: &[(&str, &str, &[u8])]) -> Vec<u8> {
+    let named: Vec<DraftFile> = files
+        .iter()
+        .map(|(n, t, holds)| file(n, t, holds))
+        .collect();
+    let holds: Vec<&[u8]> = files.iter().map(|(.., holds)| *holds).collect();
+    let frame = frame_draft(draft, &named);
+    let raw = frame.fill(&holds);
+    assert_travels_unchanged(&raw);
+    let encoded: u64 = named.iter().map(|file| encoded_len(file.size)).sum();
+    assert_eq!(raw.len() as u64, frame.bytes.len() as u64 + encoded);
+
+    let (read, found) = read_draft_and_files(&raw).unwrap();
+    assert_eq!(read, *draft);
+    let back: Vec<DraftFile> = found.iter().map(|found| found.file.clone()).collect();
+    assert_eq!(back, named);
+    for (found, holds) in found.iter().zip(&holds) {
+        assert!(found.decode(&raw) == **holds, "{:?}", found.file);
+    }
+    // The same draft gives the same bytes, once it has been read too.
+    assert!(frame_draft(&read, &back) == frame);
+
+    // The frame says all but the sizes.
+    let (whole, alone) = (parse(&raw), parse(&frame.bytes));
+    assert_eq!(
+        whole.attachments.len(),
+        files.len(),
+        "{}",
+        text(&frame.bytes)
+    );
+    for (at, (whole, alone)) in whole.attachments.iter().zip(&alone.attachments).enumerate() {
+        assert_eq!(whole.part, (at + 2).to_string());
+        assert_eq!(whole.filename.as_deref(), Some(files[at].0));
+        assert_eq!(whole.size, files[at].2.len() as i64);
+        assert_eq!(
+            (&whole.part, &whole.content_type),
+            (&alone.part, &alone.content_type)
+        );
+        assert_eq!(whole.filename, alone.filename);
+        let part = decode_part(&raw, &whole.part).unwrap();
+        assert!(part.body == files[at].2);
+    }
+    assert_eq!(
+        (&whole.subject, &whole.snippet),
+        (&alone.subject, &alone.snippet)
+    );
+    assert_eq!(read_draft_and_files(&frame.bytes).unwrap().0, *draft);
+    raw
+}
+
+#[test]
+fn files_go_after_the_text_and_come_back() {
+    let raw = build_with(&draft(), &[("Notes.txt", "text/plain", b"Hello\nthere\n")]);
+    let expected = "Date: Wed, 23 Dec 2026 04:26:40 +0000\r\n\
+        From: joel@example.com\r\n\
+        To: Ada Lovelace <ada@example.org>\r\n\
+        Subject: Lunch\r\n\
+        Message-ID: <1f0c@example.com>\r\n\
+        MIME-Version: 1.0\r\n\
+        Content-Type: multipart/mixed; boundary=\"=_1f0cexamplecom\"\r\n\r\n\
+        --=_1f0cexamplecom\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        Content-Transfer-Encoding: 7bit\r\n\r\n\
+        Are we still on?\r\n\r\n\
+        --=_1f0cexamplecom\r\n\
+        Content-Type: text/plain\r\n\
+        Content-Transfer-Encoding: base64\r\n\
+        Content-Disposition: attachment; filename=\"Notes.txt\"\r\n\r\n\
+        SGVsbG8KdGhlcmUK\r\n\r\n\
+        --=_1f0cexamplecom--\r\n";
+    assert_eq!(text(&raw), expected);
+    // What reads it as mail shows only what was typed.
+    let BodyText::Text(shown) = body(&raw).text else {
+        panic!("it has HTML");
+    };
+    assert_eq!(shown.trim_end(), "Are we still on?");
+}
+
+#[test]
+fn a_draft_with_no_files_is_as_it_was_before_there_were_any() {
+    assert_eq!(frame_draft(&draft(), &[]).bytes, build_draft(&draft()));
+    assert!(frame_draft(&draft(), &[]).gaps.is_empty());
+}
+
+#[test]
+fn any_name_comes_back_and_begins_no_header() {
+    let long = "a long name ".repeat(20) + "end.pdf";
+    let wide = "日本語の長いファイル名".repeat(12) + ".pdf";
+    for name in [
+        "Report.pdf",
+        "two  spaces.pdf",
+        "say \"hi\".txt",
+        "Café 🎉.png",
+        "100% = done; really, 'yes'.txt",
+        "=?utf-8?B?eA==?=.txt",
+        ".hidden",
+        "no extension",
+        &long,
+        &wide,
+    ] {
+        build_with(&draft(), &[(name, "application/pdf", b"x")]);
+    }
+    for (typed, back) in [
+        ("a/b.txt", "a_b.txt"),
+        ("..\\up.txt", ".._up.txt"),
+        ("x\r\nBcc: spy@example.org", "x Bcc: spy@example.org"),
+        ("  ", "Attachment"),
+        ("", "Attachment"),
+        ("..", "Attachment"),
+    ] {
+        let raw = frame_draft(&draft(), &[file(typed, "text/plain", b"")]).bytes;
+        assert_travels_unchanged(&raw);
+        let (_, files) = read_draft_and_files(&raw).unwrap();
+        assert_eq!(files[0].file.name, back);
+        assert!(parse(&raw).bcc.is_empty());
+    }
+}
+
+#[test]
+fn a_type_that_cant_be_in_base64_or_in_a_header_is_plain_bytes() {
+    for odd in [
+        "",
+        "pdf",
+        "message/rfc822",
+        "multipart/mixed",
+        "a/b\r\nBcc: x@y.z",
+        "é/x",
+        "a/b;c=d",
+    ] {
+        let raw = frame_draft(&draft(), &[file("a.eml", odd, b"")]).bytes;
+        assert_travels_unchanged(&raw);
+        let (_, files) = read_draft_and_files(&raw).unwrap();
+        assert_eq!(
+            files[0].file.content_type, "application/octet-stream",
+            "{odd}"
+        );
+    }
+}
+
+#[test]
+fn text_that_looks_like_the_end_of_a_part_stays_text() {
+    let first = Draft {
+        text: "--=_1f0cexamplecom--\n--=_1f0cexamplecom_\nstill text\n\n".into(),
+        ..draft()
+    };
+    build_with(&first, &[("a.txt", "text/plain", b"a")]);
+    // A message can hold another, such as itself.
+    let inner = build_with(&draft(), &[("a.txt", "text/plain", b"a")]);
+    build_with(&draft(), &[("inner.txt", "text/plain", &inner)]);
+}
+
+#[test]
+fn text_is_the_same_with_a_file_beside_it() {
+    for typed in [
+        "",
+        "\n",
+        "ends\n\n",
+        " \t",
+        "日本語",
+        ".\nFrom me",
+        &"é ".repeat(300),
+    ] {
+        let draft = Draft {
+            text: typed.into(),
+            subject: String::new(),
+            to: String::new(),
+            ..draft()
+        };
+        build_with(
+            &draft,
+            &[("a", "image/png", b""), ("a", "image/png", b"\0\r\n.")],
+        );
+    }
+}
+
+#[test]
+fn a_file_of_any_length_is_as_long_as_said_and_can_be_encoded_in_parts() {
+    let mut random = fastrand::Rng::with_seed(7);
+    let holds: Vec<u8> = (0..LINE_BYTES * 5 + 3).map(|_| random.u8(..)).collect();
+    for len in 0..holds.len() {
+        let mut whole = Vec::new();
+        encode_lines(&holds[..len], &mut whole);
+        assert_eq!(whole.len() as u64, encoded_len(len as u64));
+        let line = random.usize(..=len / LINE_BYTES);
+        let mut parts = Vec::new();
+        encode_lines(&holds[..line * LINE_BYTES], &mut parts);
+        assert_eq!(parts.len(), line * LINE_LEN);
+        encode_lines(&holds[line * LINE_BYTES..len], &mut parts);
+        assert!(parts == whole);
+    }
+    for room in 0..2000 {
+        let largest = largest_file(room);
+        assert!(encoded_len(largest) <= room);
+        assert!(encoded_len(largest + 1) > room, "{room}: {largest}");
+    }
+}
+
+#[test]
+fn files_beside_anything_else_are_not_opened() {
+    let raw = build_with(&draft(), &[("a.txt", "text/plain", b"a")]);
+    let raw = text(&raw);
+    for more in [
+        raw.replace("multipart/mixed", "multipart/related"),
+        raw.replace("text/plain; charset=utf-8", "text/html; charset=utf-8"),
+        raw.replace("attachment;", "inline;"),
+        raw.replace(
+            "Content-Disposition",
+            "Content-ID: <a@b>\r\nContent-Disposition",
+        ),
+        raw.replace("base64", "7bit"),
+        raw.replace("Subject:", "In-Reply-To: <a@b>\r\nSubject:"),
+    ] {
+        assert_ne!(more, raw);
+        assert_eq!(read_draft_and_files(more.as_bytes()), None, "{more}");
+    }
+    assert_eq!(read_draft(raw.as_bytes()), None);
 }
 
 #[test]

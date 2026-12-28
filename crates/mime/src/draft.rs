@@ -4,9 +4,13 @@
 //! break its signature: every line is ASCII, ends in CRLF, and is well within the 78 characters
 //! that mail asks for, but for an address or a quoted name that is longer. The same draft always
 //! gives the same bytes, so its content hash says whether it has been saved.
+//!
+//! The files attached to it can be large, so nothing here needs them in memory. [`frame_draft`]
+//! builds all but what they hold, and says where each goes, as [`encode_lines`] gives it.
 
-use mail_parser::{DateTime, MessageParser, PartKind};
+use mail_parser::{DateTime, Encoding, MessageParser, MessagePart, MessageRef, PartKind};
 use std::fmt::Write;
+use std::ops::Range;
 
 /// How long a line of a header is before it goes on to the next.
 const HEADER_LINE: usize = 76;
@@ -38,6 +42,81 @@ pub struct Draft {
     pub message_id: String,
 }
 
+/// A file attached to a draft, but for what it holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftFile {
+    pub name: String,
+    /// Its MIME type. One that a header can't hold, or that says the file is itself a message or
+    /// holds parts, goes as `application/octet-stream`.
+    pub content_type: String,
+    /// In bytes, before it is encoded.
+    pub size: u64,
+}
+
+/// A raw message without what its files hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub bytes: Vec<u8>,
+    /// Where in `bytes` each file goes, encoded, in order.
+    pub gaps: Vec<usize>,
+}
+
+impl Frame {
+    /// The raw message, given what each file holds.
+    pub fn fill(&self, files: &[&[u8]]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let mut from = 0;
+        for (&gap, file) in self.gaps.iter().zip(files) {
+            raw.extend_from_slice(&self.bytes[from..gap]);
+            encode_lines(file, &mut raw);
+            from = gap;
+        }
+        raw.extend_from_slice(&self.bytes[from..]);
+        raw
+    }
+}
+
+/// A file found in a draft's raw message, and where it lies there, encoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundFile {
+    pub file: DraftFile,
+    pub encoded: Range<usize>,
+}
+
+impl FoundFile {
+    /// What it holds, given the raw message it was found in.
+    pub fn decode(&self, raw: &[u8]) -> Vec<u8> {
+        Encoding::Base64
+            .decode(&raw[self.encoded.clone()])
+            .into_owned()
+    }
+}
+
+/// How many bytes of a file each whole line holds, encoded.
+pub const LINE_BYTES: usize = BODY_LINE / 4 * 3;
+/// How long each whole line is, encoded, with its line ending.
+pub const LINE_LEN: usize = BODY_LINE + 2;
+
+/// How long a file of this size is once encoded.
+pub fn encoded_len(size: u64) -> u64 {
+    size.div_ceil(3) * 4 + size.div_ceil(LINE_BYTES as u64) * 2
+}
+
+/// The size of the largest file that is no longer than `room` once encoded.
+pub fn largest_file(room: u64) -> u64 {
+    let line = LINE_LEN as u64;
+    room / line * LINE_BYTES as u64 + (room % line).saturating_sub(2) / 4 * 3
+}
+
+/// Encodes a file, or a part of one that begins and ends with a whole line of it.
+pub fn encode_lines(bytes: &[u8], out: &mut Vec<u8>) {
+    out.reserve(encoded_len(bytes.len() as u64) as usize);
+    for line in bytes.chunks(LINE_BYTES) {
+        base64_onto(line, out);
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
 /// Someone typed into a list of recipients.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Recipient {
@@ -63,8 +142,22 @@ const HEADERS: [&str; 10] = [
     "Content-Transfer-Encoding",
 ];
 
-/// Builds the raw message, with its `Bcc`, which whoever sends it takes out first.
+/// Every header of a part of a message that [`frame_draft`] writes.
+const PART_HEADERS: [&str; 3] = [
+    "Content-Type",
+    "Content-Transfer-Encoding",
+    "Content-Disposition",
+];
+
+/// Builds the raw message of a draft with no files, with its `Bcc`, which whoever sends it takes
+/// out first.
 pub fn build_draft(draft: &Draft) -> Vec<u8> {
+    frame_draft(draft, &[]).bytes
+}
+
+/// Builds the raw message, with its `Bcc`, but for what its files hold. With no files, that is all
+/// of it, and the text is its only part.
+pub fn frame_draft(draft: &Draft, files: &[DraftFile]) -> Frame {
     let mut head = String::new();
     header(
         &mut head,
@@ -89,28 +182,182 @@ pub fn build_draft(draft: &Draft) -> Vec<u8> {
         header(&mut head, "Message-ID", &[format!("<{id}>")]);
     }
     let (encoding, body) = encode_text(&settled(&draft.text));
-    head.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n");
+    head.push_str("MIME-Version: 1.0\r\n");
+    let boundary = (!files.is_empty()).then(|| boundary(&id, &body));
+    if let Some(boundary) = &boundary {
+        let words = [
+            "multipart/mixed;".to_owned(),
+            format!("boundary=\"{boundary}\""),
+        ];
+        header(&mut head, "Content-Type", &words);
+        let _ = write!(head, "\r\n--{boundary}\r\n");
+    }
+    head.push_str("Content-Type: text/plain; charset=utf-8\r\n");
     let _ = write!(head, "Content-Transfer-Encoding: {encoding}\r\n\r\n");
     head.push_str(&body);
-    head.into_bytes()
+    let mut gaps = Vec::with_capacity(files.len());
+    if let Some(boundary) = &boundary {
+        for file in files {
+            let _ = write!(head, "\r\n--{boundary}\r\n");
+            header(
+                &mut head,
+                "Content-Type",
+                &[settled_type(&file.content_type)],
+            );
+            head.push_str("Content-Transfer-Encoding: base64\r\n");
+            header(&mut head, "Content-Disposition", &disposition(&file.name));
+            head.push_str("\r\n");
+            gaps.push(head.len());
+        }
+        let _ = write!(head, "\r\n--{boundary}--\r\n");
+    }
+    Frame {
+        bytes: head.into_bytes(),
+        gaps,
+    }
 }
 
-/// Reads a draft's raw message back. `None` if it holds anything a [`Draft`] doesn't, such as HTML,
-/// an attachment or what it replies to: it would be lost if the draft were saved again.
+/// What parts the text from the files, which no line of the text begins with. Files are in base64,
+/// which has none of its characters. Each message has its own, so that one can hold another.
+fn boundary(message_id: &str, body: &str) -> String {
+    let id: String = message_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(32)
+        .collect();
+    let mut boundary = format!("=_{id}");
+    while body.contains(&boundary) {
+        boundary.push('_');
+    }
+    boundary
+}
+
+/// The type a file goes as. A message, or anything of parts, can't be in base64.
+fn settled_type(content_type: &str) -> String {
+    let content_type = content_type.to_ascii_lowercase();
+    let is_token = |text: &str| {
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b);
+        !text.is_empty() && text.bytes().all(allowed)
+    };
+    let fits = content_type.len() <= LONGEST_WORD
+        && content_type.split_once('/').is_some_and(|(kind, subtype)| {
+            is_token(kind) && is_token(subtype) && !matches!(kind, "message" | "multipart")
+        });
+    match fits {
+        true => content_type,
+        false => "application/octet-stream".into(),
+    }
+}
+
+/// The words of a `Content-Disposition` for a file of this name: quoted if it is plain, and
+/// otherwise as RFC 2231 has it, in as many parts as it takes.
+fn disposition(name: &str) -> Vec<String> {
+    const PART: usize = 56;
+    let name = settled_name(name);
+    let is_plain = name.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
+    if is_plain && !name.contains("=?") && quoted(&name).len() <= LONGEST_WORD {
+        return vec!["attachment;".into(), format!("filename={}", quoted(&name))];
+    }
+    let mut parts = vec![String::new()];
+    for c in name.chars() {
+        let mut encoded = String::new();
+        for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                encoded.push(byte.into());
+            } else {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+        // A character's bytes stay together, so that each part can be read by itself.
+        match parts.last_mut() {
+            Some(part) if part.len() + encoded.len() <= PART => part.push_str(&encoded),
+            _ => parts.push(encoded),
+        }
+    }
+    let mut words = vec!["attachment;".into()];
+    if let [only] = &parts[..] {
+        words.push(format!("filename*=utf-8''{only}"));
+        return words;
+    }
+    let last = parts.len() - 1;
+    for (at, part) in parts.iter().enumerate() {
+        let charset = if at == 0 { "utf-8''" } else { "" };
+        let end = if at < last { ";" } else { "" };
+        words.push(format!("filename*{at}*={charset}{part}{end}"));
+    }
+    words
+}
+
+/// The name a file goes by, on one line and with nothing that says it is in a folder. It is what
+/// comes back when the draft is read.
+pub fn settled_name(name: &str) -> String {
+    let name = one_line(name).replace(['/', '\\'], "_");
+    match name.trim() {
+        "" | "." | ".." => "Attachment".into(),
+        name => name.to_owned(),
+    }
+}
+
+/// Reads a draft with no files back, as [`read_draft_and_files`] does.
 pub fn read_draft(raw: &[u8]) -> Option<Draft> {
+    let (draft, files) = read_draft_and_files(raw)?;
+    files.is_empty().then_some(draft)
+}
+
+/// Reads a draft's raw message back, or its [`Frame`]. `None` if it holds anything that neither a
+/// [`Draft`] nor a [`DraftFile`] does, such as HTML or what it replies to: it would be lost if the
+/// draft were saved again.
+pub fn read_draft_and_files(raw: &[u8]) -> Option<(Draft, Vec<FoundFile>)> {
     let message = MessageParser::new().parse(raw)?;
     let root = message.root();
-    let part = root.root_part();
-    let known = |name: &str| HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name));
-    let plain = matches!(part.kind(), PartKind::Text)
-        && super::content_type(&part) == "text/plain"
-        && root.headers().iter().all(|header| known(header.raw_name()));
-    if !plain {
+    if !has_only(root.root_part(), &HEADERS) {
         return None;
     }
+    let is_mixed = root.root_part().is_multipart();
+    let (text, files) = if is_mixed {
+        if super::content_type(&root.root_part()) != "multipart/mixed" {
+            return None;
+        }
+        let mut parts = root.root_part().children();
+        let text = parts.next().filter(|p| has_only(*p, &PART_HEADERS[..2]))?;
+        let files: Option<Vec<FoundFile>> = parts.map(read_file).collect();
+        (text, files.filter(|files| !files.is_empty())?)
+    } else {
+        (root.root_part(), Vec::new())
+    };
+    let is_plain =
+        matches!(text.kind(), PartKind::Text) && super::content_type(&text) == "text/plain";
+    let draft = is_plain.then(|| read_typed(&root, &text))?;
+    Some((draft, files))
+}
+
+/// Whether the part has none but these headers.
+fn has_only(part: MessagePart<'_>, known: &[&str]) -> bool {
+    let is_known = |name: &str| known.iter().any(|h| h.eq_ignore_ascii_case(name));
+    part.headers().iter().all(|h| is_known(h.raw_name()))
+}
+
+fn read_file(part: MessagePart<'_>) -> Option<FoundFile> {
+    let is_file = has_only(part, &PART_HEADERS)
+        && matches!(part.encoding(), Encoding::Base64)
+        && part
+            .content_disposition()
+            .is_some_and(|how| how.ctype().eq_ignore_ascii_case("attachment"));
+    is_file.then(|| FoundFile {
+        file: DraftFile {
+            name: super::filename(&part).unwrap_or_default(),
+            content_type: super::content_type(&part),
+            size: part.decoded().len() as u64,
+        },
+        encoded: part.offset_body() as usize..part.offset_end() as usize,
+    })
+}
+
+/// What was typed into the draft, given the part that has its text.
+fn read_typed(root: &MessageRef<'_>, part: &MessagePart<'_>) -> Draft {
     let text = part.text().unwrap_or_default().replace("\r\n", "\n");
     let list = |people: Vec<Recipient>| shown_list(&people);
-    Some(Draft {
+    Draft {
         from: list(root.all_from().flat_map(read_people).collect()),
         to: list(root.all_to().flat_map(read_people).collect()),
         cc: list(root.all_cc().flat_map(read_people).collect()),
@@ -120,7 +367,7 @@ pub fn read_draft(raw: &[u8]) -> Option<Draft> {
         text: text.strip_suffix('\n').unwrap_or(&text).to_owned(),
         date: root.date().map_or(0, |date| date.to_timestamp()),
         message_id: root.message_id().unwrap_or_default().to_owned(),
-    })
+    }
 }
 
 /// The address of each person in a list as typed, or the text of one that mail can't be sent to: it
@@ -527,18 +774,24 @@ fn quoted_printable(text: &str) -> String {
 }
 
 fn base64(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    base64_onto(bytes, &mut out);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn base64_onto(bytes: &[u8], out: &mut Vec<u8>) {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let byte = |at: usize| u32::from(chunk.get(at).copied().unwrap_or(0));
-        let group = byte(0) << 16 | byte(1) << 8 | byte(2);
-        for digit in 0..4 {
-            if digit <= chunk.len() {
-                out.push(DIGITS[(group >> (18 - 6 * digit) & 63) as usize].into());
-            } else {
-                out.push('=');
-            }
-        }
+    let digit = |group: u32, at: u32| DIGITS[(group >> (18 - 6 * at) & 63) as usize];
+    let mut whole = bytes.chunks_exact(3);
+    for chunk in &mut whole {
+        let group = u32::from(chunk[0]) << 16 | u32::from(chunk[1]) << 8 | u32::from(chunk[2]);
+        out.extend_from_slice(&[0, 1, 2, 3].map(|at| digit(group, at)));
     }
-    out
+    let rest = whole.remainder();
+    if let [first, second @ ..] = rest {
+        let second = second.first().copied();
+        let group = u32::from(*first) << 16 | u32::from(second.unwrap_or(0)) << 8;
+        let third = second.map_or(b'=', |_| digit(group, 2));
+        out.extend_from_slice(&[digit(group, 0), digit(group, 1), third, b'=']);
+    }
 }

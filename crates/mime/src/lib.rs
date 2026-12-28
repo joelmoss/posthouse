@@ -8,7 +8,11 @@ mod draft;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-pub use draft::{Draft, build_draft, named_in, read_draft};
+pub use draft::{
+    Draft, DraftFile, FoundFile, Frame, LINE_BYTES, LINE_LEN, build_draft, encode_lines,
+    encoded_len, frame_draft, largest_file, named_in, read_draft, read_draft_and_files,
+    settled_name,
+};
 use mail_parser::{DateTime, Encoding, Header, MessageParser, MessagePart, MessageRef, PartKind};
 pub use posthouse_protocol::{Attachment, Person};
 use serde::{Deserialize, Serialize};
