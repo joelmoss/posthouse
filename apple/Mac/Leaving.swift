@@ -31,19 +31,26 @@ final class Leaving {
     private final class Attempt {
         private(set) var windows: [ComposerWindowController] = []
         private var agreed: Set<ObjectIdentifier> = []
+        /// How many `failures` each had as it was held. One can fail while another is waited for.
+        private var failures: [ObjectIdentifier: Int] = [:]
 
-        /// Holds these too, and keeps what is typed in all of them. If a file that was still being
-        /// added couldn't be, it returns that window, which says so.
-        func finish(_ open: [ComposerWindowController]) async -> ComposerWindowController? {
+        /// Those with a file that couldn't be added since they were held, which say so.
+        private var refused: [ComposerWindowController] {
+            windows.filter { $0.failures != failures[ObjectIdentifier($0)] }
+        }
+
+        /// Holds these too, and keeps what is typed in all of them. If files that were still being
+        /// added couldn't be, it returns their windows, and nothing may go.
+        func finish(_ open: [ComposerWindowController]) async -> [ComposerWindowController] {
             for window in open where !windows.contains(where: { $0 === window }) {
                 window.hold()
+                failures[ObjectIdentifier(window)] = window.failures
                 windows.append(window)
             }
-            for window in windows {
-                guard await window.addsAll() else { return window }
-            }
+            for window in windows { await window.keeper.addAll() }
+            guard refused.isEmpty else { return refused }
             for window in windows { await window.keeper.finishToLeave() }
-            return nil
+            return refused
         }
 
         /// Whether losing this window's draft would lose nothing, or has been agreed to.
@@ -52,9 +59,12 @@ final class Leaving {
         }
 
         /// Whether it holds all of these, and nothing would be lost with them that wasn't agreed
-        /// to.
+        /// to, or that nobody has read of.
         func covers(_ open: [ComposerWindowController]) -> Bool {
-            open.allSatisfy { window in windows.contains { $0 === window } && agrees(to: window) }
+            refused.isEmpty
+                && open.allSatisfy { window in
+                    windows.contains { $0 === window } && agrees(to: window)
+                }
         }
 
         /// Asks about each of these losses not agreed to yet. Returns whether the person agrees to
@@ -77,7 +87,7 @@ final class Leaving {
 
         func end() {
             for window in windows { window.release() }
-            windows = []
+            (windows, failures) = ([], [:])
         }
     }
 
@@ -100,10 +110,7 @@ final class Leaving {
     /// Returns whether the person agrees to lose what can't be kept, if anything can't.
     private func finishToQuit(_ attempt: Attempt) async -> Bool {
         repeat {
-            if let refused = await attempt.finish(composers.windows) {
-                composers.show(refused)
-                return false
-            }
+            guard showNone(of: await attempt.finish(composers.windows)) else { return false }
             // A draft that couldn't be opened again counts too.
             guard await attempt.ask(about: [.text, .wayBack]) else { return false }
             // The last saves get a moment to reach the server.
@@ -119,6 +126,12 @@ final class Leaving {
         return await attempt.ask(about: [.text])
     }
 
+    /// Brings these forward, the first in front. Returns whether there were none.
+    private func showNone(of refused: [ComposerWindowController]) -> Bool {
+        for window in refused.reversed() { composers.show(window) }
+        return refused.isEmpty
+    }
+
     // MARK: - Signing out
 
     /// Signs out, once the person has agreed to what that loses. Then the windows close, but for
@@ -132,7 +145,7 @@ final class Leaving {
             isSigningOut = false
             attempt.end()
         }
-        if let refused = await attempt.finish(composers.windows) { return composers.show(refused) }
+        guard showNone(of: await attempt.finish(composers.windows)) else { return }
         let agreed = await agreeAndSignOut(attempt)
         while session.isSigningOut, session.engine != nil { await sessionChange() }
         guard session.engine == nil else { return }

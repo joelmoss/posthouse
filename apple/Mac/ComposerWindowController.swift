@@ -61,7 +61,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// The copy each file has been opened as.
     private var copies: [Uuid: URL] = [:]
     /// How many times something wasn't attached.
-    private var failures = 0
+    private(set) var failures = 0
 
     /// `address` is the one it is from, if its Mailbox is still here.
     init(
@@ -203,10 +203,10 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
     }
 
-    /// Waits for all that is still being added. Returns whether all of it was. If not, the line at
+    /// Waits for all that is still being added. Returns whether all of it was, since there were this
+    /// many `failures`, which must be read before anything else is waited for. If not, the line at
     /// the foot says why, and the window must stay for that to be read.
-    func addsAll() async -> Bool {
-        let before = failures
+    func addsAll(since before: Int) async -> Bool {
         await keeper.addAll()
         return failures == before
     }
@@ -362,9 +362,10 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         deleting: Bool = false, beforeClosing: @escaping @MainActor () -> Void = {}
     ) async -> Bool {
         if let closing { return await closing.value }
+        let before = failures
         let task = Task {
             hold()
-            guard await addsAll() || deleting else {
+            guard await addsAll(since: before) || deleting else {
                 closing = nil
                 release()
                 return false
@@ -495,8 +496,9 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             return nil
         }
         hold()
+        let before = failures
         let sending = Task {
-            let problem = await sendNow()
+            let problem = await sendNow(since: before)
             if problem == nil {
                 announce(keeper.sentText)
                 await window?.closeFromRunLoop()
@@ -513,9 +515,10 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     /// Sends it, and returns nil, or what says why it wasn't once the window takes text again.
-    private func sendNow() async -> (() -> Void)? {
+    /// `before` is how many `failures` there were as it was asked for.
+    private func sendNow(since before: Int) async -> (() -> Void)? {
         // What is still being copied goes with it. If some of it can't, the line below says so.
-        guard await addsAll() else { return {} }
+        guard await addsAll(since: before) else { return {} }
         let content = composer.content
         if let refusal = refusal(content) { return { [composer] in composer.show(refusal) } }
         let subject = content.subject.trimmingCharacters(in: .whitespacesAndNewlines)

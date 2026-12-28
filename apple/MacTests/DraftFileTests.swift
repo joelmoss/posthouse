@@ -375,10 +375,52 @@ private func aPicture() -> NSImage {
     }
 }
 
+/// The first takes longer to add its file, so the second's is refused as that is waited for.
+@MainActor
+@Test func aFileRefusedInAnotherWindowAsTheAppGoesKeepsThemAll() async throws {
+    for signsOut in [false, true] {
+        let office = try Office()
+        let (first, second) = (try office.begin(), try office.begin())
+        let (slow, quick) = (ManualPause(), ManualPause())
+        office.engine.attachErrors["b.txt"] = .FileRefused(refusal: .diskFull)
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for (window, name, copying) in [(first, "a.txt", slow), (second, "b.txt", quick)] {
+            let file = folder.appending(path: name)
+            try Data("holds".utf8).write(to: file)
+            office.engine.onAttach = { try? await copying.wait() }
+            window.attach([file])
+            try await until { copying.count == 1 }
+        }
+        office.shown = []
+
+        let leaving = Task {
+            guard signsOut else { return await office.leaving.quit() }
+            await office.leaving.signOut()
+            return office.session.engine == nil
+        }
+        try await until { !first.composer.isEditable && !second.composer.isEditable }
+        quick.end()
+        let line = second.composer.statusLine
+        try await until { line.stringValue.hasPrefix("“b.txt” wasn’t added.") }
+        slow.end()
+
+        #expect(await !leaving.value, "signs out: \(signsOut)")
+        #expect(office.shown.last === second)
+        #expect(office.composers.windows.count == 2)
+        #expect(first.composer.isEditable && second.composer.isEditable)
+        #expect(first.composer.attachments.files.map(\.name) == ["a.txt"])
+        // They have been told, so the next time it goes.
+        #expect(await office.leaving.quit())
+    }
+}
+
 /// Files that another app has promised, which it writes on a thread of its own.
 @MainActor
 private final class Promise: PromisedFiles {
     private(set) var fileNames: [String] = []
+    private(set) var folder: URL?
     private let names: [String]
     private let written: Int
 
@@ -388,7 +430,7 @@ private final class Promise: PromisedFiles {
         atDestination folder: URL, options: [AnyHashable: Any], operationQueue: OperationQueue,
         reader: @escaping (URL, (any Error)?) -> Void
     ) {
-        fileNames = names
+        (fileNames, self.folder) = (names, folder)
         nonisolated(unsafe) let reader = reader
         for name in names.prefix(written) {
             operationQueue.addOperation {
@@ -409,15 +451,25 @@ private final class Promise: PromisedFiles {
 @MainActor
 @Test func promisedFilesAreAskedForAtOnceAndAllAttached() async throws {
     let bench = try Bench()
-    let promises = [
-        Promise(["a.txt", "b.txt"], written: 2), Promise(["a.txt"], written: 1),
-    ]
+    let promises = [Promise(["a.txt", "b.txt"], written: 2), Promise(["c.txt"], written: 1)]
     bench.controller.attach(promises)
     #expect(promises.allSatisfy { !$0.fileNames.isEmpty })
+    #expect(promises[0].folder == promises[1].folder, "as AppKit demands of one drag")
 
     try await until { bench.names.count == 3 }
-    #expect(bench.names.sorted() == ["a.txt", "a.txt", "b.txt"])
-    #expect(bench.line.isEmpty || !bench.line.contains("couldn’t"))
+    #expect(bench.names.sorted() == ["a.txt", "b.txt", "c.txt"])
+    #expect(!bench.line.contains("couldn’t"))
+}
+
+/// AppKit names them apart, but an app that writes them itself may not.
+@MainActor
+@Test func aPromisedFileThatReplacesAnotherIsSaid() async throws {
+    let bench = try Bench()
+    bench.controller.attach([Promise(["a.txt"], written: 1), Promise(["a.txt"], written: 1)])
+
+    let said = "Something you dropped couldn’t be added. Try again."
+    try await until { bench.line == said }
+    #expect(bench.names == ["a.txt"])
 }
 
 @MainActor

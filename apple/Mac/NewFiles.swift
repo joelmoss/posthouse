@@ -222,9 +222,10 @@ protocol PromisedFiles {
 
 extension NSFilePromiseReceiver: PromisedFiles {}
 
-/// Has another app write the files it promised, in `folder`. It must be called as they are dropped,
-/// or AppKit throws. What it returns waits for them, each for no longer than `pause` after the one
-/// before: an app that never writes one mustn't keep the window from closing.
+/// Has another app write the files it promised, all in `folder`, as AppKit asks for those of one
+/// drag. It must be called as they are dropped, or AppKit throws. What it returns waits for them,
+/// each for no longer than `pause` after the one before: an app that never writes one mustn't keep
+/// the window from closing.
 @MainActor
 func receive(
     _ promises: [any PromisedFiles], in folder: URL,
@@ -233,12 +234,10 @@ func receive(
     let (files, continuation) = AsyncStream.makeStream(of: Result<URL, any Error>.self)
     let queue = OperationQueue()
     var count = 0
-    for (index, promise) in promises.enumerated() {
-        // Each to its own, since two can have the same name.
-        let own = folder.appending(path: "\(index)", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    for promise in promises {
         // It is called on the queue.
-        promise.receivePromisedFiles(atDestination: own, options: [:], operationQueue: queue) {
+        promise.receivePromisedFiles(atDestination: folder, options: [:], operationQueue: queue) {
             @Sendable url, error in
             continuation.yield(error.map { .failure($0) } ?? .success(url))
         }
@@ -259,7 +258,25 @@ func receive(
             received.append(file)
         }
         let missing = count - received.count
-        return received + Array(repeating: .failure(NotAttached.unreadable), count: missing)
+        return withoutReplaced(received)
+            + Array(repeating: .failure(NotAttached.unreadable), count: missing)
+    }
+}
+
+/// AppKit gives the second of two files with one name another. If an app doesn't, one has replaced
+/// the other, which counts as not received.
+private func withoutReplaced(
+    _ received: [Result<URL, any Error>]
+) -> [Result<URL, any Error>] {
+    var seen: Set<NSObject> = []
+    return received.map { file in
+        guard case .success(var url) = file else { return file }
+        url.removeAllCachedResourceValues()
+        // Not its path, since names that differ only in case can be one file.
+        let values = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey])
+        guard let own = values?.fileResourceIdentifier as? NSObject, seen.insert(own).inserted
+        else { return .failure(NotAttached.unreadable) }
+        return file
     }
 }
 
