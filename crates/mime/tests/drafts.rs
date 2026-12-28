@@ -16,6 +16,7 @@ fn draft() -> Draft {
         text: "Are we still on?".into(),
         date: 1_798_000_000,
         message_id: "1f0c@example.com".into(),
+        ..Draft::default()
     }
 }
 
@@ -474,7 +475,7 @@ fn files_beside_anything_else_are_not_opened() {
             "Content-ID: <a@b>\r\nContent-Disposition",
         ),
         raw.replace("base64", "7bit"),
-        raw.replace("Subject:", "In-Reply-To: <a@b>\r\nSubject:"),
+        raw.replace("Subject:", "In-Reply-To: a@b\r\nSubject:"),
     ] {
         assert_ne!(more, raw);
         assert_eq!(read_draft_and_files(more.as_bytes()), None, "{more}");
@@ -489,7 +490,9 @@ fn a_draft_that_holds_more_than_plain_text_is_not_opened() {
     for more in [
         plain.replace("text/plain", "text/html"),
         plain.replace("text/plain", "multipart/mixed; boundary=x"),
-        plain.replace("Subject:", "In-Reply-To: <a@b>\r\nSubject:"),
+        plain.replace("Subject:", "In-Reply-To: <a@b> <c@d>\r\nSubject:"),
+        plain.replace("Subject:", "In-Reply-To: Ann's note\r\nSubject:"),
+        plain.replace("Subject:", "References: <a@b>, <c@d>\r\nSubject:"),
         plain.replace("Subject:", "X-New: 1\r\nSubject:"),
         plain.replace("MIME-Version", "Reply-To: a@example.org\r\nMIME-Version"),
     ] {

@@ -9,8 +9,11 @@
 //! builds all but what they hold, and says where each goes, as [`encode_lines`] gives it.
 
 use mail_parser::{DateTime, Encoding, MessageParser, MessagePart, MessageRef, PartKind};
+use posthouse_protocol::Person;
 use std::fmt::Write;
 use std::ops::Range;
+
+use super::reply::{Picture, Quote, is_id, read_quote, with_quote_as_html, with_quote_as_text};
 
 /// How long a line of a header is before it goes on to the next.
 const HEADER_LINE: usize = 76;
@@ -26,7 +29,7 @@ const LONGEST_TYPE: usize = 127;
 /// The longest address mail can go to.
 const LONGEST_ADDRESS: usize = 254;
 
-/// A plain-text message as it is being written.
+/// A message as it is being written: plain text, with the original under it if it is a reply.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Draft {
     /// Who it is from, as `ann@example.org` or `Ann <ann@example.org>`; empty if nobody yet.
@@ -43,6 +46,11 @@ pub struct Draft {
     pub date: i64,
     /// Its `Message-ID`, without angle brackets.
     pub message_id: String,
+    /// The `Message-ID` of what it answers, without angle brackets; empty if nothing.
+    pub in_reply_to: String,
+    /// Its `References`, oldest first, each without angle brackets.
+    pub references: Vec<String>,
+    pub quote: Option<Quote>,
 }
 
 /// A file attached to a draft, but for what it holds.
@@ -61,7 +69,7 @@ pub struct DraftFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub bytes: Vec<u8>,
-    /// Where in `bytes` each file goes, encoded, in order.
+    /// Where in `bytes` each picture of the quote and then each file goes, encoded, in order.
     pub gaps: Vec<usize>,
 }
 
@@ -80,7 +88,7 @@ impl Frame {
     }
 }
 
-/// A file found in a draft's raw message, and where it lies there, encoded.
+/// A file, or a picture of the quote, found in a draft's raw message, and where it lies there, encoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoundFile {
     pub file: DraftFile,
@@ -133,7 +141,7 @@ enum Recipient {
 }
 
 /// Every header [`build_draft`] writes. A message with any other holds something a [`Draft`] can't.
-const HEADERS: [&str; 10] = [
+const HEADERS: [&str; 12] = [
     "Date",
     "From",
     "To",
@@ -141,6 +149,8 @@ const HEADERS: [&str; 10] = [
     "Bcc",
     "Subject",
     "Message-ID",
+    "In-Reply-To",
+    "References",
     "MIME-Version",
     "Content-Type",
     "Content-Transfer-Encoding",
@@ -153,14 +163,25 @@ const PART_HEADERS: [&str; 3] = [
     "Content-Disposition",
 ];
 
-/// Builds the raw message of a draft with no files, with its `Bcc`, which whoever sends it takes
+/// Every header of a picture that a quote shows.
+const PICTURE_HEADERS: [&str; 4] = [
+    "Content-Type",
+    "Content-Transfer-Encoding",
+    "Content-ID",
+    "Content-Disposition",
+];
+
+/// Builds the raw message of a draft with no files and no pictures, with its `Bcc`, which whoever sends it takes
 /// out first.
 pub fn build_draft(draft: &Draft) -> Vec<u8> {
     frame_draft(draft, &[]).bytes
 }
 
-/// Builds the raw message, with its `Bcc`, but for what its files hold. With no files, that is all
-/// of it, and the text is its only part.
+/// Builds the raw message, with its `Bcc`, but for what its files and the quote's pictures hold.
+/// With neither files nor a quote, that is all of it, and the text is its only part.
+///
+/// A quote is there as text and as HTML, in a `multipart/alternative`. Its pictures are beside that
+/// in a `multipart/related`, and the files round it all in a `multipart/mixed`.
 pub fn frame_draft(draft: &Draft, files: &[DraftFile]) -> Frame {
     let mut head = String::new();
     header(
@@ -185,33 +206,73 @@ pub fn frame_draft(draft: &Draft, files: &[DraftFile]) -> Frame {
     if !id.is_empty() {
         header(&mut head, "Message-ID", &[format!("<{id}>")]);
     }
-    let (encoding, body) = encode_text(&settled(&draft.text));
-    head.push_str("MIME-Version: 1.0\r\n");
-    let boundary = (!files.is_empty()).then(|| boundary(&id, &body));
-    if let Some(boundary) = &boundary {
-        let words = [
-            "multipart/mixed;".to_owned(),
-            format!("boundary=\"{boundary}\""),
-        ];
-        header(&mut head, "Content-Type", &words);
-        let _ = write!(head, "\r\n--{boundary}\r\n");
+    if is_id(&draft.in_reply_to) {
+        let word = format!("<{}>", draft.in_reply_to);
+        header(&mut head, "In-Reply-To", &[word]);
     }
-    head.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-    let _ = write!(head, "Content-Transfer-Encoding: {encoding}\r\n\r\n");
-    head.push_str(&body);
-    let mut gaps = Vec::with_capacity(files.len());
-    if let Some(boundary) = &boundary {
+    let references = draft.references.iter().filter(|id| is_id(id));
+    let references: Vec<String> = references.map(|id| format!("<{id}>")).collect();
+    header(&mut head, "References", &references);
+    head.push_str("MIME-Version: 1.0\r\n");
+    let typed = settled(&draft.text);
+    let bodies = match &draft.quote {
+        None => vec![("text/plain", encode_text(&typed))],
+        Some(quote) => {
+            let typed = typed.strip_suffix('\n').unwrap_or(&typed);
+            let both = [
+                ("text/plain", with_quote_as_text(typed, quote)),
+                ("text/html", with_quote_as_html(typed, quote)),
+            ];
+            both.map(|(kind, body)| (kind, encode_text(&settled(&body))))
+                .into()
+        }
+    };
+    let boundary = |start| boundary(start, &id, &bodies);
+    let mixed = (!files.is_empty()).then(|| boundary("=_"));
+    if let Some(mixed) = &mixed {
+        begin_parts(&mut head, "multipart/mixed", mixed);
+    }
+    let pictures = draft.quote.as_ref().map_or(&[][..], |q| &q.pictures);
+    let related = (!pictures.is_empty()).then(|| boundary("=r_"));
+    if let Some(related) = &related {
+        begin_parts(&mut head, "multipart/related", related);
+    }
+    let alternative = draft.quote.is_some().then(|| boundary("=t_"));
+    if let Some(alternative) = &alternative {
+        begin_parts(&mut head, "multipart/alternative", alternative);
+    }
+    for (at, (kind, (encoding, body))) in bodies.iter().enumerate() {
+        if let Some(alternative) = alternative.as_ref().filter(|_| at > 0) {
+            next_part(&mut head, alternative);
+        }
+        let _ = write!(head, "Content-Type: {kind}; charset=utf-8\r\n");
+        let _ = write!(head, "Content-Transfer-Encoding: {encoding}\r\n\r\n");
+        head.push_str(body);
+    }
+    if let Some(alternative) = &alternative {
+        end_parts(&mut head, alternative);
+    }
+    let mut gaps = Vec::with_capacity(pictures.len() + files.len());
+    if let Some(related) = &related {
+        for picture in pictures {
+            next_part(&mut head, related);
+            encoded_part(&mut head, &picture.content_type);
+            let content_id = format!("<{}>", picture.content_id);
+            header(&mut head, "Content-ID", &[content_id]);
+            head.push_str("Content-Disposition: inline\r\n\r\n");
+            gaps.push(head.len());
+        }
+        end_parts(&mut head, related);
+    }
+    if let Some(mixed) = &mixed {
         for file in files {
-            let _ = write!(head, "\r\n--{boundary}\r\n");
-            let kind = type_words(&file.content_type);
-            let kind = kind.unwrap_or_else(|| vec!["application/octet-stream".into()]);
-            header(&mut head, "Content-Type", &kind);
-            head.push_str("Content-Transfer-Encoding: base64\r\n");
+            next_part(&mut head, mixed);
+            encoded_part(&mut head, &file.content_type);
             header(&mut head, "Content-Disposition", &disposition(&file.name));
             head.push_str("\r\n");
             gaps.push(head.len());
         }
-        let _ = write!(head, "\r\n--{boundary}--\r\n");
+        end_parts(&mut head, mixed);
     }
     Frame {
         bytes: head.into_bytes(),
@@ -219,16 +280,37 @@ pub fn frame_draft(draft: &Draft, files: &[DraftFile]) -> Frame {
     }
 }
 
-/// What parts the text from the files, which no line of the text begins with. Files are in base64,
-/// which has none of its characters. Each message has its own, so that one can hold another.
-fn boundary(message_id: &str, body: &str) -> String {
-    let id: String = message_id
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(32)
-        .collect();
-    let mut boundary = format!("=_{id}");
-    while body.contains(&boundary) {
+/// Begins a part that holds others, and the first of those.
+fn begin_parts(out: &mut String, kind: &str, boundary: &str) {
+    let words = [format!("{kind};"), format!("boundary=\"{boundary}\"")];
+    header(out, "Content-Type", &words);
+    next_part(out, boundary);
+}
+
+fn next_part(out: &mut String, boundary: &str) {
+    let _ = write!(out, "\r\n--{boundary}\r\n");
+}
+
+fn end_parts(out: &mut String, boundary: &str) {
+    let _ = write!(out, "\r\n--{boundary}--\r\n");
+}
+
+/// The type of a part in base64, and that it is.
+fn encoded_part(out: &mut String, content_type: &str) {
+    let kind = type_words(content_type);
+    let kind = kind.unwrap_or_else(|| vec!["application/octet-stream".into()]);
+    header(out, "Content-Type", &kind);
+    out.push_str("Content-Transfer-Encoding: base64\r\n");
+}
+
+/// What parts one part from the next, which no line of a text begins with. Files are in base64,
+/// which has none of its characters. Each message has its own, so that one can hold another. None
+/// of the `start`s begins another, or a part within would end the one round it.
+fn boundary(start: &str, message_id: &str, bodies: &[(&str, (&str, String))]) -> String {
+    let id = message_id.chars().filter(char::is_ascii_alphanumeric);
+    let mut boundary = start.to_owned();
+    boundary.extend(id.take(32));
+    while bodies.iter().any(|(_, (_, body))| body.contains(&boundary)) {
         boundary.push('_');
     }
     boundary
@@ -337,36 +419,104 @@ pub fn read_draft(raw: &[u8]) -> Option<Draft> {
 }
 
 /// Reads a draft's raw message back, or its [`Frame`]. `None` if it holds anything that neither a
-/// [`Draft`] nor a [`DraftFile`] does, such as HTML or what it replies to: it would be lost if the
-/// draft were saved again.
+/// [`Draft`] nor a [`DraftFile`] does, such as other HTML: it would be lost if the draft were saved
+/// again.
+///
+/// What it finds is in the order of [`Frame::gaps`]: first each picture of the quote, which has no
+/// name, then each file.
 pub fn read_draft_and_files(raw: &[u8]) -> Option<(Draft, Vec<FoundFile>)> {
     let message = MessageParser::new().parse(raw)?;
     let root = message.root();
     if !has_only(root.root_part(), &HEADERS) {
         return None;
     }
-    let is_mixed = root.root_part().is_multipart();
-    let (text, files) = if is_mixed {
-        if super::content_type(&root.root_part()) != "multipart/mixed" {
-            return None;
+    let (body, files) = match parts_of(root.root_part(), "multipart/mixed") {
+        Some((body, files)) => {
+            let files: Option<Vec<FoundFile>> = files.into_iter().map(read_file).collect();
+            (body, files.filter(|files| !files.is_empty())?)
         }
-        let mut parts = root.root_part().children();
-        let text = parts.next().filter(|p| has_only(*p, &PART_HEADERS[..2]))?;
-        let files: Option<Vec<FoundFile>> = parts.map(read_file).collect();
-        (text, files.filter(|files| !files.is_empty())?)
-    } else {
-        (root.root_part(), Vec::new())
+        None => (root.root_part(), Vec::new()),
     };
-    let is_plain =
-        matches!(text.kind(), PartKind::Text) && super::content_type(&text) == "text/plain";
-    let draft = is_plain.then(|| read_typed(&root, &text))?;
-    Some((draft, files))
+    let (body, pictures) = match parts_of(body, "multipart/related") {
+        Some((body, pictures)) => (body, pictures),
+        None => (body, Vec::new()),
+    };
+    let (text, quote) = match parts_of(body, "multipart/alternative") {
+        Some((text, others)) => {
+            let [html] = others[..] else { return None };
+            has_only(html, &PART_HEADERS[..2]).then_some(())?;
+            let text = body_text(&text, "text/plain")?;
+            let (typed, quote) = read_quote(&text, &body_text(&html, "text/html")?)?;
+            (typed, Some(quote))
+        }
+        None => (body_text(&body, "text/plain")?, None),
+    };
+    let pictures: Option<Vec<_>> = pictures.into_iter().map(read_picture).collect();
+    let (pictures, mut found): (Vec<_>, Vec<_>) = pictures?.into_iter().unzip();
+    let quote = match quote {
+        Some(quote) => Some(Quote { pictures, ..quote }),
+        None if pictures.is_empty() => None,
+        None => return None,
+    };
+    found.extend(files);
+    let draft = Draft {
+        text,
+        quote,
+        ..read_headers(raw, &root)?
+    };
+    Some((draft, found))
+}
+
+/// The first part within a part of this kind, and the others. `None` if it is of another, or that
+/// first one has a header that a body doesn't.
+fn parts_of<'m>(
+    part: MessagePart<'m>,
+    kind: &str,
+) -> Option<(MessagePart<'m>, Vec<MessagePart<'m>>)> {
+    if !part.is_multipart() || super::content_type(&part) != kind {
+        return None;
+    }
+    let mut parts = part.children();
+    let first = parts
+        .next()
+        .filter(|part| has_only(*part, &PART_HEADERS[..2]))?;
+    Some((first, parts.collect()))
+}
+
+/// What a part that is a text of this kind says.
+fn body_text(part: &MessagePart<'_>, kind: &str) -> Option<String> {
+    let is_text =
+        matches!(part.kind(), PartKind::Text | PartKind::Html) && super::content_type(part) == kind;
+    let text = part.text().filter(|_| is_text)?.replace("\r\n", "\n");
+    // The line ending that every body has at its end.
+    Some(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }
 
 /// Whether the part has none but these headers.
 fn has_only(part: MessagePart<'_>, known: &[&str]) -> bool {
     let is_known = |name: &str| known.iter().any(|h| h.eq_ignore_ascii_case(name));
     part.headers().iter().all(|h| is_known(h.raw_name()))
+}
+
+fn read_picture(part: MessagePart<'_>) -> Option<(Picture, FoundFile)> {
+    let is_picture = has_only(part, &PICTURE_HEADERS)
+        && matches!(part.encoding(), Encoding::Base64)
+        && part
+            .content_disposition()
+            .is_some_and(|how| how.ctype().eq_ignore_ascii_case("inline"))
+        && super::filename(&part).is_none();
+    let content_type = is_picture.then(|| full_type(&part))??;
+    let picture = Picture {
+        content_id: part.content_id().filter(|id| is_id(id))?.to_owned(),
+        content_type: content_type.clone(),
+    };
+    let file = DraftFile {
+        name: String::new(),
+        content_type,
+        size: part.decoded().len() as u64,
+    };
+    let encoded = part.offset_body() as usize..part.offset_end() as usize;
+    Some((picture, FoundFile { file, encoded }))
 }
 
 fn read_file(part: MessagePart<'_>) -> Option<FoundFile> {
@@ -402,21 +552,62 @@ fn full_type(part: &MessagePart<'_>) -> Option<String> {
     type_words(&full).map(|words| words.join(" "))
 }
 
-/// What was typed into the draft, given the part that has its text.
-fn read_typed(root: &MessageRef<'_>, part: &MessagePart<'_>) -> Draft {
-    let text = part.text().unwrap_or_default().replace("\r\n", "\n");
+/// What was typed into the draft but for its text, and what it answers. `None` if that isn't as
+/// [`frame_draft`] writes it.
+fn read_headers(raw: &[u8], root: &MessageRef<'_>) -> Option<Draft> {
     let list = |people: Vec<Recipient>| shown_list(&people);
-    Draft {
+    let mut answered = message_ids(raw, root, "In-Reply-To")?;
+    let in_reply_to = answered.pop().unwrap_or_default();
+    answered.is_empty().then_some(())?;
+    Some(Draft {
         from: list(root.all_from().flat_map(read_people).collect()),
         to: list(root.all_to().flat_map(read_people).collect()),
         cc: list(root.all_cc().flat_map(read_people).collect()),
         bcc: list(root.all_bcc().flat_map(read_people).collect()),
         subject: root.subject().unwrap_or_default().to_owned(),
-        // The line ending that every body has at its end.
-        text: text.strip_suffix('\n').unwrap_or(&text).to_owned(),
         date: root.date().map_or(0, |date| date.to_timestamp()),
         message_id: root.message_id().unwrap_or_default().to_owned(),
+        in_reply_to,
+        references: message_ids(raw, root, "References")?,
+        ..Draft::default()
+    })
+}
+
+/// The Message-IDs in the headers of this name, without angle brackets. `None` if they hold
+/// anything else.
+fn message_ids(raw: &[u8], root: &MessageRef<'_>, name: &str) -> Option<Vec<String>> {
+    let headers = root.headers();
+    let named = headers
+        .iter()
+        .filter(|h| h.raw_name().eq_ignore_ascii_case(name));
+    let mut ids = Vec::new();
+    for header in named {
+        let value = &raw[header.offset_start() as usize..header.offset_end() as usize];
+        for word in std::str::from_utf8(value).ok()?.split_ascii_whitespace() {
+            let id = word.strip_prefix('<')?.strip_suffix('>')?;
+            ids.push(is_id(id).then(|| id.to_owned())?);
+        }
     }
+    Some(ids)
+}
+
+/// People as they would be typed into a list, which reads as the same ones. One whose address a
+/// header can't hold is quoted whole, so that it is no one else's, and stays to be put right.
+pub fn list_people(people: &[Person]) -> String {
+    let people = people.iter().map(|Person { name, address }| {
+        let name = name.as_deref().map(one_line);
+        let name = name.as_deref().map(str::trim).unwrap_or_default();
+        let address = one_line(address).trim().to_owned();
+        if is_address(&address) {
+            Recipient::Person {
+                name: (!name.is_empty() && name != address).then(|| name.to_owned()),
+                address,
+            }
+        } else {
+            Recipient::Unfinished(format!("{name} <{address}>").trim().to_owned())
+        }
+    });
+    shown_list(&people.collect::<Vec<_>>())
 }
 
 /// The address of each person in a list as typed, or the text of one that mail can't be sent to: it
@@ -641,7 +832,7 @@ fn is_address(text: &str) -> bool {
 
 /// Text for one line of a header, with every control character and line break a space, so that
 /// nothing pasted can begin another header.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.replace("\r\n", " ").replace(
         |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
         " ",
@@ -739,7 +930,7 @@ fn header(out: &mut String, name: &str, words: &[String]) {
 }
 
 /// The text with every line ending `\n`, one at its end, and no NUL, which mail can't hold.
-fn settled(text: &str) -> String {
+pub(crate) fn settled(text: &str) -> String {
     let mut text = text
         .replace("\r\n", "\n")
         .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
