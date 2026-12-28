@@ -14,26 +14,29 @@ use common::mail::*;
 use common::sender::Sender;
 use common::*;
 use futures_util::StreamExt;
-use futures_util::future::join_all;
+use futures_util::future::{BoxFuture, join_all};
 use posthouse_protocol::MAX_RAW_BYTES;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::http::router;
 use posthouse_server::state::{AppState, Settings};
+use posthouse_server::storage::blobs::Memory;
 use posthouse_server::storage::partials::{Limits, Partials};
-use posthouse_server::storage::{self, sealed::CHUNK};
+use posthouse_server::storage::{self, BlobError, Blobs, sealed::CHUNK};
 use posthouse_server::uploads::{Finishing, STALLED};
 use serde_json::json;
 use sqlx::PgPool;
 use std::fs::{self, File, Permissions};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -546,7 +549,11 @@ async fn large_messages_take_turns(db: PgPool) {
     state.finishing = Finishing::new(1, 1, Duration::from_millis(300));
     joel.device.app = router(state.clone()).layer(MockConnectInfo(SocketAddr::from(CALLER)));
 
-    let turn = state.finishing.turn(MAX_RAW_BYTES as u64).await.unwrap();
+    let turn = state
+        .finishing
+        .turn(Uuid::now_v7(), MAX_RAW_BYTES as u64)
+        .await
+        .unwrap();
     let busy = joel.put(&raw, 0, raw.len()).await;
     assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(busy.problem(), "unavailable");
@@ -561,7 +568,11 @@ async fn large_messages_take_turns(db: PgPool) {
     });
     stored(&rest);
 
-    let turn = state.finishing.turn(MAX_RAW_BYTES as u64).await.unwrap();
+    let turn = state
+        .finishing
+        .turn(Uuid::now_v7(), MAX_RAW_BYTES as u64)
+        .await
+        .unwrap();
     let id = Uuid::now_v7();
     let save = json!({ "type": "save_draft", "message_id": id, "base_raw": null,
                        "raw": hash(&raw) });
@@ -570,6 +581,156 @@ async fn large_messages_take_turns(db: PgPool) {
     assert_eq!(busy.problem(), "unavailable");
     drop(turn);
     assert_eq!(joel.device.act(save).await["status"], "applied");
+}
+
+#[tokio::test]
+async fn one_user_waits_in_one_place() {
+    let finishing = Finishing::new(2, 2, Duration::from_millis(300));
+    let large = MAX_RAW_BYTES as u64;
+    let (greedy, other) = (Uuid::now_v7(), Uuid::now_v7());
+    let turn = finishing.turn(greedy, large).await.unwrap();
+    let waiting = join_all((0..50).map(|_| finishing.turn(greedy, large)));
+    let (waited, theirs) = tokio::join!(waiting, async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let asked = Instant::now();
+        let turn = finishing.turn(other, large).await;
+        turn.map(|_| asked.elapsed())
+    });
+    assert!(waited.iter().all(Result::is_err), "it had a second turn");
+    assert!(theirs.unwrap() < Duration::from_millis(100));
+    drop(turn);
+    assert!(finishing.turn(greedy, large).await.is_ok());
+}
+
+/// Its message isn't read again, so it needs no turn, nor for the message to be there still.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_duplicate_is_answered_without_its_message(db: PgPool) {
+    let mut joel = Joel::new(&db).await;
+    let raw = message(17 * C, 1);
+    let mut state = joel.state();
+    state.finishing = Finishing::new(1, 1, Duration::from_millis(100));
+    joel.device.app = router(state.clone()).layer(MockConnectInfo(SocketAddr::from(CALLER)));
+    stored(&joel.put(&raw, 0, raw.len()).await);
+    let id = Uuid::now_v7();
+    let save = json!({ "type": "save_draft", "message_id": Uuid::now_v7(), "base_raw": null,
+                       "raw": hash(&raw) });
+    let first = joel.device.act_as(id, save.clone()).await;
+    assert_eq!(first["status"], "applied");
+    let user = joel.device.user;
+    let _turn = state.finishing.turn(user, raw.len() as u64).await.unwrap();
+    let again = joel.device.act_as(id, save.clone()).await;
+    assert_eq!(again["status"], "duplicate", "{again}");
+    assert_eq!(again["original"], first);
+    // Another history is still refused first.
+    let elsewhere = joel.device.post(Uuid::now_v7(), id, save).await;
+    assert_eq!(elsewhere.problem(), "changes-expired");
+}
+
+/// Object storage that answers each put and read only once it is let.
+struct Held {
+    memory: Arc<Memory>,
+    asked: Semaphore,
+    let_go: Semaphore,
+}
+
+impl Held {
+    async fn pass(&self) {
+        self.asked.add_permits(1);
+        self.let_go.acquire().await.unwrap().forget();
+    }
+
+    async fn asked(&self) {
+        self.asked.acquire().await.unwrap().forget();
+    }
+}
+
+impl Blobs for Held {
+    fn size<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<u64>, BlobError>> {
+        self.memory.size(name)
+    }
+
+    fn put<'a>(&'a self, name: &'a str, bytes: Bytes) -> BoxFuture<'a, Result<(), BlobError>> {
+        Box::pin(async move {
+            self.pass().await;
+            self.memory.put(name, bytes).await
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        name: &'a str,
+        range: Range<u64>,
+    ) -> BoxFuture<'a, Result<Bytes, BlobError>> {
+        Box::pin(async move {
+            self.pass().await;
+            self.memory.read(name, range).await
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<String>, BlobError>> {
+        self.memory.list(prefix, limit)
+    }
+
+    fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
+        self.memory.delete(name)
+    }
+
+    fn delete_once<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), BlobError>> {
+        self.memory.delete_once(name)
+    }
+}
+
+/// The turn lasts as long as the message is in memory, whoever has gone, and a server that stops
+/// waits for the work.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn what_has_all_come_is_finished_though_the_device_has_gone(db: PgPool) {
+    let mut joel = Joel::new(&db).await;
+    let raw = message(17 * C, 1);
+    let blobs = Arc::new(Held {
+        memory: joel.stand_ins().blobs.clone(),
+        asked: Semaphore::new(0),
+        let_go: Semaphore::new(0),
+    });
+    let mut state = joel.state();
+    state.storage.blobs = blobs.clone();
+    state.finishing = Finishing::new(1, 1, Duration::from_millis(100));
+    joel.device.app = router(state.clone()).layer(MockConnectInfo(SocketAddr::from(CALLER)));
+    let is_taken = async || {
+        let turn = state.finishing.turn(Uuid::now_v7(), raw.len() as u64);
+        turn.await.is_err()
+    };
+
+    let upload = joel.begin(&raw, 0, raw.len());
+    upload.send(&raw);
+    drop(upload.pieces);
+    blobs.asked().await;
+    upload.answer.abort();
+    assert!(upload.answer.await.is_err());
+    assert!(is_taken().await, "its turn was given back as it was stored");
+    blobs.let_go.add_permits(1);
+    while is_taken().await {}
+    joel.until_files(0).await;
+    assert_eq!(joel.offset(&raw).await, None);
+
+    let save = json!({ "type": "save_draft", "message_id": Uuid::now_v7(), "base_raw": null,
+                       "raw": hash(&raw) });
+    let device = joel.device.clone();
+    let action = tokio::spawn(async move { device.act(save).await });
+    blobs.asked().await;
+    action.abort();
+    assert!(action.await.unwrap_err().is_cancelled());
+    assert!(is_taken().await, "its turn was given back as it was read");
+    let finished = state.finishing.finished();
+    tokio::pin!(finished);
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut finished).await;
+    assert!(early.is_err(), "the server didn't wait");
+    blobs.let_go.add_permits(1);
+    finished.await;
+    assert!(!is_taken().await);
 }
 
 /// As two Devices do, or one whose old connection the server still has, on an old server and a new
@@ -755,6 +916,59 @@ async fn a_server_has_so_many_and_drops_what_waited_longest(db: PgPool) {
     joel.device.mailbox = first;
     assert_eq!(joel.offset(&raws[0]).await, Some(0));
     assert_eq!(joel.offset(&raws[1]).await, Some(C));
+}
+
+/// Someone could keep every place with a byte now and then, from as many Mailboxes as they like.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_workspace_with_the_most_makes_room_for_another(db: PgPool) {
+    let limits = Limits {
+        total: 4,
+        ..Limits::default()
+    };
+    let mut joel = Joel::with(&db, limits).await;
+    let mut raws = (0..).map(|n| message(2 * C, n));
+    let mine = joel.device.mailbox;
+    let other = workspace(&db, "Many Mailboxes").await;
+    member(&db, other, joel.device.user).await;
+    let mut theirs = Vec::new();
+    for _ in 0..2 {
+        joel.device.mailbox = mailbox(&db, other).await;
+        give_access(&db, other, joel.device.mailbox, joel.device.user).await;
+        for _ in 0..2 {
+            let raw = raws.next().unwrap();
+            assert_eq!(goes_on(&joel.put(&raw, 0, C).await), C);
+            joel.time_passes(Duration::from_secs(1));
+            theirs.push((joel.device.mailbox, raw));
+        }
+    }
+    // Every place is in use. This Workspace has none, and then one.
+    joel.device.mailbox = mine;
+    for left in [3, 2] {
+        assert_eq!(goes_on(&joel.put(&raws.next().unwrap(), 0, C).await), C);
+        assert_eq!(joel.files().len(), 4);
+        let mut held = Vec::new();
+        for (mailbox, raw) in &theirs {
+            joel.device.mailbox = *mailbox;
+            held.push(joel.offset(raw).await.unwrap());
+        }
+        joel.device.mailbox = mine;
+        // Those that waited longest went.
+        let gone = theirs.len() - left;
+        assert_eq!(held, [vec![0; gone], vec![C; left]].concat());
+    }
+    // Each has two now, so neither takes one from the other.
+    for mailbox in [mine, theirs[0].0] {
+        joel.device.mailbox = mailbox;
+        let full = joel.put(&raws.next().unwrap(), 0, C).await;
+        assert_eq!(full.problem(), "unavailable");
+    }
+    // One who has none has a place even then.
+    let third = workspace(&db, "Another").await;
+    member(&db, third, joel.device.user).await;
+    joel.device.mailbox = mailbox(&db, third).await;
+    give_access(&db, third, joel.device.mailbox, joel.device.user).await;
+    assert_eq!(goes_on(&joel.put(&raws.next().unwrap(), 0, C).await), C);
+    assert_eq!(joel.files().len(), 4);
 }
 
 /// Many made at once can't pass the limit together.

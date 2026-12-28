@@ -22,10 +22,12 @@ use http_body_util::BodyExt;
 use posthouse_mime::ParsedMessage;
 use posthouse_protocol::MAX_RAW_BYTES;
 use sqlx::PgExecutor;
+use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, watch};
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::audit::Actor;
@@ -126,35 +128,35 @@ pub async fn upload(
         .key_for_delivery(&state.db, &actor, workspace_id)
         .await
         .map_err(Problem::internal)?;
+    let arriving = Arriving {
+        body,
+        stopping: state.stopping.clone(),
+    };
     let upload = Uploading {
-        state: &state,
-        signed_in: &signed_in,
-        mailbox: &mailbox,
+        state,
+        signed_in,
+        mailbox,
         mailbox_id,
         hash,
         slot: Arc::new(key.partial(mailbox_id, &hash)),
         key,
     };
-    let arriving = Arriving {
-        body,
-        stopping: state.stopping.clone(),
-    };
     upload.take(part, arriving).await
 }
 
 /// One `PUT`, let in.
-struct Uploading<'a> {
-    state: &'a AppState,
-    signed_in: &'a SignedIn,
+struct Uploading {
+    state: AppState,
+    signed_in: SignedIn,
     /// The Mailbox, as the path names it.
-    mailbox: &'a str,
+    mailbox: String,
     mailbox_id: Uuid,
     hash: Hash,
     slot: Arc<Slot>,
     key: WorkspaceKey,
 }
 
-impl Uploading<'_> {
+impl Uploading {
     /// Takes a part, keeping each chunk as it comes. The rest of the last one, which may be none of
     /// it, is let go unless it ends the message.
     ///
@@ -165,7 +167,7 @@ impl Uploading<'_> {
         let Part { start, end, of } = part;
         let is_whole = start == 0 && end == of;
         let held = on_disk(
-            self.state,
+            &self.state,
             &self.slot,
             move |partials, slot| match is_whole {
                 true => partials.held(slot),
@@ -176,7 +178,7 @@ impl Uploading<'_> {
         if held != start && !is_whole {
             return self.go_on().await;
         }
-        let mut alone = (held != start).then(|| self.state.partials.alone(self.mailbox_id));
+        let mut alone = (held != start).then(|| self.state.partials.alone(&self.slot));
         // Where the chunk being gathered begins.
         let mut at = start;
         let mut chunk = Vec::with_capacity(CHUNK.min(end - at) as usize);
@@ -198,7 +200,7 @@ impl Uploading<'_> {
                     let mut added = self.add(alone.as_ref(), of, at, full.clone()).await?;
                     if added == Added::Elsewhere && is_whole && at == 0 && alone.is_none() {
                         // Another upload has begun since this one looked.
-                        let apart = self.state.partials.alone(self.mailbox_id);
+                        let apart = self.state.partials.alone(&self.slot);
                         added = self.add(Some(&apart), of, at, full).await?;
                         alone = Some(apart);
                     }
@@ -216,9 +218,24 @@ impl Uploading<'_> {
         if end != of {
             return self.go_on().await;
         }
-        let _turn = self.state.finishing.turn(of).await?;
+        // All of it has come. So it is stored even if the Device goes before it hears so.
+        let finishing = self.state.finishing.clone();
+        finishing.work(self.end(alone, of, at, chunk)).await?
+    }
+
+    /// Checks and stores the message, now that its last bytes have come: what is held up to `at`,
+    /// then `chunk`.
+    async fn end(
+        self,
+        alone: Option<Alone>,
+        of: u64,
+        at: u64,
+        chunk: Vec<u8>,
+    ) -> Result<Response, Problem> {
+        let turns = &self.state.finishing;
+        let _turn = turns.turn(self.signed_in.user_id, of).await?;
         let slot = alone.as_ref().map_or(&self.slot, |alone| &alone.slot);
-        let whole = on_disk(self.state, slot, move |partials, slot| {
+        let whole = on_disk(&self.state, slot, move |partials, slot| {
             partials.whole(slot, of, at, chunk)
         });
         let Some(raw) = whole.await? else {
@@ -241,7 +258,7 @@ impl Uploading<'_> {
         chunk: Bytes,
     ) -> Result<Added, Problem> {
         let slot = alone.map_or(&self.slot, |alone| &alone.slot);
-        on_disk(self.state, slot, move |partials, slot| {
+        on_disk(&self.state, slot, move |partials, slot| {
             partials.add(slot, of, at, &chunk)
         })
         .await
@@ -257,7 +274,7 @@ impl Uploading<'_> {
         }
         // It may have taken hours to come, and the User have lost the Mailbox meanwhile.
         let mut conn = self.state.db.acquire().await?;
-        sync::open(&mut conn, self.signed_in, self.mailbox).await?;
+        sync::open(&mut conn, &self.signed_in, &self.mailbox).await?;
         drop(conn);
         self.state
             .storage
@@ -271,7 +288,7 @@ impl Uploading<'_> {
     }
 
     async fn forget(&self) -> Result<(), Problem> {
-        on_disk(self.state, &self.slot, |partials, slot| {
+        on_disk(&self.state, &self.slot, |partials, slot| {
             partials.remove(slot)
         })
         .await
@@ -279,8 +296,11 @@ impl Uploading<'_> {
 
     /// Where to go on from. If another upload has finished it by now, that is all there is to do.
     async fn go_on(&self) -> Result<Response, Problem> {
-        let offset = on_disk(self.state, &self.slot, |partials, slot| partials.held(slot)).await?;
-        if hold(self.state, self.mailbox_id, &self.hash)
+        let offset = on_disk(&self.state, &self.slot, |partials, slot| {
+            partials.held(slot)
+        })
+        .await?;
+        if hold(&self.state, self.mailbox_id, &self.hash)
             .await?
             .is_some()
         {
@@ -295,15 +315,58 @@ impl Uploading<'_> {
 /// Action. Each takes about twice its size: as it is, and encrypted.
 #[derive(Clone)]
 pub struct Finishing {
-    large: Arc<Semaphore>,
-    small: Arc<Semaphore>,
+    large: Turns,
+    small: Turns,
     /// How long one waits for its turn.
     wait: Duration,
+    /// What goes on even if whoever asked for it has gone.
+    under_way: TaskTracker,
 }
 
 /// What is no larger than this waits only for others like it, so a draft of a few words never waits
 /// for someone's 25 MB.
 const SMALL: u64 = 1024 * 1024;
+
+#[derive(Clone)]
+struct Turns {
+    all: Arc<Semaphore>,
+    /// The one place that each User has among those who wait for `all` or have a turn, while anyone
+    /// holds or waits for it. So however much one asks for, others wait for one of theirs at most.
+    places: Arc<Mutex<HashMap<Uuid, Weak<Semaphore>>>>,
+}
+
+/// A turn, until it is dropped.
+pub struct Turn {
+    _place: OwnedSemaphorePermit,
+    _turn: OwnedSemaphorePermit,
+}
+
+impl Turns {
+    fn new(count: usize) -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(count)),
+            places: Arc::default(),
+        }
+    }
+
+    fn place(&self, user_id: Uuid) -> Arc<Semaphore> {
+        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(place) = places.get(&user_id).and_then(Weak::upgrade) {
+            return place;
+        }
+        places.retain(|_, place| place.strong_count() > 0);
+        let place = Arc::new(Semaphore::new(1));
+        places.insert(user_id, Arc::downgrade(&place));
+        place
+    }
+
+    async fn next(&self, user_id: Uuid) -> Result<Turn, AcquireError> {
+        Ok(Turn {
+            _place: self.place(user_id).acquire_owned().await?,
+            _turn: self.all.clone().acquire_owned().await?,
+        })
+    }
+}
 
 impl Default for Finishing {
     fn default() -> Self {
@@ -314,24 +377,42 @@ impl Default for Finishing {
 impl Finishing {
     pub fn new(large: usize, small: usize, wait: Duration) -> Self {
         Self {
-            large: Arc::new(Semaphore::new(large)),
-            small: Arc::new(Semaphore::new(small)),
+            large: Turns::new(large),
+            small: Turns::new(small),
             wait,
+            under_way: TaskTracker::new(),
         }
     }
 
-    /// Waits until a message of this length may be in memory, for as long as what this returns is
-    /// kept. After too long, the Device is told to try again later.
-    pub async fn turn(&self, len: u64) -> Result<OwnedSemaphorePermit, Problem> {
+    /// Waits until a message of this length may be in memory for this User, for as long as what
+    /// this returns is kept. After too long, the Device is told to try again later.
+    pub async fn turn(&self, user_id: Uuid, len: u64) -> Result<Turn, Problem> {
         let turns = if len > SMALL {
             &self.large
         } else {
             &self.small
         };
-        match tokio::time::timeout(self.wait, turns.clone().acquire_owned()).await {
+        match tokio::time::timeout(self.wait, turns.next(user_id)).await {
             Ok(turn) => turn.map_err(Problem::internal),
             Err(_) => Err(Problem::unavailable()),
         }
+    }
+
+    /// Does work that owns its turn, to its end, even if whoever waits for it here has gone. What
+    /// runs off the async threads can't be stopped, so a turn given back sooner would let others in
+    /// while its message is still in memory.
+    async fn work<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, Problem> {
+        self.under_way.spawn(work).await.map_err(Problem::internal)
+    }
+
+    /// Waits for the work that is left once the server takes no more requests. Each waits only so
+    /// long for its turn. If the server is killed first, what was held is held still.
+    pub async fn finished(&self) {
+        self.under_way.close();
+        self.under_way.wait().await;
     }
 }
 
@@ -485,6 +566,7 @@ pub struct Upload {
 /// Reads the raw message with this hash, or nothing if the Mailbox doesn't have it.
 pub(crate) async fn load(
     state: &AppState,
+    user_id: Uuid,
     mailbox_id: Uuid,
     hash: &str,
 ) -> Result<Option<Upload>, Problem> {
@@ -494,21 +576,19 @@ pub(crate) async fn load(
     let Some(stored) = hold(state, mailbox_id, &hash).await? else {
         return Ok(None);
     };
-    let _turn = state.finishing.turn(stored.len()).await?;
-    let raw = state
-        .storage
-        .read(&stored, 0..stored.len())
-        .await
-        .map_err(Problem::internal)?;
-    let size = raw.len();
-    let (parsed, headers) =
-        tokio::task::spawn_blocking(move || (ingest::read(&raw), Headers::of(&raw)))
-            .await
-            .map_err(Problem::internal)?;
-    Ok(Some(Upload {
-        hash,
-        size,
-        parsed,
-        headers,
-    }))
+    let turn = state.finishing.turn(user_id, stored.len()).await?;
+    let storage = state.storage.clone();
+    let read = async move {
+        let _turn = turn;
+        let raw = storage.read(&stored, 0..stored.len()).await?;
+        let read = tokio::task::spawn_blocking(move || Upload {
+            hash,
+            size: raw.len(),
+            parsed: ingest::read(&raw),
+            headers: Headers::of(&raw),
+        });
+        Ok::<_, crate::jobs::Error>(read.await?)
+    };
+    let upload = state.finishing.work(read).await?;
+    upload.map(Some).map_err(Problem::internal)
 }

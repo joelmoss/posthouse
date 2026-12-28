@@ -21,6 +21,7 @@
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
@@ -62,29 +63,48 @@ impl Default for Limits {
     }
 }
 
-/// An unfinished upload's file name, which shows its Mailbox but not its hash, and its key.
+/// An unfinished upload's file name, which shows whose it is but not its hash, and its key.
 pub struct Slot {
-    mailbox_id: Uuid,
+    whose: Whose,
     name: String,
     key: ObjectKey,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Whose {
+    pub workspace_id: Uuid,
+    pub mailbox_id: Uuid,
+}
+
+impl Whose {
+    /// Reads a file's name, `<Workspace ID>-<Mailbox ID>-<64 hex characters>`.
+    fn read(name: &str) -> Option<Self> {
+        let (workspace_id, rest) = name.split_at_checked(36)?;
+        let (mailbox_id, hidden) = rest.strip_prefix('-')?.split_at_checked(36)?;
+        super::parse_hash(hidden.strip_prefix('-')?)?;
+        Some(Self {
+            workspace_id: workspace_id.parse().ok()?,
+            mailbox_id: mailbox_id.parse().ok()?,
+        })
+    }
+}
+
 impl Slot {
-    pub(super) fn new(mailbox_id: Uuid, name: &str, key: ObjectKey) -> Self {
+    pub(super) fn new(whose: Whose, name: &str, key: ObjectKey) -> Self {
         Self {
-            mailbox_id,
-            name: format!("{mailbox_id}-{name}"),
+            whose,
+            name: format!("{}-{}-{name}", whose.workspace_id, whose.mailbox_id),
             key,
         }
     }
 
     /// One that nobody else can find, under a key that is only here.
-    fn alone(mailbox_id: Uuid) -> Self {
+    fn alone(whose: Whose) -> Self {
         let (mut name, mut key) = ([0; 32], [0; 32]);
         for random in [&mut name, &mut key] {
             getrandom::fill(random).expect("the operating system's random source");
         }
-        Self::new(mailbox_id, &super::hex(&name), ObjectKey(key))
+        Self::new(whose, &super::hex(&name), ObjectKey(key))
     }
 }
 
@@ -124,7 +144,7 @@ pub struct Partials {
 /// One of the folder's files.
 struct Entry {
     path: PathBuf,
-    mailbox_id: Uuid,
+    whose: Whose,
     /// How long since a byte last came.
     idle: Duration,
 }
@@ -143,12 +163,12 @@ impl Partials {
         })
     }
 
-    /// Room for a whole message of this Mailbox's, apart from what is held of it. It counts towards
-    /// the limits as any other does.
-    pub fn alone(&self, mailbox_id: Uuid) -> Alone {
+    /// Room for the whole of this message, apart from what is held of it. It counts towards the
+    /// limits as any other does.
+    pub fn alone(&self, beside: &Slot) -> Alone {
         Alone {
             partials: self.clone(),
-            slot: Arc::new(Slot::alone(mailbox_id)),
+            slot: Arc::new(Slot::alone(beside.whose)),
         }
     }
 
@@ -184,7 +204,7 @@ impl Partials {
         let path = self.path(slot);
         let file = if at == 0 {
             let _making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
-            if !path.try_exists()? && !self.make_room(slot.mailbox_id)? {
+            if !path.try_exists()? && !self.make_room(slot.whose)? {
                 return Ok(Added::Full);
             }
             OpenOptions::new()
@@ -317,24 +337,52 @@ impl Partials {
         self.folder.join(&slot.name)
     }
 
-    /// Drops what has waited longest, of this Mailbox's own if it has as many as it may. Returns
-    /// whether there is room for another.
-    fn make_room(&self, mailbox_id: Uuid) -> io::Result<bool> {
+    /// Makes room for another, and returns whether there is any. A Mailbox with as many as it may
+    /// have gives up its own that has waited longest. When the server has as many as it may, the
+    /// one of all that has waited longest goes. Either must have waited a while.
+    ///
+    /// If none has, a Workspace that holds the most gives one up all the same, so that nobody can
+    /// keep every place by sending a byte to each now and then. It does so for a Workspace that has
+    /// none, or that would have no more than it even then. Otherwise the two would take the place
+    /// from each other for ever.
+    fn make_room(&self, whose: Whose) -> io::Result<bool> {
+        let longest = |entries: &mut dyn Iterator<Item = &Entry>| {
+            let longest = entries.max_by_key(|entry| entry.idle);
+            longest.map(|entry| (entry.path.clone(), entry.idle))
+        };
         loop {
             let entries = self.entries()?;
-            let own = entries.iter().filter(|e| e.mailbox_id == mailbox_id);
-            let longest = if own.clone().count() >= self.limits.per_mailbox {
-                own.max_by_key(|entry| entry.idle)
-            } else if entries.len() >= self.limits.total {
-                entries.iter().max_by_key(|entry| entry.idle)
-            } else {
+            let own = |entry: &&Entry| entry.whose.mailbox_id == whose.mailbox_id;
+            let mailbox_full = entries.iter().filter(own).count() >= self.limits.per_mailbox;
+            if !mailbox_full && entries.len() < self.limits.total {
                 return Ok(true);
+            }
+            let waited = match mailbox_full {
+                true => longest(&mut entries.iter().filter(own)),
+                false => longest(&mut entries.iter()),
             };
-            let Some(longest) = longest.filter(|entry| entry.idle >= self.limits.in_use) else {
+            if let Some((path, _)) = waited.filter(|(_, idle)| *idle >= self.limits.in_use) {
+                // If a byte has just come for it, the next look finds another, or none.
+                remove_if_idle(&path, self.limits.in_use)?;
+                continue;
+            }
+            if mailbox_full {
+                return Ok(false);
+            }
+            let mut counts = HashMap::new();
+            for entry in &entries {
+                *counts.entry(entry.whose.workspace_id).or_insert(0) += 1;
+            }
+            let has = counts.get(&whose.workspace_id).copied().unwrap_or(0);
+            let most = counts.values().copied().max().unwrap_or(0);
+            if has > 0 && most < has + 2 {
+                return Ok(false);
+            }
+            let theirs = |entry: &&Entry| counts[&entry.whose.workspace_id] == most;
+            let Some((path, _)) = longest(&mut entries.iter().filter(theirs)) else {
                 return Ok(false);
             };
-            // If a byte has just come for it, the next look finds another, or none.
-            remove_if_idle(&longest.path, self.limits.in_use)?;
+            remove_if_idle(&path, Duration::ZERO)?;
         }
     }
 
@@ -344,7 +392,7 @@ impl Partials {
         for entry in fs::read_dir(&self.folder)? {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(mailbox_id) = name.to_str().and_then(mailbox) else {
+            let Some(whose) = name.to_str().and_then(Whose::read) else {
                 continue;
             };
             let idle = match entry.metadata().and_then(|found| found.modified()) {
@@ -355,19 +403,12 @@ impl Partials {
             };
             entries.push(Entry {
                 path: entry.path(),
-                mailbox_id,
+                whose,
                 idle,
             });
         }
         Ok(entries)
     }
-}
-
-/// The Mailbox in a file's name, `<Mailbox ID>-<64 hex characters>`.
-fn mailbox(name: &str) -> Option<Uuid> {
-    let (mailbox_id, hidden) = name.split_at_checked(36)?;
-    super::parse_hash(hidden.strip_prefix('-')?)?;
-    mailbox_id.parse().ok()
 }
 
 /// How long ago that was, or no time at all if the clock has gone back.

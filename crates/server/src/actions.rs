@@ -19,8 +19,8 @@ use posthouse_protocol::{
     MAX_ACTION_MESSAGES, MAX_ACTIONS, NewName, SavedAs, change_labels_of, free_label_name,
     is_meant_for, rename_labels,
 };
-use sqlx::PgPool;
 use sqlx::types::Json as Jsonb;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::audit::Actor;
@@ -62,10 +62,9 @@ pub async fn apply_all(
     if actions.len() > MAX_ACTIONS {
         return Err(Problem::bad_request());
     }
-    let actor = Actor::device(signed_in.user_id, signed_in.device_id);
     let mut results = Vec::with_capacity(actions.len());
     for action in &actions {
-        match apply(&state, mailbox.id, history, &actor, action).await {
+        match apply(&state, &signed_in, mailbox.id, history, action).await {
             Ok(result) => results.push(result),
             Err(problem) if some_results && problem.is_ours() && !results.is_empty() => break,
             Err(problem) => return Err(problem),
@@ -76,19 +75,29 @@ pub async fn apply_all(
 
 async fn apply(
     state: &AppState,
+    signed_in: &SignedIn,
     mailbox_id: Uuid,
     history: Uuid,
-    actor: &Actor,
     action: &Action,
 ) -> Result<ActionResult, Problem> {
+    let actor = Actor::device(signed_in.user_id, signed_in.device_id);
     // Before the Mailbox is held, since it reads the object storage.
     let upload = match &action.change {
         Change::SaveDraft { raw, .. } | Change::Send { raw, .. } => {
-            uploads::load(state, mailbox_id, raw).await?
+            // One seen already needs no message read. Both are asked again with the Mailbox held.
+            let mut conn = state.db.acquire().await?;
+            if history::find(&mut conn).await? != Some(history) {
+                return Err(Problem::restored());
+            }
+            if let Some(duplicate) = seen(&mut conn, mailbox_id, action.id).await? {
+                return Ok(duplicate);
+            }
+            drop(conn);
+            uploads::load(state, signed_in.user_id, mailbox_id, raw).await?
         }
         _ => None,
     };
-    let mut held = HeldMailbox::begin(&state.db, mailbox_id, actor)
+    let mut held = HeldMailbox::begin(&state.db, mailbox_id, &actor)
         .await?
         .ok_or_else(Problem::not_found)?;
     // The database may have been restored since the batch began.
@@ -96,20 +105,8 @@ async fn apply(
         return Err(Problem::restored());
     }
     let id = action.id;
-    let seen = sqlx::query_scalar!(
-        r#"SELECT result AS "result: Jsonb<ActionResult>" FROM action_results
-           WHERE mailbox_id = $1 AND id = $2"#,
-        mailbox_id,
-        id
-    )
-    .fetch_optional(&mut *held)
-    .await?;
-    if let Some(Jsonb(original)) = seen {
-        let original = Box::new(original);
-        return Ok(ActionResult {
-            id,
-            outcome: ActionOutcome::Duplicate { original },
-        });
+    if let Some(duplicate) = seen(&mut held, mailbox_id, id).await? {
+        return Ok(duplicate);
     }
     let mut delivery = None;
     let outcome = match change(&mut held, &action.change, upload.as_ref(), history).await? {
@@ -138,6 +135,28 @@ async fn apply(
         delivery.announce(&state.db).await;
     }
     Ok(result)
+}
+
+/// The answer to an Action whose ID the Mailbox has seen, with the result it had then.
+async fn seen(
+    conn: &mut PgConnection,
+    mailbox_id: Uuid,
+    id: Uuid,
+) -> sqlx::Result<Option<ActionResult>> {
+    let seen = sqlx::query_scalar!(
+        r#"SELECT result AS "result: Jsonb<ActionResult>" FROM action_results
+           WHERE mailbox_id = $1 AND id = $2"#,
+        mailbox_id,
+        id
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(seen.map(|Jsonb(original)| ActionResult {
+        id,
+        outcome: ActionOutcome::Duplicate {
+            original: Box::new(original),
+        },
+    }))
 }
 
 /// What an Action that was applied did, beyond the Mailbox's version.

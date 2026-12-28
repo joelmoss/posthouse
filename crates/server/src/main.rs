@@ -247,6 +247,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         .map_err(|error| format!("couldn't listen for nudges: {error}"))?;
     let admin = admin::start(&state, stopping.clone())
         .map_err(|error| format!("couldn't serve the admin pages: {error}"))?;
+    let finishing = state.finishing.clone();
     let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -257,6 +258,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             let _ = stop.send(true);
         })
         .await?;
+    // Uploads whose last byte has come, though their Devices have gone.
+    finishing.finished().await;
     while workers.join_next().await.is_some() {}
     let _ = lookups.await;
     let _ = deliveries.await;

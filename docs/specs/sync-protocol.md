@@ -700,8 +700,10 @@ answers `202` with `Upload-Offset`, which says where to go on from.
 - **Too many at once:** a Mailbox may have only so many unfinished uploads. The one that has waited
   longest is dropped for a new one. If all are in use the answer is `503` with no `Retry-After`,
   and only that upload waits. The answer is the same, to an upload's last part or an Action that
-  names its message, if the server has too many large messages in hand for 30 seconds. The offset
-  stays.
+  names its message, if the server has too many large messages in hand for 30 seconds. It takes one
+  at a time from each User. The offset stays.
+- **Once the last byte has come,** the server finishes even if the Device has gone. So a `HEAD` may
+  answer `200` for an upload whose answer never came.
 
 Unfinished uploads are discarded once no byte has come for 24 hours, by a clean-up that runs every
 hour. They are the Mailbox's, whichever of its Devices sent them, and are held

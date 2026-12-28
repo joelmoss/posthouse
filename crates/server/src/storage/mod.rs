@@ -33,7 +33,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub use blobs::{BlobError, Blobs};
-use partials::Slot;
+use partials::{Slot, Whose};
 use sealed::{Layout, ObjectKey};
 
 use crate::audit::{self, Actor};
@@ -134,7 +134,11 @@ impl WorkspaceKey {
     pub fn partial(&self, mailbox_id: Uuid, hash: &Hash) -> Slot {
         let key = self.derive(&[PARTIAL_CONTENT_LABEL, mailbox_id.as_bytes(), hash]);
         let name = self.hidden(PARTIAL_NAME_LABEL, hash);
-        Slot::new(mailbox_id, &name, ObjectKey(key))
+        let whose = Whose {
+            workspace_id: self.workspace_id,
+            mailbox_id,
+        };
+        Slot::new(whose, &name, ObjectKey(key))
     }
 }
 
