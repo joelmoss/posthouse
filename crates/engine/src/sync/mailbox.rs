@@ -26,6 +26,8 @@ pub(crate) struct Context {
     /// The wall clock, which the age of an outbox is read against.
     pub(crate) clock: Clock,
     pub(crate) jitter: Jitter,
+    /// How many bytes of an upload go in one request.
+    pub(crate) piece: usize,
 }
 
 impl Context {

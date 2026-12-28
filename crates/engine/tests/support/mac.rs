@@ -8,12 +8,15 @@ use std::time::Duration;
 
 use posthouse_engine::engine::{
     Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
+    UPLOAD_PIECE,
 };
 use posthouse_engine::log::{LogLevel, Logger};
-use posthouse_engine::store::{DraftContent, DraftPlace, LabelChange, OpenDraft, Row, Store, View};
+use posthouse_engine::store::{
+    DraftContent, DraftPlace, FileSource, LabelChange, OpenDraft, Row, Store, View,
+};
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
-use posthouse_mime::{Draft, build_draft, read_draft};
+use posthouse_mime::{Draft, build_draft, read_draft, read_draft_and_files};
 use posthouse_protocol::{Change, LabelRole, Message, Platform, TokenPair};
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -25,6 +28,8 @@ use super::{FakeServer, WallClock, problem};
 pub struct Recorder {
     pub statuses: Mutex<Vec<SyncStatus>>,
     pub dropped: Mutex<usize>,
+    /// How many times it was told that an upload had got further.
+    pub uploads: Mutex<usize>,
     pub signed_out: Mutex<Option<SignedOutReason>>,
     pub logs: Mutex<Vec<String>>,
     pub changed: Notify,
@@ -61,6 +66,9 @@ impl Observer for Recorder {
     fn status(&self, status: SyncStatus) {
         self.statuses.lock().unwrap().push(status);
         self.changed.notify_waiters();
+    }
+    fn uploads_changed(&self) {
+        *self.uploads.lock().unwrap() += 1;
     }
     fn actions_dropped(&self) {
         *self.dropped.lock().unwrap() += 1;
@@ -111,6 +119,7 @@ pub fn open(server: &FakeServer, dir: &Path, clock: &WallClock) -> (Engine, Arc<
         jitter: Arc::new(|| 0.0),
         clock: clock.seam(),
         log_level: LogLevel::Trace,
+        upload_piece: UPLOAD_PIECE,
     };
     let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
     let engine = Engine::open_with(config, server.sign_in(), saves, observes, logs, seams).unwrap();
@@ -140,7 +149,7 @@ pub fn is_put(request: &Request) -> bool {
 }
 
 pub fn read(raw: &str) -> Draft {
-    read_draft(raw.as_bytes()).unwrap()
+    read_draft_and_files(raw.as_bytes()).unwrap().0
 }
 
 /// A raw message another Mac saved.
@@ -299,7 +308,7 @@ impl Mac {
             .server
             .drafts(self.mailbox)
             .values()
-            .map(|raw| read_draft(raw.as_bytes()).unwrap().text)
+            .map(|raw| read_draft_and_files(raw.as_bytes()).unwrap().0.text)
             .collect();
         texts.sort();
         texts
@@ -391,6 +400,84 @@ impl Mac {
 }
 
 /// The connection goes before an answer comes.
+/// The files that a draft with this text has in the tests that do things at random, in order: the
+/// same for the same text, so that whatever is found with the text can be told to be all of it and
+/// no other's. A few are too large for the server to take in one part.
+pub fn files_for(text: &str) -> Vec<(String, Vec<u8>)> {
+    let seed = text.bytes().fold(7, |seed: u64, byte| {
+        seed.wrapping_mul(31).wrapping_add(u64::from(byte))
+    });
+    let mut random = fastrand::Rng::with_seed(seed);
+    let count = [0, 0, 1, 1, 2, 3][random.usize(..6)];
+    let file = |n| {
+        let len = [0, 10, 300, 300, 5000, 5000, 5000, 90_000][random.usize(..8)];
+        // Some are attached to more than one draft.
+        let mut holds = fastrand::Rng::with_seed(random.u64(..40) + len);
+        let holds = (0..len).map(|_| holds.u8(..)).collect();
+        (format!("{n} of {text}.pdf"), holds)
+    };
+    (0..count).map(file).collect()
+}
+
+/// What a raw message of a draft says, once it has been seen to have the files that go with that
+/// text.
+pub fn read_with_files(raw: &[u8]) -> Draft {
+    let (draft, found) = read_draft_and_files(raw).unwrap();
+    let expected = files_for(&draft.text);
+    let names: Vec<&str> = found.iter().map(|found| &*found.file.name).collect();
+    let expected_names: Vec<&str> = expected.iter().map(|(name, _)| &**name).collect();
+    assert_eq!(names, expected_names);
+    for (found, (name, holds)) in found.iter().zip(&expected) {
+        assert!(found.decode(raw) == *holds, "{name} is as it was");
+    }
+    draft
+}
+
+impl Mac {
+    /// Gives a draft that has just been typed in the files that go with its text, and takes out any
+    /// others.
+    pub async fn attach_files_for(&self, mailbox: Uuid, id: Uuid, text: &str) {
+        let before = self.store().draft_files(mailbox, id).unwrap();
+        for file in &before {
+            self.engine.remove_file(mailbox, id, file.id).await.unwrap();
+        }
+        for (name, holds) in files_for(text) {
+            let kind = "application/pdf".to_owned();
+            let source = FileSource::Bytes(holds);
+            let attaching = self.engine.attach_file(mailbox, id, name, kind, source);
+            attaching.await.unwrap();
+        }
+        if let Some(file) = before.first() {
+            // Put back by mistake, and taken out again. It isn't here if the draft had been sent.
+            if self.engine.restore_file(mailbox, id, file.id).await.is_ok() {
+                self.engine.remove_file(mailbox, id, file.id).await.unwrap();
+            }
+        }
+        if text.len().is_multiple_of(2) {
+            self.engine.forget_removed_files(id).await.unwrap();
+        }
+    }
+
+    /// Every file that a draft has here is there, as it was attached.
+    pub fn check_files(&self, mailbox: Uuid, id: Uuid, text: &str) {
+        let store = self.store();
+        let files = store.draft_files(mailbox, id).unwrap();
+        let expected = files_for(text);
+        assert_eq!(files.len(), expected.len(), "{text}");
+        for (file, (name, holds)) in files.iter().zip(expected) {
+            assert_eq!(file.name, name);
+            let path = store.file_path(mailbox, id, file.id).unwrap().unwrap();
+            assert!(std::fs::read(path).unwrap() == holds, "{name}");
+        }
+    }
+
+    /// How many files are kept here for drafts.
+    pub fn kept_files(&self) -> usize {
+        let dir = self.dir.path().join("engine/attachments");
+        std::fs::read_dir(dir).map_or(0, |files| files.count())
+    }
+}
+
 pub fn cut() -> TransportError {
     TransportError("cut".into())
 }

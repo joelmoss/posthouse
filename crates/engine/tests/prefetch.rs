@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use posthouse_engine::engine::{
     BODIES_DIR, Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError,
-    TokenStore,
+    TokenStore, UPLOAD_PIECE,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::View;
@@ -160,6 +160,7 @@ fn harness() -> Harness {
         jitter: Arc::new(|| 0.0),
         clock: clock.seam(),
         log_level: LogLevel::Debug,
+        upload_piece: UPLOAD_PIECE,
     };
     let engine = Engine::open_with(
         config,

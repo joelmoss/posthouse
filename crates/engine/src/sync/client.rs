@@ -88,6 +88,8 @@ pub(crate) enum Failure {
     NotFound,
     /// `410 changes-expired`.
     ChangesExpired,
+    /// `413 too-large`: the server takes no message of this size.
+    TooLarge(Problem),
     /// `426`.
     UpgradeRequired,
     /// `stop()` was called; not an error.
@@ -120,6 +122,9 @@ impl Failure {
             .header("retry-after")
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(|seconds| Duration::from_secs(seconds).min(LONGEST_RETRY));
+        if let (413, Some("too-large"), Some(problem)) = (response.status, name, &problem) {
+            return Failure::TooLarge(problem.clone());
+        }
         match (response.status, name) {
             (401, Some("device-revoked")) => Failure::Revoked,
             (401, Some("sign-in-again")) => Failure::SignInAgain,
@@ -658,32 +663,42 @@ impl Session {
         read(&self.send_until(request, stop).await?)
     }
 
-    /// Uploads a raw message, unless the Mailbox has it already. `stop` cuts it off.
-    pub(crate) async fn upload(
+    /// How much of an upload the server holds.
+    pub(crate) async fn upload_held(
         &self,
         mailbox_id: Uuid,
         hash: &str,
-        raw: Vec<u8>,
         stop: &Stop,
-    ) -> Result<(), Failure> {
+    ) -> Result<Held, Failure> {
         let path = format!("/v1/mailboxes/{mailbox_id}/raw/{hash}");
-        let held = self.api.request(Method::Head, path.clone());
-        if self.send_until(held, stop).await?.status == 200 {
-            return Ok(());
-        }
+        let request = self.api.request(Method::Head, path);
+        Ok(held(&self.send_until(request, stop).await?, 200))
+    }
+
+    /// Uploads the part of a raw message of `total` bytes that begins at byte `from`. Returns how
+    /// much the server holds by then, which may be more or less than it was sent.
+    pub(crate) async fn upload_part(
+        &self,
+        mailbox_id: Uuid,
+        hash: &str,
+        from: u64,
+        part: Vec<u8>,
+        total: u64,
+        stop: &Stop,
+    ) -> Result<Held, Failure> {
+        let path = format!("/v1/mailboxes/{mailbox_id}/raw/{hash}");
         let mut request = self.api.request(Method::Put, path);
         request.stall = Some(UPLOAD_STALL);
-        let whole = format!("bytes 0-{}/{}", raw.len().saturating_sub(1), raw.len());
+        let last = (from + part.len() as u64).saturating_sub(1);
         request.headers.extend([
             ("content-type".into(), "message/rfc822".into()),
-            ("content-range".into(), whole),
+            (
+                "content-range".into(),
+                format!("bytes {from}-{last}/{total}"),
+            ),
         ]);
-        request.body = Some(raw);
-        match self.send_until(request, stop).await?.status {
-            // It has part of it, and that was all there is.
-            202 => Err(Failure::Bug("a whole upload was taken for a part".into())),
-            _ => Ok(()),
-        }
+        request.body = Some(part);
+        Ok(held(&self.send_until(request, stop).await?, 204))
     }
 
     /// The raw message with this hash, from byte `from` on. Past byte 0 it
@@ -729,6 +744,24 @@ impl Session {
         let request = self.api.request(Method::Post, "/v1/auth/sign-out".into());
         self.send(request).await.map(|_| ())
     }
+}
+
+/// How much of a raw message the server holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    All,
+    /// This many bytes, from the first on.
+    Part(u64),
+}
+
+/// What an answer about an upload says of it, `whole` being the status that says it has it all. One
+/// that doesn't say how much it has holds nothing that can be counted on.
+fn held(answer: &Response, whole: u16) -> Held {
+    if answer.status == whole {
+        return Held::All;
+    }
+    let offset = answer.header("upload-offset");
+    Held::Part(offset.and_then(|at| at.trim().parse().ok()).unwrap_or(0))
 }
 
 fn signed(mut request: Request, token: &str) -> Request {

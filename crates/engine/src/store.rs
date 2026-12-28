@@ -8,6 +8,7 @@
 mod bodies;
 mod deleting;
 mod drafts;
+mod files;
 mod labels;
 mod meant;
 mod outbox;
@@ -30,7 +31,9 @@ use uuid::Uuid;
 
 pub use bodies::BodySource;
 pub use deleting::Unwanted;
-pub use drafts::{DraftContent, DraftPlace, DraftState, OpenDraft};
+pub use drafts::{DraftContent, DraftPlace, DraftState, GivenUp, OpenDraft};
+pub(crate) use files::Raw;
+pub use files::{AttachedFile, FILES_DIR, FileRefusal, FileSource};
 pub use labels::LabelRefusal;
 pub(crate) use outbox::NextSave;
 pub use outbox::{DropReason, DroppedAction, FlagDone, LabelChange, LabelsDone, Position};
@@ -54,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0012_meant.sql"),
     include_str!("store/migrations/0013_deleting.sql"),
     include_str!("store/migrations/0014_sending.sql"),
+    include_str!("store/migrations/0015_files.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -95,6 +99,9 @@ pub enum Error {
     /// The person is told why, so it holds what they typed. That is never logged.
     #[error("the draft can't be sent as it is")]
     SendRefused(SendRefusal),
+    /// The draft is as it was.
+    #[error("the file can't be attached: {0:?}")]
+    FileRefused(FileRefusal),
     /// The draft says something else than the raw message it was to be opened from.
     #[error("the draft has changed")]
     DraftChanged,
@@ -239,6 +246,7 @@ impl Store {
         // these don't work is some speed, and a smaller WAL.
         let _ = conn.pragma_update(None, "cache_spill", true);
         let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+        files::sweep(&conn, true);
         // The thread waits for it, so this can't fail either.
         let _ = hand_over.send(conn);
 
@@ -290,16 +298,23 @@ impl Store {
         }
         let (reply, answer) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |conn| {
+            let mut frees_files = false;
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(R, Vec<View>)> {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let writes = Writes::new(&tx);
-                let value = f(&writes)?;
+                let value = f(&writes);
+                frees_files = writes.frees_files.get();
+                let value = value?;
                 writes.refresh_touched_threads()?;
                 let views = writes.take_views();
                 drop(writes);
                 tx.commit()?;
                 Ok((value, views))
             }));
+            // Only now, since a write that failed forgot nothing after all.
+            if frees_files {
+                files::sweep(conn, false);
+            }
             let _ = reply.send(outcome);
         });
         let writer = self.writer.as_ref().ok_or(Error::WriterStopped)?;
@@ -731,6 +746,42 @@ mod tests {
             assert_eq!(store.synced_history(MAILBOX).unwrap(), None);
             assert_eq!(store.last_me().unwrap(), None);
         }
+    }
+
+    /// A draft from before there were files opens as it was, and can have some.
+    #[test]
+    fn a_draft_from_before_files_is_as_it_was_and_takes_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        drop(Store::open_at(&path, &MIGRATIONS[..14]).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        let id = Uuid::from_u128(0xd1);
+        conn.execute(
+            r#"INSERT INTO drafts (id, mailbox_id, message_id, "from", "to", cc, bcc, subject, text,
+                 date, message_id_header)
+               VALUES (?1, ?2, ?1, 'ann@example.org', '', '', '', 'Hello', 'Hi', 0, 'a@b')"#,
+            [id, MAILBOX],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        let (_, draft) = store.stranded_drafts().unwrap().remove(0);
+        assert_eq!((draft.content.text.as_str(), draft.files), ("Hi", vec![]));
+        let length = || store.draft_state(MAILBOX, id).unwrap().unwrap().length;
+        let before = length();
+        assert!(before > 100);
+
+        let holds = FileSource::Bytes(b"holds".to_vec());
+        let staged = store.stage_file(MAILBOX, id, "a.txt", "text/plain", holds);
+        let staged = staged.unwrap();
+        store
+            .write(move |w| w.add_file(MAILBOX, id, "a.txt", "text/plain", staged, 1))
+            .unwrap();
+        assert!(length() > before);
+        let files = store.draft_files(MAILBOX, id).unwrap();
+        let path = store.file_path(MAILBOX, id, files[0].id).unwrap();
+        assert_eq!(std::fs::read(path.unwrap()).unwrap(), b"holds");
     }
 
     /// Its Threads' rows were worked out before they said whether one is Starred.

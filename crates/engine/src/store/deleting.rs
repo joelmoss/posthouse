@@ -103,6 +103,11 @@ impl Writes<'_> {
     /// is deleted from there, as only what is in Trash can be. Both are for the text last saved
     /// here, so another Device's stays.
     pub fn delete_emptied_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<bool> {
+        let written = Written::by_id(self.tx, mailbox_id, id)?;
+        if written.is_some_and(|written| !written.files.is_empty()) {
+            // With a file it isn't empty.
+            return Ok(false);
+        }
         let mut is_changed = false;
         while let Some(written) = Written::by_id(self.tx, mailbox_id, id)?
             && self.withdraw_save(&written)?

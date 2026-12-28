@@ -11,7 +11,7 @@ use posthouse_engine::store::{
     Unwanted,
 };
 use posthouse_engine::sync::transport::{Method, Request};
-use posthouse_mime::{Draft, build_draft, read_draft};
+use posthouse_mime::{Draft, build_draft, read_draft_and_files};
 use posthouse_protocol::{Change, Flag, LabelRole, Message};
 use support::mac::{Mac, read};
 use support::{problem, saves, sends, sha256, to};
@@ -191,7 +191,7 @@ trait Texts {
 
 impl Texts for Mac {
     fn text_of(&self, raw: &str) -> String {
-        read_draft(&self.server.raw(raw)).unwrap().text
+        read_draft_and_files(&self.server.raw(raw)).unwrap().0.text
     }
 }
 
@@ -1993,19 +1993,27 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         vec![(mac.mailbox, copy.unwrap())]
     };
     let mut backups = vec![backup(&mac)];
-    let draft = mac.saved("first").await;
+    let draft = Uuid::now_v7();
+    // Each run has files of its own.
+    let n = random.u16(..);
+    let (first, since) = (format!("first {n}"), format!("typed since {n}"));
+    mac.type_letter(draft, &first).await;
+    mac.attach_files_for(mac.mailbox, draft, &first).await;
+    mac.save(draft).await;
+    mac.settle().await;
     let message = mac.message(draft);
     backups.push(backup(&mac));
     // The text sent, and whether a save of it goes first.
     let (text, mut has_save) = match random.u8(..3) {
-        0 => ("first", false),
-        1 => ("typed since", true),
+        0 => (first.as_str(), false),
+        1 => (since.as_str(), true),
         _ => {
-            mac.type_letter(draft, "typed since").await;
+            mac.type_letter(draft, &since).await;
+            mac.attach_files_for(mac.mailbox, draft, &since).await;
             mac.save(draft).await;
             mac.settle().await;
             backups.push(backup(&mac));
-            ("typed since", false)
+            (since.as_str(), false)
         }
     };
     let there = |mac: &Mac| mac.server.drafts(mac.mailbox).contains_key(&message);
@@ -2034,9 +2042,20 @@ async fn wait_at_random(mut random: fastrand::Rng) {
     mac.go_offline().await;
     if random.bool() {
         mac.type_letter(draft, text).await;
+        mac.attach_files_for(mac.mailbox, draft, text).await;
         mac.save(draft).await;
     }
-    mac.write_and_send(draft, text).await;
+    mac.type_letter(draft, text).await;
+    if !mac
+        .store()
+        .draft_files(mac.mailbox, draft)
+        .unwrap()
+        .is_empty()
+        || has_save
+    {
+        mac.attach_files_for(mac.mailbox, draft, text).await;
+    }
+    mac.send(draft).await.unwrap();
 
     // What the others do.
     let mut is_left_alone = true;
@@ -2090,6 +2109,7 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         println!("trouble {what}");
         is_heard &= !matches!(what, 0 | 1 | 3);
         match what {
+            0 if random.bool() => mac.server.cut_uploads_after(random.usize(..100_000)),
             0 => mac.server.cut_off_after(random.usize(..8)),
             1 => mac.server.lose_next_results(),
             2 => mac
@@ -2122,6 +2142,7 @@ async fn wait_at_random(mut random: fastrand::Rng) {
     mac.server.calm();
     mac.settle().await;
 
+    let mut raws: Vec<String> = Vec::new();
     for is_launched in [false, true] {
         if is_launched {
             mac.killed().await;
@@ -2133,6 +2154,24 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         }
         assert_eq!(mac.unsent(), 0);
         assert_eq!(mac.waits(), [] as [Uuid; 0]);
+        // Each has the files of its text, and none of another's.
+        for raw in mac.server.drafts(mac.mailbox).into_values() {
+            if posthouse_mime::parse(raw.as_bytes()).snippet == text {
+                support::mac::read_with_files(raw.as_bytes());
+            }
+        }
+        mac.server.edit(mac.mailbox, |held| {
+            raws.extend(
+                held.done
+                    .delivered
+                    .iter()
+                    .chain(&held.done.uncertain)
+                    .cloned(),
+            );
+        });
+        for raw in raws.drain(..) {
+            support::mac::read_with_files(&mac.server.raw(&raw));
+        }
         let (went, uncertain, told) = (mac.went_out(), mac.uncertain(), mac.dropped());
         let is_send = |dropped: &DroppedAction| matches!(dropped.change, Change::Send { .. });
         let told: Vec<DroppedAction> = told.into_iter().filter(is_send).collect();

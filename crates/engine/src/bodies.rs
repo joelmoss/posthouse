@@ -843,7 +843,12 @@ impl Bodies {
                     lock(&self.given_up).insert(source.hash);
                 }
             }
-            Err(failure @ (Failure::Bug(_) | Failure::SignInFailed | Failure::ChangesExpired)) => {
+            Err(
+                failure @ (Failure::Bug(_)
+                | Failure::SignInFailed
+                | Failure::ChangesExpired
+                | Failure::TooLarge(_)),
+            ) => {
                 tracing::debug!(mailbox_id = %source.mailbox_id, ?failure, "prefetch tries a body again next pass");
             }
         }

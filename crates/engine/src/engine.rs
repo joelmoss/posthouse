@@ -19,13 +19,15 @@ use crate::bodies::{Bodies, Body, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
 use crate::store::{
-    self, DraftContent, FlagDone, LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft,
-    Position, SendRefusal, Store, Unwanted, View, Writes,
+    self, AttachedFile, DraftContent, FileRefusal, FileSource, FlagDone, GivenUp, LabelChange,
+    LabelRefusal, LabelsDone, LastMe, OpenDraft, Position, SendRefusal, Store, Unwanted, View,
+    Writes,
 };
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
 use crate::sync::mailbox::{self, Context};
 use crate::sync::transport::{ReqwestTransport, Transport};
+pub use crate::sync::uploads::Upload;
 use crate::sync::uploads::{Ended, Progress, Uploads};
 use crate::sync::{AppVersion, backoff};
 
@@ -72,6 +74,8 @@ pub trait Observer: Send + Sync {
     /// These Views have new rows, or rows that changed or went.
     fn views_changed(&self, views: Vec<View>);
     fn status(&self, status: SyncStatus);
+    /// A large upload has begun, got further or ended. `Engine::uploads` says how far each is.
+    fn uploads_changed(&self) {}
     /// The outbox gave up an Action, so its effect has gone. `Store::dropped_actions` says which,
     /// and why, until the app says that the person has been told.
     fn actions_dropped(&self);
@@ -158,7 +162,7 @@ pub enum EngineError {
     /// The draft would be larger than the server takes. It is kept here.
     #[error("the draft is too large to save")]
     DraftTooLarge,
-    /// The draft holds more than plain text, such as an attachment, which this version would lose.
+    /// The draft holds more than plain text and files, such as HTML, which this version would lose.
     #[error("this version can't edit the draft")]
     DraftNotPlain,
     /// The draft waits to be sent, so it can't be written on.
@@ -167,6 +171,9 @@ pub enum EngineError {
     /// The draft can't be sent as it is. Nothing was queued.
     #[error("the draft can't be sent as it is")]
     SendRefused(SendRefusal),
+    /// The file wasn't attached, and the draft is as it was.
+    #[error("the file can't be attached")]
+    FileRefused(FileRefusal),
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -189,6 +196,7 @@ impl From<store::Error> for EngineError {
             store::Error::DraftSending => EngineError::DraftSending,
             store::Error::SendRefused(refusal) => EngineError::SendRefused(refusal),
             store::Error::LabelRefused(refusal) => EngineError::LabelRefused(refusal),
+            store::Error::FileRefused(refusal) => EngineError::FileRefused(refusal),
             error => EngineError::bug(error),
         }
     }
@@ -206,6 +214,7 @@ impl From<Failure> for EngineError {
             Failure::UpgradeRequired => EngineError::UpgradeRequired,
             Failure::ChangesExpired => EngineError::bug("changes expired"),
             Failure::Stopped => EngineError::bug("stopped"),
+            Failure::TooLarge(_) => EngineError::DraftTooLarge,
             Failure::HashMismatch => EngineError::bug("the raw message didn't match its hash"),
             Failure::Bug(reason) => EngineError::Bug { reason },
         }
@@ -264,7 +273,14 @@ pub struct Seams {
     pub clock: Clock,
     /// The least an event must matter to reach the `Logger`.
     pub log_level: LogLevel,
+    /// How many bytes of an upload go in one request: [`UPLOAD_PIECE`].
+    pub upload_piece: usize,
 }
+
+/// How much of a raw message goes in one request. The server says after each how much it holds, so
+/// this is how finely an upload's progress shows, and about the most that is sent again after a
+/// connection is lost. It is some of the server's own pieces, of 64 KiB, which it keeps whole.
+pub const UPLOAD_PIECE: usize = 1024 * 1024;
 
 /// The engine's own tokio runtime, shared by every engine and `Auth`.
 pub(crate) fn runtime() -> Result<&'static Runtime, EngineError> {
@@ -304,6 +320,7 @@ impl Engine {
             jitter: Arc::new(fastrand::f64),
             clock: Arc::new(SystemTime::now),
             log_level: LogLevel::Warn,
+            upload_piece: UPLOAD_PIECE,
         };
         Engine::open_with(config, tokens, token_store, observer, logger, seams)
     }
@@ -347,6 +364,7 @@ impl Engine {
             dropped,
             jitter: seams.jitter,
             clock: seams.clock,
+            upload_piece: seams.upload_piece,
             handle: seams.runtime,
             dispatch,
             wake: Notify::new(),
@@ -655,6 +673,75 @@ impl Engine {
             .await
     }
 
+    /// Attaches a file to a draft, after those it has, and begins the draft if there is none. What
+    /// the file holds is copied and on this Device's disk before this returns, so it outlasts the
+    /// app and the file it came from. It is saved to the server with the rest of the draft.
+    ///
+    /// Fails with `FileRefused`, and changes nothing, if the message would be larger than the server
+    /// takes, or the file can't be read or kept.
+    pub async fn attach_file(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        name: String,
+        content_type: String,
+        source: FileSource,
+    ) -> Result<AttachedFile, EngineError> {
+        let store = self.store()?;
+        let staging = move || {
+            let staged = store.stage_file(mailbox_id, id, &name, &content_type, source);
+            staged.map(|staged| (staged, name, content_type))
+        };
+        let staged = self.core.handle.spawn_blocking(staging).await;
+        let (staged, name, content_type) =
+            staged.map_err(|_| EngineError::bug("copying a file panicked"))??;
+        self.write(move |w, now| w.add_file(mailbox_id, id, &name, &content_type, staged, now))
+            .await
+    }
+
+    /// Takes a file out of a draft. Until `forget_removed_files`, `restore_file` puts it back.
+    pub async fn remove_file(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        file: Uuid,
+    ) -> Result<(), EngineError> {
+        self.write(move |w, now| w.set_file_removed(mailbox_id, id, file, true, now))
+            .await?;
+        Ok(())
+    }
+
+    /// Puts back a file taken out of a draft, where it was among the others. If there is no room for
+    /// it any more, the draft is too large to be saved until something else goes. Fails with
+    /// `NotFound` if it isn't here any more.
+    pub async fn restore_file(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        file: Uuid,
+    ) -> Result<(), EngineError> {
+        let is_back = self
+            .write(move |w, now| w.set_file_removed(mailbox_id, id, file, false, now))
+            .await?;
+        if is_back {
+            Ok(())
+        } else {
+            Err(EngineError::NotFound)
+        }
+    }
+
+    /// Lets go of the files taken out of a draft, as its window closes and with it the way to put
+    /// them back.
+    pub async fn forget_removed_files(&self, id: Uuid) -> Result<(), EngineError> {
+        self.write(move |w, _| w.forget_removed_files(Some(id)))
+            .await
+    }
+
+    /// The large uploads under way, and those waiting to go on after a failure.
+    pub fn uploads(&self) -> Vec<Upload> {
+        self.core.uploads.under_way()
+    }
+
     /// Runs a write that queues nothing and changes no View, given the time in seconds since 1970.
     async fn write<T: Send + 'static>(
         &self,
@@ -715,13 +802,13 @@ impl Engine {
     /// Moves a draft being written to Trash, with what was last typed into it, whatever its Message
     /// has become. Returns what that did, as [`Engine::change_labels`] does.
     ///
-    /// `giving_up` is text too large to save that the person has agreed to lose. It is forgotten
-    /// with the move, and nothing is done if the draft says anything else by now.
+    /// `giving_up` is what is too large to save and the person has agreed to lose. It is forgotten
+    /// with the move, and nothing is done if the draft has anything else by now.
     pub async fn trash_draft(
         &self,
         mailbox_id: Uuid,
         id: Uuid,
-        giving_up: Option<DraftContent>,
+        giving_up: Option<GivenUp>,
     ) -> Result<LabelsDone, EngineError> {
         let done = self
             .queue(mailbox_id, move |w, now| {
@@ -745,7 +832,7 @@ impl Engine {
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if this Device
     /// hasn't got it. What was last typed here is there, saved or not. Fails with `DraftNotPlain`
-    /// if it holds more than plain text, and with `DraftSending` if it waits to be sent.
+    /// if it holds more than plain text and files, and with `DraftSending` if it waits to be sent.
     pub async fn open_draft(
         &self,
         mailbox_id: Uuid,
@@ -777,8 +864,15 @@ impl Engine {
                         continue;
                     }
                     let raw = raw?;
-                    let open =
-                        move || store.write(move |w| w.open_draft(mailbox_id, message_id, &raw));
+                    let open = move || {
+                        let Some(opened) = store.take_apart(raw)? else {
+                            return Ok(None);
+                        };
+                        let open = move |w: &Writes<'_>| {
+                            w.open_draft(mailbox_id, message_id, opened).map(Some)
+                        };
+                        store.write(open)
+                    };
                     let opened = tokio::task::spawn_blocking(open).await;
                     match opened.map_err(|_| EngineError::bug("the store's write panicked"))? {
                         Err(store::Error::DraftChanged) => {}
@@ -1022,6 +1116,11 @@ impl Observer for Guarded {
             self.inner.status(status);
         }
     }
+    fn uploads_changed(&self) {
+        if self.live() {
+            self.inner.uploads_changed();
+        }
+    }
     fn actions_dropped(&self) {
         if self.live() {
             self.inner.actions_dropped();
@@ -1085,6 +1184,7 @@ struct Core {
     dropped: Arc<AtomicBool>,
     jitter: Jitter,
     clock: Clock,
+    upload_piece: usize,
     handle: Handle,
     dispatch: Dispatch,
     /// Wakes the loop: `sync_now()`, `network_changed()` and Nudges.
@@ -1436,6 +1536,7 @@ impl Core {
             uploads: Arc::clone(&self.uploads),
             clock: Arc::clone(&self.clock),
             jitter: Arc::clone(&self.jitter),
+            piece: self.upload_piece,
         }
     }
 
@@ -1802,7 +1903,10 @@ fn rank(failure: &Failure) -> u8 {
         Failure::UpgradeRequired => 4,
         Failure::Offline(_) | Failure::Busy { .. } => 3,
         Failure::NotFound | Failure::Unauthorized | Failure::SignInFailed => 2,
-        Failure::Bug(_) | Failure::ChangesExpired | Failure::HashMismatch => 1,
+        Failure::Bug(_)
+        | Failure::ChangesExpired
+        | Failure::HashMismatch
+        | Failure::TooLarge(_) => 1,
     }
 }
 
@@ -1845,6 +1949,7 @@ fn describe(failure: &Failure) -> String {
         Failure::UpgradeRequired => "upgrade-required".into(),
         Failure::Stopped => "stopped".into(),
         Failure::HashMismatch => "hash-mismatch".into(),
+        Failure::TooLarge(_) => "too-large".into(),
         Failure::Bug(reason) => reason.clone(),
     }
 }

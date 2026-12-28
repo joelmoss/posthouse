@@ -7,16 +7,17 @@
 //! Whether a draft's text is safe is never noted. [`Written::place`] works it out from what the
 //! store holds: the server's copy of the Message, and the saves in the outbox.
 
-use posthouse_mime::{Draft, build_draft, read_draft};
+use posthouse_mime::Draft;
 use posthouse_protocol::{
     Action, Change, LabelRole, MAX_RAW_BYTES, Message, SavedAs, SavedBecause,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::Path;
 use uuid::Uuid;
 
 use super::bodies::body_source;
+use super::files::{AttachedFile, Kept, Opened, Raw, files_of, raw_of, room_beside};
 use super::meant::{Meant, Texts};
 use super::outbox::{DropReason, LabelsDone, Position, RESULT_HERE, Shown};
 use super::reads::{synced_history, system_label};
@@ -50,6 +51,16 @@ pub struct OpenDraft {
     /// What to call it by from now on, whatever becomes of its Message.
     pub id: Uuid,
     pub content: DraftContent,
+    /// Those attached to it, in order.
+    pub files: Vec<AttachedFile>,
+}
+
+/// What a draft says that is too large to save, which the person has agreed to lose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GivenUp {
+    pub content: DraftContent,
+    /// What each file it has is called, in order.
+    pub files: Vec<Uuid>,
 }
 
 /// How far a draft has got.
@@ -64,6 +75,11 @@ pub struct DraftState {
     /// Whether the Message is what another Device or window made of the draft, or has gone. It is
     /// so until something written here is saved, whatever `place` says.
     pub is_replaced: bool,
+    /// How long its raw message is with all it has now, in bytes.
+    pub length: u64,
+    /// The size of the largest file there is still room for, or `None` if it is too large already
+    /// to be saved or sent.
+    pub room: Option<u64>,
 }
 
 /// Where all that has been typed into a draft is.
@@ -179,10 +195,13 @@ pub(super) struct Written {
     pub(super) base_raw: Option<String>,
     /// The History the server had `raw` in as its Mailbox went, until a sync says what it has now.
     history: Option<Uuid>,
+    length: Option<u64>,
+    /// Those attached to it, in order.
+    pub(super) files: Vec<Kept>,
 }
 
 const WRITTEN: &str = r#"SELECT id, mailbox_id, message_id, "from", "to", cc, bcc, subject, text,
-    date, message_id_header, raw, base_raw, history FROM drafts"#;
+    date, message_id_header, raw, base_raw, history, length FROM drafts"#;
 
 impl Written {
     fn read(row: &Row<'_>) -> rusqlite::Result<Written> {
@@ -203,38 +222,39 @@ impl Written {
             raw: row.get(11)?,
             base_raw: row.get(12)?,
             history: row.get(13)?,
+            length: row.get(14)?,
+            files: Vec::new(),
         })
     }
 
+    /// Those that `which` picks, with their files.
+    fn find(conn: &Connection, which: &str, params: impl rusqlite::Params) -> Result<Vec<Written>> {
+        let mut found = conn
+            .prepare_cached(&format!("{WRITTEN} {which}"))?
+            .query_map(params, Written::read)?
+            .collect::<rusqlite::Result<Vec<Written>>>()?;
+        for written in &mut found {
+            written.files = files_of(conn, written.id)?;
+        }
+        Ok(found)
+    }
+
     pub(super) fn by_id(conn: &Connection, mailbox_id: Uuid, id: Uuid) -> Result<Option<Written>> {
-        Ok(conn
-            .prepare_cached(&format!("{WRITTEN} WHERE id = ?1 AND mailbox_id = ?2"))?
-            .query_row(params![id, mailbox_id], Written::read)
-            .optional()?)
+        Ok(Written::find(conn, "WHERE id = ?1 AND mailbox_id = ?2", [id, mailbox_id])?.pop())
     }
 
     fn by_message(conn: &Connection, mailbox_id: Uuid, id: Uuid) -> Result<Option<Written>> {
-        Ok(conn
-            .prepare_cached(&format!(
-                "{WRITTEN} WHERE mailbox_id = ?1 AND message_id = ?2
-                 ORDER BY raw IS NULL DESC, rowid DESC LIMIT 1"
-            ))?
-            .query_row(params![mailbox_id, id], Written::read)
-            .optional()?)
+        let which = "WHERE mailbox_id = ?1 AND message_id = ?2
+                     ORDER BY raw IS NULL DESC, rowid DESC LIMIT 1";
+        Ok(Written::find(conn, which, [mailbox_id, id])?.pop())
     }
 
     fn all(conn: &Connection) -> Result<Vec<Written>> {
-        Ok(conn
-            .prepare_cached(&format!("{WRITTEN} ORDER BY rowid"))?
-            .query_map([], Written::read)?
-            .collect::<rusqlite::Result<_>>()?)
+        Written::find(conn, "ORDER BY rowid", [])
     }
 
     fn all_in(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<Written>> {
-        Ok(conn
-            .prepare_cached(&format!("{WRITTEN} WHERE mailbox_id = ?1"))?
-            .query_map([mailbox_id], Written::read)?
-            .collect::<rusqlite::Result<_>>()?)
+        Written::find(conn, "WHERE mailbox_id = ?1", [mailbox_id])
     }
 
     /// Two may be of one Message, when the server kept a save of one as the draft the other is.
@@ -243,20 +263,31 @@ impl Written {
         mailbox_id: Uuid,
         id: Uuid,
     ) -> Result<Vec<Written>> {
-        Ok(conn
-            .prepare_cached(&format!(
-                "{WRITTEN} WHERE mailbox_id = ?1 AND message_id = ?2"
-            ))?
-            .query_map(params![mailbox_id, id], Written::read)?
-            .collect::<rusqlite::Result<_>>()?)
+        let which = "WHERE mailbox_id = ?1 AND message_id = ?2";
+        Written::find(conn, which, [mailbox_id, id])
     }
 
-    /// Those whose text is to be saved.
+    /// Those with something to be saved.
     fn to_save(conn: &Connection) -> Result<Vec<Written>> {
-        Ok(conn
-            .prepare_cached(&format!("{WRITTEN} WHERE raw IS NULL ORDER BY rowid"))?
-            .query_map([], Written::read)?
-            .collect::<rusqlite::Result<_>>()?)
+        Written::find(conn, "WHERE raw IS NULL ORDER BY rowid", [])
+    }
+
+    /// How long the raw message of all it has is.
+    pub(super) fn length(&self) -> u64 {
+        let measure = || Raw::build(Path::new(""), &self.draft, &self.files).len();
+        // Not noted of one that was last written by an engine from before files.
+        self.length.unwrap_or_else(measure)
+    }
+
+    /// Whether the two have the same text and the same files.
+    pub(super) fn says_same(&self, other: &Written) -> bool {
+        let files = |written: &Written| -> Vec<_> {
+            let files = written.files.iter();
+            files
+                .map(|kept| (kept.hash.clone(), kept.file.clone()))
+                .collect()
+        };
+        self.content() == other.content() && files(self) == files(other)
     }
 
     pub(super) fn content(&self) -> DraftContent {
@@ -267,6 +298,7 @@ impl Written {
         OpenDraft {
             id: self.id,
             content: content(&self.draft),
+            files: self.files.iter().map(Kept::attached).collect(),
         }
     }
 
@@ -434,11 +466,6 @@ fn content(draft: &Draft) -> DraftContent {
     }
 }
 
-fn hash_of(raw: &[u8]) -> String {
-    let hash = Sha256::digest(raw);
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// A new `Message-ID`, at the sender's domain.
 pub(super) fn new_header(from: &str) -> String {
     let domain = from.rsplit_once('@').map(|(_, domain)| domain);
@@ -448,8 +475,12 @@ pub(super) fn new_header(from: &str) -> String {
 }
 
 /// What the server will say of the raw message.
-pub(super) fn message_of(raw: &[u8], hash: &str, message_id: Uuid, now: i64) -> Message {
-    let parsed = posthouse_mime::parse(raw);
+pub(super) fn message_of(raw: &Raw, hash: &str, message_id: Uuid, now: i64) -> Message {
+    // What is round its files says all but how large they are.
+    let mut parsed = posthouse_mime::parse(raw.frame());
+    for (attachment, size) in parsed.attachments.iter_mut().zip(raw.sizes()) {
+        attachment.size = i64::try_from(size).unwrap_or(i64::MAX);
+    }
     let now = std::time::Duration::from_secs(u64::try_from(now).unwrap_or(0));
     let received_at = humantime::format_rfc3339_seconds(std::time::SystemTime::UNIX_EPOCH + now);
     Message {
@@ -471,14 +502,6 @@ pub(super) fn message_of(raw: &[u8], hash: &str, message_id: Uuid, now: i64) -> 
         labels: Vec::new(),
         flags: Vec::new(),
     }
-}
-
-/// As [`Store::draft_raw`].
-pub(super) fn draft_raw(conn: &Connection, hash: &str) -> Result<Option<Vec<u8>>> {
-    Ok(conn
-        .prepare_cached("SELECT raw FROM draft_raws WHERE hash = ?1")?
-        .query_row([hash], |row| row.get(0))
-        .optional()?)
 }
 
 impl Store {
@@ -511,10 +534,7 @@ impl Store {
             if !is_open_draft(&conn, mailbox_id, message_id)? {
                 return Err(Error::DraftGone);
             }
-            Ok(Some(OpenDraft {
-                id: written.id,
-                content: written.content(),
-            }))
+            Ok(Some(written.open()))
         })
     }
 
@@ -533,16 +553,13 @@ impl Store {
                 place: written.place(&conn)?,
                 is_replaced: written.is_replaced(&conn)?,
                 is_listed: shown.is_some(),
+                length: written.length(),
+                room: room_beside(written.length()),
                 in_trash: trash
                     .zip(shown)
                     .is_some_and(|(trash, shown)| shown.labels.contains(&trash)),
             }))
         })
-    }
-
-    /// The raw message with this hash, if it was built here and is still wanted.
-    pub(crate) fn draft_raw(&self, hash: &str) -> Result<Option<Vec<u8>>> {
-        self.readers.read(|conn| draft_raw(conn, hash))
     }
 
     /// The drafts whose text is here alone and that show nowhere, each with its Mailbox.
@@ -556,8 +573,7 @@ impl Store {
                 }
                 let shown = super::outbox::shown(&conn, written.mailbox_id, written.message_id)?;
                 if shown.is_none() {
-                    let (id, content) = (written.id, written.content());
-                    stranded.push((written.mailbox_id, OpenDraft { id, content }));
+                    stranded.push((written.mailbox_id, written.open()));
                 }
             }
             Ok(stranded)
@@ -598,6 +614,29 @@ impl Writes<'_> {
         match Written::by_id(self.tx, mailbox_id, id)? {
             Some(written) if written.content() == *content => return Ok(false),
             None if content.is_empty() => return Ok(false),
+            _ => self.write_on(mailbox_id, id)?,
+        }
+        self.tx
+            .prepare_cached(
+                r#"UPDATE drafts SET "to" = ?2, cc = ?3, bcc = ?4, subject = ?5, text = ?6
+                   WHERE id = ?1"#,
+            )?
+            .execute(params![
+                id,
+                content.to,
+                content.cc,
+                content.bcc,
+                content.subject,
+                content.text
+            ])?;
+        self.has_changed(id, now)?;
+        Ok(true)
+    }
+
+    /// Sees that there is a draft the app calls `id` that can be changed: a new one if there is
+    /// none, or if it has been sent from here.
+    pub(super) fn write_on(&self, mailbox_id: Uuid, id: Uuid) -> Result<()> {
+        match Written::by_id(self.tx, mailbox_id, id)? {
             Some(written) => {
                 self.part_from_sent(&written)?;
             }
@@ -617,22 +656,28 @@ impl Writes<'_> {
                 self.begin_draft(id, mailbox_id, Uuid::now_v7(), &draft, None)?;
             }
         }
+        Ok(())
+    }
+
+    /// Notes that what the draft has is to be saved, and how long that is.
+    pub(super) fn has_changed(&self, id: Uuid, now: i64) -> Result<()> {
         self.tx
             .prepare_cached(
-                r#"UPDATE drafts SET "to" = ?2, cc = ?3, bcc = ?4, subject = ?5, text = ?6,
-                     date = ?7, raw = NULL, history = NULL
-                   WHERE id = ?1"#,
+                "UPDATE drafts SET date = ?2, raw = NULL, history = NULL, length = NULL
+                 WHERE id = ?1",
             )?
-            .execute(params![
-                id,
-                content.to,
-                content.cc,
-                content.bcc,
-                content.subject,
-                content.text,
-                now
-            ])?;
-        Ok(true)
+            .execute(params![id, now])?;
+        for written in Written::find(self.tx, "WHERE id = ?1", [id])? {
+            self.note_length(id, written.length())?;
+        }
+        Ok(())
+    }
+
+    fn note_length(&self, id: Uuid, length: u64) -> Result<()> {
+        self.tx
+            .prepare_cached("UPDATE drafts SET length = ?2 WHERE id = ?1")?
+            .execute(params![id, length])?;
+        Ok(())
     }
 
     /// Moves the draft to Trash, with what was last typed into it unless the server wouldn't take
@@ -640,19 +685,22 @@ impl Writes<'_> {
     /// is never for what another Device or window made of it, whether or not that is known yet.
     /// Returns whether a save was queued, and what the move did.
     ///
-    /// `giving_up` is text too large to save that the person has agreed to lose. It is forgotten
-    /// only if the move is made. If the draft says anything else by now, which nobody agreed to
+    /// `giving_up` is what is too large to save and the person has agreed to lose. It is forgotten
+    /// only if the move is made. If the draft has anything else by now, which nobody agreed to
     /// lose, none is.
     pub fn trash_draft(
         &self,
         mailbox_id: Uuid,
         id: Uuid,
-        giving_up: Option<&DraftContent>,
+        giving_up: Option<&GivenUp>,
         now: i64,
     ) -> Result<(bool, LabelsDone)> {
-        if let Some(text) = giving_up {
-            let written = Written::by_id(self.tx, mailbox_id, id)?;
-            if written.is_none_or(|written| written.content() != *text) {
+        if let Some(agreed) = giving_up {
+            let has = Written::by_id(self.tx, mailbox_id, id)?.map(|written| GivenUp {
+                content: written.content(),
+                files: written.files.iter().map(|kept| kept.id).collect(),
+            });
+            if has.as_ref() != Some(agreed) {
                 return Ok((false, LabelsDone::default()));
             }
         }
@@ -721,37 +769,32 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Opens a draft from its raw message, to go on writing it. `None` if it holds more than a
-    /// draft written here can. While that was downloaded, the draft may have been deleted, which
-    /// fails with [`Error::DraftGone`], or changed, which fails with [`Error::DraftChanged`].
+    /// Opens a draft from its raw message, to go on writing it. While that was downloaded, the draft
+    /// may have been deleted, which fails with [`Error::DraftGone`], or changed, which fails with
+    /// [`Error::DraftChanged`].
     pub(crate) fn open_draft(
         &self,
         mailbox_id: Uuid,
         message_id: Uuid,
-        raw: &[u8],
-    ) -> Result<Option<OpenDraft>> {
+        opened: Opened,
+    ) -> Result<OpenDraft> {
         if !Sending::waiting(self.tx, mailbox_id, message_id)?.is_empty() {
             return Err(Error::DraftSending);
         }
         if !is_open_draft(self.tx, mailbox_id, message_id)? {
             return Err(Error::DraftGone);
         }
-        let hash = hash_of(raw);
-        if body_source(self.tx, mailbox_id, message_id)?.is_none_or(|now| now.hash != hash) {
+        let source = body_source(self.tx, mailbox_id, message_id)?;
+        if source.is_none_or(|now| now.hash != opened.hash) {
             return Err(Error::DraftChanged);
         }
-        let Some(mut draft) = read_draft(raw) else {
-            return Ok(None);
-        };
+        let mut draft = opened.draft.clone();
         if draft.message_id.is_empty() {
             draft.message_id = new_header(&draft.from);
         }
         if let Some(written) = Written::by_message(self.tx, mailbox_id, message_id)? {
             if written.place(self.tx)? != DraftPlace::Replaced {
-                return Ok(Some(OpenDraft {
-                    id: written.id,
-                    content: written.content(),
-                }));
+                return Ok(written.open());
             }
             // Another Device has saved it since, and that is what the person sees.
             self.tx
@@ -759,13 +802,12 @@ impl Writes<'_> {
                 .execute([written.id])?;
         }
         let id = Uuid::now_v7();
-        self.begin_draft(id, mailbox_id, message_id, &draft, Some(&hash))?;
-        self.keep_raw(&hash, raw)?;
+        self.begin_draft(id, mailbox_id, message_id, &draft, Some(&opened.hash))?;
+        self.note_length(id, opened.raw.len())?;
+        self.keep_opened(id, opened)?;
         self.forget_raws()?;
-        Ok(Some(OpenDraft {
-            id,
-            content: content(&draft),
-        }))
+        let written = Written::by_id(self.tx, mailbox_id, id)?;
+        written.map(Written::open).ok_or(Error::DraftGone)
     }
 
     /// Queues a save of the draft, if it has changed since the last one. It takes the place of one
@@ -789,11 +831,11 @@ impl Writes<'_> {
             return Ok(false);
         };
         self.require_mailbox(mailbox_id)?;
-        let raw = build_draft(&written.draft);
-        if raw.len() > MAX_RAW_BYTES {
+        let raw = self.build(&written);
+        if raw.len() > MAX_RAW_BYTES as u64 {
             return Err(Error::DraftTooLarge);
         }
-        let hash = hash_of(&raw);
+        let hash = raw.hash()?;
         self.queue_save(&written, &raw, &hash, now)?;
         self.tx
             .prepare_cached(
@@ -814,7 +856,7 @@ impl Writes<'_> {
             && written.is_replaced(self.tx)?)
     }
 
-    fn queue_save(&self, written: &Written, raw: &[u8], hash: &str, now: i64) -> Result<()> {
+    fn queue_save(&self, written: &Written, raw: &Raw, hash: &str, now: i64) -> Result<()> {
         let (mailbox_id, message_id) = (written.mailbox_id, written.message_id);
         let message = message_of(raw, hash, message_id, now);
         self.keep_raw(hash, raw)?;
@@ -926,7 +968,7 @@ impl Writes<'_> {
         may_be_there: bool,
         now: i64,
     ) -> Result<()> {
-        let Some(raw) = draft_raw(self.tx, hash)? else {
+        let Some(raw) = raw_of(self.tx, hash)? else {
             return Ok(());
         };
         let message = message_of(&raw, hash, written.message_id, now);
@@ -1051,13 +1093,6 @@ impl Writes<'_> {
             .exists(params![mailbox_id, message_id])?)
     }
 
-    fn keep_raw(&self, hash: &str, raw: &[u8]) -> Result<()> {
-        self.tx
-            .prepare_cached("INSERT OR IGNORE INTO draft_raws (hash, raw) VALUES (?1, ?2)")?
-            .execute(params![hash, raw])?;
-        Ok(())
-    }
-
     /// Forgets the raw messages that no save and no draft names any more.
     pub(super) fn forget_raws(&self) -> Result<()> {
         self.tx
@@ -1067,6 +1102,8 @@ impl Writes<'_> {
                    AND hash NOT IN (SELECT raw FROM drafts WHERE raw IS NOT NULL)",
             )?
             .execute([])?;
+        // Nor do the files that only those had, or a draft that has gone.
+        self.frees_files.set(true);
         Ok(())
     }
 
@@ -1331,7 +1368,7 @@ impl Writes<'_> {
         outdated: Option<&str>,
     ) -> Result<()> {
         for other in others {
-            let Some(with) = moved.iter().find(|one| one.content() == other.content()) else {
+            let Some(with) = moved.iter().find(|one| one.says_same(other)) else {
                 continue;
             };
             let (mailbox_id, old) = (other.mailbox_id, other.message_id);
@@ -1407,13 +1444,11 @@ impl Writes<'_> {
         let Some((position, before)) = self.untried_save(written)? else {
             return Ok(());
         };
-        let raw = draft_raw(self.tx, &before.raw)?;
-        let Some(mut draft) = raw.and_then(|raw| read_draft(&raw)) else {
+        let raw = raw_of(self.tx, &before.raw)?;
+        let Some(raw) = raw.and_then(|raw| raw.with_header(&written.draft.message_id)) else {
             return Ok(());
         };
-        draft.message_id.clone_from(&written.draft.message_id);
-        let raw = build_draft(&draft);
-        let hash = hash_of(&raw);
+        let hash = raw.hash()?;
         self.keep_raw(&hash, &raw)?;
         let after = Message {
             received_at: before.received_at,
@@ -1603,6 +1638,8 @@ impl Writes<'_> {
     /// Forgets those whose drafts have gone, with nothing typed since. Only for a launch: a window
     /// open on one still says what it had.
     pub(crate) fn forget_gone_drafts(&self) -> Result<()> {
+        // No undo outlasts the app.
+        self.forget_removed_files(None)?;
         self.tx
             .prepare_cached(
                 "DELETE FROM drafts AS d

@@ -88,6 +88,8 @@ pub struct Seen {
     pub timeout: Option<Duration>,
     /// Its `Range` header, if it has one.
     pub range: Option<String>,
+    /// The `Content-Range` of an upload.
+    pub content_range: Option<String>,
     pub at: Instant,
 }
 
@@ -209,6 +211,12 @@ struct State {
     hidden: BTreeMap<Uuid, FakeMailbox>,
     upload_time: Duration,
     refuse_uploads: Option<u16>,
+    /// The unfinished uploads, by Mailbox and hash: how long each is to be, and what is here of it.
+    partials: BTreeMap<(Uuid, String), (u64, Vec<u8>)>,
+    /// How many more bytes of uploads arrive before the connection is lost, if a test asked.
+    upload_left: Option<usize>,
+    /// Whether every part of an upload is forgotten as soon as it is taken.
+    forgets_parts: bool,
     trouble: Vec<Trouble>,
     past: Past,
     /// The restore to make once this many more requests have come.
@@ -346,6 +354,9 @@ impl FakeServer {
                 hidden: BTreeMap::new(),
                 upload_time: Duration::ZERO,
                 refuse_uploads: None,
+                partials: BTreeMap::new(),
+                upload_left: None,
+                forgets_parts: false,
                 trouble: Vec::new(),
                 past: Past::default(),
                 restoring: None,
@@ -476,6 +487,31 @@ impl FakeServer {
     /// Every upload is refused with this status, from now on, or none is.
     pub fn refuse_uploads(&self, status: Option<u16>) {
         self.state().refuse_uploads = status;
+    }
+
+    /// The connection is lost once this many more bytes of uploads have arrived.
+    pub fn cut_uploads_after(&self, bytes: usize) {
+        self.state().upload_left = Some(bytes);
+    }
+
+    /// The unfinished uploads go, as they do after 24 hours or when the server starts again.
+    pub fn lose_partials(&self) {
+        self.state().partials.clear();
+    }
+
+    /// From now on it keeps no part of an upload, or does again.
+    pub fn forget_parts(&self, forgets: bool) {
+        self.state().forgets_parts = forgets;
+    }
+
+    /// How many bytes it holds of each unfinished upload.
+    pub fn partials(&self) -> Vec<usize> {
+        let state = self.state();
+        state
+            .partials
+            .values()
+            .map(|(_, held)| held.len())
+            .collect()
     }
 
     pub fn remove_mailbox(&self, id: Uuid) {
@@ -702,6 +738,8 @@ impl FakeServer {
         state.trouble.clear();
         state.refuse_uploads = None;
         state.upload_time = Duration::ZERO;
+        state.upload_left = None;
+        state.forgets_parts = false;
     }
 
     pub fn past(&self) -> Past {
@@ -1082,6 +1120,7 @@ impl Transport for FakeServer {
                     bearer: bearer.clone(),
                     timeout: request.timeout,
                     range: request.header("range").map(str::to_owned),
+                    content_range: request.header("content-range").map(str::to_owned),
                     at: Instant::now(),
                 });
                 let gate = state
@@ -1145,6 +1184,9 @@ impl Transport for FakeServer {
                     Some((left, backup)) => state.restoring = Some((left - 1, backup)),
                     None => {}
                 }
+                if request.method == Method::Put && lose_connection(&mut state, &request) {
+                    return Err(TransportError("the upload was cut off".into()));
+                }
                 let answer = answer(&mut state, &request, bearer.as_deref());
                 if to("/actions")(&request) {
                     state.note_past();
@@ -1201,6 +1243,7 @@ impl FakeServer {
                 bearer: bearer.clone(),
                 timeout: request.timeout,
                 range: None,
+                content_range: None,
                 at: Instant::now(),
             });
             if let Some(i) = state.scripted.iter().position(|s| (s.matches)(&request)) {
@@ -1425,26 +1468,28 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                     ..Response::default()
                 };
             }
-            Response {
-                status: 404,
-                headers: vec![("upload-offset".into(), "0".into())],
-                body: Vec::new(),
-            }
+            let key = (id.parse().unwrap(), (*hash).to_owned());
+            let held = state.partials.get(&key).map_or(0, |(_, held)| held.len());
+            upload_offset(404, held)
         }
         (Method::Put, ["v1", "mailboxes", _, "raw", _]) if state.refuse_uploads.is_some() => {
             problem(state.refuse_uploads.unwrap(), "unavailable", None)
         }
         (Method::Put, ["v1", "mailboxes", id, "raw", hash]) => {
-            let raw = request.body.clone().unwrap();
-            let whole = format!("bytes 0-{}/{}", raw.len() - 1, raw.len());
-            assert_eq!(request.header("content-range"), Some(whole.as_str()));
             assert_eq!(request.header("content-type"), Some("message/rfc822"));
+            let mailbox_id: Uuid = id.parse().unwrap();
+            if !state.mailboxes.contains_key(&mailbox_id) {
+                return problem(404, "not-found", None);
+            }
+            let Some(raw) = take_part(state, mailbox_id, hash, request) else {
+                let key = (mailbox_id, (*hash).to_owned());
+                let held = state.partials.get(&key).map_or(0, |(_, held)| held.len());
+                return upload_offset(202, held);
+            };
             if sha256(&raw) != **hash {
                 return problem(422, "hash-mismatch", None);
             }
-            let Some(mailbox) = state.mailboxes.get_mut(&id.parse().unwrap()) else {
-                return problem(404, "not-found", None);
-            };
+            let mailbox = state.mailboxes.get_mut(&mailbox_id).unwrap();
             mailbox.uploads.insert((*hash).to_owned());
             state.raws.insert((*hash).to_owned(), raw);
             Response {
@@ -1465,6 +1510,83 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
         }
         _ => problem(404, "not-found", None),
     }
+}
+
+fn upload_offset(status: u16, held: usize) -> Response {
+    Response {
+        status,
+        headers: vec![("upload-offset".into(), held.to_string())],
+        body: Vec::new(),
+    }
+}
+
+/// How much of an unfinished upload the server keeps at a time.
+pub const CHUNK: usize = 64 * 1024;
+
+/// Takes a part of an upload, by the spec's rules, and returns all of it once that is here.
+fn take_part(state: &mut State, mailbox: Uuid, hash: &str, request: &Request) -> Option<Vec<u8>> {
+    let part = request.body.as_deref().unwrap();
+    let range = request.header("content-range").unwrap();
+    let (range, total) = range
+        .strip_prefix("bytes ")
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let (first, last) = range.split_once('-').unwrap();
+    let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+    let total: u64 = total.parse().unwrap();
+    assert_eq!(part.len(), last + 1 - first, "it is as long as it says");
+    assert!(last < total as usize);
+    assert!(total <= posthouse_protocol::MAX_RAW_BYTES as u64);
+    let forgets = state.forgets_parts;
+    let key = (mailbox, hash.to_owned());
+    let (of, mut held) = state.partials.remove(&key).unwrap_or((total, Vec::new()));
+    if of != total {
+        held.clear();
+    }
+    if first == held.len() {
+        held.extend_from_slice(part);
+        if held.len() as u64 == total {
+            return Some(held);
+        }
+        held.truncate(held.len() / CHUNK * CHUNK);
+    }
+    if !held.is_empty() && !forgets {
+        state.partials.insert(key, (total, held));
+    }
+    None
+}
+
+/// Whether the connection is lost part-way through this upload. The server keeps what came.
+fn lose_connection(state: &mut State, request: &Request) -> bool {
+    let len = request.body.as_ref().unwrap().len();
+    let Some(left) = state.upload_left else {
+        return false;
+    };
+    if left >= len {
+        state.upload_left = Some(left - len);
+        return false;
+    }
+    state.upload_left = None;
+    let ["v1", "mailboxes", id, "raw", hash] = request.path[1..].split('/').collect::<Vec<_>>()[..]
+    else {
+        return true;
+    };
+    let range = request.header("content-range").unwrap();
+    let first = range["bytes ".len()..].split_once('-').unwrap().0;
+    let total = range.split_once('/').unwrap().1;
+    if left > 0 {
+        let mut came = request.clone();
+        came.body.as_mut().unwrap().truncate(left);
+        let last = first.parse::<usize>().unwrap() + left - 1;
+        let header = came
+            .headers
+            .iter_mut()
+            .find(|(name, _)| name == "content-range");
+        header.unwrap().1 = format!("bytes {first}-{last}/{total}");
+        take_part(state, id.parse().unwrap(), hash, &came);
+    }
+    true
 }
 
 /// Applies an Action once, as the server does.

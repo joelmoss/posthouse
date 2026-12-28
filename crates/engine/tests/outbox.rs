@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use posthouse_engine::engine::{
     Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus,
-    TokenSaveError, TokenStore,
+    TokenSaveError, TokenStore, UPLOAD_PIECE,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::lost_changes::{self, LostChanges};
@@ -155,6 +155,7 @@ fn open(
         jitter: Arc::new(|| 0.0),
         clock: clock.seam(),
         log_level: LogLevel::Warn,
+        upload_piece: UPLOAD_PIECE,
     };
     let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
     let engine = Engine::open_with(config, server.sign_in(), saves, observes, logs, seams).unwrap();

@@ -1,7 +1,7 @@
 //! Writing server state into the store, by the higher-version rule (sync
 //! spec, section 4), and keeping the threads and views tables in step.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use posthouse_protocol::{
@@ -28,6 +28,8 @@ pub struct Writes<'a> {
     touched: RefCell<BTreeSet<(Uuid, Uuid)>>,
     /// The Views the write changed.
     views: RefCell<BTreeSet<View>>,
+    /// Whether some attached files may be named by nothing from now on.
+    pub(super) frees_files: Cell<bool>,
 }
 
 impl<'a> Writes<'a> {
@@ -36,6 +38,7 @@ impl<'a> Writes<'a> {
             tx,
             touched: RefCell::new(BTreeSet::new()),
             views: RefCell::new(BTreeSet::new()),
+            frees_files: Cell::new(false),
         }
     }
 

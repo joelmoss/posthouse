@@ -8,15 +8,15 @@ use std::time::Duration;
 
 use posthouse_engine::engine::{EngineError, SignedOutReason, SyncStatus};
 use posthouse_engine::store::{
-    DraftContent, DraftPlace, DraftState, DropReason, FlagDone, LabelChange, LabelsDone, Position,
-    Unwanted, View,
+    DraftContent, DraftPlace, DraftState, DropReason, FlagDone, GivenUp, LabelChange, LabelsDone,
+    Position, Unwanted, View,
 };
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
 use posthouse_mime::{Draft, build_draft, read_draft};
 use posthouse_protocol::{
     Action, ActionOutcome, Change, Flag, Label, LabelRole, Message, SavedBecause,
 };
-use support::mac::{Mac, elsewhere, is_put, read, server, typed};
+use support::mac::{Mac, elsewhere, is_put, read, read_with_files, server, typed};
 use support::{Backup, FakeMailbox, FakeServer, Past, problem, saves, to};
 use uuid::Uuid;
 
@@ -1232,7 +1232,7 @@ fn content(raw: &[u8]) -> DraftContent {
         subject,
         text,
         ..
-    } = read_draft(raw).unwrap();
+    } = read_with_files(raw);
     DraftContent {
         to,
         cc,
@@ -1501,6 +1501,8 @@ impl Office {
                 continue;
             };
             let text = &desk.content.text;
+            // The window's own, unless a later one of the Message has taken its row since.
+            self.macs[desk.mac].check_files(desk.mailbox, desk.id, text);
             let says = |raw: &String| self.raws[raw] == desk.content;
             match state.place {
                 DraftPlace::Server => {
@@ -1764,6 +1766,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 let content = typed_at_random(&mut random, format!("text {texts}"));
                 let writing = mac.engine.write_draft(mailbox, id, content.clone());
                 writing.await.unwrap();
+                mac.attach_files_for(mailbox, id, &content.text).await;
                 desks.push(Desk {
                     mac: at,
                     mailbox,
@@ -1781,6 +1784,8 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     .engine
                     .write_draft(desk.mailbox, desk.id, content.clone());
                 writing.await.unwrap();
+                mac.attach_files_for(desk.mailbox, desk.id, &content.text)
+                    .await;
                 let before = std::mem::replace(&mut desk.content, content);
                 returned.remove(&before.text);
                 let after = desk.content.text.clone();
@@ -1829,6 +1834,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                         .change_labels(mailbox, vec![change], Some(chosen));
                     let _ = changing.await;
                 } else if let Ok(opened) = mac.engine.open_draft(mailbox, message).await {
+                    mac.check_files(mailbox, opened.id, &opened.content.text);
                     let desk = desks.iter_mut().find(|d| d.mac == at && d.id == opened.id);
                     if let Some(desk) = desk {
                         assert_eq!(opened.content, desk.content, "as it was left");
@@ -1898,6 +1904,8 @@ async fn write_at_random(mut random: fastrand::Rng) {
                         .engine
                         .write_draft(desk.mailbox, desk.id, content.clone());
                     writing.await.unwrap();
+                    mac.attach_files_for(desk.mailbox, desk.id, &content.text)
+                        .await;
                     let before = std::mem::replace(&mut desk.content, content).text;
                     // Had it been given up by then, it was a draft again, and was typed over.
                     let dropped = mac.store().dropped_actions().unwrap();
@@ -1979,7 +1987,11 @@ async fn write_at_random(mut random: fastrand::Rng) {
             // The Mac sleeps for longer than an Action may wait.
             (27, _) => mac.clock.sleep_through(Duration::from_secs(91 * 86_400)),
             (24, _) => server.slow_uploads(Duration::from_secs(random.u64(..40))),
-            (25, _) => server.refuse_uploads(random.bool().then_some(503)),
+            (25, _) => match random.u8(..4) {
+                0 => server.lose_partials(),
+                1 => server.cut_uploads_after(random.usize(..200_000)),
+                _ => server.refuse_uploads(random.bool().then_some(503)),
+            },
             // What it shows of a draft in Trash is deleted for good, a moment after it was read.
             (28..=29, _) if has(mailbox) => {
                 let view = View {
@@ -2066,6 +2078,9 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 let engine = &macs[other].engine;
                 let writing = engine.write_draft(mailbox, desk.id, content.clone());
                 writing.await.unwrap();
+                macs[other]
+                    .attach_files_for(mailbox, desk.id, &content.text)
+                    .await;
                 let before = std::mem::replace(&mut desk.content, content).text;
                 returned.remove(&before);
                 typed_over.push((other, before.clone(), desk.content.text.clone()));
@@ -2098,6 +2113,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     let desk = &mut desks[n];
                     let writing = mac.engine.write_draft(desk.mailbox, id, content.clone());
                     writing.await.unwrap();
+                    mac.attach_files_for(desk.mailbox, id, &content.text).await;
                     let before = std::mem::replace(&mut desk.content, content).text;
                     returned.remove(&before);
                     let after = desk.content.text.clone();
@@ -2156,6 +2172,10 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     deleted.insert((at, text.clone()));
                     trashed.insert(text.clone());
                     unwanted.insert(text);
+                }
+                for file in store.draft_files(desk.mailbox, desk.id).unwrap() {
+                    let removing = mac.engine.remove_file(desk.mailbox, desk.id, file.id);
+                    removing.await.unwrap();
                 }
                 let emptied = mac.engine.delete_emptied_draft(desk.mailbox, desk.id);
                 emptied.await.unwrap();
@@ -2237,6 +2257,18 @@ async fn write_at_random(mut random: fastrand::Rng) {
     };
     for mac in &office.macs {
         assert_eq!(mac.unsent(), 0);
+        // What nothing needs isn't kept.
+        let mut needed: HashSet<Vec<u8>> = HashSet::new();
+        for mailbox in mailboxes {
+            for desk in &office.desks {
+                let files = mac.store().draft_files(mailbox, desk.id).unwrap();
+                for file in files {
+                    let path = mac.store().file_path(mailbox, desk.id, file.id).unwrap();
+                    needed.insert(std::fs::read(path.unwrap()).unwrap());
+                }
+            }
+        }
+        assert!(mac.kept_files() >= needed.len());
         assert_eq!(listed(mac), listed(&office.macs[0]));
     }
     let held = office.held();
@@ -3559,9 +3591,14 @@ impl Mac {
 
     /// Deletes the draft, whose writer has agreed to lose `text`.
     async fn trash_without(&self, id: Uuid, text: &DraftContent) -> LabelsDone {
-        let trashing = self
-            .engine
-            .trash_draft(self.mailbox, id, Some(text.clone()));
+        let trashing = self.engine.trash_draft(
+            self.mailbox,
+            id,
+            Some(GivenUp {
+                content: text.clone(),
+                files: Vec::new(),
+            }),
+        );
         trashing.await.unwrap()
     }
 
@@ -4426,7 +4463,7 @@ impl Mac {
         let raws = copy_of(&self.server, self.mailbox).done.destroyed;
         let mut texts: Vec<String> = raws
             .iter()
-            .map(|raw| content(&self.server.raw(raw)).text)
+            .map(|raw| read_draft(&self.server.raw(raw)).unwrap().text)
             .collect();
         texts.sort();
         texts

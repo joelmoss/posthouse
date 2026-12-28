@@ -4,15 +4,16 @@
 //! Until its own answer has synced, a row of `drafts` holds what it sends. So whatever becomes of
 //! it, the text is either sent or a draft.
 
-use posthouse_mime::{Draft, named_in, read_draft};
+use posthouse_mime::{Draft, named_in};
 use posthouse_protocol::{Action, Change, LabelRole, SavedAs, SavedBecause};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-use super::drafts::{DraftContent, Written, draft_raw, message_of, new_header, waiting_for};
+use super::drafts::{DraftContent, Written, message_of, new_header, waiting_for};
+use super::files::raw_of;
 use super::meant::Texts;
-use super::outbox::{DropReason, Position};
+use super::outbox::{DropReason, Position, SMALL};
 use super::reads::{synced_history, system_label};
 use super::{Error, Result, Store, Writes};
 
@@ -183,7 +184,7 @@ impl Writes<'_> {
             // In another window, it may differ in its `Date` alone.
             let is_same = written.raw.as_ref() == Some(&send.raw)
                 || Written::by_id(self.tx, mailbox_id, send.draft)?
-                    .is_some_and(|sent| sent.content() == written.content());
+                    .is_some_and(|sent| sent.says_same(&written));
             if is_same {
                 return Ok(false);
             }
@@ -214,6 +215,7 @@ impl Writes<'_> {
         if !is_dated || !has_header || is_gone {
             self.unsave(id)?;
         }
+        self.take_back_upload(&written)?;
         let saved = if written.raw.is_some() {
             // Nothing was typed, so it is still the draft it was, though another window has sent
             // that. The server says so.
@@ -234,6 +236,25 @@ impl Writes<'_> {
         Ok(true)
     }
 
+    /// Lets what is being sent take the place of a large save of the draft that is only being
+    /// uploaded, or both would be uploaded whole before it goes. The server knows nothing of that
+    /// save yet but some of its bytes.
+    fn take_back_upload(&self, written: &Written) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "UPDATE outbox_drafts SET tried = 0
+                 WHERE mailbox_id = ?1 AND message_id = ?2 AND raw = ?3 AND tried = 1
+                   AND draft IS NULL AND message ->> 'size' > ?4",
+            )?
+            .execute(params![
+                written.mailbox_id,
+                written.message_id,
+                written.base_raw,
+                SMALL
+            ])?;
+        Ok(())
+    }
+
     /// Whether a save waits that was queued once the store knew that this draft had gone.
     fn has_save_of_gone(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<bool> {
         Ok(self
@@ -250,8 +271,8 @@ impl Writes<'_> {
     /// server kept as another draft has that of the first until it is saved again, and two messages
     /// with one `Message-ID` can be taken for one by whoever gets both.
     fn has_own_header(&self, written: &Written, raw: &str) -> Result<bool> {
-        let draft = draft_raw(self.tx, raw)?.and_then(|raw| read_draft(&raw));
-        Ok(draft.is_some_and(|draft| draft.message_id == written.draft.message_id))
+        let header = raw_of(self.tx, raw)?.and_then(|raw| raw.header());
+        Ok(header.is_some_and(|header| header == written.draft.message_id))
     }
 
     /// The draft is to be saved again, from what it was saved as last.
@@ -268,7 +289,7 @@ impl Writes<'_> {
         let written = Written::by_id(self.tx, mailbox_id, id)?.ok_or(Error::DraftGone)?;
         let message_id = written.message_id;
         let hash = written.raw.ok_or(Error::DraftGone)?;
-        let raw = draft_raw(self.tx, &hash)?.ok_or(Error::DraftGone)?;
+        let raw = raw_of(self.tx, &hash)?.ok_or(Error::DraftGone)?;
         let mut message = message_of(&raw, &hash, message_id, now);
         // Sending it moves it nowhere in a list, as on the server.
         let held: Option<String> = self
@@ -333,6 +354,24 @@ impl Writes<'_> {
             .prepare_cached("SELECT action FROM outbox WHERE position = ?1")?
             .query_row([position], |row| row.get(0))?;
         Ok(Some((serde_json::from_str(&action)?, before.is_none())))
+    }
+
+    /// Notes that the server is about to be asked to apply the save at `position`, so nothing takes
+    /// its place from now on. Returns the Action, or `None` if it has been withdrawn, or is of
+    /// another raw message than `raw` by now.
+    pub(crate) fn begin_applying(&self, position: Position, raw: &str) -> Result<Option<Action>> {
+        let is_there = self
+            .tx
+            .prepare_cached("UPDATE outbox_drafts SET tried = 2 WHERE position = ?1 AND raw = ?2")?
+            .execute(params![position, raw])?;
+        if is_there == 0 {
+            return Ok(None);
+        }
+        let action: String = self
+            .tx
+            .prepare_cached("SELECT action FROM outbox WHERE position = ?1")?
+            .query_row([position], |row| row.get(0))?;
+        Ok(Some(serde_json::from_str(&action)?))
     }
 
     /// Sets when the send at `position` was first tried, in its Action too, which has the nil UUID
@@ -412,6 +451,7 @@ impl Writes<'_> {
                 &written.draft,
                 written.base_raw.as_deref(),
             )?;
+            self.copy_files(written.id, spare)?;
             self.tx
                 .prepare_cached("UPDATE outbox_drafts SET draft = ?2 WHERE draft = ?1")?
                 .execute([written.id, spare])?;

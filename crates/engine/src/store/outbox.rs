@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use super::drafts::{OpenDraft, Written, messages_now, shown_new, waiting_for};
+use super::files::{Raw, raw_of};
 use super::labels::{current_label, labels_before, labels_now};
 use super::meant::{Meant, Texts, meant_by, messages_meant};
 use super::reads::{LABELS_OF, labels_of, mailbox_roles, system_label};
@@ -577,12 +578,17 @@ pub(crate) struct NextSave {
     pub(crate) position: Position,
     pub(crate) draft: Uuid,
     pub(crate) hash: String,
-    pub(crate) raw: Vec<u8>,
+    pub(crate) raw: Raw,
     pub(crate) action: Action,
 }
 
+/// The largest raw message that goes ahead of a larger one queued before it, in bytes. The server
+/// keeps no part of one this small, so it goes whole.
+pub(super) const SMALL: i64 = 64 * 1024;
+
 /// The position of the next save or `send` of a draft to go, and its draft, but for the drafts `waiting`. One behind
-/// anything else done to the same draft goes after that, and the result may change what it says.
+/// anything else done to the same draft goes after that, and the result may change what it says. A
+/// small one goes first, so that it needn't wait for all of a large one to be uploaded.
 fn next_save(
     conn: &Connection,
     mailbox_id: Uuid,
@@ -595,9 +601,9 @@ fn next_save(
            SELECT 1 FROM outbox_messages n JOIN outbox p ON p.position = n.position
            WHERE n.mailbox_id = d.mailbox_id AND n.message_id = d.message_id
              AND n.position < d.position AND p.result_version IS NULL)
-         ORDER BY d.position",
+         ORDER BY d.message ->> 'size' > ?2, d.position",
     )?;
-    let mut rows = saves.query([mailbox_id])?;
+    let mut rows = saves.query(params![mailbox_id, SMALL])?;
     while let Some(row) = rows.next()? {
         let draft: Uuid = row.get(1)?;
         if !waiting.contains(&draft) {
@@ -729,18 +735,16 @@ impl Writes<'_> {
             return Ok(None);
         };
         self.tx
-            .prepare_cached("UPDATE outbox_drafts SET tried = 1 WHERE position = ?1")?
+            .prepare_cached("UPDATE outbox_drafts SET tried = max(tried, 1) WHERE position = ?1")?
             .execute([position])?;
-        let (hash, raw, action): (String, Vec<u8>, String) = self
+        let (hash, action): (String, String) = self
             .tx
             .prepare_cached(
-                "SELECT d.raw, r.raw, o.action FROM outbox_drafts d
-                 JOIN draft_raws r ON r.hash = d.raw JOIN outbox o ON o.position = d.position
-                 WHERE d.position = ?1",
+                "SELECT d.raw, o.action FROM outbox_drafts d
+                 JOIN outbox o ON o.position = d.position WHERE d.position = ?1",
             )?
-            .query_row([position], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
+            .query_row([position], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let raw = raw_of(self.tx, &hash)?.ok_or(Error::DraftGone)?;
         let action = serde_json::from_str(&action)?;
         Ok(Some(NextSave {
             position,
@@ -1461,6 +1465,24 @@ impl Store {
     /// that as another draft.
     pub fn next_batch(&self, mailbox_id: Uuid) -> Result<Vec<Action>> {
         self.readers.read(|conn| next_batch(conn, mailbox_id))
+    }
+
+    /// Whether the save or `send` at `position`, of `raw`, is still what [`Writes::begin_save`] would
+    /// take. Not once a small one waits, or something else has taken its place.
+    pub(crate) fn is_next_save(
+        &self,
+        mailbox_id: Uuid,
+        waiting: &HashSet<Uuid>,
+        position: Position,
+        raw: &str,
+    ) -> Result<bool> {
+        self.readers.read(|conn| {
+            let next = next_save(conn, mailbox_id, waiting)?;
+            Ok(next.is_some_and(|(next, _)| next == position)
+                && conn
+                    .prepare_cached("SELECT 1 FROM outbox_drafts WHERE position = ?1 AND raw = ?2")?
+                    .exists(params![position, raw])?)
+        })
     }
 
     /// Whether [`Writes::begin_save`] would find anything.

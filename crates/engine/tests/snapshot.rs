@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use posthouse_engine::engine::{
-    Engine, EngineConfig, Observer, Seams, SyncStatus, TokenSaveError, TokenStore,
+    Engine, EngineConfig, Observer, Seams, SyncStatus, TokenSaveError, TokenStore, UPLOAD_PIECE,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{Store, View};
@@ -122,6 +122,7 @@ impl Harness {
             jitter: Arc::new(|| 0.0),
             clock: Arc::new(std::time::SystemTime::now),
             log_level: LogLevel::Warn,
+            upload_piece: UPLOAD_PIECE,
         };
         let engine = Engine::open_with(
             config,

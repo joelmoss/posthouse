@@ -782,12 +782,11 @@ fn base64(bytes: &[u8]) -> String {
 fn base64_onto(bytes: &[u8], out: &mut Vec<u8>) {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let digit = |group: u32, at: u32| DIGITS[(group >> (18 - 6 * at) & 63) as usize];
-    let mut whole = bytes.chunks_exact(3);
-    for chunk in &mut whole {
-        let group = u32::from(chunk[0]) << 16 | u32::from(chunk[1]) << 8 | u32::from(chunk[2]);
+    let (whole, rest) = bytes.as_chunks::<3>();
+    for [first, second, third] in whole {
+        let group = u32::from(*first) << 16 | u32::from(*second) << 8 | u32::from(*third);
         out.extend_from_slice(&[0, 1, 2, 3].map(|at| digit(group, at)));
     }
-    let rest = whole.remainder();
     if let [first, second @ ..] = rest {
         let second = second.first().copied();
         let group = u32::from(*first) << 16 | u32::from(second.unwrap_or(0)) << 8;
