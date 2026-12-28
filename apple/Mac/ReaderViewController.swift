@@ -24,6 +24,8 @@ final class ReaderViewController: NSViewController {
     var onChange: () -> Void = {}
     /// Stands for the Thread's Messages on the other side of Trash.
     let othersLine = OthersLine()
+    /// What is done with the Messages' attachments.
+    let files: ReceivedFiles
     /// What a Message's header says. A test fixes the time and the place.
     var headerText: (Message, _ primaryAddress: String?) -> MessageHeaderText = {
         MessageHeaderText($0, primaryAddress: $1)
@@ -51,6 +53,7 @@ final class ReaderViewController: NSViewController {
         self.session = session
         self.reader = reader
         self.openURL = openURL
+        files = ReceivedFiles(attachments: reader.attachments)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -115,6 +118,9 @@ final class ReaderViewController: NSViewController {
         reader.onMessageChange = { [weak self] id in
             self?.messageViews.first { $0.messageID == id }?.update()
             self?.noteOnScreen()
+        }
+        reader.attachments.onChange = { [weak self] in
+            for view in self?.messageViews ?? [] { view.showAttachments() }
         }
 
         // Whatever moves a body on or off the screen: a scroll, a new height or size, or the
@@ -196,7 +202,7 @@ final class ReaderViewController: NSViewController {
             let view =
                 before[message.id]
                 ?? MessageView(
-                    message: message, reader: reader,
+                    message: message, reader: reader, files: files,
                     makeWebView: { [weak self] in
                         self?.makeWebView(for: message.id)
                     })
@@ -263,6 +269,14 @@ final class ReaderViewController: NSViewController {
         let id = messageViews.first(where: responder(isIn:))?.messageID
         let only = reader.messages.count == 1 ? reader.messages.first : nil
         return reader.messages.first { $0.id == id } ?? only
+    }
+
+    /// The attachments that a command is for: those of the Message with the keyboard, or of the
+    /// newest that shows some.
+    var attachmentsInUse: MessageAttachmentsView? {
+        let shown = messageViews.filter { !$0.attachments.isHidden }
+        let withKeyboard = shown.first { responder(isIn: $0) }
+        return withKeyboard?.attachments ?? shown.last?.attachments
     }
 
     /// Turns each Message's buttons on or off. One that had the keyboard gives it to the reader as
@@ -411,8 +425,8 @@ final class ReaderDocumentView: NSView, ChangesMail {
     }
 }
 
-/// One Message in the reader: its header, then, while it is open, the bar
-/// over hidden remote images and its body.
+/// One Message in the reader: its header, then, while it is open, its
+/// attachments, the bar over hidden remote images and its body.
 @MainActor
 final class MessageView: NSView, NSMenuDelegate {
     let messageID: Uuid
@@ -424,6 +438,7 @@ final class MessageView: NSView, NSMenuDelegate {
     let remoteBar = RemoteImagesBar()
     /// Says that the Message waits to be sent, open or closed.
     let sendingBar = SendingBar()
+    let attachments: MessageAttachmentsView
     /// Moves the Message to Trash, or out of it, while it is open.
     let moveButton = MoveButton()
     /// Marks the Message as Junk, or as not Junk, while it is open and out of Trash.
@@ -445,7 +460,11 @@ final class MessageView: NSView, NSMenuDelegate {
     /// The body the web view shows, so the same one isn't shown again.
     private var shownBody: Body?
 
-    init(message: Message, reader: Reader, makeWebView: @escaping () -> MessageWebView?) {
+    init(
+        message: Message, reader: Reader, files: ReceivedFiles,
+        makeWebView: @escaping () -> MessageWebView?
+    ) {
+        attachments = MessageAttachmentsView(actions: files)
         self.message = message
         self.messageID = message.id
         self.reader = reader
@@ -469,7 +488,7 @@ final class MessageView: NSView, NSMenuDelegate {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
-        for view in [header, sendingBar, remoteBar, bodyState] as [NSView] {
+        for view in [header, sendingBar, attachments, remoteBar, bodyState] as [NSView] {
             add(view)
         }
         for (place, button) in [moveButton, junkButton].enumerated() {
@@ -564,7 +583,10 @@ final class MessageView: NSView, NSMenuDelegate {
 
     /// The buttons Tab can reach, in order.
     var keyViews: [NSView] {
-        [header, junkButton, editButton, moveButton, remoteBar.button, bodyState.retry]
+        [
+            header, junkButton, editButton, moveButton, attachments.saveButton,
+            attachments.list.table, attachments.moreButton, remoteBar.button, bodyState.retry,
+        ]
     }
 
     /// Shows what the buttons do.
@@ -579,6 +601,14 @@ final class MessageView: NSView, NSMenuDelegate {
         junkButton.offer(.junk(of: reader.isInJunk(message)))
     }
 
+    /// Shows what is attached and how each is getting on, while the Message is open.
+    func showAttachments() {
+        guard let reader, let mailboxID = reader.shown?.mailboxID, reader.isOpen(messageID) else {
+            return attachments.clear()
+        }
+        attachments.show(message, in: mailboxID)
+    }
+
     /// Shows the Message as the reader has it now.
     func update() {
         guard let reader else { return }
@@ -588,11 +618,13 @@ final class MessageView: NSView, NSMenuDelegate {
         let open = reader.isOpen(messageID)
         header.show(
             headerText(message), snippet: message.snippet, inTrash: reader.isInTrash(message),
-            inJunk: reader.isInJunk(message), isSending: message.isSending, open: open,
+            inJunk: reader.isInJunk(message), isSending: message.isSending,
+            hasAttachments: !message.attachments.isEmpty, open: open,
             canClose: reader.messages.count > 1)
         sendingBar.show(reader.sendingText(of: message))
         showMoves(reader)
         remoteBar.isHidden = !open || !reader.hidesRemoteContent(of: messageID)
+        showAttachments()
 
         guard open else {
             dropWebView()
@@ -760,6 +792,8 @@ final class MessageHeaderView: PressableView {
     private let star = StarMark()
     private let trash = LabelMark(symbol: "trash")
     let junkMark = LabelMark(symbol: MailMove.junk.symbol)
+    /// While the Message is closed. Open, it shows them.
+    private let clip = LabelMark(symbol: "paperclip")
     /// Whether the Message can be opened or closed.
     private var canToggle = false
     override var canPress: Bool { canToggle }
@@ -791,7 +825,7 @@ final class MessageHeaderView: PressableView {
         address.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
         // Hidden ones take no room.
-        let marks = NSStackView(views: [junkMark, trash, star])
+        let marks = NSStackView(views: [junkMark, trash, clip, star])
         marks.spacing = 6
         marks.setHuggingPriority(.required, for: .horizontal)
         for label in [sender, address, date, recipients, snippet, dot, marks] as [NSView] {
@@ -843,7 +877,7 @@ final class MessageHeaderView: PressableView {
     /// Thread's only Message, which stays open.
     func show(
         _ text: MessageHeaderText, snippet: String, inTrash: Bool, inJunk: Bool, isSending: Bool,
-        open: Bool, canClose: Bool
+        hasAttachments: Bool, open: Bool, canClose: Bool
     ) {
         sender.stringValue = text.sender
         address.stringValue = text.senderAddress.map { "<\($0)>" } ?? ""
@@ -855,6 +889,7 @@ final class MessageHeaderView: PressableView {
         star.isHidden = !text.starred
         trash.isHidden = !inTrash
         junkMark.isHidden = !inJunk
+        clip.isHidden = open || !hasAttachments
         address.isHidden = !open
         recipients.isHidden = !open
         self.snippet.isHidden = open
@@ -865,6 +900,7 @@ final class MessageHeaderView: PressableView {
             text.unread ? "Unread" : nil, text.starred ? "Starred" : nil,
             inTrash ? "In Trash" : nil, inJunk ? "In Junk" : nil,
             isSending ? "Waiting to send" : nil,
+            hasAttachments ? "Has attachments" : nil,
         ]
         let about: [String?]
         if open {
@@ -877,7 +913,8 @@ final class MessageHeaderView: PressableView {
     }
 }
 
-/// The mark a Message in Trash or in Junk carries. The header says so to VoiceOver itself.
+/// The mark a Message in Trash or in Junk carries, or one with attachments. The header says so to
+/// VoiceOver itself.
 @MainActor
 final class LabelMark: NSImageView {
     init(symbol: String) {

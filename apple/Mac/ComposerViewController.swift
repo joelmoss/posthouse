@@ -232,7 +232,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         if files.isEmpty, view.window?.firstResponder === attachments.table {
             view.window?.makeFirstResponder(textView)
         }
-        attachments.show(files)
+        attachments.show(files.map(ListedFile.init))
         attachments.isHidden = files.isEmpty
         filesLine.isHidden = files.isEmpty
         if explanation != nil {

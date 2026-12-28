@@ -226,6 +226,18 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         }
     }
 
+    // MARK: - Attachments
+
+    @objc func openAttachment(_ sender: Any?) { readerController.attachmentsInUse?.openChosen() }
+
+    @objc func quickLookAttachment(_ sender: Any?) {
+        readerController.attachmentsInUse?.quickLook()
+    }
+
+    @objc func saveAttachment(_ sender: Any?) { readerController.attachmentsInUse?.saveChosen() }
+
+    @objc func saveAllAttachments(_ sender: Any?) { readerController.attachmentsInUse?.saveAll() }
+
     // MARK: - Moving and marking mail
 
     /// A Thread to act on, and which of its Messages.
@@ -681,6 +693,16 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             menuItem.title = move.title(oneMessage: true)
             menuItem.tag = move == .junk ? Self.setTag : Self.clearTag
             return canMark(marked, move)
+        case #selector(openAttachment(_:)):
+            return readerController.attachmentsInUse?.chosen.isEmpty == false
+        case #selector(quickLookAttachment(_:)): return readerController.attachmentsInUse != nil
+        case #selector(saveAttachment(_:)):
+            let chosen = readerController.attachmentsInUse?.chosen ?? []
+            menuItem.title = chosen.count > 1 ? "Save Attachments…" : "Save Attachment…"
+            return window?.attachedSheet == nil && !chosen.isEmpty
+        case #selector(saveAllAttachments(_:)):
+            let count = readerController.attachmentsInUse?.count ?? 0
+            return window?.attachedSheet == nil && count > 1
         case #selector(chooseLabel(_:)):
             return window?.attachedSheet == nil && choices(for: target) != nil
         case #selector(newLabel(_:)): return canAsk && listController.list.view != nil

@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make()
         OpenedCopies.clear()
+        windows.onSignedOut = OpenedCopies.clear
         session.restore()
         windows.showForState()
         NSApp.activate()

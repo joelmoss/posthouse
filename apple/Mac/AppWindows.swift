@@ -27,6 +27,8 @@ final class AppWindows {
     private let session: Session
     private let device: NewDevice
     private var shownState: Session.State?
+    /// Called once signed out, for what is left of the mail outside the engine.
+    var onSignedOut: () -> Void = {}
     /// The last message not sent that the main window has come back for.
     private var toldUnsentUpTo: Int64 = 0
     /// Draws the person to the app, if they are in another.
@@ -74,6 +76,7 @@ final class AppWindows {
             toldUnsentUpTo = 0
             tellOfUnsent()
         case .signedOut:
+            onSignedOut()
             // A new screen each time, so no address or password is left over, unless only the line
             // saying why has changed.
             if case .signedOut = before { return }

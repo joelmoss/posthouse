@@ -167,3 +167,78 @@ func aMessageThatWaitsToBeSentLooksRight(appearance: NSAppearance.Name) async th
 
     expectLooksRight(both, in: appearance, testName: "aMessageThatWaitsToBeSentLooksRight")
 }
+
+/// The reader on attachments in each state: above, those that are here or can be had, with a name
+/// too long for the line and one selected, and below, with this Mac offline and some that failed.
+@MainActor
+@Test(
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
+func aMessageWithAttachmentsLooksRight(appearance: NSAppearance.Name) async throws {
+    _ = NSApplication.shared
+    let long = "A report whose name goes on for far longer than anybody would want, final 2.txt"
+    let files: [(String?, Int64)] = [
+        ("Menu.txt", 182_000), (long, 1_240_000), ("Holiday film.txt", 24_500_000),
+        ("空のファイル.txt", 0), (nil, 48_000), ("Notes.txt", 2_000), ("Plan.txt", 3_100_000),
+        ("Last.txt", 900),
+    ]
+    let thread = UUID()
+    let grace = Person(name: "Grace Hopper", address: "grace@example.org")
+    let message = aMessage(
+        threadID: thread, receivedAt: pictureTime - 3600, from: grace, subject: "The files",
+        flags: [.read],
+        attachments: files.enumerated().map { index, file in
+            Attachment(
+                part: "\(index + 2)", filename: file.0, contentType: "text/plain", size: file.1)
+        })
+    let all = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 760))
+    all.appearance = NSAppearance(named: appearance)
+    var kept: [AnyObject] = []
+    for isOffline in [false, true] {
+        let (session, engine, events) = try aSignedInSession()
+        engine.threadMessages[thread] = [message]
+        engine.partsHere[message.id] = ["2", "5"]
+        if isOffline {
+            events.yield(.status(.offline(retryAt: pictureTime)))
+            try await until { if case .offline = session.status { true } else { false } }
+        } else {
+            engine.downloading = [("4", 9_300_000, false), ("8", 1_100_000, true)].map {
+                AttachmentDownload(
+                    mailboxId: engine.mailbox.id, messageId: message.id, part: $0.0,
+                    received: $0.1, total: 24_500_000, isWaiting: $0.2)
+            }
+        }
+        let both = try await readers(
+            two: session, on: thread, in: engine.mailbox.id, height: 380, appearance: appearance
+        ) { _, _ in }
+        let reader = both.readers[isOffline ? 1 : 0]
+        if isOffline {
+            let problems: [(String, AttachmentProblem)] = [
+                ("3", .offline), ("4", .gone), ("6", .diskFull),
+            ]
+            for (part, problem) in problems {
+                let id = AttachmentID(mailboxID: engine.mailbox.id, message: message, part: part)
+                reader.reader.attachments.note(problem, for: id)
+            }
+        }
+        reader.view.removeFromSuperview()
+        reader.view.frame = NSRect(x: 0, y: isOffline ? 0 : 380, width: 360, height: 380)
+        all.wantsLayer = true
+        all.effectiveAppearance.performAsCurrentDrawingAppearance {
+            all.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        }
+        all.addSubview(reader.view)
+        if !isOffline {
+            all.layoutSubtreeIfNeeded()
+            let table = reader.messageViews[0].attachments.list.table
+            table.selectRowIndexes([1], byExtendingSelection: false)
+        }
+        kept += [both, session]
+    }
+    for _ in 0..<3 { all.layoutSubtreeIfNeeded() }
+
+    expectLooksRight(all, in: appearance, testName: "aMessageWithAttachmentsLooksRight")
+    withExtendedLifetime(kept) {}
+}

@@ -704,7 +704,7 @@ supports macOS 26 and later.
   why. So is the same file twice. An alias that is chosen attaches what it stands for. macOS often
   lets the app read only the alias if one is dropped, and then the line asks for the original. A
   file that another app has yet to write, such as a photo dragged from Photos, is waited for, for a
-  minute at most. If a file can't be added as its window closes, or the app quits, the window stays
+  minute at most. So is an attachment dragged from a message, for as long as it downloads. If a file can't be added as its window closes, or the app quits, the window stays
   to say so.
 - **Too large.** A file is measured with the rest of the message, as it would be sent. If it doesn't
   fit in 25 MB, it isn't added, and the line at the foot names it and says how large a file still
@@ -714,12 +714,42 @@ supports macOS 26 and later.
   from the text to it. Return or a double-click opens one, Space shows it in Quick Look, and Delete
   takes it out. `⌘Z` in the text or the list undoes adding or taking out a file, in turn with the
   typing. What opens is a locked copy, so that nobody edits it and thinks that the draft has the
-  change. The copies go at the next launch.
+  change. The copies go at the next launch, and once signed out.
 - **While a large draft uploads,** the line at the foot says how much of it the server holds, with a
   bar. Everything else goes on, and closing the window or quitting stops nothing: it goes on from
   there, at the next launch if need be ([engine.md](engine.md#uploading-a-large-draft)).
-- **Not yet:** the attachments of a received message, or of a draft in the reader, don't show. Nor
-  is there a word when another Device's version was kept as a second draft (POST-80).
+- **Not yet:** there is no word when another Device's version was kept as a second draft (POST-80).
+
+### The attachments of a message
+
+- **In the Thread list** a paperclip marks a Thread with an attachment, and in the reader a closed
+  Message that has any.
+- **In the reader** they are above the body of an open Message, received, sent or a draft: how many
+  and how large, then each with its icon, name and size. The first six show, with a button for the
+  rest if there are more than seven. Pictures that the text shows aren't listed.
+- **Nothing large downloads by itself.** A Message whose attachments hold up to 1 MiB together comes
+  with them. Otherwise each has a button to download it, and opening, looking at, saving or dragging
+  it does that first. Its line shows how much has come, with a button to stop that, and it goes on by
+  itself after a lost connection ([engine.md](engine.md#attachments-of-a-message)).
+- **What goes wrong** is said on a line below it, with Try Again, which does what was asked: opens it,
+  or saves it where the person had chosen. Offline, one that is here opens, and the rest say that
+  they aren't downloaded.
+- **Keys.** Tab goes to the list. Return or a double-click opens what is selected, Space shows it in
+  Quick Look, and Escape stops its download. The keys for mail, such as `e`, still work there. The
+  File menu has Open Attachment, Quick Look Attachment (`⌘Y`), Save Attachment… and Save All
+  Attachments…, and so has a right-click on one, and VoiceOver's actions for it.
+- **Saving.** One is saved where the person says. Several go in a folder, one after another. Each can
+  be dragged to Finder or into a draft, and is downloaded once it is dropped. Saving several, or
+  dragging, never replaces a file: the new one gets a number.
+- **Its name is the sender's to choose,** so `AttachmentName` takes out what can't be seen, what turns
+  text round, what means something in a path, and dots at either end. A run of spaces becomes one, and
+  a long name loses its middle, so its ending always shows. The icon and the kind go by that ending,
+  as macOS does, and not by the type the sender gave. One with no name is called by its type.
+- **In quarantine.** Every file opened, looked at, saved or dragged out is marked as an email
+  attachment (`com.apple.quarantine`), so macOS warns before it opens an app or a script. What opens
+  is a locked copy, and what is saved is the person's to change. Neither is the engine's own file.
+- **The sandbox** lets the app write only where the person chose
+  (`com.apple.security.files.user-selected.read-write`).
 
 ### Deleting for good
 

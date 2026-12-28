@@ -2,8 +2,8 @@ import AppKit
 import PosthouseShared
 
 /// One Thread in the list: its people, Message count and date on the first
-/// line, then the subject, with a star if any Message is Starred, then the
-/// snippet in grey. An unread Thread is bold, with a blue dot. Laid out by
+/// line, then the subject, with a paperclip if any Message has an attachment
+/// and a star if any is Starred, then the snippet in grey. An unread Thread is bold, with a blue dot. Laid out by
 /// hand, since every row is the same height.
 @MainActor
 final class ThreadRowView: NSTableCellView {
@@ -12,6 +12,7 @@ final class ThreadRowView: NSTableCellView {
 
     private let dot = UnreadDot()
     private let star = StarMark()
+    let clip = LabelMark(symbol: "paperclip")
     private let people = ThreadRowView.label()
     private let count = ThreadRowView.label()
     private let date = ThreadRowView.label()
@@ -27,7 +28,7 @@ final class ThreadRowView: NSTableCellView {
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 300, height: Self.height))
         identifier = Self.identifier
-        for view in [dot, star, people, count, date, subject, snippet] as [NSView] {
+        for view in [dot, star, clip, people, count, date, subject, snippet] as [NSView] {
             addSubview(view)
         }
         count.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -55,6 +56,7 @@ final class ThreadRowView: NSTableCellView {
         snippet.stringValue = text.map(Self.lastLine) ?? ""
         dot.isHidden = text?.unread != true
         star.isHidden = text?.starred != true
+        clip.isHidden = text?.hasAttachments != true
         setAccessibilityLabel(text.map(Self.spoken))
         needsLayout = true
     }
@@ -85,6 +87,7 @@ final class ThreadRowView: NSTableCellView {
         date.textColor = secondary
         snippet.textColor = secondary
         star.contentTintColor = secondary
+        clip.contentTintColor = secondary
         dot.colour = selected ? .alternateSelectedControlTextColor : .systemBlue
     }
 
@@ -110,7 +113,10 @@ final class ThreadRowView: NSTableCellView {
         count.frame = NSRect(x: people.frame.maxX + 6, y: y(0), width: countWidth, height: line)
         let starWidth = star.isHidden ? 0 : star.intrinsicContentSize.width
         star.frame = NSRect(x: right - starWidth, y: y(1), width: starWidth, height: line)
-        let subjectWidth = right - left - (starWidth > 0 ? starWidth + 6 : 0)
+        let beforeStar = right - (starWidth > 0 ? starWidth + 6 : 0)
+        let clipWidth = clip.isHidden ? 0 : clip.intrinsicContentSize.width
+        clip.frame = NSRect(x: beforeStar - clipWidth, y: y(1), width: clipWidth, height: line)
+        let subjectWidth = beforeStar - left - (clipWidth > 0 ? clipWidth + 6 : 0)
         subject.frame = NSRect(x: left, y: y(1), width: subjectWidth, height: line)
         snippet.frame = NSRect(x: left, y: y(2), width: right - left, height: line)
 
@@ -141,6 +147,7 @@ final class ThreadRowView: NSTableCellView {
             text.unread ? "Unread" : nil,
             text.starred ? "Starred" : nil,
             text.isSending ? waiting : nil,
+            text.hasAttachments ? "Has attachments" : nil,
             text.people,
             text.count.map { "\($0) messages" },
             text.subject,

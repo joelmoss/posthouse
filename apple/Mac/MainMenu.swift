@@ -89,6 +89,21 @@ enum MainMenu {
             withTitle: "Attach Files…", action: #selector(ComposerWindowController.attachFiles(_:)),
             keyEquivalent: "a"
         ).keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(.separator())
+        // Of the Message being read. Return, Space and the menu on each do the same.
+        menu.addItem(
+            withTitle: "Open Attachment",
+            action: #selector(MainWindowController.openAttachment(_:)), keyEquivalent: "")
+        // As in Finder.
+        menu.addItem(
+            withTitle: "Quick Look Attachment",
+            action: #selector(MainWindowController.quickLookAttachment(_:)), keyEquivalent: "y")
+        menu.addItem(
+            withTitle: "Save Attachment…",
+            action: #selector(MainWindowController.saveAttachment(_:)), keyEquivalent: "")
+        menu.addItem(
+            withTitle: "Save All Attachments…",
+            action: #selector(MainWindowController.saveAllAttachments(_:)), keyEquivalent: "")
         return menu
     }
 

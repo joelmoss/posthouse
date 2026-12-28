@@ -300,14 +300,6 @@ private func aPicture() -> NSImage {
     #expect(!FileManager.default.fileExists(atPath: copy.path(percentEncoded: false)))
 }
 
-@Test func aCopyHasANameThatAnyDiskTakes() {
-    #expect(OpenedCopies.fileName("Report.pdf") == "Report.pdf")
-    #expect(OpenedCopies.fileName(".hidden") == "_.hidden")
-    #expect(OpenedCopies.fileName("a/b.txt") == "a:b.txt")
-    let long = OpenedCopies.fileName(String(repeating: "日本", count: 90) + ".pdf")
-    #expect(long.utf8.count <= 255 && long.hasPrefix("日本") && long.hasSuffix(".pdf"))
-}
-
 @MainActor
 @Test func sendingWaitsForAFileAndStopsIfItCantBeAdded() async throws {
     for fits in [true, false] {
@@ -686,5 +678,5 @@ private final class Drag: NSObject, @preconcurrency NSDraggingInfo {
         opened: DraftKeeper.nothing, files: [file])
     let controller = ComposerWindowController(
         keeper: keeper, content: DraftKeeper.nothing, address: nil)
-    #expect(controller.composer.attachments.files == [file])
+    #expect(controller.composer.attachments.files == [ListedFile(file)])
 }

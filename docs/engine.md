@@ -1303,6 +1303,9 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
 - `send_draft()` and `send_refusal()`, to [send a draft](#sending). `is_sending` on a row and on a
   Message says that it waits to be sent. A dropped `send` has `unsent`, with why it wasn't sent and
   the draft that has its text.
+- `copy_attachment()`, `cancel_attachment()`, `attachment_downloads()` and `attachments_here()`, for
+  the [attachments of a Message](#attachments-of-a-message). `has_attachments` on a row says that
+  its Thread has any.
 - `TokenStore`, `Observer` and `EngineLogger`, as traits the app implements.
   `TokenStore.save` throws a `TokenSaveError` when it can't keep a pair.
 - Records for the token pair, Mailboxes, Labels (`MailLabel`), Views
@@ -1365,6 +1368,7 @@ Device ID, never a token.
    warning, so it reaches Sentry.
 5. **Read.** Call `rowCount` and `rows` for the visible part of a View,
    `thread` for a Thread's Messages, and `body` and `part` for the reader.
+   `copyAttachment` gives the app a file of its own for one attachment.
 6. **Write.** Pick a new ID for a new draft, or call `openDraft` for one in Drafts. Call
    `writeDraft` as the person types, `attachFile` for each file, and `saveDraft` once they pause.
    `draftState` says how far it has got. `sendDraft` sends it, online or offline. Before quitting,
@@ -1493,6 +1497,10 @@ reading:
   in order, and closing, sending and quitting wait for all of it. `remove` and `restore` are for
   undo, and `forgetRemovedFiles` is for when the window has gone and nothing can be undone. Its
   `upload` is read again at each `uploadsChanged`.
+- **Attachments of a Message.** `Reader.attachments` is a `MessageAttachments`, which says how each
+  is getting on: here, not here, on its way or failed, and why. `get` downloads one if need be, and
+  `cancel` stops that. `AttachmentName` says what one is called and what it opens as, whatever name
+  and type its sender gave it.
 - **Sending.** `DraftKeeper.send()` keeps what was last typed, then calls `sendDraft`. The window
   closes only once that has worked, so if it fails the text is still on screen. The keeper writes
   nothing after it, or closing the window would make the message a draft again. A bad address is

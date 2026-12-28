@@ -52,9 +52,12 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
     /// How long an upload goes on before it is worth showing.
     var uploadPause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
-    /// How long another app has to write the next file it promised.
+    /// How long another app has to write the next file it promised. One dragged from a message here
+    /// has as long as its download goes on.
     var promisePause: @Sendable () async throws -> Void = {
-        try await Task.sleep(for: .seconds(60))
+        repeat {
+            try await Task.sleep(for: .seconds(60))
+        } while await PromisedAttachment.underWay > 0
     }
     private var showingUpload: Task<Void, Never>?
     private var showsUpload = false
@@ -102,9 +105,17 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         composer.takeFiles(if: { [weak self] in self?.canAttach ?? false }) { [weak self] in
             self?.attach($0)
         }
-        composer.attachments.onRemove = { [weak self] in self?.remove($0) }
-        composer.attachments.onOpen = { [weak self] in self?.open($0) }
-        composer.attachments.copy = { [weak self] in await self?.copy(of: $0) }
+        composer.attachments.onRemove = { [weak self] in
+            guard let self else { return }
+            remove($0.compactMap(attached))
+        }
+        composer.attachments.onOpen = { [weak self] in
+            if let file = self?.attached($0) { self?.open(file) }
+        }
+        composer.attachments.copy = { [weak self] in
+            guard let self, let file = attached($0) else { return nil }
+            return await copy(of: file)
+        }
         composer.show(files: keeper.files)
         showTitle()
         showStatus()
@@ -303,6 +314,11 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         undo.setActionName(name)
     }
 
+    /// The draft's own file that this line is for.
+    private func attached(_ listed: ListedFile) -> AttachedFile? {
+        keeper.files.first { $0.id.uuidString == listed.id }
+    }
+
     /// A copy of the file to look at, made once.
     private func copy(of file: AttachedFile) async -> URL? {
         // Another app can have moved it since.
@@ -310,7 +326,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             return copy
         }
         guard let path = keeper.path(of: file) else { return nil }
-        let copy = try? await OpenedCopies.make(of: path, called: file.name)
+        let name = AttachmentName(file.name, contentType: file.contentType)
+        let copy = try? await OpenedCopies.make(of: path, called: name)
         copies[file.id] = copy
         return copy
     }

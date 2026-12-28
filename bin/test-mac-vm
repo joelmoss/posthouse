@@ -102,6 +102,7 @@ tests=(
   ReaderPictureTests/aThreadPartlyInTrashLooksRight
   ReaderPictureTests/aMessageInJunkLooksRight
   ReaderPictureTests/aMessageThatWaitsToBeSentLooksRight
+  ReaderPictureTests/aMessageWithAttachmentsLooksRight
   DeleteForeverPictureTests/theDeleteForeverQuestionLooksRight
   LabelPictureTests/theSidebarLooksRightWithNestedLabels
   LabelPictureTests/thePickerLooksRight
@@ -145,6 +146,7 @@ if [ -z "$record" ]; then
     tabMovesBetweenTheSidebarAndTheThreadList
     tabMovesOnFromTheReader
     tabReachesAnEarlierMessageAndReturnOpensIt
+    tabReachesTheAttachmentsAndKeysForMailStillWork
     theKeyboardComesBackToADraftAfterAQuestion
     theKeyboardComesBackAfterAQuitIsCalledOff
     signInComesUpWithoutTheKeyboardOfADraft

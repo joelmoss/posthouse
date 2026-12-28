@@ -3,18 +3,58 @@ import PosthouseShared
 import QuickLookUI
 import UniformTypeIdentifiers
 
-/// The files attached to a draft, one to a line below its text: each with its icon, its name and
-/// its size. It is as tall as what it holds up to a few lines, and then scrolls.
+/// A file in an `AttachmentsList`.
+struct ListedFile: Equatable {
+    /// What its owner knows it by.
+    let id: String
+    let name: String
+    /// What it opens as.
+    let kind: AttachmentName
+    /// In bytes.
+    let size: UInt64
+    var state = AttachmentState.here
+
+    /// One of a draft's own, which is always here.
+    init(_ file: AttachedFile) {
+        id = file.id.uuidString
+        name = file.name
+        kind = AttachmentName(file.name, contentType: file.contentType)
+        size = file.size
+    }
+
+    /// One of a Message's, under the only name it is ever shown by.
+    init(_ attachment: Attachment, state: AttachmentState) {
+        id = attachment.part
+        kind = AttachmentName(attachment.filename, contentType: attachment.contentType)
+        name = kind.text
+        size = UInt64(max(attachment.size, 0))
+        self.state = state
+    }
+}
+
+/// The files attached to a draft or to a Message, one to a line: each with its icon, its name and
+/// its size. A draft's are as tall as what it holds up to a few lines, and then scroll. A Message's
+/// are all in the reader's own scroll view, and say how each is getting on.
 @MainActor
 final class AttachmentsList: NSScrollView, NSTableViewDataSource, NSTableViewDelegate {
     let table = AttachmentsTable()
-    private(set) var files: [AttachedFile] = []
+    private(set) var files: [ListedFile] = []
     /// Called to take these out of the draft.
-    var onRemove: ([AttachedFile]) -> Void = { _ in }
+    var onRemove: ([ListedFile]) -> Void = { _ in }
     /// Called to open one in the app it belongs to.
-    var onOpen: (AttachedFile) -> Void = { _ in }
+    var onOpen: (ListedFile) -> Void = { _ in }
     /// Gives a copy of one for Quick Look.
-    var copy: (AttachedFile) async -> URL? = { _ in nil }
+    var copy: (ListedFile) async -> URL? = { _ in nil }
+    /// Called to download one that isn't here, to stop that, and to try what failed again.
+    var onDownload: (ListedFile) -> Void = { _ in }
+    var onCancel: (ListedFile) -> Void = { _ in }
+    var onRetry: (ListedFile) -> Void = { _ in }
+    /// Called to save these where the person chooses.
+    var onSave: ([ListedFile]) -> Void = { _ in }
+    /// Gives what is dragged out for one.
+    var promise: (ListedFile) -> NSPasteboardWriting? = { _ in nil }
+    /// Whether these came in a Message, and are only to be read.
+    let areReceived: Bool
     /// Whether files can be taken out. They can be opened all the same.
     var isEditable = true
     private let font: NSFont
@@ -23,8 +63,9 @@ final class AttachmentsList: NSScrollView, NSTableViewDataSource, NSTableViewDel
     /// Above the first line and below the last.
     private static let gap: CGFloat = 5
 
-    init(font: NSFont) {
+    init(font: NSFont, areReceived: Bool = false) {
         self.font = font
+        self.areReceived = areReceived
         super.init(frame: .zero)
         let column = NSTableColumn(identifier: .init("File"))
         column.resizingMask = .autoresizingMask
@@ -43,10 +84,16 @@ final class AttachmentsList: NSScrollView, NSTableViewDataSource, NSTableViewDel
         table.setAccessibilityLabel("Attachments")
         table.list = self
         let menu = NSMenu()
+        let own: [(String, Selector)] =
+            areReceived
+            ? [
+                ("Download", #selector(downloadChosen(_:))),
+                ("Cancel Download", #selector(cancelChosen(_:))),
+                ("Save…", #selector(saveChosen(_:))),
+            ] : [("Remove", #selector(removeChosen(_:)))]
         for (title, action) in [
             ("Open", #selector(openChosen(_:))), ("Quick Look", #selector(quickLookChosen(_:))),
-            ("Remove", #selector(removeChosen(_:))),
-        ] {
+        ] + own {
             menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
         }
         table.menu = menu
@@ -56,7 +103,12 @@ final class AttachmentsList: NSScrollView, NSTableViewDataSource, NSTableViewDel
         drawsBackground = false
         // The text gives way first, but not to nothing, and then this does. The window never grows
         // for it.
-        height.priority = .init(490)
+        height.priority = areReceived ? .required : .init(490)
+        if areReceived {
+            verticalScrollElasticity = .none
+            table.setDraggingSourceOperationMask(.copy, forLocal: false)
+            table.setDraggingSourceOperationMask(.copy, forLocal: true)
+        }
         height.isActive = true
         isHidden = true
     }
@@ -77,10 +129,29 @@ final class AttachmentsList: NSScrollView, NSTableViewDataSource, NSTableViewDel
         table.scrollRowToVisible(files.count - 1)
     }
 
+    /// All of a Message's are in the reader, so that is what scrolls.
+    override func scrollWheel(with event: NSEvent) {
+        guard areReceived else { return super.scrollWheel(with: event) }
+        nextResponder?.scrollWheel(with: event)
+    }
+
     /// Shows these, keeping what is selected. One that has just been added is scrolled to.
-    func show(_ files: [AttachedFile]) {
+    func show(_ files: [ListedFile]) {
         guard files != self.files else { return }
         let before = self.files
+        defer { fitReceived() }
+        if files.map(\.id) == before.map(\.id), files.map(\.name) == before.map(\.name) {
+            // Only how they are getting on, which mustn't take the line from under the pointer.
+            self.files = files
+            for (row, file) in files.enumerated() where file != before[row] {
+                let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false)
+                (cell as? AttachmentCell)?.show(file)
+                if file.hasNote != before[row].hasNote {
+                    table.noteHeightOfRows(withIndexesChanged: [row])
+                }
+            }
+            return
+        }
         let selected = Set(table.selectedRowIndexes.map { before[$0].id })
         let first = table.selectedRowIndexes.first
         self.files = files
@@ -100,21 +171,77 @@ final class AttachmentsList: NSScrollView, NSTableViewDataSource, NSTableViewDel
         table.reloadPreview()
     }
 
+    /// A Message's are never cut short.
+    private func fitReceived() {
+        guard areReceived else { return }
+        let lines = files.indices.reduce(0) { $0 + tableView(table, heightOfRow: $1) }
+        height.constant = files.isEmpty ? 0 : lines + 2 * Self.gap
+    }
+
+    /// One that has gone wrong says why on a line of its own.
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        table.rowHeight + (files[row].hasNote ? AttachmentCell.noteHeight : 0)
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int { files.count }
 
     func tableView(
         _ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int
     ) -> NSView? {
-        AttachmentCell(files[row], font: font)
+        let cell = AttachmentCell(files[row], font: font, areReceived: areReceived)
+        let id = files[row].id
+        // As it is by then.
+        cell.onPress = { [weak self] in
+            if let file = self?.files.first(where: { $0.id == id }) { self?.pressed(file) }
+        }
+        guard areReceived else { return cell }
+        cell.actions = [
+            action("Open", on: id) { $0.onOpen($1) },
+            action("Quick Look", on: id) { $0.quickLook($1) },
+            action("Save", on: id) { $0.onSave([$1]) },
+        ]
+        return cell
     }
 
-    /// Typing a name finds it.
+    /// What VoiceOver offers for the file with this ID, as it is by then.
+    private func action(
+        _ name: String, on id: String,
+        does: @escaping @MainActor (AttachmentsList, ListedFile) -> Void
+    ) -> NSAccessibilityCustomAction {
+        NSAccessibilityCustomAction(name: name) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let file = self.files.first(where: { $0.id == id }) else {
+                    return false
+                }
+                does(self, file)
+                return true
+            }
+        }
+    }
+
+    /// The button at the end of its line, which does what there is to do.
+    private func pressed(_ file: ListedFile) {
+        switch file.state {
+        case .here: break
+        case .notHere: onDownload(file)
+        case .downloading: onCancel(file)
+        case .failed: onRetry(file)
+        }
+    }
+
+    /// Typing a name finds it. In a Message, letters are commands.
     func tableView(
         _ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int
-    ) -> String? { files[row].name }
+    ) -> String? { areReceived ? nil : files[row].name }
+
+    func tableView(
+        _ tableView: NSTableView, pasteboardWriterForRow row: Int
+    ) -> NSPasteboardWriting? {
+        areReceived ? promise(files[row]) : nil
+    }
 
     /// Those a menu or a key is for: what was clicked, unless that is among those selected.
-    private var chosen: [AttachedFile] {
+    private var chosen: [ListedFile] {
         let clicked = table.clickedRow
         let rows = clicked >= 0 && !table.selectedRowIndexes.contains(clicked)
             ? [clicked] : table.selectedRowIndexes
@@ -132,6 +259,27 @@ final class AttachmentsList: NSScrollView, NSTableViewDataSource, NSTableViewDel
         onRemove(chosen)
     }
 
+    fileprivate var isDownloadingChosen: Bool { chosen.contains(where: \.isDownloading) }
+
+    @objc fileprivate func downloadChosen(_ sender: Any?) {
+        for file in chosen where file.canDownload { onDownload(file) }
+    }
+
+    @objc fileprivate func cancelChosen(_ sender: Any?) {
+        for file in chosen where file.isDownloading { onCancel(file) }
+    }
+
+    @objc fileprivate func saveChosen(_ sender: Any?) {
+        if !chosen.isEmpty { onSave(chosen) }
+    }
+
+    private func quickLook(_ file: ListedFile) {
+        guard let row = files.firstIndex(where: { $0.id == file.id }) else { return }
+        table.selectRowIndexes([row], byExtendingSelection: false)
+        window?.makeFirstResponder(table)
+        table.showPreview()
+    }
+
     @objc fileprivate func quickLookChosen(_ sender: Any?) {
         let clicked = table.clickedRow
         if clicked >= 0, !table.selectedRowIndexes.contains(clicked) {
@@ -145,54 +293,204 @@ final class AttachmentsList: NSScrollView, NSTableViewDataSource, NSTableViewDel
 extension AttachmentsList: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         guard !chosen.isEmpty else { return false }
-        return menuItem.action != #selector(removeChosen(_:)) || isEditable
+        switch menuItem.action {
+        case #selector(removeChosen(_:)): return isEditable
+        case #selector(downloadChosen(_:)):
+            menuItem.isHidden = !chosen.contains(where: \.canDownload)
+        case #selector(cancelChosen(_:)):
+            menuItem.isHidden = !chosen.contains(where: \.isDownloading)
+        default: break
+        }
+        return true
     }
 }
 
-/// One line: the icon its kind has, its name, and its size at the end. A long name gives up its
-/// middle, which leaves the kind to be read.
-private final class AttachmentCell: NSTableCellView {
-    init(_ file: AttachedFile, font: NSFont) {
+extension ListedFile {
+    fileprivate var isDownloading: Bool {
+        if case .downloading = state { true } else { false }
+    }
+
+    fileprivate var hasNote: Bool {
+        if case .failed = state { true } else { false }
+    }
+
+    fileprivate var canDownload: Bool {
+        if case .notHere = state { true } else { false }
+    }
+
+    /// Its size, or how much of it has come.
+    fileprivate var detail: String {
+        switch state {
+        case .downloading(_, _, isWaiting: true): "Waiting to go on…"
+        case .downloading(let received, let total, _):
+            "\(NotAttached.size(max(received, 1000))) of \(NotAttached.size(total))"
+        case .notHere(isOffline: true): "Not downloaded, \(NotAttached.size(size))"
+        case .here, .notHere, .failed: NotAttached.size(size)
+        }
+    }
+
+    /// What VoiceOver says of it.
+    fileprivate var spoken: String {
+        let about: String? =
+            switch state {
+            case .here: nil
+            case .notHere(let isOffline):
+                isOffline ? "not downloaded, and you’re offline" : "not downloaded"
+            case .downloading(_, _, isWaiting: true): "waiting for the connection"
+            case .downloading(let received, let total, _):
+                "downloading, \(total == 0 ? 0 : received * 100 / total) percent"
+            case .failed(let problem): problem.text
+            }
+        let parts = [name, kind.kindText, NotAttached.size(size), about]
+        return parts.compactMap(\.self).joined(separator: ", ")
+    }
+}
+
+/// One line: the icon its kind has, its name, and its size at the end, with a button to download it
+/// or to stop that. A long name gives up its middle, which leaves the kind to be read. What went
+/// wrong with it is said below.
+final class AttachmentCell: NSTableCellView {
+    /// Called as the button is pressed.
+    var onPress: () -> Void = {}
+    private let detail = NSTextField(labelWithString: "")
+    private let progress = NSProgressIndicator()
+    let button = NSButton()
+    /// What VoiceOver offers for it, before what its button does.
+    var actions: [NSAccessibilityCustomAction] = [] {
+        didSet { showActions() }
+    }
+    private let note = NSTextField(labelWithString: "")
+    private let areReceived: Bool
+    static let noteHeight: CGFloat = 16
+
+    fileprivate init(_ file: ListedFile, font: NSFont, areReceived: Bool) {
+        self.areReceived = areReceived
         super.init(frame: .zero)
-        let mimeType = String(file.contentType.prefix { $0 != ";" })
-        let kind = UTType(filenameExtension: (file.name as NSString).pathExtension)
-            ?? UTType(mimeType: mimeType) ?? .data
-        let icon = NSImageView(image: NSWorkspace.shared.icon(for: kind))
+        let icon = NSImageView(image: NSWorkspace.shared.icon(for: file.kind.kind))
         icon.setAccessibilityElement(false)
         let name = NSTextField(labelWithString: file.name)
         name.font = font
         name.lineBreakMode = .byTruncatingMiddle
-        name.toolTip = file.name
+        // Or the end of a name in Arabic or Hebrew would be at its other side.
+        name.baseWritingDirection = .leftToRight
+        name.toolTip = areReceived ? "\(file.name)\n\(file.kind.kindText)" : file.name
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         name.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let size = NSTextField(labelWithString: NotAttached.size(file.size))
-        size.font = font
-        size.textColor = .secondaryLabelColor
-        size.setContentCompressionResistancePriority(.required, for: .horizontal)
-        for view in [icon, name, size] as [NSView] {
+        detail.font = .monospacedDigitSystemFont(ofSize: font.pointSize, weight: .regular)
+        detail.textColor = .secondaryLabelColor
+        progress.style = .spinning
+        progress.isIndeterminate = false
+        progress.controlSize = .small
+        progress.minValue = 0
+        progress.maxValue = 1
+        progress.setAccessibilityElement(false)
+        button.controlSize = .small
+        button.target = self
+        button.action = #selector(pressed)
+        note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        note.textColor = .secondaryLabelColor
+        note.lineBreakMode = .byTruncatingTail
+        note.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // Hidden ones take no room.
+        let end = NSStackView(views: [detail, progress, button])
+        end.spacing = 6
+        end.setHuggingPriority(.required, for: .horizontal)
+        for view in [detail, button] as [NSView] {
+            view.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        for view in [icon, name, end, note] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
-            view.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true
         }
         textField = name
+        let line = ceil(NSLayoutManager().defaultLineHeight(for: font)) + 8
         NSLayoutConstraint.activate([
             // In line with the text above.
             icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
             icon.widthAnchor.constraint(equalToConstant: 18),
             icon.heightAnchor.constraint(equalToConstant: 18),
+            icon.centerYAnchor.constraint(equalTo: topAnchor, constant: line / 2),
             name.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
-            size.leadingAnchor.constraint(equalTo: name.trailingAnchor, constant: 8),
-            size.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13),
+            name.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
+            end.leadingAnchor.constraint(equalTo: name.trailingAnchor, constant: 8),
+            end.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13),
+            end.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
+            note.leadingAnchor.constraint(equalTo: name.leadingAnchor),
+            note.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -13),
+            note.topAnchor.constraint(equalTo: topAnchor, constant: line - 4),
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
-        setAccessibilityLabel("\(file.name), \(NotAttached.size(file.size))")
+        show(file)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("not from a nib")
     }
+
+    /// Shows how it is getting on.
+    fileprivate func show(_ file: ListedFile) {
+        detail.stringValue = file.detail
+        progress.isHidden = !file.isDownloading
+        note.isHidden = true
+        detail.isHidden = false
+        button.isHidden = false
+        switch file.state {
+        case .here: button.isHidden = true
+        case .notHere(let isOffline):
+            button.isHidden = isOffline
+            offer("Download", symbol: "arrow.down.circle")
+        case .downloading(let received, let total, _):
+            progress.doubleValue = total == 0 ? 0 : Double(received) / Double(total)
+            offer("Cancel Download", symbol: "xmark.circle.fill")
+        case .failed(let problem):
+            note.stringValue = problem.text
+            note.toolTip = problem.text
+            note.isHidden = false
+            button.isHidden = !problem.canRetry
+            detail.isHidden = problem.canRetry
+            offer("Try Again")
+        }
+        let label = "\(file.name), \(NotAttached.size(file.size))"
+        setAccessibilityLabel(areReceived ? file.spoken : label)
+        showActions()
+    }
+
+    private func showActions() {
+        let press = NSAccessibilityCustomAction(name: button.title) { [weak self] in
+            MainActor.assumeIsolated { self?.onPress() }
+            return true
+        }
+        setAccessibilityCustomActions(actions + (button.isHidden ? [] : [press]))
+    }
+
+    /// A symbol, whose title is for VoiceOver and the pointer, or a title alone.
+    private func offer(_ title: String, symbol: String? = nil) {
+        button.title = title
+        button.image = symbol.flatMap {
+            NSImage(systemSymbolName: $0, accessibilityDescription: title)
+        }
+        button.imagePosition = symbol == nil ? .noImage : .imageOnly
+        button.isBordered = symbol == nil
+        button.bezelStyle = .push
+        button.toolTip = symbol == nil ? nil : title
+        button.setAccessibilityLabel(title)
+        showColours()
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { showColours() }
+    }
+
+    private func showColours() {
+        let isSelected = backgroundStyle == .emphasized
+        button.contentTintColor =
+            isSelected ? .alternateSelectedControlTextColor : .secondaryLabelColor
+        if button.isBordered { button.contentTintColor = nil }
+    }
+
+    @objc private func pressed() { onPress() }
 }
 
 /// The table, with Finder's and Mail's keys: Return opens, Space shows it in Quick Look, and Delete
@@ -214,13 +512,30 @@ final class AttachmentsTable: NSTableView, @preconcurrency QLPreviewPanelDataSou
         }
         switch event.specialKey {
         case .carriageReturn, .enter: list?.openChosen(nil)
-        case .delete, .backspace, .deleteForward: list?.removeChosen(nil)
+        case .delete, .backspace, .deleteForward:
+            // The reader has no such key.
+            if list?.areReceived == false { list?.removeChosen(nil) }
         case .tab: window?.selectNextKeyView(nil)
         case .backTab: window?.selectPreviousKeyView(nil)
         default:
             if event.charactersIgnoringModifiers == " " { return togglePreview() }
+            if list?.areReceived == true, !Self.isForTable(event) {
+                // Escape stops what is on its way. The rest are the reader's.
+                let isEscape = event.charactersIgnoringModifiers == "\u{1B}"
+                if isEscape, list?.isDownloadingChosen == true {
+                    list?.cancelChosen(nil)
+                } else {
+                    // Past the scroll view, which would take some for itself.
+                    list?.superview?.keyDown(with: event)
+                }
+                return
+            }
             super.keyDown(with: event)
         }
+    }
+
+    private static func isForTable(_ event: NSEvent) -> Bool {
+        [.upArrow, .downArrow, .home, .end].contains(event.specialKey)
     }
 
     /// The Edit menu has no Delete, but another app's shortcut or VoiceOver may ask.
@@ -236,14 +551,24 @@ final class AttachmentsTable: NSTableView, @preconcurrency QLPreviewPanelDataSou
 
     // MARK: - Quick Look
 
+    /// Shows the panel. Tests, which never do, only note it.
+    var showPanel: () -> Void = { QLPreviewPanel.shared().makeKeyAndOrderFront(nil) }
+
     func togglePreview() {
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
             return QLPreviewPanel.shared().orderOut(nil)
         }
+        showPreview()
+    }
+
+    func showPreview() {
+        let asked = selectedRowIndexes
         Task {
             await makePreviews()
-            guard !previews.isEmpty else { return NSSound.beep() }
-            QLPreviewPanel.shared().makeKeyAndOrderFront(nil)
+            // One that had to be downloaded may come long after the person has gone on.
+            guard selectedRowIndexes == asked, window?.firstResponder === self else { return }
+            // If it couldn't be had, its line says why.
+            if !previews.isEmpty { showPanel() }
         }
     }
 

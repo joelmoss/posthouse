@@ -366,8 +366,11 @@ Devices download stored mail as the sync spec's section 7 says:
   memory is bounded by the part. Any other part, and an attachment whose
   span is missing or was recorded before spans held its type, is found by
   parsing the whole message, which reads and decrypts all of it.
+- `GET /v1/mailboxes/{mailbox_id}/raw/{hash}/body` gives the raw message
+  without what its attachments hold, by the same spans, for a Device that
+  opens a message with large ones.
 
-Both answer only for a hash that a Message in the Mailbox holds. A hash held
+All three answer only for a hash that a Message in the Mailbox holds. A hash held
 only by another Mailbox, or by none, is `not-found`, as is a Mailbox the User
 can't open, so the answer never says what is stored elsewhere.
 

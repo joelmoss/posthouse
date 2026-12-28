@@ -69,7 +69,8 @@ func aRowLooksRightInEachState(appearance: NSAppearance.Name) {
                 subject: "A subject far too long to fit on one line of the Thread list"),
             false
         ),
-        (text(unread: true, starred: true, count: 2), true),
+        (text(unread: true, starred: true, count: 2, hasAttachments: true), true),
+        (text(unread: false, hasAttachments: true), false),
         (text(unread: false, isSending: true), false),
         (text(unread: false, isSending: true), true),
     ]
@@ -88,6 +89,10 @@ func aRowLooksRightInEachState(appearance: NSAppearance.Name) {
     #expect(cell.accessibilityLabel()?.hasPrefix("Ada Lovelace") == true)
     cell.show(text(unread: false, isSending: true))
     #expect(cell.accessibilityLabel()?.hasPrefix("Waiting to send, Ada Lovelace") == true)
+    #expect(cell.clip.isHidden)
+    cell.show(text(unread: true, hasAttachments: true))
+    #expect(cell.accessibilityLabel()?.hasPrefix("Unread, Has attachments, Ada") == true)
+    #expect(!cell.clip.isHidden)
 }
 
 // 14:02 in London on Saturday 5 December 2026.
@@ -99,7 +104,8 @@ private func text(
     count: Int64 = 1,
     people: String = "Ada Lovelace",
     subject: String = "Lunch on Thursday?",
-    isSending: Bool = false
+    isSending: Bool = false,
+    hasAttachments: Bool = false
 ) -> ThreadRowText {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(identifier: "Europe/London")!
@@ -107,7 +113,8 @@ private func text(
         threadId: UUID(), sortedAt: now - 3600, receivedAt: now - 3600, subject: subject,
         snippet: "Are you free around one? There’s a new place on the corner.",
         people: people.split(separator: ", ").map { Person(name: String($0), address: "x@example.org") },
-        messageCount: count, unread: unread, starred: starred, isSending: isSending)
+        messageCount: count, unread: unread, starred: starred, isSending: isSending,
+        hasAttachments: hasAttachments)
     return ThreadRowText(
         row, primaryAddress: "joel@example.com", now: now, calendar: calendar,
         locale: Locale(identifier: "en_GB"))
