@@ -96,8 +96,16 @@ must be one that shows two Mailboxes.
 6. **Send it a message** from another provider, to `joel@posthouse.email`, then one to
    `postmaster@posthouse.email`. Both arrive in the new Mailbox. `postmaster@` and `abuse@` were
    made when the Domain became Verified.
-7. **Let it send,** once receiving works. It can't until then, whatever the User's other Workspace
-   may do. On the server, as in step 1:
+7. **Stop here until the server can send.** Allowing a Workspace isn't enough. Without both of these
+   the server accepts a message, the app shows it under Sent, and its Delivery waits:
+   - the outbound Postfix is
+     [set up and checked](../ansible/README.md#checking-the-outbound-postfix-on-production);
+   - sending is [turned on](../../docs/sending-mail.md#turning-sending-on) for the whole server.
+     After a restore of the database, first
+     [settle what was waiting](../../docs/sending-mail.md#after-a-restore), or somebody may get
+     a second copy.
+8. **Let it send.** It can't until then, whatever the User's other Workspace may do. On the server,
+   as in step 1:
 
    ```sh
    sudo systemd-run --pipe --wait --collect --quiet \
