@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -24,11 +24,12 @@ use posthouse_engine::engine::{
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
-    DraftContent, DraftPlace, DropReason, LabelChange, SendRefusal, Store, Unwanted, View,
+    AttachedFile, DraftContent, DraftPlace, DropReason, FileRefusal, FileSource, LabelChange,
+    SendRefusal, Store, Unwanted, View,
 };
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{
-    Change, Flag, LabelRole, Message, NewDevice, Platform, TokenPair, label_name_key,
+    Change, Flag, LabelRole, MAX_RAW_BYTES, Message, NewDevice, Platform, TokenPair, label_name_key,
 };
 use posthouse_server::auth::password;
 use posthouse_server::db::MIGRATOR;
@@ -693,7 +694,15 @@ async fn signed_in_at(url: &str, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
         .sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device())
         .await
         .unwrap();
+    let (engine, recorder) = started(url, data_dir, tokens);
+    recorder.wait_for(|| recorder.idle()).await;
+    (engine, recorder)
+}
+
+/// Opens the engine as an app does at launch, with the tokens it had.
+fn started(url: &str, data_dir: PathBuf, tokens: TokenPair) -> (Engine, Arc<Recorder>) {
     let recorder = Arc::new(Recorder::default());
+    recorder.save(tokens.clone()).unwrap();
     let config = EngineConfig {
         data_dir,
         server_url: url.to_owned(),
@@ -703,7 +712,6 @@ async fn signed_in_at(url: &str, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
     let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
     let engine = Engine::open(config, tokens, saves, observes, logs).unwrap();
     engine.start();
-    recorder.wait_for(|| recorder.idle()).await;
     (engine, recorder)
 }
 
@@ -1410,6 +1418,182 @@ async fn a_send_not_tried_before_a_restore(db: PgPool, has_draft: bool) {
     office.assert_went_once("hello").await;
 }
 
+/// Bytes that don't get smaller, always the same.
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    fastrand::Rng::with_seed(len as u64).fill(&mut bytes);
+    bytes
+}
+
+/// Written on one Device, opened and sent on another, and received as mail.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn files_reach_another_device_and_whoever_they_are_sent_to(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let word = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    let report = random_bytes(3_000_000);
+    let files: [(&str, &str, &[u8]); 3] = [
+        ("Report 2026.docx", word, &report),
+        (
+            "Café 日本語.csv",
+            "text/csv; charset=windows-1252",
+            b"caf\xe9;1\r\n",
+        ),
+        ("empty", "application/octet-stream", b""),
+    ];
+    let as_had = files.map(|(name, kind, holds)| (name.to_owned(), kind.to_owned(), holds.into()));
+    let draft = mac.write("hello").await;
+    for file in files {
+        mac.attach(draft, file).await.unwrap();
+    }
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    mac.until_it_shows(&["hello"], &[]).await;
+    phone.until_it_shows(&["hello"], &[]).await;
+
+    let there = phone.open(mac.message_of(draft)).await;
+    assert!(phone.files(there) == as_had, "the same on the phone");
+    phone.type_in(there, "hello again").await;
+    phone.send(there).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["hello again"]).await;
+    }
+    office.hand_over().await;
+    let handed = office.handed();
+    assert_eq!(handed.len(), 1);
+
+    let raw = format!(
+        "X-Rspamd-Action: no action\r\nX-Spamd-Result: default: False [0.40 / 15.00];\r\n{}",
+        handed[0].message
+    );
+    let ingest = Ingest::new(office.server.db.clone(), office.server.storage.clone());
+    let outcomes = ingest.deliver(raw.into(), &[ADDRESS.to_owned()]).await;
+    assert_eq!(outcomes, [Outcome::Delivered]);
+    let waits = || !mac.messages(LabelRole::Inbox).is_empty();
+    mac.recorder.wait_for(waits).await;
+    let received = mac.messages(LabelRole::Inbox).remove(0);
+    // As it is opened, which downloads it.
+    let opened = mac.engine.body(mac.mailbox, received.id, false).await;
+    opened.unwrap();
+    let mut came = Vec::new();
+    for about in received.attachments {
+        let part = mac.engine.part(mac.mailbox, received.id, about.part);
+        let part = part.await.unwrap();
+        assert_eq!(about.size, part.bytes.len() as i64);
+        came.push((
+            about.filename.unwrap(),
+            about.content_type,
+            part.bytes.to_vec(),
+        ));
+    }
+    let as_sent = as_had.map(|(name, kind, holds)| {
+        let kind = kind.split(';').next().unwrap().to_owned();
+        (name, kind, holds)
+    });
+    assert!(came == as_sent, "the same as it was sent");
+    let charset = "Content-Type: text/csv; charset=windows-1252\r\n";
+    assert!(handed[0].message.contains(charset));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_upload_cut_off_goes_on_from_what_the_server_holds_after_a_restart(db: PgPool) {
+    const MIB: u64 = 1024 * 1024;
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let film = random_bytes(4_000_000);
+    let draft = mac.write("hello").await;
+    let file = ("film.mov", "video/quicktime", &*film);
+    mac.attach(draft, file).await.unwrap();
+    // The server keeps the third part, and the Mac never hears that.
+    let sends = &office.server.sends;
+    *sends.cutting.lock().unwrap() = Some((2, mac.line.is_up.clone()));
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    mac.line.until_cut().await;
+    let uploads = mac.engine.uploads();
+    assert_eq!(uploads.len(), 1);
+    let (held, total) = (uploads[0].held, uploads[0].total);
+    assert_eq!(held, 2 * MIB);
+    let mac = office.relaunched("mac", mac).await;
+    assert!(mac.files(draft)[0].2 == film);
+    sends.parts.lock().unwrap().clear();
+
+    mac.come_back();
+
+    mac.until_it_shows(&["hello"], &[]).await;
+    let expected = [3, 4, 5].map(|part: u64| {
+        let last = ((part + 1) * MIB).min(total) - 1;
+        format!("bytes {}-{last}/{total}", part * MIB)
+    });
+    assert_eq!(*sends.parts.lock().unwrap(), expected);
+    phone.until_it_shows(&["hello"], &[]).await;
+    let there = phone.open(mac.message_of(draft)).await;
+    assert!(phone.files(there)[0].2 == film);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_can_be_as_large_as_the_limit_and_no_larger(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let draft = Uuid::now_v7();
+    let state = || {
+        let state = mac.store.draft_state(mac.mailbox, draft).unwrap();
+        state.unwrap()
+    };
+    // Whose text changes nothing but its body.
+    let type_in = async |text: &str| {
+        let content = DraftContent {
+            text: text.into(),
+            ..letter("hello")
+        };
+        let written = mac.engine.write_draft(mac.mailbox, draft, content);
+        written.await.unwrap();
+    };
+    type_in("hello").await;
+    let too_large = random_bytes(MAX_RAW_BYTES);
+    let kind = "application/zip";
+    let refused = mac.attach(draft, ("a.zip", kind, &too_large)).await;
+    let Err(EngineError::FileRefused(FileRefusal::TooLarge { room })) = refused else {
+        panic!("{refused:?}")
+    };
+    let most = random_bytes(room as usize - 57);
+    mac.attach(draft, ("a.zip", kind, &most)).await.unwrap();
+    // A line of base64 less, for more lines of the text, whose line breaks take two bytes. All are
+    // too short to be encoded.
+    let spare = MAX_RAW_BYTES as u64 - state().length;
+    let lines = spare as usize / 70 + 1;
+    let letters = spare as usize - 2 * lines;
+    let mut text = "hello".to_owned();
+    for line in 0..lines {
+        text.push('\n');
+        text.push_str(&"x".repeat((letters + line) / lines));
+    }
+    let shown = text.replace('\n', " ");
+    type_in(&text).await;
+    assert_eq!(state().length, MAX_RAW_BYTES as u64);
+
+    type_in(&format!("{text}x")).await;
+    assert_eq!(state().length, MAX_RAW_BYTES as u64 + 1);
+    let saved = mac.engine.save_draft(mac.mailbox, draft).await;
+    assert!(
+        matches!(saved, Err(EngineError::DraftTooLarge)),
+        "{saved:?}"
+    );
+    let sent = mac.engine.send_draft(mac.mailbox, draft).await;
+    assert!(sent.is_err());
+    assert_eq!(state().place, DraftPlace::Here);
+    assert_eq!(phone.shows(), texts(&[], &[]));
+
+    type_in(&text).await;
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    mac.until_it_shows(&[&shown], &[]).await;
+    phone.until_it_shows(&[&shown], &[]).await;
+    let there = phone.open(mac.message_of(draft)).await;
+    assert!(phone.files(there)[0].2 == most);
+    phone.send(there).await;
+    phone.until_it_shows(&[], &[&shown]).await;
+    office.hand_over().await;
+    assert_eq!(office.deliveries().await[0].1, "handed_over");
+}
+
 /// A server with a Mailbox that may send, and a stand-in for the outbound Postfix.
 struct Office {
     server: Server,
@@ -1501,6 +1685,21 @@ impl Office {
             recorder,
             line,
             mailbox: self.mailbox,
+        }
+    }
+
+    /// The Device after its app has quit and been opened again, still as cut off as it was.
+    async fn relaunched(&self, name: &str, device: OnLine) -> OnLine {
+        device.engine.stop().await;
+        let tokens = device.recorder.tokens.lock().unwrap().clone().unwrap();
+        let OnLine { line, mailbox, .. } = device;
+        let (engine, recorder) = started(&line.url, self.dir.path().join(name), tokens);
+        OnLine {
+            store: engine.store().unwrap(),
+            engine,
+            recorder,
+            line,
+            mailbox,
         }
     }
 
@@ -1620,6 +1819,29 @@ impl OnLine {
     async fn type_and_save(&self, draft: Uuid, text: &str) {
         self.type_in(draft, text).await;
         self.engine.save_draft(self.mailbox, draft).await.unwrap();
+    }
+
+    async fn attach(
+        &self,
+        draft: Uuid,
+        (name, kind, holds): (&str, &str, &[u8]),
+    ) -> Result<AttachedFile, EngineError> {
+        let source = FileSource::Bytes(holds.to_vec());
+        let attaching =
+            self.engine
+                .attach_file(self.mailbox, draft, name.into(), kind.into(), source);
+        attaching.await
+    }
+
+    /// The name and type of each file of the draft, and what it holds.
+    fn files(&self, draft: Uuid) -> Vec<(String, String, Vec<u8>)> {
+        let files = self.store.draft_files(self.mailbox, draft).unwrap();
+        let files = files.into_iter().map(|file| {
+            let path = self.store.file_path(self.mailbox, draft, file.id).unwrap();
+            let holds = std::fs::read(path.unwrap()).unwrap();
+            (file.name, file.content_type, holds)
+        });
+        files.collect()
     }
 
     async fn send(&self, draft: Uuid) {
@@ -1795,10 +2017,41 @@ struct Sends {
     heard: AtomicUsize,
     /// Which part of it is lost, and the line that is cut.
     losing: Mutex<Option<(Lost, watch::Sender<bool>)>>,
+    /// The `Content-Range` of each part of a raw message that was sent.
+    parts: Mutex<Vec<String>>,
+    /// How many more parts are answered before the line is cut, and that line.
+    cutting: Mutex<Option<(usize, watch::Sender<bool>)>>,
+}
+
+/// Notes each part of an upload, and loses the answer to one if a test asked for that.
+async fn lose_part(sends: &Sends, request: Request, next: Next) -> Response {
+    let range = request.headers().get("content-range");
+    let range = range.map_or(String::new(), |range| range.to_str().unwrap().to_owned());
+    sends.parts.lock().unwrap().push(range);
+    let answer = next.run(request).await;
+    let is_up = {
+        let mut cutting = sends.cutting.lock().unwrap();
+        match &mut *cutting {
+            Some((0, _)) => cutting.take().map(|(_, is_up)| is_up),
+            Some((left, _)) => {
+                *left -= 1;
+                None
+            }
+            None => None,
+        }
+    };
+    let Some(is_up) = is_up else {
+        return answer;
+    };
+    is_up.send_replace(false);
+    std::future::pending().await
 }
 
 /// Counts each `send`, and loses the next if a test asked for that.
 async fn lose(State(sends): State<Arc<Sends>>, request: Request, next: Next) -> Response {
+    if request.method() == Method::PUT && request.uri().path().contains("/raw/") {
+        return lose_part(&sends, request, next).await;
+    }
     if !request.uri().path().ends_with("/actions") {
         return next.run(request).await;
     }
@@ -1922,6 +2175,8 @@ struct Recorder {
     idle: Mutex<bool>,
     /// The warnings and errors logged, and any sign-out.
     warnings: Mutex<Vec<String>>,
+    /// The last pair the engine had.
+    tokens: Mutex<Option<TokenPair>>,
     changed: Notify,
 }
 
@@ -1965,7 +2220,8 @@ impl Observer for Recorder {
 }
 
 impl TokenStore for Recorder {
-    fn save(&self, _: TokenPair) -> Result<(), TokenSaveError> {
+    fn save(&self, tokens: TokenPair) -> Result<(), TokenSaveError> {
+        *self.tokens.lock().unwrap() = Some(tokens);
         Ok(())
     }
 }
@@ -1987,6 +2243,8 @@ struct Server {
     db: PgPool,
     storage: Storage,
     sends: Arc<Sends>,
+    /// Where it keeps unfinished uploads.
+    _uploads: tempfile::TempDir,
     _stop: watch::Sender<bool>,
     _turn: SemaphorePermit<'static>,
 }
@@ -2057,7 +2315,12 @@ async fn serve(db: &PgPool) -> Server {
         }
     });
     let db = &pool;
-    let mut state = AppState::new(db.clone(), Settings::default()).expect("valid settings");
+    let uploads = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        uploads_folder: Some(uploads.path().to_owned()),
+        ..Settings::default()
+    };
+    let mut state = AppState::new(db.clone(), settings).expect("valid settings");
     let storage = Storage {
         blobs: Arc::new(Memory::default()),
         master_key: MasterKey::local(),
@@ -2089,6 +2352,7 @@ async fn serve(db: &PgPool) -> Server {
         db: db.clone(),
         storage,
         sends,
+        _uploads: uploads,
         _stop: stop,
         _turn: turn,
     }
