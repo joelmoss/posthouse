@@ -14,6 +14,9 @@ and `migrations/0008_dkim_keys.sql`.
 
 ## How they work
 
+Our own `posthouse.email`, which an [operator command](sending-mail.md#operator-commands) adds, goes
+through all of this as a sign-up does.
+
 **The registered domain** is the name under its public suffix, such as
 `example.co.uk` for `mail.example.co.uk`. It comes from the public suffix
 list built into the server by the `psl` crate, kept current by updating that

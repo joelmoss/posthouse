@@ -398,8 +398,8 @@ mail servers' DNS, certificates and access stay separate from the website's.
 ## Custom domains
 
 Every Workspace is built on its own domains (`you@example.com`). There are no
-addresses at our domain, no usernames to claim and no free tier. Our own
-domains carry only the brand, the website, our mail servers and our system
+addresses for customers at our domain, no usernames to claim and no free tier. Our own
+domains carry only the brand, the website, our mail servers, our own mail and our system
 mail (see [Domains](#domains)). Custom domains are still our biggest abuse
 risk, because every domain sends from our shared IPs, so the guards below apply
 from day one.

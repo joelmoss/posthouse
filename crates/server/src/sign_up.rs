@@ -22,8 +22,12 @@ use crate::jobs;
 /// The shortest and longest passwords allowed, in characters.
 pub const PASSWORD_LENGTHS: std::ops::RangeInclusive<usize> = 12..=256;
 
+/// The one of our own domains that has mail, added by an operator's command
+/// (`own_domain`).
+pub const MAIL_DOMAIN: &str = "posthouse.email";
+
 /// The domains that are Posthouse's own, which no one can sign up at.
-const OWN_DOMAINS: [&str; 2] = ["posthouse.email", "posthousemail.net"];
+const OWN_DOMAINS: [&str; 2] = [MAIL_DOMAIN, "posthousemail.net"];
 
 /// An Address someone asked for, lowercased and checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,9 +40,30 @@ pub struct WantedAddress {
 const MAX_ADDRESS_LENGTH: usize = 254;
 
 impl WantedAddress {
-    /// Reads an Address as typed. The error says what is wrong with it, for
-    /// the person who typed it.
+    /// Reads the Address someone signs up with, as typed. The error says what
+    /// is wrong with it, for the person who typed it.
     pub fn parse(typed: &str) -> Result<Self, &'static str> {
+        let address = Self::read(typed)?;
+        if OWN_DOMAINS
+            .iter()
+            .any(|own| address.domain == *own || address.domain.ends_with(&format!(".{own}")))
+        {
+            return Err("Use an address at your own domain.");
+        }
+        Ok(address)
+    }
+
+    /// Reads an Address at the one of our own domains that has mail, as an
+    /// operator typed it.
+    pub fn parse_own(typed: &str) -> Result<Self, &'static str> {
+        let address = Self::read(typed)?;
+        if address.domain != MAIL_DOMAIN {
+            return Err("Only an address at posthouse.email can be added this way.");
+        }
+        Ok(address)
+    }
+
+    fn read(typed: &str) -> Result<Self, &'static str> {
         // ASCII only: full lowercasing would turn some other letters, such
         // as the Kelvin sign, into ASCII ones the person never typed.
         let address = typed.trim().to_ascii_lowercase();
@@ -62,12 +87,6 @@ impl WantedAddress {
         }
         if !is_domain(domain) {
             return Err("The part after the @ isn't a domain name, such as example.com.");
-        }
-        if OWN_DOMAINS
-            .iter()
-            .any(|own| domain == *own || domain.ends_with(&format!(".{own}")))
-        {
-            return Err("Use an address at your own domain.");
         }
         // Such as co.uk or github.io, under which anyone can register a name.
         if registered_domain(domain).is_none() {
@@ -167,12 +186,7 @@ pub async fn sign_up(
     let wanted = address.address();
     // Sign-ups for one address take turns, so two can't both replace the
     // same User, or both find no User and collide.
-    sqlx::query!(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        wanted
-    )
-    .execute(&mut *conn)
-    .await?;
+    take_turns(conn, &wanted).await?;
     let verified = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM domains WHERE name = $1 AND stage <> 'unverified') AS "verified!""#,
         address.domain
@@ -182,17 +196,7 @@ pub async fn sign_up(
     if verified {
         return Ok(Err(Refused::DomainTaken));
     }
-    let earlier = sqlx::query!(
-        r#"SELECT u.id,
-                  EXISTS (SELECT 1 FROM workspace_members m
-                          JOIN domains d ON d.workspace_id = m.workspace_id
-                          WHERE m.user_id = u.id AND d.stage <> 'unverified') AS "proven!"
-           FROM users u WHERE u.sign_in_address = $1"#,
-        wanted
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some(earlier) = earlier {
+    if let Some(earlier) = find_user(conn, &wanted).await? {
         if earlier.proven {
             return Ok(Err(Refused::DomainTaken));
         }
@@ -200,7 +204,51 @@ pub async fn sign_up(
             return Ok(Err(refused));
         }
     }
-    create(conn, address, password_hash, dbl).await.map(Ok)
+    let user_id = sqlx::query_scalar!(
+        "INSERT INTO users (sign_in_address, password_hash) VALUES ($1, $2) RETURNING id",
+        wanted,
+        password_hash
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    create_workspace(conn, address, user_id, dbl).await?;
+    Ok(Ok(user_id))
+}
+
+/// Waits for any other transaction that took a turn for this name to end.
+pub(crate) async fn take_turns(conn: &mut PgConnection, name: &str) -> sqlx::Result<()> {
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        name
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A User, as a Sign-in address finds them.
+pub(crate) struct FoundUser {
+    pub id: Uuid,
+    /// Whether they belong to a Workspace with a Domain past Unverified, so
+    /// no sign-up can replace them.
+    pub proven: bool,
+}
+
+pub(crate) async fn find_user(
+    conn: &mut PgConnection,
+    sign_in_address: &str,
+) -> sqlx::Result<Option<FoundUser>> {
+    sqlx::query_as!(
+        FoundUser,
+        r#"SELECT u.id,
+                  EXISTS (SELECT 1 FROM workspace_members m
+                          JOIN domains d ON d.workspace_id = m.workspace_id
+                          WHERE m.user_id = u.id AND d.stage <> 'unverified') AS "proven!"
+           FROM users u WHERE u.sign_in_address = $1"#,
+        sign_in_address
+    )
+    .fetch_optional(conn)
+    .await
 }
 
 /// Deletes a User and every Workspace they belong to, while those have no
@@ -376,33 +424,40 @@ pub(crate) async fn delete_workspace(
     Ok(())
 }
 
-/// Creates the User and everything their sign-up makes, and queues its
-/// domain's checks.
-async fn create(
+/// A Domain just made, and the code its Ownership record needs.
+pub(crate) struct NewDomain {
+    pub id: Uuid,
+    pub ownership_token: String,
+}
+
+/// Creates a Workspace for the User, with the Address, its Domain and its
+/// Mailbox, which they can open, and queues the Domain's checks.
+pub(crate) async fn create_workspace(
     conn: &mut PgConnection,
     address: &WantedAddress,
-    password_hash: &str,
+    user_id: Uuid,
     dbl: &Dbl,
-) -> sqlx::Result<Uuid> {
+) -> sqlx::Result<NewDomain> {
     let workspace_id = sqlx::query_scalar!(
         "INSERT INTO workspaces (name) VALUES ($1) RETURNING id",
         address.domain
     )
     .fetch_one(&mut *conn)
     .await?;
-    let domain_id = sqlx::query_scalar!(
+    let domain = sqlx::query_as!(
+        NewDomain,
         "INSERT INTO domains (workspace_id, name, dbl_clean_at, dbl_checked_at)
          VALUES ($1, $2, CASE WHEN $3 THEN now() END, CASE WHEN $3 THEN now() END)
-         RETURNING id",
+         RETURNING id, ownership_token",
         workspace_id,
         address.domain,
         dbl.clean_enough()
     )
     .fetch_one(&mut *conn)
     .await?;
-    dbl::record(&mut *conn, domain_id, dbl).await?;
-    jobs::queue(&mut *conn, rdap::job(domain_id)).await?;
-    jobs::queue(&mut *conn, checker::first(domain_id)).await?;
+    dbl::record(&mut *conn, domain.id, dbl).await?;
+    jobs::queue(&mut *conn, rdap::job(domain.id)).await?;
+    jobs::queue(&mut *conn, checker::first(domain.id)).await?;
     // Its system labels are its first change, at version 1.
     let mailbox_id = sqlx::query_scalar!(
         "INSERT INTO mailboxes (workspace_id, version) VALUES ($1, 1) RETURNING id",
@@ -424,18 +479,11 @@ async fn create(
         "INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part, is_primary)
          VALUES ($1, $2, $3, $4, true)",
         workspace_id,
-        domain_id,
+        domain.id,
         mailbox_id,
         address.local_part
     )
     .execute(&mut *conn)
-    .await?;
-    let user_id = sqlx::query_scalar!(
-        "INSERT INTO users (sign_in_address, password_hash) VALUES ($1, $2) RETURNING id",
-        address.address(),
-        password_hash
-    )
-    .fetch_one(&mut *conn)
     .await?;
     sqlx::query!(
         "INSERT INTO workspace_members (workspace_id, user_id) VALUES ($1, $2)",
@@ -452,5 +500,5 @@ async fn create(
     )
     .execute(&mut *conn)
     .await?;
-    Ok(user_id)
+    Ok(domain)
 }

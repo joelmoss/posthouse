@@ -80,6 +80,8 @@ async fn a_bad_address_or_short_password_shows_the_form_again_and_makes_nothing(
         ("joel@192.168.1.1", PASSWORD, "a domain name, such as"),
         ("joel@-example.com", PASSWORD, "a domain name, such as"),
         ("joel@mail.posthouse.email", PASSWORD, "your own domain"),
+        ("joel@posthouse.email", PASSWORD, "your own domain"),
+        ("joel@posthousemail.net", PASSWORD, "your own domain"),
         // The Kelvin sign, which lowercases to an ASCII k.
         (
             "\u{212A}joel@example.com",

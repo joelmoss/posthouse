@@ -36,6 +36,7 @@ struct HomePage {
     domains: Vec<DomainRow>,
     any_unverified: bool,
     passkeys: i64,
+    workspaces: i64,
 }
 
 pub async fn home(
@@ -45,7 +46,9 @@ pub async fn home(
     let mut conn = state.db.acquire().await?;
     let user = sqlx::query!(
         r#"SELECT u.sign_in_address,
-                  (SELECT count(*) FROM passkeys p WHERE p.user_id = u.id) AS "passkeys!"
+                  (SELECT count(*) FROM passkeys p WHERE p.user_id = u.id) AS "passkeys!",
+                  (SELECT count(*) FROM workspace_members m WHERE m.user_id = u.id)
+                      AS "workspaces!"
            FROM users u WHERE u.id = $1"#,
         session.user_id
     )
@@ -81,6 +84,7 @@ pub async fn home(
     Ok(render(&HomePage {
         sign_in_address: user.sign_in_address,
         passkeys: user.passkeys,
+        workspaces: user.workspaces,
         any_unverified: domains
             .iter()
             .any(|domain| domain.stage == Stage::Unverified && !domain.taken),

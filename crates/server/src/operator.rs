@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use crate::audit::Actor;
 use crate::deliver::Settle;
-use crate::state::Settings;
-use crate::{db, deliver, sending};
+use crate::state::{self, Settings};
+use crate::{db, deliver, own_domain, sending};
 
 pub const USAGE: &str = "       posthouse-server turn-sending-on <reason>
        posthouse-server allow-sending <workspace ID or Domain> <reason>
@@ -19,7 +19,8 @@ pub const USAGE: &str = "       posthouse-server turn-sending-on <reason>
        posthouse-server send-file <From Address> <message file>
        posthouse-server list-uncertain
        posthouse-server resend-delivery <Delivery ID>:<handover> <reason>
-       posthouse-server close-delivery <Delivery ID>:<handover> sent|not-sent <reason>";
+       posthouse-server close-delivery <Delivery ID>:<handover> sent|not-sent <reason>
+       posthouse-server add-own-domain <Address> <Sign-in address> <reason>";
 
 /// Runs the operator's command these arguments name. Gives nothing if they
 /// name none, or one of them wrongly.
@@ -46,6 +47,9 @@ pub async fn run(args: &[String]) -> Option<ExitCode> {
         }
         ["close-delivery", delivery, "not-sent", ref reason @ ..] if !reason.is_empty() => {
             settle(delivery, Settle::NotSent, &reason.join(" ")).await
+        }
+        ["add-own-domain", address, sign_in_address, ref reason @ ..] if !reason.is_empty() => {
+            add_own_domain(address, sign_in_address, &reason.join(" ")).await
         }
         _ => return None,
     };
@@ -139,6 +143,18 @@ async fn settle(named: &str, how: Settle, reason: &str) -> Result<String, Box<dy
         Settle::Sent => format!("Delivery {id} is closed as sent."),
         Settle::NotSent => format!("Delivery {id} is closed as not sent."),
     })
+}
+
+async fn add_own_domain(
+    address: &str,
+    sign_in_address: &str,
+    reason: &str,
+) -> Result<String, Box<dyn Error>> {
+    let reason = one_line(reason)?;
+    let checks = state::checks(&Settings::from_env()?).map_err(|error| error.to_string())?;
+    let db = db::connect().await?;
+    let added = own_domain::add(&db, &checks, address, sign_in_address, &reason).await?;
+    Ok(added.to_string())
 }
 
 async fn send_file(address: &str, path: &str) -> Result<String, Box<dyn Error>> {

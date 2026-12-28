@@ -28,6 +28,7 @@ pub mod master_key;
 pub mod me;
 pub mod operator;
 pub mod outbound;
+pub mod own_domain;
 pub mod problem;
 pub mod raw;
 pub mod report;

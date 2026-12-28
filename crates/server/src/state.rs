@@ -318,7 +318,10 @@ impl AppState {
     }
 }
 
-fn checks(settings: &Settings) -> Result<Checks, Box<dyn std::error::Error + Send + Sync>> {
+/// What the domain checks look things up through, as these settings say.
+pub(crate) fn checks(
+    settings: &Settings,
+) -> Result<Checks, Box<dyn std::error::Error + Send + Sync>> {
     let (dns, dbl_zone): (Arc<dyn crate::checks::Dns>, String) = match &settings.dbl {
         DblSource::Spamhaus { key } => (
             Arc::new(dns::Resolved::system()?),

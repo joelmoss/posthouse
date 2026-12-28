@@ -63,14 +63,15 @@ They are run with the server's own program and its settings:
 | `posthouse-server list-uncertain` | Lists the [uncertain Deliveries](#uncertain-deliveries), with no addresses. |
 | `posthouse-server resend-delivery <Delivery>:<handover> <reason>` | Sends an uncertain one again. |
 | `posthouse-server close-delivery <Delivery>:<handover> sent\|not-sent <reason>` | Closes an uncertain one, as handed over or as failed. If as failed, [its sender is told](#telling-the-sender). |
+| `posthouse-server add-own-domain <Address> <Sign-in address> <reason>` | Adds `posthouse.email` in a new Workspace for a User who is here already, and prints what its DNS needs ([the steps](../infra/dns/README.md#posthouseemails-own-mail)). It is refused if the Domain is here already, or if the User has no Domain past Unverified, since anyone could have signed up with that address. |
 
 A Workspace is named by its ID, or by one of its Domains that is past
 Unverified. The reason is kept in the [audit trail](audit-trail.md), as the
 actor `operator: <reason>`. A command that would change nothing says so, and
 writes no entry.
 
-The code is in `crates/server/src/operator.rs` and
-`crates/server/src/sending.rs`.
+The code is in `crates/server/src/operator.rs`,
+`crates/server/src/sending.rs` and `crates/server/src/own_domain.rs`.
 
 ### Turning sending on
 

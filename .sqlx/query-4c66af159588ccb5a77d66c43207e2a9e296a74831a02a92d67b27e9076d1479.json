@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT u.sign_in_address,\n                  (SELECT count(*) FROM passkeys p WHERE p.user_id = u.id) AS \"passkeys!\"\n           FROM users u WHERE u.id = $1",
+  "query": "SELECT u.sign_in_address,\n                  (SELECT count(*) FROM passkeys p WHERE p.user_id = u.id) AS \"passkeys!\",\n                  (SELECT count(*) FROM workspace_members m WHERE m.user_id = u.id)\n                      AS \"workspaces!\"\n           FROM users u WHERE u.id = $1",
   "describe": {
     "columns": [
       {
@@ -19,6 +19,12 @@
         "name": "passkeys!",
         "type_info": "Int8",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "workspaces!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -28,8 +34,9 @@
     },
     "nullable": [
       false,
+      null,
       null
     ]
   },
-  "hash": "a66ae65e3f792a77f3e18a2b0b4b217959592bdcb8393f2e145007256dc89a5b"
+  "hash": "4c66af159588ccb5a77d66c43207e2a9e296a74831a02a92d67b27e9076d1479"
 }
