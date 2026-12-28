@@ -60,6 +60,12 @@ pub enum EngineError {
     /// The file wasn't attached, and the draft is as it was.
     #[error("the file can't be attached")]
     FileRefused { refusal: FileRefusal },
+    /// This Device has no room for a download.
+    #[error("there is no room on this Device")]
+    DiskFull,
+    /// `cancel_attachment` was called.
+    #[error("cancelled")]
+    Cancelled,
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -86,6 +92,8 @@ impl From<eng::EngineError> for EngineError {
             eng::EngineError::FileRefused(refusal) => EngineError::FileRefused {
                 refusal: refusal.into(),
             },
+            eng::EngineError::DiskFull => EngineError::DiskFull,
+            eng::EngineError::Cancelled => EngineError::Cancelled,
             eng::EngineError::Bug { reason } => EngineError::Bug { reason },
         }
     }
@@ -476,6 +484,9 @@ pub struct Row {
     /// Whether any of its Messages waits to be sent.
     #[uniffi(default = false)]
     pub is_sending: bool,
+    /// Whether any of its Messages has an attachment.
+    #[uniffi(default = false)]
+    pub has_attachments: bool,
 }
 
 impl TryFrom<engine_store::Row> for Row {
@@ -493,6 +504,7 @@ impl TryFrom<engine_store::Row> for Row {
             unread: r.unread,
             starred: r.starred,
             is_sending: r.is_sending,
+            has_attachments: r.has_attachments,
         })
     }
 }
@@ -1097,6 +1109,33 @@ impl From<eng::Upload> for DraftUpload {
             message_id: upload.message_id,
             held: upload.held,
             total: upload.total,
+        }
+    }
+}
+
+/// The download of an attachment that somebody waits for.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AttachmentDownload {
+    pub mailbox_id: Uuid,
+    pub message_id: Uuid,
+    /// Which of the Message's attachments it is.
+    pub part: String,
+    /// How many bytes of it are here.
+    pub received: u64,
+    pub total: u64,
+    /// The connection was lost, and it goes on by itself in a moment.
+    pub is_waiting: bool,
+}
+
+impl From<eng::AttachmentDownload> for AttachmentDownload {
+    fn from(download: eng::AttachmentDownload) -> AttachmentDownload {
+        AttachmentDownload {
+            mailbox_id: download.mailbox_id,
+            message_id: download.message_id,
+            part: download.part,
+            received: download.received,
+            total: download.total,
+            is_waiting: download.is_waiting,
         }
     }
 }

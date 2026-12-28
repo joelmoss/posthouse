@@ -44,6 +44,9 @@ pub trait Observer: Send + Sync {
     fn status(&self, status: SyncStatus);
     /// A large upload has begun, got further or ended. `Engine.uploads` says how far each is.
     fn uploads_changed(&self);
+    /// The download of an attachment has begun, got further or ended.
+    /// `Engine.attachment_downloads` says how far each is.
+    fn downloads_changed(&self);
     /// The outbox gave up an Action, so its effect has gone.
     /// `Engine.dropped_actions` says which, and why.
     fn actions_dropped(&self);
@@ -84,6 +87,10 @@ impl eng::Observer for ToObserver {
 
     fn uploads_changed(&self) {
         self.0.uploads_changed();
+    }
+
+    fn downloads_changed(&self) {
+        self.0.downloads_changed();
     }
 
     fn actions_dropped(&self) {

@@ -629,6 +629,47 @@ impl Engine {
         let part = self.inner.part(mailbox_id, message_id, part).await?;
         Ok(part.into())
     }
+
+    /// Copies what an attachment of a Message holds to `to`, where there must be nothing yet, for
+    /// the app to do with as it likes. `part` is from the Message's `attachments`.
+    ///
+    /// If it isn't on this Device it is downloaded first, which goes on after a lost connection.
+    /// `downloads_changed` says how that gets on. Fails with `Offline`, with `NotFound` if the
+    /// Message or the attachment has gone, with `DiskFull`, and with `Cancelled` once
+    /// `cancel_attachment` is called for it.
+    pub async fn copy_attachment(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        part: String,
+        to: String,
+    ) -> Result<(), EngineError> {
+        let copy = self
+            .inner
+            .copy_attachment(mailbox_id, message_id, part, to.into());
+        Ok(copy.await?)
+    }
+
+    /// Stops the download of an attachment, for everyone waiting for it. What has come is kept, so
+    /// the next one goes on from there.
+    pub fn cancel_attachment(&self, mailbox_id: Uuid, message_id: Uuid, part: String) {
+        self.inner.cancel_attachment(mailbox_id, message_id, part);
+    }
+
+    /// The downloads of attachments under way.
+    pub fn attachment_downloads(&self) -> Vec<AttachmentDownload> {
+        let downloads = self.inner.attachment_downloads().into_iter();
+        downloads.map(Into::into).collect()
+    }
+
+    /// Which of a Message's attachments can be had without the network, by part.
+    pub fn attachments_here(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<Vec<String>, EngineError> {
+        Ok(self.inner.attachments_here(mailbox_id, message_id)?)
+    }
 }
 
 impl Engine {
