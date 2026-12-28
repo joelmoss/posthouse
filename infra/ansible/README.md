@@ -548,8 +548,16 @@ steps) and confirm:
 ### Checking the outbound Postfix on production
 
 It is tried on the real server, before anyone uses it. Nothing here sends mail,
-and sending stays off. First, on the Mac, preview it. Only the outbound Postfix and
-the watch script should change:
+and sending stays off. First, on the Mac, preview it. If the server was last set up before the
+outbound Postfix, only these should change:
+
+- the outbound Postfix and the watch script;
+- the server's environment file, whose contents aren't shown since it holds secrets, and its
+  service, both for
+  [unfinished uploads](../../docs/adr/0039-unfinished-uploads-on-the-servers-disk.md).
+  They restart the server, so the site and the apps lose it: for a moment as a rule, and for up to
+  6 minutes if a job is under way. Mail that comes in meanwhile is tried again, by Postfix or by
+  whoever sent it.
 
 ```sh
 bin/provision --check --diff
