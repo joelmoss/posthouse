@@ -660,11 +660,11 @@ public final class MailActions {
     /// draft, not which Message. One that shows nowhere has nothing to move, nor does one that
     /// another Device has replaced by then.
     ///
-    /// `givingUp` is what it says, if that is too large to save and the person has agreed to lose
-    /// it. The engine forgets it with the move. If nothing moves, or something else has been typed
-    /// by then, the text stays.
+    /// `givingUp` is what it says and has, if that is too large to save and the person has agreed
+    /// to lose it. The engine forgets it with the move. If nothing moves, or something else has
+    /// been typed by then, the text stays.
     public func trash(
-        draft id: Uuid, mailboxID: Uuid, givingUp: DraftContent? = nil, undo: UndoManager?
+        draft id: Uuid, mailboxID: Uuid, givingUp: GivenUp? = nil, undo: UndoManager?
     ) {
         guard let engine = session?.engine,
             let kept = try? engine.draftState(mailboxId: mailboxID, id: id), kept.isListed

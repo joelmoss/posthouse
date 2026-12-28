@@ -555,6 +555,97 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var drafts: [Uuid: DraftContent] { lock.withLock { ofFirst(_drafts) } }
     /// Every Mailbox's, by Mailbox and ID.
     private var _drafts: [[Uuid]: DraftContent] = [:]
+    /// The files of each draft of the first Mailbox, by what the app calls it.
+    public var files: [Uuid: [AttachedFile]] { lock.withLock { ofFirst(_files) } }
+    private var _files: [[Uuid]: [AttachedFile]] = [:]
+    /// Those taken out that can be put back, each with where it was.
+    private var _removed: [Uuid: (file: AttachedFile, at: Int)] = [:]
+    /// What each file attached holds.
+    private var _held: [Uuid: Data] = [:]
+    /// What attaching a file fails with, by its name.
+    public var attachErrors: [String: EngineError] = [:]
+    /// Runs before each file is attached, as it is copied.
+    public var onAttach: @Sendable () async -> Void = {}
+    /// The size of the largest file any draft has room for, and whether each is too large as it is.
+    public var room: UInt64 = 19_000_000
+    public var isTooLarge = false
+    /// How long every draft's raw message is.
+    public var length: UInt64 = 0
+    public var uploading: [DraftUpload] = []
+
+    public override func uploads() -> [DraftUpload] { uploading }
+
+    /// The draft is begun if there is none, and is here alone until it is saved.
+    public override func attachFile(
+        mailboxId: Uuid, id: Uuid, name: String, contentType: String, source: FileSource
+    ) async throws -> AttachedFile {
+        await onAttach()
+        let holds = switch source {
+        case .bytes(let bytes): bytes
+        case .path(let path): try Data(contentsOf: URL(filePath: path))
+        }
+        return try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
+            if let error = attachErrors[name] { throw error }
+            if holds.count > room { throw EngineError.FileRefused(refusal: .tooLarge(room: room)) }
+            _draftCalls.append("attach \(name)")
+            let file = AttachedFile(
+                id: UUID(), name: name, contentType: contentType, size: UInt64(holds.count))
+            _held[file.id] = holds
+            _files[[mailboxId, id], default: []].append(file)
+            changeFiles([mailboxId, id])
+            return file
+        }
+    }
+
+    /// With the lock held.
+    private func changeFiles(_ key: [Uuid]) {
+        if _drafts[key] == nil { _drafts[key] = DraftKeeper.nothing }
+        let before = _draftStates[key]
+        _draftStates[key] = DraftState(
+            messageId: before?.messageId ?? UUID(), place: .here,
+            isListed: before?.isListed ?? false, inTrash: before?.inTrash ?? false,
+            isReplaced: before.map(isReplaced) ?? false)
+    }
+
+    public override func removeFile(mailboxId: Uuid, id: Uuid, file: Uuid) async throws {
+        try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
+            let key = [mailboxId, id]
+            guard let at = _files[key]?.firstIndex(where: { $0.id == file }),
+                let removed = _files[key]?.remove(at: at)
+            else { return }
+            _draftCalls.append("remove \(removed.name)")
+            _removed[file] = (removed, at)
+            changeFiles(key)
+        }
+    }
+
+    public override func restoreFile(mailboxId: Uuid, id: Uuid, file: Uuid) async throws {
+        try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
+            guard let (removed, at) = _removed.removeValue(forKey: file) else {
+                throw EngineError.NotFound
+            }
+            _draftCalls.append("restore \(removed.name)")
+            _files[[mailboxId, id], default: []].insert(removed, at: at)
+            changeFiles([mailboxId, id])
+        }
+    }
+
+    public override func forgetRemovedFiles(id: Uuid) async throws {
+        lock.withLock { _removed = [:] }
+    }
+
+    /// Each is in a folder of its own, under a name that says nothing.
+    public override func filePath(mailboxId: Uuid, id: Uuid, file: Uuid) throws -> String? {
+        guard let holds = lock.withLock({ _held[file] }) else { return nil }
+        let folder = FileManager.default.temporaryDirectory.appending(path: "FakeFiles")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let path = folder.appending(path: file.uuidString)
+        try holds.write(to: path)
+        return path.path(percentEncoded: false)
+    }
     /// How far each of those has got. One written gets a Message of its own.
     public var draftStates: [Uuid: DraftState] {
         get { lock.withLock { ofFirst(_draftStates) } }
@@ -619,6 +710,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     /// What was sent, in order, each as it was last written.
     public var sent: [DraftContent] { lock.withLock { _sent } }
+    /// The names of the files that each of those went with.
+    public var sentFiles: [[String]] { lock.withLock { _sentFiles } }
+    private var _sentFiles: [[String]] = []
     private var _sent: [DraftContent] = []
     /// What sending a draft fails with.
     public var sendError: EngineError?
@@ -638,6 +732,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                 throw EngineError.SendRefused(refusal: .nobodyNamed)
             }
             _sent.append(content)
+            _sentFiles.append((_files[key] ?? []).map(\.name))
             dropped.removeAll { $0.unsent?.draft?.draft.id == id }
             _draftStates[key]?.place = .waiting
             _draftStates[key]?.isListed = true
@@ -671,7 +766,8 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             guard let id = written(as: messageId, in: mailboxId),
                 _draftStates[[mailboxId, id]]?.place != .replaced
             else { return nil }
-            return _drafts[[mailboxId, id]].map { OpenDraft(id: id, content: $0) }
+            let files = _files[[mailboxId, id]] ?? []
+            return _drafts[[mailboxId, id]].map { OpenDraft(id: id, content: $0, files: files) }
         }
         if let kept { return kept }
         await onOpenDraft()
@@ -687,6 +783,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                 if opened.id == old { opened.id = UUID() }
             }
             _drafts[[mailboxId, opened.id]] = opened.content
+            _files[[mailboxId, opened.id]] = opened.files
             _draftStates[[mailboxId, opened.id]] = DraftState(
                 messageId: messageId, place: .server, isListed: true, inTrash: false)
             return opened
@@ -713,6 +810,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             guard var state = _draftStates[[mailboxId, id]] else { return nil }
             state.inTrash = isInTrash(state.messageId, in: mailboxId)
             state.isReplaced = isReplaced(state)
+            (state.length, state.isTooLarge, state.room) = (length, isTooLarge, room)
             return state
         }
     }
@@ -747,13 +845,18 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     /// It saves what was typed first, unless that is too large. Then one that is replaced stays.
     /// Text given up goes with the move, and nothing moves if the draft says anything else by now.
     public override func trashDraft(
-        mailboxId: Uuid, id: Uuid, givingUp: DraftContent? = nil
+        mailboxId: Uuid, id: Uuid, givingUp: GivenUp? = nil
     ) async throws -> LabelsDone {
         let key = [mailboxId, id]
         let message = try lock.withLock { () -> Uuid? in
             if _isStoreClosed { throw EngineError.SignedOut }
             _draftCalls.append(givingUp == nil ? "trash" : "trash without the latest")
-            if let givingUp, _draftStates[key] == nil || _drafts[key] != givingUp { return nil }
+            if let givingUp,
+                _draftStates[key] == nil || _drafts[key] != givingUp.content
+                    || (_files[key] ?? []).map(\.id) != givingUp.files
+            {
+                return nil
+            }
             do { try save(key) } catch EngineError.DraftTooLarge {}
             return _draftStates[key].flatMap { isReplaced($0) ? nil : $0.messageId }
         }
@@ -792,6 +895,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             if _isStoreClosed { throw EngineError.SignedOut }
             _draftCalls.append("discard")
             _draftStates[[mailboxId, id]] = nil
+            _files[[mailboxId, id]] = nil
         }
     }
 

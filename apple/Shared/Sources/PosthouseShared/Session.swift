@@ -73,6 +73,8 @@ public final class Session {
     /// The Views the engine last said changed. Each change is numbered, so
     /// the same Views changing again is still a change.
     public private(set) var viewsChange = ViewsChange(serial: 0, views: [])
+    /// Goes up each time a large upload has got further.
+    public private(set) var uploadsChange = 0
     /// The running engine, while signed in.
     public private(set) var engine: Engine?
     /// The changes the engine gave up that the person hasn't been told of, oldest first.
@@ -745,6 +747,7 @@ public final class Session {
                 startedWithLoss = false
                 keepLoss(nil)
             }
+        case .uploadsChanged: uploadsChange += 1
         case .actionsDropped:
             if let engine { readDroppedActions(from: engine) }
         case .signedOut(let reason):

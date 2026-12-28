@@ -41,7 +41,7 @@ public enum DraftStatus: Equatable, Sendable {
         case .saved: "Saved in Drafts"
         case .inTrash:
             "This draft is in Trash, with all you typed. Move it out of Trash to edit it."
-        case .tooLarge: "Too large to sync. It’s kept on this Mac only."
+        case .tooLarge: "Too large to save or send. It’s kept on this Mac only."
         case .failed: "Couldn’t be saved. Copy your text somewhere safe."
         case .ended: "You’re signed out, so this can’t be saved. Copy what you need."
         }
@@ -56,8 +56,8 @@ public enum DraftStatus: Equatable, Sendable {
     }
 }
 
-/// Keeps what is typed into one draft. It is on this Mac within a second or so of a change, and
-/// saved to the server after a pause, or at once when its window closes.
+/// Keeps what is typed into one draft, and its files. It is on this Mac within a second or so of a
+/// change, and saved to the server after a pause, or at once when its window closes.
 ///
 /// It only ever reads what the person has typed. Nothing that syncs is put in its place.
 ///
@@ -69,19 +69,27 @@ public final class DraftKeeper {
     public struct Pauses: Sendable {
         /// From the first change not kept, until it is.
         public var keep: @Sendable () async throws -> Void
-        /// From the last change, until the draft is saved to the server.
-        public var save: @Sendable () async throws -> Void
+        /// From the last change, until the draft is saved to the server, given how many bytes that
+        /// would upload.
+        public var save: @Sendable (UInt64) async throws -> Void
 
         public init(
             keep: @escaping @Sendable () async throws -> Void = {
                 try await Task.sleep(for: .milliseconds(700))
             },
-            save: @escaping @Sendable () async throws -> Void = {
-                try await Task.sleep(for: .seconds(4))
+            save: @escaping @Sendable (UInt64) async throws -> Void = {
+                try await Task.sleep(for: Pauses.beforeSaving($0))
             }
         ) {
             self.keep = keep
             self.save = save
+        }
+
+        /// Four seconds, and one more for each 250 KB over the first. Every change to the text
+        /// uploads all of the draft again, so 25 MB waits for a pause of over a minute and a half.
+        /// It is on this Mac within a second whatever its size.
+        public static func beforeSaving(_ bytes: UInt64) -> Duration {
+            .seconds(4) + .seconds(Int64(clamping: bytes / 250_000))
         }
     }
 
@@ -101,6 +109,19 @@ public final class DraftKeeper {
     public private(set) var isInTrash = false
     /// Called when `status` or `isInTrash` changes.
     public var onStatus: () -> Void = {}
+    /// The files attached to it, in order.
+    public private(set) var files: [AttachedFile] {
+        didSet { if files != oldValue { onFiles() } }
+    }
+    /// Called when `files` changes.
+    public var onFiles: () -> Void = {}
+    /// How far its upload has got, if that is large and under way.
+    public private(set) var upload: DraftUpload? {
+        didSet { if upload != oldValue { onUpload() } }
+    }
+    public var onUpload: () -> Void = {}
+    /// The files being copied in. It isn't sent, nor its window closed, until they are there.
+    private var adding: [Task<Void, Never>] = []
 
     private weak var session: Session?
     /// The one it was begun with. The next sign-in's is never given this text: it may be someone
@@ -162,13 +183,14 @@ public final class DraftKeeper {
     /// `opened` is what the engine has just given for it, or what a new one begins with: nothing.
     public init(
         session: Session, mailboxID: Uuid, id: Uuid, opened: DraftContent,
-        pauses: Pauses = Pauses()
+        files: [AttachedFile] = [], pauses: Pauses = Pauses()
     ) {
         self.session = session
         engine = session.engine
         self.mailboxID = mailboxID
         self.id = id
         written = opened
+        self.files = files
         content = { opened }
         self.pauses = pauses
         readState()
@@ -201,7 +223,7 @@ public final class DraftKeeper {
         if isSent { return .nothing }
         guard content().isSame(as: written) else { return .text }
         switch state {
-        case .unknown: return written.isSame(as: Self.nothing) ? .nothing : .text
+        case .unknown: return isEmpty(written) ? .nothing : .text
         case .none: return .nothing
         case .kept(let kept):
             // The store may go with the sign-in, so only the server's copy counts.
@@ -209,6 +231,13 @@ public final class DraftKeeper {
             return kept.place == .here && !kept.isListed ? .wayBack : .nothing
         }
     }
+
+    private func isEmpty(_ content: DraftContent) -> Bool {
+        files.isEmpty && content.isSame(as: Self.nothing)
+    }
+
+    /// What it says and has, for whoever agrees to lose it.
+    public var allOfIt: GivenUp { GivenUp(content: content(), files: files.map(\.id)) }
 
     /// Whether what Drafts has is another Device's now, and nothing written here since is saved
     /// apart from it. Then there is nothing of this one to delete.
@@ -233,6 +262,113 @@ public final class DraftKeeper {
         guard status != .tooLarge, problem != .noMailbox else { return false }
         if case .kept(let kept) = state, kept.place == .here { return true }
         return !content().isSame(as: written)
+    }
+
+    // MARK: - Files
+
+    /// The size of the largest file there is room for.
+    public var room: UInt64 {
+        guard case .kept(let kept) = state else { return Self.mostRoom }
+        return kept.room
+    }
+
+    /// The room in a draft with nothing in it: 25 MB, less what base64 adds.
+    private static let mostRoom: UInt64 = 19_150_000
+
+    /// Attaches a file, once what it holds has been copied. Nothing else waits for that, unless it
+    /// is part of what `add` does. Fails with an `EngineError`, and then the draft is as it was.
+    @discardableResult
+    public func attach(
+        _ source: FileSource, name: String, contentType: String
+    ) async throws -> AttachedFile {
+        guard !hasEnded, !isSent, !isSending, let engine else { throw EngineError.SignedOut }
+        let file = try await engine.attachFile(
+            mailboxId: mailboxID, id: id, name: name, contentType: contentType, source: source)
+        files.append(file)
+        hasNewFiles()
+        return file
+    }
+
+    /// Adds several files by one piece of work, which sending the draft and closing its window wait
+    /// for.
+    @discardableResult
+    public func add(by work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let last = adding.last
+        let task = Task {
+            await last?.value
+            await work()
+        }
+        adding.append(task)
+        Task {
+            await task.value
+            adding.removeAll { $0 == task }
+        }
+        return task
+    }
+
+    /// Takes a file out. `restore` puts it back, until the window closes.
+    @discardableResult
+    public func remove(_ file: AttachedFile) -> Task<Void, Never>? {
+        guard !hasEnded, !isSent, let engine, let at = files.firstIndex(of: file) else {
+            return nil
+        }
+        let before = files
+        files.remove(at: at)
+        return change(from: before) {
+            try await engine.removeFile(mailboxId: $0.mailboxID, id: $0.id, file: file.id)
+        }
+    }
+
+    /// Puts back a file that was taken out, where it was.
+    @discardableResult
+    public func restore(_ file: AttachedFile, at index: Int) -> Task<Void, Never>? {
+        guard !hasEnded, !isSent, let engine, !files.contains(file) else { return nil }
+        let before = files
+        files.insert(file, at: min(index, files.count))
+        return change(from: before) {
+            try await engine.restoreFile(mailboxId: $0.mailboxID, id: $0.id, file: file.id)
+        }
+    }
+
+    /// Where what a file holds is, to be copied and never written.
+    public func path(of file: AttachedFile) -> String? {
+        guard !hasEnded, let engine else { return nil }
+        return try? engine.filePath(mailboxId: mailboxID, id: id, file: file.id)
+    }
+
+    /// Makes a change to the files that shows already. If it can't be made, they are as they were.
+    private func change(
+        from before: [AttachedFile], _ work: @escaping @MainActor (DraftKeeper) async throws -> Void
+    ) -> Task<Void, Never> {
+        // It says "Edited" from now on.
+        saveLater()
+        showStatus()
+        return enqueue { keeper in
+            do {
+                try await work(keeper)
+            } catch {
+                keeper.files = before
+                keeper.fail(error)
+            }
+            keeper.hasNewFiles()
+        }
+    }
+
+    private func hasNewFiles() {
+        isLetGo = false
+        // Where the draft without them was no longer matters.
+        state = .unknown
+        readState()
+        saveLater()
+        showStatus()
+    }
+
+    /// Returns once no file is being copied in.
+    public func addAll() async {
+        while let last = adding.last {
+            await last.value
+            adding.removeAll { $0 == last }
+        }
     }
 
     private var hasEnded: Bool {
@@ -261,8 +397,9 @@ public final class DraftKeeper {
 
     private func saveLater() {
         saving?.cancel()
+        let size = if case .kept(let kept) = state { kept.length } else { UInt64(0) }
         saving = Task { [weak self, pauses] in
-            guard (try? await pauses.save()) != nil, !Task.isCancelled else { return }
+            guard (try? await pauses.save(size)) != nil, !Task.isCancelled else { return }
             self?.saving = nil
             await self?.enqueue { await $0.save() }.value
         }
@@ -271,6 +408,7 @@ public final class DraftKeeper {
     /// Keeps and saves all of it now, what is typed meanwhile included, even if the last try got
     /// nowhere. Returns once that is done or can't be.
     public func finish() async {
+        await addAll()
         repeat {
             endPauses()
             await enqueue { await $0.save() }.value
@@ -280,6 +418,7 @@ public final class DraftKeeper {
     /// Sends it, with what is on screen now. The window is to take no more text by then, nor to
     /// have a word that an input method is part-way through.
     public func send() async -> Sending {
+        await addAll()
         endPauses()
         isSending = true
         var outcome = Sending.failed
@@ -321,7 +460,8 @@ public final class DraftKeeper {
     /// As `finish()`, for a window that is about to go. A draft begun in it, with nothing in it
     /// now, is deleted for good instead, as if it had never been begun.
     public func finishToLeave() async {
-        guard isNew, content().isSame(as: Self.nothing) else { return await finish() }
+        await addAll()
+        guard isNew, isEmpty(content()) else { return await finish() }
         endPauses()
         await enqueue { await $0.takeOut() }.value
     }
@@ -334,7 +474,7 @@ public final class DraftKeeper {
 
     private func takeOut() async {
         readState()
-        guard content().isSame(as: Self.nothing), !hasEnded, !isSent, let engine, let session,
+        guard isEmpty(content()), !hasEnded, !isSent, let engine, let session,
             case .kept = state
         else { return }
         // The engine sees that only what was saved here goes, and not what another Device has made
@@ -350,6 +490,12 @@ public final class DraftKeeper {
             fail(error)
         }
         readState()
+    }
+
+    /// Lets go of the files that were taken out, as the window closes and with it the way to put
+    /// them back.
+    public func forgetRemovedFiles() async {
+        try? await engine?.forgetRemovedFiles(id: id)
     }
 
     /// Forgets what is kept here, once the person has agreed to lose the way back to it.
@@ -431,6 +577,7 @@ public final class DraftKeeper {
             _ = session?.viewsChange
             _ = session?.status
             _ = session?.engine
+            _ = session?.uploadsChange
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
@@ -448,7 +595,12 @@ public final class DraftKeeper {
             state = kept.map { .kept($0) } ?? .none
             // It can have been forgotten under a window opened on it again meanwhile, whose text is
             // then nowhere else.
-            if kept == nil { written = Self.nothing }
+            if kept == nil { (written, files) = (Self.nothing, []) }
+            upload = kept.flatMap { kept in
+                engine.uploads().first {
+                    $0.mailboxId == mailboxID && $0.messageId == kept.messageId
+                }
+            }
         } catch EngineError.SignedOut {
             isRefused = true
         } catch {
@@ -489,6 +641,8 @@ public final class DraftKeeper {
         if hasEnded { return .ended }
         // Not once the text is back to what is kept.
         if problem == .failed, lossNow == .text { return .failed }
+        // Said at once, since only taking something out helps.
+        if case .kept(let kept) = state, kept.isTooLarge { return .tooLarge }
         // Until the pause is over there is nothing to say of where it is. The text is compared
         // last, since there may be a great deal of it.
         if keeping != nil || saving != nil || isComposing() || !content().isSame(as: written) {

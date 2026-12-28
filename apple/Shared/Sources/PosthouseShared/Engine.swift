@@ -9,6 +9,8 @@ public enum EngineEvent: Sendable, Equatable {
     /// These Views have new rows, or rows that changed or went.
     case viewsChanged([MailView])
     case status(SyncStatus)
+    /// A large upload has begun, got further or ended. `Engine.uploads()` says how far each is.
+    case uploadsChanged
     /// The outbox gave up an Action. `Engine.droppedActions()` says which.
     case actionsDropped
     /// The sign-in has ended, and the engine has deleted its data, unless the
@@ -92,6 +94,10 @@ private final class StreamsEvents: Observer {
 
     func status(status: SyncStatus) {
         continuation.yield(.status(status))
+    }
+
+    func uploadsChanged() {
+        continuation.yield(.uploadsChanged)
     }
 
     func actionsDropped() {

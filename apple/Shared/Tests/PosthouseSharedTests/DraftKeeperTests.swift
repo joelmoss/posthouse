@@ -21,7 +21,7 @@ private final class Writing {
             session: session, mailboxID: engine.mailbox.id, id: UUID(), opened: DraftKeeper.nothing,
             pauses: .init(
                 keep: { [keep] in try await keep.wait() },
-                save: { [save] in try await save.wait() }))
+                save: { [save] _ in try await save.wait() }))
         keeper.content = { [weak self] in
             DraftContent(to: "", cc: "", bcc: "", subject: "", text: self?.text ?? "")
         }
@@ -219,7 +219,7 @@ private final class Writing {
     engine.saveError = .DraftTooLarge
     let keeper = DraftKeeper(
         session: session, mailboxID: engine.mailbox.id, id: id, opened: opened,
-        pauses: .init(keep: {}, save: { try await save.wait() }))
+        pauses: .init(keep: {}, save: { _ in try await save.wait() }))
     #expect(keeper.status == .edited)
 
     await waitUntil { save.count == 1 }
