@@ -1354,10 +1354,17 @@ impl Office {
     }
 
     /// Nothing was moved to Trash but what a Mac showed as it deleted that, or what was typed over
-    /// that on the same Mac.
+    /// that on the same Mac. If the save of what it showed was rejected, the draft is what that was
+    /// typed over again, and that goes.
     fn check_trash(&mut self) {
         self.learn();
         let mut may_be = self.deleted.clone();
+        let kept = self.kept_by_a_rejection();
+        for (mac, before, after) in self.typed_over.iter().rev() {
+            if kept.contains(before) && may_be.contains(&(*mac, after.clone())) {
+                may_be.insert((*mac, before.clone()));
+            }
+        }
         for (mac, before, after) in &self.typed_over {
             if may_be.contains(&(*mac, before.clone())) {
                 may_be.insert((*mac, after.clone()));
