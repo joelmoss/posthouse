@@ -526,6 +526,12 @@ public final class Session {
             openURL: openURL)
     }
 
+    /// A web view for the message that a draft quotes, given what the engine calls the draft.
+    public func makeQuoteWebView(for draftID: Uuid, in mailboxID: Uuid) -> MessageWebView? {
+        guard let engine else { return nil }
+        return MessageWebView(quotedBy: draftID, in: mailboxID, engine: engine, report: report)
+    }
+
     /// An `Auth` for this session's server, to sign in with.
     public func makeAuth() throws -> Auth {
         try newAuth(settings.serverURL, settings.app)

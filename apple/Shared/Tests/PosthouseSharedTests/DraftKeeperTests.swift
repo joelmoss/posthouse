@@ -622,3 +622,101 @@ private final class Writing {
     #expect(await writing.keeper.send() == .failed, "signed out")
     #expect(writing.engine.sent.isEmpty)
 }
+
+// MARK: - Replies
+
+/// A reply just begun, whose window shows `content`.
+@MainActor
+private final class Replying {
+    let engine: FakeEngine
+    let session: Session
+    let keeper: DraftKeeper
+    let begun: DraftContent
+    var content: DraftContent
+
+    init() async throws {
+        (session, engine, _) = try aSignedInSession()
+        let message = UUID()
+        engine.replies[message] = .success(aReply())
+        let draft = try await engine.beginReply(
+            mailboxId: engine.mailbox.id, id: UUID(), messageId: message, to: .sender, utcOffset: 0)
+        (begun, content) = (draft.content, draft.content)
+        keeper = DraftKeeper(
+            session: session, mailboxID: engine.mailbox.id, id: draft.id, opened: draft.content,
+            isReply: true)
+        keeper.content = { [weak self] in self?.content ?? DraftKeeper.nothing }
+    }
+
+    func change(_ change: (inout DraftContent) -> Void) {
+        change(&content)
+        keeper.changed()
+    }
+}
+
+@MainActor
+@Test func aReplyThatNobodyHasTouchedLeavesNothing() async throws {
+    let reply = try await Replying()
+    #expect(reply.keeper.status == .new && reply.keeper.loss == .nothing)
+
+    await reply.keeper.finishToLeave()
+
+    #expect(reply.engine.draftCalls.isEmpty)
+    #expect(reply.keeper.loss == .nothing)
+}
+
+/// Who it is to, its subject and its text each count alone.
+@MainActor
+@Test(arguments: [\DraftContent.to, \.cc, \.bcc, \.subject, \.text])
+func anyChangeToAReplyIsKept(part: WritableKeyPath<DraftContent, String> & Sendable) async throws {
+    let reply = try await Replying()
+    reply.change { $0[keyPath: part] += "x@example.org" }
+    #expect(reply.keeper.loss == .text)
+
+    await reply.keeper.finishToLeave()
+
+    #expect(reply.engine.drafts[reply.keeper.id] == reply.content)
+    #expect(reply.engine.draftCalls.last == "save")
+    #expect(reply.keeper.loss == .nothing)
+}
+
+/// Taking out everybody it was to is a change, though it then holds nothing at all.
+@MainActor
+@Test func aReplyToNobodyIsKept() async throws {
+    let reply = try await Replying()
+    reply.change { $0 = DraftKeeper.nothing }
+    await reply.keeper.finishToLeave()
+    #expect(reply.engine.drafts[reply.keeper.id] == DraftKeeper.nothing)
+    #expect(reply.engine.draftCalls.last == "save")
+}
+
+@MainActor
+@Test func aReplyPutBackAsItWasBegunGoes() async throws {
+    let reply = try await Replying()
+    reply.change { $0.text = "Yes" }
+    await reply.keeper.finish()
+    #expect(reply.keeper.status == .saved)
+
+    reply.change { $0 = reply.begun }
+    await reply.keeper.finishToLeave()
+
+    #expect(reply.engine.draftCalls.last == "delete emptied")
+    #expect(reply.engine.draftStates.isEmpty)
+    #expect(reply.keeper.loss == .nothing)
+}
+
+@MainActor
+@Test func aReplyWithOnlyAFileAddedIsKeptWithWhoItIsTo() async throws {
+    let reply = try await Replying()
+    try await reply.keeper.attach(
+        .bytes(bytes: Data([1])), name: "a.txt", contentType: "text/plain")
+    await reply.keeper.finishToLeave()
+    #expect(reply.engine.draftCalls == ["attach a.txt", "save"])
+    #expect(reply.engine.drafts[reply.keeper.id] == reply.begun)
+}
+
+@MainActor
+@Test func aReplyCanBeSentWithNothingTyped() async throws {
+    let reply = try await Replying()
+    #expect(await reply.keeper.send() == .sent)
+    #expect(reply.engine.sent == [reply.begun])
+}

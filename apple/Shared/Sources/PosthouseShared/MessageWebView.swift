@@ -14,12 +14,17 @@ import WebKit
 /// engine, for this Message only. The page never navigates: a clicked web
 /// link goes to `openURL`, and any other link does nothing. The page stays
 /// white in dark mode, as mail is written for one.
+///
+/// A reply shows the message it quotes in one too, below its text. There a link does nothing at
+/// all, since a click is as likely meant for the text.
 @MainActor
 public final class MessageWebView: WKWebView {
     /// Called with the content's height whenever it changes.
     public var onHeightChange: ((CGFloat) -> Void)?
     /// The content's height, once measured.
     public private(set) var contentHeight: CGFloat?
+    /// Whether the content, once measured, takes no room, as when a message says nothing.
+    public private(set) var isEmpty = false
 
     private let navigator: Navigator
     private var html: String?
@@ -28,19 +33,36 @@ public final class MessageWebView: WKWebView {
 
     /// `openURL` opens a clicked web link, in the default browser, and
     /// `report` hears parts the engine failed to serve.
-    public init(
+    public convenience init(
         mailboxID: Uuid, messageID: Uuid, engine: Engine,
         report: @escaping @Sendable (LogLevel, String) -> Void = { _, _ in },
         openURL: @escaping @MainActor (URL) -> Void
     ) {
+        self.init(
+            PartSchemeHandler(
+                mailboxID: mailboxID, messageID: messageID, engine: engine, report: report),
+            openURL: openURL)
+        setAccessibilityLabel("Message")
+    }
+
+    /// For the message that a draft quotes, whose pictures the engine serves as the draft's own.
+    public convenience init(
+        quotedBy draftID: Uuid, in mailboxID: Uuid, engine: Engine,
+        report: @escaping @Sendable (LogLevel, String) -> Void = { _, _ in }
+    ) {
+        self.init(
+            PartSchemeHandler(
+                mailboxID: mailboxID, messageID: draftID, engine: engine, report: report),
+            openURL: nil)
+        setAccessibilityLabel("Quoted message")
+    }
+
+    private init(_ parts: PartSchemeHandler, openURL: (@MainActor (URL) -> Void)?) {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
         // No cookies, storage or cache outlive the app.
         config.websiteDataStore = Self.dataStore
-        config.setURLSchemeHandler(
-            PartSchemeHandler(
-                mailboxID: mailboxID, messageID: messageID, engine: engine, report: report),
-            forURLScheme: PartURL.scheme)
+        config.setURLSchemeHandler(parts, forURLScheme: PartURL.scheme)
         config.userContentController.addUserScript(
             WKUserScript(
                 source: Self.defaultStyleScript, injectionTime: .atDocumentStart,
@@ -66,7 +88,6 @@ public final class MessageWebView: WKWebView {
             scrollView.isScrollEnabled = false
             scrollView.backgroundColor = .white
         #endif
-        setAccessibilityLabel("Message")
     }
 
     @available(*, unavailable)
@@ -105,6 +126,21 @@ public final class MessageWebView: WKWebView {
                 super.scrollWheel(with: event)
             }
         }
+
+        /// Takes nothing that is dropped, which goes to whatever it is in: a draft attaches files.
+        public override func registerForDraggedTypes(_ newTypes: [NSPasteboard.PasteboardType]) {}
+
+        /// Leaves out of a quote's menu what would open or load something, and do nothing there.
+        public override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+            super.willOpenMenu(menu, with: event)
+            guard navigator.openURL == nil else { return }
+            menu.items.removeAll { item in
+                let name = item.identifier?.rawValue ?? ""
+                return ["Open", "Download", "Reload", "Go"].contains {
+                    name.hasPrefix("WKMenuItemIdentifier\($0)")
+                }
+            }
+        }
     #else
         public override func layoutSubviews() {
             let width = bounds.width
@@ -130,11 +166,13 @@ public final class MessageWebView: WKWebView {
             let result = try? await callAsyncJavaScript(
                 Self.measureScript, contentWorld: .defaultClient)
             measuring = false
-            if let height = (result as? NSNumber).map({ CGFloat($0.doubleValue) }),
-                height != contentHeight
-            {
-                contentHeight = height
-                onHeightChange?(height)
+            if let result = result as? [NSNumber], result.count == 2 {
+                let height = CGFloat(result[0].doubleValue)
+                isEmpty = result[1].doubleValue == 0
+                if height != contentHeight {
+                    contentHeight = height
+                    onHeightChange?(height)
+                }
             }
             if measureAgain {
                 measureAgain = false
@@ -151,12 +189,13 @@ public final class MessageWebView: WKWebView {
         // Web fonts that arrive after the load event change the height.
         await document.fonts.ready;
         const body = document.body;
-        if (!body) return 0;
+        if (!body) return [0, 0];
         const range = document.createRange();
         range.selectNodeContents(body);
         const style = getComputedStyle(body);
-        const bottom = range.getBoundingClientRect().bottom + window.scrollY;
-        return Math.ceil(bottom + parseFloat(style.marginBottom) + parseFloat(style.paddingBottom));
+        const rect = range.getBoundingClientRect();
+        const below = parseFloat(style.marginBottom) + parseFloat(style.paddingBottom);
+        return [Math.ceil(rect.bottom + window.scrollY + below), rect.height];
         """
 
     /// Defaults for mail that sets no style of its own, at no specificity,
@@ -178,13 +217,14 @@ public final class MessageWebView: WKWebView {
 /// Lets only the body's own load through, and sends clicked links away.
 @MainActor
 private final class Navigator: NSObject, WKNavigationDelegate, WKUIDelegate {
-    let openURL: @MainActor (URL) -> Void
+    /// Opens a clicked link, or nil if none does anything.
+    let openURL: (@MainActor (URL) -> Void)?
     /// How many body loads are on their way, which are let through.
     var expectedLoads = 0
     var measure: () -> Void = {}
     var reload: () -> Void = {}
 
-    init(openURL: @escaping @MainActor (URL) -> Void) {
+    init(openURL: (@MainActor (URL) -> Void)?) {
         self.openURL = openURL
     }
 
@@ -201,7 +241,7 @@ private final class Navigator: NSObject, WKNavigationDelegate, WKUIDelegate {
         if action.navigationType == .linkActivated, let url = action.request.url,
             case .openInBrowser(let url) = LinkAction(url)
         {
-            openURL(url)
+            openURL?(url)
         }
         return (.cancel, preferences)
     }
@@ -225,7 +265,7 @@ private final class Navigator: NSObject, WKNavigationDelegate, WKUIDelegate {
 }
 
 /// Serves a Message's `posthouse-part:` URLs from the engine, and no other
-/// Message's.
+/// Message's. For a quote, the draft stands for the Message.
 @MainActor
 final class PartSchemeHandler: NSObject, WKURLSchemeHandler {
     private let mailboxID: Uuid

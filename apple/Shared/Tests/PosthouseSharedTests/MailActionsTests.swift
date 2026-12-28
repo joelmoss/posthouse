@@ -1810,3 +1810,36 @@ extension Deletable {
 
     #expect(still() == [seen[2].id])
 }
+
+// MARK: - Replying
+
+@MainActor
+@Test func onlyMailThatIsNeitherADraftNorInTrashCanBeRepliedTo() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let (drafts, trash, junk) = (
+        aLabel("Drafts", .drafts), aLabel("Trash", .trash), aLabel("Junk", .junk)
+    )
+    engine.moreLabels = [drafts, trash, junk]
+    let thread = UUID()
+    let inbox = engine.inboxLabel.id
+    var sending = aMessage(threadID: thread, labels: [drafts.id])
+    sending.isSending = true
+    let messages = [
+        aMessage(threadID: thread, labels: [inbox]),
+        aMessage(threadID: thread, labels: [junk.id]),
+        aMessage(threadID: thread, labels: [inbox, trash.id]),
+        aMessage(threadID: thread, labels: [drafts.id]), sending,
+    ]
+    engine.threadMessages[thread] = messages
+    let mailbox = engine.mailbox.id
+    let actions = session.actions
+
+    #expect(actions.answerable(messages, in: mailbox).map(\.id) == messages.prefix(2).map(\.id))
+    #expect(actions.newestAnswerable(ofThread: thread, in: mailbox)?.id == messages[1].id)
+
+    // At once, though the engine has yet to take it there.
+    actions.move(
+        .delete, mailboxID: mailbox, threadID: thread, messageID: messages[1].id, undo: nil)
+    #expect(actions.newestAnswerable(ofThread: thread, in: mailbox)?.id == messages[0].id)
+    await actions.finish()
+}

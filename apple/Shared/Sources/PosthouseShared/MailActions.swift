@@ -456,6 +456,22 @@ public final class MailActions {
             junk: staying(labels.junk) { !$0.isIn(labels.trash) && !$0.isIn(labels.drafts) })
     }
 
+    /// Those of these Messages that can be replied to, in the same order, once what has been asked
+    /// for is done: neither a draft, sent off or not, nor in Trash.
+    public func answerable(_ messages: [Message], in mailboxID: Uuid) -> [Message] {
+        guard let engine = session?.engine, let labels = try? engine.systemLabels(of: mailboxID)
+        else { return [] }
+        return afterPending(messages, in: mailboxID, labels: labels).filter {
+            !$0.isIn(labels.trash) && !$0.isIn(labels.drafts) && !$0.isSending
+        }
+    }
+
+    /// The Message that replying to a Thread in the list is for: its newest that can be.
+    public func newestAnswerable(ofThread threadID: Uuid, in mailboxID: Uuid) -> Message? {
+        let thread = try? session?.engine?.thread(mailboxId: mailboxID, threadId: threadID)
+        return answerable(thread ?? [], in: mailboxID).last
+    }
+
     /// Whether the Thread is out of the View, or will be once what has been asked for is done,
     /// though a list may show it there until it reloads. One that can't be read counts as staying.
     public func isLeaving(_ view: MailView, threadID: Uuid) -> Bool {

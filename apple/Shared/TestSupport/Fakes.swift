@@ -600,7 +600,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
 
     /// With the lock held.
     private func changeFiles(_ key: [Uuid]) {
-        if _drafts[key] == nil { _drafts[key] = DraftKeeper.nothing }
+        if _drafts[key] == nil { _drafts[key] = begunWith(key) }
         let before = _draftStates[key]
         _draftStates[key] = DraftState(
             messageId: before?.messageId ?? UUID(), place: .here,
@@ -681,7 +681,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             let key = [mailboxId, id]
             let before = _draftStates[key]
             // Nothing in it, or nothing new.
-            if (before == nil ? DraftKeeper.nothing : _drafts[key]) == content { return }
+            if (before == nil ? begunWith(key) : _drafts[key]) == content { return }
             _drafts[key] = content
             _draftStates[key] = DraftState(
                 messageId: before?.messageId ?? UUID(), place: .here,
@@ -708,6 +708,49 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         _draftStates[key]?.isReplaced = false
     }
 
+    /// What a reply to each Message of the first Mailbox begins with. The ID is the app's.
+    public var replies: [Uuid: Result<OpenDraft, EngineError>] = [:]
+    /// Those Messages that a reply to everyone reaches more people for.
+    public var answersEveryone: Set<Uuid> = []
+    /// The replies asked for, in order.
+    public var replyCalls: [ReplyCall] { lock.withLock { _replyCalls } }
+    private var _replyCalls: [ReplyCall] = []
+    /// Runs before each reply begins, as the download of the original does.
+    public var onReply: @Sendable () async -> Void = {}
+    /// The replies begun, which are no drafts until something in them changes.
+    private var _begun: [[Uuid]: OpenDraft] = [:]
+
+    public struct ReplyCall: Equatable, Sendable {
+        public var messageID: Uuid
+        public var to: ReplyTo
+        public var utcOffset: Int32
+    }
+
+    /// With the lock held.
+    private func begunWith(_ key: [Uuid]) -> DraftContent {
+        _begun[key]?.content ?? DraftKeeper.nothing
+    }
+
+    public override func beginReply(
+        mailboxId: Uuid, id: Uuid, messageId: Uuid, to: ReplyTo, utcOffset: Int32
+    ) async throws -> OpenDraft {
+        lock.withLock {
+            _replyCalls.append(ReplyCall(messageID: messageId, to: to, utcOffset: utcOffset))
+        }
+        await onReply()
+        return try lock.withLock {
+            if _isStoreClosed { throw EngineError.SignedOut }
+            guard var begun = try replies[messageId]?.get() else { throw EngineError.NotFound }
+            begun.id = id
+            _begun[[mailboxId, id]] = begun
+            return begun
+        }
+    }
+
+    public override func canReplyToEveryone(mailboxId: Uuid, messageId: Uuid) throws -> Bool {
+        answersEveryone.contains(messageId)
+    }
+
     /// What was sent, in order, each as it was last written.
     public var sent: [DraftContent] { lock.withLock { _sent } }
     /// The names of the files that each of those went with.
@@ -728,7 +771,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             if let sendError { throw sendError }
             let key = [mailboxId, id]
             _draftCalls.append("send")
-            guard let content = _drafts[key] else {
+            guard let content = _drafts[key] ?? _begun[key]?.content else {
                 throw EngineError.SendRefused(refusal: .nobodyNamed)
             }
             _sent.append(content)
@@ -767,7 +810,10 @@ public final class FakeEngine: Engine, @unchecked Sendable {
                 _draftStates[[mailboxId, id]]?.place != .replaced
             else { return nil }
             let files = _files[[mailboxId, id]] ?? []
-            return _drafts[[mailboxId, id]].map { OpenDraft(id: id, content: $0, files: files) }
+            let quote = _begun[[mailboxId, id]]?.quote
+            return _drafts[[mailboxId, id]].map {
+                OpenDraft(id: id, content: $0, files: files, quote: quote)
+            }
         }
         if let kept { return kept }
         await onOpenDraft()
@@ -1155,6 +1201,20 @@ public func aMessage(
         date: receivedAt, from: [from], to: [Person(name: nil, address: "joel@example.com")],
         cc: [], replyTo: [], subject: subject, messageId: nil, snippet: "Hi there",
         attachments: attachments, labels: labels, flags: flags)
+}
+
+/// A reply to Ada, with what she wrote under it.
+public func aReply(
+    to: String = "Ada Lovelace <ada@example.org>", subject: String = "Re: Hello",
+    html: String = "<p>Shall we say one o’clock?</p>", hasRemoteContent: Bool = false
+) -> OpenDraft {
+    OpenDraft(
+        id: UUID(),
+        content: DraftContent(to: to, cc: "", bcc: "", subject: subject, text: ""),
+        quote: Quote(
+            attribution: "On 28 Dec 2026 at 10:04, Ada Lovelace <ada@example.org> wrote:",
+            html: "<!DOCTYPE html><html><body>\(html)</body></html>",
+            hasRemoteContent: hasRemoteContent))
 }
 
 /// A Session signed in to a `FakeEngine`, with its tokens in an in-memory

@@ -155,3 +155,56 @@ import Testing
     #expect(opened == [URL(string: "https://example.org/report")!])
     #expect(view.url?.absoluteString == "about:blank")
 }
+
+// MARK: - The message a draft quotes
+
+/// A click there is as likely meant for the text.
+@MainActor
+@Test func aLinkInAQuoteDoesNothing() async throws {
+    let (_, engine, _) = try aSignedInSession()
+    let view = MessageWebView(quotedBy: UUID(), in: engine.mailbox.id, engine: engine)
+    view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
+    view.show("<!DOCTYPE html><html><body><a id='a' href='https://example.org/'>a</a></body></html>")
+    await waitUntil { view.contentHeight != nil }
+
+    _ = try await view.callAsyncJavaScript(
+        "document.getElementById('a').click()", contentWorld: .defaultClient)
+    try await Task.sleep(for: .milliseconds(200))
+
+    #expect(view.url?.absoluteString == "about:blank")
+}
+
+@MainActor
+@Test func aQuotesPicturesAreServedAsTheDraftsOwn() async throws {
+    let (_, engine, _) = try aSignedInSession()
+    let draft = UUID()
+    let png = try #require(
+        Data(
+            base64Encoded:
+                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAEElEQVR4nGP4z8AARBDqPwA88wX7VZ0X5wAAAABJRU5ErkJggg=="
+        ))
+    engine.parts[draft] = ["1": Part(contentType: "image/png", charset: nil, bytes: png)]
+    let view = MessageWebView(quotedBy: draft, in: engine.mailbox.id, engine: engine)
+    view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
+    view.show(
+        """
+        <!DOCTYPE html><html><body>\
+        <img src="posthouse-part://\(draft.uuidString.lowercased())/1" height="300"></body></html>
+        """)
+    await waitUntil { view.contentHeight != nil }
+
+    let width = try await view.callAsyncJavaScript(
+        "return document.images[0].naturalWidth", contentWorld: .defaultClient)
+    #expect((width as? NSNumber)?.intValue == 2)
+}
+
+@MainActor
+@Test(arguments: [("", true), ("<div></div>", true), ("<p>Hi</p>", false)])
+func aBodyWithNothingInItSaysSo(body: String, isEmpty: Bool) async throws {
+    let (_, engine, _) = try aSignedInSession()
+    let view = MessageWebView(quotedBy: UUID(), in: engine.mailbox.id, engine: engine)
+    view.frame = CGRect(x: 0, y: 0, width: 400, height: 50)
+    view.show("<!DOCTYPE html><html><body>\(body)</body></html>")
+    await waitUntil { view.contentHeight != nil }
+    #expect(view.isEmpty == isEmpty)
+}
