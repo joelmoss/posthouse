@@ -75,6 +75,8 @@ public final class Session {
     public private(set) var viewsChange = ViewsChange(serial: 0, views: [])
     /// Goes up each time a large upload has got further.
     public private(set) var uploadsChange = 0
+    /// Goes up each time the download of an attachment has begun, got further or ended.
+    public private(set) var downloadsChange = 0
     /// The running engine, while signed in.
     public private(set) var engine: Engine?
     /// The changes the engine gave up that the person hasn't been told of, oldest first.
@@ -748,6 +750,7 @@ public final class Session {
                 keepLoss(nil)
             }
         case .uploadsChanged: uploadsChange += 1
+        case .downloadsChanged: downloadsChange += 1
         case .actionsDropped:
             if let engine { readDroppedActions(from: engine) }
         case .signedOut(let reason):

@@ -11,6 +11,9 @@ public enum EngineEvent: Sendable, Equatable {
     case status(SyncStatus)
     /// A large upload has begun, got further or ended. `Engine.uploads()` says how far each is.
     case uploadsChanged
+    /// The download of an attachment has begun, got further or ended.
+    /// `Engine.attachmentDownloads()` says how far each is.
+    case downloadsChanged
     /// The outbox gave up an Action. `Engine.droppedActions()` says which.
     case actionsDropped
     /// The sign-in has ended, and the engine has deleted its data, unless the
@@ -98,6 +101,10 @@ private final class StreamsEvents: Observer {
 
     func uploadsChanged() {
         continuation.yield(.uploadsChanged)
+    }
+
+    func downloadsChanged() {
+        continuation.yield(.downloadsChanged)
     }
 
     func actionsDropped() {

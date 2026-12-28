@@ -935,6 +935,60 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     /// The parts `part` serves, by Message ID and part number.
     public var parts: [Uuid: [String: Part]] = [:]
 
+    /// What each attachment holds, by Message and part. One with none here is `NotFound`.
+    public var attachmentsHeld: [Uuid: [String: Data]] {
+        get { lock.withLock { _attachmentsHeld } }
+        set { lock.withLock { _attachmentsHeld = newValue } }
+    }
+    private var _attachmentsHeld: [Uuid: [String: Data]] = [:]
+    /// Those that are on this Device, by Message. One that is asked for joins them.
+    public var partsHere: [Uuid: Set<String>] {
+        get { lock.withLock { _partsHere } }
+        set { lock.withLock { _partsHere = newValue } }
+    }
+    private var _partsHere: [Uuid: Set<String>] = [:]
+    public var downloading: [AttachmentDownload] = []
+    /// What asking for one that isn't here fails with.
+    public var downloadError: EngineError? {
+        get { lock.withLock { _downloadError } }
+        set { lock.withLock { _downloadError = newValue } }
+    }
+    private var _downloadError: EngineError?
+    /// Runs before each that isn't here is given, as its download does.
+    public var onDownload: @Sendable () async -> Void = {}
+    /// The parts asked for that weren't here, and those cancelled, in order.
+    public var downloaded: [String] { lock.withLock { _downloaded } }
+    private var _downloaded: [String] = []
+    public var cancelled: [String] { lock.withLock { _cancelled } }
+    private var _cancelled: [String] = []
+
+    public override func attachmentsHere(mailboxId: Uuid, messageId: Uuid) throws -> [String] {
+        Array(partsHere[messageId] ?? [])
+    }
+
+    public override func attachmentDownloads() -> [AttachmentDownload] { downloading }
+
+    public override func copyAttachment(
+        mailboxId: Uuid, messageId: Uuid, part: String, to: String
+    ) async throws {
+        if partsHere[messageId]?.contains(part) != true {
+            lock.withLock { _downloaded.append(part) }
+            await onDownload()
+            if lock.withLock({ _cancelled.contains(part) }) { throw EngineError.Cancelled }
+            if let downloadError { throw downloadError }
+        }
+        guard let holds = attachmentsHeld[messageId]?[part] else { throw EngineError.NotFound }
+        guard !FileManager.default.fileExists(atPath: to) else {
+            throw EngineError.Bug(reason: "there is a file there")
+        }
+        try holds.write(to: URL(filePath: to))
+        lock.withLock { _ = _partsHere[messageId, default: []].insert(part) }
+    }
+
+    public override func cancelAttachment(mailboxId: Uuid, messageId: Uuid, part: String) {
+        lock.withLock { _cancelled.append(part) }
+    }
+
     public override func thread(mailboxId: Uuid, threadId: Uuid) throws -> [Message] {
         lock.withLock { _threads[[mailboxId, threadId]] ?? [] }
     }
@@ -1089,13 +1143,14 @@ public func aMessage(
     subject: String = "Hello",
     raw: String = "one",
     labels: [Uuid] = [],
-    flags: [Flag] = []
+    flags: [Flag] = [],
+    attachments: [Attachment] = []
 ) -> Message {
     Message(
         id: UUID(), threadId: threadID, version: 1, raw: raw, size: 100, receivedAt: receivedAt,
         date: receivedAt, from: [from], to: [Person(name: nil, address: "joel@example.com")],
         cc: [], replyTo: [], subject: subject, messageId: nil, snippet: "Hi there",
-        attachments: [], labels: labels, flags: flags)
+        attachments: attachments, labels: labels, flags: flags)
 }
 
 /// A Session signed in to a `FakeEngine`, with its tokens in an in-memory

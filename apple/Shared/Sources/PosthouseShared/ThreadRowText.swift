@@ -17,6 +17,8 @@ public struct ThreadRowText: Equatable, Sendable {
     public var starred: Bool
     /// Whether any of its Messages waits to be sent.
     public var isSending: Bool
+    /// Whether any of its Messages has an attachment.
+    public var hasAttachments: Bool
 
     public init(
         _ row: Row,
@@ -41,6 +43,7 @@ public struct ThreadRowText: Equatable, Sendable {
         unread = row.unread
         starred = row.starred
         isSending = row.isSending
+        hasAttachments = row.hasAttachments
     }
 
     /// The time for today, the weekday for the past week, and the date

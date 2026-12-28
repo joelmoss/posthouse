@@ -77,6 +77,8 @@ public final class Reader {
         didSet { if onScreen != oldValue { watchReading() } }
     }
 
+    /// What those Messages have attached.
+    public let attachments: MessageAttachments
     private let session: Session
     /// All the Thread's Messages, oldest first.
     private var thread: [Message] = []
@@ -119,6 +121,7 @@ public final class Reader {
     ) {
         self.session = session
         self.readingTime = readingTime
+        attachments = MessageAttachments(session: session)
         observe()
     }
 
