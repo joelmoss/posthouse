@@ -121,7 +121,16 @@ sending is off then as well.
 
 On a restore drill's server, stop after step 2.
 
-On the server, each command runs as its service does, with its settings:
+On the Mac, `bin/operator` runs a command on the production server, as its service runs. It needs
+the name `posthouse` in `~/.ssh/config`
+([how](../infra/ansible/README.md#how-ssh-reaches-the-server)):
+
+```sh
+bin/operator list-uncertain
+```
+
+On any other server, such as a restore drill's, and for `send-file`, whose file has to be there, run
+it on that server:
 
 ```sh
 sudo systemd-run --pipe --wait --collect --quiet \

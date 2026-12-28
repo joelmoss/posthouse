@@ -67,13 +67,10 @@ are what bring it back. Each uses an address at another provider.
 Do these in order. The server must already run a version that has `add-own-domain`, and the Mac app
 must be one that shows two Mailboxes.
 
-1. **Add the Domain,** on the server. The second address is the one Joel signs in with now:
+1. **Add the Domain,** from the Mac. The second address is the one Joel signs in with now:
 
    ```sh
-   sudo systemd-run --pipe --wait --collect --quiet \
-     -p User=posthouse -p EnvironmentFile=/etc/posthouse/server.env \
-     /usr/local/lib/posthouse/posthouse-server \
-     add-own-domain joel@posthouse.email <Sign-in address> "our own mail"
+   bin/operator add-own-domain joel@posthouse.email <Sign-in address> "our own mail"
    ```
 
    It says the Address is added, and prints an entry that starts `"posthouse.email": {`. The Mac app
@@ -104,14 +101,10 @@ must be one that shows two Mailboxes.
      After a restore of the database, first
      [settle what was waiting](../../docs/sending-mail.md#after-a-restore), or somebody may get
      a second copy.
-8. **Let it send.** It can't until then, whatever the User's other Workspace may do. On the server,
-   as in step 1:
+8. **Let it send.** It can't until then, whatever the User's other Workspace may do:
 
    ```sh
-   sudo systemd-run --pipe --wait --collect --quiet \
-     -p User=posthouse -p EnvironmentFile=/etc/posthouse/server.env \
-     /usr/local/lib/posthouse/posthouse-server \
-     allow-sending posthouse.email "our own mail"
+   bin/operator allow-sending posthouse.email "our own mail"
    ```
 
    It says the Workspace may send. Send a message from the new Mailbox to another provider, and look

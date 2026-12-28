@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Runs an operator command on the production server, from this Mac, as its
+# service runs: with its own user and settings (docs/sending-mail.md,
+# "Operator commands"). bin/dev operator does the same on the local stack.
+#
+#   bin/operator list-uncertain
+#   bin/operator allow-sending example.com "why it may"
+#
+# It reaches the server with `ssh posthouse`, so ~/.ssh/config needs that
+# name (infra/ansible/README.md, "How SSH reaches the server").
+set -euo pipefail
+
+usage() { sed -n '2,/^set /p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+case "${1:-}" in
+  '' | -*) usage ;;
+  serve | migrate)
+    echo "operator: $1 isn't an operator command. bin/deploy starts the server and migrates." >&2
+    exit 2 ;;
+  send-file)
+    echo "operator: send-file reads a file on the server, so run it there (docs/sending-mail.md)." >&2
+    exit 2 ;;
+esac
+
+# ssh joins its arguments into one line for the server's shell, so each is
+# quoted: a reason has spaces in it, and may have quotes or a $, which systemd
+# would otherwise expand too.
+command='sudo systemd-run --pipe --wait --collect --quiet --expand-environment=no'
+command+=' -p User=posthouse -p EnvironmentFile=/etc/posthouse/server.env'
+command+=' /usr/local/lib/posthouse/posthouse-server'
+quote="'\\''"
+for argument in "$@"; do
+  command+=" '${argument//\'/$quote}'"
+done
+exec ssh -n posthouse "$command"

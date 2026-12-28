@@ -37,6 +37,17 @@ server has a new key: remove the old one first with
 from the tailnet in Tailscale's admin console too: while it's there, a new
 one with the same name joins as `mx1-1`, which Ansible won't find.
 
+By hand, `ssh posthouse` reaches the production server, once this is in
+`~/.ssh/config` on the Mac, with the names from `posthouse-ops`.
+`bin/operator` needs it too:
+
+```
+Host posthouse
+  HostName mx1.<posthouse_tailnet_domain>
+  User <posthouse_admin_user>
+  HostKeyAlias mx1.posthousemail.net
+```
+
 ## What it sets up
 
 `site.yml` runs these, in order:
