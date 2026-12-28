@@ -120,6 +120,108 @@ async fn a_message_sent_to_a_local_address_reaches_the_store_through_a_nudge(db:
     assert!(warnings.is_empty(), "{warnings:#?}");
 }
 
+/// The User's second Workspace is made while the app runs, and its Mailbox is taken away again.
+/// Nothing done in one Mailbox reaches the other, though both have the same message.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_second_workspaces_mailbox_comes_and_goes_beside_the_first(db: PgPool) {
+    const OFFICE: &str = "joel@office.example";
+    let home = mailbox_at(&db, ADDRESS).await;
+    let server = serve(&db).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, recorder) = signed_in_at(&server.url, dir.path().join("mac")).await;
+    let store = engine.store().unwrap();
+    let conn = &mut setup(&db).await;
+    let user: Uuid = sqlx::query_scalar("SELECT id FROM users")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+
+    // Only a Nudge can tell the engine, as nothing asks it to sync.
+    let office = mailbox_for(conn, user, "Office", OFFICE).await;
+    let listed = || -> Vec<(Uuid, Option<String>)> {
+        let mailboxes = store.mailboxes().unwrap().into_iter();
+        mailboxes.map(|m| (m.id, m.primary_address)).collect()
+    };
+    let both = [
+        (home, Some(ADDRESS.to_owned())),
+        (office, Some(OFFICE.to_owned())),
+    ];
+    recorder.wait_for(|| listed() == both).await;
+
+    server
+        .deliver_to(&[ADDRESS, OFFICE], "To us both", None)
+        .await;
+    for mailbox in [home, office] {
+        recorder
+            .wait_for(|| subjects(&store, mailbox) == ["To us both"])
+            .await;
+    }
+    let label = |mailbox, role| {
+        let labels = store.labels(mailbox).unwrap().into_iter();
+        labels
+            .into_iter()
+            .find(|l| l.role == Some(role))
+            .unwrap()
+            .id
+    };
+    let messages = |mailbox, role| -> Vec<Message> {
+        let view = View {
+            mailbox_id: mailbox,
+            label_id: label(mailbox, role),
+        };
+        let rows = store.rows(view, 0, 10).unwrap().into_iter();
+        rows.flat_map(|row| store.thread(mailbox, row.thread_id).unwrap())
+            .collect()
+    };
+
+    let mine = messages(office, LabelRole::Inbox).remove(0).id;
+    let delete = LabelChange {
+        message_ids: vec![mine],
+        add: vec![label(office, LabelRole::Trash)],
+        remove: vec![],
+    };
+    engine
+        .change_labels(office, vec![delete], None)
+        .await
+        .unwrap();
+    // Each draft is from its own Mailbox.
+    for (mailbox, text) in [(home, "from home"), (office, "from the office")] {
+        let draft = Uuid::now_v7();
+        engine
+            .write_draft(mailbox, draft, letter(text))
+            .await
+            .unwrap();
+        engine.save_draft(mailbox, draft).await.unwrap();
+    }
+    recorder
+        .wait_for(|| recorder.idle() && store.mailboxes_waiting().unwrap().is_empty())
+        .await;
+    assert_eq!(subjects(&store, home), ["To us both"]);
+    assert_eq!(messages(home, LabelRole::Trash), []);
+    assert_eq!(messages(office, LabelRole::Trash)[0].id, mine);
+    for (mailbox, address) in [(home, ADDRESS), (office, OFFICE)] {
+        let drafts = messages(mailbox, LabelRole::Drafts);
+        let from: Vec<&str> = drafts.iter().map(|m| m.from[0].address.as_str()).collect();
+        assert_eq!(from, [address]);
+    }
+
+    sqlx::query("DELETE FROM mailbox_access WHERE mailbox_id = $1")
+        .bind(office)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    recorder.wait_for(|| listed() == both[..1]).await;
+    assert_eq!(subjects(&store, home), ["To us both"]);
+    server.deliver("Still here").await;
+    recorder
+        .wait_for(|| subjects(&store, home).contains(&"Still here".to_owned()))
+        .await;
+
+    engine.stop().await;
+    let warnings = recorder.warnings.lock().unwrap().clone();
+    assert!(warnings.is_empty(), "{warnings:#?}");
+}
+
 /// A restore from a backup made before the Device signed in: the engine keeps
 /// its store, and the same User's next sign-in opens it and resyncs.
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -1907,13 +2009,18 @@ impl Server {
 
     /// As [`Server::deliver`], in answer to the message with this Message-ID.
     async fn deliver_reply(&self, subject: &str, to: Option<&str>) {
+        self.deliver_to(&[ADDRESS], subject, to).await;
+    }
+
+    /// As [`Server::deliver_reply`], to each of these Addresses at once.
+    async fn deliver_to(&self, addresses: &[&str], subject: &str, to: Option<&str>) {
         let in_reply_to = to.map_or(String::new(), |id| format!("In-Reply-To: {id}\r\n"));
         let raw = format!(
             "Received: from mail.example.org (mail.example.org [192.0.2.1])\r\n\
              \tby mx.posthouse.test (Postfix) with ESMTP id 17B40C6D19\r\n\
              \tfor <{ADDRESS}>; Fri, 04 Dec 2026 19:26:09 +0000 (UTC)\r\n\
              From: Ada Lovelace <ada@example.org>\r\n\
-             To: {ADDRESS}\r\n\
+             To: {}\r\n\
              Subject: {subject}\r\n\
              Message-ID: <{}@example.org>\r\n\
              {in_reply_to}\
@@ -1922,12 +2029,14 @@ impl Server {
              X-Spamd-Result: default: False [0.40 / 15.00];\r\n\
              \r\n\
              Are we still on?\r\n",
+            addresses.join(", "),
             Uuid::new_v4()
         );
+        let recipients: Vec<String> = addresses.iter().map(|a| (*a).to_owned()).collect();
         let outcomes = Ingest::new(self.db.clone(), self.storage.clone())
-            .deliver(Bytes::from(raw), &[ADDRESS.into()])
+            .deliver(Bytes::from(raw), &recipients)
             .await;
-        assert_eq!(outcomes, [Outcome::Delivered]);
+        assert_eq!(outcomes, vec![Outcome::Delivered; addresses.len()]);
     }
 }
 
@@ -2008,8 +2117,14 @@ async fn mailbox_at(db: &PgPool, address: &str) -> Uuid {
     .fetch_one(&mut *conn)
     .await
     .unwrap();
+    mailbox_for(conn, user, "Moss household", address).await
+}
+
+/// A Workspace of this name that the User is in, and their Mailbox in it, as [`mailbox_at`] makes.
+async fn mailbox_for(conn: &mut PgConnection, user: Uuid, name: &str, address: &str) -> Uuid {
     let workspace: Uuid =
-        sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ('Moss household') RETURNING id")
+        sqlx::query_scalar("INSERT INTO workspaces (name) VALUES ($1) RETURNING id")
+            .bind(name)
             .fetch_one(&mut *conn)
             .await
             .unwrap();
