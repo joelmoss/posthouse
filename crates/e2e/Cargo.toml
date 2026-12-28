@@ -14,7 +14,9 @@ workspace = true
 fastrand = "2.5.0"
 axum = "0.8.9"
 bytes = "1.12.2"
+futures = "0.3.34"
 posthouse-engine = { path = "../engine" }
+posthouse-mime = { path = "../mime" }
 posthouse-protocol = { path = "../protocol" }
 posthouse-server = { path = "../server" }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-none", "postgres", "uuid", "macros", "migrate"] }

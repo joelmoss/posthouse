@@ -1472,27 +1472,90 @@ async fn files_reach_another_device_and_whoever_they_are_sent_to(db: PgPool) {
     let waits = || !mac.messages(LabelRole::Inbox).is_empty();
     mac.recorder.wait_for(waits).await;
     let received = mac.messages(LabelRole::Inbox).remove(0);
-    // As it is opened, which downloads it.
-    let opened = mac.engine.body(mac.mailbox, received.id, false).await;
-    opened.unwrap();
-    let mut came = Vec::new();
-    for about in received.attachments {
-        let part = mac.engine.part(mac.mailbox, received.id, about.part);
-        let part = part.await.unwrap();
-        assert_eq!(about.size, part.bytes.len() as i64);
-        came.push((
-            about.filename.unwrap(),
-            about.content_type,
-            part.bytes.to_vec(),
-        ));
-    }
     let as_sent = as_had.map(|(name, kind, holds)| {
         let kind = kind.split(';').next().unwrap().to_owned();
         (name, kind, holds)
     });
-    assert!(came == as_sent, "the same as it was sent");
+    // Opening it leaves the large one out.
+    let opened = mac.engine.body(mac.mailbox, received.id, false).await;
+    assert!(opened.unwrap().html.contains("hello again"));
+    assert_eq!(mac.here(&received), ["4"], "only the empty one");
+    assert!(mac.attached(&received).await == as_sent, "as it was sent");
+    assert_eq!(mac.here(&received), ["2", "3", "4"]);
+    let sent = phone.messages(LabelRole::Sent).remove(0);
+    assert!(phone.attached(&sent).await == as_sent, "as it was sent");
     let charset = "Content-Type: text/csv; charset=windows-1252\r\n";
     assert!(handed[0].message.contains(charset));
+}
+
+/// Once while it is waited for, and once more with the app quit meanwhile.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_attachment_cut_off_goes_on_from_there_and_after_a_restart(db: PgPool) {
+    let office = Office::open(&db).await;
+    let mac = office.device("mac").await;
+    let film = random_bytes(4_000_000);
+    let mut raw = b"X-Rspamd-Action: no action\r\n\
+        X-Spamd-Result: default: False [0.40 / 15.00];\r\n\
+        From: ada@example.org\r\nTo: joel@example.com\r\nSubject: Film\r\n\
+        Message-ID: <film@example.org>\r\nDate: Fri, 04 Dec 2026 09:00:00 +0000\r\n\
+        Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nHere it is.\r\n\
+        --b\r\nContent-Type: video/quicktime; name=film.mov\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\n"
+        .to_vec();
+    posthouse_mime::encode_lines(&film, &mut raw);
+    raw.extend_from_slice(b"\r\n--b--\r\n");
+    let ingest = Ingest::new(office.server.db.clone(), office.server.storage.clone());
+    let outcomes = ingest.deliver(raw.into(), &[ADDRESS.to_owned()]).await;
+    assert_eq!(outcomes, [Outcome::Delivered]);
+    let waits = || !mac.messages(LabelRole::Inbox).is_empty();
+    mac.recorder.wait_for(waits).await;
+    let received = mac.messages(LabelRole::Inbox).remove(0);
+    let sends = &office.server.sends;
+    let cut_after = |bytes, line: &Line| {
+        *sends.cutting_parts.lock().unwrap() = Some((bytes, line.is_up.clone()));
+    };
+
+    cut_after(1_000_000, &mac.line);
+    let to = office.dir.path().join("film.mov");
+    let asked = |to: &PathBuf| {
+        let part = received.attachments[0].part.clone();
+        mac.engine
+            .copy_attachment(mac.mailbox, received.id, part, to.clone())
+    };
+    let mut waiting = Box::pin(asked(&to));
+    let cut = mac.line.until_cut();
+    tokio::select! {
+        ended = &mut waiting => panic!("it ended: {ended:?}"),
+        () = cut => {}
+    }
+    cut_after(1_000_000, &mac.line);
+    mac.come_back();
+    tokio::select! {
+        ended = &mut waiting => panic!("it ended: {ended:?}"),
+        () = mac.line.until_cut() => {}
+    }
+    drop(waiting);
+    let mac = office.relaunched("mac", mac).await;
+    assert_eq!(mac.here(&received), Vec::<String>::new());
+    mac.come_back();
+
+    let came = mac.attached(&received).await;
+
+    let name = "film.mov".to_owned();
+    assert!(came == [(name, "video/quicktime".to_owned(), film)]);
+    let ranges = sends.ranges.lock().unwrap().clone();
+    let from = |range: &String| -> u64 {
+        let from = range
+            .strip_prefix("bytes=")
+            .and_then(|r| r.strip_suffix('-'));
+        from.map_or(0, |from| from.parse().unwrap())
+    };
+    let from: Vec<u64> = ranges.iter().map(from).collect();
+    assert_eq!(from[0], 0);
+    assert!(from.is_sorted(), "{from:?}");
+    let last = *from.last().unwrap();
+    assert!((1_000_000..=2_000_000).contains(&last), "{from:?}");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -1845,6 +1908,29 @@ impl OnLine {
         files.collect()
     }
 
+    /// Each attachment of the Message, as the app gets it: its name, its type and what it holds.
+    async fn attached(&self, message: &Message) -> Vec<(String, String, Vec<u8>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut came = Vec::new();
+        for about in message.attachments.clone() {
+            let to = dir.path().join(&about.part);
+            let copy =
+                self.engine
+                    .copy_attachment(self.mailbox, message.id, about.part, to.clone());
+            copy.await.unwrap();
+            let holds = std::fs::read(to).unwrap();
+            assert_eq!(about.size, holds.len() as i64);
+            came.push((about.filename.unwrap(), about.content_type, holds));
+        }
+        came
+    }
+
+    /// Which of them are on the Device.
+    fn here(&self, message: &Message) -> Vec<String> {
+        let here = self.engine.attachments_here(self.mailbox, message.id);
+        here.unwrap()
+    }
+
     async fn send(&self, draft: Uuid) {
         self.engine.send_draft(self.mailbox, draft).await.unwrap();
     }
@@ -2022,6 +2108,32 @@ struct Sends {
     parts: Mutex<Vec<String>>,
     /// How many more parts are answered before the line is cut, and that line.
     cutting: Mutex<Option<(usize, watch::Sender<bool>)>>,
+    /// The `Range` of each download of an attachment, empty for the whole.
+    ranges: Mutex<Vec<String>>,
+    /// How many bytes of the next are answered before the line is cut, and that line.
+    cutting_parts: Mutex<Option<(usize, watch::Sender<bool>)>>,
+}
+
+/// Notes the download of an attachment, and cuts it off if a test asked for that.
+async fn cut_part(sends: &Sends, request: Request, next: Next) -> Response {
+    let range = request.headers().get("range");
+    let range = range.map_or(String::new(), |range| range.to_str().unwrap().to_owned());
+    sends.ranges.lock().unwrap().push(range);
+    let answer = next.run(request).await;
+    let Some((most, is_up)) = sends.cutting_parts.lock().unwrap().take() else {
+        return answer;
+    };
+    let (parts, body) = answer.into_parts();
+    let body = to_bytes(body, usize::MAX).await.unwrap();
+    let first = futures::stream::iter([Ok::<_, std::io::Error>(body.slice(..most))]);
+    let cut = futures::stream::once(async move {
+        // Once what went before is through.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        is_up.send_replace(false);
+        std::future::pending().await
+    });
+    let body = futures::StreamExt::chain(first, cut);
+    Response::from_parts(parts, axum::body::Body::from_stream(body))
 }
 
 /// Notes each part of an upload, and loses the answer to one if a test asked for that.
@@ -2052,6 +2164,9 @@ async fn lose_part(sends: &Sends, request: Request, next: Next) -> Response {
 async fn lose(State(sends): State<Arc<Sends>>, request: Request, next: Next) -> Response {
     if request.method() == Method::PUT && request.uri().path().contains("/raw/") {
         return lose_part(&sends, request, next).await;
+    }
+    if request.uri().path().contains("/parts/") {
+        return cut_part(&sends, request, next).await;
     }
     if !request.uri().path().ends_with("/actions") {
         return next.run(request).await;
