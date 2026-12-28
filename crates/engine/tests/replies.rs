@@ -1,0 +1,586 @@
+//! Replies (docs/engine.md, "Replies"), against the fake server.
+
+#[allow(dead_code)]
+mod support;
+
+use std::time::Duration;
+
+use posthouse_engine::engine::EngineError;
+use posthouse_engine::store::{DraftContent, DraftPlace, FileSource, OpenDraft, ReplyTo};
+use posthouse_mime::{build_draft, read_draft_and_files};
+use posthouse_protocol::{Change, Flag, LabelRole, Message};
+use support::mac::{LOGO, Mac, assert_quotes, is_put, original, server};
+use uuid::Uuid;
+
+/// A Mac that has a message to answer.
+async fn with_original() -> (Mac, Message) {
+    let (server, mailbox) = server();
+    let message = server.deliver_parsed(mailbox, &original(), LabelRole::Inbox);
+    (Mac::on(&server, mailbox).await, message)
+}
+
+fn with_text(begun: &OpenDraft, text: &str) -> DraftContent {
+    DraftContent {
+        text: text.into(),
+        ..begun.content.clone()
+    }
+}
+
+trait Replies {
+    async fn put(&self, id: Uuid, content: DraftContent);
+    async fn settle(&self);
+    fn raws(&self) -> Vec<String>;
+    fn answers(&self) -> Vec<Option<Uuid>>;
+    fn thread_of(&self, message: Uuid) -> Uuid;
+}
+
+impl Replies for Mac {
+    async fn put(&self, id: Uuid, content: DraftContent) {
+        let writing = self.engine.write_draft(self.mailbox, id, content);
+        writing.await.unwrap();
+    }
+
+    /// Everything that waits has been answered, and what that did is here.
+    async fn settle(&self) {
+        for _ in 0..5 {
+            self.engine.sync_now();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        assert_eq!(self.unsent(), 0);
+    }
+
+    /// The raw message of each draft on the server.
+    fn raws(&self) -> Vec<String> {
+        self.server.drafts(self.mailbox).into_values().collect()
+    }
+
+    /// The Message that each `send` named.
+    fn answers(&self) -> Vec<Option<Uuid>> {
+        let acted = self.server.acted(self.mailbox).into_iter();
+        let answers = acted.filter_map(|action| match action.change {
+            Change::Send { answers, .. } => Some(answers),
+            _ => None,
+        });
+        answers.collect()
+    }
+
+    fn thread_of(&self, message: Uuid) -> Uuid {
+        let thread = self.store().thread_of(self.mailbox, message).unwrap();
+        thread.unwrap()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_begins_with_whom_it_goes_to_and_the_original_under_it() {
+    let (mac, message) = with_original().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    assert_eq!(begun.id, id);
+    let expected = DraftContent {
+        to: "Grace Hopper <grace@example.org>".into(),
+        subject: "Re: Lunch".into(),
+        ..DraftContent::default()
+    };
+    assert_eq!(begun.content, expected);
+    assert_eq!(begun.files, []);
+    let quote = begun.quote.unwrap();
+    let line = "On 28 Dec 2026 at 10:04, Grace Hopper <grace@example.org> wrote:";
+    assert_eq!(quote.attribution, line);
+    assert!(!quote.has_remote_content);
+    assert!(quote.html.contains("<p style=\"color:red\">On Friday?</p>"));
+    let picture = format!("<img src=\"posthouse-part://{id}/1\">");
+    assert!(quote.html.contains(&picture), "{}", quote.html);
+    assert!(!quote.html.contains("wrote:"));
+
+    let part = mac.engine.part(mac.mailbox, id, "1".into()).await.unwrap();
+    assert_eq!((&*part.content_type, &*part.bytes), ("image/png", LOGO));
+    for none in ["2", "0", "1.1", "-1", "x", ""] {
+        let part = mac.engine.part(mac.mailbox, id, none.into()).await;
+        assert_eq!(part, Err(EngineError::NotFound), "{none}");
+    }
+    let elsewhere = mac.engine.part(Uuid::now_v7(), id, "1".into()).await;
+    assert_eq!(elsewhere, Err(EngineError::NotFound));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_untouched_reply_leaves_nothing() {
+    let (mut mac, message) = with_original().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, begun.content.clone()).await;
+    mac.save(id).await;
+    assert_eq!(mac.store().draft_state(mac.mailbox, id).unwrap(), None);
+    assert_eq!(mac.unsent(), 0);
+    assert_eq!(mac.store().stranded_drafts().unwrap(), []);
+    assert_eq!(mac.kept_files(), 1);
+    // Its window closes.
+    mac.engine
+        .delete_emptied_draft(mac.mailbox, id)
+        .await
+        .unwrap();
+    mac.engine.forget_removed_files(id).await.unwrap();
+    assert_eq!(mac.kept_files(), 0);
+    mac.settle().await;
+    assert_eq!((mac.raws(), mac.rows(LabelRole::Drafts).len()), (vec![], 0));
+
+    // Or the app is killed.
+    mac.reply(id, message.id, ReplyTo::Sender).await;
+    assert_eq!(mac.kept_files(), 1);
+    mac.killed().await;
+    assert_eq!(mac.kept_files(), 0);
+    assert_eq!(mac.store().draft_state(mac.mailbox, id).unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn any_change_makes_it_a_draft_with_its_quote() {
+    let (mac, message) = with_original().await;
+    let recipients = Uuid::now_v7();
+    let begun = mac.reply(recipients, message.id, ReplyTo::Sender).await;
+    let to = String::new();
+    mac.put(
+        recipients,
+        DraftContent {
+            to,
+            ..begun.content
+        },
+    )
+    .await;
+    mac.save(recipients).await;
+
+    let file = Uuid::now_v7();
+    mac.reply(file, message.id, ReplyTo::Sender).await;
+    let holds = FileSource::Bytes(b"menu".to_vec());
+    let kind = "text/plain".to_owned();
+    let attaching = mac
+        .engine
+        .attach_file(mac.mailbox, file, "menu.txt".into(), kind, holds);
+    let attached = attaching.await.unwrap();
+    mac.save(file).await;
+    // The quote's picture is no attachment, here or as the server has it.
+    let message_id = mac.message(file);
+    let shown = mac.shown(message_id).attachments;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(
+        (shown[0].filename.as_deref(), shown[0].size),
+        (Some("menu.txt"), 4)
+    );
+    assert_eq!(
+        mac.store().draft_files(mac.mailbox, file).unwrap(),
+        [attached]
+    );
+    mac.settle().await;
+    let raws = mac.raws();
+    assert_eq!(raws.len(), 2);
+    let files: usize = raws
+        .iter()
+        .map(|raw| assert_quotes(raw.as_bytes()).len())
+        .sum();
+    assert_eq!(files, 1);
+    assert_eq!(mac.shown(message_id).attachments, shown);
+    // How long it is counts the picture too.
+    let state = mac.store().draft_state(mac.mailbox, file).unwrap().unwrap();
+    assert!(raws.iter().any(|raw| raw.len() as u64 == state.length));
+}
+
+#[tokio::test(start_paused = true)]
+async fn it_shows_in_the_thread_it_answers_before_the_server_has_it_and_after() {
+    let (mac, message) = with_original().await;
+    mac.engine
+        .body(mac.mailbox, message.id, false)
+        .await
+        .unwrap();
+    mac.go_offline().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.save(id).await;
+    let draft = mac.message(id);
+    let check = |mac: &Mac| {
+        assert_eq!(mac.thread_of(draft), message.thread_id);
+        let thread = mac.store().thread(mac.mailbox, message.thread_id).unwrap();
+        let ids: Vec<Uuid> = thread.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [message.id, draft]);
+        assert!(thread.iter().all(|m| m.thread_id == message.thread_id));
+        let drafts = mac.rows(LabelRole::Drafts);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(
+            (drafts[0].thread_id, drafts[0].message_count),
+            (message.thread_id, 2)
+        );
+        assert_eq!(mac.rows(LabelRole::Inbox).len(), 1);
+        let listed = mac
+            .store()
+            .listed_message(mac.view(LabelRole::Drafts), message.thread_id);
+        assert_eq!(listed.unwrap(), Some(draft));
+        assert_eq!(mac.store().thread(mac.mailbox, draft).unwrap(), []);
+    };
+    check(&mac);
+    // What is done to it meanwhile shows there too.
+    let starring = mac
+        .engine
+        .set_flag(mac.mailbox, vec![draft], Flag::Starred, true, None);
+    starring.await.unwrap();
+    assert!(mac.rows(LabelRole::Drafts)[0].starred);
+    mac.go_online().await;
+    mac.settle().await;
+    check(&mac);
+
+    // As it waits to be sent, and once it has been.
+    mac.engine.send_draft(mac.mailbox, id).await.unwrap();
+    assert!(mac.rows(LabelRole::Inbox)[0].is_sending);
+    mac.settle().await;
+    let sent = mac.rows(LabelRole::Sent);
+    assert_eq!((sent.len(), sent[0].thread_id), (1, message.thread_id));
+    assert_eq!(mac.rows(LabelRole::Drafts).len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_the_server_puts_in_no_thread_shows_in_its_own() {
+    for (role, subject) in [(LabelRole::Junk, "Re: Lunch"), (LabelRole::Inbox, "Dinner")] {
+        let (server, mailbox) = server();
+        let message = server.deliver_parsed(mailbox, &original(), role);
+        let mac = Mac::on(&server, mailbox).await;
+        let id = Uuid::now_v7();
+        let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+        mac.go_offline().await;
+        let subject = subject.to_owned();
+        mac.put(
+            id,
+            DraftContent {
+                subject,
+                ..with_text(&begun, "Yes.")
+            },
+        )
+        .await;
+        mac.save(id).await;
+        let draft = mac.message(id);
+        assert_eq!(mac.thread_of(draft), draft);
+        assert_eq!(mac.rows(LabelRole::Drafts)[0].thread_id, draft);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn it_shows_alone_once_what_it_answers_has_gone() {
+    let (mac, message) = with_original().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.server.fail_always(is_put, Duration::ZERO, None);
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.save(id).await;
+    let draft = mac.message(id);
+    assert_eq!(mac.thread_of(draft), message.thread_id);
+    mac.server.delete(mac.mailbox, message.id);
+    mac.engine.sync_now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(mac.rows(LabelRole::Inbox).len(), 0);
+    assert_eq!(mac.thread_of(draft), draft);
+    assert_eq!(mac.rows(LabelRole::Drafts)[0].thread_id, draft);
+    assert_eq!(mac.rows(LabelRole::Drafts)[0].message_count, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn it_opens_again_here_and_on_another_mac_and_names_what_it_answers() {
+    let (mut mac, message) = with_original().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.save(id).await;
+    mac.settle().await;
+    mac.killed().await;
+    mac.idle_after(|| mac.engine.start()).await;
+    let draft = mac.message(id);
+    let opened = mac.open(draft).await;
+    assert_eq!((opened.id, &opened.quote), (id, &begun.quote));
+    assert_eq!(opened.content, with_text(&begun, "Yes."));
+
+    let other = Mac::on(&mac.server, mac.mailbox).await;
+    let theirs = other.open(draft).await;
+    assert_eq!(theirs.content, opened.content);
+    let (quote, own) = (theirs.quote.unwrap(), begun.quote.unwrap());
+    assert_eq!(quote.attribution, own.attribution);
+    let html = own.html.replace(&id.to_string(), &theirs.id.to_string());
+    assert_eq!(quote.html, html);
+    let part = other
+        .engine
+        .part(other.mailbox, theirs.id, "1".into())
+        .await;
+    assert_eq!(part.unwrap().bytes, LOGO);
+
+    other
+        .put(theirs.id, with_text(&opened, "Yes, at noon."))
+        .await;
+    other.save(theirs.id).await;
+    other.settle().await;
+    let [raw] = &other.raws()[..] else {
+        panic!("one draft");
+    };
+    assert_quotes(raw.as_bytes());
+    other
+        .engine
+        .send_draft(other.mailbox, theirs.id)
+        .await
+        .unwrap();
+    other.settle().await;
+    assert_eq!(other.answers(), [Some(message.id)]);
+    mac.settle().await;
+    assert!(mac.shown(message.id).flags.contains(&Flag::Answered));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sending_it_with_nothing_typed_sends_the_quote() {
+    let (mac, message) = with_original().await;
+    let id = Uuid::now_v7();
+    mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.engine.send_draft(mac.mailbox, id).await.unwrap();
+    // The Message is gone from the server by the time it goes, which stops nothing.
+    mac.settle().await;
+    assert_eq!(mac.answers(), [Some(message.id)]);
+    let mut sent = Vec::new();
+    mac.server
+        .edit(mac.mailbox, |held| sent = held.done.delivered.clone());
+    assert_quotes(&mac.server.raw(&sent[0]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_answers_nothing_here_still_goes() {
+    let (mac, message) = with_original().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.save(id).await;
+    mac.settle().await;
+    let draft = mac.message(id);
+    mac.server.delete(mac.mailbox, message.id);
+    let other = Mac::on(&mac.server, mac.mailbox).await;
+    let theirs = other.open(draft).await.id;
+    other
+        .engine
+        .send_draft(other.mailbox, theirs)
+        .await
+        .unwrap();
+    other.settle().await;
+    assert_eq!(other.answers(), [None]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_macs_that_edit_one_reply_keep_both_with_their_quotes() {
+    let (mac, message) = with_original().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.save(id).await;
+    mac.settle().await;
+    let other = Mac::on(&mac.server, mac.mailbox).await;
+    let theirs = other.open(mac.message(id)).await;
+    mac.put(id, with_text(&begun, "Mine")).await;
+    other.put(theirs.id, with_text(&begun, "Theirs")).await;
+    mac.save(id).await;
+    mac.settle().await;
+    other.save(theirs.id).await;
+    other.settle().await;
+    let raws = mac.raws();
+    let mut texts = Vec::new();
+    for raw in &raws {
+        assert_quotes(raw.as_bytes());
+        texts.push(read_draft_and_files(raw.as_bytes()).unwrap().0.text);
+    }
+    texts.sort();
+    assert_eq!(texts, ["Mine", "Theirs"]);
+    // The copy goes on as a message of its own, and answers the same.
+    other
+        .put(theirs.id, with_text(&begun, "Theirs again"))
+        .await;
+    other
+        .engine
+        .send_draft(other.mailbox, theirs.id)
+        .await
+        .unwrap();
+    mac.engine.send_draft(mac.mailbox, id).await.unwrap();
+    other.settle().await;
+    mac.settle().await;
+    assert_eq!(mac.answers(), [Some(message.id); 2]);
+    let mut sent = Vec::new();
+    mac.server
+        .edit(mac.mailbox, |held| sent = held.done.delivered.clone());
+    let headers = sent.iter().map(|raw| {
+        let raw = mac.server.raw(raw);
+        assert_quotes(&raw);
+        read_draft_and_files(&raw).unwrap().0.message_id
+    });
+    let headers: std::collections::HashSet<String> = headers.collect();
+    assert_eq!(headers.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_typed_after_it_was_sent_or_let_go_is_a_reply_too() {
+    let (mac, message) = with_original().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.go_offline().await;
+    mac.engine.send_draft(mac.mailbox, id).await.unwrap();
+    // As it waits.
+    mac.put(id, with_text(&begun, "And bring Ada.")).await;
+    mac.save(id).await;
+    mac.go_online().await;
+    mac.settle().await;
+    assert_eq!(mac.raws().len(), 1);
+    assert_quotes(mac.raws()[0].as_bytes());
+    // Once it has gone.
+    mac.engine.send_draft(mac.mailbox, id).await.unwrap();
+    mac.settle().await;
+    mac.put(id, with_text(&begun, "And cake.")).await;
+    mac.save(id).await;
+    mac.settle().await;
+    assert_quotes(mac.raws()[0].as_bytes());
+    // Once it was emptied, or discarded.
+    mac.engine
+        .delete_emptied_draft(mac.mailbox, id)
+        .await
+        .unwrap();
+    mac.put(id, with_text(&begun, "Still here.")).await;
+    mac.engine.discard_draft(mac.mailbox, id).await.unwrap();
+    mac.put(id, with_text(&begun, "Still here.")).await;
+    mac.save(id).await;
+    mac.settle().await;
+    assert_eq!(mac.raws().len(), 1);
+    assert_quotes(mac.raws()[0].as_bytes());
+    assert_eq!(mac.answers(), [Some(message.id); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_that_lost_it_brings_it_back_whole() {
+    let (mac, message) = with_original().await;
+    let before = mac.backup();
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.save(id).await;
+    mac.settle().await;
+    mac.restored_with(before).await;
+    mac.settle().await;
+    assert_quotes(mac.raws()[0].as_bytes());
+    assert_eq!(mac.place(id), (DraftPlace::Server, true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_cant_be_replied_to_is_refused() {
+    let (mac, message) = with_original().await;
+    let begin = async |mac: &Mac, message: Uuid| {
+        let id = Uuid::now_v7();
+        let begun = mac
+            .engine
+            .begin_reply(mac.mailbox, id, message, ReplyTo::Sender, 0);
+        begun.await.map(|_| ()).unwrap_err()
+    };
+    assert_eq!(begin(&mac, Uuid::now_v7()).await, EngineError::NotFound);
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "a draft").await;
+    assert_eq!(begin(&mac, mac.message(draft)).await, EngineError::NotFound);
+    mac.server.set_offline(true);
+    let uncached = Mac::signed_in(&mac.server, mac.mailbox);
+    uncached.server.set_offline(false);
+    uncached.idle_after(|| uncached.engine.start()).await;
+    mac.label(message.id, LabelRole::Trash).await;
+    assert_eq!(begin(&mac, message.id).await, EngineError::NotFound);
+    let everyone = mac.store().can_reply_to_everyone(mac.mailbox, message.id);
+    assert!(!everyone.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_original_that_isnt_here_cant_be_answered_offline() {
+    let (server, mailbox) = server();
+    let mac = Mac::on(&server, mailbox).await;
+    // Older than what is downloaded unasked.
+    let message = server.deliver_parsed(mailbox, &original(), LabelRole::Inbox);
+    let long_ago = "2020-01-01T00:00:00Z".to_owned();
+    server.change(mailbox, message.id, |m| m.received_at = long_ago);
+    mac.idle_after(|| mac.engine.sync_now()).await;
+    mac.go_offline().await;
+    let id = Uuid::now_v7();
+    let begun = mac
+        .engine
+        .begin_reply(mailbox, id, message.id, ReplyTo::Sender, 0);
+    assert_eq!(begun.await.map(|_| ()), Err(EngineError::Offline));
+    mac.go_online().await;
+    mac.reply(id, message.id, ReplyTo::Sender).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reply_all_leaves_out_every_address_of_the_mailbox() {
+    let (server, mailbox) = server();
+    server.edit(mailbox, |held| {
+        held.summary.primary_address = Some("joel@example.com".into());
+        held.summary.addresses = vec!["joel@example.com".into(), "shop@example.com".into()];
+    });
+    let raw = String::from_utf8(original()).unwrap();
+    let more = "To: Joel <JOEL@example.com>, Ada <ada@example.org>, Shop@Example.com\r\n\
+                Cc: ada@example.org, joel+news@example.com, bob@example.org\r\n\
+                Bcc: secret@example.org\r\n";
+    let to_many = raw.replace("To: joel@example.com\r\n", more);
+    let to_many = server.deliver_parsed(mailbox, to_many.as_bytes(), LabelRole::Inbox);
+    let to_us = server.deliver_parsed(mailbox, raw.as_bytes(), LabelRole::Inbox);
+    let mac = Mac::on(&server, mailbox).await;
+    let can = |message: &Message| {
+        let store = mac.store();
+        store.can_reply_to_everyone(mailbox, message.id).unwrap()
+    };
+    assert!(can(&to_many) && !can(&to_us));
+    let begun = mac
+        .reply(Uuid::now_v7(), to_many.id, ReplyTo::Everyone)
+        .await;
+    assert_eq!(
+        begun.content.to,
+        "Grace Hopper <grace@example.org>, Ada <ada@example.org>"
+    );
+    assert_eq!(begun.content.cc, "bob@example.org");
+    assert_eq!(begun.content.bcc, "");
+    assert!(!begun.quote.unwrap().html.contains("secret"));
+}
+
+/// What the server lists as an attachment, but the HTML shows, is fetched before it is quoted.
+#[tokio::test(start_paused = true)]
+async fn a_picture_left_out_of_a_large_message_is_fetched() {
+    let (server, mailbox) = server();
+    let large = "QUJD".repeat(500_000);
+    let raw = String::from_utf8(original()).unwrap();
+    let raw = raw.replace("YSBsb2dv", &large);
+    let message = server.deliver_parsed(mailbox, raw.as_bytes(), LabelRole::Inbox);
+    let span =
+        &posthouse_mime::parse(raw.replace("cid:logo", "cid:x").as_bytes()).attachment_spans[0];
+    let without = [&raw[..span.start as usize], &raw[span.end as usize..]].concat();
+    server.serve_shown(&message.raw, without.as_bytes());
+    server.change(mailbox, message.id, |m| {
+        m.attachments =
+            posthouse_mime::parse(raw.replace("cid:logo", "cid:x").as_bytes()).attachments;
+    });
+    let mac = Mac::on(&server, mailbox).await;
+    let id = Uuid::now_v7();
+    mac.reply(id, message.id, ReplyTo::Sender).await;
+    let part = mac.engine.part(mailbox, id, "1".into()).await.unwrap();
+    assert_eq!(part.bytes.len(), 1_500_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draft_that_answers_but_quotes_nothing_keeps_what_it_answers() {
+    let (mac, message) = with_original().await;
+    let raw = build_draft(&posthouse_mime::Draft {
+        from: "joel@example.com".into(),
+        to: "grace@example.org".into(),
+        text: "Yes.".into(),
+        message_id: "elsewhere@example.com".into(),
+        in_reply_to: "lunch@example.org".into(),
+        ..posthouse_mime::Draft::default()
+    });
+    let draft = Uuid::now_v7();
+    mac.write_and_save(draft, "to be replaced").await;
+    let held = mac.message(draft);
+    mac.server.save_elsewhere(mac.mailbox, held, &raw);
+    mac.settle().await;
+    let opened = mac.open(held).await;
+    assert_eq!(opened.quote, None);
+    mac.put(opened.id, with_text(&opened, "Yes!")).await;
+    mac.engine.send_draft(mac.mailbox, opened.id).await.unwrap();
+    mac.settle().await;
+    assert_eq!(mac.answers(), [Some(message.id)]);
+}

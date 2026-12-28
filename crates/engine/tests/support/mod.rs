@@ -425,6 +425,7 @@ impl FakeServer {
                 id,
                 workspace_id: WORKSPACE,
                 primary_address: Some(format!("box-{}@example.com", &id.to_string()[..8])),
+                addresses: Vec::new(),
                 version: 1,
             },
             labels: Vec::new(),
@@ -671,6 +672,24 @@ impl FakeServer {
         stored.attachments = posthouse_mime::parse(raw).attachments;
         stored.received_at = received_at;
         stored.clone()
+    }
+
+    /// New mail that says all that `raw` does.
+    pub fn deliver_parsed(&self, mailbox: Uuid, raw: &[u8], role: LabelRole) -> Message {
+        let labels = [self.label(mailbox, role)];
+        let message = self.deliver_raw(mailbox, raw, SystemTime::now(), &labels);
+        let parsed = posthouse_mime::parse(raw);
+        self.change(mailbox, message.id, |message| {
+            message.date = parsed.date;
+            message.from = parsed.from;
+            message.to = parsed.to;
+            message.cc = parsed.cc;
+            message.reply_to = parsed.reply_to;
+            message.subject = parsed.subject;
+            message.message_id = parsed.message_id;
+            message.snippet = parsed.snippet;
+        });
+        message
     }
 
     /// Serves `raw` under `hash`, whether or not it matches.
@@ -1679,9 +1698,21 @@ fn act(
             answers,
             first_tried_in,
         } => {
-            assert_eq!(*answers, None, "no reply is written here yet");
             let may_have_gone = *first_tried_in != history;
-            send_draft(mailbox, raws, *message_id, raw, may_have_gone, now)
+            let sent = send_draft(mailbox, raws, *message_id, raw, may_have_gone, now);
+            if sent.is_ok()
+                && let Some(answers) = answers
+            {
+                let version = mailbox.summary.version;
+                let mut messages = mailbox.messages.iter_mut();
+                if let Some(answered) = messages.find(|m| m.id == *answers)
+                    && !answered.flags.contains(&Flag::Answered)
+                {
+                    answered.flags.push(Flag::Answered);
+                    answered.version = version;
+                }
+            }
+            sent
         }
         other => change(mailbox, other).map(|()| None),
     };
@@ -1750,9 +1781,18 @@ fn save_draft(
     let old = held
         .filter(|_| saved.is_none())
         .map(|at| mailbox.messages.remove(at));
+    // A new one joins the Thread of what it answers.
+    let mut answered = mailbox.messages.iter().filter(|m| {
+        let is_named = |id| parsed.in_reply_to.contains(id);
+        m.message_id.as_ref().is_some_and(is_named)
+            && posthouse_mime::subject_key(&m.subject) == parsed.subject_key
+    });
+    let joined = answered.next().map(|m| m.thread_id);
     mailbox.messages.push(Message {
         id: new_id,
-        thread_id: old.as_ref().map_or(new_id, |old| old.thread_id),
+        thread_id: old
+            .as_ref()
+            .map_or(joined.unwrap_or(new_id), |old| old.thread_id),
         version,
         raw: raw.clone(),
         size: bytes.len() as i64,

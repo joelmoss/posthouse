@@ -8,6 +8,7 @@ pub(crate) mod downloads;
 pub mod engine;
 pub mod log;
 pub mod lost_changes;
+pub(crate) mod quote;
 pub mod sanitise;
 pub mod store;
 pub mod sync;

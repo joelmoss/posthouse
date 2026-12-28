@@ -41,6 +41,7 @@ fn summary(id: Uuid) -> MailboxSummary {
         id,
         workspace_id: Uuid::from_u128(0x99),
         primary_address: Some("joel@example.com".into()),
+        addresses: Vec::new(),
         version: 10,
     }
 }

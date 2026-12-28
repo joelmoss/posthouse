@@ -82,6 +82,7 @@ async fn main() {
         id: mailbox,
         workspace_id: mailbox,
         primary_address: Some("ann@example.org".into()),
+        addresses: Vec::new(),
         version: 1,
     };
     let store = engine.store().unwrap();

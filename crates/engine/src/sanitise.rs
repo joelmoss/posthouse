@@ -29,6 +29,9 @@ pub struct Options {
     /// Whether remote images, stylesheets and fonts may load, for this
     /// open only.
     pub allow_remote: bool,
+    /// Whether it is to be sent on in a reply, and not shown. Then remote images keep their
+    /// addresses as they are, `http:` ones too, and no `srcset` is kept.
+    pub for_quote: bool,
 }
 
 /// A body made safe, as a whole HTML document.
@@ -85,9 +88,41 @@ pub fn sanitise_html(body: &str, options: &Options) -> Sanitised {
             .map(|(id, part)| (normalise_content_id(id), part.clone()))
             .collect(),
         allow_remote: options.allow_remote,
+        for_quote: options.for_quote,
         remote: AtomicBool::new(false),
     });
 
+    let mut builder = mail_builder();
+    let tags: HashSet<&'static str> = builder.clone_tags();
+    let filter_images = Arc::clone(&images);
+    builder.attribute_filter(move |element, attribute, value| {
+        // Ammonia passes the attributes of tags it then removes, too.
+        if !tags.contains(element) {
+            return Some(value.into());
+        }
+        let images = &filter_images;
+        match (element, attribute) {
+            ("a", "href") => is_safe_link(value).then(|| value.into()),
+            ("img", "src") | (_, "background") => images.url(value).map(Cow::Owned),
+            ("img", "srcset") if images.for_quote => None,
+            ("img", "srcset") => images.srcset(value).map(Cow::Owned),
+            (_, "style") => Some(Cow::Owned(images.css(value))),
+            (_, "cite") => None,
+            _ => Some(value.into()),
+        }
+    });
+
+    let clean = builder.clean(body).to_string();
+    let clean = rewrite_style_elements(&clean, |css| images.css(css));
+    let body_attributes = clean_body_attributes(&builder, body);
+    Sanitised {
+        html: document(options.allow_remote, &body_attributes, &clean),
+        has_remote_content: images.remote.load(Ordering::Relaxed),
+    }
+}
+
+/// What is kept of any HTML, before its URLs and its CSS are looked at.
+pub(crate) fn mail_builder() -> Builder<'static> {
     let mut builder = Builder::default();
     builder
         .add_tags(EXTRA_TAGS)
@@ -103,31 +138,7 @@ pub fn sanitise_html(body: &str, options: &Options) -> Sanitised {
         .add_tag_attributes("ol", &["start", "type"])
         .add_tag_attributes("ul", &["type"])
         .url_schemes(URL_SCHEMES.iter().copied().collect());
-    let tags: HashSet<&'static str> = builder.clone_tags();
-    let filter_images = Arc::clone(&images);
-    builder.attribute_filter(move |element, attribute, value| {
-        // Ammonia passes the attributes of tags it then removes, too.
-        if !tags.contains(element) {
-            return Some(value.into());
-        }
-        let images = &filter_images;
-        match (element, attribute) {
-            ("a", "href") => is_safe_link(value).then(|| value.into()),
-            ("img", "src") | (_, "background") => images.url(value).map(Cow::Owned),
-            ("img", "srcset") => images.srcset(value).map(Cow::Owned),
-            (_, "style") => Some(Cow::Owned(images.css(value))),
-            (_, "cite") => None,
-            _ => Some(value.into()),
-        }
-    });
-
-    let clean = builder.clean(body).to_string();
-    let clean = rewrite_style_elements(&clean, |css| images.css(css));
-    let body_attributes = clean_body_attributes(&builder, body);
-    Sanitised {
-        html: document(options.allow_remote, &body_attributes, &clean),
-        has_remote_content: images.remote.load(Ordering::Relaxed),
-    }
+    builder
 }
 
 /// Sanitises a plain-text body: escapes it, keeps its line breaks, and links
@@ -170,7 +181,7 @@ fn document(allow_remote: bool, body_attributes: &str, body: &str) -> String {
 /// The source `<body>`'s attributes, cleaned like those of any element, as
 /// text to put in the output `<body>` tag. Ammonia cleans the body as a
 /// fragment, which loses them.
-fn clean_body_attributes(builder: &Builder, body: &str) -> String {
+pub(crate) fn clean_body_attributes(builder: &Builder, body: &str) -> String {
     let mut div = String::from("<div");
     for (name, value) in source_body_attributes(body) {
         if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -255,6 +266,7 @@ struct Images {
     /// Part numbers by normalised Content-ID.
     parts: HashMap<String, String>,
     allow_remote: bool,
+    for_quote: bool,
     remote: AtomicBool,
 }
 
@@ -275,6 +287,7 @@ impl Images {
         let mut url = Url::parse(value).ok()?;
         match url.scheme() {
             "https" => Some(Image::Remote(value.to_owned())),
+            "http" if self.for_quote => Some(Image::Remote(value.to_owned())),
             "http" => {
                 url.set_scheme("https").ok()?;
                 Some(Image::Remote(url.into()))
@@ -518,7 +531,7 @@ fn rewrite_style_elements(html: &str, rewrite: impl Fn(&str) -> String) -> Strin
 }
 
 /// Whether a link may keep this target.
-fn is_safe_link(href: &str) -> bool {
+pub(crate) fn is_safe_link(href: &str) -> bool {
     if href.trim_start().starts_with('#') {
         return true;
     }

@@ -16,6 +16,7 @@ fn options() -> Options {
         message_id: MESSAGE,
         content_ids: HashMap::new(),
         allow_remote: false,
+        for_quote: false,
     }
 }
 

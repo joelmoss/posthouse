@@ -12,11 +12,11 @@ use posthouse_engine::engine::{
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
-    DraftContent, DraftPlace, FileSource, LabelChange, OpenDraft, Row, Store, View,
+    DraftContent, DraftPlace, FileSource, LabelChange, OpenDraft, ReplyTo, Row, Store, View,
 };
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
-use posthouse_mime::{Draft, build_draft, read_draft, read_draft_and_files};
+use posthouse_mime::{Draft, FoundFile, build_draft, read_draft, read_draft_and_files};
 use posthouse_protocol::{Change, LabelRole, Message, Platform, TokenPair};
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -205,6 +205,12 @@ impl Mac {
     pub async fn open(&self, message: Uuid) -> OpenDraft {
         let opened = self.engine.open_draft(self.mailbox, message).await;
         opened.unwrap()
+    }
+
+    /// Begins a reply to this Message as `id`.
+    pub async fn reply(&self, id: Uuid, message: Uuid, to: ReplyTo) -> OpenDraft {
+        let begun = self.engine.begin_reply(self.mailbox, id, message, to, 0);
+        begun.await.unwrap()
     }
 
     pub async fn after(&self, idle: bool, act: impl FnOnce()) {
@@ -400,7 +406,49 @@ impl Mac {
     }
 }
 
-/// The connection goes before an answer comes.
+/// A message to answer, with a picture of its own.
+pub fn original() -> Vec<u8> {
+    "Date: Mon, 28 Dec 2026 10:04:00 +0000\r\n\
+     From: Grace Hopper <grace@example.org>\r\n\
+     To: joel@example.com\r\n\
+     Subject: Lunch\r\n\
+     Message-ID: <lunch@example.org>\r\n\
+     References: <first@example.org>\r\n\
+     Content-Type: multipart/related; boundary=b\r\n\r\n\
+     --b\r\nContent-Type: text/html\r\n\r\n\
+     <style>p{color:red}</style><p>On Friday?</p><img src=\"cid:logo\">\r\n\
+     --b\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\n\
+     Content-Transfer-Encoding: base64\r\n\r\nYSBsb2dv\r\n--b--\r\n"
+        .into()
+}
+
+/// What the picture in it holds.
+pub const LOGO: &[u8] = b"a logo";
+
+/// The raw message is a reply to [`original`], with all of its quote. Returns its files.
+pub fn assert_quotes(raw: &[u8]) -> Vec<FoundFile> {
+    let (draft, mut found) = read_draft_and_files(raw).unwrap();
+    assert_eq!(draft.in_reply_to, "lunch@example.org");
+    assert_eq!(draft.references, ["first@example.org", "lunch@example.org"]);
+    let quote = draft.quote.unwrap();
+    let line = "On 28 Dec 2026 at 10:04, Grace Hopper <grace@example.org> wrote:";
+    assert_eq!(quote.attribution, line);
+    assert_eq!(quote.text, "On Friday?");
+    let [picture] = &quote.pictures[..] else {
+        panic!("{:?}", quote.pictures);
+    };
+    let html = format!(
+        "<p style=\"color:red\">On Friday?</p><img src=\"cid:{}\">",
+        picture.content_id
+    );
+    assert_eq!(quote.html, html);
+    assert_eq!(found.remove(0).decode(raw), LOGO);
+    found
+}
+
+/// How the texts of replies begin, in the tests that do things at random.
+pub const ANSWER: &str = "answer ";
+
 /// The files that a draft with this text has in the tests that do things at random, in order: the
 /// same for the same text, so that whatever is found with the text can be told to be all of it and
 /// no other's. A few are too large for the server to take in one part.
@@ -421,9 +469,14 @@ pub fn files_for(text: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 /// What a raw message of a draft says, once it has been seen to have the files that go with that
-/// text.
+/// text, and its quote if it is a reply.
 pub fn read_with_files(raw: &[u8]) -> Draft {
-    let (draft, found) = read_draft_and_files(raw).unwrap();
+    let (draft, mut found) = read_draft_and_files(raw).unwrap();
+    if draft.text.starts_with(ANSWER) {
+        found = assert_quotes(raw);
+    } else {
+        assert_eq!(draft.quote, None);
+    }
     let expected = files_for(&draft.text);
     let names: Vec<&str> = found.iter().map(|found| &*found.file.name).collect();
     let expected_names: Vec<&str> = expected.iter().map(|(name, _)| &**name).collect();
@@ -484,6 +537,7 @@ impl Mac {
     }
 }
 
+/// The connection goes before an answer comes.
 pub fn cut() -> TransportError {
     TransportError("cut".into())
 }

@@ -1019,6 +1019,7 @@ fn render(message_id: Uuid, raw: &[u8], allow_remote: bool) -> Body {
                 message_id,
                 content_ids: shown.content_ids.into_iter().collect(),
                 allow_remote,
+                for_quote: false,
             },
         ),
         posthouse_mime::BodyText::Text(text) => sanitise::sanitise_text(&text),

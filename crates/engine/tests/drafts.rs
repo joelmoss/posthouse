@@ -9,14 +9,16 @@ use std::time::Duration;
 use posthouse_engine::engine::{EngineError, SignedOutReason, SyncStatus};
 use posthouse_engine::store::{
     DraftContent, DraftPlace, DraftState, DropReason, FlagDone, GivenUp, LabelChange, LabelsDone,
-    Position, Unwanted, View,
+    Position, ReplyTo, Unwanted, View,
 };
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
 use posthouse_mime::{Draft, build_draft, read_draft};
 use posthouse_protocol::{
     Action, ActionOutcome, Change, Flag, Label, LabelRole, Message, SavedBecause,
 };
-use support::mac::{Mac, elsewhere, is_put, read, read_with_files, server, typed};
+use support::mac::{
+    ANSWER, Mac, elsewhere, is_put, original, read, read_with_files, server, typed,
+};
 use support::{Backup, FakeMailbox, FakeServer, Past, problem, saves, to};
 use uuid::Uuid;
 
@@ -1225,6 +1227,12 @@ fn typed_at_random(random: &mut fastrand::Rng, text: String) -> DraftContent {
 }
 
 fn content(raw: &[u8]) -> DraftContent {
+    if raw == original() {
+        return DraftContent {
+            text: "what the replies answer".into(),
+            ..DraftContent::default()
+        };
+    }
     let Draft {
         to,
         cc,
@@ -1706,9 +1714,23 @@ async fn write_at_random(mut random: fastrand::Rng) {
     let mailboxes = [mailbox, server.add_mailbox()];
     server.add_drafts(mailboxes[1]);
     server.page_size(random.usize(1..4));
+    // In some runs every draft is a reply.
+    let is_replying = random.u8(..3) == 0;
+    let kind = if is_replying { ANSWER } else { "text " };
+    let originals = mailboxes.map(|mailbox| {
+        let raw = original();
+        is_replying.then(|| server.deliver_parsed(mailbox, &raw, LabelRole::Inbox).id)
+    });
     let mut macs = Vec::new();
     for _ in 0..random.usize(2..4) {
         macs.push(Mac::on(&server, mailbox).await);
+    }
+    for mac in &macs {
+        for (mailbox, original) in mailboxes.into_iter().zip(originals) {
+            if let Some(original) = original {
+                mac.engine.body(mailbox, original, false).await.unwrap();
+            }
+        }
     }
     let mut office = Office {
         server: server.clone(),
@@ -1770,7 +1792,16 @@ async fn write_at_random(mut random: fastrand::Rng) {
             (0..=1, _) => {
                 texts += 1;
                 let id = Uuid::now_v7();
-                let content = typed_at_random(&mut random, format!("text {texts}"));
+                let at_mailbox = mailboxes.iter().position(|one| *one == mailbox).unwrap();
+                if let Some(original) = originals[at_mailbox] {
+                    let to = ReplyTo::Everyone;
+                    let begun = mac.engine.begin_reply(mailbox, id, original, to, 0).await;
+                    // Its Mailbox may have gone from this Mac, or its raw message with that.
+                    if begun.is_err() {
+                        continue;
+                    }
+                }
+                let content = typed_at_random(&mut random, format!("{kind}{texts}"));
                 let writing = mac.engine.write_draft(mailbox, id, content.clone());
                 writing.await.unwrap();
                 mac.attach_files_for(mailbox, id, &content.text).await;
@@ -1785,7 +1816,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
             }
             (2..=5, Some(n)) => {
                 texts += 1;
-                let content = typed_at_random(&mut random, format!("text {texts}"));
+                let content = typed_at_random(&mut random, format!("{kind}{texts}"));
                 let desk = &mut desks[n];
                 let writing = mac
                     .engine
@@ -1906,7 +1937,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 }
                 if what.0 == 39 {
                     texts += 1;
-                    let content = typed_at_random(&mut random, format!("text {texts}"));
+                    let content = typed_at_random(&mut random, format!("{kind}{texts}"));
                     let writing = mac
                         .engine
                         .write_draft(desk.mailbox, desk.id, content.clone());
@@ -2080,7 +2111,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 trashed.insert(seen.snippet);
 
                 texts += 1;
-                let content = typed_at_random(&mut random, format!("text {texts}"));
+                let content = typed_at_random(&mut random, format!("{kind}{texts}"));
                 let desk = &mut desks[n];
                 let engine = &macs[other].engine;
                 let writing = engine.write_draft(mailbox, desk.id, content.clone());
@@ -2116,7 +2147,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     // Its last save often waits meanwhile.
                     server.cut_off_after(random.usize(..4));
                     texts += 1;
-                    let content = typed_at_random(&mut random, format!("text {texts}"));
+                    let content = typed_at_random(&mut random, format!("{kind}{texts}"));
                     let desk = &mut desks[n];
                     let writing = mac.engine.write_draft(desk.mailbox, id, content.clone());
                     writing.await.unwrap();

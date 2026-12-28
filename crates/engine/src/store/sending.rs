@@ -112,9 +112,10 @@ impl Sending {
 pub(super) fn sending_in(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
     Ok(conn
         .prepare_cached(
-            "SELECT d.message_id, coalesce(m.thread_id, d.message_id)
+            "SELECT d.message_id, coalesce(m.thread_id, j.thread_id, d.message_id)
              FROM outbox_drafts d JOIN outbox o ON o.position = d.position
              LEFT JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.id = d.message_id
+             LEFT JOIN messages j ON j.mailbox_id = d.mailbox_id AND j.id = d.joins
              WHERE d.mailbox_id = ?1 AND d.draft IS NOT NULL AND o.result_version IS NULL",
         )?
         .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -175,6 +176,13 @@ impl Writes<'_> {
     /// again with that `Date`, though it says the same.
     pub fn send_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<bool> {
         self.require_mailbox(mailbox_id)?;
+        if Written::by_id(self.tx, mailbox_id, id)?.is_none()
+            && Written::begun(self.tx, mailbox_id, id)?.is_some()
+        {
+            // A reply that says nothing more than what it quotes.
+            self.write_on(mailbox_id, id)?;
+            self.has_changed(id, now)?;
+        }
         let Some(written) = Written::by_id(self.tx, mailbox_id, id)? else {
             // Nothing was typed into it.
             return Err(Error::SendRefused(SendRefusal::NobodyNamed));
@@ -288,7 +296,7 @@ impl Writes<'_> {
     fn queue_send(&self, mailbox_id: Uuid, id: Uuid, now: i64, knew_gone: bool) -> Result<()> {
         let written = Written::by_id(self.tx, mailbox_id, id)?.ok_or(Error::DraftGone)?;
         let message_id = written.message_id;
-        let hash = written.raw.ok_or(Error::DraftGone)?;
+        let hash = written.raw.clone().ok_or(Error::DraftGone)?;
         let raw = raw_of(self.tx, &hash)?.ok_or(Error::DraftGone)?;
         let mut message = message_of(&raw, &hash, message_id, now);
         // Sending it moves it nowhere in a list, as on the server.
@@ -304,17 +312,16 @@ impl Writes<'_> {
         let change = Change::Send {
             message_id,
             raw: hash,
-            // Nothing written here is a reply yet.
-            answers: None,
+            answers: self.answered_by(mailbox_id, id)?,
             // Said as it is first tried.
             first_tried_in: Uuid::nil(),
         };
         let position = self.queue(mailbox_id, change, now)?;
         self.tx
             .prepare_cached(
-                "INSERT INTO outbox_drafts 
-                   (position, mailbox_id, message_id, raw, message, draft, knew_gone)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO outbox_drafts
+                   (position, mailbox_id, message_id, raw, message, draft, knew_gone, joins)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?
             .execute(params![
                 position,
@@ -323,7 +330,8 @@ impl Writes<'_> {
                 message.raw,
                 serde_json::to_string(&message)?,
                 id,
-                knew_gone.then_some(1)
+                knew_gone.then_some(1),
+                self.joins(&written, &message)?
             ])?;
         self.touch_draft(mailbox_id, message_id)
     }
@@ -452,6 +460,7 @@ impl Writes<'_> {
                 written.base_raw.as_deref(),
             )?;
             self.copy_files(written.id, spare)?;
+            self.copy_reply(written.id, spare)?;
             self.tx
                 .prepare_cached("UPDATE outbox_drafts SET draft = ?2 WHERE draft = ?1")?
                 .execute([written.id, spare])?;

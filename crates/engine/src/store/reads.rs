@@ -85,18 +85,27 @@ fn last_me(conn: &Connection) -> Result<Option<LastMe>> {
 fn mailboxes(conn: &Connection) -> Result<Vec<MailboxSummary>> {
     let mailboxes = conn
         .prepare_cached(
-            "SELECT id, workspace_id, primary_address, version FROM mailboxes ORDER BY id",
+            "SELECT id, workspace_id, primary_address, version, addresses
+             FROM mailboxes ORDER BY id",
         )?
         .query_map([], |row| {
-            Ok(MailboxSummary {
+            let summary = MailboxSummary {
                 id: row.get(0)?,
                 workspace_id: row.get(1)?,
                 primary_address: row.get(2)?,
+                addresses: Vec::new(),
                 version: row.get(3)?,
-            })
+            };
+            Ok((summary, row.get(4)?))
         })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(mailboxes)
+        .collect::<rusqlite::Result<Vec<(MailboxSummary, String)>>>()?;
+    let mailboxes = mailboxes.into_iter().map(|(summary, addresses)| {
+        Ok(MailboxSummary {
+            addresses: serde_json::from_str(&addresses)?,
+            ..summary
+        })
+    });
+    mailboxes.collect()
 }
 
 /// What opening a store reads, before the readers can see it migrated.

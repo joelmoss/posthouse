@@ -130,6 +130,7 @@ fn main() {
                 id: mailbox_id,
                 workspace_id: Uuid::nil(),
                 primary_address: None,
+                addresses: Vec::new(),
                 version: 1,
             })?;
             for (id, name, role) in [

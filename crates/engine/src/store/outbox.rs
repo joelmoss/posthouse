@@ -385,8 +385,14 @@ pub(super) fn waiting_on_thread(
            CROSS JOIN outbox_messages o ON o.mailbox_id = m.mailbox_id AND o.message_id = m.id
            WHERE m.mailbox_id = ?1 AND m.thread_id = ?2
            UNION ALL
-           -- A draft the server has yet to hear of is in a Thread with its own ID.
+           -- A draft the server has yet to hear of is in a Thread with its own ID, or in that of
+           -- what it answers.
            SELECT position FROM outbox_messages WHERE mailbox_id = ?1 AND message_id = ?2
+           UNION ALL
+           SELECT n.position FROM outbox_drafts d
+           JOIN messages j ON j.mailbox_id = d.mailbox_id AND j.id = d.joins
+           JOIN outbox_messages n ON n.mailbox_id = d.mailbox_id AND n.message_id = d.message_id
+           WHERE d.mailbox_id = ?1 AND j.thread_id = ?2
            UNION ALL SELECT position FROM outbox_labels WHERE mailbox_id = ?1)
          ORDER BY o.position"
     ))?;
@@ -1123,6 +1129,11 @@ impl Writes<'_> {
                  UNION
                  SELECT d.mailbox_id, d.message_id FROM outbox_messages n
                  JOIN outbox_drafts d ON d.mailbox_id = n.mailbox_id AND d.message_id = n.message_id
+                 WHERE n.position IN (SELECT position FROM outbox WHERE {which})
+                 UNION
+                 SELECT d.mailbox_id, j.thread_id FROM outbox_messages n
+                 JOIN outbox_drafts d ON d.mailbox_id = n.mailbox_id AND d.message_id = n.message_id
+                 JOIN messages j ON j.mailbox_id = d.mailbox_id AND j.id = d.joins
                  WHERE n.position IN (SELECT position FROM outbox WHERE {which})"
             ))?
             .query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -1522,7 +1533,7 @@ impl Store {
                 };
                 Ok(DroppedAction {
                     mailbox_id,
-                    draft: draft.map(Written::open),
+                    draft: draft.as_ref().map(Written::open),
                     position,
                     change: serde_json::from_str::<Action>(&action)?.change,
                     labels: serde_json::from_str(&labels)?,

@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 ammonia = "4.2.5"
+css-inline = { version = "1.0.3", default-features = false }
+cssparser = "0.38.0"
 fastrand = "2.5.0"
 futures = "0.3.34"
 html5ever = "0.40.1"

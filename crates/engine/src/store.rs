@@ -13,6 +13,7 @@ mod labels;
 mod meant;
 mod outbox;
 mod reads;
+mod replies;
 mod sending;
 mod writes;
 
@@ -31,12 +32,14 @@ use uuid::Uuid;
 
 pub use bodies::BodySource;
 pub use deleting::Unwanted;
-pub use drafts::{DraftContent, DraftPlace, DraftState, GivenUp, OpenDraft, Quote, ReplyTo};
+pub use drafts::{DraftContent, DraftPlace, DraftState, GivenUp, OpenDraft};
 pub(crate) use files::Raw;
 pub use files::{AttachedFile, FILES_DIR, FileRefusal, FileSource};
 pub use labels::LabelRefusal;
 pub(crate) use outbox::NextSave;
 pub use outbox::{DropReason, DroppedAction, FlagDone, LabelChange, LabelsDone, Position};
+pub(crate) use replies::{Begun, People};
+pub use replies::{Quote, ReplyTo};
 pub use sending::{RecipientField, SendRefusal, send_refusal};
 pub use writes::Writes;
 
@@ -59,6 +62,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0014_sending.sql"),
     include_str!("store/migrations/0015_files.sql"),
     include_str!("store/migrations/0016_attachments.sql"),
+    include_str!("store/migrations/0017_replies.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -261,6 +265,8 @@ impl Store {
         // these don't work is some speed, and a smaller WAL.
         let _ = conn.pragma_update(None, "cache_spill", true);
         let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+        // Nobody can go on with a reply that was only begun.
+        let _ = conn.execute(replies::FORGET_REPLIES, [None::<Uuid>]);
         files::sweep(&conn, true);
         // The thread waits for it, so this can't fail either.
         let _ = hand_over.send(conn);
@@ -624,6 +630,7 @@ mod tests {
                     id: MAILBOX,
                     workspace_id: Uuid::from_u128(0xa4),
                     primary_address: None,
+                    addresses: Vec::new(),
                     version: 1,
                 })?;
                 w.apply_message(MAILBOX, &message())
@@ -945,6 +952,7 @@ mod tests {
                     id: MAILBOX,
                     workspace_id: MAILBOX,
                     primary_address: None,
+                    addresses: Vec::new(),
                     version: 1,
                 })?;
                 for (id, role) in [(inbox, LabelRole::Inbox), (trash, LabelRole::Trash)] {
@@ -991,6 +999,11 @@ mod tests {
         conn.execute_batch(
             "ALTER TABLE threads DROP COLUMN has_attachments;
              ALTER TABLE bodies DROP COLUMN is_whole;
+             DROP TABLE reply_pictures;
+             DROP TABLE replies;
+             DROP INDEX messages_by_message_id;
+             ALTER TABLE outbox_drafts DROP COLUMN joins;
+             ALTER TABLE mailboxes DROP COLUMN addresses;
              PRAGMA user_version = 15;",
         )
         .unwrap();
@@ -1046,6 +1059,7 @@ mod tests {
                         id: MAILBOX,
                         workspace_id: Uuid::from_u128(0xa4),
                         primary_address: None,
+                        addresses: Vec::new(),
                         version: 1,
                     })?;
                     w.apply_message(MAILBOX, &message())?;
@@ -1105,6 +1119,7 @@ mod tests {
                     id: MAILBOX,
                     workspace_id: Uuid::from_u128(0xa4),
                     primary_address: None,
+                    addresses: Vec::new(),
                     version: 1,
                 })
             })
@@ -1274,6 +1289,7 @@ mod tests {
                     id: MAILBOX,
                     workspace_id: Uuid::from_u128(0xa4),
                     primary_address: None,
+                    addresses: Vec::new(),
                     version: 1,
                 })?;
                 w.set_synced_version(MAILBOX, 1)?;

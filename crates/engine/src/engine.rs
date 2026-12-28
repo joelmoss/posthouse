@@ -20,10 +20,11 @@ pub use crate::attachments::{ATTACHMENTS_DIR, ATTACHMENTS_KEPT, AttachmentDownlo
 use crate::bodies::{Bodies, Body, Extent, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
+use crate::quote;
 use crate::store::{
-    self, AttachedFile, DraftContent, FileRefusal, FileSource, FlagDone, GivenUp, LabelChange,
-    LabelRefusal, LabelsDone, LastMe, OpenDraft, Position, ReplyTo, SendRefusal, Store, Unwanted,
-    View, Writes,
+    self, AttachedFile, Begun, DraftContent, FileRefusal, FileSource, FlagDone, GivenUp,
+    LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft, People, Position, ReplyTo,
+    SendRefusal, Store, Unwanted, View, Writes,
 };
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
@@ -913,17 +914,82 @@ impl Engine {
             .await
     }
 
-    /// Begins a reply to a Message, which the app calls `id` from then on. Downloads the original
-    /// first if it isn't here, with its own pictures.
+    /// Begins a reply to a Message, which the app calls `id` from then on, with the original quoted
+    /// under it. The original is downloaded first if it isn't here, with its own pictures. The line
+    /// above the quote says when it was written, by a clock `utc_offset` seconds ahead of UTC.
+    ///
+    /// It is no draft until something in it changes, a file is attached or it is sent. Fails with
+    /// `NotFound` if the original has gone, is in Trash or is a draft.
     pub async fn begin_reply(
         &self,
-        _mailbox_id: Uuid,
-        _id: Uuid,
-        _message_id: Uuid,
-        _to: ReplyTo,
-        _utc_offset: i32,
+        mailbox_id: Uuid,
+        id: Uuid,
+        message_id: Uuid,
+        reply_to: ReplyTo,
+        utc_offset: i32,
     ) -> Result<OpenDraft, EngineError> {
-        Err(EngineError::bug("replies aren't built yet"))
+        let core = Arc::clone(&self.core);
+        self.core
+            .on_runtime(async move {
+                let mut extent = Extent::Shown;
+                loop {
+                    // Not held while it downloads.
+                    let store = core.store().ok_or(EngineError::SignedOut)?;
+                    let answered =
+                        mailbox::read(&store, move |s| Ok(s.answered(mailbox_id, message_id)));
+                    let answered = answered.await??;
+                    let (raw, held) = core
+                        .bodies
+                        .raw(store, mailbox_id, message_id, extent)
+                        .await?;
+                    let store = core.store().ok_or(EngineError::SignedOut)?;
+                    let (_, listed) = core.bodies.source(&store, mailbox_id, message_id).await?;
+                    let begin = move || {
+                        let parsed = posthouse_mime::parse(&raw);
+                        let date = parsed.date.as_ref().unwrap_or(&answered.received_at);
+                        let from = parsed.from.first();
+                        let line = posthouse_mime::attribution(date, utc_offset, from);
+                        let primary = answered.own.primary.as_deref().unwrap_or_default();
+                        let domain = primary.rsplit_once('@').map_or("localhost", |(_, d)| d);
+                        let quoted = quote::quote(message_id, &raw, &line, domain);
+                        // What the server took for an attachment is a picture in the text, and
+                        // isn't here.
+                        let is_missing =
+                            |part: &String| listed.iter().any(|listed| listed.part == *part);
+                        if held == Extent::Shown && quoted.parts.iter().any(is_missing) {
+                            return Ok(None);
+                        }
+                        let pictures = quoted.parts.iter().map(|part| {
+                            let part = posthouse_mime::decode_part(&raw, part);
+                            store.stage_picture(&part.map_or(Vec::new(), |part| part.body))
+                        });
+                        let (in_reply_to, references) = posthouse_mime::reply_references(&parsed);
+                        let begun = Begun {
+                            pictures: pictures.collect::<store::Result<_>>()?,
+                            quote: quoted.quote,
+                            in_reply_to,
+                            references,
+                            subject: parsed.subject,
+                            reply_to,
+                            people: People {
+                                from: parsed.from,
+                                reply_to: parsed.reply_to,
+                                to: parsed.to,
+                                cc: parsed.cc,
+                            },
+                        };
+                        let write =
+                            move |w: &Writes<'_>| w.begin_reply(mailbox_id, id, message_id, begun);
+                        store.write(write).map(Some)
+                    };
+                    let begun = tokio::task::spawn_blocking(begin).await;
+                    match begun.map_err(|_| EngineError::bug("beginning a reply panicked"))?? {
+                        Some(begun) => return Ok(begun),
+                        None => extent = Extent::Whole,
+                    }
+                }
+            })
+            .await
     }
 
     /// Runs a write that queues Actions, given the time in seconds since 1970, and returns what it
@@ -995,7 +1061,7 @@ impl Engine {
     /// One part of the Message, such as `1.2`, for the web view's
     /// `posthouse-part:` scheme, from its cached raw message: `NotFound` if
     /// `body()` hasn't cached it. Only parts of the Message named are
-    /// served.
+    /// served. Given what the app calls a reply, it is a picture of the quote under that.
     pub async fn part(
         &self,
         mailbox_id: Uuid,
@@ -1006,6 +1072,18 @@ impl Engine {
         self.core
             .on_runtime(async move {
                 let store = core.store().ok_or(EngineError::SignedOut)?;
+                let number = part.clone();
+                let quoted = mailbox::read(&store, move |s| {
+                    s.quoted_picture(mailbox_id, message_id, &number)
+                });
+                if let Some((path, content_type)) = quoted.await? {
+                    let bytes = tokio::fs::read(path).await;
+                    return Ok(Part {
+                        content_type,
+                        charset: None,
+                        bytes: bytes.map_err(|_| EngineError::NotFound)?,
+                    });
+                }
                 core.bodies.part(&store, mailbox_id, message_id, part).await
             })
             .await

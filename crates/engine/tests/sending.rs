@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use posthouse_engine::engine::EngineError;
 use posthouse_engine::store::{
-    DraftContent, DropReason, DroppedAction, LabelChange, LabelsDone, RecipientField, SendRefusal,
-    Unwanted,
+    DraftContent, DropReason, DroppedAction, LabelChange, LabelsDone, RecipientField, ReplyTo,
+    SendRefusal, Unwanted,
 };
 use posthouse_engine::sync::transport::{Method, Request};
 use posthouse_mime::{Draft, build_draft, read_draft_and_files};
 use posthouse_protocol::{Change, Flag, LabelRole, Message};
-use support::mac::{Mac, read};
+use support::mac::{ANSWER, Mac, original, read};
 use support::{problem, saves, sends, sha256, to};
 use uuid::Uuid;
 
@@ -1992,11 +1992,21 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         mac.server.edit(mac.mailbox, keep);
         vec![(mac.mailbox, copy.unwrap())]
     };
-    let mut backups = vec![backup(&mac)];
     let draft = Uuid::now_v7();
     // Each run has files of its own.
     let n = random.u16(..);
-    let (first, since) = (format!("first {n}"), format!("typed since {n}"));
+    let is_reply = n.is_multiple_of(3);
+    let kind = if is_reply { ANSWER } else { "" };
+    let (first, since) = (format!("{kind}first {n}"), format!("{kind}typed since {n}"));
+    let mut answered = None;
+    if is_reply {
+        let original = original();
+        let role = LabelRole::Inbox;
+        answered = Some(mac.server.deliver_parsed(mac.mailbox, &original, role).id);
+        mac.settle().await;
+        mac.reply(draft, answered.unwrap(), ReplyTo::Sender).await;
+    }
+    let mut backups = vec![backup(&mac)];
     mac.type_letter(draft, &first).await;
     mac.attach_files_for(mac.mailbox, draft, &first).await;
     mac.save(draft).await;
@@ -2171,6 +2181,11 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         });
         for raw in raws.drain(..) {
             support::mac::read_with_files(&mac.server.raw(&raw));
+        }
+        for action in mac.server.acted(mac.mailbox) {
+            if let Change::Send { answers, .. } = action.change {
+                assert_eq!(answers, answered);
+            }
         }
         let (went, uncertain, told) = (mac.went_out(), mac.uncertain(), mac.dropped());
         let is_send = |dropped: &DroppedAction| matches!(dropped.change, Change::Send { .. });

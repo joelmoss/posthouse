@@ -162,18 +162,20 @@ impl<'a> Writes<'a> {
     pub fn put_mailbox(&self, mailbox: &MailboxSummary) -> Result<()> {
         self.tx
             .prepare_cached(
-                "INSERT INTO mailboxes (id, workspace_id, primary_address, version)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO mailboxes (id, workspace_id, primary_address, version, addresses)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (id) DO UPDATE SET
                    workspace_id = excluded.workspace_id,
                    primary_address = excluded.primary_address,
-                   version = excluded.version",
+                   version = excluded.version,
+                   addresses = excluded.addresses",
             )?
             .execute(params![
                 mailbox.id,
                 mailbox.workspace_id,
                 mailbox.primary_address,
-                mailbox.version
+                mailbox.version,
+                serde_json::to_string(&mailbox.addresses)?
             ])?;
         Ok(())
     }
@@ -497,6 +499,7 @@ impl<'a> Writes<'a> {
                 if let Some(thread) = thread {
                     self.touch(mailbox_id, thread);
                     self.touch_if_waiting(mailbox_id, deleted.id)?;
+                    self.touch_joined_to(mailbox_id, deleted.id)?;
                 }
             }
         }

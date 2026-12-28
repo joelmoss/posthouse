@@ -91,7 +91,7 @@ impl Kept {
 }
 
 /// The folder of the store that this connection is to.
-fn dir_of(conn: &Connection) -> PathBuf {
+pub(super) fn dir_of(conn: &Connection) -> PathBuf {
     let store = conn.path().map(Path::new).and_then(Path::parent);
     store.unwrap_or(Path::new("")).join(FILES_DIR)
 }
@@ -192,7 +192,10 @@ pub(super) fn sweep(conn: &Connection, everything: bool) {
     };
     let named = || -> Result<HashSet<String>> {
         Ok(conn
-            .prepare_cached("SELECT hash FROM draft_files UNION SELECT hash FROM draft_raw_files")?
+            .prepare_cached(
+                "SELECT hash FROM draft_files UNION SELECT hash FROM draft_raw_files
+                 UNION SELECT hash FROM reply_pictures",
+            )?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     };
@@ -209,7 +212,8 @@ pub(super) fn sweep(conn: &Connection, everything: bool) {
     }
 }
 
-/// A raw message of a draft: what is round its files, and where those are.
+/// A raw message of a draft: what is round its files and its quote's pictures, and where those
+/// are.
 #[derive(Clone, Debug)]
 pub(crate) struct Raw {
     frame: Frame,
@@ -230,10 +234,10 @@ enum Piece<'a> {
 }
 
 impl Raw {
-    /// That of a draft with these files.
-    pub(super) fn build(dir: &Path, draft: &Draft, files: &[Kept]) -> Raw {
+    /// That of a draft with these pictures in its quote and these files.
+    pub(super) fn build(dir: &Path, draft: &Draft, pictures: &[Kept], files: &[Kept]) -> Raw {
         let named: Vec<DraftFile> = files.iter().map(|kept| kept.file.clone()).collect();
-        let files = files.iter().map(|kept| RawFile {
+        let files = pictures.iter().chain(files).map(|kept| RawFile {
             path: dir.join(&kept.hash),
             hash: kept.hash.clone(),
             size: kept.file.size,
@@ -260,8 +264,14 @@ impl Raw {
         &self.frame.bytes
     }
 
-    /// The size of each file, in order.
-    pub(super) fn sizes(&self) -> impl Iterator<Item = u64> {
+    /// The size of the file that goes in at this byte of what is round them.
+    pub(super) fn size_at(&self, gap: u64) -> Option<u64> {
+        let at = self.frame.gaps.iter().position(|at| *at as u64 == gap)?;
+        Some(self.files[at].size)
+    }
+
+    /// The size of each picture and each file, in order.
+    fn sizes(&self) -> impl Iterator<Item = u64> {
         self.files.iter().map(|file| file.size)
     }
 
@@ -332,7 +342,8 @@ impl Raw {
         let (draft, found) = read_draft_and_files(self.frame())?;
         // One that another build made is here whole.
         (found.len() == self.files.len()).then_some(())?;
-        let files = found.into_iter().zip(self.sizes());
+        let pictures = draft.quote.as_ref().map_or(0, |quote| quote.pictures.len());
+        let files = found.into_iter().zip(self.sizes()).skip(pictures);
         let files = files.map(|(found, size)| DraftFile { size, ..found.file });
         Some((draft, files.collect()))
     }
@@ -433,7 +444,8 @@ pub(super) fn room_beside(length: u64) -> Option<u64> {
 /// A draft's raw message from elsewhere, taken apart, with what its files hold copied in.
 pub(crate) struct Opened {
     pub(super) draft: Draft,
-    files: Vec<(DraftFile, Staged)>,
+    /// The pictures of its quote, then its files.
+    held: Vec<(DraftFile, Staged)>,
     pub(super) raw: Raw,
     pub(super) hash: String,
 }
@@ -457,8 +469,13 @@ impl Store {
         // It may have more by the time this is copied. The write that adds it has the last word.
         let room = self.readers.read(|conn| {
             let written = Written::by_id(conn, mailbox_id, draft)?;
-            let (draft, mut files) =
-                written.map_or_else(Default::default, |written| (written.draft, written.files));
+            let written = match written {
+                None => Written::begun(conn, mailbox_id, draft)?,
+                written => written,
+            };
+            let (draft, pictures, mut files) = written.map_or_else(Default::default, |written| {
+                (written.draft, written.pictures, written.files)
+            });
             files.push(Kept {
                 id: Uuid::nil(),
                 hash: String::new(),
@@ -468,10 +485,15 @@ impl Store {
                     size: 0,
                 },
             });
-            let length = Raw::build(Path::new(""), &draft, &files).len();
+            let length = Raw::build(Path::new(""), &draft, &pictures, &files).len();
             Ok(largest_file(MOST.saturating_sub(length)))
         })?;
         stage(&self.files_dir()?, source, room)
+    }
+
+    /// Copies in what a picture of a quote holds, for [`Writes::begin_reply`].
+    pub(crate) fn stage_picture(&self, holds: &[u8]) -> Result<Staged> {
+        copy_in(&self.files_dir()?, holds, u64::MAX)
     }
 
     /// Takes a draft's raw message apart, to be opened by [`Writes::open_draft`]. `None` if it
@@ -481,13 +503,13 @@ impl Store {
             return Ok(None);
         };
         let dir = self.files_dir()?;
-        let mut files = Vec::with_capacity(found.len());
+        let mut held = Vec::with_capacity(found.len());
         for found in found {
             let holds = found.decode(&raw);
-            files.push((found.file, copy_in(&dir, &holds[..], u64::MAX)?));
+            held.push((found.file, copy_in(&dir, &holds[..], u64::MAX)?));
         }
         let hash = hex(&Sha256::digest(&raw));
-        let kept: Vec<Kept> = files
+        let mut pictures: Vec<Kept> = held
             .iter()
             .map(|(file, staged)| Kept {
                 id: Uuid::nil(),
@@ -495,15 +517,17 @@ impl Store {
                 file: file.clone(),
             })
             .collect();
-        let built = Raw::build(&dir, &draft, &kept);
+        let count = draft.quote.as_ref().map_or(0, |quote| quote.pictures.len());
+        let files = pictures.split_off(count);
+        let built = Raw::build(&dir, &draft, &pictures, &files);
         // Built again it is the same, unless another build of the app made it. That one is kept
         // whole, since only its own bytes have its hash.
         let mut whole = Vec::new();
-        encode_onto(&built, &files, &mut whole)?;
+        encode_onto(&built, &held, &mut whole)?;
         let raw = if whole == raw { built } else { Raw::whole(raw) };
         Ok(Some(Opened {
             draft,
-            files,
+            held,
             raw,
             hash,
         }))
@@ -602,7 +626,7 @@ impl Writes<'_> {
         };
         let mut files = before.files.clone();
         files.push(kept.clone());
-        let length = Raw::build(&dir_of(self.tx), &before.draft, &files).len();
+        let length = Raw::build(&dir_of(self.tx), &before.draft, &before.pictures, &files).len();
         if length > MOST {
             let others = length - encoded_len(staged.size);
             let room = largest_file(MOST.saturating_sub(others));
@@ -643,25 +667,36 @@ impl Writes<'_> {
     }
 
     /// Forgets the files taken out of the draft, or out of every draft, once that can't be undone.
+    /// With them goes what the draft was a reply to, if it is no draft: its window has closed.
     pub(crate) fn forget_removed_files(&self, draft: Option<Uuid>) -> Result<()> {
         self.tx
             .prepare_cached(
                 "DELETE FROM draft_files WHERE is_removed = 1 AND (?1 IS NULL OR draft = ?1)",
             )?
             .execute([draft])?;
+        if draft.is_some() {
+            self.forget_replies(draft)?;
+        }
         self.frees_files.set(true);
         Ok(())
     }
 
-    /// Names the file, and has it be there for good.
-    fn keep_file(&self, draft: Uuid, kept: &Kept, staged: Staged) -> Result<()> {
+    /// Has what was copied in be there for good, for a write that names it by its hash. Returns that
+    /// and its size.
+    pub(super) fn settle(&self, staged: Staged) -> Result<(String, u64)> {
         let dir = dir_of(self.tx);
         // The same file may be there already, and then this takes its place. If the write fails,
         // the next sweep has it.
         self.frees_files.set(true);
-        std::fs::rename(&staged.path, dir.join(&kept.hash))?;
+        std::fs::rename(&staged.path, dir.join(&staged.hash))?;
         // Its name must be on the disk before the write that counts on it is.
         File::open(&dir)?.sync_all()?;
+        Ok((staged.hash.clone(), staged.size))
+    }
+
+    /// Names the file, and has it be there for good.
+    fn keep_file(&self, draft: Uuid, kept: &Kept, staged: Staged) -> Result<()> {
+        self.settle(staged)?;
         self.tx
             .prepare_cached(
                 "INSERT INTO draft_files (id, draft, place, hash, name, content_type, size)
@@ -679,9 +714,14 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Gives a draft just begun the files it was opened with.
-    pub(super) fn keep_opened(&self, id: Uuid, opened: Opened) -> Result<()> {
-        for (file, staged) in opened.files {
+    /// Gives a draft just begun the files it was opened with, and what it is a reply to.
+    pub(super) fn keep_opened(&self, mailbox_id: Uuid, id: Uuid, opened: Opened) -> Result<()> {
+        let mut pictures = opened.held;
+        let quote = opened.draft.quote.as_ref();
+        let files = pictures.split_off(quote.map_or(0, |quote| quote.pictures.len()));
+        let pictures = pictures.into_iter().map(|(_, staged)| staged).collect();
+        self.keep_reply(mailbox_id, id, &opened.draft, None, pictures)?;
+        for (file, staged) in files {
             let kept = Kept {
                 id: Uuid::now_v7(),
                 hash: staged.hash.clone(),
@@ -706,7 +746,7 @@ impl Writes<'_> {
 
     /// The raw message of all that the draft has.
     pub(super) fn build(&self, written: &Written) -> Raw {
-        Raw::build(&dir_of(self.tx), &written.draft, &written.files)
+        written.build(&dir_of(self.tx))
     }
 
     pub(super) fn keep_raw(&self, hash: &str, raw: &Raw) -> Result<()> {
