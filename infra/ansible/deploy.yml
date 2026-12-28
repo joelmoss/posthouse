@@ -243,7 +243,7 @@
           changed_when: true
 
     - name: Restart the server with its build
-      when: deploy_action != 'ship'
+      when: deploy_action in ['rollback', 'switch_back']
       ansible.builtin.systemd_service:
         name: posthouse-server
         state: restarted

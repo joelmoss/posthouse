@@ -290,6 +290,21 @@ deploys() {
     echo "It changed the server's builds." >&2
     exit 1
   fi
+  echo "The check that a deploy begins with changes nothing, and leaves the server running:"
+  local running builds_after checked
+  running() { docker exec "$container" systemctl show --property=MainPID,ActiveEnterTimestampMonotonic posthouse-server; }
+  running="$(running)"
+  checked="$(with_ansible ansible-playbook -i test/inventory.yml deploy.yml --extra-vars deploy_action=check | tee /dev/stderr)"
+  if ! grep -Eq "^${container} +: ok=[0-9]+ +changed=0 .* failed=0 " <<<"$checked"; then
+    echo "The check changed something, or failed." >&2
+    exit 1
+  fi
+  if [[ "$running" != "$(running)" || "$running" == *MainPID=0* ]]; then
+    echo "The server was \"$running\", and is \"$(running)\"." >&2
+    exit 1
+  fi
+  builds_after="$(docker exec "$container" sh -c 'ls -li /usr/local/lib/posthouse')"
+  [[ "$builds_before" == "$builds_after" ]] || { echo "It changed the server's builds." >&2; exit 1; }
   echo "The running server has the folder for uploads, its own alone:"
   [[ "$(docker exec "$container" stat -c '%U %a' /var/cache/posthouse)" == "posthouse 700" ]] ||
     { echo "It hasn't." >&2; exit 1; }
