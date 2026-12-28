@@ -648,8 +648,8 @@ GET /v1/mailboxes/{mailbox_id}/raw/{hash}/body
 
 The raw message without what its attachments hold, as `message/rfc822`. The headers of each are
 there, so the parts keep their numbers and it reads as the whole does. The Device opens a message
-with large attachments this way, so opening one never downloads them. Only the server knows where in
-the raw message they are. The bytes don't have the hash in the path, so the Device can't check them
+with large attachments this way, so opening one doesn't download them, unless its text shows one of
+them as a picture. Only the server knows where in the raw message they are. The bytes don't have the hash in the path, so the Device can't check them
 against it. A server from before this answers `404 not-found`, and the Device then downloads the
 whole.
 
