@@ -14,6 +14,7 @@ use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::StreamExt;
+use posthouse_protocol::Attachment;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -39,7 +40,7 @@ pub async fn message(
     Path((mailbox_id, hash)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let (hash, stored, _) = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let Found { hash, stored, .. } = find(&state, &signed_in, &mailbox_id, &hash).await?;
     let tag = etag(&storage::hex(&hash));
     let len = stored.len();
     let Some((status, range)) = sending(&headers, len, &tag) else {
@@ -85,7 +86,13 @@ pub async fn part(
     Path((mailbox_id, hash, number)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let (hash, stored, spans) = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let found = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let Found {
+        hash,
+        stored,
+        spans,
+        ..
+    } = found;
     let span = spans.get(&number).cloned();
     let span = span.and_then(|span| recorded(span, &mailbox_id, &number, stored.len()));
     let decoded = match span {
@@ -133,54 +140,94 @@ pub async fn part(
 /// there, so it reads as the whole does but for empty attachments. A Device
 /// opens a message with this when they are large.
 ///
-/// Only what is sent is read and decrypted, unless a span ingest recorded
-/// can't be used, and then the whole message is parsed. It is all in memory,
-/// as a part is.
+/// Little more than what is sent is read and decrypted, a batch at a time,
+/// however many attachments there are. If one has no span that can be used,
+/// the whole message is parsed. What is sent is all in memory, as a part is.
 pub async fn body(
     State(state): State<AppState>,
     signed_in: SignedIn,
     Path((mailbox_id, hash)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let (hash, stored, spans) = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let found = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let Found {
+        hash,
+        stored,
+        spans,
+        attachments,
+    } = found;
     let len = stored.len();
-    let spans: Option<Vec<_>> = spans.as_object().and_then(|spans| {
-        let spans = spans.iter();
-        spans
-            .map(|(part, span)| recorded(span.clone(), &mailbox_id, part, len))
-            .collect()
+    let read = |range| async { state.storage.read(&stored, range).await };
+    // Each has to have one, or it would be left in and sent.
+    let listed = serde_json::from_value::<Vec<Attachment>>(attachments).ok();
+    let spans: Option<Vec<_>> = listed.and_then(|listed| {
+        let spans = listed.iter().map(|attachment| {
+            let span = spans.get(&attachment.part)?.clone();
+            recorded(span, &mailbox_id, &attachment.part, len)
+        });
+        spans.collect()
     });
     let kept = spans.and_then(|spans| posthouse_mime::without_attachments(&spans, len));
-    let mut left = Vec::new();
-    match kept {
+    let left = match kept {
         Some(kept) => {
-            for range in kept {
-                let read = state.storage.read(&stored, range).await;
-                left.extend_from_slice(&read.map_err(Problem::internal)?);
+            let mut left = Vec::new();
+            for (range, kept) in reads(kept) {
+                let start = range.start;
+                let batch = read(range).await.map_err(Problem::internal)?;
+                for kept in kept {
+                    let kept = (kept.start - start) as usize..(kept.end - start) as usize;
+                    left.extend_from_slice(&batch[kept]);
+                }
             }
+            left
         }
         None => {
-            let raw = state.storage.read(&stored, 0..len).await;
-            let raw = raw.map_err(Problem::internal)?;
-            left = tokio::task::spawn_blocking(move || {
+            let mut raw = read(0..len).await.map_err(Problem::internal)?;
+            tokio::task::spawn_blocking(move || {
                 let spans = posthouse_mime::parse(&raw).attachment_spans;
-                match posthouse_mime::without_attachments(&spans, len) {
-                    Some(kept) => kept
-                        .into_iter()
-                        .flat_map(|range| &raw[range.start as usize..range.end as usize])
-                        .copied()
-                        .collect(),
-                    None => raw,
+                // Moved up in place, so that there is only ever one copy.
+                if let Some(kept) = posthouse_mime::without_attachments(&spans, len) {
+                    let mut at = 0;
+                    for kept in kept {
+                        let kept = kept.start as usize..kept.end as usize;
+                        let next = at + kept.len();
+                        raw.copy_within(kept, at);
+                        at = next;
+                    }
+                    raw.truncate(at);
                 }
+                raw
             })
             .await
-            .map_err(Problem::internal)?;
+            .map_err(Problem::internal)?
         }
-    }
+    };
     let own = storage::hex(&storage::hash(&left)[..8]);
     let tag = etag(&format!("{}/body/{own}", storage::hex(&hash)));
     let content_type = HeaderValue::from_static("message/rfc822");
     Ok(slice(&headers, left.into(), &tag, content_type))
+}
+
+/// How to read these ranges of a message, which are in order: at most one
+/// read for each [`BATCH`] of the message, with what to keep of it. So a
+/// message of thousands of attachments takes few reads, and none is large.
+fn reads(kept: Vec<Range<u64>>) -> Vec<(Range<u64>, Vec<Range<u64>>)> {
+    let mut reads: Vec<(Range<u64>, Vec<Range<u64>>)> = Vec::new();
+    for mut range in kept {
+        while !range.is_empty() {
+            let end = batch_end(range.start, range.end);
+            let part = range.start..end;
+            range.start = end;
+            match reads.last_mut() {
+                Some((read, kept)) if read.start / BATCH == part.start / BATCH => {
+                    read.end = part.end;
+                    kept.push(part);
+                }
+                _ => reads.push((part.clone(), vec![part])),
+            }
+        }
+    }
+    reads
 }
 
 /// The answer to a download of `body`, all of which is in memory: whichever
@@ -244,8 +291,17 @@ fn recorded(
     }
 }
 
-/// The stored message the path names, if a Message in the Mailbox holds
-/// it, and the spans recorded for its attachments, by part number.
+/// A stored message, and what ingest recorded of its attachments.
+struct Found {
+    hash: Hash,
+    stored: Stored,
+    /// Their spans, by part number.
+    spans: serde_json::Value,
+    /// Those the Message lists.
+    attachments: serde_json::Value,
+}
+
+/// The stored message the path names, if a Message in the Mailbox holds it.
 /// Everything else is `not-found`: a Mailbox the User can't open, a hash
 /// that isn't one, and a hash held only by other Mailboxes.
 async fn find(
@@ -253,12 +309,12 @@ async fn find(
     signed_in: &SignedIn,
     mailbox_id: &str,
     hash: &str,
-) -> Result<(Hash, Stored, serde_json::Value), Problem> {
+) -> Result<Found, Problem> {
     let hash = storage::parse_hash(hash).ok_or_else(Problem::not_found)?;
     let mut conn = state.db.acquire().await?;
     let mailbox = crate::sync::open(&mut conn, signed_in, mailbox_id).await?;
     let found = sqlx::query!(
-        r#"SELECT m.workspace_id, msg.attachment_spans
+        r#"SELECT m.workspace_id, msg.attachment_spans, msg.attachments
            FROM mailboxes m
            JOIN messages msg ON msg.mailbox_id = m.id AND msg.raw_hash = $2
            WHERE m.id = $1"#,
@@ -290,7 +346,12 @@ async fn find(
                 "Workspace {workspace_id} has a Message whose raw message isn't stored"
             ))
         })?;
-    Ok((hash, stored, found.attachment_spans))
+    Ok(Found {
+        hash,
+        stored,
+        spans: found.attachment_spans,
+        attachments: found.attachments,
+    })
 }
 
 /// The body of a download: `range` of the message, read and decrypted a

@@ -519,6 +519,46 @@ async fn a_message_downloads_without_what_its_attachments_hold(db: PgPool) {
         .unwrap();
     let parsed = download(&app, &path, &token, &[]).await;
     assert_eq!(parsed.body, got.body);
+    // So is one with none recorded, or a sender could have it all sent.
+    sqlx::query("UPDATE messages SET attachment_spans = '{}'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let parsed = download(&app, &path, &token, &[]).await;
+    assert_eq!(parsed.body, got.body);
+}
+
+/// Anyone can send one, and every Device asks for it by itself.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_of_very_many_small_attachments_takes_few_reads(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let (app, mailbox, workspace, token) = signed_in(&db, &stand_ins).await;
+    let around = |held: &str| {
+        let mut raw = "From: ada@example.org\r\nTo: joel@example.com\r\nSubject: Many\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+            .to_owned();
+        for _ in 0..9_000 {
+            raw.push_str("--b\r\nContent-Type: application/x; name=a\r\n\r\n");
+            raw.push_str(held);
+            raw.push_str("\r\n");
+        }
+        raw + "--b--\r\n"
+    };
+    let raw = around(&"x".repeat(250));
+    let hash = ingested(&db, &stand_ins, workspace, mailbox, raw.as_bytes()).await;
+    let len = raw.len() as u64;
+    assert!(len > 2 * 1024 * 1024);
+
+    let (reads, bytes) = (stand_ins.blobs.reads(), stand_ins.blobs.bytes_read());
+    let path = format!("{}/body", raw_path(mailbox, &hash));
+    let got = download(&app, &path, &token, &[]).await;
+    let reads = stand_ins.blobs.reads() - reads;
+    let bytes = stand_ins.blobs.bytes_read() - bytes;
+
+    assert_eq!(got.status, StatusCode::OK);
+    assert!(got.body == around("").as_bytes());
+    assert!(reads < 10, "{reads} reads");
+    assert!(bytes < len * 3 / 2, "{bytes} bytes read of {len}");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

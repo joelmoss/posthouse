@@ -755,6 +755,9 @@ tests use.
 - **A few minutes early.** Before each request, the engine refreshes if the
   access token expires within five minutes.
 - **After a `401 unauthorized`**, it refreshes and retries the request once.
+- **A refresh is never cut off,** whatever asked for it: it goes on as a task of its
+  own when a download is cancelled or its caller dropped, and `stop()` waits for it. An answer that
+  nobody took would leave the app with a token the server has let go of.
 - **One refresh at a time.** A caller that finds a refresh on its way waits
   for it. If it got a new pair, the caller uses it. If it failed, such as
   with a `429`, the caller fails the same way and sends no refresh of its
@@ -1006,8 +1009,10 @@ it without what they hold, from `raw/{hash}/body` ([sync spec, section
 7](specs/sync-protocol.md#7-bodies-and-uploads)), and so does prefetch. Its file ends in `.shown`,
 and `is_whole` in `bodies` is 0. It can't be checked against the hash, so it goes on after a cut only
 if the server gives the same `ETag`, which is in a `.tag` file beside the `.part` one. Opening such a
-Message as a draft downloads the whole, which takes its place. A server from before this answers
-`404`, and then the whole is downloaded.
+Message as a draft downloads the whole, which takes its place. So does showing it, if its text has a
+picture that the server listed as an attachment, since ingest reads a `cid:` less loosely than the
+sanitiser. Offline, the text shows without the picture. A server from before this answers `404`, and
+then the whole is downloaded.
 
 **`content_ids`.** `mime::body(raw)` gives the body and a map from each
 part's Content-ID, in lower case without angle brackets, to its part
@@ -1087,8 +1092,9 @@ bytes that don't match, hold a download, cut one off, or go offline.
 A Message's `attachments` say what each is called, its type and its size. What it holds is had by
 itself. The code is `crates/engine/src/attachments.rs`, and `downloads.rs` for each download.
 
-- **Getting one.** `copy_attachment(mailbox, message, part, to)` copies what it holds to `to`, where
-  there must be nothing yet. So the app has a file of its own, and nothing done to that changes what
+- **Getting one.** `copy_attachment(id, to)` copies what it holds to `to`, where there must be nothing
+  yet. The `id` has the Message's `raw` as well as the part, since a draft's parts are numbered anew
+  each time it is saved. If the Message has another by now, it fails with `NotFound`. So the app has a file of its own, and nothing done to that changes what
   the engine keeps. On the Mac's own disk the two share their space.
 - **Where it comes from.** The raw message, if the whole of it is here, as that of a draft written
   here is, with its own files. Otherwise the part is downloaded from `raw/{hash}/parts/{part}`, and
@@ -1097,8 +1103,8 @@ itself. The code is `crates/engine/src/attachments.rs`, and `downloads.rs` for e
   500 MB is kept. When there is more, what was used longest ago goes, partial files with the rest,
   and never one in use or on its way. A file's modification time says when it was used.
 - **Deleting.** After each pass in which every Mailbox synced, each file goes whose raw message no
-  Message refers to any more, as bodies do. So does one that has just come for a Message deleted
-  meanwhile. Sign-out deletes the whole data directory.
+  Message refers to any more, as bodies do. So does what a download leaves, however it ended, for
+  a Message deleted meanwhile. Sign-out deletes the whole data directory.
 - **Going on.** A download is written to a `.part` file as it comes, never held in memory, and one
   that is cut off, even by a restart, goes on from there while the server gives the same `ETag`. One
   that has begun tries again by itself, 5 times in a row at the most with no more of it coming, each
@@ -1109,7 +1115,7 @@ itself. The code is `crates/engine/src/attachments.rs`, and `downloads.rs` for e
   came stays for the next time. If two Messages have the same raw message, the other's goes on.
 - **Progress.** `attachment_downloads()` says how far each is, and whether it waits for the
   connection. The observer hears `downloads_changed` for each hundredth, or 64 KiB if that is more.
-  `attachments_here(mailbox, message)` says which can be had without the network.
+  `attachments_here(mailbox, message, raw)` says which can be had without the network.
 - **Failing.** `Offline`, also when the server is busy; `NotFound` if the Message or the part has
   gone; `DiskFull`; `UpgradeRequired`; `SignedOut`; and `Bug` for anything else the server refuses.
 - **Names.** Neither the logs nor any error says what an attachment is called or where it was copied.

@@ -41,7 +41,7 @@ pub struct Sanitised {
 }
 
 /// The scheme the app's web view serves a Message's parts on.
-const PART_SCHEME: &str = "posthouse-part";
+pub(crate) const PART_SCHEME: &str = "posthouse-part";
 
 /// Tags kept on top of ammonia's defaults, for the way email is laid out.
 const EXTRA_TAGS: &[&str] = &["address", "big", "font", "section", "style", "tfoot"];

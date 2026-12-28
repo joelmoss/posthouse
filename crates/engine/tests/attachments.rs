@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use posthouse_engine::engine::{
-    ATTACHMENTS_DIR, ATTACHMENTS_KEPT, AttachmentDownload, BODIES_DIR, Engine, EngineConfig,
-    EngineError, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
-    UPLOAD_PIECE,
+    ATTACHMENTS_DIR, ATTACHMENTS_KEPT, AttachmentDownload, AttachmentId, BODIES_DIR, Engine,
+    EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError,
+    TokenStore, UPLOAD_PIECE,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{DraftContent, FileSource, View};
@@ -26,6 +26,7 @@ struct Recorder {
     idles: Mutex<usize>,
     logged: Mutex<Vec<String>>,
     signed_out: Mutex<Vec<SignedOutReason>>,
+    saved: Mutex<Vec<TokenPair>>,
     /// What was under way each time the downloads changed.
     heard: Mutex<Vec<Vec<AttachmentDownload>>>,
     engine: Mutex<std::sync::Weak<Engine>>,
@@ -54,7 +55,8 @@ impl Observer for Recorder {
 }
 
 impl TokenStore for Recorder {
-    fn save(&self, _: TokenPair) -> Result<(), TokenSaveError> {
+    fn save(&self, tokens: TokenPair) -> Result<(), TokenSaveError> {
+        self.saved.lock().unwrap().push(tokens);
         Ok(())
     }
 }
@@ -168,7 +170,7 @@ impl Harness {
 
     /// Gets a copy, and returns what it holds.
     async fn copy(&self, message: &Message, part: &str) -> Result<Vec<u8>, EngineError> {
-        copy(&self.engine, self.mailbox, message.id, part).await
+        copy(&self.engine, self.id(message, part)).await
     }
 
     /// Writes a draft with one file, and saves it.
@@ -190,6 +192,15 @@ impl Harness {
         id
     }
 
+    fn id(&self, message: &Message, part: &str) -> AttachmentId {
+        AttachmentId {
+            mailbox_id: self.mailbox,
+            message_id: message.id,
+            raw: message.raw.clone(),
+            part: part.into(),
+        }
+    }
+
     /// How many times this part was asked for.
     fn asks(&self, message: &Message, part: &str) -> usize {
         self.server.requests_to(&part_path(message, part)).len()
@@ -197,20 +208,15 @@ impl Harness {
 
     fn here(&self, message: &Message) -> Vec<String> {
         self.engine
-            .attachments_here(self.mailbox, message.id)
+            .attachments_here(self.mailbox, message.id, &message.raw)
             .unwrap()
     }
 }
 
-async fn copy(
-    engine: &Engine,
-    mailbox: Uuid,
-    message: Uuid,
-    part: &str,
-) -> Result<Vec<u8>, EngineError> {
+async fn copy(engine: &Engine, id: AttachmentId) -> Result<Vec<u8>, EngineError> {
     let dir = tempfile::tempdir().unwrap();
     let to = dir.path().join("Secret plans.bin");
-    let copied = engine.copy_attachment(mailbox, message, part.into(), to.clone());
+    let copied = engine.copy_attachment(id, to.clone());
     match copied.await {
         Ok(()) => Ok(std::fs::read(to).unwrap()),
         Err(error) => {
@@ -314,7 +320,7 @@ async fn a_small_one_comes_with_its_message_and_opens_offline() {
 #[tokio::test(start_paused = true)]
 async fn an_older_server_gives_the_whole_message() {
     let h = harness(ATTACHMENTS_KEPT);
-    h.server.forget_bodies();
+    h.server.forget_bodies(true);
     let holds = large(0);
     let message = h.deliver(&[("a.bin", &holds)]);
     h.sync().await;
@@ -363,9 +369,10 @@ async fn a_draft_written_here_gives_its_own_files() {
     };
     assert!(store.rows(drafts, 0, 1).unwrap()[0].has_attachments);
 
-    let here = h.engine.attachments_here(h.mailbox, state.message_id);
-    let part = here.unwrap().pop().unwrap();
-    let copied = copy(&h.engine, h.mailbox, state.message_id, &part).await;
+    let message = store.thread_of(h.mailbox, state.message_id).unwrap();
+    let message = store.thread(h.mailbox, message.unwrap()).unwrap().remove(0);
+    let part = h.here(&message).pop().unwrap();
+    let copied = h.copy(&message, &part).await;
 
     assert_eq!(copied.unwrap(), holds);
 }
@@ -511,8 +518,7 @@ async fn a_cancelled_download_stops_and_the_next_begins() {
     let cancelling = async {
         arrived.await.unwrap();
         assert_eq!(h.engine.attachment_downloads().len(), 1);
-        h.engine
-            .cancel_attachment(h.mailbox, message.id, "2".into());
+        h.engine.cancel_attachment(&h.id(&message, "2"));
         assert_eq!(h.engine.attachment_downloads(), []);
         // Before the first has quite ended.
         h.copy(&message, "2").await
@@ -539,8 +545,7 @@ async fn cancelling_one_messages_leaves_anothers_going() {
         while h.engine.attachment_downloads().len() < 2 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        h.engine
-            .cancel_attachment(h.mailbox, message.id, "2".into());
+        h.engine.cancel_attachment(&h.id(&message, "2"));
         release.send(()).unwrap();
     };
     let (cancelled, other, ()) =
@@ -637,12 +642,199 @@ async fn a_copy_never_replaces_a_file() {
     let to = h.dir.path().join("there");
     std::fs::write(&to, b"mine").unwrap();
 
-    for id in [message.id, small.id] {
-        let copied = h
-            .engine
-            .copy_attachment(h.mailbox, id, "2".into(), to.clone());
+    for message in [&message, &small] {
+        let copied = h.engine.copy_attachment(h.id(message, "2"), to.clone());
         assert!(copied.await.is_err());
     }
 
     assert_eq!(std::fs::read(&to).unwrap(), b"mine");
+}
+
+// Refreshing the tokens
+
+/// The server has taken the old refresh token by then, and revokes a Device that sends it again.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_outlasts_the_download_it_was_for() {
+    let h = harness(ATTACHMENTS_KEPT);
+    let holds = large(0);
+    let message = h.deliver(&[("a.bin", &holds)]);
+    h.sync().await;
+    h.engine.stop().await;
+    h.server.expire_access_tokens();
+    let (answered, release) = h.server.gate_answer(to("/auth/refresh"));
+
+    let cancelling = async {
+        answered.await.unwrap();
+        h.engine.cancel_attachment(&h.id(&message, "2"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = release.send(());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let (cancelled, ()) = tokio::join!(h.copy(&message, "2"), cancelling);
+
+    assert_eq!(cancelled, Err(EngineError::Cancelled));
+    assert_eq!(h.recorder.saved.lock().unwrap().len(), 1, "the new pair");
+    assert_eq!(h.server.requests_to("/auth/refresh").len(), 1);
+    assert_eq!(h.copy(&message, "2").await.unwrap(), holds);
+    assert_eq!(h.server.requests_to("/auth/refresh").len(), 1);
+}
+
+/// Once the app has quit, nobody is there to keep the new pair.
+#[tokio::test(start_paused = true)]
+async fn stopping_waits_for_a_refresh_that_a_download_began() {
+    let h = harness(ATTACHMENTS_KEPT);
+    let message = h.deliver(&[("a.bin", &large(0))]);
+    h.sync().await;
+    h.engine.stop().await;
+    h.server.expire_access_tokens();
+    let (answered, release) = h.server.gate_answer(to("/auth/refresh"));
+
+    let stopping = async {
+        answered.await.unwrap();
+        let mut stop = Box::pin(h.engine.stop());
+        let waits = tokio::time::timeout(Duration::from_secs(1), &mut stop);
+        assert!(waits.await.is_err(), "it didn't wait");
+        release.send(()).unwrap();
+        stop.await;
+        assert_eq!(h.recorder.saved.lock().unwrap().len(), 1);
+    };
+    let (copied, ()) = tokio::join!(h.copy(&message, "2"), stopping);
+
+    assert!(copied.is_ok());
+}
+
+// Opening a message with large attachments
+
+#[tokio::test(start_paused = true)]
+async fn a_large_message_whose_file_has_gone_opens_again() {
+    let h = harness(ATTACHMENTS_KEPT);
+    h.server.forget_bodies(true);
+    let message = h.deliver(&[("a.bin", &large(0))]);
+    h.sync().await;
+    assert_eq!(h.names_in(BODIES_DIR), std::slice::from_ref(&message.raw));
+    h.server.forget_bodies(false);
+    let bodies = h.dir.path().join("engine").join(BODIES_DIR);
+    std::fs::remove_file(bodies.join(&message.raw)).unwrap();
+
+    for _ in 0..2 {
+        let body = h.engine.body(h.mailbox, message.id, false).await;
+        assert!(body.unwrap().html.contains("See attached."));
+    }
+}
+
+/// A message whose text shows a large picture by this `cid:`, and its raw message without that.
+fn with_picture(cid: &str, id: &str) -> [Vec<u8>; 2] {
+    let picture = large(3);
+    [&picture[..], b""].map(|holds| {
+        let mut raw = format!(
+            "From: Ann <ann@example.org>\r\nTo: joel@example.com\r\nSubject: Picture\r\n\
+             Content-Type: multipart/related; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:{cid}\">\r\n\
+             --b\r\nContent-Type: image/png; name=x.png\r\nContent-ID: <{id}>\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n"
+        )
+        .into_bytes();
+        posthouse_mime::encode_lines(holds, &mut raw);
+        raw.extend_from_slice(b"\r\n--b--\r\n");
+        raw
+    })
+}
+
+/// The server lists it as an attachment, and the text shows it all the same: as it came, the server
+/// read a `cid:` otherwise than the reader does.
+#[tokio::test(start_paused = true)]
+async fn a_picture_in_the_text_shows_though_it_is_listed_as_an_attachment() {
+    for (cid, id, is_stored) in [
+        ("image 1.png", "image 1.png", false),
+        ("Shot (1).png", "Shot (1).png", false),
+        ("a&amp;b@x", "a&b@x", false),
+        ("logo%40x", "logo@x", true),
+    ] {
+        let h = harness(ATTACHMENTS_KEPT);
+        let [raw, shown] = with_picture(cid, id);
+        let received_at = SystemTime::now() - Duration::from_secs(60);
+        let labels = [h.inbox];
+        let message = h.server.deliver_raw(h.mailbox, &raw, received_at, &labels);
+        if is_stored {
+            // As one that came before `%` was read as the reader reads it.
+            h.server.serve_shown(&message.raw, &shown);
+            h.server.change(h.mailbox, message.id, |message| {
+                message.attachments = vec![posthouse_protocol::Attachment {
+                    part: "2".into(),
+                    filename: Some("x.png".into()),
+                    content_type: "image/png".into(),
+                    size: large(3).len() as i64,
+                }];
+            });
+        } else {
+            assert_eq!(message.attachments.len(), 1, "{cid}");
+        }
+        h.sync().await;
+
+        let body = h.engine.body(h.mailbox, message.id, false).await.unwrap();
+
+        let url = format!("posthouse-part://{}/2", message.id);
+        assert!(body.html.contains(&url), "{cid}: {}", body.html);
+        let part = h.engine.part(h.mailbox, message.id, "2".into()).await;
+        assert_eq!(part.unwrap().bytes, large(3), "{cid}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_picture_that_cant_be_had_offline_leaves_the_text_to_be_read() {
+    let h = harness(ATTACHMENTS_KEPT);
+    let [raw, _] = with_picture("image 1.png", "image 1.png");
+    let received_at = SystemTime::now() - Duration::from_secs(60);
+    let labels = [h.inbox];
+    let message = h.server.deliver_raw(h.mailbox, &raw, received_at, &labels);
+    h.sync().await;
+    h.server.set_offline(true);
+
+    assert!(h.engine.body(h.mailbox, message.id, false).await.is_ok());
+}
+
+/// The pass that brings the deletion leaves alone a file in use.
+#[tokio::test(start_paused = true)]
+async fn a_message_deleted_between_two_tries_leaves_no_part_of_it() {
+    let h = harness(ATTACHMENTS_KEPT);
+    let message = h.deliver(&[("a.bin", &large(0))]);
+    h.sync().await;
+    let path = leak(part_path(&message, "2"));
+    h.server.cut_next(to(path), 500_000);
+    let (first, go_on) = h.server.gate(to(path));
+
+    let deleting = async {
+        first.await.unwrap();
+        let (second, release) = h.server.gate(to(path));
+        go_on.send(()).unwrap();
+        second.await.unwrap();
+        h.server.delete(h.mailbox, message.id);
+        h.sync().await;
+        assert!(!h.names_in(ATTACHMENTS_DIR).is_empty());
+        release.send(()).unwrap();
+    };
+    let (copied, ()) = tokio::join!(h.copy(&message, "2"), deleting);
+
+    assert_eq!(copied, Err(EngineError::NotFound));
+    assert_eq!(h.names_in(ATTACHMENTS_DIR), Vec::<String>::new());
+}
+
+/// Its parts are numbered anew each time it is saved.
+#[tokio::test(start_paused = true)]
+async fn a_file_of_a_draft_is_never_given_for_another() {
+    let h = harness(ATTACHMENTS_KEPT);
+    let drafts = h.server.label(h.mailbox, LabelRole::Drafts);
+    let received_at = SystemTime::now() - Duration::from_secs(60);
+    let (first, second) = (large(1), large(2));
+    let raw = mail(&[("a.bin", &first), ("b.bin", &second)]);
+    let draft = h
+        .server
+        .deliver_raw(h.mailbox, &raw, received_at, &[drafts]);
+    h.sync().await;
+    let now = mail(&[("b.bin", &second)]);
+    h.server.save_elsewhere(h.mailbox, draft.id, &now);
+    h.sync().await;
+
+    assert_eq!(h.copy(&draft, "2").await, Err(EngineError::NotFound));
+    assert_eq!(h.here(&draft), Vec::<String>::new());
 }

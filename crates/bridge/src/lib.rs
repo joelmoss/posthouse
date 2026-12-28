@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use posthouse_engine::auth as engine_auth;
 use posthouse_engine::engine as eng;
+use posthouse_engine::engine::AttachmentId;
 use posthouse_engine::lost_changes as engine_lost;
 use posthouse_engine::store::{self as engine_store, Store};
 use uuid::Uuid;
@@ -631,7 +632,9 @@ impl Engine {
     }
 
     /// Copies what an attachment of a Message holds to `to`, where there must be nothing yet, for
-    /// the app to do with as it likes. `part` is from the Message's `attachments`.
+    /// the app to do with as it likes. `part` is from the Message's `attachments`, and `raw` is the
+    /// Message's as it had those: a draft that has been saved again fails with `NotFound`, since its
+    /// parts are numbered anew.
     ///
     /// If it isn't on this Device it is downloaded first, which goes on after a lost connection.
     /// `downloads_changed` says how that gets on. Fails with `Offline`, with `NotFound` if the
@@ -641,19 +644,28 @@ impl Engine {
         &self,
         mailbox_id: Uuid,
         message_id: Uuid,
+        raw: String,
         part: String,
         to: String,
     ) -> Result<(), EngineError> {
-        let copy = self
-            .inner
-            .copy_attachment(mailbox_id, message_id, part, to.into());
-        Ok(copy.await?)
+        let id = AttachmentId {
+            mailbox_id,
+            message_id,
+            raw,
+            part,
+        };
+        Ok(self.inner.copy_attachment(id, to.into()).await?)
     }
 
     /// Stops the download of an attachment, for everyone waiting for it. What has come is kept, so
     /// the next one goes on from there.
-    pub fn cancel_attachment(&self, mailbox_id: Uuid, message_id: Uuid, part: String) {
-        self.inner.cancel_attachment(mailbox_id, message_id, part);
+    pub fn cancel_attachment(&self, mailbox_id: Uuid, message_id: Uuid, raw: String, part: String) {
+        self.inner.cancel_attachment(&AttachmentId {
+            mailbox_id,
+            message_id,
+            raw,
+            part,
+        });
     }
 
     /// The downloads of attachments under way.
@@ -662,13 +674,14 @@ impl Engine {
         downloads.map(Into::into).collect()
     }
 
-    /// Which of a Message's attachments can be had without the network, by part.
+    /// Which attachments of a Message with this `raw` can be had without the network, by part.
     pub fn attachments_here(
         &self,
         mailbox_id: Uuid,
         message_id: Uuid,
+        raw: String,
     ) -> Result<Vec<String>, EngineError> {
-        Ok(self.inner.attachments_here(mailbox_id, message_id)?)
+        Ok(self.inner.attachments_here(mailbox_id, message_id, &raw)?)
     }
 }
 

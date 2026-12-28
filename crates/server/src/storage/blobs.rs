@@ -201,6 +201,7 @@ async fn delete_from(store: &AmazonS3, name: &str) -> Result<(), BlobError> {
 pub struct Memory {
     objects: Mutex<BTreeMap<String, Bytes>>,
     read: AtomicU64,
+    reads: AtomicU64,
     puts: AtomicU64,
     refusing_deletes: AtomicBool,
     refusing_puts: AtomicBool,
@@ -215,6 +216,11 @@ impl Memory {
     /// How many bytes have been read, by [`Blobs::read`].
     pub fn bytes_read(&self) -> u64 {
         self.read.load(Ordering::Relaxed)
+    }
+
+    /// How many times [`Blobs::read`] was called for them.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
     }
 
     /// Makes every delete fail, as an outage would, or work again.
@@ -272,6 +278,7 @@ impl Blobs for Memory {
             });
         if let Ok(bytes) = &read {
             self.read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            self.reads.fetch_add(1, Ordering::Relaxed);
         }
         Box::pin(async move { read })
     }

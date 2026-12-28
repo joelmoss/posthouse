@@ -16,7 +16,7 @@ use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
 use crate::attachments::Attachments;
-pub use crate::attachments::{ATTACHMENTS_DIR, ATTACHMENTS_KEPT, AttachmentDownload};
+pub use crate::attachments::{ATTACHMENTS_DIR, ATTACHMENTS_KEPT, AttachmentDownload, AttachmentId};
 use crate::bodies::{Bodies, Body, Extent, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
@@ -356,7 +356,7 @@ impl Engine {
         let api = Api::new(seams.transport, &config.app);
         let dropped = Arc::new(AtomicBool::new(false));
         let history = last.map(|last| last.history);
-        let session = Arc::new(Session::new(api, tokens, history, token_store));
+        let session = Session::new(api, tokens, history, token_store);
         let dispatch = log::dispatch(logger, seams.log_level);
         let bodies = Arc::new(Bodies::new(
             config.data_dir.join(BODIES_DIR),
@@ -436,9 +436,11 @@ impl Engine {
     /// Stops the sync loop between pages, and closes the live connection,
     /// and returns once both have. The run stays registered until it exits,
     /// so a second `stop()` waits too. So does one while the data directory
-    /// is being deleted, or an app that is quitting would cut that short.
+    /// is being deleted, or an app that is quitting would cut that short. It waits for a refresh of
+    /// the tokens too, whatever that is for, or nobody would keep the new pair.
     pub async fn stop(&self) {
         self.core.stop().await;
+        self.core.session.refreshed().await;
         let core = Arc::clone(&self.core);
         let finishing = move || drop(lock(&core.finishing));
         let _ = self.core.handle.spawn_blocking(finishing).await;
@@ -891,7 +893,7 @@ impl Engine {
                     if source(&store).await? != before {
                         continue;
                     }
-                    let raw = raw?;
+                    let (raw, _) = raw?;
                     let open = move || {
                         let Some(opened) = store.take_apart(raw)? else {
                             return Ok(None);
@@ -997,7 +999,8 @@ impl Engine {
     }
 
     /// Copies what an attachment of a Message holds to `to`, where there must be nothing yet, for
-    /// the app to do with as it likes. `part` is from the Message's `attachments`.
+    /// the app to do with as it likes. Fails with `NotFound` if the Message has another raw message
+    /// by now, as a draft that was saved again does: its parts are numbered anew.
     ///
     /// If it isn't on this Device it is downloaded first, which goes on after a lost connection.
     /// `downloads_changed` says how that gets on. It is kept for the next time, for as long as there
@@ -1005,26 +1008,22 @@ impl Engine {
     /// with `DiskFull`, and with `Cancelled` once [`Engine::cancel_attachment`] is called for it.
     pub async fn copy_attachment(
         &self,
-        mailbox_id: Uuid,
-        message_id: Uuid,
-        part: String,
+        attachment: AttachmentId,
         to: PathBuf,
     ) -> Result<(), EngineError> {
         let core = Arc::clone(&self.core);
         self.core
             .on_runtime(async move {
                 let store = core.store().ok_or(EngineError::SignedOut)?;
-                let asked = (mailbox_id, message_id, part);
-                core.attachments.copy(store, asked, to).await
+                core.attachments.copy(store, attachment, to).await
             })
             .await
     }
 
     /// Stops the download of an attachment, for everyone waiting for it. What has come is kept, so
     /// the next one goes on from there.
-    pub fn cancel_attachment(&self, mailbox_id: Uuid, message_id: Uuid, part: String) {
-        let asked = (mailbox_id, message_id, part);
-        self.core.attachments.cancel(&asked);
+    pub fn cancel_attachment(&self, attachment: &AttachmentId) {
+        self.core.attachments.cancel(attachment);
     }
 
     /// The downloads of attachments under way.
@@ -1032,14 +1031,17 @@ impl Engine {
         self.core.attachments.under_way()
     }
 
-    /// Which of a Message's attachments can be had without the network, by part.
+    /// Which attachments of a Message with this raw message can be had without the network, by
+    /// part.
     pub fn attachments_here(
         &self,
         mailbox_id: Uuid,
         message_id: Uuid,
+        raw: &str,
     ) -> Result<Vec<String>, EngineError> {
         let store = self.store()?;
-        Ok(self.core.attachments.here(&store, mailbox_id, message_id)?)
+        let attachments = &self.core.attachments;
+        Ok(attachments.here(&store, mailbox_id, message_id, raw)?)
     }
 }
 

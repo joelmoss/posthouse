@@ -19,8 +19,8 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use posthouse_engine::auth::{Auth, KeptStore};
 use posthouse_engine::engine::{
-    Engine, EngineConfig, EngineError, Observer, SignedOutReason, SyncStatus, TokenSaveError,
-    TokenStore,
+    AttachmentId, Engine, EngineConfig, EngineError, Observer, SignedOutReason, SyncStatus,
+    TokenSaveError, TokenStore,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
@@ -1519,9 +1519,9 @@ async fn an_attachment_cut_off_goes_on_from_there_and_after_a_restart(db: PgPool
     cut_after(1_000_000, &mac.line);
     let to = office.dir.path().join("film.mov");
     let asked = |to: &PathBuf| {
-        let part = received.attachments[0].part.clone();
+        let part = &received.attachments[0].part;
         mac.engine
-            .copy_attachment(mac.mailbox, received.id, part, to.clone())
+            .copy_attachment(mac.id(&received, part), to.clone())
     };
     let mut waiting = Box::pin(asked(&to));
     let cut = mac.line.until_cut();
@@ -1914,9 +1914,8 @@ impl OnLine {
         let mut came = Vec::new();
         for about in message.attachments.clone() {
             let to = dir.path().join(&about.part);
-            let copy =
-                self.engine
-                    .copy_attachment(self.mailbox, message.id, about.part, to.clone());
+            let id = self.id(message, &about.part);
+            let copy = self.engine.copy_attachment(id, to.clone());
             copy.await.unwrap();
             let holds = std::fs::read(to).unwrap();
             assert_eq!(about.size, holds.len() as i64);
@@ -1927,8 +1926,19 @@ impl OnLine {
 
     /// Which of them are on the Device.
     fn here(&self, message: &Message) -> Vec<String> {
-        let here = self.engine.attachments_here(self.mailbox, message.id);
+        let here = self
+            .engine
+            .attachments_here(self.mailbox, message.id, &message.raw);
         here.unwrap()
+    }
+
+    fn id(&self, message: &Message, part: &str) -> AttachmentId {
+        AttachmentId {
+            mailbox_id: self.mailbox,
+            message_id: message.id,
+            raw: message.raw.clone(),
+            part: part.to_owned(),
+        }
     }
 
     async fn send(&self, draft: Uuid) {

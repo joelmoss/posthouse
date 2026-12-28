@@ -206,6 +206,8 @@ struct State {
     raws: BTreeMap<String, Vec<u8>>,
     /// It is from before a message could be had without what its attachments hold.
     without_bodies: bool,
+    /// What to give for a message without what its attachments hold, by hash, if not as parsed.
+    shown: BTreeMap<String, Vec<u8>>,
     /// Ends the tag of each part, so that another says it holds something else.
     part_tag: u32,
     cuts: Vec<Cut>,
@@ -354,6 +356,7 @@ impl FakeServer {
                 clock: 0,
                 raws: BTreeMap::new(),
                 without_bodies: false,
+                shown: BTreeMap::new(),
                 part_tag: 0,
                 cuts: Vec::new(),
                 offline: false,
@@ -676,8 +679,14 @@ impl FakeServer {
     }
 
     /// It answers `404` for a message without what its attachments hold, as an older one does.
-    pub fn forget_bodies(&self) {
-        self.state().without_bodies = true;
+    pub fn forget_bodies(&self, forgets: bool) {
+        self.state().without_bodies = forgets;
+    }
+
+    /// Gives this for the message with this hash without what its attachments hold, as a server
+    /// does that listed them otherwise as it came.
+    pub fn serve_shown(&self, hash: &str, shown: &[u8]) {
+        self.state().shown.insert(hash.to_owned(), shown.to_vec());
     }
 
     /// Says of every part that it holds something else than it did.
@@ -1531,7 +1540,9 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
             match rest {
                 [] => raw_answer(raw, hash, request),
                 ["body"] if !state.without_bodies => {
-                    raw_answer(&shown(raw), &format!("{hash}/body"), request)
+                    let given = state.shown.get(*hash).cloned();
+                    let given = given.unwrap_or_else(|| shown(raw));
+                    raw_answer(&given, &format!("{hash}/body"), request)
                 }
                 ["parts", part] => match posthouse_mime::decode_part(raw, part) {
                     Some(part) => {

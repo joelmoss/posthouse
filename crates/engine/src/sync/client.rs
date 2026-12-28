@@ -1,8 +1,10 @@
 //! Typed calls to the API, the `Posthouse-App` header, and the token pair
 //! with its refreshes (sync spec, sections 1, 2 and 10).
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, SystemTime};
 
 use posthouse_protocol::{
@@ -11,11 +13,15 @@ use posthouse_protocol::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::Notify;
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
+use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
-use super::transport::{LiveAnswer, LiveSocket, Method, Request, Response, Streamed, Transport};
+use super::transport::{
+    BoxFuture, LiveAnswer, LiveSocket, Method, Request, Response, Streamed, Transport,
+};
 use crate::engine::{Ending, LONGEST_RETRY, Stop, TokenStore};
 
 /// How long before its access token expires a pair is refreshed.
@@ -333,6 +339,8 @@ struct Saving {
 /// The signed-in calls: each carries the access token, which is refreshed a
 /// few minutes before it expires and after a `401 unauthorized`.
 pub(crate) struct Session {
+    /// Itself, for a refresh to hold.
+    own: Weak<Session>,
     api: Api,
     current: Mutex<Current>,
     /// The history in the last `/v1/me`, which a refresh names, so a server
@@ -343,6 +351,8 @@ pub(crate) struct Session {
     refreshing: tokio::sync::Mutex<Result<(), Failure>>,
     /// How many refreshes have finished.
     refreshes: AtomicU64,
+    /// How many callers' refreshes haven't.
+    unfinished: watch::Sender<usize>,
     token_store: Arc<dyn TokenStore>,
     /// Held while the `TokenStore` saves, so saves reach it one at a time,
     /// in order, and an older pair never lands after a newer one. `current`
@@ -352,6 +362,47 @@ pub(crate) struct Session {
     save_failed: Notify,
 }
 
+/// Counts a refresh as unfinished until it is dropped, even by a panic.
+struct Unfinished(Arc<Session>);
+
+impl Unfinished {
+    fn new(session: Arc<Session>) -> Unfinished {
+        session.unfinished.send_modify(|count| *count += 1);
+        Unfinished(session)
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        self.0.unfinished.send_modify(|count| *count -= 1);
+    }
+}
+
+/// A refresh that goes on as a task of its own if it is dropped before it has ended.
+struct ToItsEnd(Option<BoxFuture<Result<(), Failure>>>);
+
+impl Future for ToItsEnd {
+    type Output = Result<(), Failure>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(refresh) = &mut self.0 else {
+            return Poll::Pending;
+        };
+        let outcome = ready!(refresh.as_mut().poll(context));
+        self.0 = None;
+        Poll::Ready(outcome)
+    }
+}
+
+impl Drop for ToItsEnd {
+    fn drop(&mut self) {
+        // Without a runtime, as once the engine itself has gone, nothing can go on.
+        if let (Some(refresh), Ok(runtime)) = (self.0.take(), Handle::try_current()) {
+            runtime.spawn(refresh.with_current_subscriber());
+        }
+    }
+}
+
 impl Session {
     /// `history` is the one in the last `/v1/me` the store saw.
     pub(crate) fn new(
@@ -359,17 +410,19 @@ impl Session {
         pair: TokenPair,
         history: Option<Uuid>,
         token_store: Arc<dyn TokenStore>,
-    ) -> Session {
-        Session {
+    ) -> Arc<Session> {
+        Arc::new_cyclic(|own| Session {
+            own: Weak::clone(own),
             api,
             current: Mutex::new(Current::new(pair)),
             history: Mutex::new(history),
             refreshing: tokio::sync::Mutex::new(Ok(())),
             refreshes: AtomicU64::new(0),
+            unfinished: watch::Sender::new(0),
             token_store,
             saving: Mutex::default(),
             save_failed: Notify::new(),
-        }
+        })
     }
 
     fn current(&self) -> (String, Instant) {
@@ -382,7 +435,28 @@ impl Session {
     /// refresh that failed shares its failure, so a `429` isn't answered
     /// with more refreshes. The new pair goes to the `TokenStore` before
     /// anything uses it.
+    ///
+    /// It goes on though its caller is dropped, as when a download is cancelled. The server has let
+    /// go of the old token by the time it answers, so an answer that nobody took would end the
+    /// sign-in, and the store with it.
     async fn refresh(&self, stale: &str) -> Result<(), Failure> {
+        let unfinished = Unfinished::new(self.own.upgrade().ok_or(Failure::Stopped)?);
+        let stale = stale.to_owned();
+        let refresh = async move { unfinished.0.refresh_in_turn(&stale).await };
+        ToItsEnd(Some(Box::pin(refresh))).await
+    }
+
+    /// Returns once no refresh is under way.
+    pub(crate) async fn refreshed(&self) {
+        let _ = self
+            .unfinished
+            .subscribe()
+            .wait_for(|count| *count == 0)
+            .await;
+    }
+
+    /// [`Session::refresh`], once any other that is under way has ended.
+    async fn refresh_in_turn(&self, stale: &str) -> Result<(), Failure> {
         let before = self.refreshes.load(Ordering::SeqCst);
         let mut last = self.refreshing.lock().await;
         if self.refreshes.load(Ordering::SeqCst) != before
@@ -538,7 +612,7 @@ impl Session {
     }
 
     async fn send_with(&self, request: Request, stop: Option<&Stop>) -> Result<Response, Failure> {
-        // Only the request itself: a refresh cut off could lose the next refresh token.
+        // Only the request itself: a run that stops waits for its refresh.
         let send = async |request: Request, token: &str| {
             let answer = self.api.send(signed(request, token));
             let Some(stop) = stop else {

@@ -368,7 +368,9 @@ Devices download stored mail as the sync spec's section 7 says:
   parsing the whole message, which reads and decrypts all of it.
 - `GET /v1/mailboxes/{mailbox_id}/raw/{hash}/body` gives the raw message
   without what its attachments hold, by the same spans, for a Device that
-  opens a message with large ones.
+  opens a message with large ones. It reads at most once for each 1 MiB of
+  the message, however many attachments there are. If any listed has no span
+  that can be used, the whole message is parsed.
 
 All three answer only for a hash that a Message in the Mailbox holds. A hash held
 only by another Mailbox, or by none, is `not-found`, as is a Mailbox the User

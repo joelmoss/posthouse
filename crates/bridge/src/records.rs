@@ -1118,6 +1118,8 @@ impl From<eng::Upload> for DraftUpload {
 pub struct AttachmentDownload {
     pub mailbox_id: Uuid,
     pub message_id: Uuid,
+    /// The Message's `raw`, whose parts the next is one of.
+    pub raw: String,
     /// Which of the Message's attachments it is.
     pub part: String,
     /// How many bytes of it are here.
@@ -1130,9 +1132,10 @@ pub struct AttachmentDownload {
 impl From<eng::AttachmentDownload> for AttachmentDownload {
     fn from(download: eng::AttachmentDownload) -> AttachmentDownload {
         AttachmentDownload {
-            mailbox_id: download.mailbox_id,
-            message_id: download.message_id,
-            part: download.part,
+            mailbox_id: download.id.mailbox_id,
+            message_id: download.id.message_id,
+            raw: download.id.raw,
+            part: download.id.part,
             received: download.received,
             total: download.total,
             is_waiting: download.is_waiting,

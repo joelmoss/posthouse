@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT m.workspace_id, msg.attachment_spans\n           FROM mailboxes m\n           JOIN messages msg ON msg.mailbox_id = m.id AND msg.raw_hash = $2\n           WHERE m.id = $1",
+  "query": "SELECT m.workspace_id, msg.attachment_spans, msg.attachments\n           FROM mailboxes m\n           JOIN messages msg ON msg.mailbox_id = m.id AND msg.raw_hash = $2\n           WHERE m.id = $1",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,17 @@
             "name": "attachment_spans"
           }
         }
+      },
+      {
+        "ordinal": 2,
+        "name": "attachments",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "attachments"
+          }
+        }
       }
     ],
     "parameters": {
@@ -34,8 +45,9 @@
     },
     "nullable": [
       false,
+      false,
       false
     ]
   },
-  "hash": "c595cd4f41dbfaf72a3eece4178d517f893f65acdb707cfe8b5d55b66bca32e1"
+  "hash": "22377950298e97e763121dcbbf82389dd45c065946fb1c557970e69236751771"
 }

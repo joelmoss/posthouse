@@ -35,13 +35,21 @@ const TRIES: u32 = 5;
 /// The longest `Retry-After` that is waited for. The person is waiting too, and can try again.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
+/// One attachment of a Message.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AttachmentId {
+    pub mailbox_id: Uuid,
+    pub message_id: Uuid,
+    /// The Message's `raw`, whose parts the next is one of.
+    pub raw: String,
+    /// Which of the Message's attachments it is.
+    pub part: String,
+}
+
 /// A download that somebody waits for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachmentDownload {
-    pub mailbox_id: Uuid,
-    pub message_id: Uuid,
-    /// Which of the Message's attachments it is.
-    pub part: String,
+    pub id: AttachmentId,
     /// How many bytes of it are here.
     pub received: u64,
     pub total: u64,
@@ -52,14 +60,11 @@ pub struct AttachmentDownload {
 /// A download on its way, which everyone who asks for it shares.
 type Task = Shared<BoxFuture<'static, Result<(), Failure>>>;
 
-/// What was asked for: a Message's Mailbox, the Message and the part.
-type Asked = (Uuid, Uuid, String);
-
 struct Getting {
     task: Task,
     /// Set once nobody wants it any more.
     cancel: watch::Sender<bool>,
-    askers: HashMap<Asked, watch::Sender<bool>>,
+    askers: HashMap<AttachmentId, watch::Sender<bool>>,
     received: u64,
     /// The `received` that the app last heard of.
     told: u64,
@@ -172,14 +177,17 @@ impl Attachments {
     pub(crate) async fn copy(
         self: &Arc<Self>,
         store: Arc<Store>,
-        (mailbox_id, message_id, part): Asked,
+        id: AttachmentId,
         to: PathBuf,
     ) -> Result<(), EngineError> {
         let mut store = store;
         loop {
             let bodies = &self.bodies;
-            let (source, attachments) = bodies.source(&store, mailbox_id, message_id).await?;
-            let attachment = attachments.into_iter().find(|a| a.part == part);
+            let (source, attachments) = bodies.source(&store, id.mailbox_id, id.message_id).await?;
+            if source.hash != id.raw {
+                return Err(EngineError::NotFound);
+            }
+            let attachment = attachments.into_iter().find(|a| a.part == id.part);
             let attachment = attachment.ok_or(EngineError::NotFound)?;
             if attachment.size == 0 {
                 return write_new(to, Vec::new()).await;
@@ -187,21 +195,20 @@ impl Attachments {
             // A draft written here, and any message downloaded whole.
             let whole = bodies.cached(&store, &source.hash, Extent::Whole).await?;
             if let Some((raw, _)) = whole {
-                let part = part.clone();
+                let part = id.part.clone();
                 let decode = move || posthouse_mime::decode_part(&raw, &part);
                 let decoded = tokio::task::spawn_blocking(decode).await;
                 let decoded = decoded.map_err(|_| EngineError::bug("decoding a part panicked"))?;
                 return write_new(to, decoded.ok_or(EngineError::NotFound)?.body).await;
             }
-            let name = file_name(&source.hash, &part)
+            let name = file_name(&id.raw, &id.part)
                 .ok_or_else(|| EngineError::bug("an attachment has no part number"))?;
             let _in_use = self.hold(&name);
             if self.copy_kept(&name, &to).await? {
                 return Ok(());
             }
-            let asked = (mailbox_id, message_id, part.clone());
             let total = u64::try_from(attachment.size).unwrap_or(0);
-            let (task, cancelled) = self.download(&store, &source.hash, asked, name, total);
+            let (task, cancelled) = self.download(&store, &id, name, total);
             let weak = Arc::downgrade(&store);
             // Not held while it downloads, so that sign-out can close it.
             drop(store);
@@ -225,7 +232,7 @@ impl Attachments {
 
     /// Stops the download that was asked for so. What came of it stays, for the next time. One that
     /// another Message's attachment shares goes on for that.
-    pub(crate) fn cancel(&self, asked: &Asked) {
+    pub(crate) fn cancel(&self, asked: &AttachmentId) {
         let mut found = false;
         for getting in self.state().getting.values_mut() {
             let Some(asker) = getting.askers.remove(asked) else {
@@ -247,10 +254,8 @@ impl Attachments {
         let state = self.state();
         let downloads = state.getting.values().flat_map(|getting| {
             let asked = getting.askers.keys();
-            asked.map(|(mailbox_id, message_id, part)| AttachmentDownload {
-                mailbox_id: *mailbox_id,
-                message_id: *message_id,
-                part: part.clone(),
+            asked.map(|id| AttachmentDownload {
+                id: id.clone(),
                 received: getting.received.min(getting.total),
                 total: getting.total,
                 is_waiting: getting.is_waiting,
@@ -265,11 +270,12 @@ impl Attachments {
         store: &Store,
         mailbox_id: Uuid,
         message_id: Uuid,
+        raw: &str,
     ) -> store::Result<Vec<String>> {
         let Some((source, attachments)) = store.attached(mailbox_id, message_id)? else {
             return Ok(Vec::new());
         };
-        if attachments.is_empty() {
+        if attachments.is_empty() || source.hash != raw {
             return Ok(Vec::new());
         }
         let is_whole = self.bodies.is_here_whole(store, &source.hash)?;
@@ -327,8 +333,7 @@ impl Attachments {
     fn download(
         self: &Arc<Self>,
         store: &Arc<Store>,
-        hash: &str,
-        asked: Asked,
+        asked: &AttachmentId,
         name: String,
         total: u64,
     ) -> (Task, watch::Receiver<bool>) {
@@ -340,22 +345,26 @@ impl Attachments {
                 // It is ending. The caller asks again once it has.
                 return (task, cancelled);
             }
-            let asker = getting.askers.entry(asked).or_insert(never);
+            let asker = getting.askers.entry(asked.clone()).or_insert(never);
             return (task, asker.subscribe());
         }
         let (cancel, is_cancelled) = watch::channel(false);
         let quit = Quit::new(self.bodies.halting(), is_cancelled);
         let attachments = Arc::clone(self);
         let (store, own_name) = (Arc::downgrade(store), name.clone());
-        let (mailbox_id, part, hash) = (asked.0, asked.2.clone(), hash.to_owned());
+        let id = asked.clone();
         // The task takes itself off the list once done. It can't before it is on it: it needs the
         // lock this holds.
         let task = async move {
-            let path = format!("/v1/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}");
+            let AttachmentId {
+                mailbox_id,
+                raw,
+                part,
+                ..
+            } = id;
+            let path = format!("/v1/mailboxes/{mailbox_id}/raw/{raw}/parts/{part}");
             let outcome = attachments.get(path, &own_name, quit).await;
-            if outcome.is_ok() {
-                attachments.keep(&store, &hash, &own_name).await;
-            }
+            attachments.keep(&store, &raw, &own_name).await;
             attachments.state().getting.remove(&own_name);
             attachments.observer.downloads_changed();
             if let Err(failure) = &outcome {
@@ -376,7 +385,7 @@ impl Attachments {
         let getting = Getting {
             task: task.clone(),
             cancel,
-            askers: HashMap::from([(asked, asker)]),
+            askers: HashMap::from([(asked.clone(), asker)]),
             received: 0,
             told: 0,
             total,
@@ -463,14 +472,15 @@ impl Attachments {
         self.observer.downloads_changed();
     }
 
-    /// Keeps a file that has just come, if a Message still refers to its raw message, and makes room
-    /// for it.
+    /// Keeps what a download that has ended left, however it ended, if a Message still refers to its
+    /// raw message, and makes room for it.
     async fn keep(self: &Arc<Self>, store: &Weak<Store>, hash: &str, name: &str) {
         let Some(store) = store.upgrade() else { return };
         let hash = hash.to_owned();
         let wanted = mailbox::read(&store, move |s| s.refers_to_body(&hash)).await;
         if matches!(wanted, Ok(false)) && !self.halted() {
-            // Deleted meanwhile, so nothing of it stays.
+            // Deleted meanwhile, and the pass that heard so leaves what is in use. So nothing of it
+            // stays.
             remove(&self.dir.join(name));
         }
         let attachments = Arc::clone(self);

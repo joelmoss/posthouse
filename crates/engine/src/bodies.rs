@@ -274,12 +274,34 @@ impl Bodies {
         message_id: Uuid,
         allow_remote: bool,
     ) -> Result<Body, EngineError> {
-        let raw = self
+        let show = |raw: Vec<u8>| async move {
+            tokio::task::spawn_blocking(move || render(message_id, &raw, allow_remote))
+                .await
+                .map_err(|_| EngineError::bug("rendering a body panicked"))
+        };
+        let weak = Arc::downgrade(&store);
+        let (raw, extent) = self
             .raw(store, mailbox_id, message_id, Extent::Shown)
             .await?;
-        tokio::task::spawn_blocking(move || render(message_id, &raw, allow_remote))
-            .await
-            .map_err(|_| EngineError::bug("rendering a body panicked"))
+        let body = show(raw).await?;
+        if extent == Extent::Whole {
+            return Ok(body);
+        }
+        let store = weak.upgrade().ok_or(EngineError::SignedOut)?;
+        let (_, attachments) = self.source(&store, mailbox_id, message_id).await?;
+        if !attachments
+            .iter()
+            .any(|a| shows_part(&body.html, message_id, &a.part))
+        {
+            return Ok(body);
+        }
+        // What the server took for an attachment is a picture in the text, so that needs the whole.
+        match self.raw(store, mailbox_id, message_id, Extent::Whole).await {
+            Ok((raw, _)) => show(raw).await,
+            Err(EngineError::SignedOut) => Err(EngineError::SignedOut),
+            // The text can be read without it.
+            Err(_) => Ok(body),
+        }
     }
 
     /// One part of the Message, from its cached raw message; `NotFound`
@@ -338,11 +360,11 @@ impl Bodies {
         mailbox_id: Uuid,
         message_id: Uuid,
         extent: Extent,
-    ) -> Result<Vec<u8>, EngineError> {
+    ) -> Result<(Vec<u8>, Extent), EngineError> {
         let mut store = store;
         loop {
             let (source, _) = self.source(&store, mailbox_id, message_id).await?;
-            if let Some((raw, _)) = self.cached(&store, &source.hash, extent).await? {
+            if let Some(raw) = self.cached(&store, &source.hash, extent).await? {
                 return Ok(raw);
             }
             lock(&self.queue).retain(|queued| queued.hash != source.hash);
@@ -361,9 +383,7 @@ impl Bodies {
                 continue;
             }
             let cached = self.cached(&store, &hash, extent).await?;
-            return cached
-                .map(|(raw, _)| raw)
-                .ok_or_else(|| EngineError::bug("a downloaded raw message went missing"));
+            return cached.ok_or_else(|| EngineError::bug("a downloaded raw message went missing"));
         }
     }
 
@@ -381,24 +401,33 @@ impl Bodies {
             return Ok(Some((raw, Extent::Whole)));
         }
         let wanted = hash.to_owned();
-        let held = match mailbox::read(store, move |s| s.has_whole_body(&wanted)).await? {
-            Some(true) => Extent::Whole,
-            Some(false) if extent == Extent::Shown => Extent::Shown,
-            _ => return Ok(None),
-        };
-        match tokio::fs::read(self.dir.join(file_name(hash, held))).await {
-            Ok(raw) => Ok(Some((raw, held))),
-            // Deleted under it: download it again.
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) if self.halted() => {
-                tracing::debug!(error = ?e.kind(), "body read after halting");
-                Err(EngineError::SignedOut)
+        let is_whole = mailbox::read(store, move |s| s.has_whole_body(&wanted)).await?;
+        for held in [Extent::Whole, Extent::Shown] {
+            // The whole may be listed and have gone. Then what shows was downloaded in its place.
+            let may_be_here = match held {
+                Extent::Whole => is_whole == Some(true),
+                Extent::Shown => is_whole.is_some() && extent == Extent::Shown,
+            };
+            if !may_be_here {
+                continue;
             }
-            Err(e) => Err(EngineError::bug(format!(
-                "couldn't read a raw message ({:?})",
-                e.kind()
-            ))),
+            match tokio::fs::read(self.dir.join(file_name(hash, held))).await {
+                Ok(raw) => return Ok(Some((raw, held))),
+                // Deleted under it: download it again.
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) if self.halted() => {
+                    tracing::debug!(error = ?e.kind(), "body read after halting");
+                    return Err(EngineError::SignedOut);
+                }
+                Err(e) => {
+                    return Err(EngineError::bug(format!(
+                        "couldn't read a raw message ({:?})",
+                        e.kind()
+                    )));
+                }
+            }
         }
+        Ok(None)
     }
 
     /// Whether [`Bodies::cached`] would find the whole of it, without reading it.
@@ -998,6 +1027,15 @@ fn render(message_id: Uuid, raw: &[u8], allow_remote: bool) -> Body {
         html: sanitised.html,
         has_remote_content: sanitised.has_remote_content,
     }
+}
+
+/// Whether the HTML shows this part of the Message, as the sanitiser writes what a `cid:` named.
+fn shows_part(html: &str, message_id: Uuid, part: &str) -> bool {
+    let url = format!("{}://{message_id}/{part}", sanitise::PART_SCHEME);
+    html.match_indices(&url).any(|(at, _)| {
+        let next = html[at + url.len()..].chars().next();
+        !next.is_some_and(|next| next == '.' || next.is_ascii_digit())
+    })
 }
 
 /// Whether `text` is a hash as the sync API writes it: 64 lowercase hex
