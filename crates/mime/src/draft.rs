@@ -20,8 +20,8 @@ const BODY_LINE: usize = 76;
 const ENCODED_WORD_BYTES: usize = 42;
 /// A longer word of a header is encoded, since one can't go on to the next line.
 const LONGEST_WORD: usize = 60;
-/// The longest that each half of a type can be, by RFC 6838. Those of Word, Excel and PowerPoint are
-/// longer than most words.
+/// The longest that each half of a type can be, by RFC 6838. Those of Word, Excel and PowerPoint
+/// are longer than most words.
 const LONGEST_TYPE: usize = 127;
 /// The longest address mail can go to.
 const LONGEST_ADDRESS: usize = 254;
@@ -234,8 +234,8 @@ fn boundary(message_id: &str, body: &str) -> String {
     boundary
 }
 
-/// The words of a file's `Content-Type`: its type, then each parameter. `None` if a header can't hold
-/// it, or it is a message or anything of parts, which can't be in base64.
+/// The words of a file's `Content-Type`: its type, then each parameter. `None` if a header can't
+/// hold it, or it is a message or anything of parts, which can't be in base64.
 fn type_words(content_type: &str) -> Option<Vec<String>> {
     let (kind, mut rest) = content_type.split_once(';').unwrap_or((content_type, ""));
     let kind = kind.trim_end().to_ascii_lowercase();
@@ -386,8 +386,8 @@ fn read_file(part: MessagePart<'_>) -> Option<FoundFile> {
     })
 }
 
-/// The part's type with its parameters, as [`DraftFile`] has it, or `None` if it would be another once
-/// saved. Its `name` is left out, since that is what the file is called.
+/// The part's type with its parameters, as [`DraftFile`] has it, or `None` if it would be another
+/// once saved. Its `name` is left out, since that is what the file is called.
 fn full_type(part: &MessagePart<'_>) -> Option<String> {
     let mut full = super::content_type(part);
     let parameters = part.content_type().into_iter().flat_map(|c| c.attributes());

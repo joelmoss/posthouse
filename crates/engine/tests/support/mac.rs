@@ -458,8 +458,8 @@ impl Mac {
         }
     }
 
-    /// Every file that a draft has here is there, as it was attached. A sync can let the draft go as
-    /// this looks, once the server has it.
+    /// Every file that a draft has here is there, as it was attached. A sync can let the draft go
+    /// as this looks, once the server has it.
     pub fn check_files(&self, mailbox: Uuid, id: Uuid, text: &str) {
         let store = self.store();
         let files = store.draft_files(mailbox, id).unwrap().into_iter();

@@ -53,7 +53,9 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// How long an upload goes on before it is worth showing.
     var uploadPause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
     /// How long another app has to write the next file it promised.
-    var promisePause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(60)) }
+    var promisePause: @Sendable () async throws -> Void = {
+        try await Task.sleep(for: .seconds(60))
+    }
     private var showingUpload: Task<Void, Never>?
     private var showsUpload = false
     /// The copy each file has been opened as.
@@ -201,8 +203,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
     }
 
-    /// Waits for all that is still being added. Returns whether all of it was. If not, the line at the
-    /// foot says why, and the window must stay for that to be read.
+    /// Waits for all that is still being added. Returns whether all of it was. If not, the line at
+    /// the foot says why, and the window must stay for that to be read.
     func addsAll() async -> Bool {
         let before = failures
         await keeper.addAll()
@@ -304,7 +306,9 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// A copy of the file to look at, made once.
     private func copy(of file: AttachedFile) async -> URL? {
         // Another app can have moved it since.
-        if let copy = copies[file.id], (try? copy.checkResourceIsReachable()) == true { return copy }
+        if let copy = copies[file.id], (try? copy.checkResourceIsReachable()) == true {
+            return copy
+        }
         guard let path = keeper.path(of: file) else { return nil }
         let copy = try? await OpenedCopies.make(of: path, called: file.name)
         copies[file.id] = copy

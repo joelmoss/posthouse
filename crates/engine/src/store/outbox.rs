@@ -1467,8 +1467,8 @@ impl Store {
         self.readers.read(|conn| next_batch(conn, mailbox_id))
     }
 
-    /// Whether the save or `send` at `position`, of `raw`, is still what [`Writes::begin_save`] would
-    /// take. Not once a small one waits, or something else has taken its place.
+    /// Whether the save or `send` at `position`, of `raw`, is still what [`Writes::begin_save`]
+    /// would take. Not once a small one waits, or something else has taken its place.
     pub(crate) fn is_next_save(
         &self,
         mailbox_id: Uuid,

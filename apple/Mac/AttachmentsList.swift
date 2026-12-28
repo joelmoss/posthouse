@@ -347,7 +347,8 @@ final class DropView: NSView {
 
     /// Whether these can be let go here.
     func enter(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        isHighlighted = takesFiles() && Attachable(sender.draggingPasteboard, isDropped: true) != nil
+        let files = Attachable(sender.draggingPasteboard, isDropped: true)
+        isHighlighted = takesFiles() && files != nil
         return isHighlighted ? .copy : []
     }
 

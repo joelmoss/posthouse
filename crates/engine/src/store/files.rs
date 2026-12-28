@@ -179,8 +179,8 @@ pub(super) fn hex(hash: &[u8]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Deletes every file in the folder that nothing in the store names. With `everything`, as the store
-/// opens, so does one that was being copied in when the app was killed.
+/// Deletes every file in the folder that nothing in the store names. With `everything`, as the
+/// store opens, so does one that was being copied in when the app was killed.
 ///
 /// It is for the thread that writes, between two writes. So no file goes that a write is about to
 /// name, nor one that a write named which then failed. What can't be deleted now is tried again the
@@ -474,8 +474,8 @@ impl Store {
         stage(&self.files_dir()?, source, room)
     }
 
-    /// Takes a draft's raw message apart, to be opened by [`Writes::open_draft`]. `None` if it holds
-    /// more than a draft written here can.
+    /// Takes a draft's raw message apart, to be opened by [`Writes::open_draft`]. `None` if it
+    /// holds more than a draft written here can.
     pub(crate) fn take_apart(&self, raw: Vec<u8>) -> Result<Option<Opened>> {
         let Some((draft, found)) = read_draft_and_files(&raw) else {
             return Ok(None);
@@ -577,9 +577,9 @@ fn encode_onto(raw: &Raw, files: &[(DraftFile, Staged)], onto: &mut Vec<u8>) -> 
 }
 
 impl Writes<'_> {
-    /// Attaches a file to the draft the app calls `id`, after those it has, and begins that if there
-    /// is none. Fails with [`Error::FileRefused`], and changes nothing, if the message would be
-    /// larger than the server takes. `now` is in seconds since 1970.
+    /// Attaches a file to the draft the app calls `id`, after those it has, and begins that if
+    /// there is none. Fails with [`Error::FileRefused`], and changes nothing, if the message would
+    /// be larger than the server takes. `now` is in seconds since 1970.
     pub(crate) fn add_file(
         &self,
         mailbox_id: Uuid,

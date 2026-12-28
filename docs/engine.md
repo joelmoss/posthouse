@@ -363,9 +363,9 @@ it back.
   deleted it. Mail that loses its last Label goes to the Inbox, so deleting any Label keeps its
   order with every change of the Labels on mail. Everything else goes ahead, so deleting a draft
   that waits holds up no other delete.
-- **How long an upload takes** doesn't matter, but [a piece of it](#uploading-a-large-draft) ends once
-  a minute passes with none of it sent. Once the last of a piece is handed over, the answer has a
-  minute, and up to one more for what the network may still be sending.
+- **How long an upload takes** doesn't matter, but [a piece of it](#uploading-a-large-draft) ends
+  once a minute passes with none of it sent. Once the last of a piece is handed over, the answer has
+  a minute, and up to one more for what the network may still be sending.
 - **Quitting.** `finish_saves()` is for an app that is quitting: it gives the saves, and the drafts
   being sent, up to three seconds to go before `stop()`. It doesn't wait for those that wait after a
   failure.
@@ -402,11 +402,12 @@ it back.
   Read. Every other Action works on it as on any Message.
 - **Opening.** `open_draft(mailbox, message)` gives the draft and what to call it. What was written
   here is what opens, if it isn't saved yet or the server's copy is still that. Otherwise its raw
-  message is read, downloaded first if need be, with its Bcc and its [files](#files). `draft_of` says
-  which draft a Message is, so that the app can bring its window forward. A draft that holds more
-  than plain text and files, such as HTML or what it replies to, fails with `DraftNotPlain`, since a
-  save would lose that. One that is in Trash, or was deleted while it downloaded, fails with
-  `NotFound`, and one that changed is read again.
+  message is read, downloaded first if need be, with its Bcc and its [files](#files). `draft_of`
+  says which draft a Message is, so that the app can bring its window forward. A draft that holds
+  more than plain text and files, such as HTML or what it replies to, fails with `DraftNotPlain`,
+  since a save would lose that. A file's type keeps its parameters, such as a charset. A draft with
+  a type that couldn't be written back as it was fails too. One that is in Trash, or was deleted
+  while it downloaded, fails with `NotFound`, and one that changed is read again.
 - **Nothing is written over.** The engine never changes the text of an open draft. If another Device
   has saved it, the next save here comes back with `saved_as`, and `draft_saved_as` points the draft
   and whatever waits for it at the copy. A save already waiting is built again, with the copy's own
@@ -467,8 +468,8 @@ it back.
   <bob@example.org>` does with its comma forgotten. That is kept as typed, like `ann`, and the
   server refuses to send it.
 - **Its bytes**, whether built or opened here, are in `draft_raws`, in the store, so they are there
-  exactly when the save is. What its [files](#files) hold is beside the store. The files in `bodies/`
-  are for what has been downloaded.
+  exactly when the save is. What its [files](#files) hold is beside the store. The files in
+  `bodies/` are for what has been downloaded.
 
 `crates/engine/tests/drafts.rs` tests this against `FakeServer`, and `crates/mime/tests/drafts.rs`
 the raw message. Each has a test that does things at random and checks that nothing typed is lost.
@@ -482,32 +483,32 @@ A draft can have files attached. The code is in `crates/engine/src/store/files.r
 for a draft's text holds for its files: conflicts and copies, restores, deleting, sending, and a
 Mailbox that goes.
 
-- **Attaching.** `attach_file(mailbox, id, name, type, source)` copies what a file holds, from a path
-  or from memory, and returns once that is on the disk and the draft has it. So the original can go
-  and the app can be killed. The copy is made away from the thread that writes, so typing goes on
-  meanwhile. A draft with only a file isn't empty.
-- **Where they are.** What a file holds is in `attachments/`, beside the store, in a file named by its
-  SHA-256. The store says which drafts and raw messages it is for. A copy on its way ends in `.part`,
-  and is renamed inside the write that names it, once it has been flushed.
+- **Attaching.** `attach_file(mailbox, id, name, type, source)` copies what a file holds, from a
+  path or from memory, and returns once that is on the disk and the draft has it. So the original
+  can go and the app can be killed. The copy is made away from the thread that writes, so typing
+  goes on meanwhile. A draft with only a file isn't empty.
+- **Where they are.** What a file holds is in `attachments/`, beside the store, in a file named by
+  its SHA-256. The store says which drafts and raw messages it is for. A copy on its way ends in
+  `.part`, and is renamed inside the write that names it, once it has been flushed.
 - **Why not in the store.** A draft is saved again and again as it is written, and its raw message
   changes each time. `cargo run --release --package posthouse-engine --example attachments` measures
   that with a file of 18 MB. With each raw message in the store, a save takes about 47 ms, and the
   store and its WAL grow to 72 MB. With the file beside it, a save takes about 22 ms, nearly all of
-  it to work out the hash, and 30 of them add about 1 MB. That is on the thread that writes, so it is
-  also how long another write may wait.
-- **The raw message** is `multipart/mixed`: the text as ever, then each file in base64.
-  `draft_raws` has only what is round the files, and `draft_raw_files` says which goes where. It is
-  put together a piece at a time as it is uploaded, so it is never all in memory. It is put together
-  from what was stored, and not built again, so an update of the app can't change bytes whose hash is
-  already in an Action. One that another build laid out otherwise is kept whole. With no file the raw
+  it to work out the hash, and 30 of them add about 1 MB. That is on the thread that writes, so it
+  is also how long another write may wait.
+- **The raw message** is `multipart/mixed`: the text as ever, then each file in base64. `draft_raws`
+  has only what is round the files, and `draft_raw_files` says which goes where. It is put together
+  a piece at a time as it is uploaded, so it is never all in memory. It is put together from what
+  was stored, and not built again, so an update of the app can't change bytes whose hash is already
+  in an Action. One that another build laid out otherwise is kept whole. With no file the raw
   message is byte for byte what it was before there were any.
-- **A file goes** once neither a draft nor a raw message names it. That is looked at after each write
-  that lets go of any, on the thread that writes, so no file goes that another write is about to
-  name. As the store opens, what a kill left goes too.
+- **A file goes** once neither a draft nor a raw message names it. That is looked at after each
+  write that lets go of any, on the thread that writes, so no file goes that another write is about
+  to name. As the store opens, what a kill left goes too.
 - **Taking one out** is `remove_file`, and `restore_file` puts it back in its place until
   `forget_removed_files`, which the app calls as the window closes. A launch forgets them too.
-- **The limit** is 25 MB (26,214,400 bytes) for the whole raw message, text and headers included. Its
-  length is worked out from the sizes of the files, without reading them, whenever the draft is
+- **The limit** is 25 MB (26,214,400 bytes) for the whole raw message, text and headers included.
+  Its length is worked out from the sizes of the files, without reading them, whenever the draft is
   written. `draft_state` gives it, with the size of the largest file that still fits, or none if the
   draft is too large. A file that doesn't fit isn't attached, and `FileRefused` says how large a one
   would, before any base64.
@@ -519,21 +520,23 @@ Mailbox that goes.
 ### Uploading a large draft
 
 - **In pieces.** A raw message goes in pieces of 1 MiB, each from the byte the server last said that
-  it holds. After a lost connection or a restart the engine asks with `HEAD`, and goes on from there.
+  it holds. After a lost connection or a restart the engine asks with `HEAD`, and goes on from
+  there.
 - **It never goes round and round.** Each piece must take the server further than it was. If one
-  doesn't, as when the server has lost what it had, the upload fails and waits, longer each time. One
-  that got further than the last try begins with a short wait again, so a poor link gets there.
+  doesn't, as when the server has lost what it had, the upload fails and waits, longer each time.
+  One that got further than the last try begins with a short wait again, so a poor link gets there.
 - **What goes first.** Between two pieces, a save of 64 KiB or less goes ahead. Other Actions go
   beside it as ever.
 - **Sending** a draft of more than 64 KiB takes the place of a save of it that is still being
   uploaded, or both would go whole. `tried` in `outbox_drafts` is 2 from just before the server is
   asked to apply a save, and nothing takes its place from then on.
-- **A `413`** drops the save or the `send` as if the server had rejected it with `too-large`, since it
-  would say so again.
-- **Progress.** `uploads()` gives how many bytes the server holds of each raw message that takes more
-  than one piece, one that waits after a failure included. The observer hears `uploads_changed`.
-- **How often** a draft is saved is the app's to say. The apps' `DraftKeeper` [waits longer the larger
-  the draft is](#how-an-app-drives-the-engine).
+- **A `413`** drops the save or the `send` as if the server had rejected it with `too-large`, since
+  it would say so again.
+- **Progress.** `uploads()` gives how many bytes the server holds of each raw message that takes
+  more than one piece, one that waits after a failure included. The observer hears
+  `uploads_changed`.
+- **How often** a draft is saved is the app's to say. The apps' `DraftKeeper` [waits longer the
+  larger the draft is](#how-an-app-drives-the-engine).
 
 `crates/engine/tests/files.rs` tests this. In the random tests of [drafts](#drafts) and
 [sending](#sending) each text has files of its own, and whatever is found with the text, on any Mac,

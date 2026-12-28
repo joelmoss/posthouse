@@ -769,9 +769,9 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Opens a draft from its raw message, to go on writing it. While that was downloaded, the draft
-    /// may have been deleted, which fails with [`Error::DraftGone`], or changed, which fails with
-    /// [`Error::DraftChanged`].
+    /// Opens a draft from its raw message, to go on writing it. While that was downloaded, the
+    /// draft may have been deleted, which fails with [`Error::DraftGone`], or changed, which fails
+    /// with [`Error::DraftChanged`].
     pub(crate) fn open_draft(
         &self,
         mailbox_id: Uuid,

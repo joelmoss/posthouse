@@ -33,6 +33,6 @@ CREATE INDEX draft_raw_files_by_hash ON draft_raw_files (hash);
 -- How long the raw message of all that a draft has now would be. NULL until it is next written.
 ALTER TABLE drafts ADD COLUMN length INTEGER;
 
--- `tried` is 1 while a save is uploaded, which the server knows nothing of but some bytes, and 2 from
--- just before the server is asked to apply it. Before this, 1 was both.
+-- `tried` is 1 while a save is uploaded, which the server knows nothing of but some bytes, and 2
+-- from just before the server is asked to apply it. Before this, 1 was both.
 UPDATE outbox_drafts SET tried = 2 WHERE tried = 1;

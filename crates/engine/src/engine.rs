@@ -677,8 +677,8 @@ impl Engine {
     /// the file holds is copied and on this Device's disk before this returns, so it outlasts the
     /// app and the file it came from. It is saved to the server with the rest of the draft.
     ///
-    /// Fails with `FileRefused`, and changes nothing, if the message would be larger than the server
-    /// takes, or the file can't be read or kept.
+    /// Fails with `FileRefused`, and changes nothing, if the message would be larger than the
+    /// server takes, or the file can't be read or kept.
     pub async fn attach_file(
         &self,
         mailbox_id: Uuid,
@@ -711,8 +711,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Puts back a file taken out of a draft, where it was among the others. If there is no room for
-    /// it any more, the draft is too large to be saved until something else goes. Fails with
+    /// Puts back a file taken out of a draft, where it was among the others. If there is no room
+    /// for it any more, the draft is too large to be saved until something else goes. Fails with
     /// `NotFound` if it isn't here any more.
     pub async fn restore_file(
         &self,

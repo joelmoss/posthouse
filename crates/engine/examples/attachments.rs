@@ -2,9 +2,10 @@
 //!
 //!     cargo run --release --package posthouse-engine --example attachments
 //!
-//! `attach` copies the file in. `save` builds the raw message, works out its hash and queues it, all
-//! on the thread that writes, so it is also the longest that any other write waits. `keep` is what
-//! typing waits for. The last is what it would cost to keep each raw message in the store instead.
+//! `attach` copies the file in. `save` builds the raw message, works out its hash and queues it,
+//! all on the thread that writes, so it is also the longest that any other write waits. `keep` is
+//! what typing waits for. The last is what it would cost to keep each raw message in the store
+//! instead.
 
 use std::path::Path;
 use std::sync::Arc;

@@ -123,7 +123,8 @@ pub enum Error {
 
 impl Error {
     /// Whether a save failed for what only its own draft holds: it is too large, or a file of it
-    /// can't be read. Then the draft stays here for when it can be saved, and holds up nothing else.
+    /// can't be read. Then the draft stays here for when it can be saved, and holds up nothing
+    /// else.
     fn is_of_one_draft(&self) -> bool {
         matches!(self, Error::DraftTooLarge | Error::Io(_))
     }

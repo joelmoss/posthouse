@@ -452,8 +452,8 @@ impl Engine {
     }
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if it isn't here.
-    /// Fails with `DraftNotPlain` if it holds more than plain text and files, and with `DraftSending` if it
-    /// waits to be sent.
+    /// Fails with `DraftNotPlain` if it holds more than plain text and files, and with
+    /// `DraftSending` if it waits to be sent.
     pub async fn open_draft(
         &self,
         mailbox_id: Uuid,
@@ -466,9 +466,9 @@ impl Engine {
     /// that did, as `change_labels` does. Its Message can change at any time, so only this is sure
     /// to move this draft, and not what another Device made of it.
     ///
-    /// `giving_up` is what the draft says and has, if that is too large to save and the person has agreed
-    /// to lose it. It is forgotten with the move. If nothing moves, or the draft says anything else
-    /// by now, the text stays.
+    /// `giving_up` is what the draft says and has, if that is too large to save and the person has
+    /// agreed to lose it. It is forgotten with the move. If nothing moves, or the draft says
+    /// anything else by now, the text stays.
     #[uniffi::method(default(giving_up = None))]
     pub async fn trash_draft(
         &self,
@@ -488,8 +488,8 @@ impl Engine {
     /// the file holds is copied and on the disk before this returns, so it outlasts the app and the
     /// file it came from. It is saved to the server with the rest of the draft.
     ///
-    /// Fails with `FileRefused`, and changes nothing, if the message would be larger than the server
-    /// takes, or the file can't be read or kept.
+    /// Fails with `FileRefused`, and changes nothing, if the message would be larger than the
+    /// server takes, or the file can't be read or kept.
     pub async fn attach_file(
         &self,
         mailbox_id: Uuid,

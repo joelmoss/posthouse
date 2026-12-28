@@ -482,8 +482,8 @@ impl Uploads {
     /// whether the server has all of it: it stops between two pieces if a small save waits, or this
     /// one is no longer wanted.
     ///
-    /// Each piece must take the server further than it was. If one doesn't, as when it has lost what
-    /// it had, this fails, so that the next try waits. So it never goes round and round.
+    /// Each piece must take the server further than it was. If one doesn't, as when it has lost
+    /// what it had, this fails, so that the next try waits. So it never goes round and round.
     async fn upload(
         &self,
         cx: &Context,
