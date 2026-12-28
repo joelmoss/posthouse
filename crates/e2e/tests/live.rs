@@ -25,7 +25,7 @@ use posthouse_engine::engine::{
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
     AttachedFile, DraftContent, DraftPlace, DropReason, FileRefusal, FileSource, LabelChange,
-    SendRefusal, Store, Unwanted, View,
+    ReplyTo, SendRefusal, Store, Unwanted, View,
 };
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{
@@ -1658,6 +1658,141 @@ async fn a_message_can_be_as_large_as_the_limit_and_no_larger(db: PgPool) {
     assert_eq!(office.deliveries().await[0].1, "handed_over");
 }
 
+/// What a message to answer holds as its own picture.
+const PICTURE: &[u8] = b"a picture";
+
+/// It shows in the Thread it answers from the start, on both Devices, and stays there once sent. The
+/// original is Answered on both, and whoever gets the reply has the quote and its picture.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_reply_stays_in_the_thread_it_answers_and_marks_that_answered(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let original = office.asked_to_lunch(&[&mac, &phone]).await;
+    // To one of the Mailbox's Addresses that isn't its primary one, and to somebody else.
+    assert!(
+        mac.store
+            .can_reply_to_everyone(mac.mailbox, original.id)
+            .unwrap()
+    );
+    let draft = Uuid::now_v7();
+    let mut content = mac.reply(draft, &original).await;
+    assert_eq!(
+        content.to,
+        "Ada Lovelace <ada@example.org>, bob@example.org"
+    );
+    assert_eq!((&*content.cc, &*content.subject), ("", "Re: Lunch"));
+
+    content.text = "Yes.".into();
+    mac.type_content(draft, content).await;
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["Yes."], &[]).await;
+        let thread = device.store.thread(device.mailbox, original.thread_id);
+        assert_eq!(thread.unwrap().len(), 2);
+        // The picture it quotes is no attachment.
+        assert_eq!(device.messages(LabelRole::Drafts)[0].attachments, []);
+    }
+
+    mac.send(draft).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["Yes."]).await;
+        let sent = device.messages(LabelRole::Sent).remove(0);
+        assert_eq!(sent.thread_id, original.thread_id);
+        device.until_answered(&original).await;
+    }
+    office.hand_over().await;
+    let handed = office.handed();
+    assert_eq!(handed.len(), 1);
+    assert_eq!(handed[0].recipients, ["ada@example.org", "bob@example.org"]);
+    let raw = handed[0].message.as_bytes();
+    let parsed = posthouse_mime::parse(raw);
+    assert_eq!(parsed.in_reply_to, ["<lunch@example.org>"]);
+    assert_eq!(parsed.references, ["<lunch@example.org>"]);
+    let shown = posthouse_mime::body(raw);
+    let posthouse_mime::BodyText::Html(html) = shown.text else {
+        panic!("it has no HTML");
+    };
+    assert!(html.contains("<p style=\"color:red\">Lunch?</p>"), "{html}");
+    let parts: Vec<&String> = shown.content_ids.values().collect();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(
+        posthouse_mime::decode_part(raw, parts[0]).unwrap().body,
+        PICTURE
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_reply_begun_on_one_device_is_sent_from_another_and_still_answers(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let original = office.asked_to_lunch(&[&mac, &phone]).await;
+    let draft = Uuid::now_v7();
+    let mut content = mac.reply(draft, &original).await;
+    content.text = "Yes.".into();
+    mac.type_content(draft, content.clone()).await;
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    phone.until_it_shows(&["Yes."], &[]).await;
+
+    let message = phone.messages(LabelRole::Drafts).remove(0).id;
+    let opened = phone
+        .engine
+        .open_draft(phone.mailbox, message)
+        .await
+        .unwrap();
+    assert_eq!(opened.content, content);
+    let quote = opened.quote.unwrap();
+    assert!(quote.html.contains("Lunch?"));
+    let picture = phone.engine.part(phone.mailbox, opened.id, "1".into());
+    assert_eq!(picture.await.unwrap().bytes, PICTURE);
+
+    content.text = "Yes, at noon.".into();
+    phone.type_content(opened.id, content).await;
+    phone.send(opened.id).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["Yes, at noon."]).await;
+        device.until_answered(&original).await;
+    }
+    office.hand_over().await;
+    assert!(office.handed()[0].message.contains("\r\n> Lunch?\r\n"));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_reply_edited_on_two_devices_is_two_with_their_quotes(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let original = office.asked_to_lunch(&[&mac, &phone]).await;
+    let draft = Uuid::now_v7();
+    let mut content = mac.reply(draft, &original).await;
+    content.text = "Yes.".into();
+    mac.type_content(draft, content.clone()).await;
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    phone.until_it_shows(&["Yes."], &[]).await;
+    let there = phone.open(phone.messages(LabelRole::Drafts)[0].id).await;
+
+    mac.line.cut();
+    content.text = "Theirs".into();
+    phone.type_content(there, content.clone()).await;
+    phone.engine.save_draft(phone.mailbox, there).await.unwrap();
+    phone.until_it_shows(&["Theirs"], &[]).await;
+    content.text = "Mine".into();
+    mac.type_content(draft, content).await;
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    mac.come_back();
+
+    let third = office.device("third").await;
+    for device in [&mac, &phone, &third] {
+        device.until_it_shows(&["Mine", "Theirs"], &[]).await;
+        for message in device.messages(LabelRole::Drafts) {
+            assert_eq!(message.thread_id, original.thread_id);
+            let opening = device.engine.open_draft(device.mailbox, message.id);
+            let opened = opening.await.unwrap();
+            let picture = device.engine.part(device.mailbox, opened.id, "1".into());
+            assert_eq!(picture.await.unwrap().bytes, PICTURE);
+            assert!(opened.quote.unwrap().html.contains("Lunch?"));
+        }
+    }
+}
+
 /// A server with a Mailbox that may send, and a stand-in for the outbound Postfix.
 struct Office {
     server: Server,
@@ -1794,6 +1929,49 @@ impl Office {
         (mac, phone, draft)
     }
 
+    /// Mail that asks something, to another Address of the Mailbox and to somebody else, once these
+    /// Devices have it.
+    async fn asked_to_lunch(&self, devices: &[&OnLine]) -> Message {
+        sqlx::query(
+            "INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part)
+             SELECT workspace_id, domain_id, mailbox_id, 'shop' FROM addresses
+             WHERE mailbox_id = $1 AND is_primary",
+        )
+        .bind(self.mailbox)
+        .execute(&mut setup(&self.server.db).await)
+        .await
+        .unwrap();
+        for device in devices {
+            let knows = || device.store.mailboxes().unwrap()[0].addresses.len() == 2;
+            device.engine.refresh_mailboxes();
+            device.recorder.wait_for(knows).await;
+        }
+        let shop = ADDRESS.replace("joel", "shop");
+        let raw = format!(
+            "From: Ada Lovelace <ada@example.org>\r\n\
+             To: Shop <{shop}>, bob@example.org\r\n\
+             Subject: Lunch\r\n\
+             Message-ID: <lunch@example.org>\r\n\
+             Date: Fri, 04 Dec 2026 09:00:00 +0000\r\n\
+             X-Rspamd-Action: no action\r\n\
+             X-Spamd-Result: default: False [0.40 / 15.00];\r\n\
+             Content-Type: multipart/related; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n\
+             <style>p{{color:red}}</style><p>Lunch?</p><img src=\"cid:a\">\r\n\
+             --b\r\nContent-Type: image/png\r\nContent-ID: <a>\r\n\r\n\
+             a picture\r\n--b--\r\n"
+        );
+        let outcomes = Ingest::new(self.server.db.clone(), self.server.storage.clone())
+            .deliver(Bytes::from(raw), &[shop])
+            .await;
+        assert_eq!(outcomes, [Outcome::Delivered]);
+        for device in devices {
+            let has_it = || !device.messages(LabelRole::Inbox).is_empty();
+            device.recorder.wait_for(has_it).await;
+        }
+        devices[0].messages(LabelRole::Inbox).remove(0)
+    }
+
     /// Runs every job that is due.
     async fn hand_over(&self) {
         while let Some(ran) = jobs::run_next(&self.server.db, &self.kinds).await.unwrap() {
@@ -1883,6 +2061,38 @@ impl OnLine {
     async fn type_and_save(&self, draft: Uuid, text: &str) {
         self.type_in(draft, text).await;
         self.engine.save_draft(self.mailbox, draft).await.unwrap();
+    }
+
+    /// Begins a reply to everyone, and returns what it says.
+    async fn reply(&self, draft: Uuid, original: &Message) -> DraftContent {
+        let to = ReplyTo::Everyone;
+        let begin = self
+            .engine
+            .begin_reply(self.mailbox, draft, original.id, to, 0);
+        let begun = begin.await.unwrap();
+        assert!(
+            begun
+                .quote
+                .unwrap()
+                .attribution
+                .starts_with("On 4 Dec 2026 at 09:00, Ada")
+        );
+        begun.content
+    }
+
+    async fn type_content(&self, draft: Uuid, content: DraftContent) {
+        let written = self.engine.write_draft(self.mailbox, draft, content);
+        written.await.unwrap();
+    }
+
+    async fn until_answered(&self, original: &Message) {
+        let is_answered = || {
+            let thread = self.store.thread(self.mailbox, original.thread_id).unwrap();
+            let mut thread = thread.iter();
+            let original = thread.find(|message| message.id == original.id).unwrap();
+            original.flags.contains(&Flag::Answered)
+        };
+        self.recorder.wait_for(is_answered).await;
     }
 
     async fn attach(
