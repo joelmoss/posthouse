@@ -29,7 +29,7 @@ private final class Outbox {
         engine.moreLabels = [aLabel("Drafts", .drafts), aLabel("Trash", .trash)]
         composers = Composers(session: session)
         let never: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(600)) }
-        composers.pauses = .init(keep: never, save: never)
+        composers.pauses = .init(keep: never, save: { _ in try await never() })
         var shown: [ComposerWindowController] = []
         composers.show = { shown.append($0) }
         composers.newMessage(in: nil)

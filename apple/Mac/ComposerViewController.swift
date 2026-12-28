@@ -1,15 +1,23 @@
 import AppKit
 import PosthouseShared
 
-/// Writes one draft: who it is to, its subject and its text, with a line below that says how far it
-/// has got.
+/// Writes one draft: who it is to, its subject, its text and its files, with a line below that says
+/// how far it has got.
 ///
-/// What it holds is set once, as it opens. After that only the person changes it.
+/// What it says is set once, as it opens. After that only the person changes it.
 @MainActor
 final class ComposerViewController: NSViewController, NSTextViewDelegate {
     let to, cc, bcc, subject: ComposerField
     let textView = ComposerTextView()
     let statusLine = NSTextField(labelWithString: "")
+    let attachments: AttachmentsList
+    let dropView = DropView()
+    /// How much of a large draft the server has.
+    let progress = NSProgressIndicator()
+    private var upload: DraftUpload?
+    private var status = DraftStatus.new
+    /// Above the files, if there are any.
+    private let filesLine = NSBox()
     /// Called when the person has changed anything.
     var onChange: () -> Void = {}
     /// Says a line through VoiceOver.
@@ -36,6 +44,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         font: NSFont = .preferredFont(forTextStyle: .body)
     ) {
         self.font = font
+        attachments = AttachmentsList(font: font)
         from = NSTextField(wrappingLabelWithString: address ?? "")
         from.font = font
         // An address has no spaces to break at.
@@ -59,6 +68,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         textView.string = content.text
         // AppKit leaves the caret at the end, and would scroll there.
         textView.setSelectedRange(NSRange(location: 0, length: 0))
+        attachments.table.undo = textView.undo
     }
 
     @available(*, unavailable)
@@ -117,15 +127,25 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         showLine()
         statusSymbol.setAccessibilityElement(false)
         statusSymbol.setContentHuggingPriority(.required, for: .horizontal)
-        let footer = NSStackView(views: [statusSymbol, statusLine])
+        progress.isIndeterminate = false
+        progress.controlSize = .small
+        progress.minValue = 0
+        progress.isHidden = true
+        progress.setAccessibilityLabel("Saving")
+        progress.widthAnchor.constraint(equalToConstant: 90).isActive = true
+        let footer = NSStackView(views: [statusSymbol, statusLine, progress])
         footer.spacing = 5
         footer.alignment = .firstBaseline
 
         let (above, below) = (NSBox(), NSBox())
         above.boxType = .separator
         below.boxType = .separator
-        let view = NSView()
-        for subview in [header, above, scrollView, below, footer] as [NSView] {
+        filesLine.boxType = .separator
+        filesLine.isHidden = true
+        let view = dropView
+        for subview in [header, above, scrollView, attachments, filesLine, below, footer]
+            as [NSView]
+        {
             subview.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(subview)
         }
@@ -141,7 +161,13 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 60),
-            below.topAnchor.constraint(equalTo: scrollView.bottomAnchor),
+            attachments.topAnchor.constraint(equalTo: scrollView.bottomAnchor),
+            attachments.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            attachments.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            filesLine.topAnchor.constraint(equalTo: attachments.topAnchor),
+            filesLine.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            filesLine.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            below.topAnchor.constraint(equalTo: attachments.bottomAnchor),
             below.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             below.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             footer.topAnchor.constraint(equalTo: below.bottomAnchor, constant: 6),
@@ -172,7 +198,10 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
                 hasChanged()
             }
         }
-        for (view, next) in zip(textViews, textViews.dropFirst() + textViews.prefix(1)) {
+        for textView in textViews { textView.drop = dropView }
+        // One that is hidden is passed over.
+        let stops: [NSView] = textViews + [attachments.table]
+        for (view, next) in zip(stops, stops.dropFirst() + stops.prefix(1)) {
             view.nextKeyView = next
         }
     }
@@ -189,6 +218,33 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         DraftContent(
             to: to.textView.string, cc: cc.textView.string, bcc: bcc.textView.string,
             subject: subject.textView.string, text: textView.string)
+    }
+
+    /// Has files and pictures that are pasted or dropped attached by `attach`.
+    func takeFiles(if takes: @escaping () -> Bool, attach: @escaping (Attachable) -> Void) {
+        for textView in textViews { textView.onAttach = attach }
+        dropView.takesFiles = takes
+        dropView.onDrop = attach
+    }
+
+    /// Shows the files that the draft has now.
+    func show(files: [AttachedFile]) {
+        if files.isEmpty, view.window?.firstResponder === attachments.table {
+            view.window?.makeFirstResponder(textView)
+        }
+        attachments.show(files)
+        attachments.isHidden = files.isEmpty
+        filesLine.isHidden = files.isEmpty
+        if explanation != nil {
+            explanation = nil
+            showLine()
+        }
+    }
+
+    /// Shows how far the upload of a large draft has got, or that there is none.
+    func show(_ upload: DraftUpload?) {
+        self.upload = upload
+        showLine()
     }
 
     /// Says why it can't be sent, where that is, and puts the keyboard there.
@@ -212,8 +268,12 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             isAboutEveryone = true
             show("This is to \(count.formatted()) people. The most is 1,000.", at: to)
         case .tooLarge:
-            explain("Too large to send. Make it shorter.")
-            view.window?.makeFirstResponder(textView)
+            let hasFiles = !attachments.files.isEmpty
+            explain(
+                hasFiles
+                    ? "Too large to send. Remove a file or make it shorter."
+                    : "Too large to send. Make it shorter.")
+            view.window?.makeFirstResponder(hasFiles ? attachments.table : textView)
         case .inTrash: explain("This draft is in Trash. Move it out of Trash to send it.")
         }
     }
@@ -249,7 +309,10 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     /// The text can still be selected and copied when it can't be changed.
     var isEditable: Bool {
         get { textView.isEditable }
-        set { for view in textViews { view.isEditable = newValue } }
+        set {
+            for view in textViews { view.isEditable = newValue }
+            attachments.isEditable = newValue
+        }
     }
 
     func undoManager(for view: NSTextView) -> UndoManager? { textView.undo }
@@ -280,6 +343,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         if isInTrash, status.isWarning, status != .inTrash {
             text += " This draft is in Trash, so it can’t be edited."
         }
+        self.status = status
         let isNews = text != line.text
         line = (text, status.isWarning)
         let isNewWarning = isNews && line.isWarning
@@ -293,7 +357,18 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
 
     private func showLine() {
         let isWarning = explanation != nil || line.isWarning
-        statusLine.stringValue = explanation ?? line.text
+        // What couldn't be added can take more to say.
+        statusLine.maximumNumberOfLines = explanation == nil ? 2 : 4
+        let uploading = isWarning || status != .saving ? nil : upload
+        progress.isHidden = uploading == nil
+        if let uploading {
+            progress.maxValue = Double(uploading.total)
+            progress.doubleValue = Double(uploading.held)
+            let held = NotAttached.size(max(uploading.held, 1000), down: true)
+            statusLine.stringValue = "Saving… \(held) of \(NotAttached.size(uploading.total))"
+        } else {
+            statusLine.stringValue = explanation ?? line.text
+        }
         statusLine.textColor = isWarning ? .labelColor : .secondaryLabelColor
         statusSymbol.isHidden = !isWarning
     }

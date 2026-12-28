@@ -83,6 +83,12 @@ enum MainMenu {
         menu.addItem(
             withTitle: "Save", action: #selector(ComposerWindowController.saveDraft(_:)),
             keyEquivalent: "s")
+        menu.addItem(.separator())
+        // As in Mail.
+        menu.addItem(
+            withTitle: "Attach Files…", action: #selector(ComposerWindowController.attachFiles(_:)),
+            keyEquivalent: "a"
+        ).keyEquivalentModifierMask = [.command, .shift]
         return menu
     }
 

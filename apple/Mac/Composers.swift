@@ -44,7 +44,8 @@ final class Composers {
             return
         }
         open(
-            UUID(), content: DraftKeeper.nothing, in: mailbox.id, address: mailbox.primaryAddress)
+            OpenDraft(id: UUID(), content: DraftKeeper.nothing), in: mailbox.id,
+            address: mailbox.primaryAddress)
     }
 
     private func mailbox(_ id: Uuid?) -> Mailbox? {
@@ -90,9 +91,7 @@ final class Composers {
                 let draft = try await engine.openDraft(mailboxId: mailboxID, messageId: messageID)
                 if opening[key] === window, session.engine === engine, session.takesChanges {
                     // Before the other closes, since the last window to close quits the app.
-                    open(
-                        draft.id, content: draft.content, in: mailbox.id,
-                        address: mailbox.primaryAddress)
+                    open(draft, in: mailbox.id, address: mailbox.primaryAddress)
                 }
             } catch EngineError.SignedOut {
                 // The app is returning to sign-in on its own.
@@ -135,9 +134,7 @@ final class Composers {
         for found in stranded {
             // The Mailbox may be what has gone.
             let mailbox = mailboxes.first { $0.id == found.mailboxId }
-            open(
-                found.draft.id, content: found.draft.content, in: found.mailboxId,
-                address: mailbox?.primaryAddress)
+            open(found.draft, in: found.mailboxId, address: mailbox?.primaryAddress)
         }
     }
 
@@ -151,21 +148,20 @@ final class Composers {
         }
         let mailboxes = (try? session.engine?.mailboxes()) ?? []
         let address = mailboxes.first { $0.id == found.mailboxId }?.primaryAddress
-        open(found.draft.id, content: found.draft.content, in: found.mailboxId, address: address)
+        open(found.draft, in: found.mailboxId, address: address)
     }
 
-    private func open(
-        _ id: Uuid, content: DraftContent, in mailboxID: Uuid, address: String?
-    ) {
+    private func open(_ draft: OpenDraft, in mailboxID: Uuid, address: String?) {
         guard !isStopped else { return }
-        if let open = window(of: id, in: mailboxID) {
+        if let open = window(of: draft.id, in: mailboxID) {
             show(open)
             return
         }
         let keeper = DraftKeeper(
-            session: session, mailboxID: mailboxID, id: id, opened: content, pauses: pauses)
+            session: session, mailboxID: mailboxID, id: draft.id, opened: draft.content,
+            files: draft.files, pauses: pauses)
         let controller = ComposerWindowController(
-            keeper: keeper, content: content, address: address,
+            keeper: keeper, content: draft.content, address: address,
             refusal: { [weak session] in session?.engine?.sendRefusal(content: $0) })
         if let ask { controller.ask = ask }
         controller.onNewMessage = { [weak self] in self?.newMessage(in: mailboxID) }
@@ -198,8 +194,8 @@ final class Composers {
         case EngineError.DraftNotPlain:
             return (
                 "This draft can’t be edited here",
-                "It has formatting, attachments or a quoted message, which this version of "
-                    + "Posthouse can’t keep. Nothing in it has changed.")
+                "It has formatting or a quoted message, which this version of Posthouse can’t "
+                    + "keep. Nothing in it has changed.")
         case EngineError.DraftSending:
             return (
                 "This message is waiting to be sent",
@@ -226,16 +222,16 @@ final class Composers {
     func delete(_ controller: ComposerWindowController, then: @escaping () -> Void = {}) {
         let keeper = controller.keeper
         var isDeleted = false
-        func trash(givingUp text: DraftContent?) {
+        func trash(givingUp agreed: GivenUp?) {
             session.actions.trash(
-                draft: keeper.id, mailboxID: keeper.mailboxID, givingUp: text,
+                draft: keeper.id, mailboxID: keeper.mailboxID, givingUp: agreed,
                 undo: undoManager())
             isDeleted = true
             then()
         }
         Task {
             let hasClosed = await controller.finishAndClose(deleting: true) {
-                trash(givingUp: keeper.status == .tooLarge ? keeper.content() : nil)
+                trash(givingUp: keeper.status == .tooLarge ? keeper.allOfIt : nil)
             }
             // It was closing already, and nobody was asked about losing any of it.
             if hasClosed, !isDeleted { trash(givingUp: nil) }

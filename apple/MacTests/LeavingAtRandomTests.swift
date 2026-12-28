@@ -123,7 +123,8 @@ private final class Leaver {
         office = try Office(
             isReal: isReal,
             pauses: .init(
-                keep: { [keep] in try await keep.wait() }, save: { [save] in try await save.wait() }
+                keep: { [keep] in try await keep.wait() },
+                save: { [save] _ in try await save.wait() }
             ))
         setUp(office.engine)
         office.onShow = { [weak self] in self?.wasShown($0) }

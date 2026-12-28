@@ -79,6 +79,8 @@ targets:
       - Mac/LabelAlerts.swift
       - Mac/DeleteForeverAlert.swift
       - Mac/LabelPicker.swift
+      - Mac/AttachmentsList.swift
+      - Mac/NewFiles.swift
       - Mac/ComposerFields.swift
       - Mac/ComposerViewController.swift
       - Mac/ComposerWindowController.swift

@@ -8,6 +8,9 @@
 	<true/>
 	<key>com.apple.security.network.client</key>
 	<true/>
+	<!-- Files chosen to be attached to a draft. They are copied, and never written. -->
+	<key>com.apple.security.files.user-selected.read-only</key>
+	<true/>
 	<!-- The token pair's Keychain item (ADR 0023). The iPhone app and its
 	     notification extension use the same group. -->
 	<key>keychain-access-groups</key>

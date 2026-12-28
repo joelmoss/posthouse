@@ -34,6 +34,30 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// The event under way, which a test gives.
     var currentEvent: () -> NSEvent? = { NSApplication.shared.currentEvent }
     private static let size = NSSize(width: 640, height: 520)
+    /// Asks which files to attach. Tests give some.
+    var chooseFiles: @MainActor (NSWindow) async -> [URL] = { window in
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        // What an alias is of is looked for as it is added, which can say that it has gone.
+        panel.resolvesAliases = false
+        panel.prompt = "Attach"
+        panel.message = "Choose files to attach."
+        return await panel.beginSheetModal(for: window) == .OK ? panel.urls : []
+    }
+    /// Opens a copy of a file in its own app, and says whether there is one.
+    var openCopy: @MainActor (URL) async -> Bool = { url in
+        let opened = try? await NSWorkspace.shared.open(url, configuration: .init())
+        return opened != nil
+    }
+    /// How long an upload goes on before it is worth showing.
+    var uploadPause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
+    private var showingUpload: Task<Void, Never>?
+    private var showsUpload = false
+    /// The copy each file has been opened as.
+    private var copies: [Uuid: URL] = [:]
+    /// How many times something wasn't attached.
+    private var failures = 0
 
     /// `address` is the one it is from, if its Mailbox is still here.
     init(
@@ -69,6 +93,15 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             self?.keeper.changed()
             self?.showTitle()
         }
+        keeper.onFiles = { [weak self] in self?.composer.show(files: keeper.files) }
+        keeper.onUpload = { [weak self] in self?.showUpload() }
+        composer.takeFiles(if: { [weak self] in self?.canAttach ?? false }) { [weak self] in
+            self?.attach($0)
+        }
+        composer.attachments.onRemove = { [weak self] in self?.remove($0) }
+        composer.attachments.onOpen = { [weak self] in self?.open($0) }
+        composer.attachments.copy = { [weak self] in await self?.copy(of: $0) }
+        composer.show(files: keeper.files)
         showTitle()
         showStatus()
     }
@@ -97,6 +130,200 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         if !editable { composer.endComposing() }
         composer.isEditable = editable
         window?.toolbar?.validateVisibleItems()
+    }
+
+    // MARK: - Files
+
+    private var canAttach: Bool {
+        closing == nil && composer.isEditable && window?.attachedSheet == nil
+    }
+
+    /// Asks for files to attach.
+    @objc func attachFiles(_ sender: Any?) {
+        guard canAttach, let window else { return }
+        Task {
+            let urls = await chooseFiles(window)
+            if !urls.isEmpty { attach(urls) }
+        }
+    }
+
+    /// Attaches what was pasted or dropped.
+    func attach(_ found: Attachable) {
+        guard canAttach else { return NSSound.beep() }
+        if let picture = found.picture {
+            attach { [keeper] in
+                [
+                    NewFile(
+                        name: Attachable.pictureName(besides: keeper.files.map(\.name)),
+                        contentType: "image/png", source: .bytes(bytes: picture))
+                ]
+            }
+        }
+        let promises = found.promises
+        if !promises.isEmpty { attach(promises) }
+        let urls = found.urls
+        if !urls.isEmpty { attach(urls) }
+    }
+
+    @discardableResult
+    func attach(_ urls: [URL]) -> Task<Void, Never> {
+        // Another app's leave to read them, if they come with one.
+        let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+        return keeper.add { [weak self] in
+            await self?.add(urls)
+            for url in scoped { url.stopAccessingSecurityScopedResource() }
+        }
+    }
+
+    private func attach(_ files: @escaping @MainActor () -> [NewFile]) {
+        keeper.add { [weak self] in
+            var (added, refused) = (Added(), Refused())
+            for file in files() { await self?.add(file, to: &added, or: &refused) }
+            self?.tell(added, refused)
+        }
+    }
+
+    /// They are written to a folder of ours, and that goes once each has been copied.
+    private func attach(_ promises: [NSFilePromiseReceiver]) {
+        keeper.add { [weak self] in
+            let folder = OpenedCopies.folder.appending(
+                path: "Dropped \(UUID().uuidString)", directoryHint: .isDirectory)
+            try? FileManager.default.createDirectory(
+                at: folder, withIntermediateDirectories: true)
+            let received = await receive(promises, in: folder)
+            await self?.add(received.compactMap { try? $0.get() })
+            if received.contains(where: { (try? $0.get()) == nil }) {
+                self?.failures += 1
+                self?.composer.explain("Something you dropped couldn’t be added. Try again.")
+            }
+            try? FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    private typealias Added = [AttachedFile]
+    private typealias Refused = [(name: String, why: NotAttached)]
+
+    /// Adds these one after another, and says how that went once all are done.
+    private func add(_ urls: [URL]) async {
+        var (added, refused) = (Added(), Refused())
+        for url in urls {
+            do {
+                await add(try await NewFile.read(url), to: &added, or: &refused)
+            } catch {
+                refused.append((FileManager.default.displayName(atPath: url.path), .init(error)))
+            }
+        }
+        tell(added, refused)
+    }
+
+    private func add(
+        _ file: NewFile, to added: inout Added, or refused: inout Refused
+    ) async {
+        for same in keeper.files where same.name == file.name {
+            if let path = keeper.path(of: same), await file.holdsSame(as: path) {
+                refused.append((file.name, .already))
+                return
+            }
+        }
+        do {
+            added.append(
+                try await keeper.attach(
+                    file.source, name: file.name, contentType: file.contentType))
+        } catch {
+            refused.append((file.name, .init(error)))
+        }
+    }
+
+    private func tell(_ added: Added, _ refused: Refused) {
+        if !added.isEmpty {
+            offerUndo("Add \(added.count == 1 ? "Attachment" : "Attachments")") {
+                $0.remove(added, by: "Add")
+            }
+            announce(added.count == 1 ? "\(added[0].name) added" : "\(added.count) files added")
+        }
+        guard !refused.isEmpty else { return }
+        failures += 1
+        // Each reason once, with the files it is for. What there is room for is said as it is now.
+        var reasons: [(why: NotAttached, names: [String])] = []
+        for (name, why) in refused {
+            var why = why
+            if case .tooLarge(let room) = why {
+                why = .tooLarge(room: added.isEmpty ? room : min(room, keeper.room))
+            }
+            let at = reasons.firstIndex {
+                if case (.tooLarge, .tooLarge) = ($0.why, why) { return true }
+                return $0.why == why
+            }
+            if let at { reasons[at].names.append(name) } else { reasons.append((why, [name])) }
+        }
+        composer.explain(reasons.map { $0.why.text(of: $0.names) }.joined(separator: " "))
+    }
+
+    /// Takes these out of the draft. Undoing that puts each back where it was. `action` is what the
+    /// Edit menu calls it.
+    private func remove(_ files: [AttachedFile], by action: String = "Remove") {
+        let places = keeper.files.enumerated().filter { files.contains($0.element) }
+        guard !places.isEmpty else { return }
+        offerUndo("\(action) \(files.count == 1 ? "Attachment" : "Attachments")") {
+            $0.putBack(places.map { ($0.element, $0.offset) }, by: action)
+        }
+        for (_, file) in places { keeper.remove(file) }
+        announce(files.count == 1 ? "\(files[0].name) removed" : "\(files.count) files removed")
+    }
+
+    private func putBack(_ places: [(file: AttachedFile, at: Int)], by action: String) {
+        let files = places.map(\.file)
+        offerUndo("\(action) \(files.count == 1 ? "Attachment" : "Attachments")") {
+            $0.remove(files, by: action)
+        }
+        for (file, at) in places { keeper.restore(file, at: at) }
+        announce(files.count == 1 ? "\(files[0].name) added" : "\(files.count) files added")
+    }
+
+    /// In with what was typed, so that Undo goes back through both in turn.
+    private func offerUndo(
+        _ name: String, _ undoing: @escaping @MainActor (ComposerWindowController) -> Void
+    ) {
+        composer.textView.breakUndoCoalescing()
+        let undo = composer.textView.undo
+        undo.registerUndo(withTarget: self) { controller in
+            MainActor.assumeIsolated { undoing(controller) }
+        }
+        undo.setActionName(name)
+    }
+
+    /// A copy of the file to look at, made once.
+    private func copy(of file: AttachedFile) async -> URL? {
+        if let copy = copies[file.id] { return copy }
+        guard let path = keeper.path(of: file) else { return nil }
+        let copy = try? await OpenedCopies.make(of: path, called: file.name)
+        copies[file.id] = copy
+        return copy
+    }
+
+    private func open(_ file: AttachedFile) {
+        Task {
+            guard let copy = await copy(of: file), await openCopy(copy) else {
+                let name = file.name.shortened(to: 40)
+                return composer.explain("“\(name)” can’t be opened. No app here may know its kind.")
+            }
+        }
+    }
+
+    /// Shows how far a large upload has got, once it has gone on for a while.
+    private func showUpload() {
+        guard let upload = keeper.upload else {
+            showingUpload?.cancel()
+            (showingUpload, showsUpload) = (nil, false)
+            return composer.show(nil as DraftUpload?)
+        }
+        if showsUpload { return composer.show(upload) }
+        guard showingUpload == nil else { return }
+        showingUpload = Task { [weak self, uploadPause] in
+            guard (try? await uploadPause()) != nil, !Task.isCancelled, let self else { return }
+            showsUpload = true
+            composer.show(keeper.upload)
+        }
     }
 
     /// Lets nothing more be typed until as many `release()`s.
@@ -188,14 +415,14 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             alert.messageText = "Delete this draft without its latest text?"
             alert.informativeText =
                 "The latest text is too large to save, so it will be lost. What was saved before "
-                + "goes to Trash. To keep your text, cancel, and make it shorter or copy it "
+                + "goes to Trash. To keep your text, cancel, and \(makeRoom) or copy it "
                 + "somewhere safe."
             action = "Delete Draft"
         case .wayBack:
             alert.messageText = "Close this draft for good?"
             alert.informativeText =
                 "It couldn’t be saved to Drafts, so you can’t open it again once it’s closed. To "
-                + "keep your text, cancel, and make it shorter or copy it somewhere safe."
+                + "keep your text, cancel, and \(makeRoom) or copy it somewhere safe."
         case .text:
             alert.messageText = "Close this draft without saving it?"
             alert.informativeText =
@@ -209,12 +436,17 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         return await ask(alert, window).rawValue == Self.agreed
     }
 
+    private var makeRoom: String { keeper.files.isEmpty ? "make it shorter" : "remove a file" }
+
     /// A button's tag is what the alert answers with.
     static let agreed = 1
 
     func windowWillClose(_ notification: Notification) {
         hasClosed = true
         window?.saveFrame(usingName: "Composer")
+        showingUpload?.cancel()
+        // The way to put them back goes with it.
+        Task { [keeper] in await keeper.forgetRemovedFiles() }
         onClose()
     }
 
@@ -263,6 +495,10 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     /// Sends it, and returns nil, or what says why it wasn't once the window takes text again.
     private func sendNow() async -> (() -> Void)? {
+        // What is still being copied goes with it. If some of it can't, the line below says so.
+        let before = failures
+        await keeper.addAll()
+        if failures != before { return {} }
         let content = composer.content
         if let refusal = refusal(content) { return { [composer] in composer.show(refusal) } }
         let subject = content.subject.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -274,7 +510,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             }
             goesWithoutSubject = true
         }
-        let before = keeper.status
+        let was = keeper.status
         switch await keeper.send() {
         case .sent: return nil
         case .refused(let refusal): return { [composer] in composer.show(refusal) }
@@ -282,7 +518,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             // The line below may say something worse, such as that the text isn't safe. VoiceOver
             // has heard it, unless it was there already.
             if keeper.status.isWarning, keeper.status != .here {
-                let isNew = keeper.status != before
+                let isNew = keeper.status != was
                 return { [composer] in if !isNew { composer.repeatWarning() } }
             }
             return { [composer] in
@@ -303,7 +539,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, .send]
+        [.flexibleSpace, .attach, .send]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -314,8 +550,18 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         _ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
-        guard itemIdentifier == .send else { return nil }
         let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        if itemIdentifier == .attach {
+            item.label = "Attach"
+            item.toolTip = "Attach files"
+            item.image = NSImage(
+                systemSymbolName: "paperclip", accessibilityDescription: "Attach files")
+            item.isBordered = true
+            item.target = self
+            item.action = #selector(attachFiles(_:))
+            return item
+        }
+        guard itemIdentifier == .send else { return nil }
         item.label = "Send"
         item.toolTip = "Send"
         item.image = NSImage(systemSymbolName: "paperplane", accessibilityDescription: "Send")
@@ -327,7 +573,9 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         return item
     }
 
-    func validateToolbarItem(_ item: NSToolbarItem) -> Bool { canSend }
+    func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        item.itemIdentifier == .attach ? canAttach : canSend
+    }
 
     // MARK: - Commands
 
@@ -349,6 +597,7 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(sendDraft(_:)): return canSend
+        case #selector(attachFiles(_:)): return canAttach
         case #selector(saveDraft(_:)): return ![.new, .ended].contains(keeper.status)
         case #selector(trashThread(_:)):
             menuItem.title = "Delete Draft"
@@ -359,5 +608,6 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
 }
 
 extension NSToolbarItem.Identifier {
+    static let attach = Self("Attach")
     static let send = Self("Send")
 }

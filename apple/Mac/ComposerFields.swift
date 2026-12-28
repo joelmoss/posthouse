@@ -290,6 +290,10 @@ final class ComposerTextView: NSTextView {
     let undo = UndoManager()
     /// Whether the keyboard has yet to come here, when it goes on from the end.
     private var goesToEnd = false
+    /// Attaches files or a picture pasted here.
+    var onAttach: ((Attachable) -> Void)?
+    /// Takes files dropped here, as anywhere else in the window.
+    weak var drop: DropView? { didSet { updateDragTypeRegistration() } }
 
     convenience init() {
         self.init(usingTextLayoutManager: false)
@@ -324,6 +328,56 @@ final class ComposerTextView: NSTextView {
         textContainer?.containerSize = NSSize(
             width: 0, height: CGFloat.greatestFiniteMagnitude)
         textContainer?.lineFragmentPadding = 0
+    }
+
+    // MARK: - Files
+
+    /// Files and pictures too, or Paste would be off for them.
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        super.readablePasteboardTypes + (onAttach == nil ? [] : Attachable.types)
+    }
+
+    /// Text goes in as text. A file or a picture is attached.
+    override func paste(_ sender: Any?) {
+        guard isEditable, let onAttach, let files = Attachable(.general) else {
+            return super.paste(sender)
+        }
+        onAttach(files)
+    }
+
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+        super.acceptableDragTypes + (drop == nil ? [] : Attachable.types)
+    }
+
+    /// The window's own, if files are what is dragged. The text would take their names.
+    private func drop(for sender: any NSDraggingInfo) -> DropView? {
+        Attachable(sender.draggingPasteboard) == nil ? nil : drop
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        drop(for: sender)?.enter(sender) ?? super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        drop(for: sender)?.enter(sender) ?? super.draggingUpdated(sender)
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        drop?.leave()
+        super.draggingExited(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        drop(for: sender) != nil || super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        drop(for: sender)?.take(sender) ?? super.performDragOperation(sender)
+    }
+
+    override func concludeDragOperation(_ sender: (any NSDraggingInfo)?) {
+        if let sender, drop(for: sender) != nil { return }
+        super.concludeDragOperation(sender)
     }
 
     /// Whether it checks spelling and corrects what is typed, as the system's settings say.

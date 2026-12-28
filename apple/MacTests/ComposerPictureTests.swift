@@ -29,6 +29,7 @@ func aLongDraftLooksRight(appearance: NSAppearance.Name) {
         let composer = ComposerViewController(
             content: content, from: from, font: .systemFont(ofSize: 13))
         composer.announce = { _ in }
+        overlayScrollers(in: composer.view)
         composer.view.frame = NSRect(x: x, y: 0, width: width, height: 460)
         for view in composer.fields.map(\.textView) + [composer.textView] {
             view.isContinuousSpellCheckingEnabled = false
@@ -78,6 +79,7 @@ func aComposerLooksRight(appearance: NSAppearance.Name) {
         let composer = ComposerViewController(
             content: content, font: .systemFont(ofSize: points))
         composer.announce = { _ in }
+        overlayScrollers(in: composer.view)
         composer.view.frame = NSRect(x: index * 380, y: 0, width: 379, height: 400)
         // A misspelling's underline comes when the checker gets to it.
         for view in composer.fields.map(\.textView) + [composer.textView] {
@@ -89,6 +91,66 @@ func aComposerLooksRight(appearance: NSAppearance.Name) {
     }
 
     expectLooksRight(all, in: appearance, testName: "aComposerLooksRight")
+}
+
+/// Files below the text: one and a long name at the smallest, too many to show with one selected as
+/// something is dragged in, and a large one on its way in larger text.
+@MainActor
+@Test(
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
+func aDraftWithFilesLooksRight(appearance: NSAppearance.Name) {
+    _ = NSApplication.shared
+    let content = DraftContent(
+        to: "Ada Lovelace <ada@example.org>", cc: "", bcc: "", subject: "Lunch on Thursday?",
+        text: "Hello Ada,\n\nHere is what I promised.\n\nJoel")
+    func file(_ name: String, _ size: UInt64) -> AttachedFile {
+        AttachedFile(id: UUID(), name: name, contentType: "application/octet-stream", size: size)
+    }
+    let long = "A report whose name goes on for far longer than anybody would want, final 2.txt"
+    let many = (1...9).map { file("Notes \($0).txt", UInt64($0) * 340_000) }
+    let states: [(CGFloat, CGFloat, [AttachedFile])] = [
+        (380, 13, [file("Menu.txt", 182_000), file(long, 1_240_000)]),
+        (460, 13, many),
+        (520, 17, [file("Holiday film.mov", 17_800_000), file("空のファイル.txt", 0)]),
+    ]
+    let all = NSView(frame: NSRect(x: 0, y: 0, width: 1362, height: 380))
+    all.appearance = NSAppearance(named: appearance)
+    all.wantsLayer = true
+    all.effectiveAppearance.performAsCurrentDrawingAppearance {
+        all.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    }
+    var x: CGFloat = 0
+    for (index, (width, points, files)) in states.enumerated() {
+        let composer = ComposerViewController(
+            content: content, from: "joel@example.com", font: .systemFont(ofSize: points))
+        composer.announce = { _ in }
+        overlayScrollers(in: composer.view)
+        composer.view.frame = NSRect(x: x, y: 0, width: width, height: 380)
+        x += width + 1
+        for view in composer.fields.map(\.textView) + [composer.textView] {
+            view.isContinuousSpellCheckingEnabled = false
+        }
+        composer.show(index == 2 ? .saving : .saved)
+        all.addSubview(composer.view)
+        composer.show(files: files)
+        switch index {
+        case 0:
+            composer.explain(NotAttached.tooLarge(room: 3_249_000).text(of: ["Holiday film.mov"]))
+        case 1:
+            composer.attachments.table.selectRowIndexes([7], byExtendingSelection: false)
+        default:
+            composer.show(
+                DraftUpload(
+                    mailboxId: UUID(), messageId: UUID(), held: 9_400_000, total: 24_500_000))
+        }
+        for _ in 0..<3 { composer.view.layoutSubtreeIfNeeded() }
+        composer.dropView.isHighlighted = index == 1
+    }
+
+    expectLooksRight(all, in: appearance, testName: "aDraftWithFilesLooksRight")
 }
 
 /// Two composers whose drafts are in Trash, where they can be read but not edited: one with all
@@ -114,6 +176,7 @@ func aDraftInTrashLooksRight(appearance: NSAppearance.Name) {
         let composer = ComposerViewController(
             content: content, from: "joel@example.com", font: .systemFont(ofSize: 13))
         composer.announce = { _ in }
+        overlayScrollers(in: composer.view)
         composer.view.frame = NSRect(x: x, y: 0, width: width, height: 380)
         for view in composer.fields.map(\.textView) + [composer.textView] {
             view.isContinuousSpellCheckingEnabled = false
@@ -155,6 +218,7 @@ func aDraftThatCantBeSentLooksRight(appearance: NSAppearance.Name) {
         let composer = ComposerViewController(
             content: content, from: "joel@example.com", font: .systemFont(ofSize: points))
         composer.announce = { _ in }
+        overlayScrollers(in: composer.view)
         composer.view.frame = NSRect(x: x, y: 0, width: width, height: 380)
         for view in composer.fields.map(\.textView) + [composer.textView] {
             view.isContinuousSpellCheckingEnabled = false
@@ -259,4 +323,12 @@ func aMessageThatWasntSentLooksRight(appearance: NSAppearance.Name) async throws
     #expect(controllers.allSatisfy { $0.scrollView.frame.height > 60 })
 
     expectLooksRight(all, in: appearance, testName: "aMessageThatWasntSentLooksRight")
+}
+
+/// Whether scrollers take room of their own goes by the mouse that the guest finds, which it may do
+/// between one test and the next.
+@MainActor
+private func overlayScrollers(in view: NSView) {
+    (view as? NSScrollView)?.scrollerStyle = .overlay
+    view.subviews.forEach(overlayScrollers)
 }
