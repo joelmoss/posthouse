@@ -29,7 +29,10 @@ fn assert_travels_unchanged(raw: &[u8]) {
     assert!(message.is_ascii());
     assert!(message.ends_with("\r\n"));
     for line in message.strip_suffix("\r\n").unwrap().split("\r\n") {
-        assert!(line.len() <= 78, "{} characters: {line}", line.len());
+        // A type longer than that can't be parted.
+        let is_long = line.starts_with("Content-Type: application/vnd.");
+        let most = if is_long { 998 } else { 78 };
+        assert!(line.len() <= most, "{} characters: {line}", line.len());
         assert!(!line.contains(['\r', '\n', '\0']), "{line:?}");
         assert!(!line.ends_with([' ', '\t']), "{line:?}");
         assert!(
@@ -337,7 +340,9 @@ fn a_type_that_cant_be_in_base64_or_in_a_header_is_plain_bytes() {
         "multipart/mixed",
         "a/b\r\nBcc: x@y.z",
         "é/x",
-        "a/b;c=d",
+        "a/b;c",
+        "a/b; c=\"d",
+        "a/b; c=d\r\nBcc: x@y.z",
     ] {
         let raw = frame_draft(&draft(), &[file("a.eml", odd, b"")]).bytes;
         assert_travels_unchanged(&raw);
@@ -347,6 +352,55 @@ fn a_type_that_cant_be_in_base64_or_in_a_header_is_plain_bytes() {
             "{odd}"
         );
     }
+}
+
+/// Those that macOS says files are of.
+#[test]
+fn common_types_come_back_with_their_parameters() {
+    let office = "application/vnd.openxmlformats-officedocument";
+    for kind in [
+        &format!("{office}.wordprocessingml.document"),
+        &format!("{office}.spreadsheetml.sheet"),
+        &format!("{office}.presentationml.presentation"),
+        "application/vnd.ms-excel.sheet.macroenabled.12",
+        "application/vnd.apple.pages",
+        "application/x-iwork-numbers-sffnumbers",
+        "application/vnd.apple.keynote",
+        "application/x-apple-diskimage",
+        "application/zip",
+        "application/pdf",
+        "image/heic",
+        "image/svg+xml",
+        "video/quicktime",
+        "text/csv",
+        "text/calendar",
+        "text/csv; charset=windows-1252",
+        "text/calendar; method=REQUEST; charset=utf-8",
+        "text/plain; x-note=\"a; b = c\"; charset=utf-8",
+    ] {
+        let raw = build_with(&draft(), &[("a", kind, b"a")]);
+        let unfolded = text(&raw).replace("\r\n ", " ");
+        assert!(unfolded.contains(&format!("Content-Type: {kind}\r\n")));
+    }
+}
+
+/// Such a draft opens to be read, not written, as one with HTML does.
+#[test]
+fn a_file_whose_type_would_change_isnt_opened() {
+    let raw = build_with(&draft(), &[("a.txt", "text/csv; charset=x", b"a")]);
+    let raw = text(&raw);
+    let long = format!("charset={}", "x".repeat(70));
+    for more in ["charset*=utf-8''%C3%A9", "charset=\"a\\\"b\"", &long] {
+        let more = raw.replace("charset=x", more);
+        assert_ne!(more, raw);
+        assert_eq!(read_draft_and_files(more.as_bytes()), None, "{more}");
+    }
+    let message = raw.replace("text/csv; charset=x", "message/rfc822");
+    assert_eq!(read_draft_and_files(message.as_bytes()), None);
+    // It is what the file is called, which is said once.
+    let named = raw.replace("charset=x", "name=a.txt");
+    let (_, files) = read_draft_and_files(named.as_bytes()).unwrap();
+    assert_eq!(files[0].file.content_type, "text/csv");
 }
 
 #[test]

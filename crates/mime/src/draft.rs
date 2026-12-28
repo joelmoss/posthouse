@@ -20,6 +20,9 @@ const BODY_LINE: usize = 76;
 const ENCODED_WORD_BYTES: usize = 42;
 /// A longer word of a header is encoded, since one can't go on to the next line.
 const LONGEST_WORD: usize = 60;
+/// The longest that each half of a type can be, by RFC 6838. Those of Word, Excel and PowerPoint are
+/// longer than most words.
+const LONGEST_TYPE: usize = 127;
 /// The longest address mail can go to.
 const LONGEST_ADDRESS: usize = 254;
 
@@ -46,8 +49,9 @@ pub struct Draft {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftFile {
     pub name: String,
-    /// Its MIME type. One that a header can't hold, or that says the file is itself a message or
-    /// holds parts, goes as `application/octet-stream`.
+    /// Its MIME type, with any parameters, such as `text/csv; charset=windows-1252`. One that a
+    /// header can't hold, or that says the file is itself a message or holds parts, goes as
+    /// `application/octet-stream`.
     pub content_type: String,
     /// In bytes, before it is encoded.
     pub size: u64,
@@ -199,11 +203,9 @@ pub fn frame_draft(draft: &Draft, files: &[DraftFile]) -> Frame {
     if let Some(boundary) = &boundary {
         for file in files {
             let _ = write!(head, "\r\n--{boundary}\r\n");
-            header(
-                &mut head,
-                "Content-Type",
-                &[settled_type(&file.content_type)],
-            );
+            let kind = type_words(&file.content_type);
+            let kind = kind.unwrap_or_else(|| vec!["application/octet-stream".into()]);
+            header(&mut head, "Content-Type", &kind);
             head.push_str("Content-Transfer-Encoding: base64\r\n");
             header(&mut head, "Content-Disposition", &disposition(&file.name));
             head.push_str("\r\n");
@@ -232,21 +234,51 @@ fn boundary(message_id: &str, body: &str) -> String {
     boundary
 }
 
-/// The type a file goes as. A message, or anything of parts, can't be in base64.
-fn settled_type(content_type: &str) -> String {
-    let content_type = content_type.to_ascii_lowercase();
-    let is_token = |text: &str| {
-        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b);
-        !text.is_empty() && text.bytes().all(allowed)
-    };
-    let fits = content_type.len() <= LONGEST_WORD
-        && content_type.split_once('/').is_some_and(|(kind, subtype)| {
-            is_token(kind) && is_token(subtype) && !matches!(kind, "message" | "multipart")
-        });
-    match fits {
-        true => content_type,
-        false => "application/octet-stream".into(),
+/// The words of a file's `Content-Type`: its type, then each parameter. `None` if a header can't hold
+/// it, or it is a message or anything of parts, which can't be in base64.
+fn type_words(content_type: &str) -> Option<Vec<String>> {
+    let (kind, mut rest) = content_type.split_once(';').unwrap_or((content_type, ""));
+    let kind = kind.trim_end().to_ascii_lowercase();
+    let is_kind = kind.split_once('/').is_some_and(|(kind, subtype)| {
+        let mut halves = [kind, subtype].into_iter();
+        halves.all(|half| is_token(half) && half.len() <= LONGEST_TYPE)
+            && !matches!(kind, "message" | "multipart")
+    });
+    if !is_kind {
+        return None;
     }
+    let mut words = vec![kind];
+    while !rest.trim().is_empty() {
+        let mut is_quoted = false;
+        let end = rest.find(|c| {
+            is_quoted ^= c == '"';
+            c == ';' && !is_quoted
+        });
+        let (parameter, after) = rest.split_at(end.unwrap_or(rest.len()));
+        rest = after.strip_prefix(';').unwrap_or_default();
+        let parameter = parameter.trim();
+        let (name, value) = parameter.split_once('=')?;
+        let quoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+        let is_value = quoted.map_or(is_token(value), is_quotable);
+        if !is_token(name) || !is_value || parameter.len() > LONGEST_WORD {
+            return None;
+        }
+        words.last_mut()?.push(';');
+        words.push(parameter.to_owned());
+    }
+    Some(words)
+}
+
+/// Whether a type, or the name or value of a parameter, can be this with no quotes.
+fn is_token(text: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b);
+    !text.is_empty() && text.bytes().all(allowed)
+}
+
+/// Whether a parameter can be this between quotes, with nothing escaped.
+fn is_quotable(text: &str) -> bool {
+    let allowed = |b: u8| b == b' ' || b.is_ascii_graphic() && !matches!(b, b'"' | b'\\');
+    text.bytes().all(allowed)
 }
 
 /// The words of a `Content-Disposition` for a file of this name: quoted if it is plain, and
@@ -343,14 +375,31 @@ fn read_file(part: MessagePart<'_>) -> Option<FoundFile> {
         && part
             .content_disposition()
             .is_some_and(|how| how.ctype().eq_ignore_ascii_case("attachment"));
-    is_file.then(|| FoundFile {
+    let content_type = is_file.then(|| full_type(&part))??;
+    Some(FoundFile {
         file: DraftFile {
             name: super::filename(&part).unwrap_or_default(),
-            content_type: super::content_type(&part),
+            content_type,
             size: part.decoded().len() as u64,
         },
         encoded: part.offset_body() as usize..part.offset_end() as usize,
     })
+}
+
+/// The part's type with its parameters, as [`DraftFile`] has it, or `None` if it would be another once
+/// saved. Its `name` is left out, since that is what the file is called.
+fn full_type(part: &MessagePart<'_>) -> Option<String> {
+    let mut full = super::content_type(part);
+    let parameters = part.content_type().into_iter().flat_map(|c| c.attributes());
+    for (name, value) in parameters.filter(|(name, _)| *name != "name") {
+        // A value can have a quote in it, which would end it.
+        if !is_quotable(value) {
+            return None;
+        }
+        let quote = if is_token(value) { "" } else { "\"" };
+        let _ = write!(full, "; {name}={quote}{value}{quote}");
+    }
+    type_words(&full).map(|words| words.join(" "))
 }
 
 /// What was typed into the draft, given the part that has its text.

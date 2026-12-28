@@ -950,6 +950,28 @@ async fn a_file_missing_from_the_disk_holds_up_only_its_own_draft() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_file_missing_at_launch_holds_up_only_its_own_draft() {
+    let mut mac = Mac::new().await;
+    // It comes first, and the other has a file that was taken out.
+    let (broken, other) = (Uuid::now_v7(), Uuid::now_v7());
+    mac.write(broken, "broken").await;
+    mac.attach(broken, "a.pdf", b"holds").await;
+    std::fs::remove_dir_all(mac.files_dir()).unwrap();
+    mac.write(other, "other").await;
+    let removed = mac.attach(other, "b.pdf", b"holds more").await;
+    mac.remove(other, removed).await;
+    mac.killed().await;
+
+    mac.idle_after(|| mac.engine.start()).await;
+
+    assert_eq!(mac.on_server(), ["other"]);
+    assert_eq!(mac.kept(), 0, "what was taken out has gone");
+    let state = mac.store().draft_state(mac.mailbox, broken);
+    let state = state.unwrap().unwrap();
+    assert_eq!((state.place, mac.unsent()), (DraftPlace::Here, 1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn nothing_of_a_file_is_logged() {
     let mac = Mac::new().await;
     let id = Uuid::now_v7();

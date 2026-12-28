@@ -516,8 +516,8 @@ impl Writes<'_> {
         if has_parted(reason) {
             self.begin_again(&written)?;
             match self.save_text(mailbox_id, written.id, send.queued_at) {
-                // It stays here, for when it can be saved.
-                Ok(_) | Err(Error::DraftTooLarge) => {}
+                Ok(_) => {}
+                Err(error) if error.is_of_one_draft() => {}
                 Err(error) => return Err(error),
             }
             if let Some(now) = Written::by_id(self.tx, mailbox_id, written.id)? {
@@ -685,7 +685,7 @@ impl Writes<'_> {
             }
             self.unsave(send.draft)?;
             match self.save_text(mailbox_id, send.draft, send.queued_at) {
-                Err(Error::DraftTooLarge) => continue,
+                Err(error) if error.is_of_one_draft() => continue,
                 saved => saved?,
             };
             if given_up.is_none() {

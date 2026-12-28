@@ -1448,7 +1448,12 @@ impl Writes<'_> {
         let Some(raw) = raw.and_then(|raw| raw.with_header(&written.draft.message_id)) else {
             return Ok(());
         };
-        let hash = raw.hash()?;
+        let hash = match raw.hash().map_err(Error::from) {
+            Ok(hash) => hash,
+            // A file of it is missing, so the save can't go as it is either.
+            Err(error) if error.is_of_one_draft() => return Ok(()),
+            Err(error) => return Err(error),
+        };
         self.keep_raw(&hash, &raw)?;
         let after = Message {
             received_at: before.received_at,
@@ -1627,8 +1632,10 @@ impl Writes<'_> {
     pub(crate) fn save_unsaved_drafts(&self, now: i64) -> Result<()> {
         for Written { id, mailbox_id, .. } in Written::to_save(self.tx)? {
             match self.save_draft(mailbox_id, id, now) {
-                // It stays here, for when it can be saved.
-                Ok(_) | Err(Error::DraftTooLarge | Error::UnknownMailbox(_)) => {}
+                Ok(_) | Err(Error::UnknownMailbox(_)) => {}
+                Err(error) if error.is_of_one_draft() => {
+                    tracing::warn!(%error, "couldn't save a draft left");
+                }
                 Err(error) => return Err(error),
             }
         }

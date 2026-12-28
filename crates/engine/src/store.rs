@@ -121,6 +121,14 @@ pub enum Error {
     TooNew { found: i64, known: i64 },
 }
 
+impl Error {
+    /// Whether a save failed for what only its own draft holds: it is too large, or a file of it
+    /// can't be read. Then the draft stays here for when it can be saved, and holds up nothing else.
+    fn is_of_one_draft(&self) -> bool {
+        matches!(self, Error::DraftTooLarge | Error::Io(_))
+    }
+}
+
 fn describe_sqlite(error: &rusqlite::Error) -> String {
     use rusqlite::Error as Sqlite;
     match error {

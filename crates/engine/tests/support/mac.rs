@@ -458,17 +458,22 @@ impl Mac {
         }
     }
 
-    /// Every file that a draft has here is there, as it was attached.
+    /// Every file that a draft has here is there, as it was attached. A sync can let the draft go as
+    /// this looks, once the server has it.
     pub fn check_files(&self, mailbox: Uuid, id: Uuid, text: &str) {
         let store = self.store();
-        let files = store.draft_files(mailbox, id).unwrap();
-        let expected = files_for(text);
-        assert_eq!(files.len(), expected.len(), "{text}");
-        for (file, (name, holds)) in files.iter().zip(expected) {
-            assert_eq!(file.name, name);
-            let path = store.file_path(mailbox, id, file.id).unwrap().unwrap();
-            assert!(std::fs::read(path).unwrap() == holds, "{name}");
+        let files = store.draft_files(mailbox, id).unwrap().into_iter();
+        let found = files.map(|file| {
+            let path = store.file_path(mailbox, id, file.id).unwrap();
+            (file.name, path.and_then(|path| std::fs::read(path).ok()))
+        });
+        let found: Vec<_> = found.collect();
+        if store.draft_state(mailbox, id).unwrap().is_none() {
+            return;
         }
+        let expected = files_for(text).into_iter();
+        let expected: Vec<_> = expected.map(|(name, holds)| (name, Some(holds))).collect();
+        assert!(found == expected, "the files of {text} are as they were");
     }
 
     /// How many files are kept here for drafts.
