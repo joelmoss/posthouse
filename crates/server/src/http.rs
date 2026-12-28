@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
             "/mailboxes/{mailbox_id}/raw/{hash}",
             get(raw::message).head(uploads::held).put(uploads::upload),
         )
+        .route("/mailboxes/{mailbox_id}/raw/{hash}/body", get(raw::body))
         .route(
             "/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}",
             get(raw::part),

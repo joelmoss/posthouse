@@ -640,10 +640,20 @@ GET /v1/mailboxes/{mailbox_id}/raw/{hash}/parts/{part}
 ```
 
 One attachment, decoded, with its own `Content-Type`. `part` is the value from
-the Message's `attachments` list. Large attachments are fetched this way, so
-opening a message never downloads them.
+the Message's `attachments` list. Large attachments are fetched this way.
 
-Both support `Range` requests, so a broken download resumes.
+```
+GET /v1/mailboxes/{mailbox_id}/raw/{hash}/body
+```
+
+The raw message without what its attachments hold, as `message/rfc822`. The headers of each are
+there, so the parts keep their numbers and it reads as the whole does. The Device opens a message
+with large attachments this way, so opening one never downloads them. Only the server knows where in
+the raw message they are. The bytes don't have the hash in the path, so the Device can't check them
+against it. A server from before this answers `404 not-found`, and the Device then downloads the
+whole.
+
+All three support `Range` requests with the `ETag` in `If-Range`, so a broken download resumes.
 
 ### Uploading (M2)
 

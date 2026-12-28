@@ -6,7 +6,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use posthouse_mime::{
     Attachment, BodyText, ParsedMessage, Person, TransferEncoding, body, decode_part, decode_span,
     has_header, is_from_one_person, lay_out, only_headers_before_the_body, parse, strip_headers,
-    subject_key, with_crlf,
+    subject_key, with_crlf, without_attachments,
 };
 
 const PLAIN: &[u8] = include_bytes!("samples/plain.eml");
@@ -687,6 +687,73 @@ fn inline_media_nothing_refers_to_is_an_attachment() {
             .iter()
             .any(|attachment| attachment.part == "1.2")
     );
+}
+
+/// The reader undoes the escapes, so the picture shows in the text.
+#[test]
+fn a_picture_named_with_escapes_isnt_an_attachment_too() {
+    let raw = message(
+        "Content-Type: multipart/related; boundary=b
+
+--b
+Content-Type: text/html
+
+<img src=\"cid:logo%40Example.com\">
+--b
+Content-Type: image/gif; name=logo.gif
+Content-ID: <logo@example.com>
+
+GIF
+--b--
+",
+    );
+
+    assert_eq!(parse(&raw).attachments, vec![]);
+}
+
+#[test]
+fn without_its_attachments_a_message_shows_the_same() {
+    let forwarded = message(
+        "Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain
+
+Look at this.
+--b
+Content-Type: message/rfc822
+
+Subject: Inside
+Content-Type: text/html
+
+<p>Hello</p>
+--b
+Content-Type: application/zip; name=after.zip
+
+PK
+--b--
+",
+    );
+    for raw in ALL.iter().copied().chain([&forwarded[..]]) {
+        let whole = parse(raw);
+        let kept = without_attachments(&whole.attachment_spans, raw.len() as u64).unwrap();
+        let left: Vec<u8> = kept
+            .into_iter()
+            .flat_map(|range| &raw[range.start as usize..range.end as usize])
+            .copied()
+            .collect();
+
+        assert_eq!(body(&left), body(raw));
+        let held: usize = (whole.attachment_spans.iter())
+            .map(|span| (span.end - span.start) as usize)
+            .sum();
+        assert_eq!(left.len() + held, raw.len());
+    }
+
+    let spans = parse(&forwarded).attachment_spans;
+    assert_eq!(without_attachments(&spans, 10), None);
+    let twice = [spans[0].clone(), spans[0].clone()];
+    assert_eq!(without_attachments(&twice, forwarded.len() as u64), None);
 }
 
 #[test]

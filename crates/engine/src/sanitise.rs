@@ -14,6 +14,7 @@ use html5ever::tokenizer::{
     BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
 use linkify::{LinkFinder, LinkKind};
+use posthouse_mime::percent_decode;
 use uuid::Uuid;
 
 /// How to sanitise one HTML body.
@@ -413,31 +414,6 @@ fn normalise_content_id(id: &str) -> String {
 fn is_part_number(part: &str) -> bool {
     part.split('.')
         .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Decodes `%XX` escapes, as a `cid:` URL may have them (RFC 2392).
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = bytes
-            .get(i + 1..i + 3)
-            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (bytes[i], hex) {
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 3;
-            }
-            (byte, _) => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The `(url, descriptor)` pairs of a `srcset`, split as the HTML standard

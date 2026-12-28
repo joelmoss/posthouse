@@ -480,6 +480,26 @@ pub fn decode_span(span: &AttachmentSpan, encoded: &[u8]) -> DecodedPart {
     }
 }
 
+/// What is left of a message `len` bytes long once what its attachments hold is taken out: the
+/// ranges of it to keep, in order. Their headers stay, so every part keeps its number and [`body`]
+/// gives the same. `None` if these spans can't be of such a message.
+pub fn without_attachments(spans: &[AttachmentSpan], len: u64) -> Option<Vec<Range<u64>>> {
+    let mut spans: Vec<_> = spans.iter().map(|span| span.start..span.end).collect();
+    spans.sort_unstable_by_key(|span| span.start);
+    let mut kept = Vec::with_capacity(spans.len() + 1);
+    let mut from = 0;
+    for span in spans {
+        if span.start < from || span.end < span.start || span.end > len {
+            return None;
+        }
+        kept.push(from..span.start);
+        from = span.end;
+    }
+    kept.push(from..len);
+    kept.retain(|range| !range.is_empty());
+    Some(kept)
+}
+
 /// The `charset` of a part's Content-Type, in lower case.
 fn charset(part: &MessagePart<'_>) -> Option<String> {
     part.content_type()
@@ -687,7 +707,7 @@ fn attachment_parts<'m>(message: &MessageRef<'m>) -> Vec<(String, MessagePart<'m
 }
 
 /// The Content-IDs the message's HTML parts refer to as `cid:…`, in lower
-/// case.
+/// case, with `%` escapes undone as the reader undoes them.
 fn content_ids_used_by_html(leaves: &[(String, MessagePart<'_>)]) -> HashSet<String> {
     let mut used = HashSet::new();
     for (_, part) in leaves {
@@ -704,11 +724,36 @@ fn content_ids_used_by_html(leaves: &[(String, MessagePart<'_>)]) -> HashSet<Str
             let end = rest[..limit]
                 .find(|ch: char| matches!(ch, '"' | '\'' | '>' | ')' | '<') || ch.is_whitespace())
                 .unwrap_or(limit);
-            used.insert(rest[..end].to_owned());
+            used.insert(percent_decode(&rest[..end]).to_lowercase());
             rest = &rest[end..];
         }
     }
     used
+}
+
+/// Decodes `%XX` escapes, as a `cid:` URL may have them (RFC 2392).
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn filename(part: &MessagePart<'_>) -> Option<String> {

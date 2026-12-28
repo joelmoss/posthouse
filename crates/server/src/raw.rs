@@ -1,6 +1,7 @@
 //! Downloading raw messages and their attachments
-//! (docs/specs/sync-protocol.md, section 7): `GET …/raw/{hash}` and
-//! `GET …/raw/{hash}/parts/{part}`, both with `Range` requests.
+//! (docs/specs/sync-protocol.md, section 7): `GET …/raw/{hash}`,
+//! `GET …/raw/{hash}/body` and `GET …/raw/{hash}/parts/{part}`, all with
+//! `Range` requests.
 //!
 //! Each answers only for a hash a Message in the Mailbox holds. Any other,
 //! even one another Mailbox holds, is `not-found`, so the answer never says
@@ -38,7 +39,7 @@ pub async fn message(
     Path((mailbox_id, hash)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let (hash, stored, _) = find(&state, &signed_in, &mailbox_id, &hash, None).await?;
+    let (hash, stored, _) = find(&state, &signed_in, &mailbox_id, &hash).await?;
     let tag = etag(&storage::hex(&hash));
     let len = stored.len();
     let Some((status, range)) = sending(&headers, len, &tag) else {
@@ -84,7 +85,8 @@ pub async fn part(
     Path((mailbox_id, hash, number)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let (hash, stored, span) = find(&state, &signed_in, &mailbox_id, &hash, Some(&number)).await?;
+    let (hash, stored, spans) = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let span = spans.get(&number).cloned();
     let span = span.and_then(|span| recorded(span, &mailbox_id, &number, stored.len()));
     let decoded = match span {
         Some(span) => {
@@ -123,17 +125,77 @@ pub async fn part(
     let content_type = HeaderValue::from_str(&content_type)
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     let tag = etag(&format!("{}/{part_tag}", storage::hex(&hash)));
-    let body = Bytes::from(decoded.body);
+    Ok(slice(&headers, decoded.body.into(), &tag, content_type))
+}
+
+/// `GET /v1/mailboxes/{mailbox_id}/raw/{hash}/body`: the raw message, as
+/// `message/rfc822`, without what its attachments hold. Their headers are
+/// there, so it reads as the whole does but for empty attachments. A Device
+/// opens a message with this when they are large.
+///
+/// Only what is sent is read and decrypted, unless a span ingest recorded
+/// can't be used, and then the whole message is parsed. It is all in memory,
+/// as a part is.
+pub async fn body(
+    State(state): State<AppState>,
+    signed_in: SignedIn,
+    Path((mailbox_id, hash)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    let (hash, stored, spans) = find(&state, &signed_in, &mailbox_id, &hash).await?;
+    let len = stored.len();
+    let spans: Option<Vec<_>> = spans.as_object().and_then(|spans| {
+        let spans = spans.iter();
+        spans
+            .map(|(part, span)| recorded(span.clone(), &mailbox_id, part, len))
+            .collect()
+    });
+    let kept = spans.and_then(|spans| posthouse_mime::without_attachments(&spans, len));
+    let mut left = Vec::new();
+    match kept {
+        Some(kept) => {
+            for range in kept {
+                let read = state.storage.read(&stored, range).await;
+                left.extend_from_slice(&read.map_err(Problem::internal)?);
+            }
+        }
+        None => {
+            let raw = state.storage.read(&stored, 0..len).await;
+            let raw = raw.map_err(Problem::internal)?;
+            left = tokio::task::spawn_blocking(move || {
+                let spans = posthouse_mime::parse(&raw).attachment_spans;
+                match posthouse_mime::without_attachments(&spans, len) {
+                    Some(kept) => kept
+                        .into_iter()
+                        .flat_map(|range| &raw[range.start as usize..range.end as usize])
+                        .copied()
+                        .collect(),
+                    None => raw,
+                }
+            })
+            .await
+            .map_err(Problem::internal)?;
+        }
+    }
+    let own = storage::hex(&storage::hash(&left)[..8]);
+    let tag = etag(&format!("{}/body/{own}", storage::hex(&hash)));
+    let content_type = HeaderValue::from_static("message/rfc822");
+    Ok(slice(&headers, left.into(), &tag, content_type))
+}
+
+/// The answer to a download of `body`, all of which is in memory: whichever
+/// bytes of it `headers` ask for.
+fn slice(headers: &HeaderMap, body: Bytes, tag: &str, content_type: HeaderValue) -> Response {
     let len = body.len() as u64;
-    let Some((status, range)) = sending(&headers, len, &tag) else {
-        return Ok(unsatisfiable(len));
+    let Some((status, range)) = sending(headers, len, tag) else {
+        return unsatisfiable(len);
     };
     let body = body.slice(range.start as usize..range.end as usize);
     let mut response = (status, body).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, content_type);
-    downloaded(headers, &tag, status, &range, len);
-    Ok(response)
+    downloaded(headers, tag, status, &range, len);
+    response
 }
 
 /// A part, and what its ETag adds to its message's hash: the part's own hash,
@@ -183,7 +245,7 @@ fn recorded(
 }
 
 /// The stored message the path names, if a Message in the Mailbox holds
-/// it, and the span recorded for `part`, if one is named and has one.
+/// it, and the spans recorded for its attachments, by part number.
 /// Everything else is `not-found`: a Mailbox the User can't open, a hash
 /// that isn't one, and a hash held only by other Mailboxes.
 async fn find(
@@ -191,19 +253,17 @@ async fn find(
     signed_in: &SignedIn,
     mailbox_id: &str,
     hash: &str,
-    part: Option<&str>,
-) -> Result<(Hash, Stored, Option<serde_json::Value>), Problem> {
+) -> Result<(Hash, Stored, serde_json::Value), Problem> {
     let hash = storage::parse_hash(hash).ok_or_else(Problem::not_found)?;
     let mut conn = state.db.acquire().await?;
     let mailbox = crate::sync::open(&mut conn, signed_in, mailbox_id).await?;
     let found = sqlx::query!(
-        r#"SELECT m.workspace_id, msg.attachment_spans -> $3::text AS "span?"
+        r#"SELECT m.workspace_id, msg.attachment_spans
            FROM mailboxes m
            JOIN messages msg ON msg.mailbox_id = m.id AND msg.raw_hash = $2
            WHERE m.id = $1"#,
         mailbox.id,
-        &hash[..],
-        part
+        &hash[..]
     )
     .fetch_optional(&mut *conn)
     .await?
@@ -230,7 +290,7 @@ async fn find(
                 "Workspace {workspace_id} has a Message whose raw message isn't stored"
             ))
         })?;
-    Ok((hash, stored, found.span))
+    Ok((hash, stored, found.attachment_spans))
 }
 
 /// The body of a download: `range` of the message, read and decrypted a

@@ -312,6 +312,9 @@ async fn a_hash_not_held_in_the_mailbox_is_not_found_even_if_held_in_another(db:
         )
         .await;
         assert_eq!(got.status, StatusCode::NOT_FOUND);
+        let body = format!("{}/body", raw_path(mailbox, &hash));
+        let got = download(&app, &body, &token, &[]).await;
+        assert_eq!(got.status, StatusCode::NOT_FOUND);
     }
     let got = download(&app, &raw_path(other_mailbox, &theirs), &token, &[]).await;
     assert_eq!(
@@ -475,6 +478,47 @@ Content-Transfer-Encoding: base64\r\n\
 
     assert_eq!(got.body, &csv[1000..2000]);
     assert_eq!(read, chunks, "only the part's chunks");
+}
+
+/// A Device opens a message with a large attachment so, and asks for that by itself.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_downloads_without_what_its_attachments_hold(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let (app, mailbox, workspace, token) = signed_in(&db, &stand_ins).await;
+    let around = |held: &str| {
+        format!(
+            "From: ada@example.org\r\nTo: joel@example.com\r\nSubject: Agenda\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n\
+             --b\r\nContent-Type: application/pdf; name=\"agenda.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{held}\r\n--b--\r\n"
+        )
+    };
+    let raw = around(&"JVBERi0xLjQgYWdlbmRh\r\n".repeat(50_000));
+    let hash = ingested(&db, &stand_ins, workspace, mailbox, raw.as_bytes()).await;
+    let path = format!("{}/body", raw_path(mailbox, &hash));
+
+    let before = stand_ins.blobs.bytes_read();
+    let got = download(&app, &path, &token, &[]).await;
+    let read = stand_ins.blobs.bytes_read() - before;
+
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!(got.headers["content-type"], "message/rfc822");
+    assert_eq!(String::from_utf8(got.body.clone()).unwrap(), around(""));
+    assert!(read < raw.len() as u64 / 4, "read {read}");
+    let tag = got.headers["etag"].to_str().unwrap();
+    let resumed = [("range", "bytes=100-"), ("if-range", tag)];
+    let rest = download(&app, &path, &token, &resumed).await;
+    assert_eq!(rest.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(rest.body, &got.body[100..]);
+
+    // One from before spans were recorded is parsed.
+    sqlx::query("UPDATE messages SET attachment_spans = jsonb_set(attachment_spans, '{2}', '{}')")
+        .execute(&db)
+        .await
+        .unwrap();
+    let parsed = download(&app, &path, &token, &[]).await;
+    assert_eq!(parsed.body, got.body);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
