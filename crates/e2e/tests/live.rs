@@ -1756,6 +1756,79 @@ async fn a_reply_begun_on_one_device_is_sent_from_another_and_still_answers(db: 
     assert!(office.handed()[0].message.contains("\r\n> Lunch?\r\n"));
 }
 
+/// The two are in Threads of their own, and the reply is in that of the one it answers.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn of_two_with_one_message_id_the_one_in_the_replys_thread_is_answered(db: PgPool) {
+    answer_one_of_two(&db, "Dinner", 1).await;
+}
+
+/// The two are in one Thread, so only the Device that began the reply can tell them apart.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn neither_of_two_with_one_message_id_is_answered_by_a_guess(db: PgPool) {
+    answer_one_of_two(&db, "Lunch", 0).await;
+}
+
+/// The original, and another with its Message-ID and this subject. One Device begins a reply to the
+/// first and another sends it, which marks this many. Then the first Device sends one itself, and
+/// just the original is Answered.
+async fn answer_one_of_two(db: &PgPool, subject: &str, marked: usize) {
+    let office = Office::open(db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let original = office.asked_to_lunch(&[&mac, &phone]).await;
+    let raw = format!(
+        "From: Eve <eve@example.org>\r\nTo: {ADDRESS}\r\nSubject: {subject}\r\n\
+         Message-ID: <lunch@example.org>\r\nX-Rspamd-Action: no action\r\n\
+         X-Spamd-Result: default: False [0.40 / 15.00];\r\n\r\nNot that one.\r\n"
+    );
+    let outcomes = Ingest::new(office.server.db.clone(), office.server.storage.clone())
+        .deliver(Bytes::from(raw), &[ADDRESS.to_owned()])
+        .await;
+    assert_eq!(outcomes, [Outcome::Delivered]);
+    for device in [&mac, &phone] {
+        let has_both = || device.messages(LabelRole::Inbox).len() == 2;
+        device.recorder.wait_for(has_both).await;
+    }
+    let answered = |device: &OnLine| -> Vec<Uuid> {
+        let inbox = device.messages(LabelRole::Inbox).into_iter();
+        inbox
+            .filter(|message| message.flags.contains(&Flag::Answered))
+            .map(|message| message.id)
+            .collect()
+    };
+
+    let draft = Uuid::now_v7();
+    let mut content = mac.reply(draft, &original).await;
+    content.text = "Yes.".into();
+    mac.type_content(draft, content.clone()).await;
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    phone.until_it_shows(&["Yes."], &[]).await;
+    let there = phone.open(phone.messages(LabelRole::Drafts)[0].id).await;
+    phone.send(there).await;
+    for device in [&mac, &phone] {
+        // The send marks it in the write that puts the reply under Sent.
+        device.until_it_shows(&[], &["Yes."]).await;
+    }
+    let by_phone: Vec<Uuid> = std::iter::repeat_n(original.id, marked).collect();
+    let on_server: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM messages WHERE mailbox_id = $1 AND answered")
+            .bind(office.mailbox)
+            .fetch_all(&office.server.db)
+            .await
+            .unwrap();
+    assert_eq!(on_server, by_phone);
+
+    let own = Uuid::now_v7();
+    mac.reply(own, &original).await;
+    content.text = "At noon.".into();
+    mac.type_content(own, content).await;
+    mac.send(own).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["At noon.", "Yes."]).await;
+        device.until_answered(&original).await;
+        assert_eq!(answered(device), [original.id]);
+    }
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_reply_edited_on_two_devices_is_two_with_their_quotes(db: PgPool) {
     let office = Office::open(&db).await;

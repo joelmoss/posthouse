@@ -19,7 +19,10 @@ CREATE TABLE replies (
     -- What is quoted, in both its forms. All three are NULL if nothing is.
     attribution TEXT,
     quoted_text TEXT,
-    quoted_html TEXT
+    quoted_html TEXT,
+    -- 1 if some of the original was left out, since the message would be too large with it. Nothing
+    -- in the message says so.
+    is_shortened INTEGER NOT NULL
 ) STRICT;
 
 -- The pictures that the quote shows. What each holds is a file in `attachments/`, as for an

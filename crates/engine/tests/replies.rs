@@ -362,6 +362,124 @@ async fn one_that_answers_nothing_here_still_goes() {
     assert_eq!(other.answers(), [None]);
 }
 
+/// Another Mac opens a reply and sends it, with a second Message here that has the `Message-ID` of
+/// the original. Returns the original, that one, and what the `send` named.
+async fn answered_among_two(same_thread: bool, moved: bool) -> (Message, Message, Option<Uuid>) {
+    let (mac, message) = with_original().await;
+    let other = mac
+        .server
+        .deliver_parsed(mac.mailbox, &original(), LabelRole::Archive);
+    // Neither how old it is nor how new says which of them is meant.
+    let long_ago = "2020-01-01T00:00:00Z".to_owned();
+    mac.server
+        .change(mac.mailbox, other.id, |m| m.received_at = long_ago);
+    if same_thread {
+        let thread_id = message.thread_id;
+        mac.server
+            .change(mac.mailbox, other.id, |m| m.thread_id = thread_id);
+    }
+    mac.settle().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.save(id).await;
+    mac.settle().await;
+    let draft = mac.message(id);
+    let thread_id = if moved {
+        Uuid::now_v7()
+    } else {
+        message.thread_id
+    };
+    mac.server
+        .change(mac.mailbox, draft, |m| m.thread_id = thread_id);
+    let phone = Mac::on(&mac.server, mac.mailbox).await;
+    let theirs = phone.open(draft).await.id;
+    phone
+        .engine
+        .send_draft(phone.mailbox, theirs)
+        .await
+        .unwrap();
+    phone.settle().await;
+    let answers = phone.answers();
+    assert_eq!(answers.len(), 1);
+    (message, other, answers[0])
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_two_with_its_message_id_another_mac_names_the_one_in_its_thread() {
+    let (message, _, answers) = answered_among_two(false, false).await;
+    assert_eq!(answers, Some(message.id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_mac_that_cant_tell_which_it_answers_names_none() {
+    // Both are in its Thread, or neither is.
+    for (same_thread, moved) in [(true, false), (false, true)] {
+        let (.., answers) = answered_among_two(same_thread, moved).await;
+        assert_eq!(answers, None, "{same_thread} {moved}");
+    }
+}
+
+/// The one that began it knows, whatever else has that `Message-ID`, and names no other even if
+/// that has gone.
+#[tokio::test(start_paused = true)]
+async fn the_mac_that_began_it_names_the_very_message() {
+    for is_gone in [false, true] {
+        let (mac, message) = with_original().await;
+        let role = LabelRole::Archive;
+        let other = mac.server.deliver_parsed(mac.mailbox, &original(), role);
+        let thread_id = message.thread_id;
+        mac.server
+            .change(mac.mailbox, other.id, |m| m.thread_id = thread_id);
+        mac.settle().await;
+        let id = Uuid::now_v7();
+        mac.reply(id, message.id, ReplyTo::Sender).await;
+        if is_gone {
+            mac.server.delete(mac.mailbox, message.id);
+            mac.settle().await;
+        }
+        mac.engine.send_draft(mac.mailbox, id).await.unwrap();
+        mac.settle().await;
+        assert_eq!(mac.answers(), [Some(message.id)]);
+        assert!(!mac.shown(other.id).flags.contains(&Flag::Answered));
+    }
+}
+
+/// It is told as the reply begins, and whenever it is opened again here.
+#[tokio::test(start_paused = true)]
+async fn a_quote_that_left_something_out_for_its_size_says_so() {
+    for (size, is_shortened) in [(1_000, false), (28_000_000, true)] {
+        let (server, mailbox) = server();
+        let raw = String::from_utf8(original()).unwrap();
+        let raw = raw.replace("YSBsb2dv", &"QUJD".repeat(size / 4));
+        let message = server.deliver_parsed(mailbox, raw.as_bytes(), LabelRole::Inbox);
+        let mut mac = Mac::on(&server, mailbox).await;
+        let id = Uuid::now_v7();
+        let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+        let says = |draft: &OpenDraft| draft.quote.as_ref().unwrap().is_shortened;
+        assert_eq!(says(&begun), is_shortened);
+        mac.put(id, with_text(&begun, "Yes.")).await;
+        mac.save(id).await;
+        mac.settle().await;
+        let draft = mac.message(id);
+        assert_eq!(says(&mac.open(draft).await), is_shortened);
+        mac.killed().await;
+        mac.idle_after(|| mac.engine.start()).await;
+        assert_eq!(says(&mac.open(draft).await), is_shortened);
+        // What is typed once it waits to be sent is a draft of its own, and the one sent keeps it.
+        mac.go_offline().await;
+        mac.engine.send_draft(mailbox, id).await.unwrap();
+        mac.put(id, with_text(&begun, "And bring Ada.")).await;
+        mac.save(id).await;
+        assert_eq!(says(&mac.open(mac.message(id)).await), is_shortened);
+        // Nothing in the message says so, so another Mac can't know.
+        mac.go_online().await;
+        mac.settle().await;
+        let other = Mac::on(&server, mailbox).await;
+        assert!(!says(&other.open(mac.message(id)).await));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn two_macs_that_edit_one_reply_keep_both_with_their_quotes() {
     let (mac, message) = with_original().await;

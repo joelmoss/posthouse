@@ -969,6 +969,7 @@ impl Engine {
                         let begun = Begun {
                             pictures: pictures.collect::<store::Result<_>>()?,
                             quote: quoted.quote,
+                            is_shortened: quoted.is_shortened,
                             in_reply_to,
                             references,
                             subject: parsed.subject,

@@ -166,6 +166,8 @@ pub(crate) struct Quoted {
     pub(crate) quote: Quote,
     /// Which part of the original each of the quote's pictures is, in order.
     pub(crate) parts: Vec<String>,
+    /// Whether anything it showed was left out, since the reply would be too large with it.
+    pub(crate) is_shortened: bool,
 }
 
 /// What each picture shown is called in the reply, by its part in the original.
@@ -209,6 +211,7 @@ pub(crate) fn quote(message_id: Uuid, raw: &[u8], attribution: &str, domain: &st
             Some((part.to_owned(), picture, decoded.body.len() as u64))
         })
         .collect();
+    let mut is_shortened = false;
     loop {
         let shown = pictures
             .iter()
@@ -223,12 +226,22 @@ pub(crate) fn quote(message_id: Uuid, raw: &[u8], attribution: &str, domain: &st
         let sizes = pictures.iter().map(|(_, _, size)| *size);
         if fits(&quote, sizes) {
             let parts = pictures.into_iter().map(|(part, ..)| part).collect();
-            return Quoted { quote, parts };
+            return Quoted {
+                quote,
+                parts,
+                is_shortened,
+            };
         }
+        is_shortened = true;
         let largest = (0..pictures.len()).max_by_key(|&at| pictures[at].2);
         match largest {
             Some(at) => drop(pictures.remove(at)),
-            None => return without_layout(attribution, &text),
+            None => {
+                return Quoted {
+                    is_shortened,
+                    ..without_layout(attribution, &text)
+                };
+            }
         }
     }
 }
@@ -267,14 +280,17 @@ fn depth(html: &str) -> usize {
 
 /// A quote of the text alone, or of as much as fits.
 fn without_layout(attribution: &str, text: &str) -> Quoted {
+    let text = text.trim_end();
     let of = |text| Quote::new(attribution, text, &text_as_html(text), Vec::new());
     let mut quote = of(text);
-    if !fits(&quote, std::iter::empty()) {
+    let is_shortened = !fits(&quote, std::iter::empty());
+    if is_shortened {
         quote = of(&text[..text.floor_char_boundary(TEXT_KEPT)]);
     }
     Quoted {
         quote,
         parts: Vec::new(),
+        is_shortened,
     }
 }
 
@@ -661,8 +677,14 @@ mod tests {
                 ("notes", "text/plain", "aGk="),
             ],
         );
-        let Quoted { quote, parts } = quoted(&raw);
+        let Quoted {
+            quote,
+            parts,
+            is_shortened,
+        } = quoted(&raw);
         assert_eq!(parts, ["2", "4"].map(String::from));
+        // One that nothing shows is left out of any quote.
+        assert!(!is_shortened);
         let [logo, back] = &quote.pictures[..] else {
             panic!("{quote:?}");
         };
@@ -728,8 +750,13 @@ mod tests {
                 ("other", "image/png", PNG),
             ],
         );
-        let Quoted { quote, parts } = quoted(&raw);
+        let Quoted {
+            quote,
+            parts,
+            is_shortened,
+        } = quoted(&raw);
         assert_eq!(parts.len(), 2, "20 MB in base64 fits");
+        assert!(!is_shortened);
         assert!(quote.html.contains("<p>Hi</p>"));
 
         let larger = with_parts(
@@ -739,10 +766,23 @@ mod tests {
                 ("small", "image/png", PNG),
             ],
         );
-        let Quoted { quote, parts } = quoted(&larger);
+        let Quoted {
+            quote,
+            parts,
+            is_shortened,
+        } = quoted(&larger);
         assert_eq!(parts, ["3"]);
+        assert!(is_shortened);
         assert_eq!(quote.pictures.len(), 1);
         assert!(quote.html.contains("<p>Hi</p>"));
+
+        // Only its layout is too much, then its text too.
+        let layout = format!("<p style=\"color:#{}\">Hi</p>", "0".repeat(27_000_000));
+        let layout = quoted(&format!("Content-Type: text/html\r\n\r\n{layout}"));
+        assert_eq!((&*layout.quote.html, layout.is_shortened), ("Hi", true));
+        let text = quoted(&"\r\nword".repeat(3_000_000));
+        assert!(text.is_shortened);
+        assert!((1..=TEXT_KEPT).contains(&text.quote.text.len()));
     }
 
     /// Unoptimised, so these are far from what the app takes.

@@ -517,10 +517,12 @@ holds for it.
   more than 8 KB, those in the middle go, never the first or the last. An original with no
   Message-ID, or one of over 900 characters, gives neither, and the reply then starts a Thread of
   its own on the server.
-- **What it answers** is kept too, for `answers` in the `send`. If that Message isn't here any
-  more, or the reply was opened from its raw message, as on another Device, it is the oldest
-  Message of the Mailbox with the Message-ID in `In-Reply-To` that isn't a draft. With none,
-  `answers` is what was kept, or `null`.
+- **What it answers** is kept too, for `answers` in the `send`. The Device that began the reply
+  names that very Message, even once it has gone. For a reply opened from its raw message, as on
+  another Device, it is the Message with the Message-ID in `In-Reply-To` that isn't a draft.
+  Several can have one Message-ID. Then it is the one in the draft's own Thread, if just one is
+  there. Otherwise, or until the Mailbox's first sync has ended, `answers` is `null`. It is never a
+  guess, which could mark the wrong Message as Answered.
 - **Where it shows.** In the Thread of what it answers, before the server has it too, unless that
   is in Junk or the subject has another key by now: the server then starts a Thread. `joins` in
   `outbox_drafts` says which Message that goes by.
@@ -551,7 +553,10 @@ holds for it.
   writes none again, and it is read a piece at a time as it is uploaded.
 - **One that is too large.** The quote counts towards the 25 MB. If it leaves less than 1 MB for
   the rest, its largest pictures stay behind, one after another. If it is too large with none, only
-  its text is quoted, or the first 4 MB of that.
+  its text is quoted, or the first 4 MB of that. `is_shortened` in the quote says that anything was
+  left out for that, for the app to tell the person before they send it. It is kept here with the
+  reply. Nothing in the message says so, or whoever gets it could read that too. So it is false for
+  a reply opened from its raw message, as on another Device.
 - **Crafted ones.** An original with more than 10,000 elements in one another is quoted as text. So
   many take minutes to take apart. One with so many selectors and elements that matching them would
   take long is quoted without its stylesheets.

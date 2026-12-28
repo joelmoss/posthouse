@@ -1047,6 +1047,10 @@ pub struct Quote {
     /// `part` serves those, given the draft's ID as the Message's.
     pub html: String,
     pub has_remote_content: bool,
+    /// Whether some of the original was left out, since the message would be too large to send with
+    /// it. The person is to be told. Only this Device knows, so it is false for a reply that was
+    /// begun on another.
+    pub is_shortened: bool,
 }
 
 impl From<engine_store::Quote> for Quote {
@@ -1055,6 +1059,7 @@ impl From<engine_store::Quote> for Quote {
             attribution: quote.attribution,
             html: quote.html,
             has_remote_content: quote.has_remote_content,
+            is_shortened: quote.is_shortened,
         }
     }
 }

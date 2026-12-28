@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::drafts::{DraftContent, OpenDraft, Written, new_header, waiting_for};
 use super::files::{Kept, Staged, dir_of};
-use super::reads::system_label;
+use super::reads::{synced_history, system_label};
 use super::{Error, Result, Store, Writes};
 
 /// Whom a reply goes to.
@@ -35,15 +35,19 @@ pub struct Quote {
     /// pictures are `posthouse-part:` URLs that name the draft, or `data:` ones.
     pub html: String,
     pub has_remote_content: bool,
+    /// Whether some of the original was left out, since the message would be too large to send with
+    /// it. It isn't in the message, so for a reply opened from that it is false.
+    pub is_shortened: bool,
 }
 
 impl Quote {
-    pub(super) fn of(quote: &posthouse_mime::Quote, draft: Uuid) -> Quote {
+    pub(super) fn of(quote: &posthouse_mime::Quote, draft: Uuid, is_shortened: bool) -> Quote {
         let shown = crate::quote::show(quote, draft);
         Quote {
             attribution: quote.attribution.clone(),
             html: shown.html,
             has_remote_content: shown.has_remote_content,
+            is_shortened,
         }
     }
 }
@@ -148,6 +152,8 @@ pub(crate) struct Begun {
     pub(crate) in_reply_to: String,
     pub(crate) references: Vec<String>,
     pub(crate) quote: posthouse_mime::Quote,
+    /// Whether some of the original is left out of that for its size.
+    pub(crate) is_shortened: bool,
     /// What each of the quote's pictures holds, in order.
     pub(crate) pictures: Vec<Staged>,
 }
@@ -158,6 +164,7 @@ pub(super) struct Reply {
     pub(super) in_reply_to: String,
     pub(super) references: Vec<String>,
     pub(super) quote: Option<posthouse_mime::Quote>,
+    pub(super) is_shortened: bool,
     /// What each of the quote's pictures holds, in order.
     pub(super) pictures: Vec<Kept>,
 }
@@ -167,7 +174,7 @@ impl Reply {
         let found = conn
             .prepare_cached(
                 r#"SELECT "to", cc, subject, in_reply_to, "references", attribution, quoted_text,
-                     quoted_html
+                     quoted_html, is_shortened
                    FROM replies WHERE id = ?1 AND mailbox_id = ?2"#,
             )?
             .query_row([id, mailbox_id], |row| {
@@ -192,6 +199,7 @@ impl Reply {
                     in_reply_to: row.get(3)?,
                     references: references.split_whitespace().map(str::to_owned).collect(),
                     quote,
+                    is_shortened: row.get(8)?,
                     pictures: Vec::new(),
                 })
             })
@@ -406,6 +414,9 @@ impl Writes<'_> {
             ..Draft::default()
         };
         self.keep_reply(mailbox_id, id, &draft, Some(message_id), begun.pictures)?;
+        self.tx
+            .prepare_cached("UPDATE replies SET is_shortened = ?2 WHERE id = ?1")?
+            .execute(params![id, begun.is_shortened])?;
         let written = Written::begun(self.tx, mailbox_id, id)?;
         Ok(written.ok_or(Error::DraftGone)?.open())
     }
@@ -426,8 +437,8 @@ impl Writes<'_> {
         self.tx
             .prepare_cached(
                 r#"INSERT INTO replies (id, mailbox_id, "to", cc, subject, in_reply_to,
-                     "references", answers, attribution, quoted_text, quoted_html)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"#,
+                     "references", answers, attribution, quoted_text, quoted_html, is_shortened)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)"#,
             )?
             .execute(params![
                 id,
@@ -468,7 +479,7 @@ impl Writes<'_> {
             .prepare_cached(
                 r#"INSERT INTO replies
                    SELECT ?2, mailbox_id, "to", cc, subject, in_reply_to, "references", answers,
-                     attribution, quoted_text, quoted_html
+                     attribution, quoted_text, quoted_html, is_shortened
                    FROM replies WHERE id = ?1"#,
             )?
             .execute([from, to])?;
@@ -482,8 +493,12 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// The Message that the draft answers, if any: the one it was begun from, or if that isn't here
-    /// any more, or isn't known, one with the Message-ID in its `In-Reply-To`.
+    /// The Message that the draft answers, if that is known: the one it was begun from here, or for
+    /// one opened from its raw message, the one with the Message-ID in its `In-Reply-To`.
+    ///
+    /// Several can have that ID, as anybody can write it in a message. Then it is the one in the
+    /// draft's own Thread, if just one is there. It is never a guess, which would mark the wrong one
+    /// as Answered. So neither is one named while a first sync has yet to bring them all.
     pub(super) fn answered_by(&self, mailbox_id: Uuid, id: Uuid) -> Result<Option<Uuid>> {
         let reply: Option<(Option<Uuid>, String)> = self
             .tx
@@ -493,35 +508,37 @@ impl Writes<'_> {
         let Some((answers, in_reply_to)) = reply else {
             return Ok(None);
         };
-        let is_here = |message_id: Uuid| {
-            self.tx
-                .prepare_cached("SELECT 1 FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
-                .exists([mailbox_id, message_id])
-        };
-        if let Some(message_id) = answers
-            && is_here(message_id)?
+        if answers.is_some()
+            || in_reply_to.is_empty()
+            || synced_history(self.tx, mailbox_id)?.is_none()
         {
             return Ok(answers);
         }
-        if in_reply_to.is_empty() {
-            return Ok(answers);
-        }
         let drafts = system_label(self.tx, mailbox_id, LabelRole::Drafts)?;
-        let found = self
+        let mut named = self
             .tx
             .prepare_cached(
-                "SELECT id FROM messages m WHERE mailbox_id = ?1 AND message_id = ?2
+                "SELECT id, thread_id IS (SELECT o.thread_id FROM drafts d
+                                          JOIN messages o ON o.mailbox_id = d.mailbox_id
+                                            AND o.id = d.message_id
+                                          WHERE d.id = ?4)
+                 FROM messages m WHERE mailbox_id = ?1 AND message_id = ?2
                    AND NOT EXISTS (SELECT 1 FROM message_labels c
                                    WHERE c.mailbox_id = m.mailbox_id AND c.message_id = m.id
-                                     AND c.label_id = ?3)
-                 ORDER BY received_at, id LIMIT 1",
+                                     AND c.label_id = ?3)",
             )?
-            .query_row(
-                params![mailbox_id, format!("<{in_reply_to}>"), drafts],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(found.or(answers))
+            .query_map(
+                params![mailbox_id, format!("<{in_reply_to}>"), drafts, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<(Uuid, bool)>>>()?;
+        if named.len() > 1 {
+            named.retain(|(_, is_in_thread)| *is_in_thread);
+        }
+        Ok(match named[..] {
+            [(only, _)] => Some(only),
+            _ => None,
+        })
     }
 
     /// The Message whose Thread the server will put this draft in, as far as can be told here: what

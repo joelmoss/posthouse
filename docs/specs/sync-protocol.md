@@ -1335,7 +1335,7 @@ What the raw message of a draft holds, and what makes the same draft give the sa
   ID.
 - `answers` is the Message this one replies to, which gains Answered, or `null`. One that is gone
   is passed over, and the message goes all the same. A Device that opened a reply begun on another
-  finds it by the draft's `In-Reply-To`.
+  finds it by the draft's `In-Reply-To`. If it can't tell which of several that is, it says `null`.
 - `first_tried_in` is the [History](#histories) the Device was in when it first
   tried this send, and stays the same on every retry, even under a new ID. See
   [below](#a-send-first-tried-before-a-restore).

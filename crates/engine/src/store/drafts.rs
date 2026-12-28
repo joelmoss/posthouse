@@ -199,6 +199,8 @@ pub(super) struct Written {
     pub(super) files: Vec<Kept>,
     /// What each picture of its quote holds, in order.
     pub(super) pictures: Vec<Kept>,
+    /// Whether some of what it answers was left out of its quote for its size.
+    is_shortened: bool,
 }
 
 const WRITTEN: &str = r#"SELECT id, mailbox_id, message_id, "from", "to", cc, bcc, subject, text,
@@ -227,6 +229,7 @@ impl Written {
             length: row.get(14)?,
             files: Vec::new(),
             pictures: Vec::new(),
+            is_shortened: false,
         })
     }
 
@@ -243,6 +246,7 @@ impl Written {
                 written.draft.references = reply.references;
                 written.draft.quote = reply.quote;
                 written.pictures = reply.pictures;
+                written.is_shortened = reply.is_shortened;
             }
         }
         Ok(found)
@@ -253,6 +257,7 @@ impl Written {
         let Some(reply) = Reply::by_id(conn, mailbox_id, id)? else {
             return Ok(None);
         };
+        let is_shortened = reply.is_shortened;
         let (draft, pictures) = reply.draft(primary_address(conn, mailbox_id)?);
         Ok(Some(Written {
             id,
@@ -265,6 +270,7 @@ impl Written {
             length: None,
             files: Vec::new(),
             pictures,
+            is_shortened,
         }))
     }
 
@@ -339,7 +345,11 @@ impl Written {
             id: self.id,
             content: content(&self.draft),
             files: self.files.iter().map(Kept::attached).collect(),
-            quote: self.draft.quote.as_ref().map(|q| Quote::of(q, self.id)),
+            quote: self
+                .draft
+                .quote
+                .as_ref()
+                .map(|quote| Quote::of(quote, self.id, self.is_shortened)),
         }
     }
 
