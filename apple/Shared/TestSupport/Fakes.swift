@@ -962,14 +962,16 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     public var cancelled: [String] { lock.withLock { _cancelled } }
     private var _cancelled: [String] = []
 
-    public override func attachmentsHere(mailboxId: Uuid, messageId: Uuid) throws -> [String] {
+    public override func attachmentsHere(
+        mailboxId: Uuid, messageId: Uuid, raw: String
+    ) throws -> [String] {
         Array(partsHere[messageId] ?? [])
     }
 
     public override func attachmentDownloads() -> [AttachmentDownload] { downloading }
 
     public override func copyAttachment(
-        mailboxId: Uuid, messageId: Uuid, part: String, to: String
+        mailboxId: Uuid, messageId: Uuid, raw: String, part: String, to: String
     ) async throws {
         if partsHere[messageId]?.contains(part) != true {
             lock.withLock { _downloaded.append(part) }
@@ -985,7 +987,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         lock.withLock { _ = _partsHere[messageId, default: []].insert(part) }
     }
 
-    public override func cancelAttachment(mailboxId: Uuid, messageId: Uuid, part: String) {
+    public override func cancelAttachment(
+        mailboxId: Uuid, messageId: Uuid, raw: String, part: String
+    ) {
         lock.withLock { _cancelled.append(part) }
     }
 

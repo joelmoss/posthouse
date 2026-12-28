@@ -206,7 +206,7 @@ func aMessageWithAttachmentsLooksRight(appearance: NSAppearance.Name) async thro
         } else {
             engine.downloading = [("4", 9_300_000, false), ("8", 1_100_000, true)].map {
                 AttachmentDownload(
-                    mailboxId: engine.mailbox.id, messageId: message.id, part: $0.0,
+                    mailboxId: engine.mailbox.id, messageId: message.id, raw: "one", part: $0.0,
                     received: $0.1, total: 24_500_000, isWaiting: $0.2)
             }
         }

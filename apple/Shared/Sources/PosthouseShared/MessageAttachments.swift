@@ -41,6 +41,10 @@ public enum AttachmentProblem: Error, Equatable, Sendable {
     case cantOpen
     /// It couldn't be written where the person chose.
     case cantSave
+    /// The disk they chose is full.
+    case noRoomThere
+    /// A file they never agreed to replace has come to have the name they chose.
+    case nameTaken
 
     /// What is said beside it.
     public var text: String {
@@ -51,6 +55,8 @@ public enum AttachmentProblem: Error, Equatable, Sendable {
         case .broken: "It couldn’t be downloaded."
         case .cantOpen: "No app on this Mac could open it."
         case .cantSave: "It couldn’t be saved there."
+        case .noRoomThere: "There isn’t enough space there."
+        case .nameTaken: "There’s another file of that name there now."
         }
     }
 
@@ -75,9 +81,10 @@ public final class MessageAttachments {
     /// How each of the Message's attachments is getting on, by part.
     public func states(of message: Message, in mailboxID: Uuid) -> [String: AttachmentState] {
         guard !message.attachments.isEmpty, let engine = session.engine else { return [:] }
-        let here = (try? engine.attachmentsHere(mailboxId: mailboxID, messageId: message.id)) ?? []
+        let here = (try? engine.attachmentsHere(
+            mailboxId: mailboxID, messageId: message.id, raw: message.raw)) ?? []
         let downloads = engine.attachmentDownloads().filter {
-            $0.messageId == message.id && $0.mailboxId == mailboxID
+            $0.messageId == message.id && $0.mailboxId == mailboxID && $0.raw == message.raw
         }
         let isOffline = if case .offline = session.status { true } else { false }
         var states: [String: AttachmentState] = [:]
@@ -104,7 +111,7 @@ public final class MessageAttachments {
         guard let engine = session.engine else { throw CancellationError() }
         do {
             try await engine.copyAttachment(
-                mailboxId: id.mailboxID, messageId: id.messageID, part: id.part,
+                mailboxId: id.mailboxID, messageId: id.messageID, raw: id.raw, part: id.part,
                 to: url.path(percentEncoded: false))
             onChange?()
         } catch {
@@ -129,7 +136,7 @@ public final class MessageAttachments {
     /// Stops its download. What has come of it is kept.
     public func cancel(_ id: AttachmentID) {
         session.engine?.cancelAttachment(
-            mailboxId: id.mailboxID, messageId: id.messageID, part: id.part)
+            mailboxId: id.mailboxID, messageId: id.messageID, raw: id.raw, part: id.part)
         onChange?()
     }
 

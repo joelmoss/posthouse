@@ -43,14 +43,19 @@ final class AppWindows {
         composers = Composers(session: session)
         leaving = Leaving(session: session, composers: composers)
         leaving.askToSignOut = { [weak self] in await self?.askToSignOut(unsent: $0) ?? false }
+        leaving.askToLoseFiles = { [weak self] in await self?.askToLoseFiles($0, to: $1) ?? true }
+        composers.files.onFailure = { [weak self] in self?.tellOfFile() }
         leaving.onFailure = { [weak self] in await self?.signOutFailed($0) }
         watchUnsent()
     }
 
     /// Whether closing the last window quits the app. Not while a message waits to be sent, or it
     /// would go only once the app was next opened. Nor until the person has read of one that
-    /// wasn't, which the app's icon tells of.
-    var quitsWithLastWindow: Bool { unsent.isEmpty && !session.hasMessageWaiting }
+    /// wasn't, which the app's icon tells of. Nor while a file of received mail is on its way to
+    /// where the person saved or dropped it.
+    var quitsWithLastWindow: Bool {
+        unsent.isEmpty && !session.hasMessageWaiting && composers.files.count == 0
+    }
 
     /// Shows the window for the session's state, then watches for it to change.
     func showForState() {
@@ -118,9 +123,18 @@ final class AppWindows {
         else { return }
         toldUnsentUpTo = newest
         attract()
-        if let window = main.window, !window.isVisible, !window.isMiniaturized {
-            showNew(main)
-        }
+        bringBack(main)
+    }
+
+    /// A file couldn't be saved, which the main window says beside the attachment. It comes back
+    /// for that if it was closed.
+    private func tellOfFile() {
+        if let main { bringBack(main) }
+    }
+
+    private func bringBack(_ main: MainWindowController) {
+        guard let window = main.window, !window.isVisible, !window.isMiniaturized else { return }
+        showNew(main)
     }
 
     private func showSmall(title: String, screen: some View) {
@@ -172,6 +186,11 @@ final class AppWindows {
     private func askToSignOut(unsent: Int?) async -> Bool {
         guard let window = main?.window else { return false }
         return SignOutAlert.agreed(await ask(SignOutAlert.make(unsent: unsent), window))
+    }
+
+    private func askToLoseFiles(_ count: Int, to reason: FilesAlert.Reason) async -> Bool {
+        guard let window = main?.window else { return true }
+        return FilesAlert.agreed(await ask(FilesAlert.make(count: count, to: reason), window))
     }
 
     private func signOutFailed(_ error: any Error) async {

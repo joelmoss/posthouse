@@ -13,6 +13,9 @@ public struct AttachmentName: Equatable, Sendable {
 
     /// The longest, in UTF-8. A disk takes 255 bytes, and a number may be added.
     private static let mostBytes = 200
+    /// How many marks a letter may have. The Mac's own disk refuses a name in which one has 32,
+    /// taken apart, and a mark can be made of two.
+    private static let mostMarks = 10
     /// The longest ending that counts as one, in UTF-8.
     private static let mostEndingBytes = 32
 
@@ -48,7 +51,13 @@ public struct AttachmentName: Equatable, Sendable {
     public func numbered(_ number: Int) -> String {
         let ending = Self.ending(of: text)
         guard !ending.isEmpty else { return "\(text) \(number)" }
-        return "\(text.dropLast(ending.count + 1)) \(number).\(ending)"
+        return "\(Self.stem(of: text, before: ending)) \(number).\(ending)"
+    }
+
+    /// What comes before the dot and the ending. The ending can begin with a mark, which makes one
+    /// character of the dot and itself, so it isn't characters that are counted.
+    private static func stem(of name: String, before ending: String) -> String {
+        String(name.unicodeScalars.dropLast(ending.unicodeScalars.count + 1))
     }
 
     private static func ending(of name: String) -> String {
@@ -59,7 +68,11 @@ public struct AttachmentName: Equatable, Sendable {
     /// Spaces, which could push the ending out of sight, become one.
     private static func cleaned(_ name: String) -> String {
         var scalars = String.UnicodeScalarView()
+        var marks = 0
         for scalar in name.precomposedStringWithCanonicalMapping.unicodeScalars {
+            let isMark = scalar.properties.canonicalCombiningClass != .notReordered
+            marks = isMark ? marks + 1 : 0
+            guard marks <= mostMarks else { continue }
             switch scalar {
             case "/", ":", "\\": scalars.append("_")
             // Joiners, which some scripts and emoji need, and what says how an emoji looks.
@@ -72,6 +85,8 @@ public struct AttachmentName: Equatable, Sendable {
                 case .spaceSeparator, .lineSeparator, .paragraphSeparator: scalars.append(" ")
                 case .control: if about.isWhitespace { scalars.append(" ") }
                 case .format: break
+                // Unicode has no such character, and the Mac's own disk refuses it.
+                case .unassigned: scalars.append("_")
                 default: if !about.isDefaultIgnorableCodePoint { scalars.append(scalar) }
                 }
             }
@@ -87,8 +102,10 @@ public struct AttachmentName: Equatable, Sendable {
         let ending = ending(of: name)
         let isEnding = !ending.isEmpty && ending.utf8.count <= mostEndingBytes
         let tail = isEnding ? ".\(ending)" : ""
-        var stem = isEnding ? String(name.dropLast(ending.count + 1)) : name
-        while stem.utf8.count + tail.utf8.count > mostBytes { stem.removeLast() }
-        return stem.trimmingCharacters(in: CharacterSet(charactersIn: ". ")) + tail
+        var stem = isEnding ? stem(of: name, before: ending) : name
+        // Not by the character, which can go on without end in joiners.
+        while stem.utf8.count + tail.utf8.count > mostBytes { stem.unicodeScalars.removeLast() }
+        stem = stem.trimmingCharacters(in: CharacterSet(charactersIn: ". \u{200D}"))
+        return (stem.isEmpty ? "Attachment" : stem) + tail
     }
 }

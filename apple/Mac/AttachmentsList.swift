@@ -143,13 +143,16 @@ final class AttachmentsList: NSScrollView, NSTableViewDataSource, NSTableViewDel
         if files.map(\.id) == before.map(\.id), files.map(\.name) == before.map(\.name) {
             // Only how they are getting on, which mustn't take the line from under the pointer.
             self.files = files
+            var hasCome = false
             for (row, file) in files.enumerated() where file != before[row] {
                 let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false)
                 (cell as? AttachmentCell)?.show(file)
                 if file.hasNote != before[row].hasNote {
                     table.noteHeightOfRows(withIndexesChanged: [row])
                 }
+                if file.state == .here, table.selectedRowIndexes.contains(row) { hasCome = true }
             }
+            if hasCome { table.reloadPreview() }
             return
         }
         let selected = Set(table.selectedRowIndexes.map { before[$0].id })
@@ -323,7 +326,7 @@ extension ListedFile {
         switch state {
         case .downloading(_, _, isWaiting: true): "Waiting to go on…"
         case .downloading(let received, let total, _):
-            "\(NotAttached.size(max(received, 1000))) of \(NotAttached.size(total))"
+            "\(NotAttached.size(min(max(received, 1000), total))) of \(NotAttached.size(total))"
         case .notHere(isOffline: true): "Not downloaded, \(NotAttached.size(size))"
         case .here, .notHere, .failed: NotAttached.size(size)
         }
@@ -502,7 +505,9 @@ final class AttachmentsTable: NSTableView, @preconcurrency QLPreviewPanelDataSou
     /// The draft's, so that taking a file out can be undone from here as from the text.
     var undo: UndoManager?
     /// The copies that Quick Look shows, one for each file selected.
-    private var previews: [NSURL] = []
+    private var previews: [any QLPreviewItem] = []
+    /// What makes them.
+    private var previewing: Task<Void, Never>?
 
     override var undoManager: UndoManager? { undo }
 
@@ -531,7 +536,15 @@ final class AttachmentsTable: NSTableView, @preconcurrency QLPreviewPanelDataSou
                 return
             }
             super.keyDown(with: event)
+            if list?.areReceived == true { showSelected(event.specialKey) }
         }
+    }
+
+    /// All of a Message's are in the reader, so that is what scrolls to the one just moved to.
+    private func showSelected(_ key: NSEvent.SpecialKey?) {
+        let row = key == .upArrow ? selectedRowIndexes.first : selectedRowIndexes.last
+        guard let row, let reader = list?.enclosingScrollView?.documentView else { return }
+        reader.scrollToVisible(convert(rect(ofRow: row), to: reader))
     }
 
     private static func isForTable(_ event: NSEvent) -> Bool {
@@ -551,45 +564,72 @@ final class AttachmentsTable: NSTableView, @preconcurrency QLPreviewPanelDataSou
 
     // MARK: - Quick Look
 
-    /// Shows the panel. Tests, which never do, only note it.
-    var showPanel: () -> Void = { QLPreviewPanel.shared().makeKeyAndOrderFront(nil) }
+    /// What is done to the panel. Tests, which never show it, only note that.
+    struct Panel {
+        /// Whether it is up, and for this table if one is given.
+        var isShown: @MainActor (AttachmentsTable?) -> Bool = { table in
+            guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(),
+                panel.isVisible
+            else { return false }
+            return table == nil || panel.dataSource === table
+        }
+        var show: @MainActor () -> Void = { QLPreviewPanel.shared().makeKeyAndOrderFront(nil) }
+        var hide: @MainActor () -> Void = { QLPreviewPanel.shared().orderOut(nil) }
+        var reload: @MainActor () -> Void = { QLPreviewPanel.shared().reloadData() }
+    }
+    var panel = Panel()
 
     func togglePreview() {
-        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
-            return QLPreviewPanel.shared().orderOut(nil)
-        }
+        if panel.isShown(nil) { return panel.hide() }
         showPreview()
     }
 
+    /// Downloads those that aren't here first.
     func showPreview() {
-        let asked = selectedRowIndexes
-        Task {
-            await makePreviews()
-            // One that had to be downloaded may come long after the person has gone on.
-            guard selectedRowIndexes == asked, window?.firstResponder === self else { return }
-            // If it couldn't be had, its line says why.
-            if !previews.isEmpty { showPanel() }
+        makePreviews(downloading: true) { [weak self] in
+            // One that had to be downloaded may come long after the person has gone on. If it
+            // couldn't be had, its line says why.
+            guard let self, window?.firstResponder === self, !previews.isEmpty else { return }
+            if panel.isShown(self) { panel.reload() } else { panel.show() }
         }
     }
 
-    private func makePreviews() async {
+    /// Makes one of each file selected, in place of any being made, then does this. It does nothing
+    /// if others have been selected meanwhile.
+    private func makePreviews(downloading: Bool, then: @escaping @MainActor () -> Void) {
+        previewing?.cancel()
         guard let list else { return }
-        var made: [NSURL] = []
-        for row in selectedRowIndexes where list.files.indices.contains(row) {
-            if let url = await list.copy(list.files[row]) { made.append(url as NSURL) }
+        let asked = selectedRowIndexes
+        let files = asked.filter(list.files.indices.contains).map { list.files[$0] }
+        previewing = Task {
+            var made: [any QLPreviewItem] = []
+            for file in files {
+                if !downloading, file.state != .here {
+                    made.append(NotHere(file.name))
+                } else if let url = await list.copy(file) {
+                    made.append(url as NSURL)
+                }
+                guard !Task.isCancelled, selectedRowIndexes == asked else { return }
+            }
+            previews = made
+            then()
         }
-        previews = made
     }
 
-    /// What is selected has changed, while the panel may be showing it.
+    /// Stands in the panel for a file that isn't here.
+    private final class NotHere: NSObject, QLPreviewItem {
+        let previewItemURL: URL? = nil
+        let previewItemTitle: String?
+
+        init(_ name: String) { previewItemTitle = "\(name) (not downloaded)" }
+    }
+
+    /// What is selected has changed, while the panel may be showing it. Moving through the list
+    /// downloads nothing.
     func reloadPreview() {
-        guard QLPreviewPanel.sharedPreviewPanelExists(),
-            let panel = QLPreviewPanel.shared(), panel.isVisible, panel.dataSource === self
-        else { return }
-        Task {
-            await makePreviews()
-            if previews.isEmpty { panel.orderOut(nil) } else { panel.reloadData() }
-        }
+        guard panel.isShown(self) else { return }
+        guard !selectedRowIndexes.isEmpty else { return panel.hide() }
+        makePreviews(downloading: false) { [weak self] in self?.panel.reload() }
     }
 
     override func selectRowIndexes(_ indexes: IndexSet, byExtendingSelection extend: Bool) {

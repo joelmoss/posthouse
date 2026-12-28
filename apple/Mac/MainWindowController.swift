@@ -120,6 +120,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             self.composers.open(draft: $0, in: shown.mailboxID)
         }
         self.composers.undoManager = { [weak window] in window?.undoManager }
+        readerController.files.underWay = self.composers.files
         sidebarController.onNewLabel = { [weak self] in self?.askForNewLabel(in: $0, under: $1) }
         sidebarController.onRename = { [weak self] in self?.askToRename($0) }
         sidebarController.onDelete = { [weak self] in self?.askToDelete($0) }

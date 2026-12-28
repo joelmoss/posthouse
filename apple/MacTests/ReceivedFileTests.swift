@@ -172,7 +172,7 @@ private func expectInQuarantine(
     try await until { downloading.count == 1 }
     bench.engine.downloading = [
         AttachmentDownload(
-            mailboxId: bench.engine.mailbox.id, messageId: bench.message.id, part: "2",
+            mailboxId: bench.engine.mailbox.id, messageId: bench.message.id, raw: "one", part: "2",
             received: 2, total: 5, isWaiting: false)
     ]
     bench.events.yield(.downloadsChanged)
@@ -189,6 +189,7 @@ private func expectInQuarantine(
     downloading.end()
     try await until { bench.states == [.notHere(isOffline: false)] }
     #expect(bench.said.isEmpty)
+    #expect(cell.accessibilityCustomActions()?.last?.name == "Download")
 }
 
 @MainActor
@@ -262,16 +263,12 @@ private func expectInQuarantine(
     bench.view.saveAll()
     try await until { bench.states == [.failed(.cantSave)] }
 
-    // Trying again saves it there, and asks nothing.
-    bench.reader.files.chooseFile = { _, _ in
-        Issue.record("it asked again")
-        return nil
-    }
-    try FileManager.default.createDirectory(
-        at: nowhere.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // Trying again asks where.
+    let somewhere = bench.folder.appending(path: "b.txt")
+    bench.reader.files.chooseFile = { _, _ in somewhere }
     try bench.cell(0).button.performClick(nil)
     try await until { bench.states == [.here] && bench.said.count == 2 }
-    #expect(try String(contentsOf: nowhere, encoding: .utf8) == "one")
+    #expect(try String(contentsOf: somewhere, encoding: .utf8) == "one")
 }
 
 // MARK: - Dragging out
@@ -308,6 +305,34 @@ private func write(_ provider: NSFilePromiseProvider, to url: URL) async -> (any
     try expectInQuarantine(bench.folder.appending(path: "a 2.txt"))
 }
 
+/// In Finder's folders the sandbox lets the app write under the name it was given and no other, as
+/// this folder does.
+@MainActor
+@Test func oneWhoseNameIsTakenBeforeItComesSaysSoAndCanBeSavedElsewhere() async throws {
+    let bench = try Bench([("a.txt", "holds")])
+    let writer = bench.view.list.tableView(bench.table, pasteboardWriterForRow: 0)
+    let provider = try #require(writer as? NSFilePromiseProvider)
+    let finder = bench.folder.appending(path: "Finder")
+    try FileManager.default.createDirectory(at: finder, withIntermediateDirectories: false)
+    let to = finder.appending(path: "a.txt")
+    try Data("theirs".utf8).write(to: to)
+    let path = finder.path(percentEncoded: false)
+    #expect(chmod(path, 0o555) == 0)
+    defer { chmod(path, 0o755) }
+
+    let error = await write(provider, to: to)
+
+    #expect(error as? AttachmentProblem == .nameTaken)
+    #expect(bench.states == [.failed(.nameTaken)])
+    #expect(try String(contentsOf: to, encoding: .utf8) == "theirs")
+    bench.reader.files.chooseFile = { [folder = bench.folder] _, _ in
+        folder.appending(path: "b.txt")
+    }
+    try bench.cell(0).button.performClick(nil)
+    try await until { bench.said.last == "a.txt saved" }
+    #expect(try bench.names() == ["Finder", "b.txt"])
+}
+
 @MainActor
 @Test func oneDroppedThatCantBeHadTellsWhereItWasDropped() async throws {
     let bench = try Bench([("a.txt", "holds")])
@@ -320,7 +345,7 @@ private func write(_ provider: NSFilePromiseProvider, to url: URL) async -> (any
     #expect(error as? AttachmentProblem == .offline)
     #expect(bench.states == [.failed(.offline)])
     #expect(try bench.names().isEmpty)
-    #expect(PromisedAttachment.underWay == 0)
+    #expect(bench.reader.files.underWay.count == 0)
 }
 
 /// Asks for what is promised as AppKit does, for a drop that no test can make.
@@ -387,7 +412,7 @@ private struct Dropped: PromisedFiles {
 @Test func spaceLooksAtACopyOnceItIsHereIfTheyAreStillOnIt() async throws {
     let bench = try Bench([("a.txt", "a"), ("b.txt", "b")])
     var shown = 0
-    bench.table.showPanel = { shown += 1 }
+    bench.table.panel = .init(isShown: { _ in false }, show: { shown += 1 })
     let downloading = ManualPause()
     bench.engine.onDownload = { try? await downloading.wait() }
     bench.select([0])
@@ -438,4 +463,231 @@ private struct Dropped: PromisedFiles {
     #expect(bench.view.count == 40)
     bench.view.moreButton.performClick(nil)
     #expect(bench.view.list.files.count == 40)
+}
+
+// MARK: - What the person didn't ask for
+
+/// A second save to the same place, or another app, can put a file there while the first is on its
+/// way. Nobody agreed to lose that.
+@MainActor
+@Test(arguments: [false, true])
+func savingNeverReplacesAFileThatCameSinceThePersonChose(isThereBefore: Bool) async throws {
+    let bench = try Bench([("a.txt", "holds")])
+    let to = bench.folder.appending(path: "a.txt")
+    if isThereBefore { try Data("old".utf8).write(to: to) }
+    var asked = 0
+    bench.reader.files.chooseFile = { [folder = bench.folder] _, _ in
+        asked += 1
+        return asked == 1 ? to : folder.appending(path: "b.txt")
+    }
+    let downloading = ManualPause()
+    bench.engine.onDownload = { try? await downloading.wait() }
+    bench.view.saveAll()
+    try await until { downloading.count == 1 }
+    try? FileManager.default.removeItem(at: to)
+    try Data("theirs".utf8).write(to: to)
+    downloading.end()
+
+    try await until { !bench.said.isEmpty }
+    #expect(try String(contentsOf: to, encoding: .utf8) == "theirs")
+    #expect(bench.said.first?.hasSuffix("There’s another file of that name there now.") == true)
+    // Trying again asks where.
+    try bench.cell(0).button.performClick(nil)
+    try await until { bench.said.count == 2 }
+    #expect((asked, bench.said.last) == (2, "a.txt saved"))
+    #expect(try bench.names() == ["a.txt", "b.txt"])
+}
+
+@MainActor
+@Test func theArrowsDownloadNothingWhileQuickLookIsOpen() async throws {
+    let bench = try Bench([("a.txt", "a"), ("b.txt", "b"), ("c.txt", "c")], here: ["2", "4"])
+    var (hidden, reloads) = (0, 0)
+    bench.table.panel = .init(
+        isShown: { _ in true }, show: {}, hide: { hidden += 1 }, reload: { reloads += 1 })
+    let shown = {
+        (0..<bench.table.numberOfPreviewItems(in: nil)).compactMap {
+            (bench.table.previewPanel(nil, previewItemAt: $0) as? URL)?.lastPathComponent
+        }
+    }
+    bench.select([0])
+    try await until { shown() == ["a.txt"] }
+
+    let before = reloads
+    bench.select([1])
+    try await until { reloads > before }
+    #expect(shown().isEmpty)
+    bench.select([2])
+    try await until { shown() == ["c.txt"] }
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(shown() == ["c.txt"])
+    #expect(bench.engine.downloaded.isEmpty)
+    #expect(hidden == 0)
+}
+
+@MainActor
+@Test func theArrowsKeepWhatIsSelectedInSight() throws {
+    let bench = try Bench((1...40).map { ("\($0).txt", "x") })
+    bench.window.setContentSize(NSSize(width: 860, height: 480))
+    bench.view.moreButton.performClick(nil)
+    bench.window.layoutIfNeeded()
+    bench.select([0])
+    let clip = bench.reader.scrollView.contentView
+    let isInSight = { () -> Bool in
+        let row = bench.table.rect(ofRow: bench.table.selectedRow)
+        let line = bench.table.convert(row, to: bench.reader.documentView)
+        return clip.bounds.insetBy(dx: 0, dy: -1).contains(NSRect(
+            x: clip.bounds.minX, y: line.minY, width: 1, height: line.height))
+    }
+    for _ in 0..<39 {
+        try bench.press("\u{F701}", code: 125)
+        #expect(isInSight(), "row \(bench.table.selectedRow)")
+    }
+    #expect(bench.table.selectedRow == 39)
+    for _ in 0..<39 { try bench.press("\u{F700}", code: 126) }
+    #expect(bench.table.selectedRow == 0 && isInSight())
+}
+
+@MainActor
+@Test func voiceOverHearsThatADownloadHasEnded() async throws {
+    let bench = try Bench([("a.txt", "holds")])
+    try bench.cell(0).button.performClick(nil)
+    try await until { bench.states == [.here] && !bench.said.isEmpty }
+    #expect(bench.said == ["a.txt downloaded"])
+}
+
+@MainActor
+@Test func aTinyFileIsNeverLessThanWhatHasComeOfIt() async throws {
+    let bench = try Bench([("a.txt", String(repeating: "x", count: 60))])
+    bench.engine.downloading = [
+        AttachmentDownload(
+            mailboxId: bench.engine.mailbox.id, messageId: bench.message.id, raw: "one", part: "2",
+            received: 0, total: 60, isWaiting: false)
+    ]
+    bench.events.yield(.downloadsChanged)
+    try await until { bench.states != [.notHere(isOffline: false)] }
+    let texts = try bench.cell(0).texts
+    #expect(texts.contains("60 bytes of 60 bytes"), "\(texts)")
+}
+
+/// A disk of 2 MB, as a stick that is nearly full.
+@MainActor
+@Test(.enabled(if: windowsMayShow))
+func aFullDiskElsewhereIsntSaidToBeThisMac() async throws {
+    let bench = try Bench([("a.txt", String(repeating: "x", count: 3_000_000))])
+    let image = bench.folder.appending(path: "stick.dmg").path(percentEncoded: false)
+    let stick = bench.folder.appending(path: "Stick")
+    let mount = stick.path(percentEncoded: false)
+    try hdiutil("create", "-size", "2m", "-fs", "HFS+", "-volname", "Stick", image)
+    try hdiutil("attach", "-nobrowse", "-mountpoint", mount, image)
+    defer { try? hdiutil("detach", "-force", mount) }
+    bench.reader.files.chooseFile = { name, _ in stick.appending(path: name.text) }
+    bench.view.saveAll()
+    try await until { !bench.said.isEmpty }
+    #expect(bench.said == ["a.txt. There isn’t enough space there."])
+}
+
+private func hdiutil(_ arguments: String...) throws {
+    let process = try Process.run(URL(filePath: "/usr/bin/hdiutil"), arguments: arguments)
+    process.waitUntilExit()
+    #expect(process.terminationStatus == 0)
+}
+
+extension NSView {
+    /// What every label in it says.
+    fileprivate var texts: [String] {
+        subviews.flatMap { ($0 as? NSTextField).map { [$0.stringValue] } ?? $0.texts }
+    }
+}
+
+// MARK: - Closing the last window and quitting
+
+/// The whole app, on a Message with one attachment that is on its way to where it is saved.
+@MainActor
+private struct Saving {
+    let office: Office
+    let folder: URL
+    let downloading = ManualPause()
+    let provider: NSFilePromiseProvider?
+    var to: URL { folder.appending(path: "a.txt") }
+
+    init(dragged: Bool) async throws {
+        office = try Office()
+        folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let engine = office.engine
+        let file = Attachment(part: "2", filename: "a.txt", contentType: "text/plain", size: 5)
+        let message = aMessage(attachments: [file])
+        engine.threadMessages[message.threadId] = [message]
+        engine.attachmentsHeld[message.id] = ["2": Data("holds".utf8)]
+        engine.onDownload = { [downloading] in try? await downloading.wait() }
+        let reader = try #require(office.windows.main?.readerController)
+        reader.files.announce = { _ in }
+        reader.files.chooseFile = { [folder] _, _ in folder.appending(path: "a.txt") }
+        reader.reader.open(mailboxID: engine.mailbox.id, threadID: message.threadId)
+        let view = reader.messageViews[0].attachments
+        if dragged {
+            let writer = view.list.tableView(view.list.table, pasteboardWriterForRow: 0)
+            provider = writer as? NSFilePromiseProvider
+            let (provider, to) = (try #require(provider), folder.appending(path: "a.txt"))
+            Task { _ = await write(provider, to: to) }
+        } else {
+            provider = nil
+            view.saveAll()
+        }
+        try await until { [downloading] in downloading.count == 1 }
+    }
+
+    var isSaved: Bool { FileManager.default.fileExists(atPath: to.path(percentEncoded: false)) }
+
+    func end() { try? FileManager.default.removeItem(at: folder) }
+}
+
+@MainActor
+@Test(arguments: [false, true])
+func theAppStaysUntilAFileIsSaved(dragged: Bool) async throws {
+    let saving = try await Saving(dragged: dragged)
+    defer { saving.end() }
+    saving.office.windows.main?.close()
+    #expect(!saving.office.windows.quitsWithLastWindow)
+
+    saving.downloading.end()
+
+    try await until { saving.office.windows.quitsWithLastWindow }
+    #expect(saving.isSaved)
+}
+
+/// Nobody would hear of it with the window closed, and the app isn't kept for ever.
+@MainActor
+@Test func aSaveThatFailsBringsTheWindowBackAndEndsTheWait() async throws {
+    let saving = try await Saving(dragged: false)
+    defer { saving.end() }
+    saving.office.windows.main?.close()
+    saving.office.shown = []
+    saving.office.engine.downloadError = .Offline
+
+    saving.downloading.end()
+
+    try await until { saving.office.windows.quitsWithLastWindow }
+    #expect(saving.office.shown.map { $0 === saving.office.windows.main } == [true])
+}
+
+@MainActor
+@Test(arguments: [false, true])
+func quittingAsksAboutAFileThatIsStillBeingSaved(agrees: Bool) async throws {
+    let saving = try await Saving(dragged: false)
+    defer { saving.end() }
+    let quitting = Work { await saving.office.leaving.quit() }
+
+    try await saving.office.answer(agrees)
+
+    if agrees {
+        try await until { saving.office.engine.cancelled == ["2"] }
+        saving.downloading.end()
+    }
+    #expect(try await quitting.end() == agrees)
+    #expect(saving.office.asked == ["A file is still being saved"])
+    if !agrees {
+        saving.downloading.end()
+        try await until { saving.isSaved }
+    }
 }

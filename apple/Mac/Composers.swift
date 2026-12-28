@@ -20,6 +20,8 @@ final class Composers {
     /// Where deleting a draft can be undone.
     var undoManager: () -> UndoManager? = { nil }
     var pauses = DraftKeeper.Pauses()
+    /// The files of received mail on their way to where the person put them, a draft for one.
+    let files = FilesUnderWay()
     /// Whether it opens no more for now, as the app is about to quit.
     var isStopped = false
 
@@ -164,6 +166,11 @@ final class Composers {
             keeper: keeper, content: draft.content, address: address,
             refusal: { [weak session] in session?.engine?.sendRefusal(content: $0) })
         if let ask { controller.ask = ask }
+        // A file dragged from a message here has as long as its download goes on.
+        let pause = controller.promisePause
+        controller.promisePause = { [files] in
+            repeat { try await pause() } while await files.count > 0
+        }
         controller.onNewMessage = { [weak self] in self?.newMessage(in: mailboxID) }
         controller.onDelete = { [weak self, weak controller] in
             if let controller { self?.delete(controller) }

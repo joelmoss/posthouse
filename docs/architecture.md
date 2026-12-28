@@ -730,19 +730,30 @@ supports macOS 26 and later.
 - **Nothing large downloads by itself.** A Message whose attachments hold up to 1 MiB together comes
   with them. Otherwise each has a button to download it, and opening, looking at, saving or dragging
   it does that first. Its line shows how much has come, with a button to stop that, and it goes on by
-  itself after a lost connection ([engine.md](engine.md#attachments-of-a-message)).
+  itself after a lost connection ([engine.md](engine.md#attachments-of-a-message)). VoiceOver says
+  when it is done.
 - **What goes wrong** is said on a line below it, with Try Again, which does what was asked: opens it,
-  or saves it where the person had chosen. Offline, one that is here opens, and the rest say that
+  or asks again where to save it. One of several goes to the folder they chose. Offline, one that is here opens, and the rest say that
   they aren't downloaded.
 - **Keys.** Tab goes to the list. Return or a double-click opens what is selected, Space shows it in
-  Quick Look, and Escape stops its download. The keys for mail, such as `e`, still work there. The
+  Quick Look, and Escape stops its download. Moving through the list with Quick Look open downloads
+  nothing: one that isn't here shows only its name. The keys for mail, such as `e`, still work there. The
   File menu has Open Attachment, Quick Look Attachment (`⌘Y`), Save Attachment… and Save All
   Attachments…, and so has a right-click on one, and VoiceOver's actions for it.
 - **Saving.** One is saved where the person says. Several go in a folder, one after another. Each can
-  be dragged to Finder or into a draft, and is downloaded once it is dropped. Saving several, or
-  dragging, never replaces a file: the new one gets a number.
+  be dragged to Finder or into a draft, and is downloaded once it is dropped. Saving one replaces only
+  the file that the panel asked about: if another has that name by the time it is written, nothing is
+  replaced, and its line says so. Saving several never replaces a file: the new one gets a number. Nor
+  does dragging. Finder picks a name that is free as it is dropped, and if another file has it before
+  the download ends, its line says so, since the sandbox lets the app write under no other name there.
+- **Closing and quitting** while one is on its way (`FilesUnderWay`). Closing the last window doesn't
+  quit the app, and the main window comes back if one can't be saved. Quitting or signing out gives
+  them three seconds, then asks whether to lose them. No wait is endless, since a download gives up
+  when the server can't be reached.
 - **Its name is the sender's to choose,** so `AttachmentName` takes out what can't be seen, what turns
-  text round, what means something in a path, and dots at either end. A run of spaces becomes one, and
+  text round, what means something in a path, and dots at either end. A character that Unicode doesn't
+  have becomes `_`, and a letter keeps ten marks at most, or the Mac's own disk would refuse the name.
+  A run of spaces becomes one, and
   a long name loses its middle, so its ending always shows. The icon and the kind go by that ending,
   as macOS does, and not by the type the sender gave. One with no name is called by its type.
 - **In quarantine.** Every file opened, looked at, saved or dragged out is marked as an email

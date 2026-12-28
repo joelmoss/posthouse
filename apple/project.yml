@@ -81,6 +81,7 @@ targets:
       - Mac/LabelPicker.swift
       - Mac/AttachmentFiles.swift
       - Mac/AttachmentsList.swift
+      - Mac/FilesUnderWay.swift
       - Mac/ReceivedFiles.swift
       - Mac/MessageAttachmentsView.swift
       - Mac/NewFiles.swift

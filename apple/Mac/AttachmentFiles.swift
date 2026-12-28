@@ -77,14 +77,39 @@ enum SavedFiles {
         throw CocoaError(.fileWriteFileExists)
     }
 
-    /// Puts it where the person chose, in place of a file they agreed to replace.
+    /// A file at a place the person chose, which they agreed to replace. Another that comes there
+    /// later, such as by a second save, isn't this one.
+    struct Replaced: Equatable, Sendable {
+        private let number: Int?
+        private let size: Int?
+        private let modified: Date?
+
+        /// What is there now, if anything is.
+        init?(at url: URL) {
+            let path = url.path(percentEncoded: false)
+            guard let about = try? FileManager.default.attributesOfItem(atPath: path)
+            else { return nil }
+            number = about[.systemFileNumber] as? Int
+            size = about[.size] as? Int
+            modified = about[.modificationDate] as? Date
+        }
+    }
+
+    /// Puts it where the person chose, in place of `replaced` if that is there still. It throws
+    /// `nameTaken` rather than replace anything else.
     @concurrent
-    static func put(_ copy: URL, at url: URL) async throws {
+    static func put(_ copy: URL, at url: URL, replacing replaced: Replaced?) async throws {
         let files = FileManager.default
-        guard files.fileExists(atPath: url.path(percentEncoded: false)) else {
-            try files.copyItem(at: copy, to: url)
+        guard let there = Replaced(at: url) else {
+            do {
+                // It fails if anything is there.
+                try files.copyItem(at: copy, to: url)
+            } catch CocoaError.fileWriteFileExists {
+                throw AttachmentProblem.nameTaken
+            }
             return try unlock(url)
         }
+        guard there == replaced else { throw AttachmentProblem.nameTaken }
         // Beside it first, or a full disk would cost them the old one.
         let folder = try files.url(
             for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
@@ -107,9 +132,6 @@ enum SavedFiles {
 final class PromisedAttachment: NSObject, NSFilePromiseProviderDelegate {
     private let name: String
     private let write: @MainActor (URL) async throws -> Void
-    /// How many are being written now. A composer that one is dropped on waits for as long as that
-    /// takes.
-    @MainActor private(set) static var underWay = 0
     private static let queue = OperationQueue()
 
     init(name: String, write: @escaping @MainActor (URL) async throws -> Void) {
@@ -140,8 +162,6 @@ final class PromisedAttachment: NSObject, NSFilePromiseProviderDelegate {
         // AppKit takes the answer on any thread, though it doesn't say so.
         nonisolated(unsafe) let completionHandler = completionHandler
         Task { @MainActor [write] in
-            Self.underWay += 1
-            defer { Self.underWay -= 1 }
             do {
                 try await write(url)
                 completionHandler(nil)

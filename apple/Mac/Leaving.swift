@@ -11,6 +11,8 @@ import PosthouseShared
 final class Leaving {
     /// Asks whether to sign out, given how many changes that would lose, or nil if nobody can tell.
     var askToSignOut: @MainActor (Int?) async -> Bool = { _ in false }
+    /// Asks whether to lose this many files that are still being saved, to quit or to sign out.
+    var askToLoseFiles: @MainActor (Int, FilesAlert.Reason) async -> Bool = { _, _ in true }
     /// Says that signing out failed.
     var onFailure: @MainActor (any Error) async -> Void = { _ in }
 
@@ -115,6 +117,7 @@ final class Leaving {
             guard await attempt.ask(about: [.text, .wayBack]) else { return false }
             // The last saves get a moment to reach the server.
             await session.engine?.finishSaves()
+            guard await filesMayGo(to: .quit) else { return false }
             // Another draft may have been opened meanwhile, or the sign-in may have ended.
         } while !attempt.covers(composers.windows)
         composers.isStopped = true
@@ -124,6 +127,20 @@ final class Leaving {
         await session.actions.finish()
         // Only a sign-in that has ended meanwhile, and taken the store with it, leaves more to ask.
         return await attempt.ask(about: [.text])
+    }
+
+    /// Gives the files being saved a moment to get there, then asks about any that haven't. Returns
+    /// whether the person agrees to lose them, and stops them then. So it never waits long for a
+    /// slow line, or for a disk that doesn't answer.
+    private func filesMayGo(to reason: FilesAlert.Reason) async -> Bool {
+        let files = composers.files
+        await files.finish(within: patience)
+        guard files.count > 0 else { return true }
+        guard await askToLoseFiles(files.count, reason) else { return false }
+        files.cancel()
+        // One that is being written gets to its end, or half of it would be left there.
+        await files.finish(within: patience)
+        return true
     }
 
     /// Brings these forward, the first in front. Returns whether there were none.
@@ -164,7 +181,7 @@ final class Leaving {
             // asked after the count: between them, the two questions tell of all that would be
             // lost.
             guard await attempt.ask(about: [.text]), session.engine != nil,
-                await askToSignOut(unsent)
+                await askToSignOut(unsent), await filesMayGo(to: .signOut)
             else { return false }
             do {
                 // A change made while the question was up, as when a body became Read, is asked

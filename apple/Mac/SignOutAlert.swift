@@ -52,3 +52,32 @@ enum SignOutAlert {
     /// A button's tag is what the alert answers with.
     private static let signOut = 1
 }
+
+/// The question asked before quitting or signing out, while files of received mail are on their way
+/// to where the person saved them.
+@MainActor
+enum FilesAlert {
+    enum Reason { case quit, signOut }
+
+    static func make(count: Int, to reason: Reason) -> NSAlert {
+        let alert = NSAlert()
+        let isOne = count == 1
+        alert.messageText =
+            isOne ? "A file is still being saved" : "\(count) files are still being saved"
+        let leave = reason == .quit ? "quit" : "sign out"
+        alert.informativeText = "If you \(leave) now, \(isOne ? "it" : "they") won’t be saved."
+        alert.alertStyle = .warning
+        alert.cancelByDefault(alert.addButton(withTitle: "Cancel"))
+        let title = reason == .quit ? "Quit Anyway" : "Sign Out Anyway"
+        let button = alert.addButton(withTitle: title)
+        button.hasDestructiveAction = true
+        button.tag = agree
+        return alert
+    }
+
+    static func agreed(_ response: NSApplication.ModalResponse) -> Bool {
+        response.rawValue == agree
+    }
+
+    private static let agree = 1
+}

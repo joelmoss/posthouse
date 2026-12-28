@@ -73,6 +73,28 @@ private func named(_ name: String?, _ type: String = "application/octet-stream")
     #expect(name("README").numbered(3) == "README 3")
 }
 
+/// The Mac's own disk refuses a name with a character that Unicode doesn't have.
+@Test func aNameIsOneThatTheDiskTakes() throws {
+    for name in ["a\u{378}.pdf", "a\u{FFFF}.pdf", "a\u{10FFFF}.pdf"] {
+        #expect(named(name) == "a_.pdf")
+    }
+    let marks = "e" + String(repeating: "\u{302}", count: 400)
+    #expect(named(marks + ".pdf") == "ê" + String(repeating: "\u{302}", count: 10) + ".pdf")
+    #expect(named(String(repeating: "\u{200D}", count: 400) + ".pdf") == "Attachment.pdf")
+    for name in [marks, marks + ".pdf", "日本\u{378}" + marks + ".txt"] {
+        let safe = AttachmentName(name, contentType: "")
+        #expect(safe.text.utf8.count <= 200)
+        for text in [safe.text, safe.numbered(2)] {
+            let url = FileManager.default.temporaryDirectory.appending(path: text)
+            try Data().write(to: url)
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+    // The mark is of the dot, so the two are one character.
+    let dotted = AttachmentName("report.\u{302}pdf", contentType: "")
+    #expect(dotted.numbered(2).hasPrefix("report 2"))
+}
+
 // MARK: - How they are getting on
 
 @MainActor
@@ -143,7 +165,7 @@ private func aReaderOnFiles() throws -> (
     reader.attachments.onChange = { changes += 1 }
     engine.downloading = [
         AttachmentDownload(
-            mailboxId: engine.mailbox.id, messageId: message.id, part: "2", received: 1, total: 5,
+            mailboxId: engine.mailbox.id, messageId: message.id, raw: "one", part: "2", received: 1, total: 5,
             isWaiting: true)
     ]
     events.yield(.downloadsChanged)

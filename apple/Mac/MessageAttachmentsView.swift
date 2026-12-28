@@ -73,7 +73,8 @@ final class MessageAttachmentsView: NSView {
         list.onRetry = { [weak self] in self?.with($0) { $0.retry($1) } }
         list.onSave = { [weak self] in self?.save($0) }
         list.promise = { [weak self] file in
-            self?.received(for: file).flatMap { self?.actions.promise($0) }
+            guard let self, let file = received(for: file) else { return nil }
+            return actions.promise(file, on: window)
         }
         list.copy = { [weak self] in
             guard let self, let file = received(for: $0) else { return nil }

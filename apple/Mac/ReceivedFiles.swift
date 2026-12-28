@@ -17,6 +17,8 @@ final class ReceivedFiles {
     typealias Trying = Task<(any Error)?, Never>
 
     let attachments: MessageAttachments
+    /// Counts those being saved or dropped somewhere.
+    var underWay = FilesUnderWay()
     /// Opens a copy of a file in its own app, and says whether there is one.
     var openCopy: @MainActor (URL) async -> Bool = { url in
         let opened = try? await NSWorkspace.shared.open(url, configuration: .init())
@@ -54,7 +56,9 @@ final class ReceivedFiles {
     /// Downloads it, for later.
     @discardableResult
     func download(_ file: ReceivedFile) -> Trying {
-        begin(file, again: { [weak self] in self?.download(file) }) { _ in }
+        begin(file, again: { [weak self] in self?.download(file) }) { [announce] _ in
+            announce("\(file.name.text) downloaded")
+        }
     }
 
     @discardableResult
@@ -77,12 +81,22 @@ final class ReceivedFiles {
         Task {
             if files.count == 1, let file = files.first {
                 guard let url = await chooseFile(file.name, window) else { return }
-                _ = await save(file, at: url).value
+                await save(file, at: url, on: window)
             } else if !files.isEmpty {
                 guard let folder = await chooseFolder(files.count, window) else { return }
-                var saved = 0
-                // One after another, so that a slow line isn't shared between them.
-                for file in files where await save(file, in: folder).value == nil { saved += 1 }
+                var (saved, waiting, isCancelled) = (0, files.count, false)
+                let cancel = { [attachments] in
+                    isCancelled = true
+                    for file in files { attachments.cancel(file.id) }
+                }
+                // The one being written counts itself.
+                await underWay.count(waiting, cancel: cancel) {
+                    // One after another, so that a slow line isn't shared between them.
+                    for file in files where !isCancelled {
+                        waiting -= 1
+                        if await save(file, in: folder).value == nil { saved += 1 }
+                    }
+                }
                 announce(
                     saved == files.count
                         ? "\(saved) files saved" : "\(saved) of \(files.count) files saved")
@@ -90,37 +104,65 @@ final class ReceivedFiles {
         }
     }
 
-    @discardableResult
-    private func save(_ file: ReceivedFile, at url: URL) -> Trying {
-        begin(file, again: { [weak self] in self?.save(file, at: url) }) { [announce] copy in
-            try await Self.saving { try await SavedFiles.put(copy, at: url) }
+    /// Trying again asks where again, since what is there may have changed.
+    private func save(_ file: ReceivedFile, at url: URL, on window: NSWindow) async {
+        // The panel has asked about this one and no other.
+        let replaced = SavedFiles.Replaced(at: url)
+        let again: () -> Void = { [weak self, weak window] in
+            if let window { self?.save([file], on: window) }
+        }
+        await write(file, again: again) { [announce] copy in
+            try await SavedFiles.put(copy, at: url, replacing: replaced)
             announce("\(file.name.text) saved")
         }
     }
 
     @discardableResult
     private func save(_ file: ReceivedFile, in folder: URL) -> Trying {
-        begin(file, again: { [weak self] in self?.save(file, in: folder) }) { copy in
-            try await Self.saving {
+        let again: () -> Void = { [weak self] in self?.save(file, in: folder) }
+        return Task {
+            await write(file, again: again) { copy in
                 try await SavedFiles.put(copy, in: folder, called: file.name)
             }
         }
     }
 
-    /// What is dragged out for it, which downloads it only once it is dropped.
-    func promise(_ file: ReceivedFile) -> NSFilePromiseProvider {
-        let promised = PromisedAttachment(name: file.name.text) { [weak self] url in
-            guard let self else { throw CancellationError() }
-            // Whatever has come to have that name by now stays.
-            let name = AttachmentName(url.lastPathComponent, contentType: "")
-            let again: () -> Void = { [weak self] in self?.download(file) }
+    /// Gets a copy, and has `put` write it outside. The app stays until that has ended.
+    @discardableResult
+    private func write(
+        _ file: ReceivedFile, again: @escaping () -> Void,
+        _ put: @escaping @MainActor (URL) async throws -> Void
+    ) async -> (any Error)? {
+        await underWay.count(cancel: { [weak self] in self?.cancel(file) }) {
             let writing = begin(file, again: again) { copy in
-                try await Self.saving {
-                    try await SavedFiles.put(
-                        copy, in: url.deletingLastPathComponent(), called: name)
+                try await Self.saving { try await put(copy) }
+            }
+            let error = await writing.value
+            if error is AttachmentProblem { underWay.onFailure() }
+            return error
+        }
+    }
+
+    /// What is dragged out for it, which downloads it only once it is dropped. If that fails, trying
+    /// again asks on `window` where to save it, since a drop can't be done twice.
+    func promise(_ file: ReceivedFile, on window: NSWindow?) -> NSFilePromiseProvider {
+        let promised = PromisedAttachment(name: file.name.text) { [weak self, weak window] url in
+            guard let self else { throw CancellationError() }
+            let again: () -> Void = { [weak self, weak window] in
+                if let window { self?.save([file], on: window) }
+            }
+            let (folder, name) = (url.deletingLastPathComponent(), url.lastPathComponent)
+            let error = await write(file, again: again) { copy in
+                do {
+                    let name = AttachmentName(name, contentType: "")
+                    try await SavedFiles.put(copy, in: folder, called: name)
+                } catch CocoaError.fileWriteNoPermission where SavedFiles.Replaced(at: url) != nil {
+                    // Finder gave it a name that was free as it was dropped. Another file has come
+                    // to have that since, and the sandbox allows no other name there.
+                    throw AttachmentProblem.nameTaken
                 }
             }
-            if let error = await writing.value { throw error }
+            if let error { throw error }
         }
         // An app may take pictures alone.
         let kind = file.name.kind
@@ -190,8 +232,10 @@ final class ReceivedFiles {
     private static func saving(_ write: () async throws -> Void) async throws {
         do {
             try await write()
+        } catch let problem as AttachmentProblem {
+            throw problem
         } catch CocoaError.fileWriteOutOfSpace {
-            throw AttachmentProblem.diskFull
+            throw AttachmentProblem.noRoomThere
         } catch {
             throw AttachmentProblem.cantSave
         }

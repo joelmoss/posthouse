@@ -52,13 +52,8 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
     /// How long an upload goes on before it is worth showing.
     var uploadPause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
-    /// How long another app has to write the next file it promised. One dragged from a message here
-    /// has as long as its download goes on.
-    var promisePause: @Sendable () async throws -> Void = {
-        repeat {
-            try await Task.sleep(for: .seconds(60))
-        } while await PromisedAttachment.underWay > 0
-    }
+    /// How long another app has to write the next file it promised.
+    var promisePause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(60)) }
     private var showingUpload: Task<Void, Never>?
     private var showsUpload = false
     /// The copy each file has been opened as.
