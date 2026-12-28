@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT m.id, m.workspace_id, m.version,\n                  (SELECT a.local_part || '@' || d.name\n                   FROM addresses a JOIN domains d ON d.id = a.domain_id\n                   WHERE a.mailbox_id = m.id AND a.is_primary) AS primary_address\n           FROM mailboxes m JOIN mailbox_access x ON x.mailbox_id = m.id\n           WHERE x.user_id = $1 ORDER BY m.id",
+  "query": "SELECT m.id, m.workspace_id, m.version,\n                  (SELECT a.local_part || '@' || d.name\n                   FROM addresses a JOIN domains d ON d.id = a.domain_id\n                   WHERE a.mailbox_id = m.id AND a.is_primary) AS primary_address,\n                  ARRAY(SELECT a.local_part || '@' || d.name\n                        FROM addresses a JOIN domains d ON d.id = a.domain_id\n                        WHERE a.mailbox_id = m.id\n                        ORDER BY a.is_primary DESC, 1) AS \"addresses!\"\n           FROM mailboxes m JOIN mailbox_access x ON x.mailbox_id = m.id\n           WHERE x.user_id = $1 ORDER BY m.id",
   "describe": {
     "columns": [
       {
@@ -41,6 +41,12 @@
         "name": "primary_address",
         "type_info": "Text",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "addresses!",
+        "type_info": "TextArray",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -52,8 +58,9 @@
       false,
       false,
       false,
+      null,
       null
     ]
   },
-  "hash": "4771b16a89889cac82249150f1be818c591b9c211660a865771eac130564394d"
+  "hash": "f417d650aabd2dd741b8e317159dfc5a16bd99d781cf95ddccc17b30cc8ad4ef"
 }

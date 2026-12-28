@@ -17,6 +17,18 @@ async fn me_lists_workspaces_by_membership_and_mailboxes_by_access(db: PgPool) {
     let joels = mailbox(&db, household).await;
     give_access(&db, household, joels, joel).await;
     primary_address(&db, household, joels, "joel@example.com").await;
+    for alias in ["shop", "abuse"] {
+        sqlx::query(
+            "INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part)
+             SELECT workspace_id, domain_id, mailbox_id, $2 FROM addresses
+             WHERE mailbox_id = $1 AND is_primary",
+        )
+        .bind(joels)
+        .bind(alias)
+        .execute(&mut setup(&db).await)
+        .await
+        .unwrap();
+    }
     label(&db, joels, "Inbox", Some("inbox")).await;
     // A Mailbox in his Workspace he can't open, and a Workspace with none.
     mailbox(&db, household).await;
@@ -42,6 +54,7 @@ async fn me_lists_workspaces_by_membership_and_mailboxes_by_access(db: PgPool) {
                 "id": joels,
                 "workspace_id": household,
                 "primary_address": "joel@example.com",
+                "addresses": ["joel@example.com", "abuse@example.com", "shop@example.com"],
                 "version": 1,
             }],
         })
@@ -60,6 +73,7 @@ async fn a_mailbox_without_a_primary_address_has_none(db: PgPool) {
         response.body["mailboxes"][0]["primary_address"],
         json!(null)
     );
+    assert_eq!(response.body["mailboxes"][0]["addresses"], json!([]));
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

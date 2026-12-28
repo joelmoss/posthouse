@@ -263,6 +263,7 @@ GET /v1/me
       "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d05",
       "workspace_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d04",
       "primary_address": "joel@example.com",
+      "addresses": ["joel@example.com", "shop@example.com"],
       "version": 1042
     }
   ]
@@ -275,7 +276,8 @@ GET /v1/me
   which they can open no Mailbox.
 - `mailboxes` lists every Mailbox the User can open, with its current version.
   The app syncs each one separately. `primary_address` is `null` while the
-  Mailbox has no primary address.
+  Mailbox has no primary address. `addresses` is every Address whose mail comes to it, the primary
+  one first, so that a reply to everyone leaves them all out. A server from before it leaves it out.
 - The app fetches `/v1/me` after signing in, whenever it gets a
   [`me` nudge](#8-nudges), and each time it connects to `/v1/live`.
 - **A Mailbox that has gone from the list** (the User lost access to it, or it

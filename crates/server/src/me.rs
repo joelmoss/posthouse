@@ -28,7 +28,11 @@ pub async fn me(State(state): State<AppState>, signed_in: SignedIn) -> Result<Js
         r#"SELECT m.id, m.workspace_id, m.version,
                   (SELECT a.local_part || '@' || d.name
                    FROM addresses a JOIN domains d ON d.id = a.domain_id
-                   WHERE a.mailbox_id = m.id AND a.is_primary) AS primary_address
+                   WHERE a.mailbox_id = m.id AND a.is_primary) AS primary_address,
+                  ARRAY(SELECT a.local_part || '@' || d.name
+                        FROM addresses a JOIN domains d ON d.id = a.domain_id
+                        WHERE a.mailbox_id = m.id
+                        ORDER BY a.is_primary DESC, 1) AS "addresses!"
            FROM mailboxes m JOIN mailbox_access x ON x.mailbox_id = m.id
            WHERE x.user_id = $1 ORDER BY m.id"#,
         signed_in.user_id
