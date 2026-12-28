@@ -10,12 +10,21 @@
 use std::time::{Duration, Instant};
 
 use posthouse_engine::store::{LabelChange, Store, View};
-use posthouse_protocol::{Flag, Label, LabelRole, MailboxSummary, Message, Person};
+use posthouse_protocol::{Attachment, Flag, Label, LabelRole, MailboxSummary, Message, Person};
 use uuid::Uuid;
 
 const MESSAGES: u32 = 100_000;
 const THREADS: u32 = 40_000;
 const RUNS: u32 = 200;
+
+fn attachment() -> Attachment {
+    Attachment {
+        part: "2".into(),
+        filename: Some("Report.pdf".into()),
+        content_type: "application/pdf".into(),
+        size: 340_000,
+    }
+}
 
 fn message(n: u32, inbox: Uuid) -> Message {
     let person = |k: u32| Person {
@@ -40,7 +49,8 @@ fn message(n: u32, inbox: Uuid) -> Message {
         subject: format!("Subject {n}"),
         message_id: None,
         snippet: "Are we still on for Thursday? I've booked the room from two.".into(),
-        attachments: vec![],
+        // A third of them have one, as the larger part of real mail might.
+        attachments: (n % 3 == 0).then(attachment).into_iter().collect(),
         labels: vec![inbox],
         flags: vec![Flag::Read],
     }

@@ -34,8 +34,7 @@ const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 /// the engine sends nothing. Before each request it is offered anyway.
 const SAVE_RETRY: Duration = Duration::from_secs(30);
 
-/// How long a raw message's download may take. One cut off resumes with
-/// `Range`.
+/// How long a download may take. One cut off resumes with `Range`.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// How long a raw message's upload may go on with none of it sent. A slow one takes as long as it
@@ -94,6 +93,8 @@ pub(crate) enum Failure {
     UpgradeRequired,
     /// `stop()` was called; not an error.
     Stopped,
+    /// This Device has no room for a download.
+    DiskFull,
     /// A downloaded raw message didn't match its hash: downloading it again won't change that. Or
     /// `422 hash-mismatch`: the server didn't get an upload as it was sent.
     HashMismatch,
@@ -701,27 +702,32 @@ impl Session {
         Ok(held(&self.send_until(request, stop).await?, 204))
     }
 
-    /// The raw message with this hash, from byte `from` on. Past byte 0 it
-    /// asks for a `Range`, if the bytes are still the hash's; the answer is
-    /// `206` with the rest, or `200` with the whole.
+    /// The raw message with this hash, from byte `from` on, as [`Session::download`] gives it.
     pub(crate) async fn raw(
         &self,
         mailbox_id: Uuid,
         hash: &str,
         from: u64,
     ) -> Result<Streamed, Failure> {
-        let mut request = self.api.request(
-            Method::Get,
-            format!("/v1/mailboxes/{mailbox_id}/raw/{hash}"),
-        );
+        let path = format!("/v1/mailboxes/{mailbox_id}/raw/{hash}");
+        self.download(path, from, &format!("\"{hash}\"")).await
+    }
+
+    /// What is at `path`, from byte `from` on. Past byte 0 it asks for a `Range`, if the bytes are
+    /// still those `tag` names; the answer is `206` with the rest, or `200` with the whole.
+    pub(crate) async fn download(
+        &self,
+        path: String,
+        from: u64,
+        tag: &str,
+    ) -> Result<Streamed, Failure> {
+        let mut request = self.api.request(Method::Get, path);
         request.timeout = Some(DOWNLOAD_TIMEOUT);
         if from > 0 {
             request
                 .headers
                 .push(("range".into(), format!("bytes={from}-")));
-            request
-                .headers
-                .push(("if-range".into(), format!("\"{hash}\"")));
+            request.headers.push(("if-range".into(), tag.into()));
         }
         // As `send`, but the answer comes as it is downloaded.
         self.retry_save_before_sending();

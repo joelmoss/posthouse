@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use posthouse_engine::engine::{
-    Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus,
-    TokenSaveError, TokenStore, UPLOAD_PIECE,
+    ATTACHMENTS_KEPT, Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason,
+    SyncStatus, TokenSaveError, TokenStore, UPLOAD_PIECE,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::lost_changes::{self, LostChanges};
@@ -156,6 +156,7 @@ fn open(
         clock: clock.seam(),
         log_level: LogLevel::Warn,
         upload_piece: UPLOAD_PIECE,
+        attachments_kept: ATTACHMENTS_KEPT,
     };
     let (saves, observes, logs) = (recorder.clone(), recorder.clone(), recorder.clone());
     let engine = Engine::open_with(config, server.sign_in(), saves, observes, logs, seams).unwrap();

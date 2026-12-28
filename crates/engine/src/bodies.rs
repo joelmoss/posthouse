@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
 use futures::future::{BoxFuture, FutureExt, Shared};
+use posthouse_protocol::Attachment;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Handle;
@@ -20,9 +21,10 @@ use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
+use crate::downloads::{self, PARTIAL, Quit, TAG, settle, with_suffix};
 use crate::engine::{Clock, Ending, EngineError, Jitter, time_after};
 use crate::sanitise::{self, Options};
-use crate::store::{BodySource, Store};
+use crate::store::{self, BodySource, Store};
 use crate::sync::client::{Failure, Session};
 use crate::sync::{backoff, mailbox};
 
@@ -32,9 +34,9 @@ const PREFETCH_WINDOW: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How many downloads prefetch runs at once.
 const PREFETCH_AT_ONCE: usize = 2;
 
-/// What a raw message's file is called while it downloads: its hash, then
+/// What the file of a raw message is called that lacks what its attachments hold: its hash, then
 /// this.
-const PARTIAL: &str = ".part";
+const SHOWN: &str = ".shown";
 
 /// A Message's body, made safe for the app's web view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +83,30 @@ impl Hold {
 /// A download on its way, which every caller for its hash shares.
 type Download = Shared<BoxFuture<'static, Result<Ended, Failure>>>;
 
+/// How much of a raw message is wanted, or held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Extent {
+    Whole,
+    /// All that opening its Message shows, which leaves out what its attachments hold if they are
+    /// large ([`BodySource::is_large`]).
+    Shown,
+}
+
+impl BodySource {
+    /// What to download of it for this.
+    fn to_download(&self, extent: Extent) -> Extent {
+        if self.is_large { extent } else { Extent::Whole }
+    }
+}
+
+/// What the file is called that holds this much of the raw message with this hash.
+fn file_name(hash: &str, extent: Extent) -> String {
+    match extent {
+        Extent::Whole => hash.to_owned(),
+        Extent::Shown => format!("{hash}{SHOWN}"),
+    }
+}
+
 /// How a download ended, unless it failed for a body that is still wanted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ended {
@@ -98,10 +124,10 @@ pub(crate) type OnSignedOut = Box<dyn Fn(Ending) -> BoxFuture<'static, ()> + Sen
 pub(crate) struct Bodies {
     /// `<data_dir>/bodies`.
     dir: PathBuf,
-    session: Arc<Session>,
-    handle: Handle,
-    dispatch: Dispatch,
-    /// Downloads on their way, by hash.
+    pub(crate) session: Arc<Session>,
+    pub(crate) handle: Handle,
+    pub(crate) dispatch: Dispatch,
+    /// Downloads on their way, by the name of their file.
     in_flight: Mutex<HashMap<String, Download>>,
     /// What prefetch downloads next, newest first.
     queue: Mutex<VecDeque<BodySource>>,
@@ -113,8 +139,8 @@ pub(crate) struct Bodies {
     hold: watch::Sender<Hold>,
     /// Prefetch downloads in a row that got no answer, for its backoff.
     unanswered: AtomicU32,
-    jitter: Jitter,
-    clock: Clock,
+    pub(crate) jitter: Jitter,
+    pub(crate) clock: Clock,
     /// Prefetch is on: from the loop's first fully synced pass until it
     /// stops.
     prefetching: AtomicBool,
@@ -164,7 +190,7 @@ impl Bodies {
         let _ = self.on_signed_out.set(on_signed_out);
     }
 
-    fn halted(&self) -> bool {
+    pub(crate) fn halted(&self) -> bool {
         self.halted.load(Ordering::SeqCst)
     }
 
@@ -174,6 +200,11 @@ impl Bodies {
             return Err(Failure::Stopped);
         }
         Ok(())
+    }
+
+    /// Set once it has halted, for whatever else must stop then.
+    pub(crate) fn halting(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.halted)
     }
 
     fn partial_path(&self, hash: &str) -> PathBuf {
@@ -243,7 +274,9 @@ impl Bodies {
         message_id: Uuid,
         allow_remote: bool,
     ) -> Result<Body, EngineError> {
-        let raw = self.raw(store, mailbox_id, message_id).await?;
+        let raw = self
+            .raw(store, mailbox_id, message_id, Extent::Shown)
+            .await?;
         tokio::task::spawn_blocking(move || render(message_id, &raw, allow_remote))
             .await
             .map_err(|_| EngineError::bug("rendering a body panicked"))
@@ -260,11 +293,15 @@ impl Bodies {
         message_id: Uuid,
         part: String,
     ) -> Result<Part, EngineError> {
-        let source = self.source(store, mailbox_id, message_id).await?;
-        let raw = self
-            .cached(store, &source.hash)
+        let (source, attachments) = self.source(store, mailbox_id, message_id).await?;
+        let (raw, extent) = self
+            .cached(store, &source.hash, Extent::Shown)
             .await?
             .ok_or(EngineError::NotFound)?;
+        // It would be empty.
+        if extent == Extent::Shown && attachments.iter().any(|a| a.part == part) {
+            return Err(EngineError::NotFound);
+        }
         let decoded = tokio::task::spawn_blocking(move || posthouse_mime::decode_part(&raw, &part))
             .await
             .map_err(|_| EngineError::bug("decoding a part panicked"))?
@@ -276,20 +313,20 @@ impl Bodies {
         })
     }
 
-    /// Where the Message's raw message comes from.
-    async fn source(
+    /// Where the Message's raw message comes from, and the Message's attachments.
+    pub(crate) async fn source(
         &self,
         store: &Arc<Store>,
         mailbox_id: Uuid,
         message_id: Uuid,
-    ) -> Result<BodySource, EngineError> {
-        let source = mailbox::read(store, move |s| s.body_source(mailbox_id, message_id))
+    ) -> Result<(BodySource, Vec<Attachment>), EngineError> {
+        let attached = mailbox::read(store, move |s| s.attached(mailbox_id, message_id))
             .await?
             .ok_or(EngineError::NotFound)?;
-        if !is_hash(&source.hash) {
+        if !is_hash(&attached.0.hash) {
             return Err(EngineError::bug("a Message's raw hash isn't a SHA-256"));
         }
-        Ok(source)
+        Ok(attached)
     }
 
     /// The Message's raw message, from its file, downloading it first if it
@@ -300,16 +337,17 @@ impl Bodies {
         store: Arc<Store>,
         mailbox_id: Uuid,
         message_id: Uuid,
+        extent: Extent,
     ) -> Result<Vec<u8>, EngineError> {
         let mut store = store;
         loop {
-            let source = self.source(&store, mailbox_id, message_id).await?;
-            if let Some(raw) = self.cached(&store, &source.hash).await? {
+            let (source, _) = self.source(&store, mailbox_id, message_id).await?;
+            if let Some((raw, _)) = self.cached(&store, &source.hash, extent).await? {
                 return Ok(raw);
             }
             lock(&self.queue).retain(|queued| queued.hash != source.hash);
             let hash = source.hash.clone();
-            let download = self.download(&store, source);
+            let download = self.download(&store, source, extent);
             let weak = Arc::downgrade(&store);
             drop(store);
             let outcome = download.await;
@@ -322,26 +360,34 @@ impl Bodies {
             if matches!(ended, Ended::Unwanted(_)) {
                 continue;
             }
-            return self
-                .cached(&store, &hash)
-                .await?
+            let cached = self.cached(&store, &hash, extent).await?;
+            return cached
+                .map(|(raw, _)| raw)
                 .ok_or_else(|| EngineError::bug("a downloaded raw message went missing"));
         }
     }
 
     /// The raw message's bytes, if it is a draft built here, or the store says it is cached and its
-    /// file is there.
-    async fn cached(&self, store: &Arc<Store>, hash: &str) -> Result<Option<Vec<u8>>, EngineError> {
+    /// file is there. With [`Extent::Shown`], what is cached may lack what its attachments hold,
+    /// and then what this returns says so.
+    pub(crate) async fn cached(
+        &self,
+        store: &Arc<Store>,
+        hash: &str,
+        extent: Extent,
+    ) -> Result<Option<(Vec<u8>, Extent)>, EngineError> {
         let wanted = hash.to_owned();
         if let Some(raw) = mailbox::read(store, move |s| s.draft_raw(&wanted)).await? {
-            return Ok(Some(raw));
+            return Ok(Some((raw, Extent::Whole)));
         }
         let wanted = hash.to_owned();
-        if !mailbox::read(store, move |s| s.has_body(&wanted)).await? {
-            return Ok(None);
-        }
-        match tokio::fs::read(self.dir.join(hash)).await {
-            Ok(raw) => Ok(Some(raw)),
+        let held = match mailbox::read(store, move |s| s.has_whole_body(&wanted)).await? {
+            Some(true) => Extent::Whole,
+            Some(false) if extent == Extent::Shown => Extent::Shown,
+            _ => return Ok(None),
+        };
+        match tokio::fs::read(self.dir.join(file_name(hash, held))).await {
+            Ok(raw) => Ok(Some((raw, held))),
             // Deleted under it: download it again.
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) if self.halted() => {
@@ -355,28 +401,49 @@ impl Bodies {
         }
     }
 
+    /// Whether [`Bodies::cached`] would find the whole of it, without reading it.
+    pub(crate) fn is_here_whole(&self, store: &Store, hash: &str) -> store::Result<bool> {
+        if store.raw_source(hash)?.is_some() {
+            return Ok(true);
+        }
+        Ok(store.has_whole_body(hash)? == Some(true) && self.dir.join(hash).exists())
+    }
+
     /// Downloads the raw message, or joins its download if one is on its
     /// way. The download runs as its own task, so it finishes even if its
     /// callers stop waiting. It holds the store only to record the file. A
     /// revoked Device signs out before the download ends.
-    fn download(self: &Arc<Self>, store: &Arc<Store>, source: BodySource) -> Download {
+    fn download(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        source: BodySource,
+        extent: Extent,
+    ) -> Download {
+        let extent = source.to_download(extent);
+        let name = file_name(&source.hash, extent);
         let mut in_flight = lock(&self.in_flight);
-        if let Some(download) = in_flight.get(&source.hash) {
+        if let Some(download) = in_flight.get(&name) {
             return download.clone();
         }
         let bodies = Arc::clone(self);
         let store = Arc::downgrade(store);
-        let hash = source.hash.clone();
+        let own_name = name.clone();
         // The task removes itself once done. It can't before it is added:
         // it needs the lock this holds.
         let task = async move {
-            let outcome = bodies.fetch_while_wanted(&store, &source).await;
-            lock(&bodies.in_flight).remove(&source.hash);
-            if let Err(failure) = &outcome
-                && let Some(reason) = failure.signs_out()
-                && let Some(on_signed_out) = bodies.on_signed_out.get()
+            let mut outcome = bodies.fetch_while_wanted(&store, &source, extent).await;
+            if extent == Extent::Shown
+                && outcome == Err(Failure::NotFound)
+                && let Some(open) = store.upgrade()
             {
-                on_signed_out(reason).await;
+                // A server that can't leave them out yet. If the message has gone, this says so.
+                let whole = bodies.download(&open, source, Extent::Whole);
+                drop(open);
+                outcome = whole.await;
+            }
+            lock(&bodies.in_flight).remove(&name);
+            if let Err(failure) = &outcome {
+                bodies.end_sign_in(failure).await;
             }
             outcome
         };
@@ -389,8 +456,17 @@ impl Bodies {
         }
         .boxed()
         .shared();
-        in_flight.insert(hash, download.clone());
+        in_flight.insert(own_name, download.clone());
         download
+    }
+
+    /// Signs out, if this failure of a download says that the server ended the sign-in.
+    pub(crate) async fn end_sign_in(&self, failure: &Failure) {
+        if let Some(reason) = failure.signs_out()
+            && let Some(on_signed_out) = self.on_signed_out.get()
+        {
+            on_signed_out(reason).await;
+        }
     }
 
     /// Downloads the raw message, and keeps it if a Message still refers to it once that has ended,
@@ -399,15 +475,22 @@ impl Bodies {
         &self,
         store: &Weak<Store>,
         source: &BodySource,
+        extent: Extent,
     ) -> Result<Ended, Failure> {
         loop {
-            let outcome = self.fetch(source).await;
+            let outcome = match extent {
+                Extent::Whole => self.fetch(source).await,
+                Extent::Shown => self.fetch_shown(source).await,
+            };
             if let Err(failure) = &outcome
                 && failure.signs_out().is_some()
             {
                 return outcome.map(|()| Ended::Kept);
             }
-            if self.keep(store, &source.hash, outcome.is_ok()).await? {
+            if self
+                .keep(store, &source.hash, extent, outcome.is_ok())
+                .await?
+            {
                 return outcome.map(|()| Ended::Kept);
             }
             let store = store.upgrade().ok_or(Failure::Stopped)?;
@@ -416,6 +499,20 @@ impl Bodies {
                 return Ok(Ended::Unwanted(outcome.err()));
             }
         }
+    }
+
+    /// Downloads the raw message without what its attachments hold.
+    async fn fetch_shown(&self, source: &BodySource) -> Result<(), Failure> {
+        let BodySource {
+            mailbox_id, hash, ..
+        } = source;
+        let download = downloads::Download {
+            session: &self.session,
+            path: format!("/v1/mailboxes/{mailbox_id}/raw/{hash}/body"),
+            file: self.dir.join(file_name(hash, Extent::Shown)),
+            quit: Quit::when_halted(Arc::clone(&self.halted)),
+        };
+        download.run(|_, _| {}).await
     }
 
     /// Downloads the raw message to its partial file, checking its hash as
@@ -542,12 +639,16 @@ impl Bodies {
         &self,
         store: &Weak<Store>,
         hash: &str,
+        extent: Extent,
         is_complete: bool,
     ) -> Result<bool, Failure> {
         self.check_halted()?;
         let store = store.upgrade().ok_or(Failure::Stopped)?;
         let halted = Arc::clone(&self.halted);
-        let files = [self.dir.join(hash), self.partial_path(hash)];
+        let file = self.dir.join(file_name(hash, extent));
+        let files = [PARTIAL, TAG].map(|suffix| with_suffix(&file, suffix));
+        // The whole has all of it.
+        let shown = self.dir.join(file_name(hash, Extent::Shown));
         let hash = hash.to_owned();
         let kept = tokio::task::spawn_blocking(move || {
             store.write(move |w| {
@@ -556,11 +657,14 @@ impl Bodies {
                 }
                 if w.refers_to_body(&hash)? {
                     if is_complete {
-                        w.put_body(&hash)?;
+                        w.put_body(&hash, extent == Extent::Whole)?;
+                    }
+                    if is_complete && extent == Extent::Whole {
+                        let _ = std::fs::remove_file(shown);
                     }
                     return Ok(Some(true));
                 }
-                for file in files {
+                for file in files.iter().chain([&file]) {
                     if let Err(e) = std::fs::remove_file(file)
                         && e.kind() != ErrorKind::NotFound
                     {
@@ -592,7 +696,7 @@ impl Bodies {
         if self.halted() {
             return Failure::Stopped;
         }
-        Failure::Bug(format!("a body's file failed ({:?})", error.kind()))
+        downloads::io_failure(&error)
     }
 
     /// After a pass in which every Mailbox synced: deletes files no Message
@@ -647,13 +751,17 @@ impl Bodies {
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let (hash, complete) = match name.strip_suffix(PARTIAL) {
-                Some(hash) => (hash.to_owned(), false),
-                None => (name.clone(), true),
+            let suffix = name
+                .strip_suffix(PARTIAL)
+                .or_else(|| name.strip_suffix(TAG));
+            let (own, complete) = (suffix.unwrap_or(&name), suffix.is_none());
+            let (hash, extent) = match own.strip_suffix(SHOWN) {
+                Some(hash) => (hash.to_owned(), Extent::Shown),
+                None => (own.to_owned(), Extent::Whole),
             };
             if (complete && !everything)
                 || !is_hash(&hash)
-                || lock(&self.in_flight).contains_key(&hash)
+                || lock(&self.in_flight).contains_key(own)
             {
                 continue;
             }
@@ -662,18 +770,23 @@ impl Bodies {
             if !mailbox::read(store, move |s| s.refers_to_body(&wanted)).await? {
                 self.remove(&entry.path()).await?;
             } else if complete {
-                self.keep(&Arc::downgrade(store), &hash, true).await?;
+                self.keep(&Arc::downgrade(store), &hash, extent, true)
+                    .await?;
             }
         }
         Ok(())
     }
 
-    /// Deletes a hash's file, and its partial file unless a download is
-    /// writing it.
+    /// Deletes a hash's files, and its partial ones unless a download is
+    /// writing them.
     async fn delete_files(&self, hash: &str) -> Result<(), Failure> {
-        self.remove(&self.dir.join(hash)).await?;
-        if !lock(&self.in_flight).contains_key(hash) {
-            self.remove(&self.partial_path(hash)).await?;
+        for name in [Extent::Whole, Extent::Shown].map(|extent| file_name(hash, extent)) {
+            let file = self.dir.join(&name);
+            self.remove(&file).await?;
+            if !lock(&self.in_flight).contains_key(&name) {
+                self.remove(&with_suffix(&file, PARTIAL)).await?;
+                self.remove(&with_suffix(&file, TAG)).await?;
+            }
         }
         Ok(())
     }
@@ -694,7 +807,8 @@ impl Bodies {
             queue.extend(wanted.into_iter().filter(|source| {
                 is_hash(&source.hash)
                     && !given_up.contains(&source.hash)
-                    && !in_flight.contains_key(&source.hash)
+                    && !in_flight
+                        .contains_key(&file_name(&source.hash, source.to_download(Extent::Shown)))
             }));
         }
         self.prefetching.store(true, Ordering::SeqCst);
@@ -727,7 +841,7 @@ impl Bodies {
                     self.working.store(false, Ordering::SeqCst);
                     return;
                 };
-                let download = self.download(&open, source.clone());
+                let download = self.download(&open, source.clone(), Extent::Shown);
                 drop(open);
                 let bodies = Arc::clone(&self);
                 let store = Weak::clone(&store);
@@ -847,6 +961,7 @@ impl Bodies {
                 failure @ (Failure::Bug(_)
                 | Failure::SignInFailed
                 | Failure::ChangesExpired
+                | Failure::DiskFull
                 | Failure::TooLarge(_)),
             ) => {
                 tracing::debug!(mailbox_id = %source.mailbox_id, ?failure, "prefetch tries a body again next pass");
@@ -887,21 +1002,13 @@ fn render(message_id: Uuid, raw: &[u8], allow_remote: bool) -> Body {
 
 /// Whether `text` is a hash as the sync API writes it: 64 lowercase hex
 /// characters. Only such a name is joined to the folder's path.
-fn is_hash(text: &str) -> bool {
+pub(crate) fn is_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A digest as the sync API writes hashes.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Writes out what the file still buffers, then syncs it. Tokio's
-/// `sync_all` can succeed while an earlier buffered write failed, so the
-/// flush's own result is what says every byte landed.
-async fn settle(mut file: tokio::fs::File) -> std::io::Result<()> {
-    file.flush().await?;
-    file.sync_all().await
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

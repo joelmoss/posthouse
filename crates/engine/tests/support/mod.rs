@@ -204,6 +204,10 @@ struct State {
     clock: u32,
     /// Raw messages, by the hash they are served under.
     raws: BTreeMap<String, Vec<u8>>,
+    /// It is from before a message could be had without what its attachments hold.
+    without_bodies: bool,
+    /// Ends the tag of each part, so that another says it holds something else.
+    part_tag: u32,
     cuts: Vec<Cut>,
     /// Every request goes unanswered.
     offline: bool,
@@ -349,6 +353,8 @@ impl FakeServer {
                 seen: Vec::new(),
                 clock: 0,
                 raws: BTreeMap::new(),
+                without_bodies: false,
+                part_tag: 0,
                 cuts: Vec::new(),
                 offline: false,
                 hidden: BTreeMap::new(),
@@ -659,6 +665,7 @@ impl FakeServer {
             .unwrap();
         stored.raw = hash;
         stored.size = raw.len() as i64;
+        stored.attachments = posthouse_mime::parse(raw).attachments;
         stored.received_at = received_at;
         stored.clone()
     }
@@ -666,6 +673,16 @@ impl FakeServer {
     /// Serves `raw` under `hash`, whether or not it matches.
     pub fn serve_raw(&self, hash: &str, raw: &[u8]) {
         self.state().raws.insert(hash.to_owned(), raw.to_vec());
+    }
+
+    /// It answers `404` for a message without what its attachments hold, as an older one does.
+    pub fn forget_bodies(&self) {
+        self.state().without_bodies = true;
+    }
+
+    /// Says of every part that it holds something else than it did.
+    pub fn retag_parts(&self) {
+        self.state().part_tag += 1;
     }
 
     /// Every request from now on goes unanswered, or answered again.
@@ -681,6 +698,11 @@ impl FakeServer {
             matches: Box::new(matches),
             after,
         });
+    }
+
+    /// Cuts nothing more off.
+    pub fn drop_cuts(&self) {
+        self.state().cuts.clear();
     }
 
     /// Changes a Message at a new version.
@@ -1497,14 +1519,27 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                 ..Response::default()
             }
         }
-        (Method::Get, ["v1", "mailboxes", id, "raw", hash]) => {
+        (Method::Get, ["v1", "mailboxes", id, "raw", hash, rest @ ..]) => {
             let held = id
                 .parse::<Uuid>()
                 .ok()
                 .and_then(|id| state.mailboxes.get(&id))
                 .is_some_and(|m| m.messages.iter().any(|m| m.raw == *hash));
-            match state.raws.get(*hash) {
-                Some(raw) if held => raw_answer(raw, hash, request),
+            let Some(raw) = state.raws.get(*hash).filter(|_| held) else {
+                return problem(404, "not-found", None);
+            };
+            match rest {
+                [] => raw_answer(raw, hash, request),
+                ["body"] if !state.without_bodies => {
+                    raw_answer(&shown(raw), &format!("{hash}/body"), request)
+                }
+                ["parts", part] => match posthouse_mime::decode_part(raw, part) {
+                    Some(part) => {
+                        let tag = format!("{hash}/{}{}", sha256(&part.body), state.part_tag);
+                        raw_answer(&part.body, &tag, request)
+                    }
+                    None => problem(404, "not-found", None),
+                },
                 _ => problem(404, "not-found", None),
             }
         }
@@ -1979,10 +2014,20 @@ fn change(
     Ok(())
 }
 
+/// A raw message without what its attachments hold.
+fn shown(raw: &[u8]) -> Vec<u8> {
+    let spans = posthouse_mime::parse(raw).attachment_spans;
+    let kept = posthouse_mime::without_attachments(&spans, raw.len() as u64).unwrap();
+    kept.into_iter()
+        .flat_map(|range| &raw[range.start as usize..range.end as usize])
+        .copied()
+        .collect()
+}
+
 /// A raw message, whole or from the byte a `Range` asks for, as the
 /// server's handler answers.
-fn raw_answer(raw: &[u8], hash: &str, request: &Request) -> Response {
-    let tag = format!("\"{hash}\"");
+fn raw_answer(raw: &[u8], tag: &str, request: &Request) -> Response {
+    let tag = format!("\"{tag}\"");
     let from = request
         .header("range")
         .filter(|_| request.header("if-range").is_none_or(|t| t == tag))
@@ -1996,6 +2041,7 @@ fn raw_answer(raw: &[u8], hash: &str, request: &Request) -> Response {
     match from {
         Some(from) if from >= raw.len() => problem(416, "range-not-satisfiable", None),
         Some(from) => {
+            headers.push(("content-length".into(), (raw.len() - from).to_string()));
             headers.push((
                 "content-range".into(),
                 format!("bytes {from}-{}/{}", raw.len() - 1, raw.len()),
@@ -2006,11 +2052,14 @@ fn raw_answer(raw: &[u8], hash: &str, request: &Request) -> Response {
                 body: raw[from..].to_vec(),
             }
         }
-        None => Response {
-            status: 200,
-            headers,
-            body: raw.to_vec(),
-        },
+        None => {
+            headers.push(("content-length".into(), raw.len().to_string()));
+            Response {
+                status: 200,
+                headers,
+                body: raw.to_vec(),
+            }
+        }
     }
 }
 

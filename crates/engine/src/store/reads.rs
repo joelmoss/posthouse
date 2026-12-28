@@ -282,7 +282,7 @@ impl Store {
             let rows = conn
                 .prepare_cached(
                     "SELECT v.thread_id, v.sorted_at, t.received_at, t.subject, t.snippet,
-                       t.people, t.message_count, t.unread, t.starred
+                       t.people, t.message_count, t.unread, t.starred, t.has_attachments
                      FROM view_threads v
                      JOIN threads t ON t.mailbox_id = v.mailbox_id AND t.id = v.thread_id
                        AND t.in_trash = v.in_trash
@@ -305,6 +305,7 @@ impl Store {
                                 unread: row.get(7)?,
                                 starred: row.get(8)?,
                                 is_sending: false,
+                                has_attachments: row.get(9)?,
                             },
                             row.get::<_, String>(5)?,
                         ))

@@ -86,6 +86,34 @@ impl<'a> Writes<'a> {
         self.refresh_touched_threads()
     }
 
+    /// Works out again the Threads whose rows SQL couldn't say have an attachment: those partly in
+    /// Trash, and those an Action or a draft's save waits on.
+    pub(super) fn work_out_attachments(&self) -> Result<()> {
+        let threads = self
+            .tx
+            .prepare_cached(
+                "SELECT mailbox_id, id FROM threads WHERE has_attachments GROUP BY 1, 2
+                   HAVING count(*) > 1
+                 UNION
+                 SELECT m.mailbox_id, m.thread_id FROM outbox_messages o
+                   JOIN messages m ON m.mailbox_id = o.mailbox_id AND m.id = o.message_id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(Uuid, Uuid)>>>()?;
+        for (mailbox_id, thread_id) in threads {
+            self.touch(mailbox_id, thread_id);
+        }
+        let saving = self
+            .tx
+            .prepare_cached("SELECT DISTINCT mailbox_id FROM outbox_drafts")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<Uuid>>>()?;
+        for mailbox_id in saving {
+            self.touch_waiting_drafts(mailbox_id)?;
+        }
+        self.refresh_touched_threads()
+    }
+
     /// Works out each touched Thread again, once.
     pub(super) fn refresh_touched_threads(&self) -> Result<()> {
         let touched = self.touched.take();
@@ -532,7 +560,7 @@ impl<'a> Writes<'a> {
             .tx
             .prepare_cached(
                 r#"SELECT received_at, subject, snippet, "from", "to", cc, read,
-                     starred, answered, id, version, raw
+                     starred, answered, id, version, raw, attachments <> '[]'
                    FROM messages WHERE mailbox_id = ?1 AND thread_id = ?2
                    ORDER BY received_at, id"#,
             )?
@@ -552,6 +580,7 @@ impl<'a> Writes<'a> {
                         is_deleted: false,
                     },
                     id: row.get(9)?,
+                    has_attachments: row.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -575,6 +604,7 @@ impl<'a> Writes<'a> {
                 received_at: message.received_at,
                 subject: message.subject,
                 snippet: message.snippet,
+                has_attachments: !message.attachments.is_empty(),
                 shown,
             };
             match held {
@@ -648,8 +678,8 @@ impl<'a> Writes<'a> {
             .prepare_cached(
                 "INSERT INTO threads (
                    mailbox_id, id, in_trash, received_at, subject, snippet, people, message_count,
-                   unread, starred)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                   unread, starred, has_attachments)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?
             .execute(params![
                 mailbox_id,
@@ -662,6 +692,7 @@ impl<'a> Writes<'a> {
                 i64::try_from(parts.len()).unwrap_or(i64::MAX),
                 parts.iter().any(|part| !part.shown.read),
                 parts.iter().any(|part| part.shown.starred),
+                parts.iter().any(|part| part.has_attachments),
             ])?;
         // Oldest first, so the newest Message carrying each Label is the one kept.
         let newest_with: BTreeMap<&Uuid, &str> = parts
@@ -688,5 +719,6 @@ struct Part {
     subject: String,
     snippet: String,
     people: [String; 3],
+    has_attachments: bool,
     shown: Shown,
 }

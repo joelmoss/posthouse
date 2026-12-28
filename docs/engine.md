@@ -127,7 +127,8 @@ Objects in a Mailbox are keyed by Mailbox and ID, as on the server
   rest of them in any other: the newest Message's `received_at`,
   subject and snippet, everyone in `from`, `to` and `cc` of any Message (each
   address once, oldest Message first), the Message count, `unread` if any
-  Message lacks the Read Flag, and `starred` if any has the Starred one. `sorted_at` is the time the View sorts it by.
+  Message lacks the Read Flag, `starred` if any has the Starred one, and `has_attachments` if any
+  has an attachment. `sorted_at` is the time the View sorts it by.
 - `thread(mailbox, thread_id)` returns all the Thread's Messages, those in Trash
   included, oldest first.
 - Both show the outbox's Actions as if the server had applied them.
@@ -879,13 +880,15 @@ The `Observer` hears:
   `DraftsWaiting` is for when only the save of a draft fails: mail and every
   other change still sync, so it isn't `Offline`.
 - `uploads_changed()`: a [large upload](#uploading-a-large-draft) got further, or ended.
+- `downloads_changed()`: the download of an [attachment](#attachments-of-a-message) began, got
+  further or ended.
 - `actions_dropped()`: the [outbox](#the-outbox) gave up an Action.
 - `signed_out(reason)`, as below.
 
 Calls fail with one `EngineError`: `Offline`, `SignedOut`,
 `UpgradeRequired`, `NotFound`, `TryLater { retry_at }`, `StoreTooNew`,
 `StoreNotConfirmed` or `Bug`. Those for drafts also fail as [Drafts](#drafts) and
-[Sending](#sending) say. Problems in the background loop only change the status.
+[Sending](#sending) say, and those for attachments with `DiskFull` or `Cancelled`. Problems in the background loop only change the status.
 
 ### Signing out
 
@@ -998,6 +1001,14 @@ device by content hash. The code is `crates/engine/src/bodies.rs` and
   those are shared.
 - A [draft](#drafts) written here is read from the store, not a file.
 
+**Large attachments.** Opening a Message whose attachments hold more than 1 MiB together downloads
+it without what they hold, from `raw/{hash}/body` ([sync spec, section
+7](specs/sync-protocol.md#7-bodies-and-uploads)), and so does prefetch. Its file ends in `.shown`,
+and `is_whole` in `bodies` is 0. It can't be checked against the hash, so it goes on after a cut only
+if the server gives the same `ETag`, which is in a `.tag` file beside the `.part` one. Opening such a
+Message as a draft downloads the whole, which takes its place. A server from before this answers
+`404`, and then the whole is downloaded.
+
 **`content_ids`.** `mime::body(raw)` gives the body and a map from each
 part's Content-ID, in lower case without angle brackets, to its part
 number. The engine passes that map to the sanitiser as `content_ids`, so
@@ -1070,6 +1081,40 @@ it is downloaded again. Sign-out deletes the whole data directory.
 **Testing.** `crates/engine/tests/bodies.rs` and `tests/body_files.rs` run
 against `FakeServer`, which serves raw messages with `Range`, can serve
 bytes that don't match, hold a download, cut one off, or go offline.
+
+## Attachments of a Message
+
+A Message's `attachments` say what each is called, its type and its size. What it holds is had by
+itself. The code is `crates/engine/src/attachments.rs`, and `downloads.rs` for each download.
+
+- **Getting one.** `copy_attachment(mailbox, message, part, to)` copies what it holds to `to`, where
+  there must be nothing yet. So the app has a file of its own, and nothing done to that changes what
+  the engine keeps. On the Mac's own disk the two share their space.
+- **Where it comes from.** The raw message, if the whole of it is here, as that of a draft written
+  here is, with its own files. Otherwise the part is downloaded from `raw/{hash}/parts/{part}`, and
+  only then. Opening a Message never asks for one.
+- **What is kept** is in `downloads/`, in a file named by the raw message's hash and the part. Up to
+  500 MB is kept. When there is more, what was used longest ago goes, partial files with the rest,
+  and never one in use or on its way. A file's modification time says when it was used.
+- **Deleting.** After each pass in which every Mailbox synced, each file goes whose raw message no
+  Message refers to any more, as bodies do. So does one that has just come for a Message deleted
+  meanwhile. Sign-out deletes the whole data directory.
+- **Going on.** A download is written to a `.part` file as it comes, never held in memory, and one
+  that is cut off, even by a restart, goes on from there while the server gives the same `ETag`. One
+  that has begun tries again by itself, 5 times in a row at the most with no more of it coming, each
+  after a longer wait. A change of network, or the Mac waking, ends the wait. After 30 seconds with
+  nothing coming, the connection counts as lost. One that gets no answer to begin with fails at once.
+- **Sharing.** Everyone who asks for one while it downloads shares that download.
+- **Cancelling.** `cancel_attachment` stops it, and whoever waits for it hears `Cancelled`. What
+  came stays for the next time. If two Messages have the same raw message, the other's goes on.
+- **Progress.** `attachment_downloads()` says how far each is, and whether it waits for the
+  connection. The observer hears `downloads_changed` for each hundredth, or 64 KiB if that is more.
+  `attachments_here(mailbox, message)` says which can be had without the network.
+- **Failing.** `Offline`, also when the server is busy; `NotFound` if the Message or the part has
+  gone; `DiskFull`; `UpgradeRequired`; `SignedOut`; and `Bug` for anything else the server refuses.
+- **Names.** Neither the logs nor any error says what an attachment is called or where it was copied.
+
+`crates/engine/tests/attachments.rs` tests this against `FakeServer`.
 
 ## Live
 

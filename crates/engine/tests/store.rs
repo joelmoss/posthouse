@@ -3,9 +3,9 @@
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use posthouse_engine::store::{DraftContent, Error, Row, Store, View};
+use posthouse_engine::store::{DraftContent, Error, LabelChange, Row, Store, View};
 use posthouse_protocol::{
-    Deleted, DeletedKind, Flag, Label, LabelRole, MailboxSummary, Message, Person,
+    Attachment, Deleted, DeletedKind, Flag, Label, LabelRole, MailboxSummary, Message, Person,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -851,4 +851,54 @@ fn a_new_draft_shows_once_drafts_comes_or_gets_another_id() {
         let subjects: Vec<String> = f.rows(id).into_iter().map(|row| row.subject).collect();
         assert_eq!(subjects, ["Lunch"], "{id}");
     }
+}
+
+fn attachment() -> Attachment {
+    Attachment {
+        part: "2".into(),
+        filename: Some("a.pdf".into()),
+        content_type: "application/pdf".into(),
+        size: 3,
+    }
+}
+
+/// A Message in Trash counts towards the Trash View alone, for this as for the rest of the row.
+#[test]
+fn a_thread_has_an_attachment_while_one_of_the_messages_it_shows_does() {
+    let f = fixture();
+    let trash = Uuid::from_u128(0x3);
+    let mailbox = f.mailbox;
+    let label = Label {
+        id: trash,
+        version: 1,
+        name: "Trash".into(),
+        role: Some(LabelRole::Trash),
+    };
+    f.store
+        .write(move |w| w.apply_label(mailbox, &label))
+        .unwrap();
+    let thread = Uuid::now_v7();
+    let shows = |label| f.rows(label).first().map(|row| row.has_attachments);
+    f.apply(&message(thread, 1, "2026-12-01T09:00:00Z", &[INBOX]));
+    assert_eq!(shows(INBOX), Some(false));
+
+    let mut with_one = message(thread, 2, "2026-12-01T10:00:00Z", &[INBOX]);
+    with_one.attachments = vec![attachment()];
+    f.apply(&with_one);
+    assert_eq!(shows(INBOX), Some(true));
+
+    // Deleted here, before the server has heard.
+    let change = LabelChange {
+        message_ids: vec![with_one.id],
+        add: vec![trash],
+        remove: vec![],
+    };
+    let deleted = f
+        .store
+        .write(move |w| w.change_labels(mailbox, &[change], None, 0));
+    deleted.unwrap();
+    assert_eq!((shows(INBOX), shows(trash)), (Some(false), Some(true)));
+
+    f.delete(DeletedKind::Message, with_one.id, 9);
+    assert_eq!((shows(INBOX), shows(trash)), (Some(false), None));
 }

@@ -15,7 +15,9 @@ use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
-use crate::bodies::{Bodies, Body, Part};
+use crate::attachments::Attachments;
+pub use crate::attachments::{ATTACHMENTS_DIR, ATTACHMENTS_KEPT, AttachmentDownload};
+use crate::bodies::{Bodies, Body, Extent, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
 use crate::store::{
@@ -76,6 +78,9 @@ pub trait Observer: Send + Sync {
     fn status(&self, status: SyncStatus);
     /// A large upload has begun, got further or ended. `Engine::uploads` says how far each is.
     fn uploads_changed(&self) {}
+    /// The download of an attachment has begun, got further or ended.
+    /// `Engine::attachment_downloads` says how far each is.
+    fn downloads_changed(&self) {}
     /// The outbox gave up an Action, so its effect has gone. `Store::dropped_actions` says which,
     /// and why, until the app says that the person has been told.
     fn actions_dropped(&self);
@@ -174,6 +179,12 @@ pub enum EngineError {
     /// The file wasn't attached, and the draft is as it was.
     #[error("the file can't be attached")]
     FileRefused(FileRefusal),
+    /// This Device has no room for a download.
+    #[error("there is no room on this Device")]
+    DiskFull,
+    /// `cancel_attachment` was called.
+    #[error("cancelled")]
+    Cancelled,
     #[error("a bug: {reason}")]
     Bug { reason: String },
 }
@@ -214,6 +225,7 @@ impl From<Failure> for EngineError {
             Failure::UpgradeRequired => EngineError::UpgradeRequired,
             Failure::ChangesExpired => EngineError::bug("changes expired"),
             Failure::Stopped => EngineError::bug("stopped"),
+            Failure::DiskFull => EngineError::DiskFull,
             Failure::TooLarge(_) => EngineError::DraftTooLarge,
             Failure::HashMismatch => EngineError::bug("the raw message didn't match its hash"),
             Failure::Bug(reason) => EngineError::Bug { reason },
@@ -275,6 +287,8 @@ pub struct Seams {
     pub log_level: LogLevel,
     /// How many bytes of an upload go in one request: [`UPLOAD_PIECE`].
     pub upload_piece: usize,
+    /// How much is kept of the attachments downloaded, in bytes: [`ATTACHMENTS_KEPT`].
+    pub attachments_kept: u64,
 }
 
 /// How much of a raw message goes in one request. The server says after each how much it holds, so
@@ -321,6 +335,7 @@ impl Engine {
             clock: Arc::new(SystemTime::now),
             log_level: LogLevel::Warn,
             upload_piece: UPLOAD_PIECE,
+            attachments_kept: ATTACHMENTS_KEPT,
         };
         Engine::open_with(config, tokens, token_store, observer, logger, seams)
     }
@@ -351,16 +366,24 @@ impl Engine {
             Arc::clone(&seams.jitter),
             Arc::clone(&seams.clock),
         ));
+        let observer: Arc<dyn Observer> = Arc::new(Guarded {
+            inner: observer,
+            dropped: Arc::clone(&dropped),
+        });
+        let attachments = Arc::new(Attachments::new(
+            config.data_dir.join(ATTACHMENTS_DIR),
+            Arc::clone(&bodies),
+            Arc::clone(&observer),
+            seams.attachments_kept,
+        ));
         let core = Arc::new(Core {
             session,
             bodies,
+            attachments,
             store: Mutex::new(Some(Arc::new(store))),
             queueing: AtomicUsize::new(0),
             data_dir: config.data_dir,
-            observer: Arc::new(Guarded {
-                inner: observer,
-                dropped: Arc::clone(&dropped),
-            }),
+            observer,
             dropped,
             jitter: seams.jitter,
             clock: seams.clock,
@@ -436,6 +459,7 @@ impl Engine {
     /// live connection is in.
     pub fn sync_now(&self) {
         self.core.uploads.retry_now();
+        self.core.attachments.retry_now();
         self.core.want(Wanted::all());
         // Only a wait under way: a later one keeps its full length.
         self.core.live_retry.notify_waiters();
@@ -460,6 +484,7 @@ impl Engine {
         self.core.woken.notify_one();
         self.core.live_woken.notify_one();
         self.core.uploads.retry_now();
+        self.core.attachments.retry_now();
         self.core.bodies.woke();
     }
 
@@ -857,7 +882,10 @@ impl Engine {
                         mailbox::read(store, move |s| s.body_source(mailbox_id, message_id)).await
                     };
                     let before = source(&store).await?;
-                    let raw = core.bodies.raw(store, mailbox_id, message_id).await;
+                    let raw = core
+                        .bodies
+                        .raw(store, mailbox_id, message_id, Extent::Whole)
+                        .await;
                     let store = core.store().ok_or(EngineError::SignedOut)?;
                     // Whatever became of the old text, the draft says something else now.
                     if source(&store).await? != before {
@@ -966,6 +994,52 @@ impl Engine {
                 core.bodies.part(&store, mailbox_id, message_id, part).await
             })
             .await
+    }
+
+    /// Copies what an attachment of a Message holds to `to`, where there must be nothing yet, for
+    /// the app to do with as it likes. `part` is from the Message's `attachments`.
+    ///
+    /// If it isn't on this Device it is downloaded first, which goes on after a lost connection.
+    /// `downloads_changed` says how that gets on. It is kept for the next time, for as long as there
+    /// is room. Fails with `Offline`, with `NotFound` if the Message or the attachment has gone,
+    /// with `DiskFull`, and with `Cancelled` once [`Engine::cancel_attachment`] is called for it.
+    pub async fn copy_attachment(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        part: String,
+        to: PathBuf,
+    ) -> Result<(), EngineError> {
+        let core = Arc::clone(&self.core);
+        self.core
+            .on_runtime(async move {
+                let store = core.store().ok_or(EngineError::SignedOut)?;
+                let asked = (mailbox_id, message_id, part);
+                core.attachments.copy(store, asked, to).await
+            })
+            .await
+    }
+
+    /// Stops the download of an attachment, for everyone waiting for it. What has come is kept, so
+    /// the next one goes on from there.
+    pub fn cancel_attachment(&self, mailbox_id: Uuid, message_id: Uuid, part: String) {
+        let asked = (mailbox_id, message_id, part);
+        self.core.attachments.cancel(&asked);
+    }
+
+    /// The downloads of attachments under way.
+    pub fn attachment_downloads(&self) -> Vec<AttachmentDownload> {
+        self.core.attachments.under_way()
+    }
+
+    /// Which of a Message's attachments can be had without the network, by part.
+    pub fn attachments_here(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<Vec<String>, EngineError> {
+        let store = self.store()?;
+        Ok(self.core.attachments.here(&store, mailbox_id, message_id)?)
     }
 }
 
@@ -1121,6 +1195,11 @@ impl Observer for Guarded {
             self.inner.uploads_changed();
         }
     }
+    fn downloads_changed(&self) {
+        if self.live() {
+            self.inner.downloads_changed();
+        }
+    }
     fn actions_dropped(&self) {
         if self.live() {
             self.inner.actions_dropped();
@@ -1173,6 +1252,7 @@ impl Stop {
 struct Core {
     session: Arc<Session>,
     bodies: Arc<Bodies>,
+    attachments: Arc<Attachments>,
     /// `None` once signed out.
     store: Mutex<Option<Arc<Store>>>,
     /// How many Actions are on their way into the store's outbox.
@@ -1610,6 +1690,7 @@ impl Core {
         }
         if worst.is_ok() {
             self.bodies.synced(&cx.store).await;
+            self.attachments.synced(&cx.store).await;
         }
         worst
     }
@@ -1906,6 +1987,7 @@ fn rank(failure: &Failure) -> u8 {
         Failure::Bug(_)
         | Failure::ChangesExpired
         | Failure::HashMismatch
+        | Failure::DiskFull
         | Failure::TooLarge(_) => 1,
     }
 }
@@ -1949,6 +2031,7 @@ fn describe(failure: &Failure) -> String {
         Failure::UpgradeRequired => "upgrade-required".into(),
         Failure::Stopped => "stopped".into(),
         Failure::HashMismatch => "hash-mismatch".into(),
+        Failure::DiskFull => "disk-full".into(),
         Failure::TooLarge(_) => "too-large".into(),
         Failure::Bug(reason) => reason.clone(),
     }

@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use posthouse_engine::engine::{
-    BODIES_DIR, Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError,
-    TokenStore, UPLOAD_PIECE,
+    ATTACHMENTS_KEPT, BODIES_DIR, Engine, EngineConfig, Observer, Seams, SignedOutReason,
+    SyncStatus, TokenSaveError, TokenStore, UPLOAD_PIECE,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::View;
@@ -161,6 +161,7 @@ fn harness() -> Harness {
         clock: clock.seam(),
         log_level: LogLevel::Debug,
         upload_piece: UPLOAD_PIECE,
+        attachments_kept: ATTACHMENTS_KEPT,
     };
     let engine = Engine::open_with(
         config,

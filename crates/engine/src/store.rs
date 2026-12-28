@@ -58,11 +58,15 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0013_deleting.sql"),
     include_str!("store/migrations/0014_sending.sql"),
     include_str!("store/migrations/0015_files.sql"),
+    include_str!("store/migrations/0016_attachments.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
 /// the rows of an older store again, so [`migrate`] does.
 const TRASH_APART: i64 = 8;
+
+/// The version at which a Thread's row began to say whether it has an attachment.
+const ATTACHMENTS_SHOWN: i64 = 16;
 
 /// How many read-only connections the pool keeps.
 const READERS: usize = 4;
@@ -188,6 +192,8 @@ pub struct Row {
     pub starred: bool,
     /// Whether any of its Messages waits to be sent.
     pub is_sending: bool,
+    /// Whether any of its Messages has an attachment.
+    pub has_attachments: bool,
 }
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -390,6 +396,9 @@ fn migrate<'c>(conn: &'c mut Connection, migrations: &[&str]) -> Result<Transact
     }
     if (done..known).contains(&(TRASH_APART - 1)) {
         Writes::new(&tx).work_out_trash()?;
+    }
+    if (done..known).contains(&(ATTACHMENTS_SHOWN - 1)) {
+        Writes::new(&tx).work_out_attachments()?;
     }
     if done < known {
         tx.pragma_update(None, "user_version", known)?;
@@ -920,6 +929,91 @@ mod tests {
             [(whole, at(3), 1, true), (THREAD, at(2), 1, true)]
         );
         assert_eq!(store.synced_version(MAILBOX).unwrap(), Some(9));
+    }
+
+    /// One Thread has an attachment in Trash alone, one in both, and one has none.
+    #[test]
+    fn a_store_from_before_rows_said_so_shows_which_threads_have_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = Store::open(&path).unwrap();
+        let (inbox, trash) = (Uuid::from_u128(0xb1), Uuid::from_u128(0xb2));
+        let threads = [1, 2, 3].map(Uuid::from_u128);
+        store
+            .write(move |w| {
+                w.put_mailbox(&MailboxSummary {
+                    id: MAILBOX,
+                    workspace_id: MAILBOX,
+                    primary_address: None,
+                    version: 1,
+                })?;
+                for (id, role) in [(inbox, LabelRole::Inbox), (trash, LabelRole::Trash)] {
+                    let label = Label {
+                        id,
+                        version: 1,
+                        name: role_name(role).into(),
+                        role: Some(role),
+                    };
+                    w.apply_label(MAILBOX, &label)?;
+                }
+                let attachment = posthouse_protocol::Attachment {
+                    part: "2".into(),
+                    filename: None,
+                    content_type: "image/png".into(),
+                    size: 1,
+                };
+                for (n, thread, label, has_one) in [
+                    (1, threads[0], inbox, false),
+                    (2, threads[0], trash, true),
+                    (3, threads[1], inbox, true),
+                    (4, threads[1], trash, true),
+                    (5, threads[2], inbox, false),
+                ] {
+                    let attachments = if has_one {
+                        vec![attachment.clone()]
+                    } else {
+                        vec![]
+                    };
+                    let message = Message {
+                        id: Uuid::from_u128(0xc0 + n),
+                        thread_id: thread,
+                        labels: vec![label],
+                        attachments,
+                        ..message()
+                    };
+                    w.apply_message(MAILBOX, &message)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE threads DROP COLUMN has_attachments;
+             ALTER TABLE bodies DROP COLUMN is_whole;
+             PRAGMA user_version = 15;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+
+        let with_one = |label_id| -> Vec<Uuid> {
+            let mailbox_id = MAILBOX;
+            let view = View {
+                mailbox_id,
+                label_id,
+            };
+            let rows = store.rows(view, 0, 10).unwrap().into_iter();
+            let mut rows: Vec<_> = rows
+                .filter(|row| row.has_attachments)
+                .map(|row| row.thread_id)
+                .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(with_one(inbox), [threads[1]]);
+        assert_eq!(with_one(trash), [threads[0], threads[1]]);
     }
 
     /// Opens the store as an engine that knows these migrations does, reading who it belongs to.

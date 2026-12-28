@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime};
 
 use posthouse_engine::auth::{Auth, KeptStore};
 use posthouse_engine::engine::{
-    Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason, SyncStatus,
-    TokenSaveError, TokenStore, UPLOAD_PIECE,
+    ATTACHMENTS_KEPT, Engine, EngineConfig, EngineError, Observer, Seams, SignedOutReason,
+    SyncStatus, TokenSaveError, TokenStore, UPLOAD_PIECE,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{DraftContent, LastMe, Store, View};
@@ -179,6 +179,7 @@ fn try_open_as(
         clock: Arc::new(std::time::SystemTime::now),
         log_level: LogLevel::Warn,
         upload_piece: UPLOAD_PIECE,
+        attachments_kept: ATTACHMENTS_KEPT,
     };
     let engine = Engine::open_with(
         config,
@@ -811,7 +812,7 @@ async fn an_older_store_is_left_unmigrated_until_an_open_works() {
             drop(open(&server, data_dir.clone()));
             settle().await;
             assert!(!data_dir.join("store.sqlite-wal").exists());
-            assert_eq!(version_and_subjects(&path), (15, vec!["Lunch?".into()]));
+            assert_eq!(version_and_subjects(&path), (16, vec!["Lunch?".into()]));
         }
     }
     assert!(changed.is_empty(), "changed: {changed:?}");

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use posthouse_engine::engine::{
-    Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus, TokenSaveError, TokenStore,
-    UPLOAD_PIECE,
+    ATTACHMENTS_KEPT, Engine, EngineConfig, Observer, Seams, SignedOutReason, SyncStatus,
+    TokenSaveError, TokenStore, UPLOAD_PIECE,
 };
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::View;
@@ -103,6 +103,7 @@ async fn started(server: FakeServer) -> Harness {
         clock: clock.seam(),
         log_level: LogLevel::Warn,
         upload_piece: UPLOAD_PIECE,
+        attachments_kept: ATTACHMENTS_KEPT,
     };
     let engine = Engine::open_with(
         config,
@@ -941,6 +942,7 @@ async fn a_live_connect_at_trace_level_logs_no_tokens() {
         clock: Arc::new(std::time::SystemTime::now),
         log_level: LogLevel::Trace,
         upload_piece: UPLOAD_PIECE,
+        attachments_kept: ATTACHMENTS_KEPT,
     };
     let engine = Engine::open_with(
         EngineConfig {
