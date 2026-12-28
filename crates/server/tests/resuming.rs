@@ -22,7 +22,7 @@ use posthouse_server::http::router;
 use posthouse_server::state::{AppState, Settings};
 use posthouse_server::storage::partials::{Limits, Partials};
 use posthouse_server::storage::{self, sealed::CHUNK};
-use posthouse_server::uploads::STALLED;
+use posthouse_server::uploads::{Finishing, STALLED};
 use serde_json::json;
 use sqlx::PgPool;
 use std::fs::{self, File, Permissions};
@@ -358,8 +358,16 @@ async fn a_part_from_anywhere_else_changes_nothing(db: PgPool) {
     assert!(joel.files().is_empty());
     assert_eq!(goes_on(&joel.put(&raw, 0, 2 * C).await), 2 * C);
     let before = fs::read(&joel.files()[0]).unwrap();
-    for from in [0, 1, C, 2 * C - 1, 2 * C + 1, 3 * C, 4 * C - 1] {
-        let other = joel.put(&raw, from, raw.len()).await;
+    for (from, to) in [
+        (0, 4 * C - 1),
+        (1, 4 * C),
+        (C, 4 * C),
+        (2 * C - 1, 4 * C),
+        (2 * C + 1, 4 * C),
+        (3 * C, 4 * C),
+        (4 * C - 1, 4 * C),
+    ] {
+        let other = joel.put(&raw, from, to).await;
         assert_eq!(goes_on(&other), 2 * C, "from {from}");
     }
     assert!(fs::read(&joel.files()[0]).unwrap() == before);
@@ -429,6 +437,139 @@ async fn one_that_stalls_neither_holds_up_nor_spoils_another(db: PgPool) {
     joel.assert_stored(&raw).await;
     stored(&joel.put(&raw, C, 2 * C).await);
     assert!(joel.files().is_empty());
+}
+
+impl Joel {
+    /// Sends all of it with no `Content-Range`.
+    async fn put_all(&self, hash: &str, raw: &[u8]) -> Response {
+        self.ask("PUT", hash, None, Body::from(raw.to_vec())).await
+    }
+
+    async fn until_files(&self, count: usize) {
+        for _ in 0..1000 {
+            if self.files().len() == count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{} files, not {count}", self.files().len());
+    }
+}
+
+/// An app from before parts always sends the whole, and takes a `202` for a bug.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_whole_message_is_taken_whatever_is_held(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    for (seed, held, ranged) in [(1, C, true), (2, 2 * C, true), (3, C, false), (4, 0, false)] {
+        let raw = message(3 * C, seed);
+        // Even if what is held isn't what the message says.
+        let begun = Body::from(vec![b'!'; held.max(1)]);
+        let name = hash(&raw);
+        let begun = joel.ask("PUT", &name, range(0, held.max(1), 3 * C), begun);
+        assert_eq!(goes_on(&begun.await), held);
+        let answer = match ranged {
+            true => joel.put(&raw, 0, raw.len()).await,
+            false => joel.put_all(&hash(&raw), &raw).await,
+        };
+        stored(&answer);
+        joel.assert_stored(&raw).await;
+        joel.until_files(0).await;
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_whole_message_that_is_cut_or_wrong_leaves_what_is_held(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let raw = message(5 * C, 1);
+    joel.put(&raw, 0, 2 * C).await;
+    let whole = joel.begin(&raw, 0, raw.len());
+    whole.send(&raw[..4 * C]);
+    joel.until_files(2).await;
+    assert_eq!(joel.offset(&raw).await, Some(2 * C));
+    whole.cut().await;
+    joel.until_files(1).await;
+    assert_eq!(joel.offset(&raw).await, Some(2 * C));
+
+    let mut wrong = raw.clone();
+    wrong[10] ^= 1;
+    // One of another length says nothing of what is held either.
+    for wrong in [&wrong[..], &wrong[..3 * C]] {
+        let answer = joel.put_all(&hash(&raw), wrong).await;
+        assert_eq!(answer.problem(), "hash-mismatch");
+        joel.until_files(1).await;
+        assert_eq!(joel.offset(&raw).await, Some(2 * C));
+    }
+    stored(&joel.put(&raw, 2 * C, raw.len()).await);
+    joel.assert_stored(&raw).await;
+}
+
+/// The first of two that begin together has the place that can be gone on with. Both finish.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn whole_messages_that_begin_at_once_all_finish(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let raw = message(3 * C, 1);
+    let both = [
+        joel.begin(&raw, 0, raw.len()),
+        joel.begin(&raw, 0, raw.len()),
+    ];
+    for upload in &both {
+        upload.send(&raw[..1]);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for upload in &both {
+        upload.send(&raw[1..C + 1]);
+    }
+    joel.until_files(2).await;
+    for upload in both {
+        upload.send(&raw[C + 1..]);
+        stored(&upload.end().await);
+    }
+    joel.assert_stored(&raw).await;
+    joel.until_files(0).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_whole_message_must_say_its_length(db: PgPool) {
+    let joel = Joel::new(&db).await;
+    let body = Body::from_stream(futures_util::stream::iter([io::Result::Ok("no length")]));
+    let answer = joel.ask("PUT", &hash(b"no length"), None, body).await;
+    assert_eq!(answer.problem(), "bad-request");
+}
+
+/// Large messages take turns to be in memory, whether they are stored or read, and small ones
+/// don't wait for them.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn large_messages_take_turns(db: PgPool) {
+    let mut joel = Joel::new(&db).await;
+    let raw = message(17 * C, 1);
+    let mut state = joel.state();
+    state.finishing = Finishing::new(1, 1, Duration::from_millis(300));
+    joel.device.app = router(state.clone()).layer(MockConnectInfo(SocketAddr::from(CALLER)));
+
+    let turn = state.finishing.turn(MAX_RAW_BYTES as u64).await.unwrap();
+    let busy = joel.put(&raw, 0, raw.len()).await;
+    assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.problem(), "unavailable");
+    assert!(!busy.headers.contains_key("retry-after"));
+    assert_eq!(joel.offset(&raw).await, Some(16 * C));
+    let small = message(16 * C, 2);
+    stored(&joel.put(&small, 0, small.len()).await);
+    // What waits goes as soon as there is room.
+    let (rest, ()) = tokio::join!(joel.put(&raw, 16 * C, raw.len()), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(turn);
+    });
+    stored(&rest);
+
+    let turn = state.finishing.turn(MAX_RAW_BYTES as u64).await.unwrap();
+    let id = Uuid::now_v7();
+    let save = json!({ "type": "save_draft", "message_id": id, "base_raw": null,
+                       "raw": hash(&raw) });
+    let now = history(&db).await;
+    let busy = joel.device.post(now, Uuid::now_v7(), save.clone()).await;
+    assert_eq!(busy.problem(), "unavailable");
+    drop(turn);
+    assert_eq!(joel.device.act(save).await["status"], "applied");
 }
 
 /// As two Devices do, or one whose old connection the server still has, on an old server and a new

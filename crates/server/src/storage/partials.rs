@@ -77,6 +77,29 @@ impl Slot {
             key,
         }
     }
+
+    /// One that nobody else can find, under a key that is only here.
+    fn alone(mailbox_id: Uuid) -> Self {
+        let (mut name, mut key) = ([0; 32], [0; 32]);
+        for random in [&mut name, &mut key] {
+            getrandom::fill(random).expect("the operating system's random source");
+        }
+        Self::new(mailbox_id, &super::hex(&name), ObjectKey(key))
+    }
+}
+
+/// An upload that nobody is to go on with, which goes when this is dropped. If the server is killed
+/// first, it goes as any other does.
+pub struct Alone {
+    partials: Partials,
+    pub slot: Arc<Slot>,
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        let (partials, slot) = (self.partials.clone(), self.slot.clone());
+        tokio::task::spawn_blocking(move || partials.remove(&slot));
+    }
 }
 
 /// What came of adding a chunk.
@@ -118,6 +141,15 @@ impl Partials {
             limits,
             making: Arc::default(),
         })
+    }
+
+    /// Room for a whole message of this Mailbox's, apart from what is held of it. It counts towards
+    /// the limits as any other does.
+    pub fn alone(&self, mailbox_id: Uuid) -> Alone {
+        Alone {
+            partials: self.clone(),
+            slot: Arc::new(Slot::alone(mailbox_id)),
+        }
     }
 
     /// How many of the message's bytes are held.

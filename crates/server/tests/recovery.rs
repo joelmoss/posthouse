@@ -353,8 +353,7 @@ async fn missing_raw_prints_only_the_names_of_missing_objects(db: PgPool) {
         .env("POSTHOUSE_S3_REGION", "us-east-1")
         .env("POSTHOUSE_S3_BUCKET", "mail")
         .env("POSTHOUSE_S3_ACCESS_KEY", "key")
-        .env("POSTHOUSE_S3_SECRET_KEY", "secret")
-        .env("POSTHOUSE_UPLOADS_FOLDER", "/nonexistent");
+        .env("POSTHOUSE_S3_SECRET_KEY", "secret");
     let ran = tokio::task::spawn_blocking(move || command.output())
         .await
         .unwrap()

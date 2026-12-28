@@ -25,7 +25,7 @@ use sqlx::PgExecutor;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use uuid::Uuid;
 
 use crate::audit::Actor;
@@ -35,7 +35,7 @@ use crate::ingest;
 use crate::problem::Problem;
 use crate::state::AppState;
 use crate::storage::clean_up;
-use crate::storage::partials::{Added, Partials, Slot};
+use crate::storage::partials::{Added, Alone, Partials, Slot};
 use crate::storage::sealed::CHUNK;
 use crate::storage::{self, Hash, Stored, WorkspaceKey};
 use crate::sync;
@@ -106,13 +106,17 @@ pub async fn upload(
         ),
     };
     let said = body.size_hint().exact();
-    let whole = part.as_ref().map(|part| part.of).or(said);
-    if whole.is_some_and(|whole| whole > MAX_RAW_BYTES as u64) {
+    // With no range the body is the whole, and its length must be known.
+    let whole = said.map(|len| Part {
+        start: 0,
+        end: len,
+        of: len,
+    });
+    let part = part.or(whole).ok_or_else(Problem::bad_request)?;
+    if part.of > MAX_RAW_BYTES as u64 {
         return Err(Problem::too_large());
     }
-    if let (Some(part), Some(said)) = (&part, said)
-        && part.len() != said
-    {
+    if said.is_some_and(|said| said != part.end - part.start) {
         return Err(Problem::bad_request());
     }
     let workspace_id = workspace(&state, mailbox_id).await?;
@@ -135,10 +139,7 @@ pub async fn upload(
         body,
         stopping: state.stopping.clone(),
     };
-    match part {
-        Some(part) => upload.part(part, arriving).await,
-        None => upload.whole(arriving).await,
-    }
+    upload.take(part, arriving).await
 }
 
 /// One `PUT`, let in.
@@ -156,14 +157,26 @@ struct Uploading<'a> {
 impl Uploading<'_> {
     /// Takes a part, keeping each chunk as it comes. The rest of the last one, which may be none of
     /// it, is let go unless it ends the message.
-    async fn part(self, part: Part, mut arriving: Arriving) -> Result<Response, Problem> {
+    ///
+    /// The whole message is always taken, whatever is held of it, so that an app which knows
+    /// nothing of parts is never stuck. If any is held, the whole is kept apart from it, and what
+    /// is held stays until the whole is stored.
+    async fn take(self, part: Part, mut arriving: Arriving) -> Result<Response, Problem> {
         let Part { start, end, of } = part;
-        let held = on_disk(self.state, &self.slot, move |partials, slot| {
-            partials.held_of(slot, of)
-        });
-        if held.await? != start {
+        let is_whole = start == 0 && end == of;
+        let held = on_disk(
+            self.state,
+            &self.slot,
+            move |partials, slot| match is_whole {
+                true => partials.held(slot),
+                false => partials.held_of(slot, of),
+            },
+        );
+        let held = held.await?;
+        if held != start && !is_whole {
             return self.go_on().await;
         }
+        let mut alone = (held != start).then(|| self.state.partials.alone(self.mailbox_id));
         // Where the chunk being gathered begins.
         let mut at = start;
         let mut chunk = Vec::with_capacity(CHUNK.min(end - at) as usize);
@@ -181,11 +194,15 @@ impl Uploading<'_> {
                 chunk.extend_from_slice(&bytes.split_to(room.min(bytes.len())));
                 if chunk.len() as u64 == CHUNK && at + CHUNK < of {
                     let next = Vec::with_capacity(CHUNK.min(end - at - CHUNK) as usize);
-                    let full = std::mem::replace(&mut chunk, next);
-                    let added = on_disk(self.state, &self.slot, move |partials, slot| {
-                        partials.add(slot, of, at, &full)
-                    });
-                    match added.await? {
+                    let full = Bytes::from(std::mem::replace(&mut chunk, next));
+                    let mut added = self.add(alone.as_ref(), of, at, full.clone()).await?;
+                    if added == Added::Elsewhere && is_whole && at == 0 && alone.is_none() {
+                        // Another upload has begun since this one looked.
+                        let apart = self.state.partials.alone(self.mailbox_id);
+                        added = self.add(Some(&apart), of, at, full).await?;
+                        alone = Some(apart);
+                    }
+                    match added {
                         Added::Added => at += CHUNK,
                         Added::Elsewhere => return self.go_on().await,
                         Added::Full => return Err(Problem::unavailable()),
@@ -199,39 +216,35 @@ impl Uploading<'_> {
         if end != of {
             return self.go_on().await;
         }
-        let whole = on_disk(self.state, &self.slot, move |partials, slot| {
+        let _turn = self.state.finishing.turn(of).await?;
+        let slot = alone.as_ref().map_or(&self.slot, |alone| &alone.slot);
+        let whole = on_disk(self.state, slot, move |partials, slot| {
             partials.whole(slot, of, at, chunk)
         });
         let Some(raw) = whole.await? else {
             return self.go_on().await;
         };
-        match self.finish(raw).await? {
-            true => Ok(StatusCode::NO_CONTENT.into_response()),
-            false => {
-                self.forget().await?;
-                Err(Problem::hash_mismatch())
-            }
+        if self.finish(raw).await? {
+            return Ok(StatusCode::NO_CONTENT.into_response());
         }
+        if alone.is_none() {
+            self.forget().await?;
+        }
+        Err(Problem::hash_mismatch())
     }
 
-    /// Takes the whole message from a body that doesn't say which part it is. None of it is kept if
-    /// it is cut off, nor does it touch what is held.
-    async fn whole(self, mut arriving: Arriving) -> Result<Response, Problem> {
-        let mut raw = Vec::with_capacity(arriving.body.size_hint().lower() as usize);
-        loop {
-            match arriving.next().await {
-                Arrived::Bytes(bytes) if raw.len() + bytes.len() > MAX_RAW_BYTES => {
-                    return Err(Problem::too_large());
-                }
-                Arrived::Bytes(bytes) => raw.extend_from_slice(&bytes),
-                Arrived::End => break,
-                Arrived::CutOff => return Err(Problem::unavailable()),
-            }
-        }
-        match self.finish(raw).await? {
-            true => Ok(StatusCode::NO_CONTENT.into_response()),
-            false => Err(Problem::hash_mismatch()),
-        }
+    async fn add(
+        &self,
+        alone: Option<&Alone>,
+        of: u64,
+        at: u64,
+        chunk: Bytes,
+    ) -> Result<Added, Problem> {
+        let slot = alone.map_or(&self.slot, |alone| &alone.slot);
+        on_disk(self.state, slot, move |partials, slot| {
+            partials.add(slot, of, at, &chunk)
+        })
+        .await
     }
 
     /// Stores the message, whichever way it came. Returns false if it isn't the one with the hash.
@@ -275,6 +288,50 @@ impl Uploading<'_> {
         }
         let offset = [(UPLOAD_OFFSET, HeaderValue::from(offset))];
         Ok((StatusCode::ACCEPTED, offset).into_response())
+    }
+}
+
+/// How many raw messages may be in memory whole at once, being checked and stored or read for an
+/// Action. Each takes about twice its size: as it is, and encrypted.
+#[derive(Clone)]
+pub struct Finishing {
+    large: Arc<Semaphore>,
+    small: Arc<Semaphore>,
+    /// How long one waits for its turn.
+    wait: Duration,
+}
+
+/// What is no larger than this waits only for others like it, so a draft of a few words never waits
+/// for someone's 25 MB.
+const SMALL: u64 = 1024 * 1024;
+
+impl Default for Finishing {
+    fn default() -> Self {
+        Self::new(3, 32, Duration::from_secs(30))
+    }
+}
+
+impl Finishing {
+    pub fn new(large: usize, small: usize, wait: Duration) -> Self {
+        Self {
+            large: Arc::new(Semaphore::new(large)),
+            small: Arc::new(Semaphore::new(small)),
+            wait,
+        }
+    }
+
+    /// Waits until a message of this length may be in memory, for as long as what this returns is
+    /// kept. After too long, the Device is told to try again later.
+    pub async fn turn(&self, len: u64) -> Result<OwnedSemaphorePermit, Problem> {
+        let turns = if len > SMALL {
+            &self.large
+        } else {
+            &self.small
+        };
+        match tokio::time::timeout(self.wait, turns.clone().acquire_owned()).await {
+            Ok(turn) => turn.map_err(Problem::internal),
+            Err(_) => Err(Problem::unavailable()),
+        }
     }
 }
 
@@ -368,10 +425,6 @@ impl Part {
             of,
         })
     }
-
-    fn len(&self) -> u64 {
-        self.end - self.start
-    }
 }
 
 async fn workspace(state: &AppState, mailbox_id: Uuid) -> Result<Uuid, Problem> {
@@ -441,6 +494,7 @@ pub(crate) async fn load(
     let Some(stored) = hold(state, mailbox_id, &hash).await? else {
         return Ok(None);
     };
+    let _turn = state.finishing.turn(stored.len()).await?;
     let raw = state
         .storage
         .read(&stored, 0..stored.len())

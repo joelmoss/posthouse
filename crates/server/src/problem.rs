@@ -270,7 +270,7 @@ impl Problem {
 
     /// Whether something went wrong on our side, so it may work next time.
     pub fn is_ours(&self) -> bool {
-        self.status == StatusCode::INTERNAL_SERVER_ERROR
+        self.status.is_server_error()
     }
 
     /// Something went wrong on our side. The details go to the log, not the caller.

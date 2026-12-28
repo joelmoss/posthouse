@@ -21,6 +21,17 @@ uploads of one message can't spoil each other, and the server can be killed at a
 with the last byte is never written: the whole message is then checked and stored in the bucket, in
 the same way as one that came in one piece.
 
+A whole message is taken even if part of it is held, for an app that knows nothing of parts. It goes
+in a file of its own, under a random name and key, which nobody can go on with and which counts
+towards the same limits.
+
+Only in the last step is a whole message in memory, twice: as it is, and encrypted. So at most 3
+messages over 1 MiB are there at once, and 32 smaller ones. Others wait up to 30 seconds for a turn,
+and are then answered `503`. An Action that names a message takes a turn to read it too.
+With 8 messages of 25 MB sent at once and then named, the server's memory went from 35 MB to a peak
+of 208 MB. It was 114 MB with one at a time, and 359 MB with no limit, which more messages would
+raise.
+
 The folder isn't backed up or flushed to the disk. Losing a file loses no mail, since the Device has
 the message until the server says that it is stored.
 
@@ -44,6 +55,6 @@ the message until the server says that it is stored.
   that new, the upload is answered `503`. One that fits in a single chunk needs no file, so a plain
   draft never meets this, nor a full disk.
 - The server needs the folder to start, so `bin/provision` must run before the first `bin/deploy`
-  that has this.
+  that has this. `bin/deploy` stops at once if it hasn't. The operator's commands don't need it.
 - Files are removed once they are finished or no byte has come for 24 hours. The hourly clean-up
   does that, so one can last 25 hours.

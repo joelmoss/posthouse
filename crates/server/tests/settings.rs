@@ -1,6 +1,6 @@
 //! The server's settings, read from its environment.
 
-use posthouse_server::state::{DblSource, DkimPublishing, RdapSource, Settings};
+use posthouse_server::state::{AppState, DblSource, DkimPublishing, RdapSource, Settings};
 use std::collections::HashMap;
 
 /// A master key: version 3, and 32 bytes.
@@ -27,10 +27,8 @@ const S3: [(&str, &str); 5] = [
     ("POSTHOUSE_S3_SECRET_KEY", "s3-secret-456"),
 ];
 
-const UPLOADS: (&str, &str) = ("POSTHOUSE_UPLOADS_FOLDER", "/var/cache/posthouse");
-
-/// The settings from these variables, and production's DKIM, object storage
-/// and uploads ones unless they name their own.
+/// The settings from these variables, and production's DKIM and object
+/// storage ones unless they name their own.
 fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
     let dkim = [
         ("POSTHOUSE_MASTER_KEY", MASTER_KEY),
@@ -49,9 +47,6 @@ fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
         .any(|(name, _)| name.starts_with("POSTHOUSE_S3_"))
     {
         all.extend_from_slice(&S3);
-    }
-    if !vars.iter().any(|(name, _)| *name == UPLOADS.0) {
-        all.push(UPLOADS);
     }
     all.extend_from_slice(vars);
     exactly(&all)
@@ -150,14 +145,17 @@ fn without_all_of_its_object_storage_settings_the_server_refuses_to_start() {
     assert!(error.contains("POSTHOUSE_S3_ENDPOINT"), "{error}");
 }
 
-#[test]
-fn unfinished_uploads_need_a_folder_with_a_full_path() {
-    let dqs = ("POSTHOUSE_DQS_KEY", "abc123");
-    let held = settings(&[dqs]).unwrap().uploads_folder;
-    assert_eq!(held.to_str(), Some("/var/cache/posthouse"));
-    for wrong in ["", "uploads"] {
-        let error = settings(&[dqs, (UPLOADS.0, wrong)]).unwrap_err();
-        assert!(error.contains("POSTHOUSE_UPLOADS_FOLDER"), "{error}");
+/// The operator's commands read the same settings, and keep no uploads.
+#[tokio::test]
+async fn only_serving_needs_a_folder_for_uploads_with_a_full_path() {
+    let uploads = "POSTHOUSE_UPLOADS_FOLDER";
+    for folder in [None, Some(""), Some("uploads")] {
+        let mut vars = vec![("POSTHOUSE_DQS_KEY", "abc123")];
+        vars.extend(folder.map(|folder| (uploads, folder)));
+        let settings = settings(&vars).unwrap();
+        let db = sqlx::PgPool::connect_lazy("postgres://nowhere").unwrap();
+        let error = AppState::new(db, settings).err().unwrap().to_string();
+        assert!(error.contains(uploads), "{error}");
     }
 }
 

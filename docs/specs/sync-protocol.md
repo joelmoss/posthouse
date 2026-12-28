@@ -668,7 +668,7 @@ Content-Range: bytes 1048576-2097151/5242880
 ```
 
 Sends the raw message, whole or from `Upload-Offset` onwards. With no
-`Content-Range`, the body is all of it. When the last
+`Content-Range`, the body is all of it, and must have a `Content-Length`. When the last
 byte arrives, the server checks the bytes match the hash, and answers `204` if they
 do. If they don't, it discards the upload and answers `422` with the
 [`hash-mismatch` problem](#10-errors-and-busy-servers). While any are missing, it
@@ -682,9 +682,14 @@ answers `202` with `Upload-Offset`, which says where to go on from.
 - **A part that doesn't begin at the offset** changes nothing, whether it begins before or after.
   The answer is `202` with the offset. So several uploads of one message at once can't spoil each
   other.
+- **The whole message is taken whatever is held,** with a `Content-Range` from 0 to its end or with
+  none. So an app that knows nothing of parts, or begins afresh, is never stuck. What is held is
+  dropped once the whole is stored, and stays if the whole is cut off or doesn't match the hash. If
+  nothing was held, what came of a whole that is cut off is kept as a part is. Otherwise it isn't.
 - **A `204` answers any part** if the Mailbox has the whole message by then, as when another upload
   has just finished it.
-- **The total can't change.** A part that gives another one discards what is held.
+- **The total can't change.** A part that isn't the whole, and gives another total, discards what is
+  held.
 - **An offset can fall,** to 0 even, since the server may lose an unfinished upload at any time or
   drop it to make room. The Device goes by the last answer. If it gets no further, it waits longer
   before each try.
@@ -692,10 +697,11 @@ answers `202` with `Upload-Offset`, which says where to go on from.
   connection then closes. A Device that couldn't read it asks with `HEAD`.
 - **An upload that sends nothing for 2 minutes** is ended, and so is one under way as the server
   stops. What came before is kept.
-- **Without `Content-Range`** nothing is kept of an upload that is cut off.
 - **Too many at once:** a Mailbox may have only so many unfinished uploads. The one that has waited
   longest is dropped for a new one. If all are in use the answer is `503` with no `Retry-After`,
-  and only that upload waits.
+  and only that upload waits. The answer is the same, to an upload's last part or an Action that
+  names its message, if the server has too many large messages in hand for 30 seconds. The offset
+  stays.
 
 Unfinished uploads are discarded once no byte has come for 24 hours, by a clean-up that runs every
 hour. They are the Mailbox's, whichever of its Devices sent them, and are held
