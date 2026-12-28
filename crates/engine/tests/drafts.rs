@@ -1433,10 +1433,10 @@ impl Office {
             .collect()
     }
 
-    /// The texts in Trash that the server had kept as another draft, since theirs had been sent. That
-    /// answer can come between the move to Trash and the delete, which is then for the first draft.
-    fn binned_since_sent(&self) -> HashSet<String> {
-        let mut texts = HashSet::new();
+    /// Each raw message that the server said had been sent already, by its Mailbox. The person is told,
+    /// and the text is a draft of its own from then on.
+    fn said_sent(&self) -> Vec<(FakeMailbox, String)> {
+        let mut said = Vec::new();
         for mailbox in self.mailboxes {
             let copy = copy_of(&self.server, mailbox);
             for (action, result) in &copy.acted {
@@ -1444,16 +1444,30 @@ impl Office {
                     ActionOutcome::Duplicate { original } => &original.outcome,
                     outcome => outcome,
                 };
-                if let Change::SaveDraft { raw, .. } = &action.change
-                    && let ActionOutcome::Applied { saved, .. } = outcome
-                    && saved.is_some_and(|saved| saved.saved_because == SavedBecause::Sent)
-                    && copy.done.binned.contains(raw)
+                let is_said = match outcome {
+                    ActionOutcome::Applied { saved, .. } => {
+                        saved.is_some_and(|saved| saved.saved_because == SavedBecause::Sent)
+                    }
+                    ActionOutcome::Rejected { problem } => problem.name() == Some("already-sent"),
+                    ActionOutcome::Duplicate { .. } => false,
+                };
+                if let Change::SaveDraft { raw, .. } | Change::Send { raw, .. } = &action.change
+                    && is_said
                 {
-                    texts.insert(content(&self.server.raw(raw)).text);
+                    said.push((copy.clone(), raw.clone()));
                 }
             }
         }
-        texts
+        said
+    }
+
+    /// The texts in Trash that the server had kept as another draft, since theirs had been sent. That
+    /// answer can come between the move to Trash and the delete, which is then for the first draft.
+    fn binned_since_sent(&self) -> HashSet<String> {
+        let said = self.said_sent().into_iter();
+        said.filter(|(copy, raw)| copy.done.binned.contains(raw))
+            .map(|(_, raw)| content(&self.server.raw(&raw)).text)
+            .collect()
     }
 
     /// Restores the server, or has it restored after some requests.
@@ -1506,6 +1520,9 @@ impl Office {
                     // One that was sent is no draft any more, though a restore has lost it since.
                     let is_gone = gone.contains(text)
                         || sent.contains(text)
+                        // It was put in Trash here, so after a restore only another Mac brings it
+                        // back, which this one may have yet to hear of.
+                        || self.deleted.contains(&(desk.mac, text.clone()))
                         || (!has_heard && self.ever_gone.contains(text))
                         || self.trashed.contains(text)
                         || self.superseded.contains(text);
@@ -1554,12 +1571,19 @@ impl Office {
             let is_asked = self.asked.iter().any(|(_, asked)| asked == said);
             assert!(is_asked, "nobody sent {said:?}");
         }
+        let said_sent: Vec<String> = self
+            .said_sent()
+            .iter()
+            .map(|(_, raw)| content(&self.server.raw(raw)).text)
+            .collect();
         for said in &delivered {
             let times = delivered.iter().filter(|other| *other == said).count();
+            // Once the server has said that it went, it is another draft, and is sent as one.
+            let again = said_sent.iter().filter(|text| **text == said.text).count();
             let most = if is_restored {
                 self.times_asked(&said.text)
             } else {
-                1
+                self.times_asked(&said.text).min(1 + again)
             };
             assert!(times <= most, "{said:?} went out {times} times");
         }
@@ -1605,7 +1629,7 @@ impl Office {
 
     /// Whatever somebody sent has gone out, or is a draft, and then they are told, unless they or
     /// another then deleted it.
-    fn check_asked(&mut self) {
+    fn check_asked(&mut self, is_restored: bool) {
         let sent = self.sent_texts();
         let held = self.held();
         let (_, gone) = self.learn();
@@ -1628,11 +1652,13 @@ impl Office {
                 || self.ever_gone.contains(text)
                 || self.trashed.contains(text)
                 || self.superseded.contains(text);
+            let is_called_off = self.deleted.iter().any(|(_, deleted)| deleted == text);
+            // What a restore loses from Trash isn't brought back.
+            let is_excused = is_excused || (is_called_off && is_restored);
             assert!(
                 held.contains(said) || is_excused,
                 "{said:?} is lost: {held:?}"
             );
-            let is_called_off = self.deleted.iter().any(|(_, deleted)| deleted == text);
             assert!(
                 told.contains(text) || is_called_off || is_excused,
                 "nobody at Mac {mac} hears that {said:?} wasn't sent"
@@ -1857,8 +1883,10 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 let synced = mac.store().synced_version(desk.mailbox).unwrap();
                 let deleted = copy_of(&server, desk.mailbox).deleted;
                 let knew_gone = was.is_some_and(|was| {
+                    // A Resync leaves no marker, but the Message isn't there.
+                    let is_missing = was.is_replaced && !was.is_listed;
                     let mut markers = deleted.iter().filter(|gone| gone.id == was.message_id);
-                    markers.any(|gone| synced.is_some_and(|synced| gone.version <= synced))
+                    is_missing || markers.any(|gone| synced.is_some_and(|now| gone.version <= now))
                 });
                 if !knew_gone {
                     too_late_before.insert(desk.content.text.clone(), too_late);
@@ -2174,7 +2202,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
         office.check_sent(is_restored);
     }
 
-    office.check_asked();
+    office.check_asked(is_restored);
     let sent = office.sent_texts();
 
     let drafts = mailboxes.map(|mailbox| (mailbox, server.drafts(mailbox)));
