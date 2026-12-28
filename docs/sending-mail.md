@@ -129,8 +129,10 @@ the name `posthouse` in `~/.ssh/config`
 bin/operator list-uncertain
 ```
 
-On any other server, such as a restore drill's, and for `send-file`, whose file has to be there, run
-it on that server:
+For `send-file`, the file is one on the server, named by its whole path, which the user `posthouse`
+can read there.
+
+On any other server, such as a restore drill's, run it on that server:
 
 ```sh
 sudo systemd-run --pipe --wait --collect --quiet \

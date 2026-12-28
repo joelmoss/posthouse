@@ -5,6 +5,9 @@
 #
 #   bin/operator list-uncertain
 #   bin/operator allow-sending example.com "why it may"
+#   bin/operator send-file hello@example.com /tmp/hello.eml
+#                          the file is one on the server, which its user
+#                          posthouse can read
 #
 # It reaches the server with `ssh posthouse`, so ~/.ssh/config needs that
 # name (infra/ansible/README.md, "How SSH reaches the server").
@@ -18,8 +21,10 @@ case "${1:-}" in
     echo "operator: $1 isn't an operator command. bin/deploy starts the server and migrates." >&2
     exit 2 ;;
   send-file)
-    echo "operator: send-file reads a file on the server, so run it there (docs/sending-mail.md)." >&2
-    exit 2 ;;
+    if [[ "${3:-}" != /* ]]; then
+      echo "operator: give the file's whole path on the server, such as /tmp/hello.eml." >&2
+      exit 2
+    fi ;;
 esac
 
 # ssh joins its arguments into one line for the server's shell, so each is
