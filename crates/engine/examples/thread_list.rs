@@ -50,7 +50,7 @@ fn message(n: u32, inbox: Uuid) -> Message {
         message_id: None,
         snippet: "Are we still on for Thursday? I've booked the room from two.".into(),
         // A third of them have one, as the larger part of real mail might.
-        attachments: (n % 3 == 0).then(attachment).into_iter().collect(),
+        attachments: n.is_multiple_of(3).then(attachment).into_iter().collect(),
         labels: vec![inbox],
         flags: vec![Flag::Read],
     }
