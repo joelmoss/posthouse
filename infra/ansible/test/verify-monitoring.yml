@@ -216,6 +216,47 @@
           {{ verify_watch_second_unit.stdout_lines | map('from_json')
              | selectattr('path', 'search', '/envelope/') | map(attribute='body') | list }}
 
+    # As on 28 December 2026: the script waited for it, and missed its check-ins.
+    - name: Stand in for a backups' storage that doesn't answer
+      ansible.builtin.replace:
+        path: /usr/local/sbin/posthouse-watch
+        regexp: '15 pgbackrest .* info '
+        replace: '15 sleep 100 '
+      register: verify_watch_stand_in
+      failed_when: verify_watch_stand_in is not changed
+
+    - name: Run the watch script while it doesn't
+      ansible.builtin.shell: |
+        /usr/local/bin/freshen-heartbeats
+        /usr/local/bin/run-watch
+      register: verify_watch_slow
+      changed_when: false
+
+    - name: It checks in within Sentry's minute, going by the last answer
+      ansible.builtin.assert:
+        that:
+          - verify_watch_slow.stdout_lines | length == 1
+          - verify_watch_slow.stdout_lines[0] is search('/cron/')
+          - (verify_watch_slow.end | to_datetime('%Y-%m-%d %H:%M:%S.%f')
+             - verify_watch_slow.start | to_datetime('%Y-%m-%d %H:%M:%S.%f')).total_seconds() < 40
+        fail_msg: "{{ verify_watch_slow.stdout_lines + [verify_watch_slow.delta] }}"
+
+    - name: Run it again, once that answer is over 26 hours old
+      ansible.builtin.shell: |
+        echo "$(( $(date +%s) - 27 * 3600 ))" >/var/lib/posthouse-watch/.last-full-backup
+        /usr/local/bin/freshen-heartbeats
+        /usr/local/bin/run-watch
+        cp /var/tmp/posthouse-watch.orig /usr/local/sbin/posthouse-watch
+      register: verify_watch_old_answer
+      changed_when: false
+
+    - name: Sentry hears that the backup is old, and gets no check-in
+      ansible.builtin.assert:
+        that:
+          - verify_watch_old_answer.stdout_lines | length == 1
+          - (verify_watch_old_answer.stdout_lines[0] | from_json).body.fingerprint == ['watch-backup']
+        fail_msg: "{{ verify_watch_old_answer.stdout_lines }}"
+
     - name: Run it once all is mended, so the next checks start clean
       ansible.builtin.command: /usr/local/bin/run-watch
       register: verify_watch_clean

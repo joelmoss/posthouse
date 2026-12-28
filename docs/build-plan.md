@@ -595,7 +595,9 @@ anywhere, because it has no public mail IPs.
       one's does, each a limit of its own;
     - the disk is more than 80% full;
     - the last full backup is more than 26 hours old, or the change log's
-      copy is more than 15 minutes behind (only where backups are on);
+      copy is more than 15 minutes behind (only where backups are on).
+      The backups' storage gets 15 seconds to answer. If it doesn't, the script goes by its last
+      answer, so slow storage never delays the check-in;
     - the server's heartbeats are stale: each job worker records one every
       minute, and the hourly clean-up one each run, in a `heartbeats` table.
       The job queue's must be under 7 minutes old, the clean-up's under 2

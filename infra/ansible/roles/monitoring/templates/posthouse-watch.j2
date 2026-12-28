@@ -69,8 +69,20 @@ elif (( used > {{ monitoring_disk_limit }} )); then
 fi
 
 {% if monitoring_backups | bool %}
-last_full=$(as_postgres pgbackrest --stanza={{ database_stanza }} --output=json info 2>/dev/null |
-  jq -r '[.[0].backup[]? | select(.type == "full") | .timestamp.stop] | max // empty')
+# The backups' storage is elsewhere, and slow at times. So it gets 15 seconds,
+# or the check-in would miss Sentry's minute. Without an answer the last one
+# counts, which breaks the limit by itself once it is too old. pgBackRest says
+# 99 when it couldn't read the storage. The name starts with a dot, so it isn't
+# taken for a limit below.
+last_answer=$state/.last-full-backup
+if backups=$(as_postgres timeout --kill-after=5 15 pgbackrest --stanza={{ database_stanza }} --output=json info 2>/dev/null) &&
+  jq -e '.[0].status.code != 99' <<<"$backups" >/dev/null 2>&1; then
+  last_full=$(jq -r '[.[0].backup[]? | select(.type == "full") | .timestamp.stop] | max // empty' <<<"$backups")
+  echo "$last_full" >"$last_answer"
+else
+  echo "The backups' storage didn't answer: going by its last answer."
+  last_full=$(cat "$last_answer" 2>/dev/null)
+fi
 if [[ -z $last_full ]]; then
   fail backup "last full backup: none found"
 elif (( now - last_full > {{ monitoring_backup_hours_limit }} * 3600 )); then
