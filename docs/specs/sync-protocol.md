@@ -1235,7 +1235,9 @@ new raw message first, then names it:
   batch. That result may give the draft another ID.
 - A new draft is Read from the start. Unless it replies to something, it starts a Thread with
   the draft's own ID, so the Device can show it there before the server has answered. A Device
-  must not count on that: the Thread may be another.
+  must not count on that: the Thread may be another. A new draft that replies to something joins
+  its Thread, [as mail that comes does](../receiving-mail.md#threads), so a Device can show it
+  there.
 - A save changes what the draft says, its `received_at` and its version. It keeps its
   Labels, Flags and Thread. So one deleted while a save was on its way stays in Trash.
 - If another Device saved it since, the server keeps both: this save becomes a
@@ -1332,7 +1334,8 @@ What the raw message of a draft holds, and what makes the same draft give the sa
 - **A rejected send writes nothing** but its result, which its ID keeps. Trying again takes a new
   ID.
 - `answers` is the Message this one replies to, which gains Answered, or `null`. One that is gone
-  is passed over, and the message goes all the same.
+  is passed over, and the message goes all the same. A Device that opened a reply begun on another
+  finds it by the draft's `In-Reply-To`.
 - `first_tried_in` is the [History](#histories) the Device was in when it first
   tried this send, and stays the same on every retry, even under a new ID. See
   [below](#a-send-first-tried-before-a-restore).

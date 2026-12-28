@@ -266,7 +266,7 @@ impl Store {
         let _ = conn.pragma_update(None, "cache_spill", true);
         let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
         // Nobody can go on with a reply that was only begun.
-        let _ = conn.execute(replies::FORGET_REPLIES, [None::<Uuid>]);
+        let _ = conn.execute(replies::FORGET_REPLIES, []);
         files::sweep(&conn, true);
         // The thread waits for it, so this can't fail either.
         let _ = hand_over.send(conn);

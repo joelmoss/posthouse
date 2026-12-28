@@ -55,7 +55,7 @@ store.write(move |w| {
 | Table | What |
 | --- | --- |
 | `last_me` | What the last `/v1/me` said: the User the store belongs to, and the server's History. A sign-in records it before the first sync. It is empty in an older store until its next `/v1/me` |
-| `mailboxes` | Each Mailbox from `/v1/me`, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
+| `mailboxes` | Each Mailbox from `/v1/me`, all its Addresses, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
 | `labels` | Each Label, as the protocol sends it, and after which Action it came |
 | `messages` | Each Message as the server last described it, with every field in section 6 of the sync spec, the History that says so, and where the outbox stood when another Device's text came into a draft |
 | `message_labels` | The Labels each Message carries |
@@ -63,13 +63,15 @@ store.write(move |w| {
 | `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages, and which of the Thread's rows the View lists. A Message in Trash counts only towards Trash |
 | `outbox` | The Actions taken here, in order, until each one's result has synced, with that result, and where the outbox stood when the person chose it, if that was earlier |
 | `outbox_messages` | The Messages each Action in the outbox names |
-| `outbox_drafts` | The `save_draft`s and `send`s in the outbox, with what each one's Message says, and whether it has been tried. For a `send`, also which row of `drafts` it sends, and the History it was first tried in |
+| `outbox_drafts` | The `save_draft`s and `send`s in the outbox, with what each one's Message says, and whether it has been tried. For a `send`, also which row of `drafts` it sends, and the History it was first tried in. For a [reply](#replies), also the Message whose Thread it shows in |
 | `drafts` | Each draft being written here, as typed, the hash of the raw message that holds all of it, if one was queued or opened, that of the one it was written from, and the History the server had it in, if its Mailbox has gone |
 | `drafts_meant` | Which text of a draft each of the last 1,000 changes of drafts' Labels was for, and what it is by now, for an undo |
 | `drafts_saved_as` | The last 1,000 times that the server kept a save as another Message: which it was and is, and the positions in the outbox where what it showed was that save or one written from it |
 | `drafts_forgotten` | The last position in the outbox that a row since dropped from `drafts_meant` or `drafts_saved_as` was for |
 | `draft_raws` | The raw messages of the drafts written or opened here, while a draft or a save names them, without what their [files](#files) hold |
 | `draft_raw_files` | Which files go in each of those, and where |
+| `replies` | What makes a draft a [reply](#replies): whom and what it answers, and what it quotes, from when the reply is begun |
+| `reply_pictures` | The pictures each quote shows, in order |
 | `draft_files` | The files attached to each draft here, in order, with those taken out that can still be put back |
 | `outbox_labels` | The Actions in the outbox that make, rename or delete a Label, and which |
 | `replaced_labels` | The IDs that Labels were known by here before the server's took their place |
@@ -400,15 +402,17 @@ it back.
   deleted elsewhere, or that a restore lost with its Mailbox, and the app opens their windows.
 - **Showing it.** What the last save says is laid over the server's copy, as the rest of the outbox
   is. One the server has yet to hear of shows in a Thread with its own ID, under Drafts, and is
-  Read. Every other Action works on it as on any Message.
+  Read. A [reply](#replies) shows in the Thread it answers instead. Every other Action works on it
+  as on any Message.
 - **Opening.** `open_draft(mailbox, message)` gives the draft and what to call it. What was written
   here is what opens, if it isn't saved yet or the server's copy is still that. Otherwise its raw
   message is read, downloaded first if need be, with its Bcc and its [files](#files). `draft_of`
   says which draft a Message is, so that the app can bring its window forward. A draft that holds
-  more than plain text and files, such as HTML or what it replies to, fails with `DraftNotPlain`,
-  since a save would lose that. A file's type keeps its parameters, such as a charset. A draft with
-  a type that couldn't be written back as it was fails too. One that is in Trash, or was deleted
-  while it downloaded, fails with `NotFound`, and one that changed is read again.
+  more than plain text, files and [what it answers](#replies), such as other HTML, fails with
+  `DraftNotPlain`, since a save would lose that. A file's type keeps its parameters, such as a
+  charset. A draft with a type that couldn't be written back as it was fails too. One that is in
+  Trash, or was deleted while it downloaded, fails with `NotFound`, and one that changed is read
+  again.
 - **Nothing is written over.** The engine never changes the text of an open draft. If another Device
   has saved it, the next save here comes back with `saved_as`, and `draft_saved_as` points the draft
   and whatever waits for it at the copy. A save already waiting is built again, with the copy's own
@@ -453,7 +457,8 @@ it back.
   - The drafts of a Mailbox that never returns stay in the store. After a later restore they count
     as here alone, so the app opens their windows. Nothing takes a User's access to a Mailbox away
     yet. What does will have to say when these go.
-- **Its raw message** is plain text in UTF-8, in ASCII lines that end in CRLF. They are at most 78
+- **Its raw message** is plain text in UTF-8, with HTML beside it only in a
+  [reply](#replies), in ASCII lines that end in CRLF. They are at most 78
   characters, but for an address or a quoted name that is longer. So no mail server on the way has a
   reason to change it, which would break its signature. A name or a subject that isn't plain is in
   encoded words, and a control character or a line break in one is a space, so nothing pasted can
@@ -478,6 +483,84 @@ Another does things to Labels, mail and drafts at random on two Macs, one whose 
 fail, and checks that both end the same. `POSTHOUSE_DRAFT_SEEDS=0..1000`,
 `POSTHOUSE_ORDER_SEEDS=0..1000` and `POSTHOUSE_RECIPIENT_RUNS=1000000` run more of them.
 
+## Replies
+
+`begin_reply(mailbox, id, message, to, utc_offset)` begins a reply to a Message, to whoever sent it
+or to everyone, with the original quoted under what is typed. The code is in
+`crates/engine/src/store/replies.rs` and `crates/engine/src/quote.rs`, and
+`crates/mime/src/reply.rs` lays the quote out in the message and reads it back. A reply is a draft
+like any other, so all that holds for [drafts](#drafts), [files](#files) and [sending](#sending)
+holds for it.
+
+- **Beginning one.** The original is downloaded first if it isn't here, with the pictures its HTML
+  shows. It fails with `NotFound` if the original is gone, in Trash, a draft or waiting to be sent,
+  and with `Offline` if it can't be had. One in Junk can be replied to.
+- **It is no draft yet.** What makes it a reply is a row in `replies`, by the ID that the app calls
+  it, and nothing counts it as unsaved or shows it. The first change begins the draft: something
+  typed, other recipients, a file, or sending it as it is. The row never changes, and `write_draft`
+  knows nothing of it, so nothing that is typed can lose the quote.
+- **When the row goes.** `forget_removed_files`, which the app calls as a window closes, forgets
+  the row of a reply that is no draft. So does the next launch. Until then whatever is typed under
+  that ID is still a reply, even after the draft was emptied, discarded or sent. The row of one
+  that was sent after its window closed stays until the next launch.
+- **Whom it goes to.** To `Reply-To`, or else `From`. A reply to everyone adds the original's To,
+  and its Cc in Cc. One to a message from the Mailbox itself goes to its To, and for everyone its
+  Cc too. The Mailbox's own Addresses are left out, in any case and with any `+` part, unless that
+  leaves nobody. Nobody is named twice, and the original's Bcc is never used.
+  `can_reply_to_everyone` says whether the two differ. Someone whose address a header can't hold is
+  named as a [recipient that isn't finished](#drafts), so nothing goes until the person puts that
+  right.
+- **Its subject** is the original's after `Re: `, unless it begins with a prefix for a reply in any
+  of the languages that [threading](receiving-mail.md#threading-keys) knows. Both have one subject
+  key.
+- **`In-Reply-To` and `References`** name the original and what it named. Of more than 100, or of
+  more than 8 KB, those in the middle go, never the first or the last. An original with no
+  Message-ID, or one of over 900 characters, gives neither, and the reply then starts a Thread of
+  its own on the server.
+- **What it answers** is kept too, for `answers` in the `send`. If that Message isn't here any
+  more, or the reply was opened from its raw message, as on another Device, it is the oldest
+  Message of the Mailbox with the Message-ID in `In-Reply-To` that isn't a draft. With none,
+  `answers` is what was kept, or `null`.
+- **Where it shows.** In the Thread of what it answers, before the server has it too, unless that
+  is in Junk or the subject has another key by now: the server then starts a Thread. `joins` in
+  `outbox_drafts` says which Message that goes by.
+- **On another Device** the raw message is read back. If the text and the HTML don't say the same,
+  or either isn't just as this lays it out, it fails with `DraftNotPlain`.
+
+### What is quoted
+
+- **The message** has what is typed, then a line such as "On 28 Dec 2026 at 10:04, Grace Hopper
+  <grace@example.org> wrote:", then the original. It is there as text, with `> ` before each line
+  of the original, and as HTML, with the original in a `<blockquote type="cite">`. The two are a
+  `multipart/alternative`. That is in a `multipart/related` if the original shows pictures of its
+  own, and in a `multipart/mixed` if files are attached. Nothing in it says what built it.
+- **Its HTML** is [sanitised](#the-sanitiser). Then `css-inline` puts what its stylesheets say on
+  its elements, and the stylesheets, classes and IDs go. So none of its CSS is for anything that
+  the person typed. The crate is built with neither of its features that load a stylesheet.
+- **Of its styles** only listed properties stay, which are those of text, colours, borders and
+  layout. None that can move something out of the quote or paint outside it does, such as
+  `position`, `transform`, a shadow or a margin below nought. The quote also cuts off what would
+  show above it, in a mail app that knows `overflow-y: clip`.
+- **Pictures.** Each that the HTML shows goes along once, under a new Content-ID, and no other part
+  does. They aren't attachments, here or for whoever gets them. A remote picture keeps its address,
+  `http:` too, for whoever gets the reply. Nothing here loads it. A `srcset` goes.
+- **What the app shows** is sanitised again each time, as it may come from another Device. In that
+  document a picture is `posthouse-part://<draft>/<number>`, with the ID that the app calls the
+  draft, and `part()` serves it. The line above the quote isn't in it, but in `attribution`.
+- **Where a picture is.** What it holds is in `attachments/`, as a [file's](#files) is, so a save
+  writes none again, and it is read a piece at a time as it is uploaded.
+- **One that is too large.** The quote counts towards the 25 MB. If it leaves less than 1 MB for
+  the rest, its largest pictures stay behind, one after another. If it is too large with none, only
+  its text is quoted, or the first 4 MB of that.
+- **Crafted ones.** An original with more than 10,000 elements in one another is quoted as text. So
+  many take minutes to take apart. One with so many selectors and elements that matching them would
+  take long is quoted without its stylesheets.
+
+`crates/mime/tests/replies.rs` tests the message, `crates/engine/src/quote.rs` hostile originals,
+and `crates/engine/tests/replies.rs` the rest against `FakeServer`. In a third of the runs of the
+random tests of [drafts](#drafts) and [sending](#sending) every draft is a reply, and wherever its
+text is found its quote and picture must be too.
+
 ## Files
 
 A draft can have files attached. The code is in `crates/engine/src/store/files.rs`. All that holds
@@ -497,12 +580,12 @@ Mailbox that goes.
   store and its WAL grow to 72 MB. With the file beside it, a save takes about 22 ms, nearly all of
   it to work out the hash, and 30 of them add about 1 MB. That is on the thread that writes, so it
   is also how long another write may wait.
-- **The raw message** is `multipart/mixed`: the text as ever, then each file in base64. `draft_raws`
-  has only what is round the files, and `draft_raw_files` says which goes where. It is put together
-  a piece at a time as it is uploaded, so it is never all in memory. It is put together from what
-  was stored, and not built again, so an update of the app can't change bytes whose hash is already
-  in an Action. One that another build laid out otherwise is kept whole. With no file the raw
-  message is byte for byte what it was before there were any.
+- **The raw message** is `multipart/mixed`: the text or the [reply](#replies) as ever, then each
+  file in base64. `draft_raws` has only what is round the files, and `draft_raw_files` says which
+  goes where. It is put together a piece at a time as it is uploaded, so it is never all in memory.
+  It is put together from what was stored, and not built again, so an update of the app can't
+  change bytes whose hash is already in an Action. One that another build laid out otherwise is
+  kept whole. With no file the raw message is byte for byte what it was before there were any.
 - **A file goes** once neither a draft nor a raw message names it. That is looked at after each
   write that lets go of any, on the thread that writes, so no file goes that another write is about
   to name. As the store opens, what a kill left goes too.
@@ -1209,6 +1292,7 @@ remote content. When it did, the app can offer to load it. The options are:
 | `message_id` | The Message's ID, which `posthouse-part:` URLs name. |
 | `content_ids` | Each inline part's Content-ID, mapped to its MIME part number, such as `<logo@example.com>` to `1.2`. Angle brackets and case don't matter. |
 | `allow_remote` | Whether remote images, stylesheets and fonts may load, for this open only. |
+| `for_quote` | Whether it is to be sent on [in a reply](#what-is-quoted), and not shown. Then remote images keep their addresses as they are, and no `srcset` stays. |
 
 **The document.** The sanitiser cleans the body as a fragment, then wraps it
 in its own `<html>`, `<head>` and `<body>`. The first thing in `<head>` is a
@@ -1309,6 +1393,8 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
 - `send_draft()` and `send_refusal()`, to [send a draft](#sending). `is_sending` on a row and on a
   Message says that it waits to be sent. A dropped `send` has `unsent`, with why it wasn't sent and
   the draft that has its text.
+- `begin_reply()` and `can_reply_to_everyone()`, for [replies](#replies). An `OpenDraft` has a
+  `quote` if it is one.
 - `copy_attachment()`, `cancel_attachment()`, `attachment_downloads()` and `attachments_here()`, for
   the [attachments of a Message](#attachments-of-a-message). `has_attachments` on a row says that
   its Thread has any.
@@ -1375,7 +1461,8 @@ Device ID, never a token.
 5. **Read.** Call `rowCount` and `rows` for the visible part of a View,
    `thread` for a Thread's Messages, and `body` and `part` for the reader.
    `copyAttachment` gives the app a file of its own for one attachment.
-6. **Write.** Pick a new ID for a new draft, or call `openDraft` for one in Drafts. Call
+6. **Write.** Pick a new ID for a new draft, and for a reply call `beginReply` with it, or call
+   `openDraft` for one in Drafts. Call
    `writeDraft` as the person types, `attachFile` for each file, and `saveDraft` once they pause.
    `draftState` says how far it has got. `sendDraft` sends it, online or offline. Before quitting,
    call `finishSaves()`, then `stop()`. Every call that opens a Message or a draft names its Mailbox

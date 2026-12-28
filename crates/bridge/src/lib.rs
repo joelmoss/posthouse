@@ -453,8 +453,8 @@ impl Engine {
     }
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if it isn't here.
-    /// Fails with `DraftNotPlain` if it holds more than plain text and files, and with
-    /// `DraftSending` if it waits to be sent.
+    /// A reply comes with its quote. Fails with `DraftNotPlain` if it holds more than plain text,
+    /// files and what it answers, and with `DraftSending` if it waits to be sent.
     pub async fn open_draft(
         &self,
         mailbox_id: Uuid,
@@ -652,7 +652,8 @@ impl Engine {
         Ok(body.into())
     }
 
-    /// One part of the Message, such as `1.2`, from its cached raw message.
+    /// One part of the Message, such as `1.2`, from its cached raw message. Given a reply's draft in
+    /// its place, it is a picture of the quote.
     pub async fn part(
         &self,
         mailbox_id: Uuid,

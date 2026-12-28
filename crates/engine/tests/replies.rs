@@ -1,6 +1,5 @@
 //! Replies (docs/engine.md, "Replies"), against the fake server.
 
-#[allow(dead_code)]
 mod support;
 
 use std::time::Duration;
@@ -136,6 +135,8 @@ async fn any_change_makes_it_a_draft_with_its_quote() {
     let (mac, message) = with_original().await;
     let recipients = Uuid::now_v7();
     let begun = mac.reply(recipients, message.id, ReplyTo::Sender).await;
+    // It is still one however often the Mac hears whose it is and what it may open.
+    mac.idle_after(|| mac.engine.refresh_mailboxes()).await;
     let to = String::new();
     mac.put(
         recipients,
@@ -332,7 +333,6 @@ async fn sending_it_with_nothing_typed_sends_the_quote() {
     let id = Uuid::now_v7();
     mac.reply(id, message.id, ReplyTo::Sender).await;
     mac.engine.send_draft(mac.mailbox, id).await.unwrap();
-    // The Message is gone from the server by the time it goes, which stops nothing.
     mac.settle().await;
     assert_eq!(mac.answers(), [Some(message.id)]);
     let mut sent = Vec::new();
@@ -477,10 +477,15 @@ async fn what_cant_be_replied_to_is_refused() {
     let draft = Uuid::now_v7();
     mac.write_and_save(draft, "a draft").await;
     assert_eq!(begin(&mac, mac.message(draft)).await, EngineError::NotFound);
-    mac.server.set_offline(true);
-    let uncached = Mac::signed_in(&mac.server, mac.mailbox);
-    uncached.server.set_offline(false);
-    uncached.idle_after(|| uncached.engine.start()).await;
+    // One that waits to be sent.
+    mac.go_offline().await;
+    let waiting = Uuid::now_v7();
+    mac.reply(waiting, message.id, ReplyTo::Sender).await;
+    mac.engine.send_draft(mac.mailbox, waiting).await.unwrap();
+    assert_eq!(
+        begin(&mac, mac.message(waiting)).await,
+        EngineError::NotFound
+    );
     mac.label(message.id, LabelRole::Trash).await;
     assert_eq!(begin(&mac, message.id).await, EngineError::NotFound);
     let everyone = mac.store().can_reply_to_everyone(mac.mailbox, message.id);

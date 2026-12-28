@@ -1740,12 +1740,13 @@ impl Writes<'_> {
 
     /// Forgets every draft, whose store is now another User's.
     pub(super) fn forget_drafts_of_others(&self, user_id: Uuid) -> Result<()> {
-        self.tx
-            .prepare_cached(
-                "DELETE FROM drafts WHERE EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)",
-            )?
-            .execute([user_id])?;
-        self.forget_replies(None)?;
+        for table in ["drafts", "replies"] {
+            self.tx
+                .prepare_cached(&format!(
+                    "DELETE FROM {table} WHERE EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)"
+                ))?
+                .execute([user_id])?;
+        }
         for (table, position) in [("drafts_saved_as", "last_position"), ("drafts_meant", "at")] {
             let is_other = "EXISTS (SELECT 1 FROM last_me WHERE user_id <> ?1)";
             self.forget_undos(table, position, is_other, [user_id])?;

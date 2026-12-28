@@ -48,7 +48,8 @@ pub enum EngineError {
     /// The draft would be larger than the server takes. It is kept here.
     #[error("the draft is too large to save")]
     DraftTooLarge,
-    /// The draft holds more than plain text and files, such as HTML, which this version would lose.
+    /// The draft holds more than plain text, files and what it answers, such as other HTML, which
+    /// this version would lose.
     #[error("this version can't edit the draft")]
     DraftNotPlain,
     /// The draft waits to be sent, so it can't be written on.

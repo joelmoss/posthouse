@@ -31,6 +31,7 @@ fn draft(text: &str) -> Draft {
         text: text.into(),
         date: 1_798_000_000,
         message_id: "1f0c@example.com".into(),
+        ..Draft::default()
     }
 }
 

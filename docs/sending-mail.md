@@ -149,9 +149,10 @@ sudo systemd-run --pipe --wait --collect --quiet \
    [keeps it](deleted-mail.md#what-the-server-removes-and-when) from the clean-up job for a day,
    and from then on the Delivery does.
 2. In one transaction, with the Mailbox held, it checks that the draft has no Delivery, that it is
-   as the person sent it, and the rules above. Then it moves the Message from Drafts to Sent, adds
-   the Delivery, queues its `deliver` job, and keeps the Action's result. A crash leaves all of it
-   or none, and the Device sends the Action again.
+   as the person sent it, and the rules above. Then it moves the Message from Drafts to Sent, marks
+   the one it answers as Answered if it is a [reply](engine.md#replies), adds the Delivery, queues
+   its `deliver` job, and keeps the Action's result. A crash leaves all of it or none, and the
+   Device sends the Action again.
 
 The Delivery has the draft's ID, and is what stops it being sent twice. Two Devices that send one
 draft at the same moment take turns, and the second is told it has been sent.

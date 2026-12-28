@@ -559,19 +559,11 @@ impl Writes<'_> {
         }
         Ok(())
     }
-
-    /// Forgets what this was a reply to, or what any was, if it is no draft: nobody can go on with
-    /// it.
-    pub(super) fn forget_replies(&self, id: Option<Uuid>) -> Result<()> {
-        self.tx.prepare_cached(FORGET_REPLIES)?.execute([id])?;
-        self.frees_files.set(true);
-        Ok(())
-    }
 }
 
-/// Forgets the reply named, or every one with NULL, that is no draft.
+/// Forgets what each draft was a reply to that is no draft, for once nobody can go on with it.
 pub(super) const FORGET_REPLIES: &str =
-    "DELETE FROM replies WHERE (?1 IS NULL OR id = ?1) AND id NOT IN (SELECT id FROM drafts)";
+    "DELETE FROM replies WHERE id NOT IN (SELECT id FROM drafts)";
 
 #[cfg(test)]
 mod tests {

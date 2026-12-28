@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::drafts::Written;
+use super::replies::FORGET_REPLIES;
 use super::{Error, Result, Store, Writes};
 
 /// The folder beside the store's file that they are kept in.
@@ -674,8 +675,10 @@ impl Writes<'_> {
                 "DELETE FROM draft_files WHERE is_removed = 1 AND (?1 IS NULL OR draft = ?1)",
             )?
             .execute([draft])?;
-        if draft.is_some() {
-            self.forget_replies(draft)?;
+        if let Some(draft) = draft {
+            self.tx
+                .prepare_cached(&format!("{FORGET_REPLIES} AND id = ?1"))?
+                .execute([draft])?;
         }
         self.frees_files.set(true);
         Ok(())

@@ -242,7 +242,7 @@ message list:
 2. Quoted lines, those starting with `>`, are dropped. So is a line that
    starts with `On ` and ends with `wrote:`. Gmail wraps a long one into two
    lines, and those two are dropped only when a quote or nothing comes after
-   them.
+   them. So a [reply written here](engine.md#replies) shows only what was typed.
 3. Whitespace, line breaks included, is collapsed to single spaces.
 4. A text longer than 200 characters is cut at the last space within the
    final 20, or at 200 characters if there is none.
