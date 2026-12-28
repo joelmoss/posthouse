@@ -148,6 +148,8 @@ h1 {
 .lede {
   margin: 0 0 1.75rem;
   color: var(--muted);
+  /* It may hold an address, which has nowhere to wrap. */
+  overflow-wrap: anywhere;
   text-wrap: pretty;
 }
 

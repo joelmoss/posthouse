@@ -3,7 +3,7 @@
 {% block head %}<script type="module" src="/assets/records.js"></script>{% endblock %}
 {% block page %} class="wide-page"{% endblock %}
 {% block content %}
-<p class="crumb"><a href="/">Your Workspace</a></p>
+<p class="crumb"><a href="/">Home</a></p>
 <h1 class="domain-name">{{ domain.name }} <span class="badge stage-{{ domain.stage.as_str() }}">{{ domain.stage_name() }}</span></h1>
 {% if domain.taken %}
 <p class="notice" role="alert">This domain has been verified by another Workspace.</p>
