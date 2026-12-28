@@ -219,7 +219,7 @@ public enum ErrorReports {
     /// Each pattern and what replaces it, in order: a URL before the address
     /// it may hold, and a home folder before the rest of its path. IP
     /// addresses come after, in `redactIPs`.
-    nonisolated(unsafe) private static let rules: [(NSRegularExpression, String)] = [
+    private static let rules: [(NSRegularExpression, String)] = [
         // What a panic said, which can quote anything it was handling.
         (#"(?s)panicked.*"#, "panicked [message removed]"),
         // What an engine panic said, as the bindings throw it.
