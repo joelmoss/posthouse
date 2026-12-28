@@ -13,6 +13,11 @@ backend_binary_folder: "{{ backend_binary | dirname }}"
 # The server's settings and secrets, read by systemd before it starts.
 backend_environment_file: /etc/posthouse/server.env
 
+# Unfinished uploads (docs/adr/0039): a folder systemd makes for the service,
+# under /var/cache, and keeps when it stops.
+backend_uploads_folder_name: posthouse
+backend_uploads_folder: /var/cache/{{ backend_uploads_folder_name }}
+
 # Caddy's settings, in a file of ours rather than the package's (caddy.yml).
 backend_caddy_settings: /etc/caddy/posthouse.caddyfile
 

@@ -23,8 +23,14 @@ TimeoutStopSec=6min
 RuntimeDirectory=posthouse
 RuntimeDirectoryMode=0700
 
+# {{ backend_uploads_folder }}, for uploads that aren't finished (docs/adr/0039), its
+# own user's alone. It stays when the server is stopped or replaced, so that a
+# deploy cuts no upload short. Losing it loses no mail.
+CacheDirectory={{ backend_uploads_folder_name }}
+CacheDirectoryMode=0700
+
 # The server needs the network and Postgres's socket, and writes no files but
-# that socket.
+# that socket and those uploads.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict

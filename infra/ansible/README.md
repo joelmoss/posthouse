@@ -397,6 +397,12 @@ asks the build left running to `migrate`, which refuses a database holding a
 migration it doesn't have. So it can also warn about a migration that build
 would have worked with. A `--rollback` by hand isn't checked.
 
+**A build that needs a new setting** needs `bin/provision` first. The server won't start without the
+setting, so the deploy fails and the previous build is put back. The builds that keep unfinished
+uploads ([ADR 0039](../../docs/adr/0039-unfinished-uploads-on-the-servers-disk.md)) need
+`POSTHOUSE_UPLOADS_FOLDER`, and the folder that the service's `CacheDirectory` makes. An older build
+passes over both.
+
 ## Checking it
 
 ```sh
