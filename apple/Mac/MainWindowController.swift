@@ -108,6 +108,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             pane.onDelete = { [weak self] in self?.deleteByKey() }
             pane.onJunk = { [weak self] in self?.mark(.junk) }
             pane.onLabel = { [weak self] in self?.chooseLabel(nil) }
+            pane.onReply = { [weak self] in self?.beginReply(to: $0, from: self?.replyTarget) }
         }
         listController.onEditDraft = { [composers = self.composers] in
             composers.open(draft: $0, in: $1)
@@ -118,6 +119,13 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         readerController.onEditDraft = { [weak self] in
             guard let self, let shown = self.readerController.reader.shown else { return }
             self.composers.open(draft: $0, in: shown.mailboxID)
+        }
+        readerController.canReply = { [weak self] id, who in
+            guard let self else { return false }
+            return canReply(to: who, from: readerReplyTarget(id))
+        }
+        readerController.onReply = { [weak self] id, who in
+            self?.beginReply(to: who, from: self?.readerReplyTarget(id))
         }
         self.composers.undoManager = { [weak window] in window?.undoManager }
         readerController.files.underWay = self.composers.files
@@ -197,6 +205,51 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             let message = readerController.messageWithKeyboard, reader.isDraft(message)
         else { return nil }
         return (message.id, mailbox)
+    }
+
+    // MARK: - Replying
+
+    @objc func reply(_ sender: Any?) { beginReply(to: .sender, from: replyTarget) }
+    @objc func replyAll(_ sender: Any?) { beginReply(to: .everyone, from: replyTarget) }
+
+    /// A Message to reply to.
+    private typealias ReplyTarget = (message: Message, mailbox: Uuid)
+
+    private func beginReply(to who: ReplyTo, from target: ReplyTarget?) {
+        guard !keyIsHeld else { return }
+        guard let target, canReply(to: who, from: target) else {
+            beep()
+            return
+        }
+        composers.reply(to: who, of: target.message, in: target.mailbox)
+    }
+
+    private func canReply(to who: ReplyTo, from target: ReplyTarget?) -> Bool {
+        guard let target, composers.canCompose(in: target.mailbox) else { return false }
+        return who == .sender
+            || composers.canReplyToEveryone(of: target.message.id, in: target.mailbox)
+    }
+
+    /// The Message that a reply is to. In the reader it is the one with the keyboard, or else the
+    /// newest that is open. From the list it is the selected Thread's newest. No draft and nothing
+    /// in Trash can be replied to.
+    private var replyTarget: ReplyTarget? {
+        let list = listController.list
+        if !readerHasKeyboard, list.selectedThreadID != nil {
+            guard let mailbox = list.view?.mailboxId, let row = list.selectedRow else { return nil }
+            return session.actions.newestAnswerable(ofThread: row.threadId, in: mailbox)
+                .map { ($0, mailbox) }
+        }
+        return readerReplyTarget(readerController.messageWithKeyboard?.id)
+    }
+
+    /// This Message of the reader's, or its newest open one, if it can be replied to.
+    private func readerReplyTarget(_ messageID: Uuid?) -> ReplyTarget? {
+        let reader = readerController.reader
+        guard let mailbox = reader.shown?.mailboxID else { return nil }
+        return session.actions.answerable(reader.messages, in: mailbox)
+            .last { messageID == nil ? reader.isOpen($0.id) : $0.id == messageID }
+            .map { ($0, mailbox) }
     }
 
     /// The windows of any drafts that a delete is for, by Message. Each is deleted from its window,
@@ -670,6 +723,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         switch menuItem.action {
         case #selector(newMessage(_:)): return canCompose
         case #selector(openDraft(_:)): return draftToOpen != nil
+        case #selector(reply(_:)): return canReply(to: .sender, from: replyTarget)
+        case #selector(replyAll(_:)): return canReply(to: .everyone, from: replyTarget)
         case #selector(archiveThread(_:)): return canMove(.archive, target)
         case #selector(trashThread(_:)):
             let target = target
@@ -723,6 +778,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         if item.action == #selector(newMessage(_:)) { return canCompose }
+        if item.action == #selector(reply(_:)) {
+            return canReply(to: .sender, from: replyTarget)
+        }
+        if item.action == #selector(replyAll(_:)) {
+            return canReply(to: .everyone, from: replyTarget)
+        }
         if item.action == #selector(archiveThread(_:)) { return canMove(.archive, target) }
         if item.action == #selector(chooseLabel(_:)) { return choices(for: target) != nil }
         if item.action == #selector(junkMessage(_:)) {
@@ -796,8 +857,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
-            .toggleSidebar, .sidebarTrackingSeparator, .compose, .flexibleSpace, .archive, .trash,
-            .junk, .label, .markRead, .markStarred,
+            .toggleSidebar, .sidebarTrackingSeparator, .compose, .flexibleSpace, .reply,
+            .replyAll, .archive, .trash, .junk, .label, .markRead, .markStarred,
         ]
     }
 
@@ -812,6 +873,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         let action: Selector
         switch itemIdentifier {
         case .compose: action = #selector(newMessage(_:))
+        case .reply: action = #selector(reply(_:))
+        case .replyAll: action = #selector(replyAll(_:))
         case .archive: action = #selector(archiveThread(_:))
         case .trash: action = #selector(trashThread(_:))
         case .junk: action = #selector(junkMessage(_:))
@@ -826,6 +889,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
         item.action = action
         if itemIdentifier == .compose {
             offer("New Message", symbol: "square.and.pencil", set: true, on: item)
+        }
+        for (own, who) in [(NSToolbarItem.Identifier.reply, ReplyTo.sender), (.replyAll, .everyone)]
+        where itemIdentifier == own {
+            offer(who.title, symbol: who.symbol, set: true, on: item)
         }
         if itemIdentifier == .archive {
             offer(
@@ -852,8 +919,8 @@ final class MailWindow: NSWindow {
 }
 
 /// A pane whose keys change mail: `e` archives it, `#` deletes it, or asks to delete it for good in
-/// Trash, `!` marks it as Junk, `l` chooses a Label for it, `u` marks it as read or unread, and `s`
-/// stars it.
+/// Trash, `!` marks it as Junk, `l` chooses a Label for it, `u` marks it as read or unread, `s`
+/// stars it, `r` replies to its sender and `a` to everyone.
 @MainActor
 protocol ChangesMail: NSResponder {
     var onMark: (MarkedFlag) -> Void { get set }
@@ -861,6 +928,7 @@ protocol ChangesMail: NSResponder {
     var onDelete: () -> Void { get set }
     var onJunk: () -> Void { get set }
     var onLabel: () -> Void { get set }
+    var onReply: (ReplyTo) -> Void { get set }
 }
 
 extension ChangesMail {
@@ -888,6 +956,8 @@ extension ChangesMail {
         case "l": onLabel()
         case "u": onMark(.read)
         case "s": onMark(.starred)
+        case "r": onReply(.sender)
+        case "a": onReply(.everyone)
         default: return false
         }
         return true
@@ -920,8 +990,27 @@ extension MailMove {
     }
 }
 
+extension ReplyTo {
+    /// What a menu or the toolbar calls it.
+    var title: String {
+        switch self {
+        case .sender: "Reply"
+        case .everyone: "Reply All"
+        }
+    }
+
+    fileprivate var symbol: String {
+        switch self {
+        case .sender: "arrowshape.turn.up.left"
+        case .everyone: "arrowshape.turn.up.left.2"
+        }
+    }
+}
+
 extension NSToolbarItem.Identifier {
     static let compose = Self("Compose")
+    static let reply = Self("Reply")
+    static let replyAll = Self("ReplyAll")
     static let archive = Self("Archive")
     static let trash = Self("Trash")
     static let junk = Self("Junk")

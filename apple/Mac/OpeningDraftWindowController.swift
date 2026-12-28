@@ -1,8 +1,8 @@
 import AppKit
 import PosthouseShared
 
-/// Stands in for a draft's window while the draft is downloaded, and says why if it can't be
-/// opened. Closing it gives up on that.
+/// Stands in for a draft's window while the draft is downloaded, or the message that a reply quotes,
+/// and says why if it can't be opened. Closing it gives up on that.
 @MainActor
 final class OpeningDraftWindowController: NSWindowController, NSWindowDelegate {
     /// Called once it has closed.
@@ -10,10 +10,12 @@ final class OpeningDraftWindowController: NSWindowController, NSWindowDelegate {
     var isShown = false
     /// Says a line through VoiceOver.
     var announce: (String) -> Void = { VoiceOver.say($0, quietly: true) }
-    let label = NSTextField(wrappingLabelWithString: "Opening draft…")
+    let label: NSTextField
     private let spinner = NSProgressIndicator()
 
-    init() {
+    /// `says` is what it says meanwhile.
+    init(title: String, says: String) {
+        label = NSTextField(wrappingLabelWithString: says)
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.setAccessibilityElement(false)
@@ -34,7 +36,7 @@ final class OpeningDraftWindowController: NSWindowController, NSWindowDelegate {
             contentRect: view.frame, styleMask: [.titled, .closable], backing: .buffered,
             defer: true)
         window.contentView = view
-        window.title = "Draft"
+        window.title = title
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self

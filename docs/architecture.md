@@ -636,7 +636,7 @@ supports macOS 26 and later.
 
 - **Keyboard first.**
   - `j`/`k` move, `e` archives, `#` deletes, `!` marks as Junk, `l` chooses a Label, `r`
-    replies, `/` searches, `⌘K` opens a command palette.
+    replies, `a` replies to everyone, `/` searches, `⌘K` opens a command palette.
   - Keys travel the normal responder chain. Keys the email view doesn't use
     reach the list (shown in the spike).
 - **Windows.** One main window; drafts open in their own window or tab.
@@ -679,8 +679,8 @@ supports macOS 26 and later.
 - **The Drafts View:** a double-click, Return or File > Edit Draft (`⌘O`) opens the draft to be
   written, and a click or Space shows it in the reader, which has a button to edit it. Opening one
   that has a window brings that forward. One that is still downloading says so in a small window,
-  and closing that gives up on it. One with formatting or a quoted message can't be edited yet, and
-  says so.
+  and closing that gives up on it. One with formatting can't be edited yet, nor one that quotes a
+  message in another app's way, and it says so.
 - **Commands:** a draft can be starred, labelled, marked as read and deleted. It can't be archived
   or marked as Junk. Deleting one, from its window (`⌃⌘⌫`), the list or the reader, keeps what was
   typed, closes the window and puts the draft in Trash. If its latest text is too large to save, it
@@ -710,15 +710,49 @@ supports macOS 26 and later.
   fit in 25 MB, it isn't added, and the line at the foot names it and says how large a file still
   fits. Text typed later can still take the message over the limit, and Send then says so and puts
   the keyboard on the attachments.
-- **The attachments** are a list below the text, with four lines at most before it scrolls. Tab goes
-  from the text to it. Return or a double-click opens one, Space shows it in Quick Look, and Delete
-  takes it out. `⌘Z` in the text or the list undoes adding or taking out a file, in turn with the
+- **The attachments** are a list below the text, with four lines at most before it scrolls. `⌃Tab`
+  goes from the text to it, since Tab types a tab there. Return or a double-click opens one, Space
+  shows it in Quick Look, and Delete takes it out. `⌘Z` in the text or the list undoes adding or taking out a file, in turn with the
   typing. What opens is a locked copy, so that nobody edits it and thinks that the draft has the
   change. The copies go at the next launch, and once signed out.
 - **While a large draft uploads,** the line at the foot says how much of it the server holds, with a
   bar. Everything else goes on, and closing the window or quitting stops nothing: it goes on from
   there, at the next launch if need be ([engine.md](engine.md#uploading-a-large-draft)).
 - **Not yet:** there is no word when another Device's version was kept as a second draft (POST-80).
+
+### Replying
+
+- **Reply** (`r`, `⌘R`) and **Reply All** (`a`, `⇧⌘R`) are keys in the Thread list and the reader,
+  and are in the Message menu, the toolbar and the menu that a right-click on an open Message's
+  header shows. Reply All is off when it would reach nobody that Reply doesn't. Holding a key down
+  begins one reply.
+- **Which Message:** in the reader, the one whose header or body has the keyboard, or else the newest
+  that is open. From the list, the selected Thread's newest. Drafts, messages waiting to be sent and
+  mail in Trash can't be replied to, and are passed over unless one of them has the keyboard, when
+  the commands are off. Mail in Junk can be.
+- **The window** is a draft's, with who it is to and its subject filled in, and the caret at the top
+  of the empty text. Below the text are a line that says who wrote the original and when, and then
+  the original as it looked.
+- **One page** (`ComposerPage`) holds the text and the quote, and scrolls as one. The quote is a
+  `MessageWebView`, as in the reader: as tall as what it holds, white in dark mode, and never in the
+  editor. Its place moves as the text grows, and it isn't laid out again. A message that quotes
+  nothing has only the text, as before.
+- **The quote can be read and copied, not changed.** Its links do nothing, since a click there is as
+  likely meant for the text. Remote images are hidden, with no way to load them, and a line says so.
+  Those who get the reply can load them. If the original was empty, only the line that says who wrote
+  it shows.
+- **Keys.** `⌃Tab` goes from the text to the quote, and Tab from there to the attachments. In the
+  quote Space, the arrows, Page Up and Down, Home and End scroll the page. From the text, Page Up and
+  Down, Home and End do.
+  `⌘Z` is for the text wherever the keyboard is, and so is Find, which doesn't look in the quote. A
+  file dropped on the quote is attached.
+- **While the original downloads,** the same small window as for a draft says so, and closing it gives
+  up. If it can't be had, as when offline, that window says why.
+- **A reply that nobody touched** closes without a question and leaves nothing. Any change to it, its
+  recipients alone too, is kept as for any draft, and one put back as it began goes as its window
+  closes.
+- **Too large.** The quote counts towards the 25 MB. It can't be taken out, so if it alone is too
+  large the reply can't be sent, and the line at the foot says that the quote counts.
 
 ### The attachments of a message
 

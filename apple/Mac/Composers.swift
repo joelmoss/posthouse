@@ -26,8 +26,14 @@ final class Composers {
     var isStopped = false
 
     private let session: Session
-    /// The drafts on their way to being opened, by Mailbox and Message.
-    private var opening: [[Uuid]: OpeningDraftWindowController] = [:]
+    /// The drafts on their way to being opened.
+    private var opening: [Wanted: OpeningDraftWindowController] = [:]
+
+    /// What was asked for, by Mailbox and Message.
+    private enum Wanted: Hashable {
+        case draft(Uuid, Uuid)
+        case reply(ReplyTo, Uuid, Uuid)
+    }
     private var cascade = NSPoint.zero
 
     init(session: Session) {
@@ -63,26 +69,57 @@ final class Composers {
 
     /// Opens a draft, or brings its window forward.
     func open(draft messageID: Uuid, in mailboxID: Uuid) {
-        guard let engine = session.engine, session.takesChanges else { return }
+        guard session.takesChanges else { return }
         if let window = window(for: messageID, in: mailboxID) {
             show(window)
             return
         }
-        let key = [mailboxID, messageID]
-        if let window = opening[key] {
+        open(.draft(mailboxID, messageID), in: mailboxID) {
+            try await $0.openDraft(mailboxId: mailboxID, messageId: messageID)
+        }
+    }
+
+    /// Whether replying to everyone would reach somebody that replying to the sender doesn't.
+    func canReplyToEveryone(of messageID: Uuid, in mailboxID: Uuid) -> Bool {
+        let can = try? session.engine?.canReplyToEveryone(
+            mailboxId: mailboxID, messageId: messageID)
+        return can ?? false
+    }
+
+    /// Begins a reply, in a window of its own. Each asked for is another, but for one asked for
+    /// again while the message it is to downloads.
+    func reply(to who: ReplyTo, of message: Message, in mailboxID: Uuid) {
+        let (id, date) = (UUID(), message.date ?? message.receivedAt)
+        open(.reply(who, mailboxID, message.id), in: mailboxID) {
+            try await $0.beginReply(
+                mailboxId: mailboxID, id: id, messageId: message.id, to: who,
+                utcOffset: Int32(TimeZone.current.secondsFromGMT(for: date)))
+        }
+    }
+
+    /// Opens what `get` gives, once it does. A small window says that it is on its way if that
+    /// takes a while, or why it can't be had.
+    private func open(
+        _ wanted: Wanted, in mailboxID: Uuid,
+        by get: @escaping @MainActor (Engine) async throws -> OpenDraft
+    ) {
+        if let window = opening[wanted] {
             // Asked for twice, so the wait is worth showing now.
             window.isShown = true
             showOpening(window)
             return
         }
-        guard let mailbox = mailbox(mailboxID) else { return }
-        let window = OpeningDraftWindowController()
+        guard let engine = session.engine, let mailbox = mailbox(mailboxID) else { return }
+        let isReply = if case .reply = wanted { true } else { false }
+        let window = OpeningDraftWindowController(
+            title: isReply ? "Reply" : "Draft",
+            says: isReply ? "Getting the original message…" : "Opening draft…")
         // Closing it gives up on the draft.
-        window.onClose = { [weak self] in self?.opening[key] = nil }
-        opening[key] = window
+        window.onClose = { [weak self] in self?.opening[wanted] = nil }
+        opening[wanted] = window
         let waiting = Task { [weak self, openingPause] in
             guard (try? await openingPause()) != nil, !Task.isCancelled, let self,
-                self.opening[key] === window, !window.isShown
+                self.opening[wanted] === window, !window.isShown
             else { return }
             window.isShown = true
             self.showOpening(window)
@@ -90,10 +127,10 @@ final class Composers {
         Task {
             var failure: (any Error)?
             do {
-                let draft = try await engine.openDraft(mailboxId: mailboxID, messageId: messageID)
-                if opening[key] === window, session.engine === engine, session.takesChanges {
+                let draft = try await get(engine)
+                if opening[wanted] === window, session.engine === engine, session.takesChanges {
                     // Before the other closes, since the last window to close quits the app.
-                    open(draft, in: mailbox.id, address: mailbox.primaryAddress)
+                    open(draft, in: mailbox.id, address: mailbox.primaryAddress, isReply: isReply)
                 }
             } catch EngineError.SignedOut {
                 // The app is returning to sign-in on its own.
@@ -101,10 +138,11 @@ final class Composers {
                 failure = error
             }
             waiting.cancel()
-            guard opening[key] === window else { return }
-            opening[key] = nil
+            guard opening[wanted] === window else { return }
+            opening[wanted] = nil
             if let failure {
-                say(failure, in: window)
+                let why = isReply ? noReply(for: failure) : explanation(of: failure)
+                say(why, in: window)
             } else {
                 await window.window?.closeFromRunLoop()
             }
@@ -153,7 +191,9 @@ final class Composers {
         open(found.draft, in: found.mailboxId, address: address)
     }
 
-    private func open(_ draft: OpenDraft, in mailboxID: Uuid, address: String?) {
+    private func open(
+        _ draft: OpenDraft, in mailboxID: Uuid, address: String?, isReply: Bool = false
+    ) {
         guard !isStopped else { return }
         if let open = window(of: draft.id, in: mailboxID) {
             show(open)
@@ -161,9 +201,12 @@ final class Composers {
         }
         let keeper = DraftKeeper(
             session: session, mailboxID: mailboxID, id: draft.id, opened: draft.content,
-            files: draft.files, pauses: pauses)
+            files: draft.files, isReply: isReply, pauses: pauses)
+        let quote = draft.quote.flatMap { quote in
+            session.makeQuoteWebView(for: draft.id, in: mailboxID).map { (quote, $0) }
+        }
         let controller = ComposerWindowController(
-            keeper: keeper, content: draft.content, address: address,
+            keeper: keeper, content: draft.content, quote: quote, address: address,
             refusal: { [weak session] in session?.engine?.sendRefusal(content: $0) })
         if let ask { controller.ask = ask }
         // A file dragged from a message here has as long as its download goes on.
@@ -189,11 +232,28 @@ final class Composers {
 
     /// Says in the window that the draft was to open in why it can't. Nothing here holds that any
     /// more, but AppKit does for as long as it shows.
-    private func say(_ error: any Error, in window: OpeningDraftWindowController) {
-        let (failure, reason) = explanation(of: error)
-        window.show(failure: failure, because: reason)
+    private func say(
+        _ why: (failure: String, reason: String), in window: OpeningDraftWindowController
+    ) {
+        window.show(failure: why.failure, because: why.reason)
         window.isShown = true
         showOpening(window)
+    }
+
+    /// Why a reply can't be begun.
+    private func noReply(for error: any Error) -> (failure: String, reason: String) {
+        switch error {
+        case EngineError.Offline:
+            return (
+                "This message isn’t on this Mac yet",
+                "Posthouse downloads it to quote it in your reply. Try again once this Mac is "
+                    + "online.")
+        case EngineError.NotFound:
+            return ("This message has gone", "It was deleted or moved to Trash.")
+        default:
+            session.report(.error, "couldn't begin a reply: \(error)")
+            return ("Posthouse couldn’t begin your reply", "Something went wrong. Try again.")
+        }
     }
 
     private func explanation(of error: any Error) -> (failure: String, reason: String) {
@@ -201,7 +261,7 @@ final class Composers {
         case EngineError.DraftNotPlain:
             return (
                 "This draft can’t be edited here",
-                "It has formatting or a quoted message, which this version of Posthouse can’t "
+                "It has formatting, or a quoted message, that this version of Posthouse can’t "
                     + "keep. Nothing in it has changed.")
         case EngineError.DraftSending:
             return (

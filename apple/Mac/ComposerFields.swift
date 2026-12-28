@@ -389,6 +389,29 @@ final class ComposerTextView: NSTextView {
         super.concludeDragOperation(sender)
     }
 
+    // MARK: - In a reply
+
+    /// What it scrolls with, if that is more than itself.
+    private var page: ScrollingPage? { superview as? ScrollingPage }
+
+    /// The keys that scroll and leave the caret alone go on into the quote.
+    override func scrollPageDown(_ sender: Any?) {
+        if let page { page.scrollPageDown(sender) } else { super.scrollPageDown(sender) }
+    }
+    override func scrollPageUp(_ sender: Any?) {
+        if let page { page.scrollPageUp(sender) } else { super.scrollPageUp(sender) }
+    }
+    override func scrollToEndOfDocument(_ sender: Any?) {
+        if let page { page.scrollToEndOfDocument(sender) } else { super.scrollToEndOfDocument(sender) }
+    }
+    override func scrollToBeginningOfDocument(_ sender: Any?) {
+        if let page {
+            page.scrollToBeginningOfDocument(sender)
+        } else {
+            super.scrollToBeginningOfDocument(sender)
+        }
+    }
+
     /// Whether it checks spelling and corrects what is typed, as the system's settings say.
     func correctsWords(_ corrects: Bool) {
         typealias Checker = NSSpellChecker

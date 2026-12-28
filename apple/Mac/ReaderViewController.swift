@@ -36,6 +36,9 @@ final class ReaderViewController: NSViewController {
     var onMove: (MailMove, Uuid) -> Void = { _, _ in }
     /// Opens a draft to be written.
     var onEditDraft: (Uuid) -> Void = { _ in }
+    /// Whether a Message can be replied to so, and begins that.
+    var canReply: (Uuid, ReplyTo) -> Bool = { _, _ in false }
+    var onReply: (Uuid, ReplyTo) -> Void = { _, _ in }
     /// Asks to delete a Message for good.
     var onDeleteForever: (Uuid) -> Void = { _ in }
     /// Called when the Thread's last Message goes while the reader has the keyboard, which it can't
@@ -208,6 +211,8 @@ final class ReaderViewController: NSViewController {
                     })
             view.onMove = { [weak self] in self?.onMove($0, message.id) }
             view.onEdit = { [weak self] in self?.onEditDraft(message.id) }
+            view.canReply = { [weak self] in self?.canReply(message.id, $0) ?? false }
+            view.onReply = { [weak self] in self?.onReply(message.id, $0) }
             view.onDeleteForever = { [weak self] in self?.onDeleteForever(message.id) }
             view.headerText = { [headerText, address = reader.primaryAddress] in
                 headerText($0, address)
@@ -341,88 +346,30 @@ final class ReaderViewController: NSViewController {
 
 /// The reader's scrolling content. It takes the keyboard once a Thread is
 /// shown, so Space, the arrows and Page Up and Down scroll it, `e` archives the
-/// Thread, `#` deletes it, `!` marks a Message as Junk, `l` chooses a Label for the Thread, and `u`
-/// and `s` mark it.
+/// Thread, `#` deletes it, `!` marks a Message as Junk, `l` chooses a Label for the Thread, `u` and
+/// `s` mark it, and `r` and `a` reply to a Message.
 @MainActor
-final class ReaderDocumentView: NSView, ChangesMail {
+final class ReaderDocumentView: ScrollingPage, ChangesMail {
     var onMark: (MarkedFlag) -> Void = { _ in }
     var onArchive: () -> Void = {}
     var onDelete: () -> Void = {}
     var onJunk: () -> Void = {}
     var onLabel: () -> Void = {}
+    var onReply: (ReplyTo) -> Void = { _ in }
     /// The reader whose Thread this shows, which says whether there is
     /// anything to focus.
     weak var reader: Reader?
-    private static let line: CGFloat = 40
-
-    override var isFlipped: Bool { true }
 
     override var acceptsFirstResponder: Bool {
         reader?.messages.isEmpty == false
     }
 
     override func keyDown(with event: NSEvent) {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            .subtracting([.capsLock, .numericPad, .function])
-        if event.charactersIgnoringModifiers == " " && modifiers.subtracting(.shift).isEmpty {
-            scroll(byPages: modifiers.contains(.shift) ? -1 : 1)
-        } else if tookMailKey(event) {
-            return
-        } else {
-            interpretKeyEvents([event])
-        }
+        if !tookMailKey(event) { super.keyDown(with: event) }
     }
 
     override func insertTab(_ sender: Any?) { window?.selectNextKeyView(self) }
     override func insertBacktab(_ sender: Any?) { window?.selectPreviousKeyView(self) }
-    override func moveDown(_ sender: Any?) { scroll(by: Self.line) }
-    override func moveUp(_ sender: Any?) { scroll(by: -Self.line) }
-    override func scrollLineDown(_ sender: Any?) { scroll(by: Self.line) }
-    override func scrollLineUp(_ sender: Any?) { scroll(by: -Self.line) }
-    override func pageDown(_ sender: Any?) { scroll(byPages: 1) }
-    override func pageUp(_ sender: Any?) { scroll(byPages: -1) }
-    override func scrollPageDown(_ sender: Any?) { scroll(byPages: 1) }
-    override func scrollPageUp(_ sender: Any?) { scroll(byPages: -1) }
-    override func scrollToBeginningOfDocument(_ sender: Any?) {
-        scroll(by: -.greatestFiniteMagnitude)
-    }
-    override func scrollToEndOfDocument(_ sender: Any?) { scroll(by: .greatestFiniteMagnitude) }
-    override func moveToBeginningOfDocument(_ sender: Any?) {
-        scroll(by: -.greatestFiniteMagnitude)
-    }
-    override func moveToEndOfDocument(_ sender: Any?) { scroll(by: .greatestFiniteMagnitude) }
-
-    /// Unhandled keys go up the chain rather than beeping here.
-    override func doCommand(by selector: Selector) {
-        if responds(to: selector) {
-            perform(selector, with: nil)
-        } else {
-            nextResponder?.doCommand(by: selector)
-        }
-    }
-
-    private func scroll(byPages pages: CGFloat) {
-        guard let clip = enclosingScrollView?.contentView else { return }
-        // A page keeps a line of what was in view, as a browser does.
-        scroll(by: pages * max(clip.bounds.height - Self.line, Self.line), animated: true)
-    }
-
-    /// Scrolls by `delta`. Only pages animate: a held arrow key repeats
-    /// faster than an animation ends, which would cut each step short.
-    private func scroll(by delta: CGFloat, animated: Bool = false) {
-        guard let scrollView = enclosingScrollView else { return }
-        let clip = scrollView.contentView
-        let top = -clip.contentInsets.top
-        let bottom = max(top, bounds.height - clip.bounds.height + clip.contentInsets.bottom)
-        let y = min(max(clip.bounds.minY + delta, top), bottom)
-        let origin = NSPoint(x: clip.bounds.minX, y: y)
-        if animated {
-            clip.animator().setBoundsOrigin(origin)
-        } else {
-            clip.setBoundsOrigin(origin)
-        }
-        scrollView.reflectScrolledClipView(clip)
-    }
 }
 
 /// One Message in the reader: its header, then, while it is open, its
@@ -447,6 +394,8 @@ final class MessageView: NSView, NSMenuDelegate {
     let editButton = NSButton(title: "Edit Draft", target: nil, action: nil)
     var onMove: (MailMove) -> Void = { _ in }
     var onEdit: () -> Void = {}
+    var canReply: (ReplyTo) -> Bool = { _ in false }
+    var onReply: (ReplyTo) -> Void = { _ in }
     var onDeleteForever: () -> Void = {}
 
     private var message: Message
@@ -557,6 +506,14 @@ final class MessageView: NSView, NSMenuDelegate {
         menu.removeAllItems()
         if !editButton.isHidden {
             menu.addItem(MenuItem("Edit Draft") { [weak self] in self?.onEdit() })
+        }
+        if reader?.isOpen(messageID) == true, canReply(.sender) {
+            for who in [ReplyTo.sender, .everyone] {
+                let item = MenuItem(who.title) { [weak self] in self?.onReply(who) }
+                item.isEnabled = canReply(who)
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
         }
         for button in [moveButton, junkButton] where !button.isHidden {
             guard let move = button.move else { continue }

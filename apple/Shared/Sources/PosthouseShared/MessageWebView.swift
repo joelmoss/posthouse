@@ -127,6 +127,25 @@ public final class MessageWebView: WKWebView {
             }
         }
 
+        /// WebKit would take these for itself, though there is nothing here for them to scroll. It
+        /// is offered them as key equivalents first.
+        private static func scrolls(_ event: NSEvent) -> Bool {
+            let keys: [NSEvent.SpecialKey] = [.pageUp, .pageDown, .home, .end]
+            return event.specialKey.map(keys.contains) ?? false
+        }
+
+        public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            !Self.scrolls(event) && super.performKeyEquivalent(with: event)
+        }
+
+        public override func keyDown(with event: NSEvent) {
+            if Self.scrolls(event) {
+                nextResponder?.keyDown(with: event)
+            } else {
+                super.keyDown(with: event)
+            }
+        }
+
         /// Takes nothing that is dropped, which goes to whatever it is in: a draft attaches files.
         public override func registerForDraggedTypes(_ newTypes: [NSPasteboard.PasteboardType]) {}
 
@@ -195,14 +214,18 @@ public final class MessageWebView: WKWebView {
         const style = getComputedStyle(body);
         const rect = range.getBoundingClientRect();
         const below = parseFloat(style.marginBottom) + parseFloat(style.paddingBottom);
-        return [Math.ceil(rect.bottom + window.scrollY + below), rect.height];
+        // The scroller of a page wider than the view, if it takes room.
+        const scroller = window.innerHeight - window.visualViewport.height;
+        return [Math.ceil(rect.bottom + window.scrollY + below) + scroller, rect.height];
         """
 
     /// Defaults for mail that sets no style of its own, at no specificity,
-    /// so any style the mail sets wins.
+    /// so any style the mail sets wins. But the page never scrolls up or down, whatever the mail
+    /// says: the view is as tall as it is, and a scroller would stand beside the one it is in.
     private static let defaultStyleScript = """
         const style = document.createElement('style');
         style.textContent = `
+          :root { overflow-x: auto !important; overflow-y: hidden !important; }
           :where(html) { background: #fff; color: #000; color-scheme: light only; }
           :where(body) {
             margin: 16px 20px;

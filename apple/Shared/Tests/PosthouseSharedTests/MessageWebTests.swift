@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import PosthouseTestSupport
 import Testing
@@ -207,4 +208,30 @@ func aBodyWithNothingInItSaysSo(body: String, isEmpty: Bool) async throws {
     view.show("<!DOCTYPE html><html><body>\(body)</body></html>")
     await waitUntil { view.contentHeight != nil }
     #expect(view.isEmpty == isEmpty)
+}
+
+/// WebKit offers these on a link or a picture, and in a quote they would do nothing.
+@MainActor
+@Test func aQuotesMenuOnlyOffersWhatWorks() throws {
+    let (_, engine, _) = try aSignedInSession()
+    let mailbox = engine.mailbox.id
+    func offered(by view: MessageWebView) throws -> [String] {
+        let menu = NSMenu()
+        for name in ["OpenLink", "OpenLinkInNewWindow", "DownloadLinkedFile", "CopyLink", "Reload"] {
+            menu.addItem(withTitle: name, action: nil, keyEquivalent: "").identifier =
+                .init("WKMenuItemIdentifier\(name)")
+        }
+        let click = try #require(
+            NSEvent.mouseEvent(
+                with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        view.willOpenMenu(menu, with: click)
+        return menu.items.map(\.title)
+    }
+    #expect(
+        try offered(by: MessageWebView(quotedBy: UUID(), in: mailbox, engine: engine))
+            == ["CopyLink"])
+    let read = MessageWebView(
+        mailboxID: mailbox, messageID: UUID(), engine: engine, openURL: { _ in })
+    #expect(try offered(by: read).contains("OpenLink"))
 }

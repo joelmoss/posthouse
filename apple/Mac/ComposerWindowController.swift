@@ -61,14 +61,16 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// How many times something wasn't attached.
     private(set) var failures = 0
 
-    /// `address` is the one it is from, if its Mailbox is still here.
+    /// `address` is the one it is from, if its Mailbox is still here. `quote` is the message it
+    /// quotes, if it does, and the view to show that in.
     init(
-        keeper: DraftKeeper, content: DraftContent, address: String?,
+        keeper: DraftKeeper, content: DraftContent, quote: ComposerViewController.Quoted? = nil,
+        address: String?,
         refusal: @escaping (DraftContent) -> SendRefusal? = { _ in nil }
     ) {
         self.keeper = keeper
         self.refusal = refusal
-        composer = ComposerViewController(content: content, from: address)
+        composer = ComposerViewController(content: content, quote: quote, from: address)
         let window = MailWindow(contentViewController: composer)
         // An undo asked for meanwhile would change nothing, and be used up.
         window.takesChanges = { [composer] in composer.isEditable }

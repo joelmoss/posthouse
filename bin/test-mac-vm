@@ -111,6 +111,7 @@ tests=(
   ComposerPictureTests/aLongDraftLooksRight
   ComposerPictureTests/aDraftInTrashLooksRight
   ComposerPictureTests/aDraftWithFilesLooksRight
+  ComposerPictureTests/aReplyLooksRight
   ComposerPictureTests/aDraftThatCantBeSentLooksRight
   ComposerPictureTests/aDraftsWindowLooksRight
   ComposerPictureTests/aMessageThatWasntSentLooksRight

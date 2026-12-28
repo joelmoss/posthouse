@@ -93,6 +93,47 @@ func aComposerLooksRight(appearance: NSAppearance.Name) {
     expectLooksRight(all, in: appearance, testName: "aComposerLooksRight")
 }
 
+/// The lines between the text of a reply and its quote, at the smallest and in a wider window with
+/// larger text. The message quoted was empty: a web view draws only on the screen.
+@MainActor
+@Test(
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
+func aReplyLooksRight(appearance: NSAppearance.Name) async throws {
+    _ = NSApplication.shared
+    let (session, engine, _) = try aSignedInSession()
+    let all = NSView(frame: NSRect(x: 0, y: 0, width: 1021, height: 420))
+    all.appearance = NSAppearance(named: appearance)
+    all.wantsLayer = true
+    all.effectiveAppearance.performAsCurrentDrawingAppearance {
+        all.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    }
+    var kept: [ComposerViewController] = []
+    for (x, width, points) in [(0, 380, 13), (381, 640, 17)] as [(CGFloat, CGFloat, CGFloat)] {
+        var draft = aReply(html: "", hasRemoteContent: true)
+        draft.content.text = points == 13 ? "" : "Hello Ada,\n\nOne o’clock suits me.\n\nJoel"
+        let webView = try #require(session.makeQuoteWebView(for: draft.id, in: engine.mailbox.id))
+        let composer = ComposerViewController(
+            content: draft.content, quote: (try #require(draft.quote), webView),
+            from: "joel@example.com", font: .systemFont(ofSize: points))
+        composer.announce = { _ in }
+        overlayScrollers(in: composer.view)
+        composer.view.frame = NSRect(x: x, y: 0, width: width, height: 420)
+        for view in composer.fields.map(\.textView) + [composer.textView] {
+            view.isContinuousSpellCheckingEnabled = false
+        }
+        composer.show(points == 13 ? .new : .saved)
+        all.addSubview(composer.view)
+        try await until { webView.contentHeight != nil }
+        for _ in 0..<3 { composer.view.layoutSubtreeIfNeeded() }
+        kept.append(composer)
+    }
+
+    expectLooksRight(all, in: appearance, testName: "aReplyLooksRight")
+}
+
 /// Files below the text: one and a long name at the smallest, too many to show with one selected as
 /// something is dragged in, and a large one on its way in larger text.
 @MainActor

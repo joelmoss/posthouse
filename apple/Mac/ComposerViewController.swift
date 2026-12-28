@@ -2,13 +2,16 @@ import AppKit
 import PosthouseShared
 
 /// Writes one draft: who it is to, its subject, its text and its files, with a line below that says
-/// how far it has got.
+/// how far it has got. A reply has the message it quotes below its text.
 ///
 /// What it says is set once, as it opens. After that only the person changes it.
 @MainActor
 final class ComposerViewController: NSViewController, NSTextViewDelegate {
     let to, cc, bcc, subject: ComposerField
     let textView = ComposerTextView()
+    /// Holds the text and what it quotes, if it quotes a message.
+    let page: ComposerPage?
+    typealias Quoted = (quote: Quote, webView: MessageWebView)
     let statusLine = NSTextField(labelWithString: "")
     let attachments: AttachmentsList
     let dropView = DropView()
@@ -40,7 +43,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
 
     /// `from` is nil if nobody can say, as when its Mailbox has gone.
     init(
-        content: DraftContent, from address: String? = nil,
+        content: DraftContent, quote: Quoted? = nil, from address: String? = nil,
         font: NSFont = .preferredFont(forTextStyle: .body)
     ) {
         self.font = font
@@ -61,8 +64,11 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         bcc = people("Bcc", content.bcc)
         subject = ComposerField(label: "Subject", font: font, kind: .words)
         subject.open(with: content.subject)
-        super.init(nibName: nil, bundle: nil)
         textView.setUp(font: font, inset: NSSize(width: 15, height: 12))
+        page = quote.map { [textView] in
+            ComposerPage(textView: textView, quote: $0.quote, in: $0.webView, font: font)
+        }
+        super.init(nibName: nil, bundle: nil)
         // Only what shows is laid out, or a very long draft would take a minute to open.
         textView.layoutManager?.allowsNonContiguousLayout = true
         textView.string = content.text
@@ -83,7 +89,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         textView.setAccessibilityLabel("Message")
         textView.delegate = self
         let scrollView = NSScrollView()
-        scrollView.documentView = textView
+        scrollView.documentView = page ?? textView
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
@@ -200,7 +206,7 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         }
         for textView in textViews { textView.drop = dropView }
         // One that is hidden is passed over.
-        let stops: [NSView] = textViews + [attachments.table]
+        let stops = textViews + [page?.quote, attachments.table].compactMap { $0 }
         for (view, next) in zip(stops, stops.dropFirst() + stops.prefix(1)) {
             view.nextKeyView = next
         }
@@ -269,10 +275,8 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             show("This is to \(count.formatted()) people. The most is 1,000.", at: to)
         case .tooLarge:
             let hasFiles = !attachments.files.isEmpty
-            explain(
-                hasFiles
-                    ? "Too large to send. Remove a file or make it shorter."
-                    : "Too large to send. Make it shorter.")
+            let whole = page == nil ? "Too large to send." : "Too large to send with its quote."
+            explain("\(whole) \(hasFiles ? "Remove a file or make it shorter." : "Make it shorter.")")
             view.window?.makeFirstResponder(hasFiles ? attachments.table : textView)
         case .inTrash: explain("This draft is in Trash. Move it out of Trash to send it.")
         }

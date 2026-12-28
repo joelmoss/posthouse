@@ -1,4 +1,5 @@
 import AppKit
+import PosthouseShared
 
 /// The menu bar. The app has no nib, so it is built here.
 @MainActor
@@ -201,13 +202,22 @@ enum MainMenu {
     private static let labels = LabelsMenu()
 
     /// The window says which of each pair applies to the Thread it acts on, or the Message. `e`,
-    /// `#`, `!`, `l`, `u` and `s` do the same in the Thread list and the reader.
+    /// `#`, `!`, `l`, `u`, `s`, `r` and `a` do the same in the Thread list and the reader.
     private static func messageMenu() -> NSMenu {
         let menu = NSMenu(title: "Message")
         // As in Mail, and in a draft's window alone.
         menu.addItem(
             withTitle: "Send", action: #selector(ComposerWindowController.sendDraft(_:)),
             keyEquivalent: "d"
+        ).keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(.separator())
+        // As in Mail. The Message is the one with the keyboard in the reader, or the newest.
+        menu.addItem(
+            withTitle: ReplyTo.sender.title, action: #selector(MainWindowController.reply(_:)),
+            keyEquivalent: "r")
+        menu.addItem(
+            withTitle: ReplyTo.everyone.title,
+            action: #selector(MainWindowController.replyAll(_:)), keyEquivalent: "r"
         ).keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(.separator())
         // As Mail's Archive, Mark as Unread and Flag.

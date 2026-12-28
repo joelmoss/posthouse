@@ -7,7 +7,9 @@ import Testing
 
 /// Hands events to the windows for a while, as the app's own loop does.
 @MainActor
-private func pump(until isDone: () -> Bool) async throws {
+func pump(
+    sourceLocation: SourceLocation = #_sourceLocation, until isDone: () -> Bool
+) async throws {
     let deadline = ContinuousClock.now + .seconds(10)
     while !isDone(), ContinuousClock.now < deadline {
         while let event = NSApp.nextEvent(
@@ -17,7 +19,7 @@ private func pump(until isDone: () -> Bool) async throws {
         }
         try await Task.sleep(for: .milliseconds(5))
     }
-    #expect(isDone())
+    #expect(isDone(), sourceLocation: sourceLocation)
 }
 
 /// Presses a key, which goes to whichever window has the keyboard by then.
