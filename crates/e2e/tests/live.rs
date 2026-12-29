@@ -25,7 +25,7 @@ use posthouse_engine::engine::{
 use posthouse_engine::log::{LogLevel, Logger};
 use posthouse_engine::store::{
     AttachedFile, DraftContent, DraftPlace, DropReason, FileRefusal, FileSource, LabelChange,
-    ReplyTo, SendRefusal, Store, Unwanted, View,
+    OpenDraft, ReplyTo, SendRefusal, Store, Unwanted, View,
 };
 use posthouse_engine::sync::AppVersion;
 use posthouse_protocol::{
@@ -690,9 +690,14 @@ async fn signed_in(server: &Server, data_dir: PathBuf) -> (Engine, Arc<Recorder>
 
 /// As [`signed_in`], with the server at this URL.
 async fn signed_in_at(url: &str, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
+    signed_in_as(SIGN_IN_ADDRESS, url, data_dir).await
+}
+
+/// As [`signed_in_at`], for whoever signs in so.
+async fn signed_in_as(who: &str, url: &str, data_dir: PathBuf) -> (Engine, Arc<Recorder>) {
     let tokens = Auth::new(url, app())
         .unwrap()
-        .sign_in_password(SIGN_IN_ADDRESS.into(), PASSWORD.into(), device())
+        .sign_in_password(who.into(), PASSWORD.into(), device())
         .await
         .unwrap();
     let (engine, recorder) = started(url, data_dir, tokens);
@@ -1866,6 +1871,145 @@ async fn a_reply_edited_on_two_devices_is_two_with_their_quotes(db: PgPool) {
     }
 }
 
+/// Begun on one Device, and opened again and sent from another, to somebody else's Mailbox. What
+/// arrives there has the quote with its picture, and both files.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_forward_with_files_reaches_another_person_in_a_thread_of_its_own(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let eve = office.somebody_else().await;
+    let plans: Vec<u8> = (0..1_500_000_u32).map(|n| (n % 251) as u8).collect();
+    let original = office.sent_plans(&plans, &[&mac, &phone]).await;
+    assert_eq!(mac.here(&original), [""; 0]);
+
+    let draft = Uuid::now_v7();
+    let begun = mac.forward(draft, &original).await;
+    let expected = DraftContent {
+        subject: "Fwd: Plans".into(),
+        ..DraftContent::default()
+    };
+    assert_eq!(begun.content, expected);
+    let header = "---------- Forwarded message ----------\n\
+        From: Ada Lovelace <ada@example.org>\nDate: 4 Dec 2026 at 09:00\nSubject: Plans\n\
+        To: Joel <joel@example.com>, bob@example.org\nCc: cat@example.org";
+    assert_eq!(begun.quote.unwrap().attribution, header);
+    let files = [
+        ("plans.pdf".into(), "application/pdf".into(), plans.clone()),
+        (
+            "notes.txt".into(),
+            "text/plain; charset=utf-8".into(),
+            b"Notes".to_vec(),
+        ),
+    ];
+    assert_eq!(mac.files(draft), files);
+    let content = DraftContent {
+        to: EVE.into(),
+        ..begun.content
+    };
+    mac.type_content(draft, content.clone()).await;
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    // Nothing was typed, so a list shows what the original says.
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["The plans."], &[]).await;
+        let draft = device.messages(LabelRole::Drafts).remove(0);
+        assert_eq!(draft.attachments.len(), 2);
+        assert_ne!(draft.thread_id, original.thread_id);
+    }
+
+    let message = phone.messages(LabelRole::Drafts).remove(0).id;
+    let opening = phone.engine.open_draft(phone.mailbox, message);
+    let opened = opening.await.unwrap();
+    assert_eq!(opened.content, content);
+    assert_eq!(opened.quote.unwrap().attribution, header);
+    assert_eq!(phone.files(opened.id), files);
+    let content = DraftContent {
+        text: "What do you think?".into(),
+        ..content
+    };
+    phone.type_content(opened.id, content).await;
+    phone.send(opened.id).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["What do you think?"]).await;
+        let sent = device.messages(LabelRole::Sent).remove(0);
+        let thread = device.store.thread(device.mailbox, sent.thread_id).unwrap();
+        assert_eq!(thread.len(), 1);
+        let [original] = &device.messages(LabelRole::Inbox)[..] else {
+            panic!("the original is where it was");
+        };
+        assert!(!original.flags.contains(&Flag::Answered));
+    }
+    let answered: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE answered")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(answered, 0);
+
+    office.hand_over().await;
+    let handed = office.handed();
+    assert_eq!(
+        (handed.len(), &handed[0].recipients[..]),
+        (1, &[EVE.to_owned()][..])
+    );
+    let raw = format!(
+        "X-Rspamd-Action: no action\r\nX-Spamd-Result: default: False [0.40 / 15.00];\r\n{}",
+        handed[0].message
+    );
+    let parsed = posthouse_mime::parse(raw.as_bytes());
+    assert_eq!((parsed.in_reply_to, parsed.references), (vec![], vec![]));
+    office.deliver_raw(raw, EVE).await;
+    let has_it = || !eve.messages(LabelRole::Inbox).is_empty();
+    eve.recorder.wait_for(has_it).await;
+    let came = eve.messages(LabelRole::Inbox).remove(0);
+    assert_eq!(
+        (&*came.subject, &*came.snippet),
+        ("Fwd: Plans", "What do you think?")
+    );
+    let attached = eve.attached(&came).await;
+    let bare = |(name, _, holds): &(String, String, Vec<u8>)| (name.clone(), holds.clone());
+    assert!(attached.iter().map(bare).eq(files.iter().map(bare)));
+    let body = eve.engine.body(eve.mailbox, came.id, false).await.unwrap();
+    for said in ["From: Ada Lovelace", "The plans.", "posthouse-part://"] {
+        assert!(body.html.contains(said), "{said}: {}", body.html);
+    }
+}
+
+/// One Device can't reach the server as the files come, and goes on once it can. Taking a file out
+/// is kept, wherever the draft is opened.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_forward_waits_out_a_lost_connection_and_goes_without_a_file_taken_out(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let plans = vec![7; 1_500_000];
+    let original = office.sent_plans(&plans, &[&mac, &phone]).await;
+    mac.engine
+        .body(mac.mailbox, original.id, false)
+        .await
+        .unwrap();
+    let draft = Uuid::now_v7();
+    mac.line.cut();
+    let offline = mac
+        .engine
+        .begin_forward(mac.mailbox, draft, original.id, 0)
+        .await;
+    assert_eq!(offline.map(|_| ()), Err(EngineError::Offline));
+    assert_eq!(mac.files(draft), []);
+    mac.come_back();
+
+    let begun = mac.forward(draft, &original).await;
+    let taking_out = mac
+        .engine
+        .remove_file(mac.mailbox, draft, begun.files[0].id);
+    taking_out.await.unwrap();
+    mac.engine.save_draft(mac.mailbox, draft).await.unwrap();
+    phone.until_it_shows(&["The plans."], &[]).await;
+    let there = phone.open(phone.messages(LabelRole::Drafts)[0].id).await;
+    let names: Vec<String> = phone.files(there).into_iter().map(|file| file.0).collect();
+    assert_eq!(names, ["notes.txt"]);
+}
+
+/// Somebody else's Address, and what they sign in with.
+const EVE: &str = "eve@elsewhere.example";
+
 /// A server with a Mailbox that may send, and a stand-in for the outbound Postfix.
 struct Office {
     server: Server,
@@ -2045,6 +2189,71 @@ impl Office {
         devices[0].messages(LabelRole::Inbox).remove(0)
     }
 
+    /// A Device of somebody else, whose Mailbox is in another Workspace.
+    async fn somebody_else(&self) -> OnLine {
+        let conn = &mut setup(&self.server.db).await;
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (sign_in_address, password_hash) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(EVE)
+        .bind(password::hash_password(PASSWORD).await)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        let mailbox = mailbox_for(conn, user, "Elsewhere", EVE).await;
+        let line = Line::to(&self.server).await;
+        let dir = self.dir.path().join("eve");
+        let (engine, recorder) = signed_in_as(EVE, &line.url, dir).await;
+        OnLine {
+            store: engine.store().unwrap(),
+            engine,
+            recorder,
+            line,
+            mailbox,
+        }
+    }
+
+    async fn deliver_raw(&self, raw: String, to: &str) {
+        let outcomes = Ingest::new(self.server.db.clone(), self.server.storage.clone())
+            .deliver(Bytes::from(raw), &[to.to_owned()])
+            .await;
+        assert_eq!(outcomes, [Outcome::Delivered]);
+    }
+
+    /// Mail that has a picture in its text and two files, of which the first holds this, once these
+    /// Devices have it.
+    async fn sent_plans(&self, plans: &[u8], devices: &[&OnLine]) -> Message {
+        let mut encoded = Vec::new();
+        posthouse_mime::encode_lines(plans, &mut encoded);
+        let encoded = String::from_utf8(encoded).unwrap();
+        let raw = format!(
+            "From: Ada Lovelace <ada@example.org>\r\n\
+             To: Joel <{ADDRESS}>, bob@example.org\r\n\
+             Cc: cat@example.org\r\n\
+             Subject: Plans\r\n\
+             Message-ID: <plans@example.org>\r\n\
+             Date: Fri, 04 Dec 2026 09:00:00 +0000\r\n\
+             X-Rspamd-Action: no action\r\n\
+             X-Spamd-Result: default: False [0.40 / 15.00];\r\n\
+             Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+             --m\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n\
+             <p>The plans.</p><img src=\"cid:a\">\r\n\
+             --b\r\nContent-Type: image/png\r\nContent-ID: <a>\r\n\r\n\
+             a picture\r\n--b--\r\n\
+             --m\r\nContent-Type: application/pdf; name=plans.pdf\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n\
+             --m\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Content-Disposition: attachment; filename=notes.txt\r\n\r\nNotes\r\n--m--\r\n"
+        );
+        self.deliver_raw(raw, ADDRESS).await;
+        for device in devices {
+            let has_it = || !device.messages(LabelRole::Inbox).is_empty();
+            device.recorder.wait_for(has_it).await;
+        }
+        devices[0].messages(LabelRole::Inbox).remove(0)
+    }
+
     /// Runs every job that is due.
     async fn hand_over(&self) {
         while let Some(ran) = jobs::run_next(&self.server.db, &self.kinds).await.unwrap() {
@@ -2151,6 +2360,13 @@ impl OnLine {
                 .starts_with("On 4 Dec 2026 at 09:00, Ada")
         );
         begun.content
+    }
+
+    async fn forward(&self, draft: Uuid, original: &Message) -> OpenDraft {
+        let forwarding = self
+            .engine
+            .begin_forward(self.mailbox, draft, original.id, 0);
+        forwarding.await.unwrap()
     }
 
     async fn type_content(&self, draft: Uuid, content: DraftContent) {
