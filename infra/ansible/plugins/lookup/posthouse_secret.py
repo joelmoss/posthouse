@@ -13,8 +13,9 @@ DOCUMENTATION = r"""
 name: posthouse_secret
 short_description: Read a secret from Google Secret Manager
 description:
-  - Reads each named secret with C(gcloud secrets versions access), signed in
-    as whoever ran C(gcloud auth login) on this machine. Nothing is cached and
+  - Reads each named secret with C(gcloud secrets versions access), as the
+    account given, or as whichever one gcloud has active. It must have signed in
+    on this machine with C(gcloud auth login). Nothing is cached and
     no cloud credential reaches the server; Secret Manager's audit log records
     every read.
   - Returns each value exactly as stored, which must be UTF-8 text. Store
@@ -31,6 +32,12 @@ options:
     type: str
     vars:
       - name: posthouse_secrets_project
+  account:
+    description:
+      - The Google account to read them as, whichever one gcloud has active.
+    type: str
+    vars:
+      - name: posthouse_secrets_account
   version:
     description: Which version to read.
     type: str
@@ -67,6 +74,7 @@ class LookupModule(LookupBase):
     def run(self, terms, variables=None, **kwargs):
         self.set_options(var_options=variables, direct=kwargs)
         project = self.get_option("project")
+        account = self.get_option("account")
         version = self.get_option("version")
         default = self.get_option("default")
         if not project:
@@ -81,23 +89,29 @@ class LookupModule(LookupBase):
                 "posthouse_secret needs gcloud, the Google Cloud CLI, on this machine."
             )
 
-        return [self._read(gcloud, project, name, version, default) for name in terms]
+        return [self._read(gcloud, project, account, name, version, default) for name in terms]
 
     @staticmethod
-    def _read(gcloud, project, name, version, default):
+    def _read(gcloud, project, account, name, version, default):
         # --quiet and no input: gcloud fails at once, with its reason on
         # stderr, instead of waiting for an answer to a prompt nobody sees.
+        command = [
+            gcloud,
+            "secrets",
+            "versions",
+            "access",
+            version,
+            f"--secret={name}",
+            f"--project={project}",
+            "--quiet",
+        ]
+        sign_in = "gcloud auth login"
+        if account:
+            command.append(f"--account={account}")
+            # It leaves the account that other work uses active.
+            sign_in += f" {account} --no-activate"
         result = subprocess.run(
-            [
-                gcloud,
-                "secrets",
-                "versions",
-                "access",
-                version,
-                f"--secret={name}",
-                f"--project={project}",
-                "--quiet",
-            ],
+            command,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
@@ -111,7 +125,7 @@ class LookupModule(LookupBase):
             raise AnsibleLookupError(
                 f"Couldn't read the secret {name} from Google Secret Manager in "
                 f"{project}: {error} (if "
-                "the sign-in has run out, run gcloud auth login)"
+                f"the sign-in has run out, run {sign_in})"
             )
         # Decoded by hand, not with text=True, which would turn \r\n into \n.
         try:

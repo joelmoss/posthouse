@@ -61,6 +61,31 @@ def test_returns_the_latest_version_exactly(gcloud):
     ]
 
 
+def test_reads_as_the_account_given_whichever_is_active(gcloud, monkeypatch):
+    monkeypatch.setenv("CLOUDSDK_CORE_ACCOUNT", "someone@elsewhere.example")
+
+    lookup(
+        "hcloud-token",
+        variables={
+            "posthouse_secrets_project": "secrets-project",
+            "posthouse_secrets_account": "operator@example.com",
+        },
+    )
+
+    assert "--account=operator@example.com" in gcloud.read_text().splitlines()
+
+
+def test_says_how_to_sign_in_as_the_account_given(gcloud):
+    with pytest.raises(AnsibleError, match="gcloud auth login operator@example.com --no-activate"):
+        lookup(
+            "signed-out",
+            variables={
+                "posthouse_secrets_project": "secrets-project",
+                "posthouse_secrets_account": "operator@example.com",
+            },
+        )
+
+
 def test_keeps_carriage_returns(gcloud):
     values = lookup("crlf", variables={"posthouse_secrets_project": "secrets-project"})
 

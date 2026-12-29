@@ -42,7 +42,7 @@ bin/dns --apply  # show what would change, ask, then change it
   `dnscontrol-version`;
 - `posthouse-ops` beside this repository, as for `bin/provision`, or
   `POSTHOUSE_OPS` set to its checkout;
-- a `gcloud` sign-in that can read `cloudflare-dns-token` from Secret Manager:
+- a `gcloud` sign-in, as `posthouse_secrets_account` in its settings, that can read `cloudflare-dns-token` from Secret Manager:
   a Cloudflare token with DNS edit and zone read on both zones, used only
   from the Mac. The server's own `cloudflare-token` can edit only
   `posthousemail.net`'s DNS.

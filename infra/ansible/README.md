@@ -301,7 +301,8 @@ like this:
 
 The **`posthouse_secret`** lookup (`plugins/lookup/`) does the reading. It
 runs `gcloud secrets versions access` with Joel's own `gcloud` sign-in, so no
-cloud credential ever reaches a server. Secret Manager's audit log records
+cloud credential ever reaches a server. It reads as `posthouse_secrets_account`,
+whichever account `gcloud` has active. Secret Manager's audit log records
 each read. An optional secret takes a default, given only when Secret
 Manager says the secret doesn't exist:
 `lookup('posthouse_secret', 'sentry-dsn', default='')`. Store each secret
@@ -318,7 +319,7 @@ same tailnet with MagicDNS on, and `posthouse-ops` cloned beside this
 repository (or set `POSTHOUSE_OPS` to its path), with its `rspamd/` overlay.
 
 ```sh
-gcloud auth login        # when the sign-in has run out
+gcloud auth login <posthouse_secrets_account> --no-activate   # when the sign-in has run out
 bin/provision --public   # a new server, or one that has fallen off the tailnet
 bin/provision --check --diff
 bin/provision

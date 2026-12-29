@@ -55,6 +55,10 @@ if [[ -z "$project" ]]; then
   exit 1
 fi
 
+# As the account the settings name, whichever one gcloud has active.
+account="$(sed -n 's/^posthouse_secrets_account: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$settings")"
+if [[ -n "$account" ]]; then export CLOUDSDK_CORE_ACCOUNT="$account"; fi
+
 # On a line of its own, so a failed read stops the script here.
 token="$(gcloud secrets versions access latest --secret=cloudflare-dns-token --project="$project")"
 

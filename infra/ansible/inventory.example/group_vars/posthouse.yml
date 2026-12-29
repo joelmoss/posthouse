@@ -3,6 +3,8 @@
 
 # The Google Cloud project that holds the secrets in Secret Manager.
 posthouse_secrets_project: example-secrets-project
+# The Google account that reads them, whichever one gcloud has active.
+posthouse_secrets_account: operator@example.com
 
 # The tailnet's DNS name, from the DNS page of Tailscale's admin console.
 # Servers are reached as <first part of host name>.<this>.
