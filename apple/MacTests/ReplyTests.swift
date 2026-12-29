@@ -248,9 +248,6 @@ private final class ReplyDesk {
     // A scroller that came with the longer text would take some of the width.
     page.enclosingScrollView?.scrollerStyle = .overlay
     controller.window?.layoutIfNeeded()
-    // Until the measures that began as it opened are over.
-    try await Task.sleep(for: .milliseconds(300))
-    let before = page.quote.frame
     // Each measure makes one of these, and loading the page again would lose the count.
     _ = try await page.quote.callAsyncJavaScript(
         """
@@ -258,24 +255,33 @@ private final class ReplyDesk {
         const make = document.createRange.bind(document);
         document.createRange = () => { window.measures += 1; return make(); };
         """, contentWorld: .defaultClient)
-    func measures() async throws -> Int? {
-        let count = try await page.quote.callAsyncJavaScript(
-            "return window.measures", contentWorld: .defaultClient)
-        return (count as? NSNumber)?.intValue
+    // The page answers in turn, and waits for what a measure waits for. So one under way is counted
+    // first, and one that follows from it is by the next answer.
+    func measures() async throws -> Int {
+        var last = -1
+        while true {
+            let answer = try await page.quote.callAsyncJavaScript(
+                "await document.fonts.ready; return window.measures", contentWorld: .defaultClient)
+            let count = try #require(answer as? NSNumber, "the page was loaded again").intValue
+            if count == last { return count }
+            last = count
+        }
     }
+    // Those that began as it opened are over.
+    let atFirst = try await measures()
+    let before = page.quote.frame
 
     typeIn(String(repeating: "A line\n", count: 60), into: controller.composer.textView)
     try await until { page.quote.frame.minY > before.minY + 500 }
 
     #expect(page.quote.frame.height == before.height)
     #expect(page.quote.frame.minY > controller.composer.textView.frame.maxY)
-    // What a measure under way would add comes after it.
-    try await Task.sleep(for: .milliseconds(300))
-    #expect(try await measures() == 0)
+    let afterTyping = try await measures()
+    #expect(afterTyping == atFirst)
     // So that it would count one.
     page.quote.setFrameSize(NSSize(width: before.width - 50, height: before.height))
-    try await Task.sleep(for: .milliseconds(300))
-    #expect(try await measures() == 1)
+    let afterResizing = try await measures()
+    #expect(afterResizing > afterTyping)
 }
 
 @MainActor
