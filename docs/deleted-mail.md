@@ -115,11 +115,11 @@ policy must say so, or a clean-up must be built first
 ([ADR 0032](adr/0032-what-outlasts-a-deletion-and-what-a-restore-undoes.md)).
 
 **So does what a report said.** Deleting the message, or the
-[report](sending-mail.md#telling-the-sender) itself, leaves both of the rows above.
-They go only with the Delivery. A Suppressed address stays even then. A report is a Message of its own too, with the
-recipients' addresses in it, and Postfix's holds the headers of the message it is
-about, and often its text. Deleting that message doesn't delete the report, which
-lasts until it is deleted itself.
+[report](sending-mail.md#telling-the-sender) itself, leaves `failed_recipients` and
+`delivery_reports`. They go only with the Delivery. A Suppressed address stays even then. A report is a Message of its own too, with
+the recipients' addresses in it, and Postfix's holds the headers of the message it is about, and
+often its text. Deleting that message doesn't delete the report, which lasts until it is deleted
+itself.
 
 **Why 32 days.** pgBackRest keeps 14 days of nightly backups. The last one
 holding a deleted row can be a day old when the next is taken, and goes only

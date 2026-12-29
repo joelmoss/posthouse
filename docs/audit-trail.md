@@ -40,8 +40,8 @@ for which History, and `turned_on_at` when. Of a Delivery, only `state` is
 shown, since the rest of its row holds who the message is from and to.
 
 A [Suppressed address](sending-mail.md#suppressed-addresses) is a row of `suppressed_addresses`. An
-entry says for which Workspace one was added or cleared, and when. The actor is `ingest` when a report
-added it, and gives the reason when an operator cleared it. Whose address it is shows only as
+entry says for which Workspace one was added or cleared, and when. The actor is `ingest` when a
+report added it, and gives the reason when an operator cleared it. Whose address it is shows only as
 `"[secret]"` in the trail, as a secret column does, and as "not shown" on the page, since a message
 was to them.
 

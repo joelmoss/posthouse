@@ -536,9 +536,9 @@ mail to such addresses harms the sending IP for everyone. The code is in
 - another server's reply that refuses it for good, 500 to 599.
 
 Nothing else does: not a full mailbox (`5.2.2`), mail refused as spam (`5.7.1`), a failure that may
-pass (`4.x.x`), a refusal with no reason (`5.0.0`), or a reason of Postfix's own, which has no reply.
-Nor does a report that comes to port 25, whatever is in it, or the server's own report. So an address
-whose server takes the mail and sends a report later isn't suppressed.
+pass (`4.x.x`), a refusal with no reason (`5.0.0`), or a reason of Postfix's own, which has no
+reply. Nor does a report that comes to port 25, whatever is in it, or the server's own report. So an
+address whose server takes the mail and sends a report later isn't suppressed.
 
 **An Address that a Receiving Domain of ours doesn't have counts.** Its mail goes to
 [our own port 25](#mail-to-our-own-domains), whose `550 5.1.1` is another server's reply to the
@@ -549,31 +549,31 @@ before, until an operator clears it.
 
 - **It is per Workspace,** so one customer's mistake never blocks another's mail. It holds for every
   Mailbox of the Workspace.
-- **It outlives** the Delivery, the report and the Mailbox, and goes with the Workspace. Nothing on it
-  expires.
+- **It outlives** the Delivery, the report and the Mailbox, and goes with the Workspace. Nothing on
+  it expires.
 - **Case is ignored,** and nothing else is: `ann+news@example.org` and `ann@example.org` are two
   addresses.
 - **It is written in the transaction that files the report,** so once for each report. Postfix
   bringing the same one again after an operator cleared the address doesn't suppress it again.
-- **After a restore,** what was suppressed since the backup isn't on it, and what was cleared since is
-  on it again.
+- **After a restore,** what was suppressed since the backup isn't on it, and what was cleared since
+  is on it again.
 
 **A send to one is refused whole,** though only one recipient is suppressed, Bcc included. A Device
-is told which, in the problem's [`addresses`](specs/sync-protocol.md#10-errors-and-busy-servers), and
-the draft stays as it was. `send-file` names them on the operator's screen. No log says who they are.
-The answer to a Device is kept with its Action for 90 days, addresses included.
+is told which, in the problem's [`addresses`](specs/sync-protocol.md#10-errors-and-busy-servers),
+and the draft stays as it was. `send-file` names them on the operator's screen. No log says who they
+are. The answer to a Device is kept with its Action for 90 days, addresses included.
 
-**Once the report is filed, no new Delivery goes to the address,** from any Mailbox of the Workspace.
-A send shares a lock on the Workspace's row while it asks and makes the Delivery, and filing such a
-report takes that lock for itself. A Delivery made before that isn't stopped. If it is still waiting,
-it goes to all its recipients.
+**Once the report is filed, no new Delivery goes to the address,** from any Mailbox of the
+Workspace. A send shares a lock on the Workspace's row while it asks and makes the Delivery, and
+filing such a report takes that lock for itself. A Delivery made before that isn't stopped. If it is
+still waiting, it goes to all its recipients.
 
 **A send first tried before a restore isn't refused for it,** as it isn't for a pause, since the
 message may have gone and the person would send it again. It becomes an
 [uncertain Delivery](#one-a-device-tried-before-a-restore). If an operator then runs
 `resend-delivery`, its job asks again whether the Workspace may send and its Domain is ready, but
-not who is suppressed. So it goes to the Suppressed address too, as any resent Delivery does. If that
-would do harm, close it as not sent.
+not who is suppressed. So it goes to the Suppressed address too, as any resent Delivery does. If
+that would do harm, close it as not sent.
 
 ### Clearing one
 

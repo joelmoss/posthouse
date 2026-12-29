@@ -1428,8 +1428,8 @@ too:
 | `bad-message` | A line among its headers is no header, or there is a `Sender` header or one that begins with `Resent-`. The engine never builds such a message, so this is a bug. |
 
 Neither `title` nor `detail` ever holds an address, or anything a message says. `addresses` alone
-does, and only with `suppressed-address`. It has each recipient that is why, once, as the message has
-it, for the app to show and never to log:
+does, and only with `suppressed-address`. It has each recipient that is why, once, as the message
+has it, for the app to show and never to log:
 
 ```json
 {
