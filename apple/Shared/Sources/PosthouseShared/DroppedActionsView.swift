@@ -9,6 +9,8 @@ public struct DroppedActionsView: View {
     /// No more lines than this. Each can be long, and more would leave no room for the list in the
     /// smallest window.
     private static let mostLines = 2
+    /// Nor more characters than this, for the same reason, unless one line alone has more.
+    private static let mostText = 520
 
     public init(session: Session, openDraft: @escaping (Int64) -> Void = { _ in }) {
         self.session = session
@@ -80,7 +82,7 @@ public struct DroppedActionsView: View {
     }
 
     /// One line for each, the messages that weren't sent first, and then the newest first. Past a
-    /// few, the last says how many more there were. `addresses` are those of the Mailboxes to name.
+    /// few, or if they are long, the last says how many more there were. `addresses` are those of the Mailboxes to name.
     static func lines(
         for dropped: [DroppedAction], addresses: [Uuid: String] = [:]
     ) -> [Line] {
@@ -89,13 +91,15 @@ public struct DroppedActionsView: View {
         }
         let newest = Array(dropped.reversed())
         let inOrder = newest.filter { $0.unsent != nil } + newest.filter { $0.unsent == nil }
-        let shown = dropped.count > mostLines ? mostLines - 1 : dropped.count
-        var lines = inOrder.prefix(shown).map { action in
+        var lines = inOrder.prefix(mostLines).map { action in
             let hasDraft = action.unsent?.draft != nil
             return Line(
                 text: action.explanation(in: address(of: action)),
                 draft: hasDraft ? action.position : nil)
         }
+        let isTooMuch = lines.reduce(0) { $0 + $1.text.count } > mostText
+        let shown = dropped.count > mostLines || isTooMuch ? mostLines - 1 : dropped.count
+        lines = Array(lines.prefix(shown))
         let rest = inOrder.dropFirst(shown)
         guard !rest.isEmpty else { return lines }
         let unsent = rest.count { $0.unsent != nil }
@@ -210,6 +214,8 @@ extension UnsentReason {
         case .tooManyRecipients:
             "It’s to more than 1,000 people. The message is in Drafts. Take some of them out, then "
                 + "send it again."
+        case .suppressedAddresses(let addresses):
+            Self.explanation(ofSuppressed: addresses)
         case .tooLarge:
             "It’s too large. What you wrote is still on this Mac. Make it shorter, then send it "
                 + "again."
@@ -223,5 +229,22 @@ extension UnsentReason {
             "The server refused it: \(title). The message is still a draft, so you can change it "
                 + "and send it again."
         }
+    }
+
+    /// There can be a thousand, each as long as whoever wrote it liked. Once those named are put
+    /// right, sending it again names the next.
+    private static func explanation(ofSuppressed addresses: [String]) -> String {
+        let one = addresses.count == 1
+        let names = addresses.prefix(3).map { $0.shortenedInside(to: 40) }
+        let more = addresses.count - names.count
+        let list = names + (more > 0 ? [more == 1 ? "1 other" : "\(more) others"] : [])
+        let who = list.formatted(.list(type: .and))
+        let gone = one ? "doesn’t exist" : "don’t exist"
+        let what =
+            one
+            ? "Correct the address or take it out, then send it again. If it does exist,"
+            : "Correct those addresses or take them out, then send it again. If they do exist,"
+        return "\(who) \(gone), so the message wasn’t sent to anybody. It’s in Drafts. \(what) "
+            + "write to postmaster@posthouse.email."
     }
 }

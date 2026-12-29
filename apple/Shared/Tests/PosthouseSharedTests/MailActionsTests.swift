@@ -1103,6 +1103,7 @@ private func unsent(
         .alreadySent, .draftChanged, .draftInTrash, .sendingNotAllowed, .fromNotAllowed,
         .domainNotReady, .noRecipients, .badRecipients, .tooManyRecipients, .tooLarge, .mailboxGone,
         .tooOld, .other(title: "That address is blocked"),
+        .suppressedAddresses(addresses: ["ann@example.org"]),
     ]
     let said = reasons.map { unsent($0).explanation() }
     #expect(Set(said).count == reasons.count)
@@ -1115,6 +1116,52 @@ private func unsent(
     #expect(said[12].contains("The server refused it: That address is blocked."))
     #expect(unsent(.tooOld, subject: "").explanation().hasPrefix("“No Subject” wasn’t sent. "))
     #expect(unsent(.tooOld, subject: nil).explanation().hasPrefix("A message wasn’t sent. "))
+}
+
+/// It names them, as far as there is room, and says what to do about them.
+@MainActor
+@Test func aMessageToAddressesThatDontExistNamesThem() {
+    func said(_ addresses: String...) -> String {
+        unsent(.suppressedAddresses(addresses: addresses)).explanation()
+    }
+    #expect(
+        said("Ann@example.org")
+            == "“Lunch” wasn’t sent. Ann@example.org doesn’t exist, so the message wasn’t sent to "
+            + "anybody. It’s in Drafts. Correct the address or take it out, then send it again. If "
+            + "it does exist, write to postmaster@posthouse.email.")
+    #expect(
+        said("a@example.org", "b@example.org")
+            == "“Lunch” wasn’t sent. a@example.org and b@example.org don’t exist, so the message "
+            + "wasn’t sent to anybody. It’s in Drafts. Correct those addresses or take them out, "
+            + "then send it again. If they do exist, write to postmaster@posthouse.email.")
+    // How a list is joined goes by the Mac's region.
+    for (count, others) in [(4, "and 1 other don’t exist"), (1000, "and 997 others don’t exist")] {
+        let many = (1...count).map { "person\($0)@example.org" }
+        let text = unsent(.suppressedAddresses(addresses: many)).explanation()
+        #expect(text.contains("sent. person1@example.org, person2@example.org, person3@"))
+        #expect(text.contains(others))
+        #expect(!text.contains("person4"))
+    }
+
+    let long = String(repeating: "a", count: 300) + "@example.org"
+    #expect(said(long).contains("aaa…"))
+    #expect(said(long).contains("@example.org doesn’t exist"))
+    #expect(said(long, long, long, long).count < 380)
+}
+
+/// Two long ones would leave no room for the list in the smallest window.
+@MainActor
+@Test func twoLongMessagesNotSentTakeOneLineAndACount() {
+    let short = unsent(.suppressedAddresses(addresses: ["ann@example.org"]), at: 1)
+    let many = (1...20).map { "person\($0)@example.org" }
+    let long = unsent(.suppressedAddresses(addresses: many), at: 2)
+
+    #expect(DroppedActionsView.lines(for: [short, short]).map(\.draft) == [1, 1])
+    let lines = DroppedActionsView.lines(for: [long, long])
+    #expect(lines.map(\.draft) == [2, nil])
+    #expect(lines[1].text == "1 other message wasn’t sent either. Look in Drafts.")
+    // Nothing is counted when there is only one, however long.
+    #expect(DroppedActionsView.lines(for: [long]).count == 1)
 }
 
 /// A message that somebody thinks has gone matters more than a star, however many of those came

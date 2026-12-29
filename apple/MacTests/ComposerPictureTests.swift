@@ -383,21 +383,11 @@ func aDraftsWindowLooksRight(appearance: NSAppearance.Name) throws {
         "the snapshots were recorded on macOS \(snapshotMacOS)"),
     arguments: [NSAppearance.Name.aqua, .darkAqua])
 func aMessageThatWasntSentLooksRight(appearance: NSAppearance.Name) async throws {
-    _ = NSApplication.shared
-    let content = DraftContent(to: "", cc: "", bcc: "", subject: "", text: "")
     func star(_ position: Int64) -> DroppedAction {
         DroppedAction(
             position: position, add: [.starred], remove: [], addLabels: [], removeLabels: [],
             labelChange: nil, messageCount: 1, subject: "Lunch", savesDraft: false,
             reason: .tooOld)
-    }
-    func unsent(_ position: Int64, _ subject: String, _ why: UnsentReason) -> DroppedAction {
-        let draft = StrandedDraft(
-            mailboxId: UUID(), draft: OpenDraft(id: UUID(), content: content))
-        return DroppedAction(
-            position: position, add: [], remove: [], addLabels: [], removeLabels: [],
-            labelChange: nil, messageCount: 1, subject: subject, savesDraft: false,
-            reason: .tooOld, unsent: Unsent(why: why, draft: draft))
     }
     let long = String(repeating: "A subject that goes on ", count: 9)
     let lunch = "Lunch on Thursday?"
@@ -406,9 +396,55 @@ func aMessageThatWasntSentLooksRight(appearance: NSAppearance.Name) async throws
         [unsent(1, long, .sendingNotAllowed), unsent(2, long, .alreadySent)],
         [star(1), star(2)] + (3...5).map { unsent($0, lunch, .draftInTrash) },
     ]
+    try await expectNoticesLookRight(
+        lists, in: appearance, testName: "aMessageThatWasntSentLooksRight")
+}
+
+/// The notice over messages to addresses that don't exist, at the list's smallest: to one, two of
+/// those, to many, and two to several that are very long, with long subjects.
+@MainActor
+@Test(
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
+func aMessageToAddressesThatDontExistLooksRight(appearance: NSAppearance.Name) async throws {
+    let lunch = "Lunch on Thursday?"
+    let one = UnsentReason.suppressedAddresses(addresses: ["ann@example.org"])
+    let names = ["ann", "bob", "cat"] + (4...20).map { "person\($0)" }
+    let many = UnsentReason.suppressedAddresses(addresses: names.map { "\($0)@example.org" })
+    let longName = String(repeating: "somebody", count: 30) + "@example.org"
+    let long = UnsentReason.suppressedAddresses(addresses: Array(repeating: longName, count: 5))
+    let longSubject = String(repeating: "A subject that goes on ", count: 9)
+    let lists = [
+        [unsent(1, lunch, one)],
+        [unsent(1, lunch, one), unsent(2, "Dinner", one)],
+        [unsent(1, lunch, many)],
+        [unsent(1, longSubject, long), unsent(2, longSubject, long)],
+    ]
+    try await expectNoticesLookRight(
+        lists, in: appearance, testName: "aMessageToAddressesThatDontExistLooksRight")
+}
+
+private func unsent(_ position: Int64, _ subject: String, _ why: UnsentReason) -> DroppedAction {
+    let content = DraftContent(to: "", cc: "", bcc: "", subject: "", text: "")
+    let draft = StrandedDraft(mailboxId: UUID(), draft: OpenDraft(id: UUID(), content: content))
+    return DroppedAction(
+        position: position, add: [], remove: [], addLabels: [], removeLabels: [],
+        labelChange: nil, messageCount: 1, subject: subject, savesDraft: false,
+        reason: .tooOld, unsent: Unsent(why: why, draft: draft))
+}
+
+/// Checks the picture of a list with each of these over it, side by side.
+@MainActor
+private func expectNoticesLookRight(
+    _ lists: [[DroppedAction]], in appearance: NSAppearance.Name, testName: String
+) async throws {
     // What the toolbar leaves of the smallest window.
+    _ = NSApplication.shared
     let size = NSSize(width: 280, height: 428)
-    let all = NSView(frame: NSRect(x: 0, y: 0, width: 3 * size.width + 20, height: size.height))
+    let width = CGFloat(lists.count) * (size.width + 10) - 10
+    let all = NSView(frame: NSRect(x: 0, y: 0, width: width, height: size.height))
     all.appearance = NSAppearance(named: appearance)
     all.wantsLayer = true
     all.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -427,13 +463,13 @@ func aMessageThatWasntSentLooksRight(appearance: NSAppearance.Name) async throws
         try await until {
             all.layoutSubtreeIfNeeded()
             return session.droppedActions.count == dropped.count
-                && controller.scrollView.frame.height < 300
+                && controller.scrollView.frame.height < 320
         }
     }
     // Some of the list always shows.
     #expect(controllers.allSatisfy { $0.scrollView.frame.height > 60 })
 
-    expectLooksRight(all, in: appearance, testName: "aMessageThatWasntSentLooksRight")
+    expectLooksRight(all, in: appearance, testName: testName)
 }
 
 /// Whether scrollers take room of their own goes by the mouse that the guest finds, which it may do

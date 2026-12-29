@@ -117,6 +117,7 @@ tests=(
   ComposerPictureTests/aDraftThatCantBeSentLooksRight
   ComposerPictureTests/aDraftsWindowLooksRight
   ComposerPictureTests/aMessageThatWasntSentLooksRight
+  ComposerPictureTests/aMessageToAddressesThatDontExistLooksRight
   TwoMailboxesTests/twoMailboxesLookRight
 )
 only=()
