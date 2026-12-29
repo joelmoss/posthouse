@@ -3187,6 +3187,7 @@ dependencies = [
  "posthouse-mime",
  "posthouse-protocol",
  "posthouse-server",
+ "serde_json",
  "sqlx",
  "tempfile",
  "tokio",

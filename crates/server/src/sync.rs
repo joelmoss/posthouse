@@ -181,7 +181,7 @@ async fn load_messages(
                   m.reply_to_addresses AS "reply_to_addresses: Jsonb<Vec<Person>>",
                   m.subject, m.message_id_header, m.snippet,
                   m.attachments AS "attachments: Jsonb<Vec<Attachment>>",
-                  m.read, m.starred, m.answered,
+                  m.read, m.starred, m.answered, m.was_sent,
                   coalesce(array_agg(l.label_id ORDER BY l.label_id)
                                FILTER (WHERE l.label_id IS NOT NULL), '{}') AS "labels!"
            FROM messages m
@@ -226,6 +226,7 @@ async fn load_messages(
                 attachments: row.attachments.0,
                 labels: row.labels,
                 flags,
+                was_sent: Some(row.was_sent),
             };
             (message.id, message)
         })

@@ -137,6 +137,10 @@ pub struct Message {
     /// The IDs of the Labels it carries.
     pub labels: Vec<Uuid>,
     pub flags: Vec<Flag>,
+    /// Whether it is a draft whose message went already, so that sending it needs a yes. `false`
+    /// once somebody has said so. `None` from a server from before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was_sent: Option<bool>,
 }
 
 /// `GET /v1/mailboxes/{id}/labels`: every Label, and the version a first
@@ -380,6 +384,14 @@ pub enum Change {
         base_raw: Option<String>,
         /// The content hash of the raw message to keep.
         raw: String,
+        /// Whether the Device has the draft as one whose message went already. The server goes by
+        /// it only for a draft that it knows nothing of, as after a restore.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        was_sent: bool,
+        /// Whether the person has agreed that this goes though its message went already. From then
+        /// on no Device asks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_repeat: bool,
     },
     /// Sends a draft. It becomes the sent Message: it loses Drafts and gains Sent.
     Send {
@@ -391,6 +403,11 @@ pub enum Change {
         answers: Option<Uuid>,
         /// The history the Device was in when it first tried this send, on every retry.
         first_tried_in: Uuid,
+        /// Whether the person has agreed that this goes though its message went already. With
+        /// `false`, such a draft is refused. An app from before this leaves it out, and isn't
+        /// refused, since it would have no way to ask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        may_repeat: Option<bool>,
     },
 }
 
@@ -494,6 +511,9 @@ pub struct Problem {
     /// With `daily-limit`, the earliest it could be sent, in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,
+    /// With `repeat-not-agreed`, the Mailbox's version as that was so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
 }
 
 /// Addresses that people are to be shown. Its `Debug` says only how many, so they can't reach a log

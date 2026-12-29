@@ -42,6 +42,7 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("Labels made on two Devices", Is("ActionResult")),
     ("Drafts", Is("Action")),
     ("Drafts", Is("ActionResult")),
+    ("A draft whose message went already", Is("Action")),
     ("Sending", Is("Action")),
     ("10. Errors and busy servers", Is("Problem")),
     ("10. Errors and busy servers", Is("Problem")),

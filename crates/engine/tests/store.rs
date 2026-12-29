@@ -72,6 +72,7 @@ fn message(thread_id: Uuid, version: i64, received_at: &str, labels: &[Uuid]) ->
         attachments: vec![],
         labels: labels.to_vec(),
         flags: vec![Flag::Read],
+        was_sent: None,
     }
 }
 

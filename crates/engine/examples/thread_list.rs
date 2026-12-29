@@ -53,6 +53,7 @@ fn message(n: u32, inbox: Uuid) -> Message {
         attachments: n.is_multiple_of(3).then(attachment).into_iter().collect(),
         labels: vec![inbox],
         flags: vec![Flag::Read],
+        was_sent: Some(false),
     }
 }
 

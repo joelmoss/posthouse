@@ -667,6 +667,9 @@ pub enum UnsentReason {
     DraftChanged,
     /// Another Device had moved the draft to Trash.
     DraftInTrash,
+    /// Its message went already, which this Device had yet to hear, so nobody was asked whether it
+    /// goes a second time. Sending the draft asks now.
+    RepeatNotAgreed,
     /// The Workspace may not send.
     SendingNotAllowed,
     /// The address it is from doesn't belong to its Mailbox.
@@ -715,6 +718,7 @@ impl From<&engine_store::DropReason> for UnsentReason {
             Some("already-sent") => UnsentReason::AlreadySent,
             Some("draft-changed") => UnsentReason::DraftChanged,
             Some("draft-in-trash") => UnsentReason::DraftInTrash,
+            Some("repeat-not-agreed") => UnsentReason::RepeatNotAgreed,
             Some("sending-not-allowed") => UnsentReason::SendingNotAllowed,
             Some("from-not-allowed") => UnsentReason::FromNotAllowed,
             Some("domain-in-review") => UnsentReason::DomainInReview,
@@ -1545,6 +1549,7 @@ mod tests {
             attachments: Vec::new(),
             labels: Vec::new(),
             flags: Vec::new(),
+            was_sent: None,
         }
     }
 
@@ -1580,6 +1585,7 @@ mod tests {
                     label_id,
                     addresses: protocol::Addresses::NONE,
                     retry_at: None,
+                    version: None,
                 }),
             })
         };
@@ -1625,6 +1631,7 @@ mod tests {
                     raw: String::new(),
                     answers: None,
                     first_tried_in: Uuid::nil(),
+                    may_repeat: None,
                 },
                 labels: Vec::new(),
                 subject: None,
@@ -1643,6 +1650,7 @@ mod tests {
                     label_id: None,
                     addresses: protocol::Addresses(addresses.to_vec()),
                     retry_at,
+                    version: None,
                 }),
             });
             assert_eq!(dropped.mailbox_id, Some(Uuid::max()));
@@ -1655,6 +1663,7 @@ mod tests {
             ("already-sent", UnsentReason::AlreadySent),
             ("draft-changed", UnsentReason::DraftChanged),
             ("draft-in-trash", UnsentReason::DraftInTrash),
+            ("repeat-not-agreed", UnsentReason::RepeatNotAgreed),
             ("sending-not-allowed", UnsentReason::SendingNotAllowed),
             ("from-not-allowed", UnsentReason::FromNotAllowed),
             ("domain-in-review", UnsentReason::DomainInReview),

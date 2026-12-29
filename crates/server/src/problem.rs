@@ -26,16 +26,18 @@ pub struct Problem {
     label_id: Option<Uuid>,
     /// The recipients that are why, which nothing else here may name.
     addresses: Addresses,
-    retry: Option<Retry>,
+    more: Option<More>,
 }
 
-/// When what was refused may work.
+/// A number that a few of them come with. None has two.
 #[derive(Clone, Copy, Debug)]
-enum Retry {
-    /// After this many seconds, as the `Retry-After` header says.
+enum More {
+    /// What was refused may work after this many seconds, as the `Retry-After` header says.
     After(u64),
-    /// From this moment, in Unix seconds, as the document's `retry_at` says.
+    /// It may work from this moment, in Unix seconds, as the document's `retry_at` says.
     At(i64),
+    /// The version the Mailbox was at as it was refused, as the document's `version` says.
+    Version(i64),
 }
 
 /// Why a sign-in was refused, for the website, which says so on a page
@@ -51,8 +53,8 @@ pub enum SignInRefusal {
 impl Problem {
     /// The refusal this is, if it is one a sign-in gives.
     pub fn sign_in_refusal(&self) -> Option<SignInRefusal> {
-        match (self.kind, self.retry) {
-            (Some("rate-limited"), Some(Retry::After(seconds))) => {
+        match (self.kind, self.more) {
+            (Some("rate-limited"), Some(More::After(seconds))) => {
                 Some(SignInRefusal::Wait(seconds))
             }
             // An address too long to be anyone's is just a wrong one.
@@ -69,7 +71,7 @@ impl Problem {
             detail: None,
             label_id: None,
             addresses: Addresses::NONE,
-            retry: None,
+            more: None,
         }
     }
 
@@ -145,7 +147,7 @@ impl Problem {
             detail: None,
             label_id: None,
             addresses: Addresses::NONE,
-            retry: None,
+            more: None,
         }
     }
 
@@ -159,7 +161,7 @@ impl Problem {
             detail: None,
             label_id: None,
             addresses: Addresses::NONE,
-            retry: None,
+            more: None,
         }
     }
 
@@ -217,6 +219,19 @@ impl Problem {
         )
     }
 
+    /// A send's rejection: the draft's message went already, and nobody was asked whether it goes
+    /// again. The Mailbox is at `version`.
+    pub fn repeat_not_agreed(version: i64) -> Self {
+        Self {
+            more: Some(More::Version(version)),
+            ..Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "repeat-not-agreed",
+                "This message went already, and nobody has agreed that it goes again",
+            )
+        }
+    }
+
     /// An Action's rejection: it names more Messages than one may.
     pub const fn too_many_messages() -> Self {
         Self::new(
@@ -266,7 +281,7 @@ impl Problem {
 
     pub fn rate_limited(retry_after_seconds: u64) -> Self {
         Self {
-            retry: Some(Retry::After(retry_after_seconds)),
+            more: Some(More::After(retry_after_seconds)),
             ..Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate-limited",
@@ -299,7 +314,7 @@ impl Problem {
             detail: None,
             label_id: None,
             addresses: Addresses::NONE,
-            retry: None,
+            more: None,
         }
     }
 }
@@ -316,7 +331,7 @@ impl From<Refused> for Problem {
     fn from(refused: Refused) -> Self {
         let detail = Some(refused.to_string());
         let mut addresses = Addresses::NONE;
-        let mut retry = None;
+        let mut more = None;
         let (kind, title) = match refused {
             Refused::Failed(error) => return Self::internal(error),
             Refused::NotAllowed => ("sending-not-allowed", "Sending isn't allowed"),
@@ -349,7 +364,7 @@ impl From<Refused> for Problem {
             Refused::DailyLimit {
                 retry_at: Some(at), ..
             } => {
-                retry = Some(Retry::At(at));
+                more = Some(More::At(at));
                 (
                     "daily-limit",
                     "The message would pass the limit on how many people can be sent mail in a day",
@@ -363,7 +378,7 @@ impl From<Refused> for Problem {
         Self {
             detail,
             addresses,
-            retry,
+            more,
             ..Self::new(StatusCode::UNPROCESSABLE_ENTITY, kind, title)
         }
     }
@@ -382,9 +397,13 @@ impl From<Problem> for posthouse_protocol::Problem {
             detail: problem.detail,
             label_id: problem.label_id,
             addresses: problem.addresses,
-            retry_at: match problem.retry {
-                Some(Retry::At(at)) => Some(at),
-                Some(Retry::After(_)) | None => None,
+            retry_at: match problem.more {
+                Some(More::At(at)) => Some(at),
+                _ => None,
+            },
+            version: match problem.more {
+                Some(More::Version(version)) => Some(version),
+                _ => None,
             },
         }
     }
@@ -392,7 +411,7 @@ impl From<Problem> for posthouse_protocol::Problem {
 
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
-        let (status, retry) = (self.status, self.retry);
+        let (status, more) = (self.status, self.more);
         let document = posthouse_protocol::Problem::from(self);
         let mut response = (status, Json(document)).into_response();
         let headers = response.headers_mut();
@@ -400,7 +419,7 @@ impl IntoResponse for Problem {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if let Some(Retry::After(seconds)) = retry {
+        if let Some(More::After(seconds)) = more {
             headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         }
         response

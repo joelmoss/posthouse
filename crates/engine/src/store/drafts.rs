@@ -211,10 +211,12 @@ pub(super) struct Written {
     left_out: Vec<LeftOut>,
     /// Whether its message went already, so that sending this is sending it twice.
     pub(super) was_sent: bool,
+    /// Whether the person has agreed to that, and the server has yet to say that it knows.
+    pub(super) may_repeat: bool,
 }
 
 const WRITTEN: &str = r#"SELECT id, mailbox_id, message_id, "from", "to", cc, bcc, subject, text,
-    date, message_id_header, raw, base_raw, history, length, was_sent FROM drafts"#;
+    date, message_id_header, raw, base_raw, history, length, was_sent, may_repeat FROM drafts"#;
 
 impl Written {
     fn read(row: &Row<'_>) -> rusqlite::Result<Written> {
@@ -242,6 +244,7 @@ impl Written {
             is_shortened: false,
             left_out: Vec::new(),
             was_sent: row.get(15)?,
+            may_repeat: row.get(16)?,
         })
     }
 
@@ -295,7 +298,13 @@ impl Written {
             is_shortened,
             left_out,
             was_sent: false,
+            may_repeat: false,
         }))
+    }
+
+    /// Whether the person is to be asked before this goes, since its message went already.
+    pub(super) fn needs_a_yes(&self) -> bool {
+        self.was_sent && !self.may_repeat
     }
 
     pub(super) fn by_id(conn: &Connection, mailbox_id: Uuid, id: Uuid) -> Result<Option<Written>> {
@@ -590,6 +599,7 @@ pub(super) fn message_of(raw: &Raw, hash: &str, message_id: Uuid, now: i64) -> M
         attachments: parsed.attachments,
         labels: Vec::new(),
         flags: Vec::new(),
+        was_sent: None,
     }
 }
 
@@ -890,13 +900,13 @@ impl Writes<'_> {
             draft.message_id = new_header(&draft.from);
         }
         let mut begun = None;
-        let mut was_sent = false;
+        let mut was_sent = self.marked_by_server(mailbox_id, message_id)?;
         if let Some(written) = Written::by_message(self.tx, mailbox_id, message_id)? {
             if written.place(self.tx)? != DraftPlace::Replaced {
                 return Ok(written.open());
             }
             begun = Reply::by_id(self.tx, mailbox_id, written.id)?;
-            was_sent = written.was_sent;
+            was_sent = was_sent.or(Some(written.needs_a_yes()));
             // Another Device has saved it since, and that is what the person sees.
             self.tx
                 .prepare_cached("DELETE FROM drafts WHERE id = ?1")?
@@ -904,9 +914,7 @@ impl Writes<'_> {
         }
         let id = Uuid::now_v7();
         self.begin_draft(id, mailbox_id, message_id, &draft, Some(&opened.hash))?;
-        if was_sent {
-            self.note_sent_already(mailbox_id, message_id)?;
-        }
+        self.set_marks(id, was_sent == Some(true), false)?;
         self.note_length(id, opened.raw.len())?;
         self.keep_opened(mailbox_id, id, opened)?;
         if let Some(begun) = begun {
@@ -1129,6 +1137,9 @@ impl Writes<'_> {
             message_id,
             base_raw,
             raw: message.raw.clone(),
+            // Said as it is sent.
+            was_sent: false,
+            may_repeat: false,
         };
         let position = self.queue(mailbox_id, change, now)?;
         self.tx
@@ -1297,15 +1308,21 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// The server kept the save with this Action ID as a draft of its own. All that is for the text
-    /// of that save, or of one written from it, is for that draft now: the later saves, the changes
-    /// of Labels meant for it, a `send`, and the draft being written. Another window's stay with the
-    /// old one. Returns whether there is a `send` given up, to tell the person of.
+    /// The server kept the save with this Action ID as a draft of its own, and the Mailbox was at
+    /// `version` then. All that is for the text of that save, or of one written from it, is for
+    /// that draft now: the later saves, the changes of Labels meant for it, a `send`, and the draft
+    /// being written. Another window's stay with the old one. Returns whether there is a `send`
+    /// given up, to tell the person of.
     ///
     /// A change of Flags names no text. It is for what the draft showed when it was chosen, which
     /// is what was saved last by then. `drafts_saved_as` keeps when that was one of these, for an
     /// undo.
-    pub(super) fn draft_saved_as(&self, action_id: Uuid, saved: SavedAs) -> Result<bool> {
+    pub(super) fn draft_saved_as(
+        &self,
+        action_id: Uuid,
+        version: i64,
+        saved: SavedAs,
+    ) -> Result<bool> {
         let new = saved.saved_as;
         let found: Option<(Position, Uuid, Uuid)> = self
             .tx
@@ -1456,7 +1473,7 @@ impl Writes<'_> {
             )?
             .execute([mailbox_id, new])?;
         if saved.saved_because == SavedBecause::Sent {
-            self.note_sent_already(mailbox_id, new)?;
+            self.note_sent_already(mailbox_id, new, version)?;
             // A `send` that was given up left this to be saved, and the person was told only why
             // that was.
             let is_told_more = self
@@ -1473,13 +1490,104 @@ impl Writes<'_> {
         Ok(is_dropped)
     }
 
-    /// Notes that the message of what is written here as this draft went already.
-    fn note_sent_already(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<()> {
+    /// Notes that the message of what is written here as this draft went already, as the server
+    /// said of a save or a `send` at `version`. A sync may have brought the draft since, and with
+    /// it that somebody has agreed. Whoever had agreed here knew nothing of the message that went.
+    pub(super) fn note_sent_already(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        version: i64,
+    ) -> Result<()> {
         self.tx
             .prepare_cached(
-                "UPDATE drafts SET was_sent = 1 WHERE mailbox_id = ?1 AND message_id = ?2",
+                "UPDATE drafts SET may_repeat = 0, was_sent = coalesce(
+                   (SELECT was_sent FROM messages
+                    WHERE mailbox_id = ?1 AND id = ?2 AND version >= ?3), 1)
+                 WHERE mailbox_id = ?1 AND message_id = ?2",
             )?
-            .execute([mailbox_id, message_id])?;
+            .execute(params![mailbox_id, message_id, version])?;
+        Ok(())
+    }
+
+    /// What the server's copy of the Message says of whether its message went already, if it does.
+    fn marked_by_server(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Option<bool>> {
+        let said = self
+            .tx
+            .prepare_cached("SELECT was_sent FROM messages WHERE mailbox_id = ?1 AND id = ?2")?
+            .query_row([mailbox_id, message_id], |row| row.get(0))
+            .optional()?;
+        Ok(said.flatten())
+    }
+
+    /// The server says of this Message whether its message went already, and so of what is written
+    /// here as it. Until it has heard that the person agreed, that stands: it may yet come to say
+    /// that the message went.
+    pub(super) fn take_mark(
+        &self,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+        was_sent: bool,
+    ) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "UPDATE drafts SET was_sent = ?3, may_repeat = may_repeat AND (?3 OR EXISTS (
+                   SELECT 1 FROM outbox_drafts d JOIN outbox o ON o.position = d.position
+                   WHERE d.mailbox_id = ?1 AND d.message_id = ?2 AND d.raw = drafts.base_raw
+                     AND d.draft IS NULL AND o.result_version IS NULL))
+                 WHERE mailbox_id = ?1 AND message_id = ?2",
+            )?
+            .execute(params![mailbox_id, message_id, was_sent])?;
+        Ok(())
+    }
+
+    /// The server took the save with this Action ID, and with it that the person had agreed. If it
+    /// has nothing to ask about by then, the yes has done all it was for. Otherwise it stays until
+    /// a sync says that there is nothing any more.
+    pub(super) fn forget_yes(&self, action_id: Uuid) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "UPDATE drafts SET may_repeat = 0
+                 WHERE may_repeat AND NOT was_sent AND (mailbox_id, message_id, base_raw) IN (
+                   SELECT d.mailbox_id, d.message_id, d.raw
+                   FROM outbox_drafts d JOIN outbox o ON o.position = d.position
+                   WHERE o.id = ?1 AND d.draft IS NULL)",
+            )?
+            .execute([action_id])?;
+        Ok(())
+    }
+
+    /// Sets whether the message of what is written as `id` went already, and whether the person has
+    /// agreed that it goes again.
+    pub(super) fn set_marks(&self, id: Uuid, was_sent: bool, may_repeat: bool) -> Result<()> {
+        self.tx
+            .prepare_cached("UPDATE drafts SET was_sent = ?2, may_repeat = ?3 WHERE id = ?1")?
+            .execute(params![id, was_sent, may_repeat])?;
+        Ok(())
+    }
+
+    /// Puts in a save of a draft what the server is to know of its message: that it went already,
+    /// and that the person has agreed that this text goes all the same.
+    pub(super) fn say_marks(&self, mailbox_id: Uuid, change: &mut Change) -> Result<()> {
+        let Change::SaveDraft {
+            message_id,
+            raw,
+            was_sent,
+            may_repeat,
+            ..
+        } = change
+        else {
+            return Ok(());
+        };
+        (*was_sent, *may_repeat) = self
+            .tx
+            .prepare_cached(
+                "SELECT coalesce(max(was_sent), 0), coalesce(max(may_repeat AND base_raw = ?3), 0)
+                 FROM drafts WHERE mailbox_id = ?1 AND message_id = ?2",
+            )?
+            .query_row(params![mailbox_id, &*message_id, &*raw], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
         Ok(())
     }
 
@@ -1508,8 +1616,10 @@ impl Writes<'_> {
             }
             self.tx
                 .prepare_cached(
-                    "UPDATE drafts SET (message_id, message_id_header, date, raw, base_raw, history)
-                       = (SELECT message_id, message_id_header, date, raw, base_raw, history
+                    "UPDATE drafts SET (message_id, message_id_header, date, raw, base_raw, history,
+                                        was_sent, may_repeat)
+                       = (SELECT message_id, message_id_header, date, raw, base_raw, history,
+                                 was_sent, may_repeat
                           FROM drafts WHERE id = ?2)
                      WHERE id = ?1",
                 )?

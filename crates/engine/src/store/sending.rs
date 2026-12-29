@@ -182,6 +182,9 @@ impl Writes<'_> {
     /// One whose message went already fails with [`SendRefusal::AlreadySent`], unless the person has
     /// agreed that it `may_repeat`. Nothing else asks: the draft is another by now, so the server
     /// would send it, and whoever pressed Send may have read what was said before the answer came.
+    ///
+    /// That the person agreed goes with a save, since the text outlasts the `send`, and not every
+    /// `send` reaches the server.
     pub fn send_draft(
         &self,
         mailbox_id: Uuid,
@@ -222,13 +225,12 @@ impl Writes<'_> {
         {
             return Err(Error::SendRefused(SendRefusal::InTrash));
         }
-        if written.was_sent {
-            if !may_repeat {
-                return Err(Error::SendRefused(SendRefusal::AlreadySent));
-            }
-            self.tx
-                .prepare_cached("UPDATE drafts SET was_sent = 0 WHERE id = ?1")?
-                .execute([id])?;
+        if written.needs_a_yes() && !may_repeat {
+            return Err(Error::SendRefused(SendRefusal::AlreadySent));
+        }
+        let has_agreed = may_repeat && !written.may_repeat;
+        if has_agreed {
+            self.set_marks(id, written.was_sent, true)?;
         }
         let has_header = match &written.raw {
             Some(raw) => self.has_own_header(&written, raw)?,
@@ -242,7 +244,7 @@ impl Writes<'_> {
         }
         // One that has gone is saved first, for the server to say if it was sent.
         let is_gone = self.is_gone(&written)?;
-        if !is_dated || !has_header || is_gone {
+        if !is_dated || !has_header || is_gone || has_agreed {
             self.unsave(id)?;
         }
         self.take_back_upload(&written)?;
@@ -258,7 +260,8 @@ impl Writes<'_> {
             saved => saved?,
         };
         let knew_gone = is_gone || self.has_save_of_gone(mailbox_id, written.message_id)?;
-        self.queue_send(mailbox_id, id, now, knew_gone)?;
+        let may_repeat = may_repeat || written.may_repeat;
+        self.queue_send(mailbox_id, id, now, knew_gone, may_repeat)?;
         // Whoever was told that it wasn't sent has seen to it.
         self.tx
             .prepare_cached("DELETE FROM dropped_actions WHERE draft = ?1")?
@@ -314,8 +317,16 @@ impl Writes<'_> {
     }
 
     /// Puts a `send` of what the draft was last saved as at the end of the outbox. `knew_gone` says
-    /// that the store knows its Message has gone.
-    fn queue_send(&self, mailbox_id: Uuid, id: Uuid, now: i64, knew_gone: bool) -> Result<()> {
+    /// that the store knows its Message has gone, and `may_repeat` that the person has agreed that
+    /// it goes though its message went already.
+    fn queue_send(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        now: i64,
+        knew_gone: bool,
+        may_repeat: bool,
+    ) -> Result<()> {
         let written = Written::by_id(self.tx, mailbox_id, id)?.ok_or(Error::DraftGone)?;
         let message_id = written.message_id;
         let hash = written.raw.clone().ok_or(Error::DraftGone)?;
@@ -337,6 +348,7 @@ impl Writes<'_> {
             answers: self.answered_by(mailbox_id, id)?,
             // Said as it is first tried.
             first_tried_in: Uuid::nil(),
+            may_repeat: Some(may_repeat),
         };
         let position = self.queue(mailbox_id, change, now)?;
         self.tx
@@ -389,7 +401,12 @@ impl Writes<'_> {
     /// Notes that the server is about to be asked to apply the save at `position`, so nothing takes
     /// its place from now on. Returns the Action, or `None` if it has been withdrawn, or is of
     /// another raw message than `raw` by now.
-    pub(crate) fn begin_applying(&self, position: Position, raw: &str) -> Result<Option<Action>> {
+    pub(crate) fn begin_applying(
+        &self,
+        mailbox_id: Uuid,
+        position: Position,
+        raw: &str,
+    ) -> Result<Option<Action>> {
         let is_there = self
             .tx
             .prepare_cached("UPDATE outbox_drafts SET tried = 2 WHERE position = ?1 AND raw = ?2")?
@@ -401,7 +418,9 @@ impl Writes<'_> {
             .tx
             .prepare_cached("SELECT action FROM outbox WHERE position = ?1")?
             .query_row([position], |row| row.get(0))?;
-        Ok(Some(serde_json::from_str(&action)?))
+        let mut action: Action = serde_json::from_str(&action)?;
+        self.say_marks(mailbox_id, &mut action.change)?;
+        Ok(Some(action))
     }
 
     /// Sets when the send at `position` was first tried, in its Action too, which has the nil UUID
@@ -483,6 +502,15 @@ impl Writes<'_> {
             )?;
             self.copy_files(written.id, spare)?;
             self.copy_reply(written.id, spare)?;
+            // What the person agreed to is for what they sent.
+            self.tx
+                .prepare_cached(
+                    "UPDATE drafts SET (was_sent, may_repeat)
+                       = (SELECT was_sent, may_repeat FROM drafts WHERE id = ?1)
+                     WHERE id = ?2",
+                )?
+                .execute([written.id, spare])?;
+            self.set_marks(written.id, false, false)?;
             self.tx
                 .prepare_cached("UPDATE outbox_drafts SET draft = ?2 WHERE draft = ?1")?
                 .execute([written.id, spare])?;
@@ -540,11 +568,16 @@ impl Writes<'_> {
         let Some(written) = Written::by_id(self.tx, mailbox_id, send.draft)? else {
             return Ok(None);
         };
-        if matches!(reason, DropReason::Rejected(problem) if problem.name() == Some("already-sent"))
-        {
-            self.tx
-                .prepare_cached("UPDATE drafts SET was_sent = 1 WHERE id = ?1")?
-                .execute([written.id])?;
+        if let DropReason::Rejected(problem) = reason {
+            match problem.name() {
+                Some("already-sent") => self.set_marks(written.id, true, false)?,
+                // It stays the draft it was, which another Mac may have been asked about since.
+                Some("repeat-not-agreed") => {
+                    let version = problem.version.unwrap_or(i64::MAX);
+                    self.note_sent_already(mailbox_id, message_id, version)?;
+                }
+                _ => {}
+            }
         }
         // Its save was given up too, so it is to be saved as it is.
         if written.raw.as_ref() != Some(&send.raw) {
@@ -735,9 +768,14 @@ impl Writes<'_> {
     /// Puts a send that hasn't been tried at the end of the outbox, behind a save just queued of
     /// its draft, for what that says.
     fn send_later(&self, mailbox_id: Uuid, message_id: Uuid, send: &Sending) -> Result<()> {
+        let may_repeat: Option<bool> = self
+            .tx
+            .prepare_cached("SELECT action ->> '$.may_repeat' FROM outbox WHERE position = ?1")?
+            .query_row([send.position], |row| row.get(0))?;
         self.withdraw_send(mailbox_id, message_id, send.position)?;
         // Its draft is another by now, or one made again, and nothing is known of that.
-        self.queue_send(mailbox_id, send.draft, send.queued_at, false)
+        let may_repeat = may_repeat == Some(true);
+        self.queue_send(mailbox_id, send.draft, send.queued_at, false, may_repeat)
     }
 
     /// [`Writes::send_later`], for a draft that a restore lost and that was saved again as `raw`.

@@ -57,14 +57,14 @@ store.write(move |w| {
 | `last_me` | What the last `/v1/me` said: the User the store belongs to, and the server's History. A sign-in records it before the first sync. It is empty in an older store until its next `/v1/me` |
 | `mailboxes` | Each Mailbox from `/v1/me`, all its Addresses, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
 | `labels` | Each Label, as the protocol sends it, and after which Action it came |
-| `messages` | Each Message as the server last described it, with every field in section 6 of the sync spec, the History that says so, and where the outbox stood when another Device's text came into a draft |
+| `messages` | Each Message as the server last described it, with every field in section 6 of the sync spec, the History that says so, and where the outbox stood when another Device's text came into a draft. `was_sent` is `NULL` if the server hasn't said |
 | `message_labels` | The Labels each Message carries |
 | `threads` | One row for a Thread's Messages in Trash and one for the rest, if it has any, with the outbox laid over them |
 | `view_threads` | One row per Label and Thread in which any Message carries that Label, with the newest `received_at` among those Messages, and which of the Thread's rows the View lists. A Message in Trash counts only towards Trash |
 | `outbox` | The Actions taken here, in order, until each one's result has synced, with that result, and where the outbox stood when the person chose it, if that was earlier |
 | `outbox_messages` | The Messages each Action in the outbox names |
 | `outbox_drafts` | The `save_draft`s and `send`s in the outbox, with what each one's Message says, and whether it has been tried. For a `send`, also which row of `drafts` it sends, and the History it was first tried in. For a [reply](#replies), also the Message whose Thread it shows in |
-| `drafts` | Each draft being written here, as typed, the hash of the raw message that holds all of it, if one was queued or opened, that of the one it was written from, and the History the server had it in, if its Mailbox has gone |
+| `drafts` | Each draft being written here, as typed, the hash of the raw message that holds all of it, if one was queued or opened, that of the one it was written from, and the History the server had it in, if its Mailbox has gone. Also whether [its message went already](#sending), and whether the person has agreed that it goes twice |
 | `drafts_meant` | Which text of a draft each of the last 1,000 changes of drafts' Labels was for, and what it is by now, for an undo |
 | `drafts_saved_as` | The last 1,000 times that the server kept a save as another Message: which it was and is, and the positions in the outbox where what it showed was that save or one written from it |
 | `drafts_forgotten` | The last position in the outbox that a row since dropped from `drafts_meant` or `drafts_saved_as` was for |
@@ -707,14 +707,29 @@ message goes out once or not at all, and until the server has taken it, its text
   too large, or if it is in Trash. For a bad address it says which field and what was typed there.
   `send_refusal(content)` says so of the people alone, before anything is asked or kept. What only
   the server knows, such as whether the Workspace may send, comes as a rejection.
-- **A message that went already** isn't sent a second time without asking. The server says so of a
-  save (`sent`) or of a `send` (`already-sent`), and the text is then a draft of its own, which the
-  server would send. So `was_sent` in `drafts` notes it, in the write that keeps the answer.
-  `send_draft` fails with `AlreadySent`, whatever has been typed since, and
-  `send_draft_again(mailbox, id)` is for when the person says yes. What the app last said isn't
+- **A message that went already** isn't sent a second time without asking, on any Mac. The server
+  says so of a save (`sent`) or of a `send` (`already-sent`), and the text is then a draft of its own,
+  which the server would send. `send_draft` fails with `AlreadySent`, whatever has been typed since,
+  and `send_draft_again(mailbox, id)` is for when the person says yes. What the app last said isn't
   enough: the person may have read a notice, or opened the draft from it, before the answer came.
-  The note outlasts a launch and a restore of the server. It is this Mac's alone, so another Device
-  that opens the copy from Drafts doesn't ask.
+- **Whether to ask** is `was_sent` in `drafts`, and nothing else. It is set in the write that keeps
+  the answer, so this Mac asks before any sync, offline, and with a server that doesn't mark drafts.
+  The server [marks the draft too](specs/sync-protocol.md#a-draft-whose-message-went-already). So a
+  draft is opened with what its Message says, and each sync of the Message sets `was_sent` again
+  (`take_mark`). An answer that comes after such a sync is older, and changes nothing
+  (`note_sent_already`). The note outlasts a launch and a restore of the server.
+- **The yes** is `may_repeat` in `drafts`, until a sync says that the server knows. `send_draft_again`
+  always queues a save, though nothing was typed, and that takes the yes to the server. The save is
+  told what `drafts` has only as it is sent (`say_marks`), so what was learnt while it waited counts:
+  if another message has gone by then, the yes is no more. What is typed into the window after that
+  is a new draft, which nobody asks about.
+- **If this Mac had yet to hear** that the message went, nobody was asked. The `send` says so, in
+  `may_repeat`, and the server refuses it with `repeat-not-agreed`. The text stays the draft it is,
+  `was_sent` is set in the write that keeps that answer, and the notice says why it wasn't sent. From
+  then on Send asks. What `may_repeat` says is what was so as the person pressed Send, and stays the
+  same whichever draft the `send` goes to. A `send` queued by an engine from before this is taken for
+  one that nobody was asked about, though that engine may have asked. So the person may be asked
+  twice, and the message doesn't go twice without a question.
 - **One write** queues the last save, if there is anything to save, and the `send` behind it. So if
   the app is killed, there is either an open draft with all its text or a `send` that waits.
 - **It is dated when the person sends it.** A draft last changed over a minute before is saved again
@@ -793,7 +808,9 @@ draft again takes it off the list.
   return, it is saved again under the ID it had, at the next launch if not before, though the server
   had it when the Mailbox went: another Device may have changed or deleted the draft since.
 - If a later save of the text is answered with `sent`, the notice says that from then on, whatever
-  it said before. The text is a draft of its own by then, so sending it asks first.
+  it said before. The text is a draft of its own by then, so sending it asks first, on any Mac.
+- However it was given up, a yes to sending a message twice holds, and no Mac asks about that draft
+  again.
 - One that has waited over 90 days is given up before anything else is sent, in the pass and in
   `sync/uploads.rs` alike, since the server need not know by then that it took it. An upload, a
   refresh of the tokens or a Mac that sleeps can come after that. So `act`, which posts every

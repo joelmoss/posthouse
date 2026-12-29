@@ -1105,7 +1105,7 @@ private func unsent(
         .tooOld, .other(title: "That address is blocked"),
         .suppressedAddresses(addresses: ["ann@example.org"]),
         .dailyLimit(retryAt: nil), .dailyLimit(retryAt: .distantPast),
-        .dailyLimit(retryAt: .distantFuture), .domainInReview, .domainRefused,
+        .dailyLimit(retryAt: .distantFuture), .domainInReview, .domainRefused, .repeatNotAgreed,
     ]
     let said = reasons.map { unsent($0).explanation() }
     #expect(Set(said).count == reasons.count)
@@ -1288,6 +1288,7 @@ private func unsent(
         ([.draftInTrash], "\(either) Look in Trash."),
         ([.tooOld], "\(either) Look in Sent first, in case it went, then in Drafts."),
         ([.alreadySent], "\(either) Look in Sent first, in case it went, then in Drafts."),
+        ([.repeatNotAgreed], "\(either) Look in Sent first, in case it went, then in Drafts."),
         ([.tooLarge], "\(either) \(here)"),
         ([.mailboxGone], "\(either) \(here)"),
         ([.draftChanged, .other(title: "No")], "\(both) Look in Drafts."),

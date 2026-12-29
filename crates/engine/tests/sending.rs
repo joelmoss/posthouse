@@ -239,6 +239,7 @@ async fn a_draft_is_sent_once_its_last_save_is_answered_and_never_in_one_batch()
         raw: raw.clone(),
         answers: None,
         first_tried_in: mac.server.history(),
+        may_repeat: Some(false),
     };
     assert_eq!(send.change, expected);
     let batches = mac.server.requests_to("/actions").len();
@@ -2551,6 +2552,8 @@ async fn a_draft_told_of_as_sent_by_an_older_app_asks_too() {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch(
             "ALTER TABLE drafts DROP COLUMN was_sent;
+             ALTER TABLE drafts DROP COLUMN may_repeat;
+             ALTER TABLE messages DROP COLUMN was_sent;
              PRAGMA user_version = 18;",
         )
         .unwrap();
@@ -2685,4 +2688,588 @@ async fn a_change_that_comes_of_age_just_before_it_is_posted_isnt() {
     assert_eq!(dropped.len(), 1);
     assert_eq!(dropped[0].reason, DropReason::TooOld);
     assert_eq!(mac.unsent(), 0);
+}
+
+/// The server says that sending this is sending a message twice, and nothing has changed.
+async fn assert_asks(mac: &Mac, draft: Uuid) {
+    let asks = Err(EngineError::SendRefused(SendRefusal::AlreadySent));
+    assert_eq!(mac.send(draft).await, asks);
+    assert_eq!(mac.waits(), [] as [Uuid; 0]);
+}
+
+async fn say_yes(mac: &Mac, draft: Uuid) {
+    let sending = mac.engine.send_draft_again(mac.mailbox, draft);
+    sending.await.unwrap();
+}
+
+/// A Mac whose draft "hello" was sent elsewhere before it saved "typed since", two more on the same
+/// server, and the draft that text became, which all three have.
+async fn kept_beside_what_went() -> ([Mac; 3], Uuid) {
+    let mac = Mac::new().await;
+    let draft = mac.saved("hello").await;
+    send_elsewhere(&mac, mac.message(draft));
+    mac.type_letter(draft, "typed since").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    let copy = mac.message(draft);
+    let second = Mac::on(&mac.server, mac.mailbox).await;
+    let third = Mac::on(&mac.server, mac.mailbox).await;
+    ([mac, second, third], copy)
+}
+
+/// Whether the server has the draft as one whose message went already.
+fn is_marked(mac: &Mac, message: Uuid) -> bool {
+    let mut is_marked = false;
+    let see = |mailbox: &mut support::FakeMailbox| is_marked = mailbox.is_marked(message);
+    mac.server.edit(mac.mailbox, see);
+    is_marked
+}
+
+/// Has the server refuse the next `send`, for this reason, once `sending` has queued it.
+async fn refuse_send(mac: &Mac, name: &'static str, sending: impl Future<Output = ()>) {
+    let (asked, go_on) = mac.server.gate(sends);
+    sending.await;
+    mac.engine.sync_now();
+    asked.await.unwrap();
+    mac.server.reject_next(name);
+    go_on.send(()).unwrap();
+    mac.settle().await;
+}
+
+/// Only the first Mac was told that the message went. The others have the draft from the server.
+#[tokio::test(start_paused = true)]
+async fn every_mac_asks_before_a_message_that_went_already_goes_again() {
+    let ([first, mut second, third], copy) = kept_beside_what_went().await;
+    let there = second.open(copy).await.id;
+    assert_asks(&second, there).await;
+
+    second.type_letter(there, "more").await;
+    second.save(there).await;
+    second.settle().await;
+    assert_asks(&second, there).await;
+    second.killed().await;
+    second.engine.start();
+    second.settle().await;
+    let there = second.open(copy).await.id;
+    assert_asks(&second, there).await;
+    second.go_offline().await;
+    assert_asks(&second, there).await;
+    assert_eq!(first.went_out(), [""; 0]);
+
+    say_yes(&second, there).await;
+    second.go_online().await;
+    second.settle().await;
+
+    assert_eq!(first.went_out(), ["more"]);
+    for mac in [&first, &second, &third] {
+        mac.settle().await;
+        assert_eq!(mac.listed(LabelRole::Drafts), [""; 0]);
+        assert_eq!(mac.unsent(), 0);
+    }
+}
+
+/// What may become of a send that somebody said yes to, but for going.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    Refused,
+    CalledOff,
+    TooOld,
+    DeletedElsewhere,
+    SaveRefused,
+}
+
+#[tokio::test(start_paused = true)]
+async fn once_somebody_said_yes_no_mac_asks_again_however_that_send_ends() {
+    let ends = [
+        Ends::Refused,
+        Ends::CalledOff,
+        Ends::TooOld,
+        Ends::DeletedElsewhere,
+        Ends::SaveRefused,
+    ];
+    for (end, who) in ends
+        .into_iter()
+        .flat_map(|end| [0, 1, 2].map(|who| (end, who)))
+    {
+        println!("{end:?} {who}");
+        let (macs, copy) = kept_beside_what_went().await;
+        let second = &macs[1];
+        let there = second.open(copy).await.id;
+        // In a window that was open already.
+        macs[0].open(copy).await;
+        if end == Ends::Refused {
+            refuse_send(second, "sending-not-allowed", say_yes(second, there)).await;
+        } else {
+            second.go_offline().await;
+            say_yes(second, there).await;
+            match end {
+                Ends::CalledOff => {
+                    assert_eq!(second.trash(copy).await.changes.len(), 1);
+                }
+                Ends::TooOld => second.clock.sleep_through(Duration::from_secs(91 * 86_400)),
+                Ends::DeletedElsewhere => second.server.delete(second.mailbox, copy),
+                Ends::SaveRefused => second.server.reject_next("bad-request"),
+                Ends::Refused => unreachable!("it was sent above"),
+            }
+            second.go_online().await;
+        }
+        second.settle().await;
+        let draft = second.message(there);
+        if end == Ends::CalledOff {
+            let trash = second.server.label(second.mailbox, LabelRole::Trash);
+            second.server.change(second.mailbox, draft, |message| {
+                message.labels.retain(|label| *label != trash);
+            });
+        }
+        if end == Ends::SaveRefused {
+            second.save(there).await;
+            second.settle().await;
+        }
+        assert_eq!(second.went_out(), [""; 0]);
+        assert!(!is_marked(second, draft));
+
+        let mac = &macs[who];
+        mac.settle().await;
+        let open = mac.open(draft).await.id;
+        mac.send(open).await.unwrap();
+        mac.settle().await;
+        assert_eq!(mac.went_out(), ["typed since"]);
+    }
+}
+
+/// The yes was for the message that had gone by then. Another goes before the server hears of it.
+#[tokio::test(start_paused = true)]
+async fn a_yes_isnt_for_a_message_that_went_since() {
+    for has_typed in [true, false] {
+        let ([_first, second, third], copy) = kept_beside_what_went().await;
+        let there = second.open(copy).await.id;
+        second.go_offline().await;
+        if has_typed {
+            second.type_letter(there, "more").await;
+        }
+        say_yes(&second, there).await;
+        send_elsewhere(&second, copy);
+        second.go_online().await;
+        second.settle().await;
+
+        assert!(says_sent(&second.dropped()[0].reason));
+        assert_eq!(second.went_out(), [""; 0]);
+        assert_asks(&second, there).await;
+        third.settle().await;
+        let there = third.open(second.message(there)).await.id;
+        assert_asks(&third, there).await;
+    }
+}
+
+/// The server refused the send, so it is the Mac that makes a draft of the text.
+#[tokio::test(start_paused = true)]
+async fn the_draft_kept_of_a_send_refused_as_sent_already_asks_on_every_mac() {
+    let mac = Mac::new().await;
+    let other = Mac::on(&mac.server, mac.mailbox).await;
+    let draft = mac.saved("hello").await;
+    send_elsewhere(&mac, mac.message(draft));
+    mac.send(draft).await.unwrap();
+    mac.settle().await;
+    assert!(matches!(mac.dropped()[0].reason, DropReason::Rejected(_)));
+
+    other.settle().await;
+    let there = other.open(mac.message(draft)).await.id;
+    other.assert_asks_before_a_second_copy(there, "hello").await;
+}
+
+/// A restore loses the draft, that the first was sent, and that anything was deleted. A Mac that
+/// has it, though only from the server, brings it back for the rest.
+#[tokio::test(start_paused = true)]
+async fn a_draft_that_a_restore_lost_asks_on_every_mac_once_one_has_saved_it_again() {
+    for who in [0, 1] {
+        for has_agreed in [false, true] {
+            let (macs, copy) = kept_beside_what_went().await;
+            let (mac, third) = (&macs[who], &macs[2]);
+            let open = mac.open(copy).await.id;
+            if has_agreed {
+                refuse_send(mac, "sending-not-allowed", say_yes(mac, open)).await;
+            }
+            mac.restore_server(Vec::new());
+            mac.server.edit(mac.mailbox, |mailbox| {
+                mailbox.sent.clear();
+                mailbox.deleted.clear();
+                mailbox.deleted_marked.clear();
+            });
+            mac.idle_after(|| mac.engine.refresh_mailboxes()).await;
+            mac.settle().await;
+            assert_eq!(mac.on_server(), ["typed since"]);
+
+            third.idle_after(|| third.engine.refresh_mailboxes()).await;
+            third.settle().await;
+            let there = third.open(mac.message(open)).await.id;
+            for (mac, open) in [(mac, open), (third, there)] {
+                if has_agreed {
+                    continue;
+                }
+                assert_asks(mac, open).await;
+            }
+            if has_agreed {
+                third.send(there).await.unwrap();
+                third.settle().await;
+                assert_eq!(third.went_out(), ["typed since"]);
+            }
+        }
+    }
+}
+
+/// Another Mac has the draft, says yes and is refused, all before the answer that made the draft is
+/// here. What a sync has brought by then is newer.
+#[tokio::test(start_paused = true)]
+async fn an_answer_later_than_somebodys_yes_doesnt_ask_again() {
+    let mac = Mac::new().await;
+    let other = Mac::on(&mac.server, mac.mailbox).await;
+    let draft = mac.saved("hello").await;
+    let sent = mac.message(draft);
+    send_elsewhere(&mac, sent);
+    let (answering, go_on) = mac.server.gate_answer(saves);
+    mac.type_letter(draft, "typed since").await;
+    mac.save(draft).await;
+    answering.await.unwrap();
+    let copy = *mac.server.drafts(mac.mailbox).keys().next().unwrap();
+    assert!(is_marked(&mac, copy));
+
+    other.settle().await;
+    let there = other.open(copy).await.id;
+    refuse_send(&other, "sending-not-allowed", say_yes(&other, there)).await;
+    mac.engine.sync_now();
+    let store = mac.store();
+    let has_it = || {
+        let thread = store.thread(mac.mailbox, copy).unwrap();
+        thread.iter().any(|message| message.was_sent == Some(false))
+    };
+    mac.recorder.until(has_it).await;
+    go_on.send(()).unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.message(draft), copy);
+    mac.send(draft).await.unwrap();
+    mac.settle().await;
+    assert_eq!(mac.went_out(), ["typed since"]);
+}
+
+/// A server from before this says nothing of any draft. The Mac that it told asks all the same,
+/// until somebody there says yes, and no other can know.
+#[tokio::test(start_paused = true)]
+async fn with_an_older_server_the_mac_it_told_asks() {
+    let mut mac = Mac::new().await;
+    let forget = |mailbox: &mut support::FakeMailbox| mailbox.knows_no_marks = true;
+    mac.server.edit(mac.mailbox, forget);
+    let other = Mac::on(&mac.server, mac.mailbox).await;
+    let draft = mac.saved("hello").await;
+    send_elsewhere(&mac, mac.message(draft));
+    mac.type_letter(draft, "typed since").await;
+    mac.save(draft).await;
+    mac.settle().await;
+    let copy = mac.message(draft);
+    assert_asks(&mac, draft).await;
+    // Any sync may bring the draft again.
+    mac.server.mark_read(mac.mailbox, copy);
+    mac.settle().await;
+    mac.killed().await;
+    mac.engine.start();
+    mac.settle().await;
+    assert_asks(&mac, draft).await;
+
+    refuse_send(&mac, "sending-not-allowed", say_yes(&mac, draft)).await;
+    mac.server.mark_read(mac.mailbox, copy);
+    mac.settle().await;
+    assert_eq!(mac.shown(copy).was_sent, None);
+    other.settle().await;
+    let there = other.open(copy).await.id;
+    refuse_send(&other, "sending-not-allowed", async {
+        other.send(there).await.unwrap();
+    })
+    .await;
+    mac.send(draft).await.unwrap();
+    mac.settle().await;
+    assert_eq!(mac.went_out(), ["typed since"]);
+}
+
+/// Three Macs that have the draft "hello", whose message never went as far as any knows.
+async fn on_three_macs() -> ([Mac; 3], Uuid) {
+    let mac = Mac::new().await;
+    let draft = mac.saved("hello").await;
+    let message = mac.message(draft);
+    let second = Mac::on(&mac.server, mac.mailbox).await;
+    let third = Mac::on(&mac.server, mac.mailbox).await;
+    ([mac, second, third], message)
+}
+
+/// The server comes to know that the draft's message went already, as when a save that it kept so
+/// is asked for again once the draft it was for has been sent.
+fn mark(mac: &Mac, message: Uuid) {
+    let set = |message: &mut Message| message.was_sent = Some(true);
+    mac.server.change(mac.mailbox, message, set);
+}
+
+/// The person is told that this wasn't sent, since nobody was asked.
+fn assert_told_nobody_agreed(mac: &Mac, draft: Uuid, text: &str) {
+    let dropped = mac.dropped();
+    let DropReason::Rejected(problem) = &dropped[0].reason else {
+        panic!("{dropped:?}")
+    };
+    assert_eq!(problem.name(), Some("repeat-not-agreed"));
+    mac.assert_told(draft, text, &dropped[0].reason);
+}
+
+/// What becomes of the save before a send that the server refuses for want of a yes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Saves {
+    /// There is none.
+    Nothing,
+    Taken,
+    Changed,
+    Deleted,
+    /// This Mac knew that the draft had gone, and not that its message had.
+    KnownDeleted,
+}
+
+/// Nobody could be asked as this was sent: the server alone knew, and the Mac was offline. It is
+/// refused, and from then on Send asks, on every Mac, until somebody says yes.
+#[tokio::test(start_paused = true)]
+async fn a_send_queued_before_the_server_said_that_it_went_already_is_refused_and_asks() {
+    for saves in [
+        Saves::Nothing,
+        Saves::Taken,
+        Saves::Changed,
+        Saves::Deleted,
+        Saves::KnownDeleted,
+    ] {
+        println!("{saves:?}");
+        let ([_first, second, third], message) = on_three_macs().await;
+        let there = second.open(message).await.id;
+        second.go_offline().await;
+        if saves == Saves::KnownDeleted {
+            mark(&second, message);
+            second.server.delete(second.mailbox, message);
+            second.go_online().await;
+            second.settle().await;
+            second.go_offline().await;
+        }
+        let mut text = "hello";
+        if saves != Saves::Nothing {
+            text = "more";
+            second.type_letter(there, text).await;
+        }
+        second.send(there).await.unwrap();
+        if saves != Saves::KnownDeleted {
+            mark(&second, message);
+        }
+        match saves {
+            Saves::Changed => second.save_elsewhere(message, "theirs"),
+            Saves::Deleted => second.server.delete(second.mailbox, message),
+            _ => {}
+        }
+        second.go_online().await;
+        second.settle().await;
+
+        assert_eq!(second.went_out(), [""; 0]);
+        second.assert_kept_as_draft(text);
+        let kept = second.message(there);
+        let is_same = matches!(saves, Saves::Nothing | Saves::Taken);
+        assert_eq!(kept == message, is_same);
+        if saves == Saves::Deleted {
+            assert_eq!(second.dropped()[0].reason, DropReason::DeletedElsewhere);
+        } else {
+            assert_told_nobody_agreed(&second, there, text);
+        }
+        assert_asks(&second, there).await;
+        third.settle().await;
+        let on_third = third.open(kept).await.id;
+        assert_asks(&third, on_third).await;
+
+        refuse_send(&second, "sending-not-allowed", say_yes(&second, there)).await;
+        third.settle().await;
+        third.send(on_third).await.unwrap();
+        third.settle().await;
+        assert_eq!(third.went_out(), [text]);
+        second.settle().await;
+        assert_eq!(second.waits(), [] as [Uuid; 0]);
+    }
+}
+
+/// The mark is noted with the refusal, so Send asks before any sync, offline and after a launch.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_for_want_of_a_yes_is_enough_to_ask_from_then_on() {
+    let ([_first, mut second, _third], message) = on_three_macs().await;
+    let there = second.open(message).await.id;
+    second.go_offline().await;
+    second.send(there).await.unwrap();
+    mark(&second, message);
+    // No sync gets through.
+    let is_sync = |request: &Request| request.path.ends_with("/changes");
+    second
+        .server
+        .fail_always(is_sync, Duration::ZERO, Some((500, None)));
+    second.server.set_offline(false);
+    second.engine.sync_now();
+    let store = second.store();
+    let is_told = || !store.dropped_actions().unwrap().is_empty();
+    second.recorder.until(is_told).await;
+
+    assert_told_nobody_agreed(&second, there, "hello");
+    assert_asks(&second, there).await;
+    second.server.set_offline(true);
+    second.killed().await;
+    second.engine.start();
+    assert_asks(&second, there).await;
+}
+
+/// Somebody agreed before the server said it, whether that comes before the save or between it and
+/// the send.
+#[tokio::test(start_paused = true)]
+async fn a_yes_queued_before_the_server_said_that_it_went_already_holds() {
+    for after_save in [false, true] {
+        for is_refused in [false, true] {
+            println!("{after_save} {is_refused}");
+            let ([_first, second, third], message) = on_three_macs().await;
+            let there = second.open(message).await.id;
+            second.go_offline().await;
+            say_yes(&second, there).await;
+            if !after_save {
+                mark(&second, message);
+            }
+            let (sending, go_on) = second.server.gate(sends);
+            second.server.set_offline(false);
+            second.engine.sync_now();
+            sending.await.unwrap();
+            if after_save {
+                mark(&second, message);
+            }
+            if is_refused {
+                second.server.reject_next("sending-not-allowed");
+            }
+            go_on.send(()).unwrap();
+            second.settle().await;
+            if is_refused && !after_save {
+                third.settle().await;
+                let there = third.open(message).await.id;
+                third.send(there).await.unwrap();
+                third.settle().await;
+            }
+            let went: &[&str] = if is_refused && after_save {
+                &[]
+            } else {
+                &["hello"]
+            };
+            assert_eq!(second.went_out(), went);
+        }
+    }
+}
+
+/// The yes ends with what it was for, so it isn't there for a mark that comes long after.
+#[tokio::test(start_paused = true)]
+async fn a_yes_that_nothing_needed_isnt_kept() {
+    let ([_first, second, _third], message) = on_three_macs().await;
+    let there = second.open(message).await.id;
+    refuse_send(&second, "sending-not-allowed", say_yes(&second, there)).await;
+    mark(&second, message);
+    second.settle().await;
+    assert_asks(&second, there).await;
+}
+
+/// The answer to the refused send is lost. Another Mac says yes and is refused too, and the answer
+/// that then comes is the first one. What a sync has brought by then is newer.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_heard_later_than_somebodys_yes_doesnt_ask_again() {
+    let ([_first, second, third], message) = on_three_macs().await;
+    let there = second.open(message).await.id;
+    second.go_offline().await;
+    second.send(there).await.unwrap();
+    mark(&second, message);
+    let (answering, go_on) = second.server.gate_answer(sends);
+    second.server.set_offline(false);
+    second.engine.sync_now();
+    answering.await.unwrap();
+    third.settle().await;
+    let on_third = third.open(message).await.id;
+    refuse_send(&third, "sending-not-allowed", say_yes(&third, on_third)).await;
+    assert!(!is_marked(&second, message));
+    second.engine.sync_now();
+    let store = second.store();
+    let has_it = || {
+        let thread = store.thread_of(second.mailbox, message).unwrap().unwrap();
+        let thread = store.thread(second.mailbox, thread).unwrap();
+        thread
+            .iter()
+            .any(|m| m.was_sent == Some(false) && m.version > 0)
+            && store.synced_version(second.mailbox).unwrap()
+                == Some(second.server.version(second.mailbox))
+    };
+    second.recorder.until(has_it).await;
+    go_on.send(()).unwrap();
+    second.settle().await;
+
+    assert_told_nobody_agreed(&second, there, "hello");
+    second.send(there).await.unwrap();
+    second.settle().await;
+    assert_eq!(second.went_out(), ["hello"]);
+}
+
+/// The same Action goes again once its answer was lost, and gets that answer, whether it was taken
+/// or refused.
+#[tokio::test(start_paused = true)]
+async fn a_send_whose_answer_was_lost_gets_the_same_one() {
+    for is_marked in [false, true] {
+        let ([_first, second, _third], message) = on_three_macs().await;
+        let there = second.open(message).await.id;
+        second.go_offline().await;
+        second.send(there).await.unwrap();
+        if is_marked {
+            mark(&second, message);
+        }
+        let (sending, go_on) = second.server.gate(sends);
+        second.server.set_offline(false);
+        second.engine.sync_now();
+        sending.await.unwrap();
+        second.server.lose_next_results();
+        go_on.send(()).unwrap();
+        second.settle().await;
+
+        assert_eq!(second.sent_actions().len(), 1);
+        if is_marked {
+            assert_eq!(second.went_out(), [""; 0]);
+            assert_told_nobody_agreed(&second, there, "hello");
+            assert_asks(&second, there).await;
+        } else {
+            assert_eq!(second.went_out(), ["hello"]);
+            assert_eq!(second.dropped(), []);
+        }
+    }
+}
+
+/// An app from before this queued it, and said nothing of whether anybody was asked. Taken for one
+/// that nobody was asked about, it can't go twice without a question.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_an_older_app_queued_is_refused_too() {
+    let ([_first, mut second, _third], message) = on_three_macs().await;
+    let there = second.open(message).await.id;
+    second.go_offline().await;
+    second.send(there).await.unwrap();
+    let path = second.dir.path().join("engine/store.sqlite");
+    let elsewhere = tempfile::tempdir().unwrap();
+    second.engine = support::mac::open(&second.server, elsewhere.path(), &second.clock).0;
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "UPDATE outbox SET action = json_remove(action, '$.may_repeat');
+         ALTER TABLE drafts DROP COLUMN may_repeat;
+         ALTER TABLE messages DROP COLUMN was_sent;
+         PRAGMA user_version = 19;",
+    )
+    .unwrap();
+    drop(conn);
+    mark(&second, message);
+    second.server.set_offline(false);
+    second.killed().await;
+    second.engine.start();
+    second.settle().await;
+
+    assert_eq!(second.went_out(), [""; 0]);
+    assert_told_nobody_agreed(&second, there, "hello");
+    assert_asks(&second, there).await;
 }

@@ -1231,6 +1231,289 @@ async fn a_draft_sent_elsewhere_before_its_last_save_isnt_sent_again(db: PgPool)
     office.assert_went_once("hello").await;
 }
 
+/// The text of a Mac whose draft another sent is a draft of its own, on each of these Devices.
+/// Returns them, and that draft.
+async fn kept_beside_what_went(office: &Office) -> ([OnLine; 3], Uuid) {
+    let (mac, phone, draft) = office.saved_draft("hello").await;
+    let third = office.device("third").await;
+    let there = phone.open(mac.message_of(draft)).await;
+    mac.line.cut();
+    phone.send(there).await;
+    phone.until_it_shows(&[], &["hello"]).await;
+    mac.type_and_save(draft, "mine").await;
+    mac.come_back();
+    for device in [&mac, &phone, &third] {
+        device.until_it_shows(&["mine"], &["hello"]).await;
+        device.until_marked(true).await;
+    }
+    let copy = mac.message_of(draft);
+    assert_eq!(phone.messages(LabelRole::Drafts)[0].id, copy);
+    ([mac, phone, third], copy)
+}
+
+/// It was only the first that the server told. The second asks however it comes to send it, and
+/// once somebody there says yes it goes once.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_that_went_already_goes_again_only_after_a_yes_on_any_device(db: PgPool) {
+    let office = Office::open(&db).await;
+    let ([mac, phone, third], copy) = kept_beside_what_went(&office).await;
+    let there = phone.open(copy).await;
+    phone.assert_asks(there).await;
+    phone.type_and_save(there, "mine, edited").await;
+    for device in [&phone, &third] {
+        device.until_it_shows(&["mine, edited"], &["hello"]).await;
+    }
+    phone.assert_asks(there).await;
+    phone.line.cut();
+    let phone = office.relaunched("phone", phone).await;
+    let there = phone.open(copy).await;
+    phone.assert_asks(there).await;
+    assert_eq!(office.server.sends_heard(), 1);
+
+    phone.say_yes(there).await;
+    phone.come_back();
+
+    for device in [&mac, &phone, &third] {
+        let sent = ["hello", "mine, edited"];
+        device.until_it_shows(&[], &sent).await;
+        assert_eq!(device.store.dropped_actions().unwrap(), []);
+    }
+    office.hand_over().await;
+    assert_eq!(office.handed().len(), 2);
+    assert_eq!(office.server.sends_heard(), 2);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn no_device_asks_again_once_somebody_said_yes_though_that_send_was_refused(db: PgPool) {
+    let office = Office::open(&db).await;
+    let ([_mac, phone, third], copy) = kept_beside_what_went(&office).await;
+    let waiting = third.open(copy).await;
+    third.assert_asks(waiting).await;
+    let there = phone.open(copy).await;
+    let paused = sending::pause(&db, office.workspace, "looks like spam").await;
+    assert!(paused.unwrap());
+
+    phone.say_yes(there).await;
+
+    assert_eq!(phone.told("sending-not-allowed", "mine").await, there);
+    for device in [&phone, &third] {
+        device.until_marked(false).await;
+    }
+    assert_eq!(office.deliveries().await.len(), 1);
+    office.allow().await;
+    third.send(waiting).await;
+    for device in [&phone, &third] {
+        device.until_it_shows(&[], &["hello", "mine"]).await;
+    }
+    assert_eq!(office.deliveries().await.len(), 2);
+}
+
+/// The backup has the draft, and the third Device first hears of it as it syncs the Mailbox again.
+/// Or it hasn't, and the second Device, which was told only by a sync, brings it back.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_device_that_syncs_again_after_a_restore_asks_too(db: PgPool) {
+    let office = Office::open(&db).await;
+    let ([mac, phone, third], copy) = kept_beside_what_went(&office).await;
+    let there = phone.open(copy).await;
+    mac.engine.stop().await;
+    third.engine.stop().await;
+    let new = office.device("new").await;
+    new.until_marked(true).await;
+    new.line.cut();
+    sqlx::query("UPDATE histories SET timeline = timeline - 1")
+        .execute(&mut setup(&db).await)
+        .await
+        .unwrap();
+    let before = new.store.synced_history(new.mailbox).unwrap();
+    new.come_back();
+    let resynced = || new.store.synced_history(new.mailbox).unwrap() != before;
+    new.recorder.wait_for(resynced).await;
+    new.assert_asks(new.open(copy).await).await;
+    new.engine.stop().await;
+
+    phone.line.cut();
+    office.restore(false).await;
+    phone.come_back();
+    phone.until_it_shows(&["mine"], &[]).await;
+    phone.assert_asks(there).await;
+    let last = office.device("last").await;
+    last.until_marked(true).await;
+    let there = last.open(last.messages(LabelRole::Drafts)[0].id).await;
+    last.assert_asks(there).await;
+}
+
+/// What the phone has done, offline, to a draft that the server then marks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Queued {
+    Send,
+    /// A save goes first, and is taken.
+    SaveTaken,
+    /// Or the draft has another text by then.
+    SaveChanged,
+    /// Or it has been deleted for good.
+    SaveDeleted,
+}
+
+/// The phone couldn't know as it sent this that its message had gone. The server refuses it, and
+/// then the phone asks. Once somebody says yes it goes once, and nobody is asked again.
+async fn a_send_queued_before_the_mark(db: PgPool, queued: Queued) {
+    let office = Office::open(&db).await;
+    let (mac, phone, draft) = office.saved_draft("hello").await;
+    let message = mac.message_of(draft);
+    let there = phone.open(message).await;
+    phone.line.cut();
+    let mut text = "hello";
+    if queued != Queued::Send {
+        text = "more";
+        phone.type_in(there, text).await;
+    }
+    phone.send(there).await;
+    office.mark(message).await;
+    mac.engine.sync_now();
+    mac.until_marked(true).await;
+    if queued == Queued::SaveChanged {
+        mac.type_and_save(draft, "theirs").await;
+        mac.until_it_shows(&["theirs"], &[]).await;
+    }
+    if queued == Queued::SaveDeleted {
+        let trash = mac.label(LabelRole::Trash);
+        mac.change_labels(message, &[trash], &[]).await;
+        let raw = mac.messages(LabelRole::Trash)[0].raw.clone();
+        let unwanted = Unwanted {
+            message_id: message,
+            draft: Some(raw),
+        };
+        let deleting = mac
+            .engine
+            .delete_forever(mac.mailbox, vec![unwanted], vec![]);
+        assert_eq!(deleting.await.unwrap(), [message]);
+        mac.until_it_shows(&[], &[]).await;
+    }
+    phone.come_back();
+
+    if queued == Queued::SaveDeleted {
+        phone.until_it_shows(&[text], &[]).await;
+        let dropped = phone.store.dropped_actions().unwrap();
+        assert_eq!(dropped[0].reason, DropReason::DeletedElsewhere);
+        // Until a sync says so, only the server knows of the copy too. Then this asks by itself.
+        phone.until_marked(true).await;
+    } else {
+        assert_eq!(phone.told("repeat-not-agreed", text).await, there);
+    }
+    assert_eq!(office.deliveries().await, []);
+    phone.assert_asks(there).await;
+    let others: &[&str] = match queued {
+        Queued::SaveChanged => &["theirs"],
+        _ => &[],
+    };
+    phone.say_yes(there).await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(others, &[text]).await;
+    }
+    assert_eq!(phone.store.dropped_actions().unwrap(), []);
+    office.assert_went_once(text).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_send_queued_before_the_server_said_that_it_went_asks(db: PgPool) {
+    a_send_queued_before_the_mark(db, Queued::Send).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_save_and_a_send_queued_before_the_server_said_that_it_went_ask(db: PgPool) {
+    a_send_queued_before_the_mark(db, Queued::SaveTaken).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_send_of_a_copy_of_a_draft_whose_message_went_asks(db: PgPool) {
+    a_send_queued_before_the_mark(db, Queued::SaveChanged).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_send_of_a_draft_deleted_since_its_message_went_asks(db: PgPool) {
+    a_send_queued_before_the_mark(db, Queued::SaveDeleted).await;
+}
+
+/// The refusal reaches the phone only as it asks again, or the yes was there before the mark.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_refusal_whose_answer_was_lost_is_heard_again_and_an_early_yes_holds(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone, draft) = office.saved_draft("hello").await;
+    let message = mac.message_of(draft);
+    let there = phone.open(message).await;
+    phone.line.cut();
+    phone.send(there).await;
+    office.mark(message).await;
+    office.server.lose_next_send(Lost::Answer, &phone.line);
+    phone.come_back();
+    // Heard twice, once it is back.
+    let heard = async {
+        while office.server.sends_heard() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, heard).await.unwrap();
+    phone.line.until_cut().await;
+    phone.come_back();
+    assert_eq!(phone.told("repeat-not-agreed", "hello").await, there);
+    assert_eq!(office.server.sends_heard(), 2);
+    assert_eq!(office.deliveries().await, []);
+    phone.assert_asks(there).await;
+
+    phone.line.cut();
+    phone.say_yes(there).await;
+    // Marked again before the phone is back.
+    office.mark(message).await;
+    phone.come_back();
+    for device in [&mac, &phone] {
+        device.until_it_shows(&[], &["hello"]).await;
+    }
+    office.assert_went_once("hello").await;
+}
+
+/// A Device from before this sends such a draft without a question, and the server takes it. To the
+/// Mac that the server told, a server from before this has said all it needs.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_older_app_and_an_older_server_go_on_as_they_did(db: PgPool) {
+    let office = Office::open(&db).await;
+    let mac = office.older_device("mac").await;
+    let (phone, new) = (
+        office.older_device("phone").await,
+        office.device("new").await,
+    );
+    let draft = Uuid::now_v7();
+    mac.type_and_save(draft, "hello").await;
+    phone.until_it_shows(&["hello"], &[]).await;
+    let there = phone.open(mac.message_of(draft)).await;
+    mac.line.cut();
+    phone.send(there).await;
+    phone.until_it_shows(&[], &["hello"]).await;
+    mac.type_and_save(draft, "mine").await;
+    mac.come_back();
+    for device in [&mac, &phone, &new] {
+        device.until_it_shows(&["mine"], &["hello"]).await;
+    }
+
+    let copy = mac.message_of(draft);
+    assert_eq!(mac.messages(LabelRole::Drafts)[0].was_sent, None);
+    mac.assert_asks(draft).await;
+    new.until_marked(true).await;
+    new.assert_asks(new.open(copy).await).await;
+    // The server has the yes from neither, and takes it from both.
+    let paused = sending::pause(&db, office.workspace, "looks like spam").await;
+    assert!(paused.unwrap());
+    mac.say_yes(draft).await;
+    mac.told("sending-not-allowed", "mine").await;
+    office.allow().await;
+    let there = phone.open(copy).await;
+    phone.send(there).await;
+
+    for device in [&mac, &phone, &new] {
+        device.until_it_shows(&[], &["hello", "mine"]).await;
+    }
+    assert_eq!(office.deliveries().await.len(), 2);
+}
+
 /// The other Device sent it and then deleted the sent Message for good. This one hears only that it
 /// has gone, and its window is still open on it.
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -2183,7 +2466,17 @@ impl Office {
 
     /// Another of Joel's Devices, synced, with a line of its own to the server.
     async fn device(&self, name: &str) -> OnLine {
-        let line = Line::to(&self.server).await;
+        self.device_at(self.server.address, name).await
+    }
+
+    /// The same, where neither it nor the server says whether a draft's message went already. So to
+    /// the server it is an app from before that, and the server is one from before that to it.
+    async fn older_device(&self, name: &str) -> OnLine {
+        self.device_at(self.server.unmarked, name).await
+    }
+
+    async fn device_at(&self, address: SocketAddr, name: &str) -> OnLine {
+        let line = Line::to_address(address).await;
         let (engine, recorder) = signed_in_at(&line.url, self.dir.path().join(name)).await;
         OnLine {
             store: engine.store().unwrap(),
@@ -2342,6 +2635,24 @@ impl Office {
             device.recorder.wait_for(has_it).await;
         }
         devices[0].messages(LabelRole::Inbox).remove(0)
+    }
+
+    /// Marks a draft as one whose message went already, as a save asked for again does once the
+    /// draft it was for has been sent (crates/server/tests/sent_already.rs).
+    async fn mark(&self, message: Uuid) {
+        let marked = sqlx::query(
+            "WITH bumped AS (
+                 UPDATE mailboxes SET version = version + 1 WHERE id = $1 RETURNING version
+             )
+             UPDATE messages m SET was_sent = true, version = bumped.version
+             FROM bumped WHERE m.mailbox_id = $1 AND m.id = $2",
+        )
+        .bind(self.mailbox)
+        .bind(message)
+        .execute(&mut setup(&self.server.db).await)
+        .await
+        .unwrap();
+        assert_eq!(marked.rows_affected(), 1);
     }
 
     /// Runs every job that is due.
@@ -2568,6 +2879,28 @@ impl OnLine {
         self.engine.send_draft(self.mailbox, draft).await.unwrap();
     }
 
+    /// Send asks first, since the message went already.
+    async fn assert_asks(&self, draft: Uuid) {
+        let asked = self.engine.send_draft(self.mailbox, draft).await;
+        let asks = Err(EngineError::SendRefused(SendRefusal::AlreadySent));
+        assert_eq!(asked, asks);
+    }
+
+    async fn say_yes(&self, draft: Uuid) {
+        let sending = self.engine.send_draft_again(self.mailbox, draft);
+        sending.await.unwrap();
+    }
+
+    /// Waits until the one draft here is as the server says: whether its message went already.
+    async fn until_marked(&self, is_marked: bool) {
+        let marks = || -> Vec<Option<bool>> {
+            let drafts = self.messages(LabelRole::Drafts).into_iter();
+            drafts.map(|draft| draft.was_sent).collect()
+        };
+        let is_so = || marks() == [Some(is_marked)];
+        self.recorder.wait_for(is_so).await;
+    }
+
     /// Opens the draft that this Message is, and returns what to call it.
     async fn open(&self, message: Uuid) -> Uuid {
         let opened = self.engine.open_draft(self.mailbox, message).await;
@@ -2687,10 +3020,14 @@ struct Line {
 
 impl Line {
     async fn to(server: &Server) -> Line {
+        Line::to_address(server.address).await
+    }
+
+    async fn to_address(far: SocketAddr) -> Line {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let is_up = watch::Sender::new(true);
-        let (far, up) = (server.address, is_up.subscribe());
+        let up = is_up.subscribe();
         tokio::spawn(async move {
             while let Ok((mut near, _)) = listener.accept().await {
                 let mut up = up.clone();
@@ -2745,6 +3082,43 @@ struct Sends {
     ranges: Mutex<Vec<String>>,
     /// How many bytes of the next are answered before the line is cut, and that line.
     cutting_parts: Mutex<Option<(usize, watch::Sender<bool>)>>,
+}
+
+/// Takes out what a save and a Message say of whether a draft's message went already, on the way
+/// there and back.
+async fn without_marks(mut request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
+    // Or the answer comes compressed.
+    request.headers_mut().remove("accept-encoding");
+    let request = match path.ends_with("/actions") {
+        true => {
+            let (mut parts, body) = request.into_parts();
+            parts.headers.remove("content-length");
+            Request::from_parts(parts, unmarked(body, "/actions").await)
+        }
+        false => request,
+    };
+    let answer = next.run(request).await;
+    if !path.ends_with("/messages") && !path.ends_with("/changes") {
+        return answer;
+    }
+    let (mut parts, body) = answer.into_parts();
+    parts.headers.remove("content-length");
+    Response::from_parts(parts, unmarked(body, "/messages").await)
+}
+
+/// The JSON without the marks of the objects in the list at this pointer.
+async fn unmarked(body: axum::body::Body, list: &str) -> axum::body::Body {
+    let body = to_bytes(body, usize::MAX).await.unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // A problem has no list.
+    let listed = json.pointer_mut(list).and_then(|list| list.as_array_mut());
+    for object in listed.into_iter().flatten() {
+        let object = object.as_object_mut().unwrap();
+        object.remove("was_sent");
+        object.remove("may_repeat");
+    }
+    json.to_string().into()
 }
 
 /// Notes the download of an attachment, and cuts it off if a test asked for that.
@@ -2989,6 +3363,8 @@ impl Logger for Recorder {
 struct Server {
     url: String,
     address: SocketAddr,
+    /// Where nothing is said of whether a draft's message went already.
+    unmarked: SocketAddr,
     db: PgPool,
     storage: Storage,
     sends: Arc<Sends>,
@@ -3083,21 +3459,26 @@ async fn serve(db: &PgPool) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let sends = Arc::<Sends>::default();
-    let app = router(state)
-        .layer(middleware::from_fn_with_state(sends.clone(), lose))
-        .into_make_service_with_connect_info::<SocketAddr>();
-    tokio::spawn(async move {
-        let mut stopping = stopping;
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stopping.wait_for(|stop| *stop).await;
-            })
-            .await
-            .unwrap();
-    });
+    let app = router(state).layer(middleware::from_fn_with_state(sends.clone(), lose));
+    let older = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unmarked = older.local_addr().unwrap();
+    let older_app = app.clone().layer(middleware::from_fn(without_marks));
+    for (listener, app) in [(listener, app), (older, older_app)] {
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
+        let mut stopping = stopping.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopping.wait_for(|stop| *stop).await;
+                })
+                .await
+                .unwrap();
+        });
+    }
     Server {
         url: format!("http://{address}"),
         address,
+        unmarked,
         db: db.clone(),
         storage,
         sends,

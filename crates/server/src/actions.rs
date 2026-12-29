@@ -210,12 +210,20 @@ async fn change(
         Change::SaveDraft {
             message_id,
             base_raw,
-            ..
+            was_sent,
+            may_repeat,
+            raw: _,
         } => {
             let Some(upload) = upload else {
                 return Ok(Err(Problem::raw_not_uploaded()));
             };
-            let saved = drafts::save(held, *message_id, base_raw.as_deref(), upload).await?;
+            let save = drafts::Save {
+                message_id: *message_id,
+                base_raw: base_raw.as_deref(),
+                was_sent: *was_sent,
+                may_repeat: *may_repeat,
+            };
+            let saved = drafts::save(held, &save, upload).await?;
             return Ok(saved.map(|saved| Done {
                 saved,
                 delivery: None,
@@ -226,12 +234,14 @@ async fn change(
             raw,
             answers,
             first_tried_in,
+            may_repeat,
         } => {
             let send = drafts::Send {
                 message_id: *message_id,
                 raw,
                 answers: *answers,
                 lost_history: Some(*first_tried_in).filter(|tried_in| *tried_in != history),
+                may_repeat: *may_repeat,
             };
             return match drafts::send(held, &send, upload, limits).await {
                 Ok(sent) => Ok(Ok(Done {

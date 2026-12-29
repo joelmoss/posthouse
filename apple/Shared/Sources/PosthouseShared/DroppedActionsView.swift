@@ -277,9 +277,9 @@ extension Unsent {
         switch why {
         case .draftInTrash: return .trash
         case .tooLarge, .mailboxGone: return .thisMac
-        case .alreadySent, .draftChanged, .sendingNotAllowed, .fromNotAllowed, .domainInReview,
-            .domainRefused, .domainNotReady, .noRecipients, .badRecipients, .tooManyRecipients,
-            .suppressedAddresses, .dailyLimit, .tooOld, .other:
+        case .alreadySent, .draftChanged, .repeatNotAgreed, .sendingNotAllowed, .fromNotAllowed,
+            .domainInReview, .domainRefused, .domainNotReady, .noRecipients, .badRecipients,
+            .tooManyRecipients, .suppressedAddresses, .dailyLimit, .tooOld, .other:
             return .drafts
         }
     }
@@ -287,7 +287,9 @@ extension Unsent {
 
 extension UnsentReason {
     /// Whether it may be in Sent, from here or from another device.
-    var mayHaveGone: Bool { self == .tooOld || self == .alreadySent }
+    var mayHaveGone: Bool {
+        self == .tooOld || self == .alreadySent || self == .repeatNotAgreed
+    }
 
     /// The soonest that it can be sent, if it has to wait for that.
     var retryAt: Date? {
@@ -326,6 +328,9 @@ extension UnsentReason {
         case .draftInTrash:
             "The draft was moved to Trash on another device. Find it in Trash, choose Message > "
                 + "\(MailMove.takeOutOfTrash.title()), then send it."
+        case .repeatNotAgreed:
+            "This draft’s message had been sent already, so it would have gone a second time. It’s "
+                + "in Drafts, in case you still want to send it."
         case .sendingNotAllowed:
             "Your workspace can’t send mail at the moment. The message is in Drafts. Write to "
                 + "postmaster@posthouse.email from another account to ask why."

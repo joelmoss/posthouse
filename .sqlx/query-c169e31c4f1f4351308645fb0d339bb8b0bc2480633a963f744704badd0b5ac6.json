@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM messages m\n               JOIN message_labels c ON c.mailbox_id = m.mailbox_id AND c.message_id = m.id\n               JOIN labels l ON l.mailbox_id = c.mailbox_id AND l.id = c.label_id\n                    AND l.role = 'drafts'\n               WHERE m.mailbox_id = $1 AND m.id = $2 AND m.was_sent <> $3\n                 AND NOT EXISTS (SELECT 1 FROM deliveries d\n                                 WHERE d.mailbox_id = $1 AND d.message_id = $2)) AS \"news!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "news!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c169e31c4f1f4351308645fb0d339bb8b0bc2480633a963f744704badd0b5ac6"
+}

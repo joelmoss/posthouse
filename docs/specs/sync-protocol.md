@@ -359,7 +359,8 @@ A page that is not the last:
         }
       ],
       "labels": ["0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d20"],
-      "flags": ["read"]
+      "flags": ["read"],
+      "was_sent": false
     }
   ],
   "deleted": [],
@@ -568,6 +569,7 @@ them), each affected Message gets the new `thread_id` and a new version.
 | `attachments` | For each attachment: `part`, `filename`, `type` (MIME type) and `size` in bytes |
 | `labels` | IDs of the Labels it carries |
 | `flags` | The Flags set on it: any of `read`, `starred`, `answered` |
+| `was_sent` | Whether it is [a draft whose message went already](#a-draft-whose-message-went-already). `false` for all other mail, sent mail included. A server from before this leaves it out, which says nothing either way |
 
 The server parses every message when it arrives, so the snippet and the
 attachment list cost it nothing extra, and the list can show them without
@@ -1274,11 +1276,12 @@ new raw message first, then names it:
   `changed`: the Device drops it, keeps the new draft, and tells the person. After `sent`, the
   message has already gone out once. After `deleted`, nobody can tell whether whoever deleted it
   wanted it sent, and a send can't be undone. The new draft would go as a second message, so after
-  `sent` the Device asks the person before it sends that. A send goes on after `deleted` in two cases: it was
-  first tried before a restore, so it may have gone already, or the Device knew that the draft had
-  gone when the person sent it, so they meant to. What it knew no longer counts once the server has
-  been restored, which may have lost that the draft was sent. The Device must still save the draft
-  under its old ID first. Only the server knows whether it was `sent` before it went.
+  `sent` [every Device asks](#a-draft-whose-message-went-already) before it sends that. A send goes
+  on after `deleted` in two cases: it was first tried before a restore, so it may have gone already,
+  or the Device knew that the draft had gone when the person sent it, so they meant to. What it knew
+  no longer counts once the server has been restored, which may have lost that the draft was sent.
+  The Device must still save the draft under its old ID first. Only the server knows whether it was
+  `sent` before it went.
 
 - **After a restore that lost a draft,** the Device saves it again, with the same ID and `base_raw`
   `null`, if it was written or opened there and isn't in Trash. A Resync into another History finds
@@ -1294,6 +1297,59 @@ new raw message first, then names it:
 What the raw message of a draft holds, and what makes the same draft give the same one, is in
 [the engine's page](../engine.md#drafts).
 
+#### A draft whose message went already
+
+A save answered with `sent` leaves a draft whose message has gone out once. The server marks that
+draft, with `was_sent` in its Message, in the transaction that makes it. So every Device that has the
+draft has the mark, however it came by it, and asks the person before sending it.
+
+- **The mark stays with the text.** Later saves, Labels and Trash leave it as it is, whichever Device
+  they are from. A draft that the server makes from a marked one, for a save answered with `changed`
+  or `deleted`, is marked too. The deletion marker of one deleted for good keeps the mark, for as long
+  as there is a marker. If a save's text is in another draft already, `sent` marks that one.
+- **Sending it** takes the mark off, since it is no draft any more.
+- **The yes comes with a save.** Once the person has agreed that the message goes twice, the Device
+  saves the draft with `may_repeat`, though its text may be the same, and puts the `send` behind that.
+  The save takes the mark off whatever draft the text ends up in, so no Device asks about it again.
+  The yes isn't left to the `send`, since many a `send` never reaches the server: the person may call
+  it off, it may be too old, or the save before it may be `deleted`. A save always gets there, as the
+  text does. And a refused `send` writes nothing.
+- **A yes is for the message that had gone by then.** If the save is answered with `sent`, another has
+  gone since, so the new draft is marked all the same.
+- **What a Device knows and the server doesn't** is in `was_sent` of the save. After `already-sent`,
+  the Device makes a new draft of the text by itself. After a restore, it may save a marked draft that
+  the server has lost. The server goes by `was_sent` only for a draft it knows nothing of. Of any
+  other it knows better, since somebody may have said yes and the Device may have yet to hear.
+
+```json
+{
+  "id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d38",
+  "type": "save_draft",
+  "message_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d14",
+  "base_raw": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752",
+  "raw": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752",
+  "was_sent": true,
+  "may_repeat": true
+}
+```
+
+- **Both are left out when they are `false`,** as by an app from before this.
+- **A Device may have yet to hear of the mark** as the person presses Send. It may be offline, or the
+  mark may come to a draft that it has, when `sent` marks one that is there already. So each `send`
+  says in `may_repeat` whether the person had agreed. With `false`, a marked draft is refused with
+  `repeat-not-agreed`, and stays where it is with its mark. The Device notes the mark, tells the
+  person that the message wasn't sent, and asks when they send it again. The problem's `version` is
+  the Mailbox's as that was so. A Device that has synced the draft since goes by what it synced:
+  somebody may have said yes on another.
+- **An app from before this** leaves `may_repeat` out of a `send`, and is never refused for that, since
+  it has no way to ask. So it sends such a draft without a question, as it did.
+- **With a server from before this,** a Device asks only about the drafts whose `sent` or
+  `already-sent` it was told itself. The server passes over the new fields.
+- **What isn't marked:**
+  - A draft that an app from before this makes by itself, after `already-sent` or a restore, since it
+    doesn't say what it knows.
+  - One whose record of being sent a restore has lost. The backup has it as any other draft.
+
 ### Sending
 
 ```json
@@ -1303,7 +1359,8 @@ What the raw message of a draft holds, and what makes the same draft give the sa
   "message_id": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d13",
   "raw": "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752",
   "answers": "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d10",
-  "first_tried_in": "5f0c8d1e-3b7a-4c52-9e64-d1a2b3c4d5e6"
+  "first_tried_in": "5f0c8d1e-3b7a-4c52-9e64-d1a2b3c4d5e6",
+  "may_repeat": false
 }
 ```
 
@@ -1325,7 +1382,9 @@ What the raw message of a draft holds, and what makes the same draft give the sa
   3. If the draft is in Trash, it is rejected with `draft-in-trash`, and stays there. The server
      can't tell whether the person chose to send it before or after someone deleted it. A deletion
      can be undone and a send can't, so the app says how to take it out of Trash.
-  4. If the server doesn't have the raw message, it is rejected with `raw-not-uploaded`, as a save
+  4. If it is [a draft whose message went already](#a-draft-whose-message-went-already), and
+     `may_repeat` is `false`, it is rejected with `repeat-not-agreed`, and stays as it is.
+  5. If the server doesn't have the raw message, it is rejected with `raw-not-uploaded`, as a save
      is.
 - **Then it checks the message,** and whether it [may be sent](../sending-mail.md#who-may-send).
   If not, the send is rejected for one of the [reasons in section
@@ -1369,7 +1428,7 @@ which an operator settles.
 
 - **It isn't rejected for what the restore may have changed,** since the person would then send the
   message again, and it could arrive twice. So never with `draft-changed`, `draft-in-trash`,
-  `sending-not-allowed`, `domain-in-review`, `domain-refused`, `domain-not-ready`,
+  `repeat-not-agreed`, `sending-not-allowed`, `domain-in-review`, `domain-refused`, `domain-not-ready`,
   `suppressed-address`, `daily-limit` or `too-many-for-any-day`. If an operator has it sent, whether
   the Workspace and the Domain may send is checked again, and who is suppressed isn't. Its recipients
   count towards the day the server accepts it.
@@ -1425,6 +1484,7 @@ too:
 | `already-sent` | The draft has a Delivery, even if the sent Message was deleted for good. |
 | `draft-changed` | The draft is gone, is no draft any more, or has another `raw`. |
 | `draft-in-trash` | The draft is in Trash. |
+| `repeat-not-agreed` | The draft's message [went already](#a-draft-whose-message-went-already), and the person wasn't asked whether it goes again. `version` is the Mailbox's then. |
 | `sending-not-allowed` | The Workspace can't send, for example during the receive-only trial, or its sending is paused. |
 | `from-not-allowed` | From isn't exactly one Address that delivers into this Mailbox: one header, with no group in it and nobody without an address. |
 | `domain-in-review` | That Address's Domain has an open [Review](../domain-checks.md#reviews), so a person is to look at it. The message can be sent once that is done. |

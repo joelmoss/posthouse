@@ -33,7 +33,7 @@ pub(crate) async fn delete_forever(
     .await?;
     let named: Vec<Uuid> = drafts.keys().copied().collect();
     let messages = sqlx::query!(
-        r#"SELECT m.id, m.thread_id, m.raw_hash,
+        r#"SELECT m.id, m.thread_id, m.raw_hash, m.was_sent,
                   m.id = ANY($3) AND EXISTS (
                       SELECT 1 FROM deliveries d
                       WHERE d.mailbox_id = m.mailbox_id AND d.message_id = m.id) AS "is_sent!",
@@ -48,12 +48,17 @@ pub(crate) async fn delete_forever(
     .fetch_all(&mut **held)
     .await?;
     let (mut deleting, mut threads) = (Vec::new(), Vec::new());
+    // The drafts among them whose message went already, which a later save may make another of.
+    let mut marked = Vec::new();
     for message in messages {
         let meant = drafts.get(&message.id).map(String::as_str);
         let raw = storage::hex(&message.raw_hash);
         if !message.is_sent && is_to_be_deleted(meant, &raw, &message.labels, roles) {
             deleting.push(message.id);
             threads.push(message.thread_id);
+            if message.was_sent {
+                marked.push(message.id);
+            }
         }
     }
     if deleting.is_empty() {
@@ -80,11 +85,12 @@ pub(crate) async fn delete_forever(
     .execute(&mut **held)
     .await?;
     sqlx::query!(
-        "INSERT INTO deletion_markers (mailbox_id, kind, id, version)
-         SELECT $1, 'message', id, $3 FROM unnest($2::uuid[]) AS deleted (id)",
+        "INSERT INTO deletion_markers (mailbox_id, kind, id, version, was_sent)
+         SELECT $1, 'message', id, $3, id = ANY($4) FROM unnest($2::uuid[]) AS deleted (id)",
         mailbox_id,
         &deleting,
-        version
+        version,
+        &marked
     )
     .execute(&mut **held)
     .await?;

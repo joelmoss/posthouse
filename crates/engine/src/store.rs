@@ -66,6 +66,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0017_replies.sql"),
     include_str!("store/migrations/0018_forwards.sql"),
     include_str!("store/migrations/0019_sent_already.sql"),
+    include_str!("store/migrations/0020_every_mac_asks.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -619,6 +620,7 @@ mod tests {
             attachments: vec![],
             labels: vec![],
             flags: vec![],
+            was_sent: None,
         }
     }
 
@@ -1003,6 +1005,8 @@ mod tests {
             "ALTER TABLE threads DROP COLUMN has_attachments;
              ALTER TABLE bodies DROP COLUMN is_whole;
              ALTER TABLE drafts DROP COLUMN was_sent;
+             ALTER TABLE drafts DROP COLUMN may_repeat;
+             ALTER TABLE messages DROP COLUMN was_sent;
              DROP TABLE reply_files;
              DROP TABLE reply_pictures;
              DROP TABLE replies;
@@ -1175,7 +1179,7 @@ mod tests {
             store
                 .write(move |w| {
                     for n in ids {
-                        w.draft_saved_as(action, saved_as(Uuid::from_u128(0x1000 + n)))?;
+                        w.draft_saved_as(action, 1, saved_as(Uuid::from_u128(0x1000 + n)))?;
                     }
                     Ok(())
                 })
@@ -1267,7 +1271,7 @@ mod tests {
         let (action, message) = store.write(saved_draft).unwrap();
         let at = store.outbox_position().unwrap();
         store
-            .write(move |w| w.draft_saved_as(action, saved_as(copy)))
+            .write(move |w| w.draft_saved_as(action, 1, saved_as(copy)))
             .unwrap();
         // An undo from before does nothing there.
         for (user_id, expected) in [(user, vec![copy]), (other, vec![])] {

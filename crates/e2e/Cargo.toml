@@ -19,6 +19,7 @@ posthouse-engine = { path = "../engine" }
 posthouse-mime = { path = "../mime" }
 posthouse-protocol = { path = "../protocol" }
 posthouse-server = { path = "../server" }
+serde_json = "1.0.154"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-none", "postgres", "uuid", "macros", "migrate"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time"] }

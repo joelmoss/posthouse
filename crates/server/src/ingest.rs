@@ -408,6 +408,7 @@ pub(crate) async fn file(
         thread_id,
         delivered_to: &delivered_to,
         read: filed == Filed::Sent,
+        was_sent: false,
     };
     let version = write.version();
     let message_id = insert(write, mailbox_id, version, parsed, hash, size, new).await?;
@@ -429,6 +430,8 @@ pub(crate) struct NewMessage<'a> {
     pub(crate) thread_id: Uuid,
     pub(crate) delivered_to: &'a [String],
     pub(crate) read: bool,
+    /// Whether it is a draft whose message went already.
+    pub(crate) was_sent: bool,
 }
 
 /// Adds a Message with no Labels, and what it refers to.
@@ -445,9 +448,9 @@ pub(crate) async fn insert(
         "INSERT INTO messages (mailbox_id, thread_id, version, raw_hash, size, received_at,
                                date, from_addresses, to_addresses, cc_addresses,
                                reply_to_addresses, subject, message_id_header, snippet,
-                               attachments, attachment_spans, delivered_to, read, id)
+                               attachments, attachment_spans, delivered_to, read, id, was_sent)
          VALUES ($1, $2, $3, $4, $5, now(), $6::text::timestamptz, $7, $8, $9, $10, $11, $12,
-                 $13, $14, $15, $16, $17, coalesce($18, uuidv7()))
+                 $13, $14, $15, $16, $17, coalesce($18, uuidv7()), $19)
          RETURNING id",
         mailbox_id,
         new.thread_id,
@@ -466,7 +469,8 @@ pub(crate) async fn insert(
         spans(parsed),
         new.delivered_to,
         new.read,
-        new.id
+        new.id,
+        new.was_sent
     )
     .fetch_one(&mut *held)
     .await?;
@@ -582,8 +586,8 @@ pub(crate) async fn thread_draft(
 }
 
 /// Puts a Message the Mailbox has already under Sent and makes it Read. It is a
-/// draft no more, and keeps its other Labels. One that all this is so of already
-/// takes no new version, so no Device fetches it again.
+/// draft no more, nor one whose message went already, and keeps its other Labels. One that all this
+/// is so of already takes no new version, so no Device fetches it again.
 pub(crate) async fn file_under_sent(
     held: &mut PgConnection,
     mailbox_id: Uuid,
@@ -614,7 +618,7 @@ pub(crate) async fn file_under_sent(
     .rows_affected()
         > 0;
     sqlx::query!(
-        "UPDATE messages SET read = true, version = $3
+        "UPDATE messages SET read = true, was_sent = false, version = $3
          WHERE mailbox_id = $1 AND id = $2 AND ($4 OR NOT read)",
         mailbox_id,
         message_id,

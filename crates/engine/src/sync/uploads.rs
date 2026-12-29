@@ -454,7 +454,7 @@ impl Uploads {
                 None => return Ok(Outcome::NotNow),
             }
         } else {
-            let begin = cx.write(move |w| w.begin_applying(position, &hash));
+            let begin = cx.write(move |w| w.begin_applying(mailbox_id, position, &hash));
             match begin.await? {
                 Some(action) => action,
                 None => return Ok(Outcome::NotNow),

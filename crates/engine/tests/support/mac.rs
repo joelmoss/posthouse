@@ -355,6 +355,7 @@ impl Mac {
                     message_id,
                     base_raw,
                     raw,
+                    ..
                 } => Some((message_id, base_raw, raw)),
                 _ => None,
             })

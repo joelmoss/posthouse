@@ -341,6 +341,7 @@ impl Waiting {
                 message_id,
                 base_raw,
                 raw,
+                ..
             } = change
             else {
                 continue;
@@ -1172,10 +1173,11 @@ impl Writes<'_> {
                     rejected |= self.reject(result.id, problem)?;
                 }
                 ActionOutcome::Applied { version, saved } => {
-                    if !self.note_sent(result.id, *saved)?
-                        && let Some(saved) = saved
-                    {
-                        rejected |= self.draft_saved_as(result.id, *saved)?;
+                    if !self.note_sent(result.id, *saved)? {
+                        if let Some(saved) = saved {
+                            rejected |= self.draft_saved_as(result.id, *version, *saved)?;
+                        }
+                        self.forget_yes(result.id)?;
                     }
                     self.tx
                         .prepare_cached(
@@ -1343,6 +1345,7 @@ impl Writes<'_> {
                     message_id,
                     base_raw,
                     raw,
+                    ..
                 } => {
                     let base_raw = base_raw.as_deref();
                     self.unsave_draft(*mailbox_id, *message_id, *position, base_raw, raw)?;

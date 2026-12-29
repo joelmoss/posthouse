@@ -363,7 +363,7 @@ fn thread(conn: &Connection, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Me
     let mut messages = conn.prepare_cached(
         r#"SELECT id, thread_id, version, raw, size, received_at, date, "from", "to",
              cc, reply_to, subject, message_id, snippet, attachments, read, starred,
-             answered
+             answered, was_sent
            FROM messages WHERE mailbox_id = ?1 AND thread_id = ?2
            ORDER BY received_at, id"#,
     )?;
@@ -399,6 +399,7 @@ fn thread(conn: &Connection, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Me
             attachments: serde_json::from_str(&row.get::<_, String>(14)?)?,
             labels: Vec::new(),
             flags: Vec::new(),
+            was_sent: row.get(18)?,
         });
     }
     for draft in waiting_in_thread(conn, mailbox_id, thread_id)? {
@@ -407,6 +408,7 @@ fn thread(conn: &Connection, mailbox_id: Uuid, thread_id: Uuid) -> Result<Vec<Me
             Some(at) => {
                 thread[at] = Message {
                     version: thread[at].version,
+                    was_sent: thread[at].was_sent,
                     ..draft
                 }
             }

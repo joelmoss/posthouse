@@ -122,6 +122,10 @@ pub struct FakeMailbox {
     pub uploads: BTreeSet<String>,
     /// The Messages that have been sent, each with its raw message.
     pub sent: BTreeMap<Uuid, String>,
+    /// The Messages deleted for good that were drafts whose message had gone already.
+    pub deleted_marked: BTreeSet<Uuid>,
+    /// Whether it is on a server from before drafts were marked so.
+    pub knows_no_marks: bool,
     /// What Actions have done to its Messages, which a restore doesn't undo here, or a test could
     /// never see what was done just before one.
     pub done: Done,
@@ -147,6 +151,23 @@ impl FakeMailbox {
     pub fn bump(&mut self) -> i64 {
         self.summary.version += 1;
         self.summary.version
+    }
+
+    /// The Messages as the server gives them.
+    fn given(&self) -> Vec<Message> {
+        let mut messages = self.messages.clone();
+        if self.knows_no_marks {
+            for message in &mut messages {
+                message.was_sent = None;
+            }
+        }
+        messages
+    }
+
+    /// Whether the Message is a draft whose message went already.
+    pub fn is_marked(&self, id: Uuid) -> bool {
+        let mut messages = self.messages.iter();
+        messages.any(|m| m.id == id && m.was_sent == Some(true))
     }
 
     /// Deletes a Label at the version the Mailbox has reached, as the server does.
@@ -437,6 +458,8 @@ impl FakeServer {
             left: BTreeMap::new(),
             uploads: BTreeSet::new(),
             sent: BTreeMap::new(),
+            deleted_marked: BTreeSet::new(),
+            knows_no_marks: false,
             done: Done::default(),
         };
         for (name, role) in [
@@ -642,6 +665,7 @@ impl FakeServer {
             attachments: vec![],
             labels: labels.to_vec(),
             flags: vec![],
+            was_sent: Some(false),
         };
         mailbox.messages.push(message.clone());
         message
@@ -753,6 +777,9 @@ impl FakeServer {
         let mut state = self.state();
         let mailbox = state.mailboxes.get_mut(&mailbox).unwrap();
         let version = mailbox.bump();
+        if mailbox.is_marked(id) {
+            mailbox.deleted_marked.insert(id);
+        }
         mailbox.messages.retain(|m| m.id != id);
         mailbox.done.deleted.insert(id);
         mailbox.deleted.push(Deleted {
@@ -1080,6 +1107,7 @@ pub fn problem(status: u16, name: &str, retry_after: Option<u64>) -> Response {
         label_id: None,
         addresses: Addresses::NONE,
         retry_at: None,
+        version: None,
     };
     let mut headers = vec![(
         "content-type".to_owned(),
@@ -1484,7 +1512,7 @@ fn answer(state: &mut State, request: &Request, bearer: Option<&str>) -> Respons
                     history: state.history,
                 }),
                 "messages" => {
-                    let mut messages = mailbox.messages.clone();
+                    let mut messages = mailbox.given();
                     // The cursor names the last one listed, as the server's does.
                     let place = |m: &Message| format!("{} {}", m.received_at, m.id);
                     messages.sort_by_key(|m| std::cmp::Reverse(place(m)));
@@ -1694,15 +1722,39 @@ fn act(
             message_id,
             base_raw,
             raw,
-        } => save_draft(mailbox, raws, *message_id, base_raw.as_ref(), raw, now),
+            was_sent,
+            may_repeat,
+        } => {
+            let said = (*was_sent, *may_repeat);
+            save_draft(
+                mailbox,
+                raws,
+                *message_id,
+                base_raw.as_ref(),
+                raw,
+                said,
+                now,
+            )
+        }
         Change::Send {
             message_id,
             raw,
             answers,
             first_tried_in,
+            may_repeat,
         } => {
             let may_have_gone = *first_tried_in != history;
-            let sent = send_draft(mailbox, raws, *message_id, raw, may_have_gone, now);
+            // One from before this knows of no yes.
+            let may_repeat = may_repeat.filter(|_| !mailbox.knows_no_marks);
+            let may_repeat = may_repeat.unwrap_or(true);
+            let sent = send_draft(
+                mailbox,
+                raws,
+                *message_id,
+                raw,
+                (may_have_gone, may_repeat),
+                now,
+            );
             if sent.is_ok()
                 && let Some(answers) = answers
             {
@@ -1728,6 +1780,9 @@ fn act(
             let body = problem(status, name, None).body;
             let mut problem: Problem = serde_json::from_slice(&body).unwrap();
             problem.label_id = label_id;
+            if name == "repeat-not-agreed" {
+                problem.version = Some(mailbox.summary.version);
+            }
             ActionOutcome::Rejected { problem }
         }
     };
@@ -1743,6 +1798,7 @@ fn save_draft(
     id: Uuid,
     base: Option<&String>,
     raw: &String,
+    (says_sent, may_repeat): (bool, bool),
     now: SystemTime,
 ) -> Result<Option<SavedAs>, (u16, &'static str, Option<Uuid>)> {
     if !mailbox.uploads.contains(raw) {
@@ -1755,7 +1811,15 @@ fn save_draft(
     let drafts = drafts.id;
     let held = mailbox.messages.iter().position(|m| m.id == id);
     let there = held.map(|at| &mailbox.messages[at]);
+    let was_marked = match there {
+        Some(there) => there.was_sent == Some(true),
+        None if mailbox.deleted.iter().any(|d| d.id == id) => mailbox.deleted_marked.contains(&id),
+        None => says_sent,
+    };
     if there.is_some_and(|there| there.raw == *raw) {
+        if may_repeat {
+            mark(mailbox, id, false);
+        }
         return Ok(None);
     }
     let because = match there {
@@ -1767,8 +1831,12 @@ fn save_draft(
     };
     // A raw message is in one Message of a Mailbox.
     if let Some(holder) = mailbox.messages.iter().find(|m| m.raw == *raw) {
+        let saved_as = holder.id;
+        if because == Some(SavedBecause::Sent) || may_repeat {
+            mark(mailbox, saved_as, because == Some(SavedBecause::Sent));
+        }
         return Ok(Some(SavedAs {
-            saved_as: holder.id,
+            saved_as,
             saved_because: because.unwrap_or(SavedBecause::Changed),
         }));
     }
@@ -1805,8 +1873,25 @@ fn save_draft(
         attachments: parsed.attachments,
         labels: old.as_ref().map_or(vec![drafts], |old| old.labels.clone()),
         flags: old.map_or(vec![Flag::Read], |old| old.flags),
+        was_sent: Some(because == Some(SavedBecause::Sent) || (was_marked && !may_repeat)),
     });
     Ok(saved)
+}
+
+/// Says of a draft whether its message went already, if that is news.
+fn mark(mailbox: &mut FakeMailbox, id: Uuid, was_sent: bool) {
+    let mut labels = mailbox.labels.iter();
+    let drafts = labels.find(|l| l.role == Some(LabelRole::Drafts)).unwrap();
+    let drafts = drafts.id;
+    let is_news =
+        |m: &Message| m.id == id && m.labels.contains(&drafts) && m.was_sent != Some(was_sent);
+    if mailbox.sent.contains_key(&id) || !mailbox.messages.iter().any(is_news) {
+        return;
+    }
+    let version = mailbox.bump();
+    let mut messages = mailbox.messages.iter_mut();
+    let message = messages.find(|m| m.id == id).unwrap();
+    (message.was_sent, message.version) = (Some(was_sent), version);
 }
 
 /// The Thread that a new Message joins: that of one it names, with the same subject, that isn't in
@@ -1830,7 +1915,7 @@ fn send_draft(
     raws: &BTreeMap<String, Vec<u8>>,
     id: Uuid,
     raw: &String,
-    may_have_gone: bool,
+    (may_have_gone, may_repeat): (bool, bool),
     now: SystemTime,
 ) -> Result<Option<SavedAs>, (u16, &'static str, Option<Uuid>)> {
     let refused = |name| Err((422, name, None));
@@ -1856,6 +1941,9 @@ fn send_draft(
         match draft {
             None => return refused("draft-changed"),
             Some(draft) if draft.labels.contains(&trash) => return refused("draft-in-trash"),
+            Some(draft) if draft.was_sent == Some(true) && !may_repeat => {
+                return refused("repeat-not-agreed");
+            }
             Some(_) => {}
         }
     }
@@ -1910,11 +1998,13 @@ fn send_draft(
             attachments: Vec::new(),
             labels: vec![],
             flags: vec![],
+            was_sent: Some(false),
         });
     }
     let mut messages = mailbox.messages.iter_mut();
     let message = messages.find(|m| m.id == sent_id).unwrap();
     message.version = version;
+    message.was_sent = Some(false);
     message.labels.retain(|label| *label != drafts);
     message.labels.push(sent);
     if !message.flags.contains(&Flag::Read) {
@@ -2047,6 +2137,9 @@ fn change(
                     && is_to_be_deleted(meant, &message.raw, &message.labels, roles)
             };
             for message in mailbox.messages.extract_if(.., is_deleted) {
+                if message.was_sent == Some(true) {
+                    mailbox.deleted_marked.insert(message.id);
+                }
                 mailbox.done.destroyed.insert(message.raw);
                 mailbox.done.deleted.insert(message.id);
                 mailbox.deleted.push(Deleted {
@@ -2161,10 +2254,10 @@ fn changes(
         .collect();
     labels.sort_by_key(|l| (l.version, l.id));
     let mut rest: Vec<(i64, Uuid, Item)> = mailbox
-        .messages
-        .iter()
+        .given()
+        .into_iter()
         .filter(|m| m.version > since && m.version <= upto)
-        .map(|m| (m.version, m.id, Item::Message(Box::new(m.clone()))))
+        .map(|m| (m.version, m.id, Item::Message(Box::new(m))))
         .chain(
             mailbox
                 .deleted

@@ -395,9 +395,9 @@ impl<'a> Writes<'a> {
                 r#"INSERT OR REPLACE INTO messages (
                      mailbox_id, id, thread_id, version, raw, size, received_at, date,
                      "from", "to", cc, reply_to, subject, message_id, snippet,
-                     attachments, read, starred, answered, raw_since)
+                     attachments, read, starred, answered, raw_since, was_sent)
                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20)"#,
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"#,
             )?
             .execute(params![
                 mailbox_id,
@@ -420,7 +420,11 @@ impl<'a> Writes<'a> {
                 message.flags.contains(&Flag::Starred),
                 message.flags.contains(&Flag::Answered),
                 raw_since,
+                message.was_sent,
             ])?;
+        if let Some(was_sent) = message.was_sent {
+            self.take_mark(mailbox_id, message.id, was_sent)?;
+        }
 
         // Its Labels replace the ones held.
         self.tx
