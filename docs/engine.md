@@ -524,10 +524,16 @@ holds for it.
   there. Otherwise, or until the Mailbox's first sync has ended, `answers` is `null`. It is never a
   guess, which could mark the wrong Message as Answered.
 - **Where it shows.** In the Thread of what it answers, before the server has it too, unless that
-  is in Junk or the subject has another key by now: the server then starts a Thread. `joins` in
-  `outbox_drafts` says which Message that goes by.
-- **On another Device** the raw message is read back. If the text and the HTML don't say the same,
-  or either isn't just as this lays it out, it fails with `DraftNotPlain`.
+  is in Junk, the subject has another key by now or the reply names nothing in its headers: the
+  server then starts a Thread. `joins` in `outbox_drafts` says which Message that goes by. The
+  server goes by the first save that reaches it, and a later one leaves the draft in the Thread it
+  has. So of several saves that wait, the first says where all of them show.
+- **On another Device** the raw message is read back. What is typed and the line above the quote
+  must be the same in the text and in the HTML, and each must be just as this lays it out. If not,
+  it fails with `DraftNotPlain`. The original's own text and HTML may differ, as many a message's
+  do, and each is kept as it is.
+- **Here again, after another Device saved it,** the Device that began it still knows the very
+  Message it answers, if what it names and quotes is the same.
 
 ### What is quoted
 
@@ -539,6 +545,13 @@ holds for it.
 - **Its HTML** is [sanitised](#the-sanitiser). Then `css-inline` puts what its stylesheets say on
   its elements, and the stylesheets, classes and IDs go. So none of its CSS is for anything that
   the person typed. The crate is built with neither of its features that load a stylesheet.
+- **Of its stylesheets** only plain rules for a screen are used. One whose `media` is for
+  something else, or asks how wide the screen is, isn't, nor is any at-rule, such as `@media`. A
+  selector that looks at more than an element, what it is in and the one just before it, such as
+  `a ~ b` or `:has()`, isn't either, nor is a value that uses `var()`.
+- **Its text** is that of its plain-text part, or of its HTML if there is none. If a plain-text
+  part follows an HTML one that has no text of its own, such as a mailing list's footer, both are
+  in it. In the HTML that is made of a text, a tab is as many spaces as take it to the next stop.
 - **Of its styles** only listed properties stay, which are those of text, colours, borders and
   layout. None that can move something out of the quote or paint outside it does, such as
   `position`, `transform`, a shadow or a margin below nought. The quote also cuts off what would
@@ -552,14 +565,19 @@ holds for it.
 - **Where a picture is.** What it holds is in `attachments/`, as a [file's](#files) is, so a save
   writes none again, and it is read a piece at a time as it is uploaded.
 - **One that is too large.** The quote counts towards the 25 MB. If it leaves less than 1 MB for
-  the rest, its largest pictures stay behind, one after another. If it is too large with none, only
-  its text is quoted, or the first 4 MB of that. `is_shortened` in the quote says that anything was
+  the rest, its largest pictures stay behind, as many as it takes. No more than 300 go along at
+  all. If it is too large with none, only its text is quoted, or as much of the start of that as
+  fits, 4 MB at most. `is_shortened` in the quote says that anything was
   left out for that, for the app to tell the person before they send it. It is kept here with the
   reply. Nothing in the message says so, or whoever gets it could read that too. So it is false for
   a reply opened from its raw message, as on another Device.
-- **Crafted ones.** An original with more than 10,000 elements in one another is quoted as text. So
-  many take minutes to take apart. One with so many selectors and elements that matching them would
-  take long is quoted without its stylesheets.
+- **Crafted ones.** Whatever the original says, it takes seconds and some hundreds of megabytes at
+  most. `crates/engine/src/markup.rs` first runs the HTML parser with nothing that keeps the
+  document, and counts what it does. One with more than about 10,000 elements in one another or
+  600,000 in all, or that would take the parser long, is quoted as text. Then
+  `crates/engine/src/stylesheets.rs` works out how much there is to match before it is done. If
+  that is too much, the original is quoted without its stylesheets. What they say is written out
+  only as far as a message has room.
 
 `crates/mime/tests/replies.rs` tests the message, `crates/engine/src/quote.rs` hostile originals,
 and `crates/engine/tests/replies.rs` the rest against `FakeServer`. In a third of the runs of the
@@ -1375,7 +1393,9 @@ load. It should never say no when the CSS does load something.
 Links never count. Removed elements never count either.
 
 **Stylesheets.** `<style>` elements are kept: much mail needs them. A
-browser runs no script from CSS.
+browser runs no script from CSS. Their `media` is kept too, so one for
+printing isn't used on the screen. If it holds a character that no media
+query needs, it becomes `not all`.
 
 **Plain text.** A plain-text body is escaped, and kept in a
 `white-space: pre-wrap` block, so its line breaks show. Its `http:` and

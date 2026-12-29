@@ -120,6 +120,16 @@ A Message still being written, which carries the Drafts label. Each save gives i
 raw message.
 _Avoid_: Unsent mail, outgoing message
 
+**Reply**:
+A Draft that answers a Message, or the Message it becomes once it is sent. It names what it answers
+in its headers, which puts it in the same Thread while its subject stays the same.
+_Avoid_: Response
+
+**Quote**:
+The original under what is typed in a Reply, below a line that says who wrote it and when. It
+can't be changed.
+_Avoid_: Quoted text, citation
+
 **Thread**:
 The Messages in one Mailbox that belong to one conversation.
 _Avoid_: Conversation, chain
