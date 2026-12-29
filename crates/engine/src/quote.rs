@@ -9,32 +9,29 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use ammonia::Url;
-use css_inline::{CssInliner, KeepUninlinedCss, TagHandling};
 use cssparser::{Delimiter, ParseError, Parser, ToCss, Token};
 use posthouse_mime::{
-    BodyText, Draft, Picture, Quote, decode_part, encoded_len, frame_draft, html_to_text,
-    quotable_text, text_as_html,
+    BodyText, Draft, Picture, Quote, each_part, encoded_len, frame_draft, html_to_text,
+    quotable_text, text_as_html_within,
 };
 use posthouse_protocol::MAX_RAW_BYTES;
 use uuid::Uuid;
 
+use crate::markup::measure;
 use crate::sanitise::{
     Options, PART_SCHEME, Sanitised, clean_body_attributes, is_safe_link, mail_builder,
     sanitise_html,
 };
+use crate::stylesheets::{self, Inlined};
 
-/// How much of the largest message a quote leaves for what is typed above it, in bytes.
-const SPARE: u64 = 1024 * 1024;
+/// How large a reply may be with nothing typed in it yet, in bytes: 1 MB less than the largest.
+const MOST: usize = MAX_RAW_BYTES - 1024 * 1024;
 /// How much is quoted of an original that is longer than that by itself, in bytes of its text.
 const TEXT_KEPT: usize = 4 * 1024 * 1024;
-/// How many selectors times how many elements are matched with each other. Past this the original is
-/// quoted without its stylesheets, or a crafted one could take minutes.
-const MOST_MATCHED: usize = 20_000_000;
-
-/// How many elements can be in one another. Taking an original apart takes four times as long for
-/// each twice as many: a third of a second for a thread of 5,000 quotes in quotes, and minutes for
-/// a crafted one. Past this only its text is quoted.
-const DEEPEST: usize = 10_000;
+/// The least that a picture takes besides what it holds: its headers, and what parts it from others.
+const ROUND_A_PICTURE: u64 = 150;
+/// How many pictures come along at most. Each is a file of its own to be kept.
+const MOST_PICTURES: usize = 300;
 
 /// CSS properties kept in a quote. None can move anything out of it, or paint outside it.
 const PROPERTIES: &[&str] = &[
@@ -186,122 +183,159 @@ pub(crate) fn quote(message_id: Uuid, raw: &[u8], attribution: &str, domain: &st
             return without_layout(attribution, &own_text.unwrap_or(text));
         }
     };
-    if depth(&html) > DEEPEST {
-        return without_layout(
-            attribution,
-            &own_text.unwrap_or_else(|| html_to_text(&html)),
-        );
-    }
+    // One that can't be taken apart in a moment, before or since, was made so on purpose.
     let options = Options {
         message_id,
-        content_ids: body.content_ids.clone().into_iter().collect(),
+        content_ids: body.content_ids.into_iter().collect(),
         allow_remote: false,
         for_quote: true,
     };
-    let inlined = inline_css(&sanitise_html(&html, &options).html);
-    let mut pictures: Vec<(String, Picture, u64)> = parts_shown(&inlined, message_id)
-        .into_iter()
-        .filter_map(|part| {
-            let decoded = decode_part(raw, part).filter(|d| is_picture(&d.content_type))?;
-            let picture = Picture {
-                content_id: format!("{}@{domain}", Uuid::new_v4()),
-                content_type: decoded.content_type,
+    let clean = measure(&html).map(|_| sanitise_html(&html, &options).html);
+    let inlined = clean.and_then(|clean| {
+        if clean.len() > MOST {
+            return Some(Inlined::TooLong);
+        }
+        let size = measure(&clean)?;
+        Some(stylesheets::inline(&clean, size, MOST))
+    });
+    let inlined = match inlined {
+        Some(Inlined::Whole(inlined)) => inlined,
+        without => {
+            let text = own_text.unwrap_or_else(|| html_to_text(&html));
+            let quoted = without_layout(attribution, &text);
+            return Quoted {
+                is_shortened: quoted.is_shortened || without.is_some(),
+                ..quoted
             };
-            // Its size is all that is needed from here on.
-            Some((part.to_owned(), picture, decoded.body.len() as u64))
-        })
-        .collect();
-    let mut is_shortened = false;
+        }
+    };
+
+    let mut shown = parts_shown(&inlined, message_id);
+    let mut pictures: Vec<Candidate> = Vec::new();
+    // The message is taken apart once for all of them.
+    each_part(raw, &shown, |at, part| {
+        if is_picture(&part.content_type) {
+            pictures.push(Candidate {
+                part: shown[at].to_owned(),
+                picture: Picture {
+                    content_id: format!("{}@{domain}", Uuid::new_v4()),
+                    content_type: part.content_type,
+                },
+                size: encoded_len(part.body.len() as u64) + ROUND_A_PICTURE,
+            });
+        }
+    });
+    shown.clear();
+    let mut is_shortened = pictures.len() > MOST_PICTURES;
+    pictures.truncate(MOST_PICTURES);
     loop {
-        let shown = pictures
-            .iter()
-            .map(|(part, picture, _)| (part.clone(), picture.content_id.clone()))
-            .collect();
-        let html = contain(&inlined, message_id, shown);
+        let names = pictures.iter();
+        let names = names.map(|one| (one.part.clone(), one.picture.content_id.clone()));
+        let html = contain(&inlined, message_id, names.collect());
         // One can be named only by a style that wasn't kept.
-        pictures.retain(|(_, picture, _)| html.contains(&format!("cid:{}", picture.content_id)));
-        let text = own_text.clone().unwrap_or_else(|| html_to_text(&html));
-        let named = pictures.iter().map(|(_, picture, _)| picture.clone());
-        let quote = Quote::new(attribution, &text, &html, named.collect());
-        let sizes = pictures.iter().map(|(_, _, size)| *size);
-        if fits(&quote, sizes) {
-            let parts = pictures.into_iter().map(|(part, ..)| part).collect();
+        let named: HashSet<&str> = content_ids_in(&html).collect();
+        pictures.retain(|one| named.contains(&*one.picture.content_id));
+        let text = match &own_text {
+            Some(text) => Cow::Borrowed(&**text),
+            None => Cow::Owned(html_to_text(&html)),
+        };
+        let named = pictures.iter().map(|one| one.picture.clone()).collect();
+        let quote = Quote::new(attribution, &text, &html, named);
+        let held = pictures.iter().map(|one| one.size - ROUND_A_PICTURE).sum();
+        let Some(over) = over(&quote, held) else {
+            let parts = pictures.into_iter().map(|one| one.part).collect();
             return Quoted {
                 quote,
                 parts,
                 is_shortened,
             };
-        }
+        };
         is_shortened = true;
-        let largest = (0..pictures.len()).max_by_key(|&at| pictures[at].2);
-        match largest {
-            Some(at) => drop(pictures.remove(at)),
-            None => {
-                return Quoted {
-                    is_shortened,
-                    ..without_layout(attribution, &text)
-                };
-            }
+        if pictures.is_empty() {
+            return Quoted {
+                is_shortened,
+                ..without_layout(attribution, &text)
+            };
         }
+        drop_largest(&mut pictures, over);
     }
 }
 
-/// About how many elements of the HTML are in one another. Those that end by themselves when another
-/// begins aren't counted, since much mail never ends them.
-fn depth(html: &str) -> usize {
-    const END_THEMSELVES: &[&str] = &[
-        "area", "base", "br", "col", "dd", "dt", "embed", "hr", "img", "input", "li", "link",
-        "meta", "option", "p", "param", "source", "tbody", "td", "th", "thead", "tr", "wbr",
-    ];
-    let (mut depth, mut deepest) = (0_usize, 0);
-    for tag in html.split('<').skip(1) {
-        let (is_end, name) = match tag.strip_prefix('/') {
-            Some(name) => (true, name),
-            None => (false, tag),
-        };
-        let end = name.find(|c: char| !c.is_ascii_alphanumeric());
-        let name = &name[..end.unwrap_or(name.len())];
-        if name.is_empty()
-            || END_THEMSELVES
-                .iter()
-                .any(|own| own.eq_ignore_ascii_case(name))
-        {
-            continue;
-        }
-        depth = if is_end {
-            depth.saturating_sub(1)
-        } else {
-            depth + 1
-        };
-        deepest = deepest.max(depth);
-    }
-    deepest
+/// A picture that the original shows.
+struct Candidate {
+    /// Its part in the original.
+    part: String,
+    picture: Picture,
+    /// How much longer it makes the reply, at least.
+    size: u64,
+}
+
+/// Leaves out the largest pictures, as many as take this much and no more. The others keep their
+/// order.
+fn drop_largest(pictures: &mut Vec<Candidate>, over: u64) {
+    let mut sizes: Vec<(u64, usize)> = (0..)
+        .zip(&*pictures)
+        .map(|(at, one)| (one.size, at))
+        .collect();
+    sizes.sort_unstable_by(|one, other| other.cmp(one));
+    let mut left = over;
+    let going: HashSet<usize> = sizes
+        .into_iter()
+        .take_while(|(size, _)| {
+            let is_over = left > 0;
+            left = left.saturating_sub(*size);
+            is_over
+        })
+        .map(|(_, at)| at)
+        .collect();
+    let mut at = 0..;
+    pictures.retain(|_| at.next().is_some_and(|at| !going.contains(&at)));
 }
 
 /// A quote of the text alone, or of as much as fits.
 fn without_layout(attribution: &str, text: &str) -> Quoted {
     let text = text.trim_end();
-    let of = |text| Quote::new(attribution, text, &text_as_html(text), Vec::new());
-    let mut quote = of(text);
-    let is_shortened = !fits(&quote, std::iter::empty());
-    if is_shortened {
-        quote = of(&text[..text.floor_char_boundary(TEXT_KEPT)]);
-    }
-    Quoted {
-        quote,
-        parts: Vec::new(),
-        is_shortened,
+    let mut most = text.len();
+    loop {
+        let kept = &text[..text.floor_char_boundary(most)];
+        if let Some(html) = text_as_html_within(kept, MOST) {
+            let quote = Quote::new(attribution, kept, &html, Vec::new());
+            if over(&quote, 0).is_none() {
+                return Quoted {
+                    quote,
+                    parts: Vec::new(),
+                    is_shortened: kept.len() < text.len(),
+                };
+            }
+        }
+        // Some characters take many times what they are, so it is measured each time.
+        most = TEXT_KEPT.min(most / 2);
     }
 }
 
-/// Whether a reply with this quote, and pictures of these sizes, can be sent.
-fn fits(quote: &Quote, pictures: impl Iterator<Item = u64>) -> bool {
+/// How much too long a reply with this quote is to be sent, if it is, with pictures that take `held`
+/// together, encoded.
+fn over(quote: &Quote, held: u64) -> Option<u64> {
+    let most = MOST as u64;
+    // What it is laid out as is longer still.
+    let least = (quote.html.len() + quote.text.len()) as u64;
+    if least > most {
+        return Some(least + held - most);
+    }
     let draft = Draft {
         quote: Some(quote.clone()),
         ..Draft::default()
     };
-    let round_them = frame_draft(&draft, &[]).bytes.len() as u64;
-    round_them + pictures.map(encoded_len).sum::<u64>() <= MAX_RAW_BYTES as u64 - SPARE
+    let length = frame_draft(&draft, &[]).bytes.len() as u64 + held;
+    (length > most).then(|| length - most)
+}
+
+/// What each picture in a quote's HTML is called.
+fn content_ids_in(html: &str) -> impl Iterator<Item = &str> {
+    html.split("cid:").skip(1).map(|rest| {
+        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '.' | '@'));
+        &rest[..end.unwrap_or(rest.len())]
+    })
 }
 
 /// The parts of the Message that the sanitised HTML shows, each once, in order.
@@ -340,34 +374,6 @@ pub(crate) fn show(quote: &Quote, draft: Uuid) -> Sanitised {
     )
 }
 
-/// The document with the CSS of its `<style>` elements on the elements it is for, and with neither
-/// those nor any class or ID. It loads no other stylesheet: `<link>` has gone, and the crate is built
-/// with nothing that could.
-fn inline_css(html: &str) -> String {
-    let sheets = html.split("<style").skip(1);
-    let selectors: usize = sheets
-        .filter_map(|rest| rest.split("</style").next())
-        .map(|css| css.matches(['{', ',']).count())
-        .sum();
-    let elements = html.matches('<').count();
-    let options = CssInliner::options()
-        .link_tags(TagHandling::Remove)
-        .keep_uninlined_css(KeepUninlinedCss::None)
-        .keep_classes(false)
-        .keep_ids(false)
-        .keep_important(false)
-        .resolve_css_variables(true);
-    if selectors.saturating_mul(elements) > MOST_MATCHED {
-        return html.to_owned();
-    }
-    let inlined = options.build().inline(html);
-    inlined.unwrap_or_else(|_| {
-        // It says so only of a stylesheet to be loaded, and none is.
-        tracing::error!("couldn't inline the CSS of a message");
-        html.to_owned()
-    })
-}
-
 /// The body of the document, with nothing in it that can show outside it.
 fn contain(html: &str, message_id: Uuid, shown: Shown) -> String {
     let own = format!("{PART_SCHEME}://{message_id}/");
@@ -375,12 +381,7 @@ fn contain(html: &str, message_id: Uuid, shown: Shown) -> String {
         if let Some(part) = url.strip_prefix(&own) {
             return shown.get(part).map(|id| format!("cid:{id}"));
         }
-        let is_data = url
-            .get(..11)
-            .is_some_and(|s| s.eq_ignore_ascii_case("data:image/"));
-        let is_remote =
-            || Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-        (is_data || is_remote()).then(|| url.to_owned())
+        kept_url(url).filter(|url| !url.starts_with(PART_SCHEME))
     };
     let mut builder = mail_builder();
     builder
@@ -408,8 +409,19 @@ fn contain(html: &str, message_id: Uuid, shown: Shown) -> String {
     }
 }
 
+/// The address of a picture as a quote keeps it: a part of the original's Message, one that holds
+/// the picture itself, or a remote one.
+pub(crate) fn kept_url(url: &str) -> Option<String> {
+    let is_data = url
+        .get(..11)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:image/"));
+    let schemes = ["http", "https", PART_SCHEME];
+    let is_kept = is_data || Url::parse(url).is_ok_and(|url| schemes.contains(&url.scheme()));
+    is_kept.then(|| url.to_owned())
+}
+
 /// The declarations of a `style` attribute that can't reach out of the element's own quote.
-fn contained_css(css: &str, url: &impl Fn(&str) -> Option<String>) -> String {
+pub(crate) fn contained_css(css: &str, url: &impl Fn(&str) -> Option<String>) -> String {
     let mut parser = Parser::new(css);
     let mut kept = String::with_capacity(css.len());
     while !parser.is_exhausted() {
@@ -813,9 +825,9 @@ mod tests {
         let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
         assert_eq!(quoted.quote.html, "Hi");
         assert_eq!(quoted.quote.text, "Hi");
-        // Elements that nobody ended aren't in one another.
+        // Elements that nobody ended keep their layout.
         let body = "<p>a<br><img src=x><li>b".repeat(20_000);
-        assert_eq!(depth(&body), 0);
+        assert!(html(&body).contains("<li>"));
     }
 
     #[test]
@@ -823,13 +835,162 @@ mod tests {
         let rules: String = (0..5000)
             .map(|n| format!("p p:not(.a{n}){{color:red}}"))
             .collect();
-        let body = format!("<style>{rules}</style>{}", "<p>Hi</p>".repeat(20_000));
-        let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
-        assert!(!quoted.quote.html.contains("<style"));
         let vars: String = (1..60)
             .map(|n| format!("--v{n}:var(--v{0}) var(--v{0});", n - 1))
             .collect();
-        let body = format!("<style>p{{--v0:red;{vars}color:var(--v59)}}</style><p>Hi</p>");
-        assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
+        let many: String = (0..100_000).map(|n| format!("a{n}:1;")).collect();
+        let mut bodies = vec![
+            format!("<style>{rules}</style>{}", "<p>Hi</p>".repeat(20_000)),
+            format!("<style>p{{--v0:red;{vars}color:var(--v59)}}</style><p>Hi</p>"),
+            // Walks past every sibling, or every ancestor.
+            format!(
+                "<style>.x~p{{color:red}}</style>{}<p class=x>",
+                "<p>Hi</p>".repeat(100_000)
+            ),
+            format!(
+                "<style>{}</style>{}",
+                ".x .y i{color:red}".repeat(300),
+                format!("{}<i>Hi</i>{}", "<div>".repeat(300), "</div>".repeat(300)).repeat(60)
+            ),
+            // More than there is any use for, on one element or on all.
+            format!("<style>p{{{many}}}</style><p>Hi</p>"),
+            format!("<style>p{{{many}}}</style><p style=\"{many}\">Hi</p>"),
+            format!("<style>{}</style><p>Hi</p>", ":not(".repeat(200_000)),
+            format!("<p style=\"width:{}\">Hi</p>", "calc(".repeat(200_000)),
+        ];
+        for walk in [
+            "p:nth-child(3n)",
+            "p:nth-last-child(3n)",
+            "p:last-of-type",
+            "p:has(~.x)",
+        ] {
+            let body = "<p>Hi</p>".repeat(50_000);
+            bodies.push(format!("<style>{walk}{{color:red}}</style>{body}"));
+        }
+        for body in bodies {
+            let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
+            assert!(quoted.quote.html.contains("Hi"));
+            assert!(!quoted.quote.html.contains("<style"));
+        }
+    }
+
+    /// Half a megabyte on each of 200 elements.
+    #[test]
+    fn css_that_would_make_it_too_large_is_never_written_out() {
+        let font = "x".repeat(500_000);
+        let body = format!(
+            "<style>p{{font-family:{font}}}</style>{}",
+            "<p>Hi</p>".repeat(200)
+        );
+        let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
+        assert!(quoted.is_shortened);
+        assert!(!quoted.quote.html.contains("<p"));
+        assert_eq!(quoted.quote.text.matches("Hi").count(), 200);
+    }
+
+    #[test]
+    fn crafted_markup_takes_no_time() {
+        for body in [
+            "<div></x>".repeat(300_000),
+            format!(
+                "{}<!--{}-->",
+                "<div>".repeat(300_000),
+                "</div>".repeat(300_000)
+            ),
+            // Each paragraph begins with every one of these again.
+            format!(
+                "{}</p>{}",
+                (0..5000).fold("<p>".into(), |all: String, n| all
+                    + &format!("<font size={n}>")),
+                "<p>Hi</p>".repeat(20_000)
+            ),
+            format!(
+                "<p><font face=\"{}\"></p>{}",
+                "x".repeat(200_000),
+                "<p>Hi".repeat(5000)
+            ),
+            // Each goes before the table, after all that is there.
+            format!("<table>{}</table>", "<i>Hi</i>".repeat(150_000)),
+            format!(
+                "<p {}>Hi</p>",
+                (0..150_000).map(|n| format!("a{n} ")).collect::<String>()
+            ),
+        ] {
+            let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
+            assert!(quoted.quote.html.len() < 26_000_000);
+        }
+    }
+
+    /// The message is taken apart once, however many there are.
+    #[test]
+    fn many_pictures_take_no_time() {
+        let count = 3000;
+        let ids: Vec<String> = (0..count).map(|n| format!("p{n}")).collect();
+        let parts: Vec<_> = ids.iter().map(|id| (&**id, "image/png", PNG)).collect();
+        let body: String = ids
+            .iter()
+            .map(|id| format!("<img src=\"cid:{id}\">"))
+            .collect();
+        let quoted = assert_takes(10, &with_parts(&(body + "Hi"), &parts));
+        assert!(quoted.quote.html.ends_with("Hi"));
+        // Each is a file of its own to be kept, so not all of so many come along.
+        assert_eq!(quoted.parts.len(), MOST_PICTURES);
+        assert_eq!(quoted.parts[0], "2");
+        assert!(quoted.is_shortened);
+
+        // Too large together: the largest go, and it is worked out once.
+        let large = "A".repeat(400_000);
+        let parts: Vec<_> = ids[..100]
+            .iter()
+            .map(|id| (&**id, "image/png", &*large))
+            .collect();
+        let body: String = ids[..100]
+            .iter()
+            .map(|id| format!("<img src=\"cid:{id}\">"))
+            .collect();
+        let quoted = assert_takes(20, &with_parts(&body, &parts));
+        assert!(quoted.is_shortened);
+        assert!(
+            (55..65).contains(&quoted.parts.len()),
+            "{}",
+            quoted.parts.len()
+        );
+        assert_eq!(
+            over(
+                &quoted.quote,
+                quoted.parts.len() as u64 * encoded_len(300_000)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn what_is_left_of_a_long_text_always_fits() {
+        for piece in ["  ", "\r\n", "\t", "\r\nword", "&", "\u{e9}", "a"] {
+            let raw = format!(
+                "Content-Type: text/plain; charset=utf-8\r\n\r\nx{}y",
+                piece.repeat(12_000_000 / piece.len())
+            );
+            let quoted = quoted(&raw);
+            assert_eq!(over(&quoted.quote, 0), None, "{piece:?}");
+            assert!(quoted.quote.text.starts_with('x'));
+        }
+    }
+
+    #[test]
+    fn a_stylesheet_for_something_else_than_a_screen_stays_behind() {
+        for (media, is_kept) in [
+            ("", true),
+            ("all", true),
+            ("only screen", true),
+            ("print", false),
+            ("screen and (max-width: 600px)", false),
+            ("(prefers-color-scheme: dark)", false),
+        ] {
+            let html = html(&format!(
+                "<style media=\"{media}\">p{{color:red}}</style><p>Hi</p>"
+            ));
+            assert_eq!(html.contains("color:red"), is_kept, "{media}: {html}");
+        }
     }
 }

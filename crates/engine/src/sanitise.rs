@@ -17,6 +17,8 @@ use linkify::{LinkFinder, LinkKind};
 use posthouse_mime::percent_decode;
 use uuid::Uuid;
 
+use crate::quote::{contained_css, kept_url};
+
 /// How to sanitise one HTML body.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -93,6 +95,7 @@ pub fn sanitise_html(body: &str, options: &Options) -> Sanitised {
     });
 
     let mut builder = mail_builder();
+    builder.add_tag_attributes("style", &["media"]);
     let tags: HashSet<&'static str> = builder.clone_tags();
     let filter_images = Arc::clone(&images);
     builder.attribute_filter(move |element, attribute, value| {
@@ -106,6 +109,11 @@ pub fn sanitise_html(body: &str, options: &Options) -> Sanitised {
             ("img", "src") | (_, "background") => images.url(value).map(Cow::Owned),
             ("img", "srcset") if images.for_quote => None,
             ("img", "srcset") => images.srcset(value).map(Cow::Owned),
+            ("style", "media") if !is_media_query(value) => Some("not all".into()),
+            (_, "style") if images.for_quote => {
+                let css = contained_css(&images.css(value), &kept_url);
+                (!css.is_empty()).then_some(Cow::Owned(css))
+            }
             (_, "style") => Some(Cow::Owned(images.css(value))),
             (_, "cite") => None,
             _ => Some(value.into()),
@@ -504,7 +512,7 @@ fn decode_css_escapes(css: &str) -> Cow<'_, str> {
 /// Ammonia's output with the text of each `<style>` element passed through
 /// `rewrite`. The output escapes `<` everywhere but in such text, so a
 /// `<style` in it can only start an element.
-fn rewrite_style_elements(html: &str, rewrite: impl Fn(&str) -> String) -> String {
+pub(crate) fn rewrite_style_elements(html: &str, rewrite: impl Fn(&str) -> String) -> String {
     let mut out = String::with_capacity(html.len());
     let mut done = 0;
     while let Some(at) = html[done..].find("<style").map(|at| done + at) {
@@ -528,6 +536,12 @@ fn rewrite_style_elements(html: &str, rewrite: impl Fn(&str) -> String) -> Strin
     }
     out.push_str(&html[done..]);
     out
+}
+
+/// Whether this can say what a stylesheet is for. Nothing in one ends a tag.
+fn is_media_query(media: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || " ,:()-./".contains(c);
+    media.chars().all(allowed)
 }
 
 /// Whether a link may keep this target.

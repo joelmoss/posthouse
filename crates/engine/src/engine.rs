@@ -961,13 +961,14 @@ impl Engine {
                         if held == Extent::Shown && quoted.parts.iter().any(is_missing) {
                             return Ok(None);
                         }
-                        let pictures = quoted.parts.iter().map(|part| {
-                            let part = posthouse_mime::decode_part(&raw, part);
-                            store.stage_picture(&part.map_or(Vec::new(), |part| part.body))
+                        let parts: Vec<&str> = quoted.parts.iter().map(|part| &**part).collect();
+                        let mut pictures = Vec::with_capacity(parts.len());
+                        posthouse_mime::each_part(&raw, &parts, |_, part| {
+                            pictures.push(store.stage_picture(&part.body));
                         });
                         let (in_reply_to, references) = posthouse_mime::reply_references(&parsed);
                         let begun = Begun {
-                            pictures: pictures.collect::<store::Result<_>>()?,
+                            pictures: pictures.into_iter().collect::<store::Result<_>>()?,
                             quote: quoted.quote,
                             is_shortened: quoted.is_shortened,
                             in_reply_to,

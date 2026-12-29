@@ -20,6 +20,18 @@ fn options() -> Options {
     }
 }
 
+/// Without it, what is for paper or for a phone would be for every screen.
+#[test]
+fn a_stylesheet_keeps_what_it_is_for() {
+    let html = clean("<style media=\"print\">p{color:red}</style>");
+    assert!(html.contains("<style media=\"print\">"), "{html}");
+    let html = clean("<style media=\"a>b\">p{color:red}</style>");
+    assert!(
+        html.contains("<style media=\"not all\">p{color:red}</style>"),
+        "{html}"
+    );
+}
+
 fn clean(body: &str) -> String {
     sanitise_html(body, &options()).html
 }
