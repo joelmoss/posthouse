@@ -74,7 +74,7 @@ the IP address that everyone's mail goes from.
 [`retry_at`](specs/sync-protocol.md#10-errors-and-busy-servers). That is the next midnight in UTC or
 the moment the limit rises, whichever is the first at which the message fits, if nothing else is
 sent before it. A message to more people than any day's limit allows has no such moment, and needs
-fewer recipients.
+fewer recipients, so it is refused as `too-many-for-any-day`.
 
 **Sends at the same moment take turns.** Whatever makes a Delivery holds the Workspace's row, from
 before it asks how many have been sent to today until it commits its own count. So two Mailboxes
@@ -98,8 +98,9 @@ bin/operator set-daily-limit example.com normal "the newsletter has ended"
 It is `daily_limit` on `workspaces`, which is empty for most. How many have been sent to today is in
 `daily_recipients`, with one row for each Workspace. It isn't read from the Deliveries, since those
 go with their Mailbox. A server that sent mail before it had this table began with what it had sent
-that day, and Workspaces allowed before then have their 14 days from when they were. The deploy that
-made the table left out what the build before it accepted in the moments before the restart.
+that day, and Workspaces allowed before then have their 14 days from when they were. As it starts,
+the server counts what a build from before the table has sent today, during a deploy or after a
+rollback.
 
 **After a restore,** what was sent since the backup isn't counted, and a limit set since is lost, so
 set it again. A send first tried before a restore

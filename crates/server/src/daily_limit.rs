@@ -137,6 +137,27 @@ pub(crate) async fn count(
     Ok(())
 }
 
+/// Counts what was sent today that hasn't been, as the server starts and before it lets anybody
+/// send. A build from before the count sends without it, while it is migrated for a newer one or
+/// after a rollback. It never lowers a count, since a Delivery goes with its Mailbox and its count
+/// doesn't.
+pub async fn catch_up(db: &PgPool) -> sqlx::Result<()> {
+    sqlx::query!(
+        "INSERT INTO daily_recipients (workspace_id, day, recipients)
+         SELECT workspace_id, (now() AT TIME ZONE 'UTC')::date, sum(cardinality(recipients))
+         FROM deliveries
+         WHERE created_at >= date_trunc('day', now(), 'UTC')
+         GROUP BY workspace_id
+         ON CONFLICT (workspace_id) DO UPDATE
+         SET day = excluded.day, recipients = excluded.recipients
+         WHERE (daily_recipients.day, daily_recipients.recipients)
+               < (excluded.day, excluded.recipients)"
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Sets the Workspace's own limit, for this reason, or takes it away, so that the server's settings
 /// decide again. It takes effect with the next send. Returns whether that changed anything.
 pub async fn set(

@@ -341,13 +341,19 @@ impl From<Refused> for Problem {
                     "Somebody it is to has an address that doesn't exist",
                 )
             }
-            Refused::DailyLimit { retry_at, .. } => {
-                retry = retry_at.map(Retry::At);
+            Refused::DailyLimit {
+                retry_at: Some(at), ..
+            } => {
+                retry = Some(Retry::At(at));
                 (
                     "daily-limit",
                     "The message would pass the limit on how many people can be sent mail in a day",
                 )
             }
+            Refused::DailyLimit { retry_at: None, .. } => (
+                "too-many-for-any-day",
+                "The message is to more people than can be sent mail in a day",
+            ),
         };
         Self {
             detail,

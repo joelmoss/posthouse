@@ -434,7 +434,7 @@ print(value)' "$@"
 # from a new server, and saves it as a draft with its file in it
 # (docs/adr/0039). Needs smoke's server.
 smoke_resuming() {
-  local token auth mailbox history hash size offset=0 tries=0 path batch found
+  local token auth mailbox history hash size offset=0 tries=0 path batch found today
   token=$(api POST /auth/password -d "{\"sign_in_address\":\"app@smoke-sending.posthouse.test\",\"password\":\"posthouse-local-only\",
     \"device\":{\"name\":\"bin/dev smoke\",\"platform\":\"mac\"}}" | json access_token) || fail "Couldn't sign in as the app does"
   auth=(-H "authorization: Bearer $token")
@@ -460,7 +460,15 @@ MESSAGE
   api PUT "$path" "${auth[@]}" -H "content-range: bytes 0-$((size - 1))/$size" --limit-rate 1M --max-time 3 \
     -T "$tmp/large.eml" >/dev/null && fail "An upload was to be cut off, and wasn't"
   stop_server
+  # As a build from before the count leaves it.
+  sql "DELETE FROM daily_recipients" >/dev/null
   start_server
+  today="created_at >= date_trunc('day', now(), 'UTC')"
+  [ "$(sql "SELECT count(*) > 0 FROM deliveries WHERE $today")" = t ] || fail "Nothing was sent today to count"
+  [ "$(sql "SELECT count(*) FROM (SELECT workspace_id, sum(cardinality(recipients)) FROM deliveries WHERE $today
+    GROUP BY 1 EXCEPT SELECT workspace_id, recipients FROM daily_recipients) AS uncounted")" = 0 ] \
+    || fail "A new server doesn't count what was sent today"
+  pass "A new server counts what was sent today before it"
   offset=$(curl -s --head "http://127.0.0.1:8090/v1$path" -H "posthouse-app: mac 1.0.0 (1)" "${auth[@]}" \
     | tr -d '\r' | awk 'tolower($1) == "upload-offset:" { print $2 }')
   [ "${offset:-0}" -gt 0 ] && [ "$offset" -lt "$size" ] || fail "An upload cut off goes on from \"$offset\" of $size bytes"

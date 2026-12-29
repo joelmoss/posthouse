@@ -410,10 +410,10 @@ builds that limit what a Workspace can send in a day need `POSTHOUSE_INITIAL_DAI
 `POSTHOUSE_DAILY_LIMIT`.
 
 An older build runs with them all, and uses none, so `--rollback` works. One from before the daily
-limits neither limits nor counts what is sent. As for uploads, what the newer build held stays in the
-folder, encrypted, until a newer build runs again and clears what is a day old. An older build keeps
-no part of an upload, so until then an app that sends in parts can't send a message larger than one
-part.
+limits neither limits nor counts what is sent. A newer build counts that day's as it starts. As for
+uploads, what the newer build held stays in the folder, encrypted, until a newer build runs again and
+clears what is a day old. An older build keeps no part of an upload, so until then an app that sends
+in parts can't send a message larger than one part.
 
 ## Checking it
 

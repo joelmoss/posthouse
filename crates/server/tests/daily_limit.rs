@@ -136,7 +136,7 @@ async fn a_message_to_more_than_any_day_allows_has_no_time_to_wait_for(db: PgPoo
 
     let result = mac.send(draft, &raw).await;
 
-    assert_eq!(rejected(&result), "daily-limit");
+    assert_eq!(rejected(&result), "too-many-for-any-day");
     assert_eq!(result["problem"].get("retry_at"), None, "{result}");
 }
 
@@ -230,6 +230,45 @@ async fn a_send_first_tried_before_a_restore_is_counted_and_not_refused(db: PgPo
     assert_eq!(result["status"], "applied", "{result}");
     assert_eq!(counted(&db).await, 3);
     assert_eq!(left(send(&joel, 1).await), 0);
+}
+
+/// As a build from before the count sends, during a deploy or after a rollback.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn what_an_older_build_sent_today_is_counted_as_the_server_starts(db: PgPool) {
+    let joel = limited_to(&db, 9).await;
+    send(&joel, 2).await.unwrap();
+    send(&joel, 3).await.unwrap();
+    change(&db, "UPDATE daily_recipients SET recipients = 2").await;
+    daily_limit::catch_up(&db).await.unwrap();
+    assert_eq!(left(send(&joel, 5).await), 4);
+
+    // Yesterday's count is no use today, and what was sent yesterday isn't counted.
+    change(
+        &db,
+        "UPDATE daily_recipients SET day = day - 1, recipients = 9",
+    )
+    .await;
+    daily_limit::catch_up(&db).await.unwrap();
+    assert_eq!(left(send(&joel, 5).await), 4);
+    change(&db, "DELETE FROM daily_recipients").await;
+    change(
+        &db,
+        "UPDATE deliveries SET created_at = created_at - interval '1 day'
+         WHERE cardinality(recipients) = 2",
+    )
+    .await;
+    daily_limit::catch_up(&db).await.unwrap();
+    assert_eq!(counted(&db).await, 3);
+
+    // A Delivery that has gone with its Mailbox still counts.
+    change(
+        &db,
+        "DELETE FROM deliveries WHERE cardinality(recipients) = 3",
+    )
+    .await;
+    send(&joel, 1).await.unwrap();
+    daily_limit::catch_up(&db).await.unwrap();
+    assert_eq!(counted(&db).await, 4);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

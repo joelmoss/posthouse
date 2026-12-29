@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO daily_recipients (workspace_id, day, recipients)\n         SELECT workspace_id, (now() AT TIME ZONE 'UTC')::date, sum(cardinality(recipients))\n         FROM deliveries\n         WHERE created_at >= date_trunc('day', now(), 'UTC')\n         GROUP BY workspace_id\n         ON CONFLICT (workspace_id) DO UPDATE\n         SET day = excluded.day, recipients = excluded.recipients\n         WHERE (daily_recipients.day, daily_recipients.recipients)\n               < (excluded.day, excluded.recipients)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "20859114796d52c5e4e5a6d9945948091dd191d52551068d26304c6a003e2b17"
+}

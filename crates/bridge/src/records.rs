@@ -722,12 +722,14 @@ impl From<&engine_store::DropReason> for UnsentReason {
                     addresses: problem.addresses.0.clone(),
                 }
             }
-            Some("daily-limit") => UnsentReason::DailyLimit {
+            // One that an app from before `retry_at` kept has none, and only its title to tell.
+            Some("daily-limit") if problem.retry_at.is_some() => UnsentReason::DailyLimit {
                 // One before 1970 has passed, which is all that matters of it.
                 retry_at: problem.retry_at.map(|seconds| {
                     SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.max(0).unsigned_abs())
                 }),
             },
+            Some("too-many-for-any-day") => UnsentReason::DailyLimit { retry_at: None },
             Some("too-large") => UnsentReason::TooLarge,
             // `bad-message` too, which only a bug here brings.
             _ => UnsentReason::Other {
@@ -1649,7 +1651,10 @@ mod tests {
             ("no-recipients", UnsentReason::NoRecipients),
             ("bad-recipients", UnsentReason::BadRecipients),
             ("too-many-recipients", UnsentReason::TooManyRecipients),
-            ("daily-limit", UnsentReason::DailyLimit { retry_at: None }),
+            (
+                "too-many-for-any-day",
+                UnsentReason::DailyLimit { retry_at: None },
+            ),
             ("too-large", UnsentReason::TooLarge),
         ];
         for (name, reason) in known {
@@ -1665,8 +1670,8 @@ mod tests {
             panic!("not the daily limit");
         };
         assert_eq!(retry_at.map(unix), Some(1_798_675_200));
-        // With nobody named, there is only the title to tell.
-        for name in ["bad-message", "suppressed-address"] {
+        // With nobody named, or no time, there is only the title to tell.
+        for name in ["bad-message", "suppressed-address", "daily-limit"] {
             let title = "Because".into();
             assert_eq!(why(name), UnsentReason::Other { title });
         }

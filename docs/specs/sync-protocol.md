@@ -1367,9 +1367,10 @@ which an operator settles.
 
 - **It isn't rejected for what the restore may have changed,** since the person would then send the
   message again, and it could arrive twice. So never with `draft-changed`, `draft-in-trash`,
-  `sending-not-allowed`, `domain-not-ready`, `suppressed-address` or `daily-limit`. If an operator
-  has it sent, whether the Workspace and the Domain may send is checked again, and who is suppressed
-  isn't. Its recipients count towards the day the server accepts it.
+  `sending-not-allowed`, `domain-not-ready`, `suppressed-address`, `daily-limit` or
+  `too-many-for-any-day`. If an operator has it sent, whether the Workspace and the Domain may send
+  is checked again, and who is suppressed isn't. Its recipients count towards the day the server
+  accepts it.
 - **It is still rejected** with `already-sent` if there is a Delivery of the draft, or of the same
   `raw` in the Mailbox. It is too for what the message itself says, for a From that isn't an Address
   of the Mailbox, and with `raw-not-uploaded`.
@@ -1430,6 +1431,7 @@ too:
 | `too-many-recipients` | There are over 1,000. |
 | `suppressed-address` | Our own mail server reported that some of those addresses don't exist ([Suppressed addresses](../sending-mail.md#suppressed-addresses)). `addresses` names them. |
 | `daily-limit` | With it, the Workspace would pass its [daily limit](../sending-mail.md#the-daily-limit) of recipients. `retry_at` says when it could go. |
+| `too-many-for-any-day` | It is to more people than the Workspace's daily limit allows on any day, so waiting won't help and it needs fewer recipients. |
 | `bad-message` | A line among its headers is no header, or there is a `Sender` header or one that begins with `Resent-`. The engine never builds such a message, so this is a bug. |
 
 Neither `title` nor `detail` ever holds an address, or anything a message says. `addresses` alone
@@ -1462,9 +1464,10 @@ Unix seconds, if the Workspace sends nothing else first:
 }
 ```
 
-It is left out if the message is to more people than the Workspace could send to in any day, so
-that waiting won't help and it needs fewer recipients. Nothing sends the message again by itself: the
-person does, as a new Action.
+An app from before `retry_at` drops it as it keeps the refusal, and shows the `title`. So does a
+later one that finds a `daily-limit` kept without it. That is why a message that no day has room for
+is refused as `too-many-for-any-day` instead. Nothing sends the message again by itself: the person
+does, as a new Action.
 
 A later server will have more reasons, so the engine takes one it doesn't know as it does the
 others: nothing was sent, and the draft stays as it was.

@@ -491,8 +491,7 @@ pub struct Problem {
     /// With `suppressed-address`, the recipients that are why, as the message has them.
     #[serde(default, skip_serializing_if = "Addresses::is_empty")]
     pub addresses: Addresses,
-    /// With `daily-limit`, the earliest it could be sent, in Unix seconds. Left out if it is to more
-    /// people than the Workspace can send to in any day, so waiting won't help.
+    /// With `daily-limit`, the earliest it could be sent, in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,
 }
