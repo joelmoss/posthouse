@@ -1,12 +1,14 @@
-//! Suppressed addresses (docs/sending-mail.md): what makes one, that a send to one is refused whole,
-//! and the operator's commands.
+//! Suppressed addresses (docs/sending-mail.md): what makes one, that a send to one is refused
+//! whole, and the operator's commands.
 
 mod common;
 
 use bytes::Bytes;
 use common::device::{Device, rejected, send_draft};
-use common::mail::{history, label, mailbox, primary_address, restore, until_blocked, workspace};
-use common::reports::{Failed, Listening, NO_SUCH, report_on};
+use common::mail::{history, label, mailbox, primary_address, restore, workspace};
+use common::reports::{
+    END_OF_DATA, Failed, Listening, NO_SUCH, RCPT, for_people, report_on, report_saying,
+};
 use common::sender::{FROM, MESSAGE, Sender};
 use common::setup;
 use posthouse_protocol::Addresses;
@@ -164,7 +166,37 @@ async fn no_other_failure_suppresses_anything(db: PgPool) {
     joel.send(MESSAGE).await.unwrap();
 }
 
-/// The same bytes suppress when Postfix brings them, and not when they come as anybody can send mail:
+/// A server that has taken every recipient can refuse the message with the status of one it doesn't
+/// have. Postfix then gives that to them all, and only says to people which command was refused.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn only_a_recipient_refused_by_name_is_suppressed(db: PgPool) {
+    let (joel, delivery) = handed_over(&db).await;
+    let postfix = Listening::start(&joel).await;
+    let id = format!("{delivery}:1");
+    let bob: Failed = ("bob@example.org", "5.1.10", "smtp; 550 5.1.10 No such user");
+    let ann = for_people(&ANN_IS_UNKNOWN, END_OF_DATA);
+    let both = [ANN_IS_UNKNOWN, bob];
+
+    let refused_after = [ann.clone(), for_people(&bob, END_OF_DATA)];
+    let said = report_saying(&id, &id, &refused_after, &both);
+    assert_eq!(postfix.bring(&said).await, "250 2.0.0 Delivered");
+    // As a Postfix would whose words we don't know.
+    postfix.bring(&report_saying(&id, &id, &[], &both)).await;
+    assert_eq!(addresses(&joel).await, [""; 0]);
+
+    let one_by_name = [ann, for_people(&bob, RCPT)];
+    let said = report_saying(&id, &id, &one_by_name, &both);
+    postfix.bring(&said).await;
+    assert_eq!(addresses(&joel).await, ["bob@example.org"]);
+    // Both are on record all the same.
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM failed_recipients").await,
+        6
+    );
+}
+
+/// The same bytes suppress when Postfix brings them, and not when they come as anybody can send
+/// mail:
 /// to another Mailbox of the Workspace as they are, and to Joel's with the line port 25 adds.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_genuine_report_suppresses_nothing_when_it_comes_from_outside(db: PgPool) {
@@ -295,6 +327,30 @@ async fn an_address_is_the_same_in_any_case_and_with_a_tag_is_another(db: PgPool
     }
 }
 
+/// The rule by which a message has each recipient once, and a report's are found in its Delivery. For
+/// a sigma at the end of a word, Postgres has another.
+async fn case_is_ignored(db: PgPool, first: &str, then: &str) {
+    let joel = Sender::allowed(&db).await;
+    let delivery = send_from(&joel, FROM, first).await.unwrap();
+    joel.work().await;
+    report(&joel, delivery, &[(then, "5.1.1", NO_SUCH)]).await;
+
+    assert_eq!(refused_for(send_from(&joel, FROM, then).await), [then]);
+    assert_eq!(refused_for(send_from(&joel, FROM, first).await), [first]);
+    assert!(clear(&joel, then).await);
+    assert!(!clear(&joel, first).await);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn case_is_ignored_by_one_rule_from_upper_to_lower(db: PgPool) {
+    case_is_ignored(db, "ΟΔΟΣ@example.org", "οδος@example.org").await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn case_is_ignored_by_one_rule_from_lower_to_upper(db: PgPool) {
+    case_is_ignored(db, "οδος@example.org", "ΟΔΟΣ@example.org").await;
+}
+
 /// Nobody else is sent it either, and only `addresses` says who it is about.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_devices_send_is_refused_whole_and_names_whom(db: PgPool) {
@@ -354,13 +410,31 @@ async fn a_send_first_tried_before_a_restore_isnt_refused_for_it(db: PgPool) {
     assert_eq!(joel.state(delivery).await, "handed_over");
 }
 
-async fn blocked(db: &PgPool, count: i64) {
-    let blocked = tokio::time::timeout(Duration::from_secs(20), until_blocked(db, count));
-    blocked.await.expect("nothing waited");
+/// Waits until these are what waits for a lock, each named by a part of its query.
+async fn blocked(db: &PgPool, parts: &[&str]) {
+    let waiting = "SELECT query FROM pg_stat_activity
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    let mut queries: Vec<String> = Vec::new();
+    for _ in 0..1000 {
+        queries = sqlx::query_scalar(waiting).fetch_all(db).await.unwrap();
+        let is_there = |part: &&str| queries.iter().any(|query| query.contains(part));
+        if queries.len() == parts.len() && parts.iter().all(is_there) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not {parts:?}, but {queries:#?}");
 }
 
+/// What a report waits with for the Workspace's row, and a send.
+const REPORT_ASKS: &str = "FROM workspaces WHERE id = $1 FOR NO KEY UPDATE";
+const SEND_ASKS: &str = "FOR SHARE OF w";
+/// What both write after they have the row.
+const LABELS: &str = "message_labels";
+
 /// A report about mail from the shop, and a send from Joel's Mailbox, which no lock on a Mailbox
-/// keeps apart. Whichever is first is stopped just before it commits.
+/// keeps apart. Whichever is first is stopped before it commits, and the other must wait for the
+/// Workspace's row, and nothing else.
 async fn race(db: PgPool, report_first: bool) {
     let joel = Sender::allowed(&db).await;
     let mac = Device::new(&joel).await;
@@ -370,39 +444,47 @@ async fn race(db: PgPool, report_first: bool) {
     let raw = message(FROM, "ann@example.org").into_bytes();
     let id = mac.draft(&raw).await;
     let postfix = Listening::start(&joel).await;
-    // Both write to it after they have looked at the list, or added to it.
     let mut held = db.begin().await.unwrap();
     sqlx::query("LOCK TABLE message_labels IN EXCLUSIVE MODE")
         .execute(&mut *held)
         .await
         .unwrap();
 
-    let sending = {
-        let (mac, raw, db) = (mac.clone(), raw.clone(), db.clone());
-        tokio::spawn(async move {
-            blocked(&db, i64::from(report_first)).await;
-            mac.send(id, &raw).await
-        })
+    let send = async { mac.send(id, &raw).await };
+    let report = async { postfix.bring(&report_on(delivery, &[ANN_IS_UNKNOWN])).await };
+    let (result, answer) = if report_first {
+        let second = async {
+            blocked(&db, &[LABELS]).await;
+            send.await
+        };
+        let letting_go = async {
+            blocked(&db, &[LABELS, SEND_ASKS]).await;
+            held.rollback().await.unwrap();
+        };
+        let (answer, result, ()) = tokio::join!(report, second, letting_go);
+        (result, answer)
+    } else {
+        let second = async {
+            blocked(&db, &[LABELS]).await;
+            report.await
+        };
+        let letting_go = async {
+            blocked(&db, &[LABELS, REPORT_ASKS]).await;
+            held.rollback().await.unwrap();
+        };
+        let (result, answer, ()) = tokio::join!(send, second, letting_go);
+        (result, answer)
     };
-    let reporting = tokio::spawn({
-        let db = db.clone();
-        async move {
-            blocked(&db, i64::from(!report_first)).await;
-            postfix.bring(&report_on(delivery, &[ANN_IS_UNKNOWN])).await
-        }
-    });
-    blocked(&db, 2).await;
-    held.rollback().await.unwrap();
 
-    assert_eq!(reporting.await.unwrap(), "250 2.0.0 Delivered");
-    let result = sending.await.unwrap();
+    assert_eq!(answer, "250 2.0.0 Delivered");
+    let deliveries = count(&db, "SELECT count(*) FROM deliveries").await;
     if report_first {
         assert_eq!(rejected(&result), "suppressed-address");
-        assert_eq!(count(&db, "SELECT count(*) FROM deliveries").await, 1);
+        assert_eq!(deliveries, 1);
     } else {
         // Its Delivery was made before the report was filed.
         assert_eq!(result["status"], "applied", "{result}");
-        assert!(count(&db, "SELECT count(*) FROM deliveries").await == 2);
+        assert_eq!(deliveries, 2);
     }
     refused_for(send_from(&joel, FROM, "ann@example.org").await);
 }
@@ -415,6 +497,51 @@ async fn a_report_filed_first_refuses_a_send_on_its_way(db: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_report_waits_for_a_send_that_was_first(db: PgPool) {
     race(db, false).await;
+}
+
+/// It asks before it stores the file, and again in the transaction that makes the Delivery.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_file_on_its_way_is_refused_for_a_report_filed_meanwhile(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    open_shop(&joel).await;
+    let delivery = send_from(&joel, SHOP, "ann@example.org").await.unwrap();
+    joel.work().await;
+    let postfix = Listening::start(&joel).await;
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM mailboxes WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(joel.mailbox)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+
+    let reporting = async {
+        blocked(&db, &["UPDATE mailboxes SET version"]).await;
+        postfix.bring(&report_on(delivery, &[ANN_IS_UNKNOWN])).await;
+        assert_eq!(addresses(&joel).await, ["ann@example.org"]);
+        held.rollback().await.unwrap();
+    };
+    let (sent, ()) = tokio::join!(send_from(&joel, FROM, "ann@example.org"), reporting);
+
+    assert_eq!(refused_for(sent), ["ann@example.org"]);
+    assert_eq!(count(&db, "SELECT count(*) FROM deliveries").await, 1);
+}
+
+/// Another Workspace's stays, though it is the same address.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn clearing_one_leaves_another_workspaces(db: PgPool) {
+    let joel = ann_suppressed(&db).await;
+    let theirs = workspace(&db, "Elsewhere").await;
+    sqlx::query("INSERT INTO suppressed_addresses (workspace_id, address) VALUES ($1, $2)")
+        .bind(theirs)
+        .bind("ann@example.org")
+        .execute(&mut setup(&db).await)
+        .await
+        .unwrap();
+
+    assert!(clear(&joel, "ann@example.org").await);
+
+    assert_eq!(addresses(&joel).await, [""; 0]);
+    assert_eq!(suppressed::list(&db, theirs).await.unwrap().len(), 1);
 }
 
 async fn clear(joel: &Sender, address: &str) -> bool {
@@ -521,6 +648,8 @@ async fn an_operator_lists_and_clears_them_with_a_reason(db: PgPool) {
             vec!["example.com", "bob@example.org", "ann@example.org", "wrote"],
             "no address in it",
         ),
+        (vec!["example.com", "", "why"], "give an address"),
+        (vec!["example.com", "-", "why"], "give an address"),
         (
             vec!["example.org", "ann@example.org", "why"],
             "no Workspace",

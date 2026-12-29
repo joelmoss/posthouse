@@ -3,12 +3,16 @@
 --
 -- It is a list of its own, and not read from `failed_recipients`, whose rows go with their Delivery
 -- and so with its Mailbox. This goes only with its Workspace.
+--
+-- It begins empty. The reports filed before it are no use to it, since nothing kept of one says
+-- whether the recipient was refused by name, or the message was refused for them all.
 CREATE TABLE suppressed_addresses (
     -- Names the row in the audit trail, which must never hold the address.
     id            uuid        PRIMARY KEY DEFAULT uuidv7(),
     workspace_id  uuid        NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
-    -- In lower case, since case is ignored. Nothing else is: a+b@ and a@ are two addresses.
-    address       text        NOT NULL CHECK (address <> '' AND address = lower(address)),
+    -- In lower case as the server makes it (`address::ignoring_case`), which isn't always how
+    -- `lower` does. Nothing else is ignored: a+b@ and a@ are two addresses.
+    address       text        NOT NULL CHECK (address <> ''),
     suppressed_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (workspace_id, address)
 );
@@ -20,13 +24,3 @@ CREATE TRIGGER audit AFTER INSERT OR UPDATE OR DELETE ON suppressed_addresses
 -- The server adds, reads and clears them. Nothing changes one.
 REVOKE ALL ON suppressed_addresses FROM posthouse_server;
 GRANT SELECT, INSERT, DELETE ON suppressed_addresses TO posthouse_server;
-
--- Those in the reports kept already, by the rule in `crates/server/src/suppressed.rs`.
-SET LOCAL posthouse.actor = 'migration';
-INSERT INTO suppressed_addresses (workspace_id, address, suppressed_at)
-SELECT d.workspace_id, lower(f.recipient), min(r.created_at)
-FROM failed_recipients f
-JOIN delivery_reports r USING (delivery_id, raw_hash)
-JOIN deliveries d ON d.id = f.delivery_id
-WHERE r.from_postfix AND f.status IN ('5.1.1', '5.1.10') AND f.reply_code BETWEEN 500 AND 599
-GROUP BY 1, 2;

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::address::BaseAddress;
+use crate::address::{self, BaseAddress};
 use crate::audit::{self, Actor};
 use crate::delivery_report;
 use crate::dkim::signing::{SIGNING, Signer};
@@ -216,8 +216,8 @@ pub(crate) struct SentFrom {
 /// sent from. Whatever makes a Delivery asks this in the transaction that makes it, so that a pause
 /// or a Domain dropping back that came first counts. One that comes later holds the Delivery.
 ///
-/// It shares the Workspace's row, which filing a report that suppresses an address takes for itself.
-/// So a report that came first counts too, whichever Mailbox it is for.
+/// It shares the Workspace's row, which filing a report that suppresses an address takes for
+/// itself. So a report that came first counts too, whichever Mailbox it is for.
 pub(crate) async fn may_send(
     conn: &mut PgConnection,
     envelope: &Envelope,
@@ -454,7 +454,7 @@ fn recipients(parsed: &posthouse_mime::ParsedMessage) -> Result<Vec<String>, Ref
         .iter()
         .chain(&parsed.cc)
         .chain(&parsed.bcc)
-        .filter(|person| seen.insert(person.address.to_lowercase()))
+        .filter(|person| seen.insert(address::ignoring_case(&person.address)))
         .map(|person| person.address.clone())
         .collect();
     let bad = recipients.iter().filter(|a| !sendable(a)).count();

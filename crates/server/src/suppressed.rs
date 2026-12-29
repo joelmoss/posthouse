@@ -2,19 +2,21 @@
 //! don't exist (docs/sending-mail.md, "Suppressed addresses").
 //!
 //! Only filing a report that came by Postfix's own way adds one (`delivery_report`), and only an
-//! operator clears one. Case is ignored, by Postgres's `lower` alone, so that adding, finding and
-//! clearing always agree.
+//! operator clears one. Case is ignored, by the rule that a message's recipients are told apart by
+//! ([`ignoring_case`]), and never by Postgres's.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::address::ignoring_case;
 use crate::audit::{self, Actor};
 
-/// Whether this is why Postfix gives up on an address that doesn't exist: another server refused it
-/// for good, and said that. Our own port 25 is another server to it. A reason of Postfix's own, with
-/// no reply to go by, says nothing of the address, and nor does a 5.0.0 or a full mailbox.
+/// Whether another server's refusal of a recipient by name says that the address doesn't exist. Our
+/// own port 25 is another server to Postfix. A reason of Postfix's own, with no reply to go by, says
+/// nothing of the address, and nor does a 5.0.0 or a full mailbox.
 pub(crate) fn doesnt_exist(status: &str, reply_code: Option<i16>) -> bool {
     matches!(status, "5.1.1" | "5.1.10")
         && reply_code.is_some_and(|code| (500..600).contains(&code))
@@ -34,12 +36,13 @@ pub(crate) async fn add(
     )
     .fetch_optional(&mut *conn)
     .await?;
+    let addresses: Vec<String> = addresses.iter().map(|a| ignoring_case(a)).collect();
     sqlx::query!(
         "INSERT INTO suppressed_addresses (workspace_id, address)
-         SELECT DISTINCT $1::uuid, lower(address) FROM unnest($2::text[]) AS address
+         SELECT $1, address FROM unnest($2::text[]) AS address
          ON CONFLICT DO NOTHING",
         workspace_id,
-        addresses
+        &addresses
     )
     .execute(conn)
     .await?;
@@ -54,16 +57,21 @@ pub(crate) async fn among(
     workspace_id: Uuid,
     recipients: &[String],
 ) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar!(
-        r#"SELECT r.address AS "address!"
-           FROM unnest($2::text[]) WITH ORDINALITY AS r (address, n)
-           JOIN suppressed_addresses s ON s.workspace_id = $1 AND s.address = lower(r.address)
-           ORDER BY r.n"#,
+    let lower: Vec<String> = recipients.iter().map(|r| ignoring_case(r)).collect();
+    let found: HashSet<String> = sqlx::query_scalar!(
+        "SELECT address FROM suppressed_addresses WHERE workspace_id = $1 AND address = ANY($2)",
         workspace_id,
-        recipients
+        &lower
     )
     .fetch_all(conn)
-    .await
+    .await?
+    .into_iter()
+    .collect();
+    let both = recipients.iter().zip(&lower);
+    Ok(both
+        .filter(|(_, lower)| found.contains(*lower))
+        .map(|(recipient, _)| recipient.clone())
+        .collect())
 }
 
 /// One of a Workspace's, for the operator's screen and nowhere else.
@@ -103,9 +111,9 @@ pub async fn clear(
 ) -> sqlx::Result<bool> {
     let mut tx = audit::begin(db, &Actor::Operator(reason.to_owned()).into()).await?;
     let cleared = sqlx::query!(
-        "DELETE FROM suppressed_addresses WHERE workspace_id = $1 AND address = lower($2)",
+        "DELETE FROM suppressed_addresses WHERE workspace_id = $1 AND address = $2",
         workspace_id,
-        address
+        ignoring_case(address)
     )
     .execute(&mut *tx)
     .await?;

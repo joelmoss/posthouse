@@ -187,6 +187,9 @@ async fn clear_suppressed(
     } else {
         address
     };
+    if address.is_empty() {
+        return Err("give an address to clear".into());
+    }
     let (db, id, reason) = prepare(workspace, reason).await?;
     Ok(if suppressed::clear(&db, id, address, &reason).await? {
         format!("Workspace {id} may send to that address again.")

@@ -19,6 +19,10 @@ smtpd_relay_restrictions = reject_unauth_destination
 # have, and says the address back in its reply. Another it asks to try later.
 smtpd_recipient_restrictions =
     check_recipient_access regexp:{ {/^refused/ 550 5.1.1 No such mailbox}, {/^later/ 450 4.2.0 Try later} }
+# And it takes any whose name starts with "unlisted", but then refuses the
+# message, as a few servers do when one of its recipients doesn't exist. Its
+# reply claims to be to another command, as a hostile one might.
+header_checks = regexp:{ {/^To:.*unlisted/ REJECT 5.1.1 No such mailbox (in reply to RCPT TO command)} }
 virtual_mailbox_domains = static:any
 virtual_mailbox_maps = static:arrived/
 virtual_mailbox_base = /var/mail

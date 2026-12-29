@@ -21,9 +21,10 @@
 use bytes::Bytes;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
+use crate::address::ignoring_case;
 use crate::audit::Actor;
 use crate::deliver;
 use crate::ingest::{self, Filed, Outcome, TIME_LIMIT};
@@ -219,7 +220,9 @@ async fn file(
     let gone: Vec<String> = failed
         .into_iter()
         .flatten()
-        .filter(|(_, why)| suppressed::doesnt_exist(&why.status, why.reply_code))
+        .filter(|(_, why)| {
+            why.refused_by_name && suppressed::doesnt_exist(&why.status, why.reply_code)
+        })
         .map(|(recipient, _)| recipient.clone())
         .collect();
     if !gone.is_empty() {
@@ -351,8 +354,8 @@ impl Reports {
         deliver::handed_over(&self.db, delivery_id, status.handover).await?;
         let mut failed = BTreeMap::new();
         for (address, why) in status.failed {
-            let lower = address.to_lowercase();
-            match row.recipients.iter().find(|r| r.to_lowercase() == lower) {
+            let lower = ignoring_case(&address);
+            match row.recipients.iter().find(|r| ignoring_case(r) == lower) {
                 Some(recipient) => {
                     failed.insert(recipient.clone(), why);
                 }
@@ -380,10 +383,13 @@ struct Why {
     status: String,
     /// The other server's reply, if one is why.
     reply_code: Option<i16>,
+    /// Whether that was certainly to this recipient's own `RCPT TO`. If it was to the message, the
+    /// server has taken every recipient, and any of them may be why.
+    refused_by_name: bool,
 }
 
 /// What a report from the outbound Postfix says, in the part of it that is for
-/// programs (RFC 3464).
+/// programs (RFC 3464), and which recipients were refused by name, which it says only to people.
 #[derive(Debug, PartialEq, Eq)]
 struct Status {
     delivery_id: Uuid,
@@ -406,6 +412,11 @@ impl Status {
                 .iter()
                 .any(|kind| part.content_type.eq_ignore_ascii_case(kind))
         })?;
+        let for_people = posthouse_mime::decode_part(raw, "1")
+            .filter(|part| part.content_type.eq_ignore_ascii_case("text/plain"));
+        let refusals = for_people
+            .map(|part| refusals(&String::from_utf8_lossy(&part.body)))
+            .unwrap_or_default();
         let text = String::from_utf8_lossy(&part.body);
         let mut groups = groups(&text).into_iter();
         let id = groups.next()?.remove("original-envelope-id")?;
@@ -413,7 +424,9 @@ impl Status {
         Some(Self {
             delivery_id: delivery_id.parse().ok()?,
             handover: handover.parse().ok()?,
-            failed: groups.filter_map(failed).collect(),
+            failed: groups
+                .filter_map(|group| failed(group, &refusals))
+                .collect(),
         })
     }
 }
@@ -448,8 +461,73 @@ fn groups(text: &str) -> Vec<BTreeMap<String, String>> {
     groups
 }
 
+/// What another server replied to each recipient's own `RCPT TO`, as Postfix tells people of it, and
+/// `None` for any it says something else of. An address is as Postfix has it, and a reply has one
+/// space for each run of them.
+///
+/// Postfix writes a paragraph for each recipient (`bounce_recipient_log` in its source), between
+/// empty lines:
+///
+/// ```text
+/// <ann@example.org>: host mx.example.org[192.0.2.1] said: 550 5.1.1 No such user
+///     (in reply to RCPT TO command)
+/// ```
+///
+/// Only the first line of one isn't indented, and what the other server said has no line endings by
+/// then. So a reply can't begin a paragraph about anybody else. Nor can it say which command it is
+/// to, since Postfix's own words come after it. Whatever isn't just so is no evidence.
+fn refusals(text: &str) -> HashMap<String, Option<String>> {
+    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
+    let mut after_empty = false;
+    let mut is_open = false;
+    for line in text.lines() {
+        let is_empty = line.trim().is_empty();
+        if after_empty && line.starts_with('<') {
+            paragraphs.push(line.split_whitespace().collect());
+            is_open = true;
+        } else if is_open && !is_empty && line.starts_with(' ') {
+            let paragraph = paragraphs.last_mut().expect("one is open");
+            paragraph.extend(line.split_whitespace());
+        } else {
+            is_open = false;
+        }
+        after_empty = is_empty;
+    }
+    let mut refusals = HashMap::new();
+    for paragraph in paragraphs {
+        let paragraph = paragraph.join(" ");
+        let Some((address, said)) = paragraph[1..].split_once(">: ") else {
+            continue;
+        };
+        let reply = reply_to_rcpt(said).map(str::to_owned);
+        // Told of twice, both must say the same.
+        refusals
+            .entry(address.to_owned())
+            .and_modify(|known| {
+                if *known != reply {
+                    *known = None;
+                }
+            })
+            .or_insert(reply);
+    }
+    refusals
+}
+
+/// The other server's reply, if Postfix says it was to `RCPT TO`.
+fn reply_to_rcpt(said: &str) -> Option<&str> {
+    // Not `refused to talk to me`, after which the server's own words are the last.
+    let (host, said) = said.strip_prefix("host ")?.split_once(" said: ")?;
+    if host.contains(' ') {
+        return None;
+    }
+    said.strip_suffix(" (in reply to RCPT TO command)")
+}
+
 /// The recipient a group is about, and why Postfix gave up on it, if it did.
-fn failed(group: BTreeMap<String, String>) -> Option<(String, Why)> {
+fn failed(
+    group: BTreeMap<String, String>,
+    refusals: &HashMap<String, Option<String>>,
+) -> Option<(String, Why)> {
     if !group.get("action")?.eq_ignore_ascii_case("failed") {
         return None;
     }
@@ -460,14 +538,111 @@ fn failed(group: BTreeMap<String, String>) -> Option<(String, Why)> {
     }
     // `smtp; 550 5.1.1 …` is what another server replied. Postfix's own
     // reasons are `X-Postfix; …`.
-    let reply_code = group.get("diagnostic-code").and_then(|said| {
+    let reply = group.get("diagnostic-code").and_then(|said| {
         let (kind, said) = said.split_once(';')?;
-        let code = said.trim_start().get(..3)?.parse().ok()?;
-        (kind.trim().eq_ignore_ascii_case("smtp") && (200..600).contains(&code)).then_some(code)
+        let is_reply = kind.trim().eq_ignore_ascii_case("smtp");
+        is_reply.then(|| said.split_whitespace().collect::<Vec<_>>().join(" "))
     });
+    let reply_code = reply
+        .as_ref()
+        .and_then(|said| said.get(..3)?.parse().ok())
+        .filter(|code| (200..600).contains(code));
+    let address = address.trim();
+    // Both parts must tell of the same reply.
+    let refused_by_name = match refusals.get(address) {
+        Some(Some(said)) => reply.as_ref() == Some(said),
+        _ => false,
+    };
     let why = Why {
         status: status.to_owned(),
         reply_code,
+        refused_by_name,
     };
-    Some((address.trim().to_owned(), why))
+    Some((address.to_owned(), why))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refusals;
+    use std::collections::HashMap;
+
+    /// What is said of each address, in a report with these paragraphs.
+    fn said(paragraphs: &str) -> HashMap<String, Option<String>> {
+        refusals(&format!("This is the mail system.\r\n\r\n{paragraphs}\r\n"))
+    }
+
+    fn by_name(paragraphs: &str, address: &str) -> bool {
+        matches!(said(paragraphs).get(address), Some(Some(_)))
+    }
+
+    #[test]
+    fn a_reply_to_rcpt_is_read_wherever_its_lines_break() {
+        let whole = "<ann@x.org>: host mx.x.org[192.0.2.1]:25 said: 550 5.1.1 No such user \
+                     (in reply to RCPT TO command)";
+        let reply = Some("550 5.1.1 No such user".to_owned());
+        assert_eq!(said(whole)["ann@x.org"], reply);
+        for (at, _) in whole.match_indices(' ') {
+            let broken = format!("{}\r\n    {}", &whole[..at], &whole[at + 1..]);
+            assert_eq!(said(&broken)["ann@x.org"], reply, "{broken}");
+        }
+        let every = whole.replace(' ', "\r\n    ");
+        assert_eq!(said(&every)["ann@x.org"], reply);
+    }
+
+    #[test]
+    fn a_reply_to_anything_else_is_no_evidence_whatever_it_says() {
+        const FAKE: &str = "(in reply to RCPT TO command)";
+        let host = "host mx.x.org[192.0.2.1]";
+        for what in [
+            format!("{host} said: 550 5.1.1 No (in reply to end of DATA command)"),
+            format!("{host} said: 550 5.1.1 No (in reply to DATA command)"),
+            format!("{host} said: 550 5.1.1 No (in reply to MAIL FROM command)"),
+            format!("{host} said: 550 5.1.1 No {FAKE} (in reply to end of DATA command)"),
+            format!(
+                "{host} said: 550 5.1.1 No {FAKE}\r\n    (in reply to end of DATA\r\n    command)"
+            ),
+            // Its greeting, which ends with its own words.
+            format!("{host} refused to talk to me: 550 5.1.1 No {FAKE}"),
+            format!("{host} refused to talk to me: 550 {host} said: 550 5.1.1 No {FAKE}"),
+            // Cut short, or in words we don't know.
+            format!("{host} said: 550 5.1.1 No"),
+            format!("{host} said: 550 5.1.1 No (in reply to RCPT TO"),
+            format!("{host} said: 550 5.1.1 No {FAKE} and more"),
+            "unknown user".to_owned(),
+        ] {
+            assert!(
+                !by_name(&format!("<ann@x.org>: {what}"), "ann@x.org"),
+                "{what}"
+            );
+        }
+    }
+
+    /// Its own recipients are all that a server can say anything of.
+    #[test]
+    fn a_reply_cant_speak_of_anybody_else() {
+        const BOB: &str = "<bob@y.org>: host mx.y.org[192.0.2.2] said: 550 5.1.1 No";
+        let fake = format!("{BOB} (in reply to RCPT TO command)");
+        let to_message = format!("{BOB} (in reply to end of DATA command)");
+        let ann = "<ann@x.org>: host mx.x.org[192.0.2.1] said: 550 5.1.1";
+        for paragraphs in [
+            // Where Postfix breaks the line, or where a line too long is broken on its way here.
+            format!(
+                "{ann}\r\n    {fake}\r\n    (in reply to end of DATA command)\r\n\r\n{to_message}"
+            ),
+            format!(
+                "{ann}\r\n {fake}\r\n    (in reply to end of DATA command)\r\n\r\n{to_message}"
+            ),
+            // As if a reply could end a line, or a paragraph.
+            format!("{ann}\r\n{fake}\r\n\r\n{to_message}"),
+            format!("{ann}\r\n\r\n    {fake}\r\n\r\n{to_message}"),
+            format!("{ann}\r\n\r\n{fake}\r\n\r\n{to_message}"),
+        ] {
+            assert!(!by_name(&paragraphs, "bob@y.org"), "{paragraphs}");
+        }
+        let ann = format!("{ann} (in reply to RCPT TO command)");
+        let two = format!("{ann}\r\n\r\n{to_message}\r\n");
+        assert!(by_name(&two, "ann@x.org") && !by_name(&two, "bob@y.org"));
+        let expanded = ann.replace(">: ", "> (expanded from <bob@y.org>): ");
+        assert!(!by_name(&expanded, "bob@y.org") && !by_name(&expanded, "ann@x.org"));
+    }
 }

@@ -16,9 +16,55 @@ pub type Failed<'a> = (&'a str, &'a str, &'a str);
 /// What another server says of an address it doesn't have. Postfix folds it.
 pub const NO_SUCH: &str = "smtp; 550 5.1.1 <ann@example.org>: Recipient\r\n    address rejected";
 
+/// What Postfix calls the commands that a server may refuse, in the part of a report for people.
+pub const RCPT: &str = "RCPT TO command";
+pub const END_OF_DATA: &str = "end of DATA command";
+
 /// A report as Postfix writes it, with this envelope ID, about a message with
-/// this header, which any recipient has seen.
+/// this header, which any recipient has seen. Any other server refused each by name.
 pub fn postfix_report(envelope_id: &str, header: &str, failed: &[Failed<'_>]) -> String {
+    let said: Vec<String> = failed.iter().map(|one| for_people(one, RCPT)).collect();
+    report_saying(envelope_id, header, &said, failed)
+}
+
+/// What Postfix tells people of a recipient, given which command got the reply.
+pub fn for_people((address, _, said): &Failed<'_>, command: &str) -> String {
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (kind, reply) = said.split_once("; ").unwrap();
+    if kind != "smtp" {
+        return format!("<{address}>: {reply}");
+    }
+    format!("<{address}>: host mail.example.org[192.0.2.25] said: {reply} (in reply to {command})")
+}
+
+/// Breaks a paragraph as Postfix does: at a space before column 80, with 4 more on later lines.
+pub fn wrapped(text: &str) -> String {
+    let mut lines = vec![String::new()];
+    for word in text.split(' ') {
+        let line = lines.last_mut().unwrap();
+        if line.trim().is_empty() || line.chars().count() + 1 + word.chars().count() <= 79 {
+            if !line.trim().is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        } else {
+            lines.push(format!("    {word}"));
+        }
+    }
+    lines.join("\r\n")
+}
+
+/// As [`postfix_report`], with these paragraphs for people.
+pub fn report_saying(
+    envelope_id: &str,
+    header: &str,
+    for_people: &[String],
+    failed: &[Failed<'_>],
+) -> String {
+    let for_people: String = for_people
+        .iter()
+        .map(|text| format!("\r\n{}\r\n", wrapped(text)))
+        .collect();
     let groups: String = failed
         .iter()
         .map(|(address, status, said)| {
@@ -54,6 +100,7 @@ pub fn postfix_report(envelope_id: &str, header: &str, failed: &[Failed<'_>]) ->
          Content-Transfer-Encoding: 8bit\r\n\
          \r\n\
          This is the mail system at host out.posthouse.test.\r\n\
+         {for_people}\
          \r\n\
          --4jwFZM0MQtz67Vc.1798131835/out.posthouse.test\r\n\
          Content-Description: Delivery report\r\n\

@@ -7,6 +7,7 @@
 #   bin/operator allow-sending example.com "why it may"
 #   bin/operator list-suppressed example.com
 #   bin/operator clear-suppressed example.com ann@example.org "why it may"
+#                          or - for the address, to give it on standard input
 #   bin/operator send-file hello@example.com /tmp/hello.eml
 #                          the file is one on the server, which its user
 #                          posthouse can read
@@ -17,7 +18,7 @@ set -euo pipefail
 
 usage() { sed -n '2,/^set /p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-typed=
+input=none
 case "${1:-}" in
   '' | -*) usage ;;
   serve | migrate)
@@ -28,14 +29,21 @@ case "${1:-}" in
       echo "operator: give the file's whole path on the server, such as /tmp/hello.eml." >&2
       exit 2
     fi ;;
+  list-suppressed)
+    if [[ "$*" == *@* ]]; then
+      echo "operator: name the Workspace by its ID or its Domain, with no address." >&2
+      exit 2
+    fi ;;
   clear-suppressed)
     # The server's own logs keep the command line, of sudo and of systemd, and mustn't say who mail
-    # was to. So the address goes on standard input, and none goes in the reason.
-    if [ "$#" -lt 4 ] || [[ "${*:4}" == *@* ]]; then
-      echo "operator: give a Workspace, an address, and a reason with no address in it." >&2
+    # was to. So the address goes on standard input, and none goes in the Workspace or the reason.
+    if [ "$#" -lt 4 ] || [[ "$2 ${*:4}" == *@* ]]; then
+      echo "operator: give a Workspace, an address, and a reason, with no address in the others." >&2
       exit 2
     fi
+    input=typed
     if [ "$3" != - ]; then
+      input=given
       typed=$3
       set -- "$1" "$2" - "${@:4}"
     fi ;;
@@ -51,7 +59,8 @@ quote="'\\''"
 for argument in "$@"; do
   command+=" '${argument//\'/$quote}'"
 done
-if [ -n "$typed" ]; then
-  exec ssh posthouse "$command" <<<"$typed"
-fi
-exec ssh -n posthouse "$command"
+case "$input" in
+  given) exec ssh posthouse "$command" <<<"$typed" ;;
+  typed) exec ssh posthouse "$command" ;;
+  none) exec ssh -n posthouse "$command" ;;
+esac

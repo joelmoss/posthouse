@@ -125,67 +125,33 @@ async fn mailboxes_made_before_archive_get_it_and_a_persons_own_becomes_it(db: P
 /// The migration that made the list of Suppressed addresses.
 const SUPPRESSED_ADDRESSES: i64 = 20261229083223;
 
-/// By the rule that a report is read by from now on, and once for each address, since the first.
+/// Nothing kept of a report says which command was refused, so it can't say that an address doesn't
+/// exist.
 #[sqlx::test(migrations = false)]
-async fn addresses_reported_before_the_list_are_suppressed(db: PgPool) {
+async fn reports_filed_before_the_list_suppress_nothing(db: PgPool) {
     migrate_to_before(&db, SUPPRESSED_ADDRESSES).await;
-    let (joel, eve) = (
-        workspace(&db, "Moss household").await,
-        workspace(&db, "Elsewhere").await,
-    );
-    let mailboxes = [mailbox(&db, joel).await, mailbox(&db, eve).await];
-    let reports = [
-        // Whose, on which day, whether it is Postfix's, about whom, and why.
-        (0, 2, true, "Ann@example.org", "5.1.1", Some(550_i16)),
-        (0, 1, true, "ann@example.org", "5.1.1", Some(550)),
-        (0, 1, true, "bob@example.org", "5.1.10", Some(556)),
-        (1, 3, true, "ann@example.org", "5.1.1", Some(550)),
-        (0, 1, true, "full@example.org", "5.2.2", Some(552)),
-        (0, 1, true, "later@example.org", "5.1.1", Some(450)),
-        (0, 1, true, "own@example.org", "5.1.1", None),
-        (0, 1, false, "ours@example.org", "5.1.1", Some(550)),
-    ];
-    for (whose, day, from_postfix, recipient, status, reply_code) in reports {
-        sqlx::query(
-            "WITH d AS (
-                 INSERT INTO deliveries (workspace_id, mailbox_id, message_id, raw_hash, sender,
-                                         recipients)
-                 SELECT workspace_id, id, uuidv7(), sha256('message'), 'joel@example.com', ARRAY[$4]
-                 FROM mailboxes WHERE id = $1 RETURNING id
-             ), r AS (
-                 INSERT INTO delivery_reports (delivery_id, raw_hash, from_postfix, created_at)
-                 SELECT id, sha256('report'), $3, make_timestamptz(2026, 12, $2, 9, 0, 0, 'UTC')
-                 FROM d RETURNING delivery_id, raw_hash
-             )
-             INSERT INTO failed_recipients (delivery_id, raw_hash, recipient, status, reply_code)
-             SELECT delivery_id, raw_hash, $4, $5, $6 FROM r",
-        )
-        .bind(mailboxes[whose])
-        .bind(day)
-        .bind(from_postfix)
-        .bind(recipient)
-        .bind(status)
-        .bind(reply_code)
-        .execute(&db)
-        .await
-        .unwrap();
-    }
+    let workspace = workspace(&db, "Moss household").await;
+    mailbox(&db, workspace).await;
+    sqlx::query(
+        "WITH d AS (
+             INSERT INTO deliveries (workspace_id, mailbox_id, message_id, raw_hash, sender,
+                                     recipients)
+             SELECT workspace_id, id, uuidv7(), sha256('message'), 'joel@example.com',
+                    ARRAY['ann@example.org']
+             FROM mailboxes RETURNING id
+         ), r AS (
+             INSERT INTO delivery_reports (delivery_id, raw_hash, from_postfix)
+             SELECT id, sha256('report'), true FROM d RETURNING delivery_id, raw_hash
+         )
+         INSERT INTO failed_recipients (delivery_id, raw_hash, recipient, status, reply_code)
+         SELECT delivery_id, raw_hash, 'ann@example.org', '5.1.1', 550 FROM r",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
 
     db::MIGRATOR.run(&db).await.unwrap();
 
-    let listed = async |workspace: Uuid| {
-        let listed = suppressed::list(&db, workspace).await.unwrap();
-        listed.iter().map(ToString::to_string).collect::<Vec<_>>()
-    };
-    assert_eq!(
-        listed(joel).await,
-        [
-            "ann@example.org  since 2026-12-01 09:00:00 UTC",
-            "bob@example.org  since 2026-12-01 09:00:00 UTC",
-        ]
-    );
-    assert_eq!(
-        listed(eve).await,
-        ["ann@example.org  since 2026-12-03 09:00:00 UTC"]
-    );
+    let listed = suppressed::list(&db, workspace).await.unwrap();
+    assert_eq!(listed.len(), 0);
 }

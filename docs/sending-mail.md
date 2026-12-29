@@ -530,15 +530,37 @@ mail to such addresses harms the sending IP for everyone. The code is in
 `crates/server/src/suppressed.rs`.
 
 **What suppresses an address** is a report that came by
-[Postfix's own way](#how-postfixs-reports-come), about a recipient of its Delivery, with both:
+[Postfix's own way](#how-postfixs-reports-come), about a recipient of its Delivery, with all three:
 
 - the status `5.1.1` (no such mailbox) or `5.1.10` (its domain takes no mail);
-- another server's reply that refuses it for good, 500 to 599.
+- another server's reply that refuses it for good, 500 to 599;
+- Postfix's word that the reply was to that recipient's own `RCPT TO`.
+
+**The third matters for everybody else the message is to.** Some servers take every recipient, and
+then refuse the message with `550 5.1.1` since one of them doesn't exist. Postfix gives that status
+to all it had them take, and the part of its report for programs doesn't say which command was
+refused. The part for people does, after the server's reply:
+
+```
+<ann@example.org>: host mx.example.org[192.0.2.1] said: 550 5.1.1 No such user
+    (in reply to RCPT TO command)
+```
+
+So the server reads that (`refusals` in `crates/server/src/delivery_report.rs`), and needs nothing
+of Postfix's settings. Postfix writes those words last, and begins a paragraph for each recipient,
+so a reply can neither say what it was to nor speak of anybody but its own server's recipients.
+Anything not just so suppresses nothing: other words, two paragraphs that differ, or a reply that
+isn't the one in the part for programs. If a later Postfix words it otherwise, no address is
+suppressed until the server knows its words, and `bin/dev smoke` fails.
 
 Nothing else does: not a full mailbox (`5.2.2`), mail refused as spam (`5.7.1`), a failure that may
 pass (`4.x.x`), a refusal with no reason (`5.0.0`), or a reason of Postfix's own, which has no
 reply. Nor does a report that comes to port 25, whatever is in it, or the server's own report. So an
-address whose server takes the mail and sends a report later isn't suppressed.
+address whose server takes the mail and sends a report later isn't suppressed, and nor is one whose
+server refuses only the message.
+
+**Reports filed before the server had this list suppress nothing,** since what is kept of them
+doesn't say which command was refused. The next report about the address does.
 
 **An Address that a Receiving Domain of ours doesn't have counts.** Its mail goes to
 [our own port 25](#mail-to-our-own-domains), whose `550 5.1.1` is another server's reply to the
@@ -547,12 +569,14 @@ before, until an operator clears it.
 
 **The list** is the table `suppressed_addresses`:
 
-- **It is per Workspace,** so one customer's mistake never blocks another's mail. It holds for every
-  Mailbox of the Workspace.
+- **It is per Workspace,** so one Workspace's mistake never blocks another's mail. It holds for
+  every Mailbox of the Workspace.
 - **It outlives** the Delivery, the report and the Mailbox, and goes with the Workspace. Nothing on
   it expires.
 - **Case is ignored,** and nothing else is: `ann+news@example.org` and `ann@example.org` are two
-  addresses.
+  addresses. The server compares them by the rule that makes a message's recipients one each
+  (`ignoring_case` in `crates/server/src/address.rs`), and never by Postgres's `lower`, which
+  differs for a few letters.
 - **It is written in the transaction that files the report,** so once for each report. Postfix
   bringing the same one again after an operator cleared the address doesn't suppress it again.
 - **After a restore,** what was suppressed since the backup isn't on it, and what was cleared since
@@ -590,8 +614,9 @@ The next send goes. If it comes back in the same way, the address is suppressed 
 is refused.
 
 `bin/operator` gives the server the address on standard input, with `-` in its place, since the logs
-of `sudo` and systemd there keep the command line. Do the same if you run the command on a server by
-hand:
+of `sudo` and systemd there keep the command line. You can do that yourself too, with `bin/operator
+clear-suppressed example.com - "her mailbox is back" <<<ann@example.org`. It sends nothing if there
+is an `@` in the Workspace or the reason. Do the same if you run the command on a server by hand:
 
 ```sh
 posthouse-server clear-suppressed example.com - "her mailbox is back" <<<ann@example.org
@@ -689,7 +714,8 @@ The local stack has two more parts for this:
 - `stand-in`, which plays another provider's mail server. It takes mail for any
   recipient at any domain and files a copy for each, but refuses one whose name
   starts with `refused`, and asks for one that starts with `later` to be tried
-  again later.
+  again later. It takes one that starts with `unlisted`, and then refuses the
+  message.
 
 With the stack up (`bin/dev up`) and the server running (`bin/dev serve`), you
 need sending on and a Domain that is Sending-ready. `bin/dev sender` turns it on,

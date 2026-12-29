@@ -799,6 +799,7 @@ const SECRET: &[(&str, &str)] = &[
     ("passkeys", "credential"),
     ("dkim_keys", "private_key"),
     ("workspace_keys", "key"),
+    ("suppressed_addresses", "address"),
 ];
 
 /// Columns of audited tables whose names sound secret but aren't, and why.
@@ -832,13 +833,16 @@ async fn every_column_that_sounds_secret_is_listed_as_secret_or_not(db: PgPool) 
         "SELECT c.relname::text, a.attname::text
          FROM pg_class c
          JOIN pg_trigger t ON t.tgrelid = c.oid AND t.tgname = 'audit'
-         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-         WHERE a.attname ~ '(hash|secret|private|credential|token|key|password)'",
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped",
     )
     .fetch_all(&db)
     .await
     .unwrap();
-    for (table, column) in &columns {
+    let sounds = "hash secret private credential token key password";
+    let sound_secret = columns
+        .iter()
+        .filter(|(_, column)| sounds.split(' ').any(|sound| column.contains(sound)));
+    for (table, column) in sound_secret {
         let listed = SECRET.contains(&(table.as_str(), column.as_str()))
             || NOT_SECRET
                 .iter()
@@ -899,6 +903,13 @@ async fn known_secret_columns_reach_entries_only_as_secret(db: PgPool) {
     stand_ins
         .storage()
         .key_for_delivery(&db, &Actor::Operator("test delivery".into()), workspace)
+        .await
+        .unwrap();
+
+    // Somebody a message was to.
+    sqlx::query("INSERT INTO suppressed_addresses (workspace_id, address) VALUES ($1, 'a@b.c')")
+        .bind(workspace)
+        .execute(&mut setup(&db).await)
         .await
         .unwrap();
 

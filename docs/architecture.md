@@ -307,8 +307,10 @@ months before launch.
    Postfix.
 2. Rspamd scores it for spam.
 3. It leaves from an IP pool chosen by the Workspace's standing.
-4. Bounce notices are parsed; failing addresses go on a suppression list, and
-   complaint feedback loops feed the same list.
+4. Our outbound Postfix's own reports are parsed. An address that another server
+   refused by name, since it doesn't exist, goes on its Workspace's list of
+   [Suppressed addresses](sending-mail.md#suppressed-addresses). No other
+   failure puts one there, and nor does a complaint.
 
 **Hosting**
 

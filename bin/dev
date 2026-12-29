@@ -619,6 +619,7 @@ smoke_sending() {
   expect_report "$refused" "refused-marker@example.org 5.1.1 550" \
     "When another server refuses a recipient, the sender is told, in the message's Thread"
   expect_suppressed refused-marker@example.org yes "The address that doesn't exist is suppressed"
+  expect_suppressed marker-taken@example.org no "The other recipient, whom that server took, isn't"
   said=$(operator send-file "$from" "$tmp/refused.eml") && fail "A message to a Suppressed address was sent"
   [[ "$said" == *": refused-marker@example.org" ]] \
     && pass "Another message to it is refused, and names it" || fail "It was refused for another reason"
@@ -715,6 +716,17 @@ smoke_reports() {
   done
   tries=0
   expect_suppressed refused-marker@example.org no "The same report sent to port 25 suppresses nothing"
+
+  # That server takes both recipients, and refuses the message as if one of them didn't exist.
+  clear_suppressed unlisted-one@example.org
+  clear_suppressed unlisted-two@example.org
+  printf '%s\n' "From: $from" "To: unlisted-one@example.org, unlisted-two@example.org" "Subject: report $(uuidgen)" \
+    "" "Hello" > "$tmp/unlisted.eml"
+  said=$(operator send-file "$from" "$tmp/unlisted.eml") || fail "Couldn't send a message to be refused whole: $said"
+  expect_report "$(delivery_id "$said")" "unlisted-one@example.org 5.1.1 550,unlisted-two@example.org 5.1.1 550" \
+    "A message refused after its recipients were taken is reported for them all"
+  expect_suppressed unlisted-one@example.org no "That suppresses neither the first"
+  expect_suppressed unlisted-two@example.org no "Nor the second"
 
   # As it does after 5 days of trying, which another of its services reports.
   printf '%s\n' "From: $from" "To: later-marker@example.org" "Subject: report $(uuidgen)" "" "Hello" > "$tmp/later.eml"

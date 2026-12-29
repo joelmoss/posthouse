@@ -2358,7 +2358,9 @@ impl Office {
             "From: Mail Delivery System <MAILER-DAEMON@out.posthouse.test>\r\n\
              Subject: Undelivered Mail Returned to Sender\r\n\
              Content-Type: multipart/report; report-type=delivery-status; boundary=r\r\n\r\n\
-             --r\r\nContent-Type: text/plain\r\n\r\nIt failed.\r\n\
+             --r\r\nContent-Type: text/plain\r\n\r\nIt failed.\r\n\r\n\
+             <{address}>: host mx.example.org[192.0.2.1] said: 550 5.1.1 No such address (in\r\n    \
+             reply to RCPT TO command)\r\n\r\n\
              --r\r\nContent-Type: message/delivery-status\r\n\r\n\
              Reporting-MTA: dns; out.posthouse.test\r\nOriginal-Envelope-Id: {delivery}:1\r\n\r\n\
              Final-Recipient: rfc822; {address}\r\nAction: failed\r\nStatus: 5.1.1\r\n\
