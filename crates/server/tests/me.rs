@@ -17,14 +17,14 @@ async fn me_lists_workspaces_by_membership_and_mailboxes_by_access(db: PgPool) {
     let joels = mailbox(&db, household).await;
     give_access(&db, household, joels, joel).await;
     primary_address(&db, household, joels, "joel@example.com").await;
-    for alias in ["shop", "abuse"] {
+    for local_part in ["shop", "abuse"] {
         sqlx::query(
             "INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part)
              SELECT workspace_id, domain_id, mailbox_id, $2 FROM addresses
              WHERE mailbox_id = $1 AND is_primary",
         )
         .bind(joels)
-        .bind(alias)
+        .bind(local_part)
         .execute(&mut setup(&db).await)
         .await
         .unwrap();

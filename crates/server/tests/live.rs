@@ -124,6 +124,44 @@ async fn a_new_primary_address_nudges_me_for_everyone_who_can_open_the_mailbox(d
     );
 }
 
+/// `/v1/me` lists every Address, not only the primary one.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn any_address_nudges_me_as_it_comes_moves_or_goes(db: PgPool) {
+    let (_, joel, token) = signed_in_user(&db).await;
+    let household = workspace(&db, "Moss household").await;
+    member(&db, household, joel).await;
+    let from = mailbox(&db, household).await;
+    give_access(&db, household, from, joel).await;
+    primary_address(&db, household, from, "family@example.com").await;
+    let to = mailbox(&db, household).await;
+    let server = server(&db).await;
+    let (alice, alices_token) = live::other_user(&db, &server, "alice@example.net").await;
+    member(&db, household, alice).await;
+    give_access(&db, household, to, alice).await;
+    let mut joels_socket = connect(&server, &token).await;
+    let mut alices_socket = connect(&server, &alices_token).await;
+    let me = json!({ "type": "me" });
+
+    let added = "INSERT INTO addresses (workspace_id, domain_id, mailbox_id, local_part)
+         SELECT workspace_id, domain_id, mailbox_id, 'shop' FROM addresses WHERE mailbox_id = $1";
+    let add = sqlx::query(added).bind(from);
+    add.execute(&mut setup(&db).await).await.unwrap();
+    assert_eq!(next_nudge(&mut joels_socket).await, me);
+
+    let moved = "UPDATE addresses SET mailbox_id = $1 WHERE local_part = 'shop'";
+    let change = sqlx::query(moved).bind(to);
+    change.execute(&mut setup(&db).await).await.unwrap();
+    assert_eq!(next_nudge(&mut joels_socket).await, me);
+    // The first she hears of it, so the one before wasn't for her.
+    assert_eq!(next_nudge(&mut alices_socket).await, me);
+
+    let removed = "DELETE FROM addresses WHERE local_part = 'shop'";
+    let remove = sqlx::query(removed);
+    remove.execute(&mut setup(&db).await).await.unwrap();
+    assert_eq!(next_nudge(&mut alices_socket).await, me);
+    assert_quiet(&mut joels_socket).await;
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_change_to_one_user_nudges_no_one_else(db: PgPool) {
     let (_, _, token) = signed_in_user(&db).await;

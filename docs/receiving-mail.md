@@ -402,10 +402,11 @@ new version, and pulls the changes.
   delivers a `NOTIFY` only when its transaction commits, so a rolled-back
   write nudges no one. Because the trigger is on the table, every write that
   bumps a version nudges, the ingest worker's or anything else's. Triggers
-  on `workspace_members`, `mailbox_access` and a Mailbox's primary Address
-  send `me` nudges to the Users they change. A trigger on deleting from
+  on `workspace_members`, `mailbox_access` and `addresses` send `me` nudges
+  to the Users whose `/v1/me` they change. For an Address, that is everyone
+  who can open its Mailbox, or either Mailbox if it moves. A trigger on deleting from
   `devices` closes the revoked Device's socket with `4001` at once
-  (`migrations/*_nudges.sql`).
+  (`migrations/*_nudges.sql` and `*_nudge_every_address.sql`).
 - **The server routes each one.** It listens on `nudges` and, for each
   Mailbox nudge, looks up in `mailbox_access` who can open the Mailbox now.
   Nothing is cached per socket, so a User whose access was just removed
