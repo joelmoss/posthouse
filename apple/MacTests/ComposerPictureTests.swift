@@ -377,7 +377,8 @@ func aDraftsWindowLooksRight(appearance: NSAppearance.Name) throws {
 /// The notice over messages that weren't sent, at the list's smallest: one with another change, the
 /// two that say most, with long subjects, and more than there are lines for. Then those past the
 /// daily limit: one that can go later with a long subject and one that can go by now, one that never
-/// can, and the first two again in a wide list.
+/// can, and the first two again in a wide list. Last, those from a Domain in review and from one
+/// that was refused, with a long subject on each in turn.
 @MainActor
 @Test(
     .disabled(
@@ -403,9 +404,11 @@ func aMessageThatWasntSentLooksRight(appearance: NSAppearance.Name) async throws
         [unsent(1, lunch, ready), unsent(2, long, later)],
         [unsent(1, lunch, .dailyLimit(retryAt: nil))],
         [unsent(1, lunch, ready), unsent(2, long, later)],
+        [unsent(1, lunch, .domainRefused), unsent(2, long, .domainInReview)],
+        [unsent(1, lunch, .domainInReview), unsent(2, long, .domainRefused)],
     ]
     try await expectNoticesLookRight(
-        lists, widths: [280, 280, 280, 280, 280, 600], in: appearance,
+        lists, widths: [280, 280, 280, 280, 280, 600, 280, 280], in: appearance,
         testName: "aMessageThatWasntSentLooksRight")
 }
 

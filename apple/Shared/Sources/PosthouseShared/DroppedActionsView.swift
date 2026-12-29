@@ -277,9 +277,9 @@ extension Unsent {
         switch why {
         case .draftInTrash: return .trash
         case .tooLarge, .mailboxGone: return .thisMac
-        case .alreadySent, .draftChanged, .sendingNotAllowed, .fromNotAllowed, .domainNotReady,
-            .noRecipients, .badRecipients, .tooManyRecipients, .suppressedAddresses, .dailyLimit,
-            .tooOld, .other:
+        case .alreadySent, .draftChanged, .sendingNotAllowed, .fromNotAllowed, .domainInReview,
+            .domainRefused, .domainNotReady, .noRecipients, .badRecipients, .tooManyRecipients,
+            .suppressedAddresses, .dailyLimit, .tooOld, .other:
             return .drafts
         }
     }
@@ -332,6 +332,13 @@ extension UnsentReason {
         case .fromNotAllowed:
             "The address it’s from doesn’t belong to this mailbox any more. The message is in "
                 + "Drafts. Copy it into a new message to send it."
+        case .domainInReview:
+            "The domain it’s from is being looked at. The message is in Drafts. You can send it "
+                + "again once that’s done. If it takes long, write to postmaster@posthouse.email "
+                + "from another account."
+        case .domainRefused:
+            "The domain it’s from can’t send mail with Posthouse. The message is in Drafts. Write "
+                + "to postmaster@posthouse.email from another account to ask why."
         case .domainNotReady:
             "The domain it’s from isn’t set up to send mail. The message is in Drafts. Check the "
                 + "domain’s records on posthouse.email, then send it again."

@@ -671,6 +671,10 @@ pub enum UnsentReason {
     SendingNotAllowed,
     /// The address it is from doesn't belong to its Mailbox.
     FromNotAllowed,
+    /// We are looking at the Domain it is from, and it may not send meanwhile.
+    DomainInReview,
+    /// We looked at the Domain it is from, and decided that it may not send.
+    DomainRefused,
     /// The Domain it is from isn't set up to send.
     DomainNotReady,
     NoRecipients,
@@ -713,6 +717,8 @@ impl From<&engine_store::DropReason> for UnsentReason {
             Some("draft-in-trash") => UnsentReason::DraftInTrash,
             Some("sending-not-allowed") => UnsentReason::SendingNotAllowed,
             Some("from-not-allowed") => UnsentReason::FromNotAllowed,
+            Some("domain-in-review") => UnsentReason::DomainInReview,
+            Some("domain-refused") => UnsentReason::DomainRefused,
             Some("domain-not-ready") => UnsentReason::DomainNotReady,
             Some("no-recipients") => UnsentReason::NoRecipients,
             Some("bad-recipients") => UnsentReason::BadRecipients,
@@ -1647,6 +1653,8 @@ mod tests {
             ("draft-in-trash", UnsentReason::DraftInTrash),
             ("sending-not-allowed", UnsentReason::SendingNotAllowed),
             ("from-not-allowed", UnsentReason::FromNotAllowed),
+            ("domain-in-review", UnsentReason::DomainInReview),
+            ("domain-refused", UnsentReason::DomainRefused),
             ("domain-not-ready", UnsentReason::DomainNotReady),
             ("no-recipients", UnsentReason::NoRecipients),
             ("bad-recipients", UnsentReason::BadRecipients),

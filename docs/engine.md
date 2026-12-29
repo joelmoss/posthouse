@@ -1688,9 +1688,12 @@ reading:
   [daily limit](sending-mail.md#the-daily-limit) names the day and time from which it can be sent,
   by the Mac's own clock and time zone, and once that has come it says to send it now. If no day has
   room for it, it says to take people out instead. The bridge gives that time as
-  `UnsentReason.dailyLimit(retryAt:)`. More than two notices, or two that together are too long for
-  the smallest window, become one and a count. That says where to look for those it hides, and Sent
-  first if any may have gone. Its tooltip has what they say.
+  `UnsentReason.dailyLimit(retryAt:)`. One from a Domain in review says that it can be sent once we
+  have looked at the Domain, and one from a Domain that was refused says that the Domain can't send
+  with Posthouse. Both are in Drafts, and both say to write to postmaster@posthouse.email from
+  another account, since this one can't send. More than two notices, or two that together are too
+  long for the smallest window, become one and a count. That says where to look for those it hides,
+  and Sent first if any may have gone. Its tooltip has what they say.
 - **Deleting for good** is `actions.deleteForever`, for Messages that `inTrash` gave as the question
   was put. `stillInTrash` says which are still so at the answer, and the engine has the last word:
   the app hears how many went, and says so if that isn't all. Each change that can be undone is a

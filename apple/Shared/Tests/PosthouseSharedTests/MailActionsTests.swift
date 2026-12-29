@@ -1105,7 +1105,7 @@ private func unsent(
         .tooOld, .other(title: "That address is blocked"),
         .suppressedAddresses(addresses: ["ann@example.org"]),
         .dailyLimit(retryAt: nil), .dailyLimit(retryAt: .distantPast),
-        .dailyLimit(retryAt: .distantFuture),
+        .dailyLimit(retryAt: .distantFuture), .domainInReview, .domainRefused,
     ]
     let said = reasons.map { unsent($0).explanation() }
     #expect(Set(said).count == reasons.count)
@@ -1116,6 +1116,16 @@ private func unsent(
             + "Trash, choose Message > Move Out of Trash, then send it.")
     #expect(said[3].contains("Write to postmaster@posthouse.email"))
     #expect(said[12].contains("The server refused it: That address is blocked."))
+    #expect(
+        said[17]
+            == "“Lunch” wasn’t sent. The domain it’s from is being looked at. The message is in "
+            + "Drafts. You can send it again once that’s done. If it takes long, write to "
+            + "postmaster@posthouse.email from another account.")
+    #expect(
+        said[18]
+            == "“Lunch” wasn’t sent. The domain it’s from can’t send mail with Posthouse. The "
+            + "message is in Drafts. Write to postmaster@posthouse.email from another account to "
+            + "ask why.")
     #expect(unsent(.tooOld, subject: "").explanation().hasPrefix("“No Subject” wasn’t sent. "))
     #expect(unsent(.tooOld, subject: nil).explanation().hasPrefix("A message wasn’t sent. "))
 }
@@ -1282,6 +1292,8 @@ private func unsent(
         ([.mailboxGone], "\(either) \(here)"),
         ([.draftChanged, .other(title: "No")], "\(both) Look in Drafts."),
         ([.dailyLimit(retryAt: .distantFuture)], "\(either) Look in Drafts."),
+        ([.domainInReview], "\(either) Look in Drafts."),
+        ([.domainRefused], "\(either) Look in Drafts."),
         ([.dailyLimit(retryAt: nil), .draftInTrash], "\(both) Look in Drafts and Trash."),
         ([.draftInTrash, .noRecipients], "\(both) Look in Drafts and Trash."),
         (
