@@ -5,7 +5,7 @@
 //! runtime. Every async call here goes straight to an engine call that
 //! already runs where tokio is: `body`, `part`, `set_flag`, `change_labels`,
 //! `create_label`, `rename_label`, `delete_label`, `write_draft`, `save_draft`,
-//! `open_draft`, `trash_draft`, `discard_draft`, `finish_saves`, `attach_file`, `remove_file`,
+//! `open_draft`, `begin_reply`, `begin_forward`, `trash_draft`, `discard_draft`, `finish_saves`, `attach_file`, `remove_file`,
 //! `restore_file`, `forget_removed_files`,
 //! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
 //! onto the engine's own runtime and await its `JoinHandle`, which any executor
@@ -453,8 +453,8 @@ impl Engine {
     }
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if it isn't here.
-    /// A reply comes with its quote. Fails with `DraftNotPlain` if it holds more than plain text,
-    /// files and what it answers, and with `DraftSending` if it waits to be sent.
+    /// A reply or a forward comes with its quote. Fails with `DraftNotPlain` if it holds more than
+    /// plain text, files and what it quotes, and with `DraftSending` if it waits to be sent.
     pub async fn open_draft(
         &self,
         mailbox_id: Uuid,
@@ -469,7 +469,8 @@ impl Engine {
     /// they aren't here.
     ///
     /// Nothing is kept as a draft until something in it changes, a file is attached or it is sent.
-    /// Fails with `Offline`, or with `NotFound` if the original is gone, in Trash or a draft.
+    /// Fails with `Offline`, with `NotFound` if the original is gone, in Trash or a draft, or with
+    /// `Cancelled` once `cancel_beginning` is called for it.
     pub async fn begin_reply(
         &self,
         mailbox_id: Uuid,
@@ -482,6 +483,42 @@ impl Engine {
             .inner
             .begin_reply(mailbox_id, id, message_id, to.into(), utc_offset);
         Ok(begun.await?.into())
+    }
+
+    /// Begins to forward a Message, as `begin_reply` does a reply, with the original quoted and its
+    /// files attached. It is to nobody yet, and answers nothing.
+    ///
+    /// Files that aren't here are downloaded first. That goes on after a lost connection, and
+    /// `beginnings` says how it gets on. If the message would be too large to send with all of them,
+    /// `left_out` in the draft names those that didn't come along, for the person to be told. Fails
+    /// with `DiskFull` too.
+    pub async fn begin_forward(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        message_id: Uuid,
+        utc_offset: i32,
+    ) -> Result<OpenDraft, EngineError> {
+        let begun = self
+            .inner
+            .begin_forward(mailbox_id, id, message_id, utc_offset);
+        Ok(begun.await?.into())
+    }
+
+    /// Gives up on a reply or a forward that has yet to begin, by the `id` the app chose for it. What
+    /// has been downloaded is kept, so asking for it again goes on from there.
+    pub fn cancel_beginning(&self, id: Uuid) {
+        self.inner.cancel_beginning(id);
+    }
+
+    /// The replies and forwards that wait for files of the original, and how far those are.
+    /// `downloads_changed` says when to ask again.
+    pub fn beginnings(&self) -> Vec<BeginningDownload> {
+        self.inner
+            .beginnings()
+            .into_iter()
+            .map(Into::into)
+            .collect()
     }
 
     /// Whether a reply to everyone would reach anyone that a reply to the sender doesn't.

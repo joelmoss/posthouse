@@ -1,5 +1,6 @@
 //! What makes a draft a reply (docs/engine.md, "Replies"): whom it goes to, what it answers, and
-//! the original quoted under it.
+//! the original quoted under it. A forward ("Forwarding") answers nothing, and has the original's
+//! files.
 //!
 //! All of it is in `replies`, by what the app calls the draft, and none of it changes. So nothing
 //! that writes a draft can lose it.
@@ -7,9 +8,12 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use posthouse_mime::{Draft, DraftFile, Picture, list_people, reply_subject, subject_key};
+use posthouse_mime::{
+    Draft, DraftFile, Picture, forward_subject, list_people, reply_subject, subject_key,
+};
 use posthouse_protocol::{LabelRole, Message, Person};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::drafts::{DraftContent, OpenDraft, Written, new_header, waiting_for};
@@ -33,10 +37,27 @@ pub enum ReplyTo {
     Everyone,
 }
 
-/// The original under a reply, to be shown and never changed.
+/// What a draft is that quotes a Message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answering {
+    Reply(ReplyTo),
+    /// It goes to nobody yet, and begins a Thread of its own.
+    Forward,
+}
+
+/// A file of the original that a forward has no room for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    pub name: String,
+    /// In bytes.
+    pub size: u64,
+}
+
+/// The original under a reply or a forward, to be shown and never changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Quote {
-    /// Such as `On 28 Dec 2026 at 10:04, Grace Hopper <grace@example.org> wrote:`.
+    /// Such as `On 28 Dec 2026 at 10:04, Grace Hopper <grace@example.org> wrote:`. For a forward it
+    /// is several lines: that it is one, then who the original is from, when, its subject and to whom.
     pub attribution: String,
     /// A whole sanitised document, without the attribution. Its CSP blocks remote content. Its own
     /// pictures are `posthouse-part:` URLs that name the draft, or `data:` ones.
@@ -150,10 +171,10 @@ pub(crate) struct Answered {
     pub(crate) received_at: String,
 }
 
-/// A reply about to be begun.
+/// A reply or a forward about to be begun.
 pub(crate) struct Begun {
     pub(crate) people: People,
-    pub(crate) reply_to: ReplyTo,
+    pub(crate) answering: Answering,
     /// The subject of what it answers.
     pub(crate) subject: String,
     pub(crate) in_reply_to: String,
@@ -163,6 +184,10 @@ pub(crate) struct Begun {
     pub(crate) is_shortened: bool,
     /// What each of the quote's pictures holds, in order.
     pub(crate) pictures: Vec<Staged>,
+    /// The original's files, if it is forwarded, in order.
+    pub(crate) files: Vec<(DraftFile, Staged)>,
+    /// Those that there is no room for.
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 /// A row of `replies`.
@@ -174,6 +199,7 @@ pub(super) struct Reply {
     answers: Option<Uuid>,
     pub(super) quote: Option<posthouse_mime::Quote>,
     pub(super) is_shortened: bool,
+    pub(super) left_out: Vec<LeftOut>,
     /// What each of the quote's pictures holds, in order.
     pub(super) pictures: Vec<Kept>,
 }
@@ -183,7 +209,7 @@ impl Reply {
         let found = conn
             .prepare_cached(
                 r#"SELECT "to", cc, subject, in_reply_to, "references", attribution, quoted_text,
-                     quoted_html, is_shortened, answers
+                     quoted_html, is_shortened, answers, is_forward, left_out
                    FROM replies WHERE id = ?1 AND mailbox_id = ?2"#,
             )?
             .query_row([id, mailbox_id], |row| {
@@ -191,6 +217,7 @@ impl Reply {
                 let attribution: Option<String> = row.get(5)?;
                 let quote = match attribution {
                     Some(attribution) => Some(posthouse_mime::Quote {
+                        is_forward: row.get(10)?,
                         attribution,
                         text: row.get(6)?,
                         html: row.get(7)?,
@@ -198,7 +225,8 @@ impl Reply {
                     }),
                     None => None,
                 };
-                Ok(Reply {
+                let left_out: String = row.get(11)?;
+                let reply = Reply {
                     as_begun: DraftContent {
                         to: row.get(0)?,
                         cc: row.get(1)?,
@@ -210,13 +238,16 @@ impl Reply {
                     quote,
                     is_shortened: row.get(8)?,
                     answers: row.get(9)?,
+                    left_out: Vec::new(),
                     pictures: Vec::new(),
-                })
+                };
+                Ok((reply, left_out))
             })
             .optional()?;
-        let Some(mut reply) = found else {
+        let Some((mut reply, left_out)) = found else {
             return Ok(None);
         };
+        reply.left_out = serde_json::from_str(&left_out)?;
         let Some(quote) = &mut reply.quote else {
             return Ok(Some(reply));
         };
@@ -355,7 +386,7 @@ impl Store {
         })
     }
 
-    /// What a reply to this Message is begun from. Fails with [`Error::DraftGone`] if it can't be
+    /// What a reply to this Message, or a forward of it, is begun from. Fails with [`Error::DraftGone`] if it can't be
     /// replied to.
     pub(crate) fn answered(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Answered> {
         self.readers.read(|conn| {
@@ -399,9 +430,9 @@ impl Store {
 }
 
 impl Writes<'_> {
-    /// Begins a reply to the Message, which the app calls `id`. It is no draft until something in
-    /// it changes.
-    pub(crate) fn begin_reply(
+    /// Begins a reply to the Message or a forward of it, which the app calls `id`. It is no draft
+    /// until something in it changes.
+    pub(crate) fn begin_answer(
         &self,
         mailbox_id: Uuid,
         id: Uuid,
@@ -412,26 +443,45 @@ impl Writes<'_> {
         if !is_answerable(self.tx, mailbox_id, message_id)? {
             return Err(Error::DraftGone);
         }
-        let own = Own::of(self.tx, mailbox_id)?;
-        let (to, cc) = recipients(&begun.people, &own, begun.reply_to);
-        let draft = Draft {
-            to: list_people(&to),
-            cc: list_people(&cc),
-            subject: reply_subject(&begun.subject),
-            in_reply_to: begun.in_reply_to,
-            references: begun.references,
-            quote: Some(begun.quote),
-            ..Draft::default()
+        let quote = Some(begun.quote);
+        let (draft, answers) = match begun.answering {
+            Answering::Reply(reply_to) => {
+                let own = Own::of(self.tx, mailbox_id)?;
+                let (to, cc) = recipients(&begun.people, &own, reply_to);
+                let draft = Draft {
+                    to: list_people(&to),
+                    cc: list_people(&cc),
+                    subject: reply_subject(&begun.subject),
+                    in_reply_to: begun.in_reply_to,
+                    references: begun.references,
+                    quote,
+                    ..Draft::default()
+                };
+                (draft, Some(message_id))
+            }
+            Answering::Forward => {
+                let draft = Draft {
+                    subject: forward_subject(&begun.subject),
+                    quote,
+                    ..Draft::default()
+                };
+                (draft, None)
+            }
         };
-        self.keep_reply(mailbox_id, id, &draft, Some(message_id), begun.pictures)?;
+        self.keep_reply(mailbox_id, id, &draft, answers, begun.pictures)?;
         self.tx
-            .prepare_cached("UPDATE replies SET is_shortened = ?2 WHERE id = ?1")?
-            .execute(params![id, begun.is_shortened])?;
+            .prepare_cached("UPDATE replies SET is_shortened = ?2, left_out = ?3 WHERE id = ?1")?
+            .execute(params![
+                id,
+                begun.is_shortened,
+                serde_json::to_string(&begun.left_out)?
+            ])?;
+        self.keep_reply_files(id, begun.files)?;
         let written = Written::begun(self.tx, mailbox_id, id)?;
         Ok(written.ok_or(Error::DraftGone)?.open())
     }
 
-    /// Keeps what makes this draft a reply, if it is one.
+    /// Keeps what makes this draft a reply or a forward, if it is one.
     pub(super) fn keep_reply(
         &self,
         mailbox_id: Uuid,
@@ -447,8 +497,9 @@ impl Writes<'_> {
         self.tx
             .prepare_cached(
                 r#"INSERT INTO replies (id, mailbox_id, "to", cc, subject, in_reply_to,
-                     "references", answers, attribution, quoted_text, quoted_html, is_shortened)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)"#,
+                     "references", answers, attribution, quoted_text, quoted_html, is_shortened,
+                     is_forward)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)"#,
             )?
             .execute(params![
                 id,
@@ -462,6 +513,7 @@ impl Writes<'_> {
                 quote.map(|quote| &quote.attribution),
                 quote.map(|quote| &quote.text),
                 quote.map(|quote| &quote.html),
+                quote.is_some_and(|quote| quote.is_forward),
             ])?;
         let named = quote.into_iter().flat_map(|quote| &quote.pictures);
         for (place, (picture, staged)) in (1_i64..).zip(named.zip(pictures)) {
@@ -484,7 +536,7 @@ impl Writes<'_> {
     }
 
     /// Notes for the draft `id`, opened from its raw message, what only `begun` tells, if that is
-    /// the same reply as it was here before another Device saved it.
+    /// the same reply or forward as it was here before another Device saved it.
     pub(super) fn keep_what_it_answers(
         &self,
         id: Uuid,
@@ -496,19 +548,27 @@ impl Writes<'_> {
             && begun.quote == opened.quote;
         if is_same {
             self.tx
-                .prepare_cached("UPDATE replies SET answers = ?2, is_shortened = ?3 WHERE id = ?1")?
-                .execute(params![id, begun.answers, begun.is_shortened])?;
+                .prepare_cached(
+                    "UPDATE replies SET answers = ?2, is_shortened = ?3, left_out = ?4
+                     WHERE id = ?1",
+                )?
+                .execute(params![
+                    id,
+                    begun.answers,
+                    begun.is_shortened,
+                    serde_json::to_string(&begun.left_out)?
+                ])?;
         }
         Ok(())
     }
 
-    /// Makes the draft `to` a reply to what `from` is one to.
+    /// Makes the draft `to` a reply to what `from` is one to, or a forward of the same.
     pub(super) fn copy_reply(&self, from: Uuid, to: Uuid) -> Result<()> {
         self.tx
             .prepare_cached(
                 r#"INSERT INTO replies
                    SELECT ?2, mailbox_id, "to", cc, subject, in_reply_to, "references", answers,
-                     attribution, quoted_text, quoted_html, is_shortened
+                     attribution, quoted_text, quoted_html, is_shortened, is_forward, left_out
                    FROM replies WHERE id = ?1"#,
             )?
             .execute([from, to])?;
@@ -611,7 +671,7 @@ impl Writes<'_> {
     }
 }
 
-/// Forgets what each draft was a reply to that is no draft, for once nobody can go on with it.
+/// Forgets what each draft was a reply to or a forward of that is no draft, for once nobody can go on with it.
 pub(super) const FORGET_REPLIES: &str =
     "DELETE FROM replies WHERE id NOT IN (SELECT id FROM drafts)";
 

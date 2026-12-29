@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -15,7 +16,7 @@ use tokio::sync::watch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
-use crate::bodies::{Bodies, Extent, is_hash};
+use crate::bodies::{Bodies, is_hash};
 use crate::downloads::{self, PARTIAL, Quit, TAG, io_failure, with_suffix};
 use crate::engine::{EngineError, Observer};
 use crate::store::{self, Store};
@@ -57,6 +58,18 @@ pub struct AttachmentDownload {
     pub is_waiting: bool,
 }
 
+/// How far what a reply or a forward waits for has got, before it can begin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeginningDownload {
+    /// What the app calls the draft that is about to begin.
+    pub id: Uuid,
+    /// How many bytes of the original's files are here, of those that come along.
+    pub received: u64,
+    pub total: u64,
+    /// The connection was lost, and it goes on by itself in a moment.
+    pub is_waiting: bool,
+}
+
 /// A download on its way, which everyone who asks for it shares.
 type Task = Shared<BoxFuture<'static, Result<(), Failure>>>;
 
@@ -65,6 +78,8 @@ struct Getting {
     /// Set once nobody wants it any more.
     cancel: watch::Sender<bool>,
     askers: HashMap<AttachmentId, watch::Sender<bool>>,
+    /// Held by each reply or forward that waits for it as well.
+    beginnings: Arc<()>,
     received: u64,
     /// The `received` that the app last heard of.
     told: u64,
@@ -72,8 +87,29 @@ struct Getting {
     is_waiting: bool,
 }
 
+impl Getting {
+    /// Stops it if nobody waits for it any more.
+    fn stop_if_unwanted(&self) {
+        if self.askers.is_empty() && Arc::strong_count(&self.beginnings) == 1 {
+            self.cancel.send_replace(true);
+        }
+    }
+}
+
+/// What a reply or a forward about to begin waits for.
+struct Awaited {
+    cancel: watch::Sender<bool>,
+    /// How large all of it is, and how much of that has come, but for the one on its way.
+    total: u64,
+    received: u64,
+    /// The name of the file on its way.
+    now: Option<String>,
+}
+
 #[derive(Default)]
 struct State {
+    /// The replies and forwards about to begin, by what the app calls each.
+    awaited: HashMap<Uuid, Awaited>,
     /// Downloads on their way, by the name of their file.
     getting: HashMap<String, Getting>,
     /// How many callers each file is in use by, so that it isn't deleted to make room.
@@ -113,6 +149,84 @@ impl Drop for InUse<'_> {
             if *users == 0 {
                 state.using.remove(&self.name);
             }
+        }
+    }
+}
+
+/// A reply or a forward about to begin, for as long as it waits for the original.
+pub(crate) struct Beginning {
+    attachments: Arc<Attachments>,
+    id: Uuid,
+    cancelled: watch::Receiver<bool>,
+    /// Some of what it waits for has come from the server, so a lost connection is waited for.
+    has_downloaded: AtomicBool,
+}
+
+impl Beginning {
+    /// Returns once the person has given up on it.
+    pub(crate) async fn cancelled(&self) {
+        is_set(self.cancelled.clone()).await;
+    }
+
+    /// Says how large all is that it waits for.
+    pub(crate) fn needs(&self, total: u64) {
+        self.edit(|awaited| awaited.total = total);
+    }
+
+    /// Copies what one attachment of the original holds to `to`, as [`Attachments::copy`] does.
+    /// Nobody else's cancelling stops it, and dropping it stops the download if nobody else waits.
+    pub(crate) async fn copy(
+        &self,
+        store: Arc<Store>,
+        id: AttachmentId,
+        size: u64,
+        to: PathBuf,
+    ) -> Result<(), EngineError> {
+        self.edit(|awaited| awaited.now = file_name(&id.raw, &id.part));
+        self.attachments
+            .copy_for(store, id, to, Some(&self.has_downloaded))
+            .await?;
+        self.edit(|awaited| {
+            awaited.now = None;
+            awaited.received += size;
+        });
+        Ok(())
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut Awaited)) {
+        if let Some(awaited) = self.attachments.state().awaited.get_mut(&self.id) {
+            change(awaited);
+        }
+        self.attachments.observer.downloads_changed();
+    }
+}
+
+impl Drop for Beginning {
+    fn drop(&mut self) {
+        self.attachments.state().awaited.remove(&self.id);
+        self.attachments.observer.downloads_changed();
+    }
+}
+
+/// Has a download go on for a reply or a forward that waits for it.
+struct Waiting {
+    attachments: Arc<Attachments>,
+    name: String,
+    beginnings: Option<Arc<()>>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let state = self.attachments.state();
+        let Some(own) = self.beginnings.take() else {
+            return;
+        };
+        // Another by that name may have begun since.
+        let getting = state.getting.get(&self.name);
+        let getting = getting.filter(|getting| Arc::ptr_eq(&getting.beginnings, &own));
+        drop(own);
+        if let Some(getting) = getting {
+            getting.stop_if_unwanted();
         }
     }
 }
@@ -180,6 +294,19 @@ impl Attachments {
         id: AttachmentId,
         to: PathBuf,
     ) -> Result<(), EngineError> {
+        self.copy_for(store, id, to, None).await
+    }
+
+    /// [`Attachments::copy`], for a reply or a forward if `goes_on` is given. That says whether it
+    /// has had some of what it waits for from the server, and then a connection lost before this
+    /// has begun is waited for too.
+    async fn copy_for(
+        self: &Arc<Self>,
+        store: Arc<Store>,
+        id: AttachmentId,
+        to: PathBuf,
+        goes_on: Option<&AtomicBool>,
+    ) -> Result<(), EngineError> {
         let mut store = store;
         loop {
             let bodies = &self.bodies;
@@ -190,16 +317,15 @@ impl Attachments {
             let attachment = attachments.into_iter().find(|a| a.part == id.part);
             let attachment = attachment.ok_or(EngineError::NotFound)?;
             if attachment.size == 0 {
-                return write_new(to, Vec::new()).await;
+                return write_empty(to).await;
             }
             // A draft written here, and any message downloaded whole.
-            let whole = bodies.cached(&store, &source.hash, Extent::Whole).await?;
-            if let Some((raw, _)) = whole {
-                let part = id.part.clone();
-                let decode = move || posthouse_mime::decode_part(&raw, &part);
-                let decoded = tokio::task::spawn_blocking(decode).await;
-                let decoded = decoded.map_err(|_| EngineError::bug("decoding a part panicked"))?;
-                return write_new(to, decoded.ok_or(EngineError::NotFound)?.body).await;
+            if let Some(whole) = bodies.whole(&store, &source.hash).await? {
+                let copy = move || whole.copy_part(&attachment, &to);
+                let copied = tokio::task::spawn_blocking(copy).await;
+                let copied = copied.map_err(|_| EngineError::bug("decoding a part panicked"))?;
+                let is_there = copied.map_err(|e| EngineError::from(io_failure(&e)))?;
+                return is_there.then_some(()).ok_or(EngineError::NotFound);
             }
             let name = file_name(&id.raw, &id.part)
                 .ok_or_else(|| EngineError::bug("an attachment has no part number"))?;
@@ -208,7 +334,7 @@ impl Attachments {
                 return Ok(());
             }
             let total = u64::try_from(attachment.size).unwrap_or(0);
-            let (task, cancelled) = self.download(&store, &id, name, total);
+            let (task, cancelled, _waiting) = self.download(&store, &id, name, total, goes_on);
             let weak = Arc::downgrade(&store);
             // Not held while it downloads, so that sign-out can close it.
             drop(store);
@@ -218,6 +344,11 @@ impl Attachments {
             };
             if self.halted() {
                 return Err(EngineError::SignedOut);
+            }
+            if let Some(goes_on) = goes_on
+                && matches!(waited, Waited::Ended(Ok(())))
+            {
+                goes_on.store(true, Ordering::SeqCst);
             }
             match waited {
                 Waited::Cancelled => return Err(EngineError::Cancelled),
@@ -240,13 +371,53 @@ impl Attachments {
             };
             found = true;
             asker.send_replace(true);
-            if getting.askers.is_empty() {
-                getting.cancel.send_replace(true);
-            }
+            getting.stop_if_unwanted();
         }
         if found {
             self.observer.downloads_changed();
         }
+    }
+
+    /// Notes that a reply or a forward is about to begin, which the app calls `id`.
+    pub(crate) fn begin(self: &Arc<Self>, id: Uuid) -> Beginning {
+        let (cancel, cancelled) = watch::channel(false);
+        let awaited = Awaited {
+            cancel,
+            total: 0,
+            received: 0,
+            now: None,
+        };
+        self.state().awaited.insert(id, awaited);
+        Beginning {
+            attachments: Arc::clone(self),
+            id,
+            cancelled,
+            has_downloaded: AtomicBool::new(false),
+        }
+    }
+
+    /// Gives up on a reply or a forward that has yet to begin.
+    pub(crate) fn cancel_beginning(&self, id: Uuid) {
+        if let Some(awaited) = self.state().awaited.get(&id) {
+            awaited.cancel.send_replace(true);
+        }
+    }
+
+    /// The replies and forwards that wait for files of the original.
+    pub(crate) fn beginnings(&self) -> Vec<BeginningDownload> {
+        let state = self.state();
+        let awaited = state.awaited.iter().filter(|(_, of)| of.total > 0);
+        let downloads = awaited.map(|(id, of)| {
+            let now = of.now.as_ref().and_then(|name| state.getting.get(name));
+            let coming = now.map_or(0, |now| now.received.min(now.total));
+            BeginningDownload {
+                id: *id,
+                received: (of.received + coming).min(of.total),
+                total: of.total,
+                is_waiting: now.is_some_and(|now| now.is_waiting),
+            }
+        });
+        downloads.collect()
     }
 
     /// The downloads that somebody waits for.
@@ -336,18 +507,29 @@ impl Attachments {
         asked: &AttachmentId,
         name: String,
         total: u64,
-    ) -> (Task, watch::Receiver<bool>) {
+        goes_on: Option<&AtomicBool>,
+    ) -> (Task, watch::Receiver<bool>, Waiting) {
+        let mut waiting = Waiting {
+            attachments: Arc::clone(self),
+            name: name.clone(),
+            beginnings: None,
+        };
         let mut state = self.state();
         if let Some(getting) = state.getting.get_mut(&name) {
             let (never, cancelled) = watch::channel(false);
             let task = getting.task.clone();
             if *getting.cancel.borrow() {
                 // It is ending. The caller asks again once it has.
-                return (task, cancelled);
+                return (task, cancelled, waiting);
+            }
+            if goes_on.is_some() {
+                waiting.beginnings = Some(Arc::clone(&getting.beginnings));
+                return (task, cancelled, waiting);
             }
             let asker = getting.askers.entry(asked.clone()).or_insert(never);
-            return (task, asker.subscribe());
+            return (task, asker.subscribe(), waiting);
         }
+        let goes_on = goes_on.map(|goes_on| goes_on.load(Ordering::SeqCst));
         let (cancel, is_cancelled) = watch::channel(false);
         let quit = Quit::new(self.bodies.halting(), is_cancelled);
         let attachments = Arc::clone(self);
@@ -363,7 +545,8 @@ impl Attachments {
                 ..
             } = id;
             let path = format!("/v1/mailboxes/{mailbox_id}/raw/{raw}/parts/{part}");
-            let outcome = attachments.get(path, &own_name, quit).await;
+            let has_begun = goes_on == Some(true);
+            let outcome = attachments.get(path, &own_name, quit, has_begun).await;
             attachments.keep(&store, &raw, &own_name).await;
             attachments.state().getting.remove(&own_name);
             attachments.observer.downloads_changed();
@@ -382,10 +565,18 @@ impl Attachments {
         .boxed()
         .shared();
         let (asker, cancelled) = watch::channel(false);
+        let beginnings = Arc::new(());
+        let askers = if goes_on.is_some() {
+            waiting.beginnings = Some(Arc::clone(&beginnings));
+            HashMap::new()
+        } else {
+            HashMap::from([(asked.clone(), asker)])
+        };
         let getting = Getting {
             task: task.clone(),
             cancel,
-            askers: HashMap::from([(asked.clone(), asker)]),
+            askers,
+            beginnings,
             received: 0,
             told: 0,
             total,
@@ -394,13 +585,20 @@ impl Attachments {
         state.getting.insert(name, getting);
         drop(state);
         self.observer.downloads_changed();
-        (task, cancelled)
+        (task, cancelled, waiting)
     }
 
     /// Downloads it to its file. One that had begun when the connection was lost goes on from
     /// there. It must get further than it ever was, or it waits longer before each try and then
-    /// gives up, so it never goes round and round. One that gets no answer at first says so at once.
-    async fn get(&self, path: String, name: &str, quit: Quit) -> Result<(), Failure> {
+    /// gives up, so it never goes round and round. One that gets no answer at first says so at once,
+    /// unless what it is for `has_begun`.
+    async fn get(
+        &self,
+        path: String,
+        name: &str,
+        quit: Quit,
+        has_begun: bool,
+    ) -> Result<(), Failure> {
         let made = tokio::fs::create_dir_all(&self.dir).await;
         made.map_err(|e| io_failure(&e))?;
         let download = downloads::Download {
@@ -410,7 +608,10 @@ impl Attachments {
             quit: quit.clone(),
         };
         let mut retry = self.retry.subscribe();
-        let reached = Mutex::new(Reached::default());
+        let reached = Mutex::new(Reached {
+            has_begun,
+            ..Reached::default()
+        });
         let reached = || reached.lock().unwrap_or_else(|e| e.into_inner());
         let mut idle = 0;
         loop {
@@ -580,17 +781,11 @@ fn remove(file: &Path) {
     }
 }
 
-/// Writes a new file. If that fails, there is none.
-async fn write_new(to: PathBuf, holds: Vec<u8>) -> Result<(), EngineError> {
-    let write = move || -> std::io::Result<()> {
-        let mut file = File::create_new(&to)?;
-        file.write_all(&holds).inspect_err(|_| {
-            let _ = std::fs::remove_file(&to);
-        })
-    };
-    let written = tokio::task::spawn_blocking(write).await;
+/// Makes a new file that holds nothing.
+async fn write_empty(to: PathBuf) -> Result<(), EngineError> {
+    let written = tokio::task::spawn_blocking(move || File::create_new(&to)).await;
     let written = written.map_err(|_| EngineError::bug("writing an attachment panicked"))?;
-    written.map_err(|e| io_failure(&e).into())
+    written.map(drop).map_err(|e| io_failure(&e).into())
 }
 
 /// Returns once it is set, and never if it can't be any more.

@@ -180,7 +180,7 @@ impl Writes<'_> {
         if Written::by_id(self.tx, mailbox_id, id)?.is_none()
             && Written::begun(self.tx, mailbox_id, id)?.is_some()
         {
-            // A reply that says nothing more than what it quotes.
+            // A reply or a forward that says nothing more than what it quotes.
             self.write_on(mailbox_id, id)?;
             self.has_changed(id, now)?;
         }

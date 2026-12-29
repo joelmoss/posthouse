@@ -17,11 +17,13 @@ use std::path::Path;
 use uuid::Uuid;
 
 use super::bodies::body_source;
-use super::files::{AttachedFile, Kept, Opened, Raw, files_of, raw_of, room_beside};
+use super::files::{
+    AttachedFile, Kept, Opened, Raw, begun_files_of, files_of, raw_of, room_beside,
+};
 use super::meant::{Meant, Texts};
 use super::outbox::{DropReason, LabelsDone, Position, RESULT_HERE, Shown};
 use super::reads::{synced_history, system_label};
-use super::replies::{FIRST_JOINS, Quote, Reply, threads_joined};
+use super::replies::{FIRST_JOINS, LeftOut, Quote, Reply, threads_joined};
 use super::sending::Sending;
 use super::{Error, Result, Store, Writes, role_name};
 
@@ -48,8 +50,12 @@ pub struct OpenDraft {
     pub content: DraftContent,
     /// Those attached to it, in order.
     pub files: Vec<AttachedFile>,
-    /// What it answers, if it is a reply.
+    /// What it answers or forwards, if it does.
     pub quote: Option<Quote>,
+    /// The files of what it forwards that it was begun without, since the message would be too large
+    /// to send with them. The person is to be told. It isn't in the message, so for a forward opened
+    /// from that there are none.
+    pub left_out: Vec<LeftOut>,
 }
 
 /// What a draft says that is too large to save, which the person has agreed to lose.
@@ -201,6 +207,8 @@ pub(super) struct Written {
     pub(super) pictures: Vec<Kept>,
     /// Whether some of what it answers was left out of its quote for its size.
     is_shortened: bool,
+    /// The files of what it forwards that were left out for their size.
+    left_out: Vec<LeftOut>,
 }
 
 const WRITTEN: &str = r#"SELECT id, mailbox_id, message_id, "from", "to", cc, bcc, subject, text,
@@ -230,6 +238,7 @@ impl Written {
             files: Vec::new(),
             pictures: Vec::new(),
             is_shortened: false,
+            left_out: Vec::new(),
         })
     }
 
@@ -247,17 +256,27 @@ impl Written {
                 written.draft.quote = reply.quote;
                 written.pictures = reply.pictures;
                 written.is_shortened = reply.is_shortened;
+                written.left_out = reply.left_out;
             }
         }
         Ok(found)
     }
 
-    /// The reply begun as `id`, as the draft that it will be once something in it changes.
+    /// The draft that the app calls `id`, or the reply or forward begun as that.
+    pub(super) fn here(conn: &Connection, mailbox_id: Uuid, id: Uuid) -> Result<Option<Written>> {
+        match Written::by_id(conn, mailbox_id, id)? {
+            None => Written::begun(conn, mailbox_id, id),
+            written => Ok(written),
+        }
+    }
+
+    /// The reply or forward begun as `id`, as the draft that it will be once something in it changes.
     pub(super) fn begun(conn: &Connection, mailbox_id: Uuid, id: Uuid) -> Result<Option<Written>> {
         let Some(reply) = Reply::by_id(conn, mailbox_id, id)? else {
             return Ok(None);
         };
         let is_shortened = reply.is_shortened;
+        let left_out = reply.left_out.clone();
         let (draft, pictures) = reply.draft(primary_address(conn, mailbox_id)?);
         Ok(Some(Written {
             id,
@@ -268,9 +287,10 @@ impl Written {
             base_raw: None,
             history: None,
             length: None,
-            files: Vec::new(),
+            files: begun_files_of(conn, id)?,
             pictures,
             is_shortened,
+            left_out,
         }))
     }
 
@@ -350,6 +370,7 @@ impl Written {
                 .quote
                 .as_ref()
                 .map(|quote| Quote::of(quote, self.id, self.is_shortened)),
+            left_out: self.left_out.clone(),
         }
     }
 
@@ -664,7 +685,7 @@ impl Store {
 
 impl Writes<'_> {
     /// Keeps what has been typed into the draft the app calls `id`, a new one if there is none.
-    /// One with nothing in it isn't begun, nor is a reply that is as it began. Returns whether that
+    /// One with nothing in it isn't begun, nor is a reply or a forward that is as it began. Returns whether that
     /// changed it.
     ///
     /// It asks nothing of the Mailbox, which may have gone while the person was typing. If the draft
@@ -705,7 +726,8 @@ impl Writes<'_> {
     }
 
     /// Sees that there is a draft the app calls `id` that can be changed: a new one if there is
-    /// none, or if it has been sent from here. A new one is a reply if it was begun as one.
+    /// none, or if it has been sent from here. A new one is a reply or a
+    /// forward if it was begun as one.
     pub(super) fn write_on(&self, mailbox_id: Uuid, id: Uuid) -> Result<()> {
         match Written::by_id(self.tx, mailbox_id, id)? {
             Some(written) => {
@@ -724,6 +746,7 @@ impl Writes<'_> {
                     }
                 };
                 self.begin_draft(id, mailbox_id, Uuid::now_v7(), &draft, None)?;
+                self.take_reply_files(id)?;
             }
         }
         Ok(())

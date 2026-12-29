@@ -135,6 +135,47 @@ fn stage(dir: &Path, source: FileSource, room: u64) -> Result<Staged> {
     }
 }
 
+/// A path in the folder for a file about to be written there. It goes if this is dropped.
+#[derive(Debug)]
+pub(crate) struct Unwritten(PathBuf);
+
+impl Unwritten {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Takes the file that was written there, once all of it is on the disk.
+    pub(crate) fn written(mut self) -> Result<Staged> {
+        let mut staged = Staged {
+            path: std::mem::take(&mut self.0),
+            hash: String::new(),
+            size: 0,
+        };
+        let mut file = File::open(&staged.path)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; READ_BYTES];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            staged.size += read as u64;
+        }
+        file.sync_all().map_err(cant_write)?;
+        staged.hash = hex(&hasher.finalize());
+        Ok(staged)
+    }
+}
+
+impl Drop for Unwritten {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 fn copy_in(dir: &Path, mut source: impl Read, room: u64) -> Result<Staged> {
     std::fs::create_dir_all(dir).map_err(cant_write)?;
     let path = dir.join(format!("{}{PARTIAL}", Uuid::now_v7()));
@@ -195,7 +236,7 @@ pub(super) fn sweep(conn: &Connection, everything: bool) {
         Ok(conn
             .prepare_cached(
                 "SELECT hash FROM draft_files UNION SELECT hash FROM draft_raw_files
-                 UNION SELECT hash FROM reply_pictures",
+                 UNION SELECT hash FROM reply_pictures UNION SELECT hash FROM reply_files",
             )?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -417,22 +458,32 @@ pub(super) fn raw_of(conn: &Connection, hash: &str) -> Result<Option<Raw>> {
 
 /// The files in the draft, in order.
 pub(super) fn files_of(conn: &Connection, draft: Uuid) -> rusqlite::Result<Vec<Kept>> {
-    conn.prepare_cached(
-        "SELECT id, hash, name, content_type, size FROM draft_files
-         WHERE draft = ?1 AND is_removed = 0 ORDER BY place",
-    )?
-    .query_map([draft], |row| {
-        Ok(Kept {
-            id: row.get(0)?,
-            hash: row.get(1)?,
-            file: DraftFile {
-                name: row.get(2)?,
-                content_type: row.get(3)?,
-                size: row.get(4)?,
-            },
-        })
-    })?
-    .collect()
+    let which = "SELECT id, hash, name, content_type, size FROM draft_files
+                 WHERE draft = ?1 AND is_removed = 0 ORDER BY place";
+    files_in(conn, which, draft)
+}
+
+fn files_in(conn: &Connection, which: &str, of: Uuid) -> rusqlite::Result<Vec<Kept>> {
+    conn.prepare_cached(which)?
+        .query_map([of], |row| {
+            Ok(Kept {
+                id: row.get(0)?,
+                hash: row.get(1)?,
+                file: DraftFile {
+                    name: row.get(2)?,
+                    content_type: row.get(3)?,
+                    size: row.get(4)?,
+                },
+            })
+        })?
+        .collect()
+}
+
+/// The files that a forward began with, in order.
+pub(super) fn begun_files_of(conn: &Connection, reply: Uuid) -> rusqlite::Result<Vec<Kept>> {
+    let which = "SELECT id, hash, name, content_type, size FROM reply_files
+                 WHERE reply = ?1 ORDER BY place";
+    files_in(conn, which, reply)
 }
 
 /// The largest file that fits beside a raw message of this length, or `None` if that is too long as
@@ -469,11 +520,7 @@ impl Store {
     ) -> Result<Staged> {
         // It may have more by the time this is copied. The write that adds it has the last word.
         let room = self.readers.read(|conn| {
-            let written = Written::by_id(conn, mailbox_id, draft)?;
-            let written = match written {
-                None => Written::begun(conn, mailbox_id, draft)?,
-                written => written,
-            };
+            let written = Written::here(conn, mailbox_id, draft)?;
             let (draft, pictures, mut files) = written.map_or_else(Default::default, |written| {
                 (written.draft, written.pictures, written.files)
             });
@@ -492,7 +539,14 @@ impl Store {
         stage(&self.files_dir()?, source, room)
     }
 
-    /// Copies in what a picture of a quote holds, for [`Writes::begin_reply`].
+    /// A new file for what a part of the original holds, for [`Writes::begin_answer`].
+    pub(crate) fn new_file(&self) -> Result<Unwritten> {
+        let dir = self.files_dir()?;
+        std::fs::create_dir_all(&dir).map_err(cant_write)?;
+        Ok(Unwritten(dir.join(format!("{}{PARTIAL}", Uuid::now_v7()))))
+    }
+
+    /// Copies in what a picture of a quote holds, for [`Writes::begin_answer`].
     pub(crate) fn stage_picture(&self, holds: &[u8]) -> Result<Staged> {
         copy_in(&self.files_dir()?, holds, u64::MAX)
     }
@@ -537,7 +591,7 @@ impl Store {
     /// The files attached to a draft that is being written here, in order.
     pub fn draft_files(&self, mailbox_id: Uuid, draft: Uuid) -> Result<Vec<AttachedFile>> {
         self.readers.read(|conn| {
-            let written = Written::by_id(conn, mailbox_id, draft)?;
+            let written = Written::here(conn, mailbox_id, draft)?;
             let files = written.map_or(Vec::new(), |written| written.files);
             Ok(files.iter().map(Kept::attached).collect())
         })
@@ -550,7 +604,11 @@ impl Store {
             let hash: Option<String> = conn
                 .prepare_cached(
                     "SELECT f.hash FROM draft_files f JOIN drafts d ON d.id = f.draft
-                     WHERE f.id = ?1 AND d.id = ?2 AND d.mailbox_id = ?3",
+                     WHERE f.id = ?1 AND d.id = ?2 AND d.mailbox_id = ?3
+                     UNION
+                     SELECT f.hash FROM reply_files f JOIN replies r ON r.id = f.reply
+                     WHERE f.id = ?1 AND r.id = ?2 AND r.mailbox_id = ?3
+                       AND NOT EXISTS (SELECT 1 FROM drafts WHERE id = r.id)",
                 )?
                 .query_row([file, draft, mailbox_id], |row| row.get(0))
                 .optional()?;
@@ -649,6 +707,13 @@ impl Writes<'_> {
         is_removed: bool,
         now: i64,
     ) -> Result<bool> {
+        if Written::by_id(self.tx, mailbox_id, id)?.is_none()
+            && let Some(begun) = Written::begun(self.tx, mailbox_id, id)?
+            && begun.files.iter().any(|kept| kept.id == file)
+        {
+            // The first change to a forward, which makes it a draft.
+            self.write_on(mailbox_id, id)?;
+        }
         let is_there = self
             .tx
             .prepare_cached(
@@ -668,12 +733,16 @@ impl Writes<'_> {
     }
 
     /// Forgets the files taken out of the draft, or out of every draft, once that can't be undone.
-    /// With them goes what the draft was a reply to, if it is no draft: its window has closed.
+    /// With them goes what the draft was a reply to or a forward of, if it is no draft: its window
+    /// has closed.
     pub(crate) fn forget_removed_files(&self, draft: Option<Uuid>) -> Result<()> {
         self.tx
             .prepare_cached(
                 "DELETE FROM draft_files WHERE is_removed = 1 AND (?1 IS NULL OR draft = ?1)",
             )?
+            .execute([draft])?;
+        self.tx
+            .prepare_cached("DELETE FROM reply_files WHERE ?1 IS NULL OR reply = ?1")?
             .execute([draft])?;
         if let Some(draft) = draft {
             self.tx
@@ -714,6 +783,44 @@ impl Writes<'_> {
                 kept.file.content_type,
                 kept.file.size
             ])?;
+        Ok(())
+    }
+
+    /// Keeps the files that a forward begins with.
+    pub(super) fn keep_reply_files(
+        &self,
+        reply: Uuid,
+        files: Vec<(DraftFile, Staged)>,
+    ) -> Result<()> {
+        for (place, (file, staged)) in (1_i64..).zip(files) {
+            let (hash, size) = self.settle(staged)?;
+            self.tx
+                .prepare_cached(
+                    "INSERT INTO reply_files (id, reply, place, hash, name, content_type, size)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?
+                .execute(params![
+                    Uuid::now_v7(),
+                    reply,
+                    place,
+                    hash,
+                    file.name,
+                    file.content_type,
+                    size
+                ])?;
+        }
+        Ok(())
+    }
+
+    /// Gives a draft just begun the files that it began with as a forward, by the same names.
+    pub(super) fn take_reply_files(&self, id: Uuid) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "INSERT INTO draft_files (id, draft, place, hash, name, content_type, size)
+                 SELECT id, reply, place, hash, name, content_type, size
+                 FROM reply_files WHERE reply = ?1",
+            )?
+            .execute([id])?;
         Ok(())
     }
 

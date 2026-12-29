@@ -17,7 +17,7 @@ use posthouse_engine::store::{
 };
 use posthouse_engine::sync::AppVersion;
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
-use posthouse_mime::{Draft, FoundFile, build_draft, read_draft, read_draft_and_files};
+use posthouse_mime::{Draft, FoundFile, Quote, build_draft, read_draft, read_draft_and_files};
 use posthouse_protocol::{Change, LabelRole, Message, Platform, TokenPair};
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -211,6 +211,12 @@ impl Mac {
     /// Begins a reply to this Message as `id`.
     pub async fn reply(&self, id: Uuid, message: Uuid, to: ReplyTo) -> OpenDraft {
         let begun = self.engine.begin_reply(self.mailbox, id, message, to, 0);
+        begun.await.unwrap()
+    }
+
+    /// Begins to forward this Message as `id`.
+    pub async fn forward(&self, id: Uuid, message: Uuid) -> OpenDraft {
+        let begun = self.engine.begin_forward(self.mailbox, id, message, 0);
         begun.await.unwrap()
     }
 
@@ -433,22 +439,50 @@ pub fn assert_quotes(raw: &[u8]) -> Vec<FoundFile> {
     assert_eq!(draft.references, ["first@example.org", "lunch@example.org"]);
     let quote = draft.quote.unwrap();
     let line = "On 28 Dec 2026 at 10:04, Grace Hopper <grace@example.org> wrote:";
+    assert!(!quote.is_forward);
     assert_eq!(quote.attribution, line);
+    assert_original(&quote, &found.remove(0).decode(raw));
+    found
+}
+
+/// The lines above [`original`] once it is forwarded.
+pub fn forwarded_header() -> &'static str {
+    "---------- Forwarded message ----------\n\
+     From: Grace Hopper <grace@example.org>\n\
+     Date: 28 Dec 2026 at 10:04\n\
+     Subject: Lunch\n\
+     To: joel@example.com"
+}
+
+/// The raw message forwards [`original`], with all of its quote, and answers nothing. Returns its
+/// files.
+pub fn assert_forwards(raw: &[u8]) -> Vec<FoundFile> {
+    let (draft, mut found) = read_draft_and_files(raw).unwrap();
+    assert_eq!((&*draft.in_reply_to, draft.references.len()), ("", 0));
+    let quote = draft.quote.unwrap();
+    assert!(quote.is_forward);
+    assert_eq!(quote.attribution, forwarded_header());
+    assert_original(&quote, &found.remove(0).decode(raw));
+    found
+}
+
+fn assert_original(quote: &Quote, picture: &[u8]) {
     assert_eq!(quote.text, "On Friday?");
-    let [picture] = &quote.pictures[..] else {
+    let [named] = &quote.pictures[..] else {
         panic!("{:?}", quote.pictures);
     };
     let html = format!(
         "<p style=\"color:red\">On Friday?</p><img src=\"cid:{}\">",
-        picture.content_id
+        named.content_id
     );
     assert_eq!(quote.html, html);
-    assert_eq!(found.remove(0).decode(raw), LOGO);
-    found
+    assert_eq!(picture, LOGO);
 }
 
 /// How the texts of replies begin, in the tests that do things at random.
 pub const ANSWER: &str = "answer ";
+/// The same, for forwards.
+pub const FORWARD: &str = "forward ";
 
 /// What a letter with this text is about. Some replies keep the subject of what they answer.
 pub fn subject_of(text: &str) -> String {
@@ -520,11 +554,13 @@ pub fn files_for(text: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 /// What a raw message of a draft says, once it has been seen to have the files that go with that
-/// text, and its quote if it is a reply.
+/// text, and its quote if it is a reply or a forward.
 pub fn read_with_files(raw: &[u8]) -> Draft {
     let (draft, mut found) = read_draft_and_files(raw).unwrap();
     if draft.text.starts_with(ANSWER) {
         found = assert_quotes(raw);
+    } else if draft.text.starts_with(FORWARD) {
+        found = assert_forwards(raw);
     } else {
         assert_eq!(draft.quote, None);
     }

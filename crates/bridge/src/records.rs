@@ -48,7 +48,7 @@ pub enum EngineError {
     /// The draft would be larger than the server takes. It is kept here.
     #[error("the draft is too large to save")]
     DraftTooLarge,
-    /// The draft holds more than plain text, files and what it answers, such as other HTML, which
+    /// The draft holds more than plain text, files and what it quotes, such as other HTML, which
     /// this version would lose.
     #[error("this version can't edit the draft")]
     DraftNotPlain,
@@ -64,7 +64,7 @@ pub enum EngineError {
     /// This Device has no room for a download.
     #[error("there is no room on this Device")]
     DiskFull,
-    /// `cancel_attachment` was called.
+    /// `cancel_attachment` or `cancel_beginning` was called.
     #[error("cancelled")]
     Cancelled,
     #[error("a bug: {reason}")]
@@ -1014,9 +1014,31 @@ pub struct OpenDraft {
     /// Those attached to it, in order.
     #[uniffi(default = [])]
     pub files: Vec<AttachedFile>,
-    /// What it answers, if it is a reply.
+    /// What it answers or forwards, if it does.
     #[uniffi(default = None)]
     pub quote: Option<Quote>,
+    /// The files of what it forwards that it was begun without, since the message would be too large
+    /// to send with them. The person is to be told. Only this Device knows, so there are none for a
+    /// forward that was begun on another.
+    #[uniffi(default = [])]
+    pub left_out: Vec<LeftOutFile>,
+}
+
+/// A file of the original that a forward has no room for.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LeftOutFile {
+    pub name: String,
+    /// In bytes.
+    pub size: u64,
+}
+
+impl From<engine_store::LeftOut> for LeftOutFile {
+    fn from(file: engine_store::LeftOut) -> LeftOutFile {
+        LeftOutFile {
+            name: file.name,
+            size: file.size,
+        }
+    }
 }
 
 /// Whom a reply goes to.
@@ -1037,10 +1059,11 @@ impl From<ReplyTo> for engine_store::ReplyTo {
     }
 }
 
-/// The original under a reply, to be shown and never changed.
+/// The original under a reply or a forward, to be shown and never changed.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Quote {
-    /// Such as `On 28 Dec 2026 at 10:04, Grace Hopper <grace@example.org> wrote:`.
+    /// Such as `On 28 Dec 2026 at 10:04, Grace Hopper <grace@example.org> wrote:`. For a forward it
+    /// is several lines: that it is one, then who the original is from, when, its subject and to whom.
     pub attribution: String,
     /// A whole sanitised document to show read-only, without the attribution. Its CSP blocks remote
     /// content. Its own pictures are `data:` URLs, or `posthouse-part:` ones that name the draft:
@@ -1048,8 +1071,8 @@ pub struct Quote {
     pub html: String,
     pub has_remote_content: bool,
     /// Whether some of the original was left out, since the message would be too large to send with
-    /// it. The person is to be told. Only this Device knows, so it is false for a reply that was
-    /// begun on another.
+    /// it. The person is to be told. Only this Device knows, so it is false for a draft that
+    /// was begun on another.
     pub is_shortened: bool,
 }
 
@@ -1192,6 +1215,29 @@ impl From<eng::AttachmentDownload> for AttachmentDownload {
     }
 }
 
+/// How far what a reply or a forward waits for has got, before it can begin.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct BeginningDownload {
+    /// What the app calls the draft that is about to begin.
+    pub id: Uuid,
+    /// How many bytes of the original's files are here, of those that come along.
+    pub received: u64,
+    pub total: u64,
+    /// The connection was lost, and it goes on by itself in a moment.
+    pub is_waiting: bool,
+}
+
+impl From<eng::BeginningDownload> for BeginningDownload {
+    fn from(download: eng::BeginningDownload) -> BeginningDownload {
+        BeginningDownload {
+            id: download.id,
+            received: download.received,
+            total: download.total,
+            is_waiting: download.is_waiting,
+        }
+    }
+}
+
 impl From<engine_store::OpenDraft> for OpenDraft {
     fn from(draft: engine_store::OpenDraft) -> OpenDraft {
         let c = draft.content;
@@ -1206,6 +1252,7 @@ impl From<engine_store::OpenDraft> for OpenDraft {
             },
             files: draft.files.into_iter().map(Into::into).collect(),
             quote: draft.quote.map(Into::into),
+            left_out: draft.left_out.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -1536,6 +1583,7 @@ mod tests {
                     content: engine_store::DraftContent::default(),
                     files: Vec::new(),
                     quote: None,
+                    left_out: Vec::new(),
                 }),
                 reason: engine_store::DropReason::Rejected(protocol::Problem {
                     kind: format!("{}{name}", protocol::PROBLEM_PREFIX),

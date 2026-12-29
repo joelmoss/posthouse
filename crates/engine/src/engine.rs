@@ -8,23 +8,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use futures::future::{FutureExt, join_all};
-use posthouse_protocol::{Flag, TokenPair};
+use posthouse_protocol::{Attachment, Flag, TokenPair};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Notify, watch};
 use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
-use crate::attachments::Attachments;
-pub use crate::attachments::{ATTACHMENTS_DIR, ATTACHMENTS_KEPT, AttachmentDownload, AttachmentId};
+use crate::answer::{self, Holds, Planned};
+pub use crate::attachments::{
+    ATTACHMENTS_DIR, ATTACHMENTS_KEPT, AttachmentDownload, AttachmentId, BeginningDownload,
+};
+use crate::attachments::{Attachments, Beginning};
 use crate::bodies::{Bodies, Body, Extent, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
-use crate::quote;
 use crate::store::{
-    self, AttachedFile, Begun, DraftContent, FileRefusal, FileSource, FlagDone, GivenUp,
-    LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft, People, Position, ReplyTo,
-    SendRefusal, Store, Unwanted, View, Writes,
+    self, Answering, AttachedFile, Begun, DraftContent, FileRefusal, FileSource, FlagDone, GivenUp,
+    LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft, Position, ReplyTo, SendRefusal,
+    Staged, Store, Unwanted, View, Writes,
 };
 use crate::sync::client::{Api, Failure, Session};
 use crate::sync::live::{self, Live, Wake};
@@ -80,7 +82,8 @@ pub trait Observer: Send + Sync {
     /// A large upload has begun, got further or ended. `Engine::uploads` says how far each is.
     fn uploads_changed(&self) {}
     /// The download of an attachment has begun, got further or ended.
-    /// `Engine::attachment_downloads` says how far each is.
+    /// `Engine::attachment_downloads` says how far each is, and `Engine::beginnings` what a reply or
+    /// a forward waits for.
     fn downloads_changed(&self) {}
     /// The outbox gave up an Action, so its effect has gone. `Store::dropped_actions` says which,
     /// and why, until the app says that the person has been told.
@@ -168,7 +171,7 @@ pub enum EngineError {
     /// The draft would be larger than the server takes. It is kept here.
     #[error("the draft is too large to save")]
     DraftTooLarge,
-    /// The draft holds more than plain text, files and what it answers, such as other HTML, which
+    /// The draft holds more than plain text, files and what it quotes, such as other HTML, which
     /// this version would lose.
     #[error("this version can't edit the draft")]
     DraftNotPlain,
@@ -184,7 +187,7 @@ pub enum EngineError {
     /// This Device has no room for a download.
     #[error("there is no room on this Device")]
     DiskFull,
-    /// `cancel_attachment` was called.
+    /// `cancel_attachment` or `cancel_beginning` was called.
     #[error("cancelled")]
     Cancelled,
     #[error("a bug: {reason}")]
@@ -860,8 +863,8 @@ impl Engine {
     }
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if this Device
-    /// hasn't got it. What was last typed here is there, saved or not, and what it quotes if it is
-    /// a reply. Fails with `DraftNotPlain` if it holds any more than those and files, and with
+    /// hasn't got it. What was last typed here is there, saved or not, and what it quotes if it
+    /// is a reply or a forward. Fails with `DraftNotPlain` if it holds any more than those and files, and with
     /// `DraftSending` if it waits to be sent.
     pub async fn open_draft(
         &self,
@@ -921,7 +924,8 @@ impl Engine {
     /// above the quote says when it was written, by a clock `utc_offset` seconds ahead of UTC.
     ///
     /// It is no draft until something in it changes, a file is attached or it is sent. Fails with
-    /// `NotFound` if the original has gone, is in Trash or is a draft.
+    /// `NotFound` if the original has gone, is in Trash or is a draft, and with `Cancelled` once
+    /// [`Engine::cancel_beginning`] is called for it.
     pub async fn begin_reply(
         &self,
         mailbox_id: Uuid,
@@ -930,70 +934,65 @@ impl Engine {
         reply_to: ReplyTo,
         utc_offset: i32,
     ) -> Result<OpenDraft, EngineError> {
-        let core = Arc::clone(&self.core);
-        self.core
-            .on_runtime(async move {
-                let mut extent = Extent::Shown;
-                loop {
-                    // Not held while it downloads.
-                    let store = core.store().ok_or(EngineError::SignedOut)?;
-                    let answered =
-                        mailbox::read(&store, move |s| Ok(s.answered(mailbox_id, message_id)));
-                    let answered = answered.await??;
-                    let (raw, held) = core
-                        .bodies
-                        .raw(store, mailbox_id, message_id, extent)
-                        .await?;
-                    let store = core.store().ok_or(EngineError::SignedOut)?;
-                    let (_, listed) = core.bodies.source(&store, mailbox_id, message_id).await?;
-                    let begin = move || {
-                        let parsed = posthouse_mime::parse(&raw);
-                        let date = parsed.date.as_ref().unwrap_or(&answered.received_at);
-                        let from = parsed.from.first();
-                        let line = posthouse_mime::attribution(date, utc_offset, from);
-                        let primary = answered.own.primary.as_deref().unwrap_or_default();
-                        let domain = primary.rsplit_once('@').map_or("localhost", |(_, d)| d);
-                        let quoted = quote::quote(message_id, &raw, &line, domain);
-                        // What the server took for an attachment is a picture in the text, and
-                        // isn't here.
-                        let is_missing =
-                            |part: &String| listed.iter().any(|listed| listed.part == *part);
-                        if held == Extent::Shown && quoted.parts.iter().any(is_missing) {
-                            return Ok(None);
-                        }
-                        let parts: Vec<&str> = quoted.parts.iter().map(|part| &**part).collect();
-                        let mut pictures = Vec::with_capacity(parts.len());
-                        posthouse_mime::each_part(&raw, &parts, |_, part| {
-                            pictures.push(store.stage_picture(&part.body));
-                        });
-                        let (in_reply_to, references) = posthouse_mime::reply_references(&parsed);
-                        let begun = Begun {
-                            pictures: pictures.into_iter().collect::<store::Result<_>>()?,
-                            quote: quoted.quote,
-                            is_shortened: quoted.is_shortened,
-                            in_reply_to,
-                            references,
-                            subject: parsed.subject,
-                            reply_to,
-                            people: People {
-                                from: parsed.from,
-                                reply_to: parsed.reply_to,
-                                to: parsed.to,
-                                cc: parsed.cc,
-                            },
-                        };
-                        let write =
-                            move |w: &Writes<'_>| w.begin_reply(mailbox_id, id, message_id, begun);
-                        store.write(write).map(Some)
-                    };
-                    let begun = tokio::task::spawn_blocking(begin).await;
-                    match begun.map_err(|_| EngineError::bug("beginning a reply panicked"))?? {
-                        Some(begun) => return Ok(begun),
-                        None => extent = Extent::Whole,
-                    }
-                }
-            })
+        let answering = Answering::Reply(reply_to);
+        self.begin(mailbox_id, id, message_id, answering, utc_offset)
             .await
+    }
+
+    /// Begins to forward a Message, as [`Engine::begin_reply`] does a reply, with the original quoted
+    /// and its files attached. It is to nobody, and answers nothing.
+    ///
+    /// The files are downloaded first if they aren't here. That goes on after a lost connection, and
+    /// `beginnings` says how it gets on. If the message would be too large with all of them, those
+    /// that fit come along in order, and `left_out` names the rest. Fails with `DiskFull` too.
+    pub async fn begin_forward(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        message_id: Uuid,
+        utc_offset: i32,
+    ) -> Result<OpenDraft, EngineError> {
+        self.begin(mailbox_id, id, message_id, Answering::Forward, utc_offset)
+            .await
+    }
+
+    /// Gives up on a reply or a forward that has yet to begin, which the app calls `id`. What has
+    /// been downloaded for it is kept, so asking for it again goes on from there.
+    pub fn cancel_beginning(&self, id: Uuid) {
+        self.core.attachments.cancel_beginning(id);
+    }
+
+    /// The replies and forwards that wait for files of the original, and how far those are.
+    pub fn beginnings(&self) -> Vec<BeginningDownload> {
+        self.core.attachments.beginnings()
+    }
+
+    async fn begin(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        message_id: Uuid,
+        answering: Answering,
+        utc_offset: i32,
+    ) -> Result<OpenDraft, EngineError> {
+        let core = Arc::clone(&self.core);
+        let beginning = core.attachments.begin(id);
+        let begun = self.core.on_runtime(async move {
+            let of = (mailbox_id, message_id);
+            let gathered = tokio::select! {
+                gathered = core.gather(of, answering, utc_offset, &beginning) => gathered?,
+                () = beginning.cancelled() => return Err(EngineError::Cancelled),
+            };
+            let store = core.store().ok_or(EngineError::SignedOut)?;
+            let write =
+                move || store.write(move |w| w.begin_answer(mailbox_id, id, message_id, gathered));
+            let begun = tokio::task::spawn_blocking(write).await;
+            Ok(begun.map_err(|_| EngineError::bug("the store's write panicked"))??)
+        });
+        begun.await.map_err(|error| match error {
+            EngineError::FileRefused(FileRefusal::DiskFull) => EngineError::DiskFull,
+            error => error,
+        })
     }
 
     /// Runs a write that queues Actions, given the time in seconds since 1970, and returns what it
@@ -1065,7 +1064,7 @@ impl Engine {
     /// One part of the Message, such as `1.2`, for the web view's
     /// `posthouse-part:` scheme, from its cached raw message: `NotFound` if
     /// `body()` hasn't cached it. Only parts of the Message named are
-    /// served. Given what the app calls a reply, it is a picture of the quote under that.
+    /// served. Given what the app calls a reply or a forward, it is a picture of the quote in that.
     pub async fn part(
         &self,
         mailbox_id: Uuid,
@@ -1138,6 +1137,16 @@ impl Engine {
         let attachments = &self.core.attachments;
         Ok(attachments.here(&store, mailbox_id, message_id, raw)?)
     }
+}
+
+/// Runs what works with files beside the store, away from the runtime's own threads.
+async fn in_store<T: Send + 'static>(
+    store: &Arc<Store>,
+    work: impl FnOnce(&Store) -> store::Result<T> + Send + 'static,
+) -> Result<T, EngineError> {
+    let store = Arc::clone(store);
+    let done = tokio::task::spawn_blocking(move || work(&store)).await;
+    Ok(done.map_err(|_| EngineError::bug("writing a file panicked"))??)
 }
 
 /// Opens the store, and says what it last heard of the Device. At a sign-in it opens only if it is
@@ -1406,6 +1415,67 @@ struct Core {
 }
 
 impl Core {
+    /// Gets all that a reply to this Message, or a forward of it, begins with. The store isn't held
+    /// while anything downloads.
+    async fn gather(
+        self: &Arc<Self>,
+        (mailbox_id, message_id): (Uuid, Uuid),
+        answering: Answering,
+        utc_offset: i32,
+        beginning: &Beginning,
+    ) -> Result<Begun, EngineError> {
+        let store = || self.store().ok_or(EngineError::SignedOut);
+        let held = store()?;
+        let answered = mailbox::read(&held, move |s| Ok(s.answered(mailbox_id, message_id)));
+        let answered = answered.await??;
+        drop(held);
+        let (raw, source, listed) = self
+            .bodies
+            .without_attachments(store()?, mailbox_id, message_id)
+            .await?;
+        let plan =
+            move || answer::plan(message_id, &raw, &listed, &answered, answering, utc_offset);
+        let planned = tokio::task::spawn_blocking(plan).await;
+        let Planned {
+            mut begun,
+            pictures,
+            files,
+        } = planned.map_err(|_| EngineError::bug("quoting a message panicked"))?;
+
+        let shown = pictures.iter().filter_map(|picture| match picture {
+            Holds::Listed(attachment) => Some(attachment),
+            Holds::Bytes(_) => None,
+        });
+        let needed = shown.chain(files.iter().map(|(attachment, _)| attachment));
+        beginning.needs(needed.map(answer::size_of).sum());
+        let get = async |attachment: &Attachment| -> Result<Staged, EngineError> {
+            let store = store()?;
+            let file = in_store(&store, Store::new_file).await?;
+            let wanted = AttachmentId {
+                mailbox_id,
+                message_id,
+                raw: source.hash.clone(),
+                part: attachment.part.clone(),
+            };
+            let (size, to) = (answer::size_of(attachment), file.path().to_owned());
+            beginning.copy(store, wanted, size, to).await?;
+            let written = tokio::task::spawn_blocking(move || file.written()).await;
+            Ok(written.map_err(|_| EngineError::bug("reading a file panicked"))??)
+        };
+        for picture in pictures {
+            begun.pictures.push(match picture {
+                Holds::Listed(attachment) => get(&attachment).await?,
+                Holds::Bytes(holds) => {
+                    in_store(&store()?, move |s| s.stage_picture(&holds)).await?
+                }
+            });
+        }
+        for (attachment, file) in files {
+            begun.files.push((file, get(&attachment).await?));
+        }
+        Ok(begun)
+    }
+
     fn store(&self) -> Option<Arc<Store>> {
         lock(&self.store).clone()
     }

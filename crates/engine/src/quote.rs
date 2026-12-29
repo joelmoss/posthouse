@@ -1,4 +1,5 @@
-//! Turns the message a reply answers into what is quoted under it (docs/engine.md, "Replies").
+//! Turns the message a reply answers, or that is forwarded, into what is quoted under what is typed
+//! (docs/engine.md, "What is quoted").
 //! Pure, with no I/O.
 //!
 //! The original is a stranger's. Its HTML goes to others with the person's own words above it, so
@@ -14,7 +15,7 @@ use posthouse_mime::{
     BodyText, Draft, Picture, Quote, each_part, encoded_len, frame_draft, html_to_text,
     quotable_text, text_as_html_within,
 };
-use posthouse_protocol::MAX_RAW_BYTES;
+use posthouse_protocol::{Attachment, MAX_RAW_BYTES};
 use uuid::Uuid;
 
 use crate::markup::measure;
@@ -158,7 +159,7 @@ const FUNCTIONS: &[&str] = &[
     "rgba",
 ];
 
-/// The original as a reply quotes it.
+/// The original as a reply or a forward quotes it.
 #[derive(Debug)]
 pub(crate) struct Quoted {
     pub(crate) quote: Quote,
@@ -171,17 +172,42 @@ pub(crate) struct Quoted {
 /// What each picture shown is called in the reply, by its part in the original.
 type Shown = HashMap<String, String>;
 
-/// Quotes the original, whose Message this is. Its pictures are called something at `domain`.
+/// What stands above the original.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Above<'a> {
+    pub(crate) attribution: &'a str,
+    pub(crate) is_forward: bool,
+}
+
+impl Above<'_> {
+    fn quote(self, text: &str, html: &str, pictures: Vec<Picture>) -> Quote {
+        let of = if self.is_forward {
+            Quote::forward
+        } else {
+            Quote::new
+        };
+        of(self.attribution, text, html, pictures)
+    }
+}
+
+/// Quotes the original, whose Message this is. Its pictures are called something at `domain`. `raw`
+/// needn't have what those of its attachments hold that are `listed`.
 ///
 /// If it is so large that the reply couldn't be sent, its largest pictures stay behind, then its
 /// layout, then the end of its text.
-pub(crate) fn quote(message_id: Uuid, raw: &[u8], attribution: &str, domain: &str) -> Quoted {
+pub(crate) fn quote(
+    message_id: Uuid,
+    raw: &[u8],
+    listed: &[Attachment],
+    above: Above<'_>,
+    domain: &str,
+) -> Quoted {
     let body = posthouse_mime::body(raw);
     let own_text = quotable_text(raw);
     let html = match body.text {
         BodyText::Html(html) => html,
         BodyText::Text(text) => {
-            return without_layout(attribution, &own_text.unwrap_or(text));
+            return without_layout(above, &own_text.unwrap_or(text));
         }
     };
     // One that can't be taken apart in a moment, before or since, was made so on purpose.
@@ -203,7 +229,7 @@ pub(crate) fn quote(message_id: Uuid, raw: &[u8], attribution: &str, domain: &st
         Some(Inlined::Whole(inlined)) => inlined,
         without => {
             let text = own_text.unwrap_or_else(|| html_to_text(&html));
-            let quoted = without_layout(attribution, &text);
+            let quoted = without_layout(above, &text);
             return Quoted {
                 is_shortened: quoted.is_shortened || without.is_some(),
                 ..quoted
@@ -213,16 +239,23 @@ pub(crate) fn quote(message_id: Uuid, raw: &[u8], attribution: &str, domain: &st
 
     let mut shown = parts_shown(&inlined, message_id);
     let mut pictures: Vec<Candidate> = Vec::new();
+    let sizes: HashMap<&str, u64> = listed
+        .iter()
+        .filter_map(|listed| Some((&*listed.part, u64::try_from(listed.size).ok()?)))
+        .collect();
     // The message is taken apart once for all of them.
     each_part(raw, &shown, |at, part| {
         if is_picture(&part.content_type) {
+            // What a listed one holds needn't be here.
+            let size = sizes.get(shown[at]).copied();
+            let size = size.unwrap_or(part.body.len() as u64);
             pictures.push(Candidate {
                 part: shown[at].to_owned(),
                 picture: Picture {
                     content_id: format!("{}@{domain}", Uuid::new_v4()),
                     content_type: part.content_type,
                 },
-                size: encoded_len(part.body.len() as u64) + ROUND_A_PICTURE,
+                size: encoded_len(size) + ROUND_A_PICTURE,
             });
         }
     });
@@ -241,7 +274,7 @@ pub(crate) fn quote(message_id: Uuid, raw: &[u8], attribution: &str, domain: &st
             None => Cow::Owned(html_to_text(&html)),
         };
         let named = pictures.iter().map(|one| one.picture.clone()).collect();
-        let quote = Quote::new(attribution, &text, &html, named);
+        let quote = above.quote(&text, &html, named);
         let held = pictures.iter().map(|one| one.size - ROUND_A_PICTURE).sum();
         let Some(over) = over(&quote, held) else {
             let parts = pictures.into_iter().map(|one| one.part).collect();
@@ -255,7 +288,7 @@ pub(crate) fn quote(message_id: Uuid, raw: &[u8], attribution: &str, domain: &st
         if pictures.is_empty() {
             return Quoted {
                 is_shortened,
-                ..without_layout(attribution, &text)
+                ..without_layout(above, &text)
             };
         }
         drop_largest(&mut pictures, over);
@@ -294,13 +327,13 @@ fn drop_largest(pictures: &mut Vec<Candidate>, over: u64) {
 }
 
 /// A quote of the text alone, or of as much as fits.
-fn without_layout(attribution: &str, text: &str) -> Quoted {
+fn without_layout(above: Above<'_>, text: &str) -> Quoted {
     let text = text.trim_end();
     let mut most = text.len();
     loop {
         let kept = &text[..text.floor_char_boundary(most)];
         if let Some(html) = text_as_html_within(kept, MOST) {
-            let quote = Quote::new(attribution, kept, &html, Vec::new());
+            let quote = above.quote(kept, &html, Vec::new());
             if over(&quote, 0).is_none() {
                 return Quoted {
                     quote,
@@ -358,7 +391,7 @@ fn is_picture(content_type: &str) -> bool {
     content_type.starts_with("image/") || content_type == "application/octet-stream"
 }
 
-/// What a reply quotes, made safe again to be shown under what is typed. Each picture is a part of
+/// What a reply or a forward quotes, made safe again to be shown under what is typed. Each picture is a part of
 /// the draft that the app calls `draft`, numbered from 1.
 pub(crate) fn show(quote: &Quote, draft: Uuid) -> Sanitised {
     let pictures = (1..).zip(&quote.pictures);
@@ -540,7 +573,11 @@ mod tests {
     const PNG: &str = "iVBORw0KGgo=";
 
     fn quoted(raw: &str) -> Quoted {
-        quote(Uuid::nil(), raw.as_bytes(), LINE, "example.com")
+        let above = Above {
+            attribution: LINE,
+            is_forward: false,
+        };
+        quote(Uuid::nil(), raw.as_bytes(), &[], above, "example.com")
     }
 
     fn html(body: &str) -> String {

@@ -1,6 +1,7 @@
 //! The on-device core: local store, search, sync client and outbox,
 //! exported to the apps through UniFFI by `crates/bridge`.
 
+pub(crate) mod answer;
 pub(crate) mod attachments;
 pub mod auth;
 pub mod bodies;
@@ -14,3 +15,4 @@ pub mod sanitise;
 pub mod store;
 pub(crate) mod stylesheets;
 pub mod sync;
+pub(crate) mod whole;

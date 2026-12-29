@@ -9,6 +9,7 @@ use rusqlite::params;
 use uuid::Uuid;
 
 use super::drafts::Written;
+use super::files::{Kept, begun_files_of};
 use super::meant::Meant;
 use super::outbox::batches;
 use super::reads::{mailbox_roles, system_label};
@@ -94,8 +95,8 @@ impl Writes<'_> {
         Ok(deleting)
     }
 
-    /// Deletes the draft for good, which was begun here and has nothing in it now, and forgets what
-    /// was typed. Returns whether that changed the outbox.
+    /// Deletes the draft for good, which was begun here and has nothing in it now but what it began
+    /// with, and forgets what was typed. Returns whether that changed the outbox.
     ///
     /// Saves that haven't been tried are withdrawn, so the server may never hear of it. One that a
     /// delete for good waits behind stays: that delete names its text, and without the save would
@@ -104,8 +105,10 @@ impl Writes<'_> {
     /// here, so another Device's stays.
     pub fn delete_emptied_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<bool> {
         let written = Written::by_id(self.tx, mailbox_id, id)?;
-        if written.is_some_and(|written| !written.files.is_empty()) {
-            // With a file it isn't empty.
+        let own = |files: &[Kept]| -> Vec<Uuid> { files.iter().map(|kept| kept.id).collect() };
+        let begun = own(&begun_files_of(self.tx, id)?);
+        if written.is_some_and(|written| own(&written.files) != begun) {
+            // With a file it isn't empty, but for those that a forward began with.
             return Ok(false);
         }
         let mut is_changed = false;

@@ -13,7 +13,7 @@ use posthouse_engine::store::{
 use posthouse_engine::sync::transport::{Method, Request};
 use posthouse_mime::{Draft, build_draft, read_draft_and_files};
 use posthouse_protocol::{Change, Flag, LabelRole, Message};
-use support::mac::{ANSWER, Mac, check_listed, original, read, subject_of};
+use support::mac::{ANSWER, FORWARD, Mac, check_listed, original, read, subject_of};
 use support::{problem, saves, sends, sha256, to};
 use uuid::Uuid;
 
@@ -2001,16 +2001,20 @@ async fn wait_at_random(mut random: fastrand::Rng) {
     };
     // Each run has files of its own.
     let n = random.u16(..);
-    let is_reply = n.is_multiple_of(3);
-    let kind = if is_reply { ANSWER } else { "" };
+    let kind = ["", "", ANSWER, FORWARD][usize::from(n % 4)];
     let (first, since) = (format!("{kind}first {n}"), format!("{kind}typed since {n}"));
     let mut answered = None;
-    if is_reply {
+    if !kind.is_empty() {
         let original = original();
         let role = LabelRole::Inbox;
-        answered = Some(mac.server.deliver_parsed(mac.mailbox, &original, role).id);
+        let original = mac.server.deliver_parsed(mac.mailbox, &original, role).id;
         mac.settle().await;
-        mac.reply(draft, answered.unwrap(), ReplyTo::Sender).await;
+        if kind == FORWARD {
+            mac.forward(draft, original).await;
+        } else {
+            mac.reply(draft, original, ReplyTo::Sender).await;
+            answered = Some(original);
+        }
     }
     let mut backups = vec![backup(&mac)];
     mac.type_letter(draft, &first).await;

@@ -17,7 +17,8 @@ use posthouse_protocol::{
     Action, ActionOutcome, Change, Flag, Label, LabelRole, Message, SavedBecause,
 };
 use support::mac::{
-    ANSWER, Mac, check_listed, elsewhere, is_put, original, read, read_with_files, server, typed,
+    ANSWER, FORWARD, Mac, check_listed, elsewhere, is_put, original, read, read_with_files, server,
+    typed,
 };
 use support::{Backup, FakeMailbox, FakeServer, Past, problem, saves, to};
 use uuid::Uuid;
@@ -1232,7 +1233,7 @@ fn typed_at_random(random: &mut fastrand::Rng, text: String) -> DraftContent {
 fn content(raw: &[u8]) -> DraftContent {
     if raw == original() {
         return DraftContent {
-            text: "what the replies answer".into(),
+            text: "what the replies answer and the forwards forward".into(),
             ..DraftContent::default()
         };
     }
@@ -1735,12 +1736,12 @@ async fn write_at_random(mut random: fastrand::Rng) {
     let mailboxes = [mailbox, server.add_mailbox()];
     server.add_drafts(mailboxes[1]);
     server.page_size(random.usize(1..4));
-    // In some runs every draft is a reply.
-    let is_replying = random.u8(..3) == 0;
-    let kind = if is_replying { ANSWER } else { "text " };
+    // In some runs every draft is a reply, and in some a forward.
+    let kind = ["text ", "text ", ANSWER, FORWARD][random.usize(..4)];
+    let is_quoting = kind != "text ";
     let originals = mailboxes.map(|mailbox| {
         let raw = original();
-        is_replying.then(|| server.deliver_parsed(mailbox, &raw, LabelRole::Inbox).id)
+        is_quoting.then(|| server.deliver_parsed(mailbox, &raw, LabelRole::Inbox).id)
     });
     let mut macs = Vec::new();
     for _ in 0..random.usize(2..4) {
@@ -1783,7 +1784,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
         random.shuffle(&mut open);
         let mut what = (random.u8(..40), open.first().copied());
         // Most replies are written while a few of them wait, or none shows beside another.
-        if is_replying && what.0 >= 20 && random.bool() {
+        if is_quoting && what.0 >= 20 && random.bool() {
             what.0 = if open.is_empty() { 0 } else { random.u8(2..14) };
         }
         let mailbox = mailboxes[usize::from(random.u8(..3) == 0)];
@@ -1820,7 +1821,11 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 let at_mailbox = mailboxes.iter().position(|one| *one == mailbox).unwrap();
                 if let Some(original) = originals[at_mailbox] {
                     let to = ReplyTo::Everyone;
-                    let begun = mac.engine.begin_reply(mailbox, id, original, to, 0).await;
+                    let begun = if kind == FORWARD {
+                        mac.engine.begin_forward(mailbox, id, original, 0).await
+                    } else {
+                        mac.engine.begin_reply(mailbox, id, original, to, 0).await
+                    };
                     // Its Mailbox may have gone from this Mac, or its raw message with that.
                     match begun {
                         Ok(_) => {}

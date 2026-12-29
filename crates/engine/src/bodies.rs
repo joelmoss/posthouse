@@ -27,6 +27,7 @@ use crate::sanitise::{self, Options};
 use crate::store::{self, BodySource, Store};
 use crate::sync::client::{Failure, Session};
 use crate::sync::{backoff, mailbox};
+use crate::whole::Whole;
 
 /// How far back prefetch reaches, by `received_at`.
 const PREFETCH_WINDOW: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -385,6 +386,73 @@ impl Bodies {
             let cached = self.cached(&store, &hash, extent).await?;
             return cached.ok_or_else(|| EngineError::bug("a downloaded raw message went missing"));
         }
+    }
+
+    /// The Message's raw message without what its attachments hold, and those, downloading it first
+    /// if need be. What they hold is never read. The store isn't held while it downloads.
+    pub(crate) async fn without_attachments(
+        self: &Arc<Self>,
+        store: Arc<Store>,
+        mailbox_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<(Vec<u8>, BodySource, Vec<Attachment>), EngineError> {
+        let mut store = store;
+        let mut was_downloaded = false;
+        loop {
+            let (source, attachments) = self.source(&store, mailbox_id, message_id).await?;
+            if let Some(whole) = self.whole(&store, &source.hash).await? {
+                let listed = attachments.clone();
+                let read = tokio::task::spawn_blocking(move || whole.without(&listed)).await;
+                let read = read.map_err(|_| EngineError::bug("reading a message panicked"))?;
+                let raw = read.map_err(|e| EngineError::from(downloads::io_failure(&e)))?;
+                return Ok((raw, source, attachments));
+            }
+            if let Some((raw, _)) = self.cached(&store, &source.hash, Extent::Shown).await? {
+                return Ok((raw, source, attachments));
+            }
+            if std::mem::replace(&mut was_downloaded, true) {
+                return Err(EngineError::bug("a downloaded raw message went missing"));
+            }
+            lock(&self.queue).retain(|queued| queued.hash != source.hash);
+            let download = self.download(&store, source, Extent::Shown);
+            let weak = Arc::downgrade(&store);
+            drop(store);
+            let outcome = download.await;
+            if self.halted() {
+                return Err(EngineError::SignedOut);
+            }
+            // Gone, or another now, or wanted again only once it had been let go.
+            was_downloaded = !matches!(outcome?, Ended::Unwanted(_));
+            store = weak.upgrade().ok_or(EngineError::SignedOut)?;
+        }
+    }
+
+    /// The raw message with this hash, if all of it is here, to be read a piece at a time.
+    pub(crate) async fn whole(
+        &self,
+        store: &Arc<Store>,
+        hash: &str,
+    ) -> Result<Option<Whole>, EngineError> {
+        let wanted = hash.to_owned();
+        let (draft, is_whole) = mailbox::read(store, move |s| {
+            Ok((s.raw_source(&wanted)?, s.has_whole_body(&wanted)?))
+        })
+        .await?;
+        if let Some(raw) = draft {
+            return Ok(Some(Whole::Draft(raw)));
+        }
+        if is_whole != Some(true) {
+            return Ok(None);
+        }
+        let path = self.dir.join(file_name(hash, Extent::Whole));
+        let opened = tokio::task::spawn_blocking(move || Whole::at(&path)).await;
+        let opened = opened.map_err(|_| EngineError::bug("opening a message panicked"))?;
+        opened.map_err(|e| {
+            if self.halted() {
+                return EngineError::SignedOut;
+            }
+            downloads::io_failure(&e).into()
+        })
     }
 
     /// The raw message's bytes, if it is a draft built here, or the store says it is cached and its
