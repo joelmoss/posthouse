@@ -1,18 +1,22 @@
 //! A raw message that is here whole, read a piece at a time (docs/engine.md, "Attachments of a
 //! Message"). What its attachments hold is never all in memory.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use posthouse_mime::{Skim, Skimmed, SpanDecoder, decode_part, without_attachments};
+use posthouse_mime::{AttachmentSpan, Skim, SpanDecoder, decode_part, without_attachments};
 use posthouse_protocol::Attachment;
 
 use crate::store::Raw;
 
 /// How much is read at a time.
 const PIECE: usize = 256 * 1024;
+
+/// Where each part of a raw message lies, by its number.
+pub(crate) type Spans = HashMap<String, AttachmentSpan>;
 
 /// Where it is.
 pub(crate) enum Whole {
@@ -73,13 +77,14 @@ impl Whole {
         Ok(())
     }
 
-    fn skimmed(&self) -> std::io::Result<Skimmed> {
+    /// Where each of its parts lies. All of it is read for that.
+    pub(crate) fn spans(&self) -> std::io::Result<Spans> {
         let mut skim = Skim::default();
         self.each(0, self.len(), |piece| {
             skim.push(piece);
             Ok(())
         })?;
-        Ok(skim.finish())
+        Ok(skim.finish().spans())
     }
 
     fn all(&self) -> std::io::Result<Vec<u8>> {
@@ -92,15 +97,15 @@ impl Whole {
     }
 
     /// All of it but what these attachments hold, whose headers stay.
-    pub(crate) fn without(&self, attachments: &[Attachment]) -> std::io::Result<Vec<u8>> {
-        let parts: Vec<&str> = attachments.iter().map(|a| &*a.part).collect();
-        let spans: Vec<_> = self
-            .skimmed()?
-            .spans(&parts)
-            .into_iter()
-            .flatten()
-            .collect();
-        let Some(kept) = without_attachments(&spans, self.len()) else {
+    pub(crate) fn without(
+        &self,
+        attachments: &[Attachment],
+        spans: &Spans,
+    ) -> std::io::Result<Vec<u8>> {
+        let own = attachments.iter().map(|a| spans.get(&a.part).cloned());
+        let own: Option<Vec<AttachmentSpan>> = own.collect();
+        let kept = own.and_then(|own| without_attachments(&own, self.len()));
+        let Some(kept) = kept else {
             return self.all();
         };
         let mut without = Vec::new();
@@ -115,17 +120,27 @@ impl Whole {
 
     /// Writes what the attachment holds to a new file, and says whether there is such a part. If
     /// it fails, there is no file.
-    pub(crate) fn copy_part(&self, attachment: &Attachment, to: &Path) -> std::io::Result<bool> {
+    pub(crate) fn copy_part(
+        &self,
+        attachment: &Attachment,
+        spans: &Spans,
+        to: &Path,
+    ) -> std::io::Result<bool> {
         let mut file = File::create_new(to)?;
-        let copied = self.decode_onto(attachment, &mut file);
+        let copied = self.decode_onto(attachment, spans, &mut file);
         if !matches!(copied, Ok(true)) {
             let _ = std::fs::remove_file(to);
         }
         copied
     }
 
-    fn decode_onto(&self, attachment: &Attachment, file: &mut File) -> std::io::Result<bool> {
-        if let [Some(span)] = &self.skimmed()?.spans(&[&attachment.part])[..] {
+    fn decode_onto(
+        &self,
+        attachment: &Attachment,
+        spans: &Spans,
+        file: &mut File,
+    ) -> std::io::Result<bool> {
+        if let Some(span) = spans.get(&attachment.part) {
             let mut decoder = SpanDecoder::new(span.encoding);
             let mut written = 0;
             let mut write = |decoded: Vec<u8>| {
@@ -173,22 +188,23 @@ mod tests {
         std::fs::write(&path, &raw).unwrap();
         let whole = Whole::at(&path).unwrap().unwrap();
 
+        let spans = whole.spans().unwrap();
         let parsed = posthouse_mime::parse(&raw);
         let kept = without_attachments(&parsed.attachment_spans, raw.len() as u64).unwrap();
         let expected: Vec<u8> = kept
             .into_iter()
             .flat_map(|range| raw[range.start as usize..range.end as usize].to_vec())
             .collect();
-        assert!(whole.without(&parsed.attachments).unwrap() == expected);
+        assert!(whole.without(&parsed.attachments, &spans).unwrap() == expected);
 
         let to = dir.path().join("copy");
         let [pdf, sql] = &parsed.attachments[..] else {
             panic!("{:?}", parsed.attachments);
         };
-        assert!(whole.copy_part(pdf, &to).unwrap());
+        assert!(whole.copy_part(pdf, &spans, &to).unwrap());
         assert!(std::fs::read(&to).unwrap() == holds);
         // Never over another file.
-        assert!(whole.copy_part(sql, &to).is_err());
+        assert!(whole.copy_part(sql, &spans, &to).is_err());
         assert!(std::fs::read(&to).unwrap() == holds);
         std::fs::remove_file(&to).unwrap();
         // The size that the server gave may be another.
@@ -196,14 +212,14 @@ mod tests {
             size: 9,
             ..sql.clone()
         };
-        assert!(whole.copy_part(&odd, &to).unwrap());
+        assert!(whole.copy_part(&odd, &spans, &to).unwrap());
         assert_eq!(std::fs::read(&to).unwrap(), b"DROP");
         std::fs::remove_file(&to).unwrap();
         let gone = Attachment {
             part: "9".into(),
             ..sql.clone()
         };
-        assert!(!whole.copy_part(&gone, &to).unwrap());
+        assert!(!whole.copy_part(&gone, &spans, &to).unwrap());
         assert!(!to.exists());
     }
 }

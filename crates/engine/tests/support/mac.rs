@@ -31,6 +31,8 @@ pub struct Recorder {
     pub dropped: Mutex<usize>,
     /// How many times it was told that an upload had got further.
     pub uploads: Mutex<usize>,
+    /// Told each time that downloads have changed.
+    pub downloads: Notify,
     pub signed_out: Mutex<Option<SignedOutReason>>,
     pub logs: Mutex<Vec<String>>,
     pub changed: Notify,
@@ -70,6 +72,9 @@ impl Observer for Recorder {
     }
     fn uploads_changed(&self) {
         *self.uploads.lock().unwrap() += 1;
+    }
+    fn downloads_changed(&self) {
+        self.downloads.notify_one();
     }
     fn actions_dropped(&self) {
         *self.dropped.lock().unwrap() += 1;

@@ -2003,7 +2003,8 @@ async fn wait_at_random(mut random: fastrand::Rng) {
     };
     // Each run has files of its own.
     let n = random.u16(..);
-    let kind = ["", "", ANSWER, FORWARD][usize::from(n % 4)];
+    // Not by its last bit, which says whether a letter keeps the subject of the original.
+    let kind = ["", "", ANSWER, FORWARD][usize::from(n / 2 % 4)];
     let (first, since) = (format!("{kind}first {n}"), format!("{kind}typed since {n}"));
     let mut answered = None;
     if !kind.is_empty() {

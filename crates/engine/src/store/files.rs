@@ -139,11 +139,13 @@ fn stage(dir: &Path, source: FileSource, room: u64) -> Result<Staged> {
 #[derive(Debug)]
 pub(crate) struct Unwritten(PathBuf);
 
-impl Unwritten {
-    pub(crate) fn path(&self) -> &Path {
+impl AsRef<Path> for Unwritten {
+    fn as_ref(&self) -> &Path {
         &self.0
     }
+}
 
+impl Unwritten {
     /// Takes the file that was written there, once all of it is on the disk.
     pub(crate) fn written(mut self) -> Result<Staged> {
         let mut staged = Staged {
@@ -176,8 +178,17 @@ impl Drop for Unwritten {
     }
 }
 
+/// Makes the folder if there is none, but not the one it is in. Once that has gone, as signing out
+/// has it go, nothing that was still on its way may bring it back.
+fn make_dir(dir: &Path) -> Result<()> {
+    match std::fs::create_dir(dir) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(cant_write(error)),
+        _ => Ok(()),
+    }
+}
+
 fn copy_in(dir: &Path, mut source: impl Read, room: u64) -> Result<Staged> {
-    std::fs::create_dir_all(dir).map_err(cant_write)?;
+    make_dir(dir)?;
     let path = dir.join(format!("{}{PARTIAL}", Uuid::now_v7()));
     let mut file = File::create_new(&path).map_err(cant_write)?;
     // From here on it goes if this fails.
@@ -542,12 +553,12 @@ impl Store {
     /// A new file for what a part of the original holds, for [`Writes::begin_answer`].
     pub(crate) fn new_file(&self) -> Result<Unwritten> {
         let dir = self.files_dir()?;
-        std::fs::create_dir_all(&dir).map_err(cant_write)?;
+        make_dir(&dir)?;
         Ok(Unwritten(dir.join(format!("{}{PARTIAL}", Uuid::now_v7()))))
     }
 
-    /// Copies in what a picture of a quote holds, for [`Writes::begin_answer`].
-    pub(crate) fn stage_picture(&self, holds: &[u8]) -> Result<Staged> {
+    /// Copies in what a part of the original holds, for [`Writes::begin_answer`].
+    pub(crate) fn stage(&self, holds: &[u8]) -> Result<Staged> {
         copy_in(&self.files_dir()?, holds, u64::MAX)
     }
 

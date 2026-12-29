@@ -3,12 +3,14 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use posthouse_engine::engine::{AttachmentId, EngineError};
+use posthouse_engine::engine::{ATTACHMENTS_DIR, AttachmentId, EngineError};
 use posthouse_engine::store::{
     DraftContent, DraftPlace, FileSource, LeftOut, OpenDraft, ReplyTo, WhyLeftOut,
 };
+use posthouse_engine::sync::transport::Request;
 use posthouse_mime::{frame_draft, read_draft_and_files};
 use posthouse_protocol::{Change, Flag, LabelRole, MAX_RAW_BYTES, Message};
 use support::mac::{
@@ -235,14 +237,16 @@ async fn recipients_or_a_removed_file_alone_make_it_a_draft() {
         .unwrap();
     mac.save(other).await;
     mac.settle().await;
-    for raw in mac.raws() {
-        let files = assert_forwards(&raw);
-        let names: Vec<&str> = files.iter().map(|found| &*found.file.name).collect();
-        assert!(
-            names == ["0.bin", "1.bin"] || names == ["1.bin"],
-            "{names:?}"
-        );
-    }
+    let saved = mac.raws().into_iter().map(|raw| {
+        let files = assert_forwards(&raw).into_iter();
+        files
+            .map(|found| found.file.name)
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let mut saved: Vec<String> = saved.collect();
+    saved.sort();
+    assert_eq!(saved, ["0.bin 1.bin", "1.bin"]);
     // Nor does what was taken out stay on the disk.
     mac.close(id).await;
     let kept = mac.kept_files();
@@ -440,16 +444,24 @@ async fn what_cant_be_downloaded_begins_nothing() {
     // It stops part-way, for as long as anyone waits.
     let path = part_path(&message, "3");
     mac.server.cut_next(to(path), 300_000);
-    mac.server.fail_always(to(path), Duration::ZERO, None);
+    let asked = AtomicUsize::new(0);
+    let again =
+        move |request: &Request| to(path)(request) && asked.fetch_add(1, Ordering::SeqCst) > 0;
+    mac.server.fail_always(again, Duration::ZERO, None);
     assert_eq!(begin().await, Err(EngineError::Offline));
+    let before = mac.server.requests_to(path).len();
+    assert!(before > 1);
     assert_eq!((mac.kept_files(), mac.state(id)), (0, None));
     assert_eq!(mac.engine.beginnings(), []);
     mac.server.recover();
     let begun = mac.forward(id, message.id).await;
     assert!(mac.holds(&begun) == files);
-    // What came of the first was kept.
+    // What came of the first was kept, and the second goes on from where it stopped.
     let asked = mac.server.requests_to(part_path(&message, "2"));
     assert_eq!(asked.len() - unanswered, 1);
+    let asked = &mac.server.requests_to(path)[before..];
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].range.as_deref(), Some("bytes=300000-"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -484,8 +496,13 @@ async fn giving_up_on_it_stops_the_download_unless_the_reader_wants_that_too() {
             let left = mac.engine.attachment_downloads().len();
             assert_eq!(left, usize::from(is_wanted));
             let _ = go_on.send(());
+            // For as long as it would take to come.
+            tokio::time::sleep(Duration::from_secs(60)).await;
         };
         let (begun, (), ()) = tokio::join!(forwarding, reading, giving_up);
+        let come = mac.dir.path().join("engine").join(ATTACHMENTS_DIR);
+        let come = come.join(format!("{}-2", message.raw));
+        assert_eq!(come.exists(), is_wanted);
         assert_eq!(begun.map(|_| ()), Err(EngineError::Cancelled));
         if is_wanted {
             assert!(std::fs::read(&copy).unwrap() == files[0]);
@@ -562,9 +579,10 @@ async fn the_quote_counts_towards_what_its_files_have_room_for() {
     assert!(!begun.quote.unwrap().is_shortened);
 }
 
-/// The whole of a message sent from here is here, and none of its files is asked for.
+/// Until this Mac hears of it from the server, all of a message sent from here is here. After that a
+/// large file of it is like that of any other.
 #[tokio::test(start_paused = true)]
-async fn one_that_was_sent_from_here_is_forwarded_offline_and_never_says_who_had_a_blind_copy() {
+async fn one_that_was_sent_from_here_is_forwarded_and_never_says_who_had_a_blind_copy() {
     let (mac, _) = with(&original()).await;
     let sent = Uuid::now_v7();
     let holds = holding(2_000_000, 3);
@@ -582,14 +600,31 @@ async fn one_that_was_sent_from_here_is_forwarded_offline_and_never_says_who_had
         .engine
         .attach_file(mac.mailbox, sent, name, kind, source);
     attaching.await.unwrap();
+    let message = mac.message(sent);
+    mac.server.fail_always(to("/changes"), Duration::ZERO, None);
     mac.engine.send_draft(mac.mailbox, sent).await.unwrap();
     mac.settle().await;
-    let view = mac.view(LabelRole::Sent);
-    let thread = mac.rows(LabelRole::Sent)[0].thread_id;
-    let message = mac.store().listed_message(view, thread).unwrap().unwrap();
+    assert_eq!(mac.sent().len(), 1);
+    mac.go_offline().await;
+    let begun = mac.forward(Uuid::now_v7(), message).await;
+    assert_eq!(names(&begun), ["plans.pdf"]);
+    assert!(mac.holds(&begun) == std::slice::from_ref(&holds));
+
+    mac.server.recover();
+    mac.go_online().await;
+    mac.settle().await;
+    let part = part_path(&mac.shown(message), "2");
+    mac.go_offline().await;
+    let begin = mac
+        .engine
+        .begin_forward(mac.mailbox, Uuid::now_v7(), message, 0);
+    assert_eq!(begin.await.map(|_| ()), Err(EngineError::Offline));
+    mac.go_online().await;
+    let before = mac.server.requests_to(part).len();
     let begun = mac.forward(Uuid::now_v7(), message).await;
     assert_eq!(names(&begun), ["plans.pdf"]);
     assert!(mac.holds(&begun) == [holds]);
+    assert_eq!(mac.server.requests_to(part).len(), before + 1);
     let attribution = begun.quote.unwrap().attribution;
     assert!(attribution.ends_with("\nSubject: Plans\nTo: Ada <ada@example.org>"));
     assert!(!attribution.contains("secret"));
@@ -717,4 +752,231 @@ async fn the_largest_one_that_begins_can_be_sent_to_many() {
     assert!(raw.len() <= MAX_RAW_BYTES);
     let files: Vec<_> = found.into_iter().skip(1).map(|found| found.file).collect();
     assert!(frame_draft(&draft, &files).bytes.len() < 64 * 1024);
+}
+
+/// The reader's own download would say at once that there is no connection. With a forward that has
+/// had some of its files waiting for it too, it goes on.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_it_joins_goes_on_after_a_lost_connection() {
+    let (mac, message, files) = with_large().await;
+    let path = part_path(&message, "3");
+    let (arrived, go_on) = mac.server.gate(to(path));
+    mac.server.fail_next(to(path), Err(support::mac::cut()));
+    let dir = tempfile::tempdir().unwrap();
+    let asked = AttachmentId {
+        mailbox_id: mac.mailbox,
+        message_id: message.id,
+        raw: message.raw.clone(),
+        part: "3".into(),
+    };
+    let reading = mac.engine.copy_attachment(asked, dir.path().join("copy"));
+    let id = Uuid::now_v7();
+    let forwarding = async {
+        arrived.await.unwrap();
+        let begin = mac.engine.begin_forward(mac.mailbox, id, message.id, 0);
+        let losing = async {
+            let has_first = || {
+                let beginnings = mac.engine.beginnings();
+                beginnings.iter().any(|b| b.received == 1_200_000)
+            };
+            while !has_first() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            go_on.send(()).unwrap();
+        };
+        tokio::join!(begin, losing).0
+    };
+    let (read, begun) = tokio::join!(reading, forwarding);
+    assert!(mac.holds(&begun.unwrap()) == files);
+    assert_eq!(read, Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn how_far_it_says_it_is_never_goes_back() {
+    let files: Vec<Vec<u8>> = (0..4).map(|n| holding(700_000, n)).collect();
+    let named: Vec<_> = files.iter().map(|f| ("application/pdf", &**f)).collect();
+    let (mac, message) = with(&with_files(&named)).await;
+    let mut forwarding = Box::pin(mac.forward(Uuid::now_v7(), message.id));
+    let mut said = Vec::new();
+    let begun = loop {
+        tokio::select! {
+            biased;
+            () = mac.recorder.downloads.notified() => {
+                said.extend(mac.engine.beginnings().iter().map(|b| b.received));
+            }
+            begun = &mut forwarding => break begun,
+        }
+    };
+    assert!(mac.holds(&begun) == files);
+    assert!(said.len() > 8 && said.is_sorted(), "{said:?}");
+    assert_eq!(said.last(), Some(&2_800_000));
+}
+
+/// Puts a pipe where this file is. Whatever opens it waits for the test to write there.
+fn pipe_at(path: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::remove_file(path).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+    // Outside the folder, whose own is deleted.
+    let other = dir.join(Uuid::now_v7().to_string());
+    std::fs::hard_link(path, &other).unwrap();
+    other
+}
+
+/// What it has is let go of once the server has it, which can be as it is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_sent_from_here_whose_files_go_as_they_are_read_is_downloaded() {
+    // As the original is read for its text, and then as one of its files is copied.
+    for is_read_before in [false, true] {
+        let (mac, _) = with(&original()).await;
+        let sent = Uuid::now_v7();
+        let holds = holding(2_000_000, 3);
+        let content = DraftContent {
+            to: "Ada <ada@example.org>".into(),
+            ..DraftContent::default()
+        };
+        mac.put(sent, content).await;
+        let source = FileSource::Bytes(holds.clone());
+        let (name, kind) = ("plans.pdf".to_owned(), "application/pdf".to_owned());
+        let attaching = mac
+            .engine
+            .attach_file(mac.mailbox, sent, name, kind, source);
+        let file = attaching.await.unwrap();
+        let path = mac.store().file_path(mac.mailbox, sent, file.id);
+        let path = path.unwrap().unwrap();
+        let message = mac.message(sent);
+        mac.server.fail_always(to("/changes"), Duration::ZERO, None);
+        mac.engine.send_draft(mac.mailbox, sent).await.unwrap();
+        while mac.sent().is_empty() {
+            mac.engine.network_changed();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if is_read_before {
+            let id = Uuid::now_v7();
+            mac.forward(id, message).await;
+            mac.engine.forget_removed_files(id).await.unwrap();
+        }
+        let pipe = pipe_at(&path, mac.dir.path());
+        let letting_go = async {
+            // It is waiting for the pipe by now, or finds that the file has gone.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            mac.server.recover();
+            while path.exists() {
+                mac.engine.network_changed();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // It waits too, for ever if nothing reads there after all.
+            let pipe = pipe.clone();
+            std::thread::spawn(move || std::fs::File::options().write(true).open(pipe));
+        };
+        let begin = mac
+            .engine
+            .begin_forward(mac.mailbox, Uuid::now_v7(), message, 0);
+        let (begun, ()) = tokio::join!(begin, letting_go);
+        assert!(mac.holds(&begun.unwrap()) == [holds]);
+    }
+}
+
+/// Runs this with one thread for all that waits for the disk, so that what is asked of that queues.
+fn on_one_thread(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build();
+    runtime.unwrap().block_on(test);
+}
+
+/// Lets what is under way get on for about so long.
+async fn get_on(steps: usize) {
+    for _ in 0..steps {
+        std::thread::sleep(Duration::from_micros(100));
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// An original that is all here, with small files.
+fn small_files() -> Vec<u8> {
+    let holds = holding(50_000, 0);
+    with_files(&[("application/pdf", &holds[..]); 6])
+}
+
+#[test]
+fn giving_up_as_a_file_is_copied_leaves_nothing_of_it() {
+    on_one_thread(async {
+        let (mac, message) = with(&small_files()).await;
+        let body = mac.engine.body(mac.mailbox, message.id, false);
+        body.await.unwrap();
+        let mut given_up = 0;
+        for steps in 0..60 {
+            let id = Uuid::now_v7();
+            let begin = mac.engine.begin_forward(mac.mailbox, id, message.id, 0);
+            let giving_up = async {
+                get_on(steps).await;
+                let busy = || std::thread::sleep(Duration::from_millis(5));
+                let busy = tokio::task::spawn_blocking(busy);
+                get_on(3).await;
+                mac.engine.cancel_beginning(id);
+                busy.await.unwrap();
+            };
+            let (begun, ()) = tokio::join!(begin, giving_up);
+            match begun {
+                Ok(_) => mac.engine.forget_removed_files(id).await.unwrap(),
+                Err(error) => {
+                    assert_eq!(error, EngineError::Cancelled);
+                    given_up += 1;
+                }
+            }
+            // After whatever was still queued.
+            for _ in 0..3 {
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+            }
+            assert_eq!(mac.kept_files(), 0, "after {steps} steps");
+        }
+        assert!(given_up > 10, "{given_up}");
+    });
+}
+
+#[test]
+fn signing_out_as_the_files_are_copied_is_no_other_failure() {
+    on_one_thread(async {
+        let mut signed_out = 0;
+        for steps in (0..40).chain(0..40) {
+            let (mac, message) = with(&small_files()).await;
+            let body = mac.engine.body(mac.mailbox, message.id, false);
+            body.await.unwrap();
+            let id = Uuid::now_v7();
+            let begin = mac.engine.begin_forward(mac.mailbox, id, message.id, 0);
+            let signing_out = async {
+                get_on(steps).await;
+                mac.engine.sign_out().await.unwrap();
+            };
+            let (begun, ()) = tokio::join!(begin, signing_out);
+            if let Err(error) = begun {
+                assert_eq!(error, EngineError::SignedOut, "after {steps} steps");
+                signed_out += 1;
+            }
+            let left = std::process::Command::new("find")
+                .arg(mac.dir.path())
+                .output();
+            let left = String::from_utf8(left.unwrap().stdout).unwrap();
+            assert!(!mac.dir.path().join("engine").exists(), "{steps}: {left}");
+        }
+        assert!(signed_out > 5, "{signed_out}");
+    });
+}
+
+/// The HTML names it where a quote keeps nothing, so it is no attachment that the server lists.
+#[tokio::test(start_paused = true)]
+async fn a_part_that_the_quote_does_not_show_is_attached() {
+    let raw = String::from_utf8(original()).unwrap();
+    let raw = raw.replace("<img src=\"cid:logo\">", "<img srcset=\"cid:logo 2x\">");
+    let (mac, message) = with(raw.as_bytes()).await;
+    assert_eq!(message.attachments, []);
+    let begun = mac.forward(Uuid::now_v7(), message.id).await;
+    assert_eq!(mac.holds(&begun), [LOGO]);
 }

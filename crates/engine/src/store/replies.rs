@@ -396,8 +396,8 @@ impl Store {
         })
     }
 
-    /// What a reply to this Message, or a forward of it, is begun from. Fails with [`Error::DraftGone`] if it can't be
-    /// replied to.
+    /// What a reply to this Message, or a forward of it, is begun from. Fails with
+    /// [`Error::DraftGone`] if it can't be replied to.
     pub(crate) fn answered(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<Answered> {
         self.readers.read(|conn| {
             let conn = conn.unchecked_transaction()?;

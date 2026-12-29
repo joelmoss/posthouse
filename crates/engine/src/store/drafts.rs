@@ -685,8 +685,8 @@ impl Store {
 
 impl Writes<'_> {
     /// Keeps what has been typed into the draft the app calls `id`, a new one if there is none.
-    /// One with nothing in it isn't begun, nor is a reply or a forward that is as it began. Returns whether that
-    /// changed it.
+    /// One with nothing in it isn't begun, nor is a reply or a forward that is as it began. Returns
+    /// whether that changed it.
     ///
     /// It asks nothing of the Mailbox, which may have gone while the person was typing. If the draft
     /// has been sent from here, what is typed is a new one from then on.

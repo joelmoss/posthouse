@@ -27,7 +27,7 @@ use crate::sanitise::{self, Options};
 use crate::store::{self, BodySource, Store};
 use crate::sync::client::{Failure, Session};
 use crate::sync::{backoff, mailbox};
-use crate::whole::Whole;
+use crate::whole::{Spans, Whole};
 
 /// How far back prefetch reaches, by `received_at`.
 const PREFETCH_WINDOW: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -154,6 +154,9 @@ pub(crate) struct Bodies {
     swept: AtomicBool,
     /// Signs out, once a download finds the server ended the sign-in.
     on_signed_out: OnceLock<OnSignedOut>,
+    /// Where the parts lie of the last raw message that was read a piece at a time, and its hash:
+    /// each file of an original forwarded is copied by itself.
+    spans: Mutex<Option<(String, Arc<Spans>)>>,
 }
 
 impl Bodies {
@@ -183,6 +186,7 @@ impl Bodies {
             halted: Arc::new(AtomicBool::new(false)),
             swept: AtomicBool::new(false),
             on_signed_out: OnceLock::new(),
+            spans: Mutex::new(None),
         }
     }
 
@@ -402,10 +406,11 @@ impl Bodies {
             let (source, attachments) = self.source(&store, mailbox_id, message_id).await?;
             if let Some(whole) = self.whole(&store, &source.hash).await? {
                 let listed = attachments.clone();
-                let read = tokio::task::spawn_blocking(move || whole.without(&listed)).await;
-                let read = read.map_err(|_| EngineError::bug("reading a message panicked"))?;
-                let raw = read.map_err(|e| EngineError::from(downloads::io_failure(&e)))?;
-                return Ok((raw, source, attachments));
+                let read = move |whole: &Whole, spans: &Spans| whole.without(&listed, spans);
+                match self.read_whole(&store, &source.hash, whole, read).await? {
+                    Some(raw) => return Ok((raw, source, attachments)),
+                    None => continue,
+                }
             }
             if let Some((raw, _)) = self.cached(&store, &source.hash, Extent::Shown).await? {
                 return Ok((raw, source, attachments));
@@ -453,6 +458,46 @@ impl Bodies {
             }
             downloads::io_failure(&e).into()
         })
+    }
+
+    /// Reads a raw message that is here whole, away from the runtime's own threads, given where its
+    /// parts lie. `None` if it has gone meanwhile, as that of a draft does once the server has it,
+    /// and then it is to be looked for again.
+    pub(crate) async fn read_whole<T: Send + 'static>(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        hash: &str,
+        whole: Whole,
+        read: impl FnOnce(&Whole, &Spans) -> std::io::Result<T> + Send + 'static,
+    ) -> Result<Option<T>, EngineError> {
+        let (bodies, store, hash) = (Arc::clone(self), Arc::clone(store), hash.to_owned());
+        let work = move || {
+            let read = bodies
+                .spans_of(&hash, &whole)
+                .and_then(|spans| read(&whole, &spans));
+            match read {
+                Ok(read) => Ok(Some(read)),
+                Err(_)
+                    if matches!(whole, Whole::Draft(_)) && store.raw_source(&hash)?.is_none() =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(EngineError::from(downloads::io_failure(&error))),
+            }
+        };
+        let done = tokio::task::spawn_blocking(work).await;
+        done.map_err(|_| EngineError::bug("reading a message panicked"))?
+    }
+
+    fn spans_of(&self, hash: &str, whole: &Whole) -> std::io::Result<Arc<Spans>> {
+        if let Some((of, spans)) = &*lock(&self.spans)
+            && of == hash
+        {
+            return Ok(Arc::clone(spans));
+        }
+        let spans = Arc::new(whole.spans()?);
+        *lock(&self.spans) = Some((hash.to_owned(), Arc::clone(&spans)));
+        Ok(spans)
     }
 
     /// The raw message's bytes, if it is a draft built here, or the store says it is cached and its

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use ammonia::Url;
 use cssparser::{Delimiter, ParseError, Parser, ToCss, Token};
 use posthouse_mime::{
-    BodyText, Draft, Picture, Quote, each_part, encoded_len, frame_draft, html_to_text,
+    BodyText, Draft, Picture, Quote, each_part, encoded_len, html_to_text, longest_frame,
     quotable_text, text_as_html_within,
 };
 use posthouse_protocol::{Attachment, MAX_RAW_BYTES};
@@ -360,7 +360,8 @@ fn over(quote: &Quote, held: u64) -> Option<u64> {
         quote: Some(quote.clone()),
         ..Draft::default()
     };
-    let length = frame_draft(&draft, &[]).bytes.len() as u64 + held;
+    // What is typed can change how it is encoded.
+    let length = longest_frame(&draft) + held;
     (length > most).then(|| length - most)
 }
 
@@ -391,8 +392,8 @@ fn is_picture(content_type: &str) -> bool {
     content_type.starts_with("image/") || content_type == "application/octet-stream"
 }
 
-/// What a reply or a forward quotes, made safe again to be shown under what is typed. Each picture is a part of
-/// the draft that the app calls `draft`, numbered from 1.
+/// What a reply or a forward quotes, made safe again to be shown under what is typed. Each picture
+/// is a part of the draft that the app calls `draft`, numbered from 1.
 pub(crate) fn show(quote: &Quote, draft: Uuid) -> Sanitised {
     let pictures = (1..).zip(&quote.pictures);
     sanitise_html(
@@ -567,6 +568,7 @@ fn push_token(token: &Token<'_>, onto: &mut String) -> Result<(), ParseError<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use posthouse_mime::frame_draft;
     use std::time::{Duration, Instant};
 
     const LINE: &str = "On 28 Dec 2026 at 10:04, Grace wrote:";

@@ -1,7 +1,9 @@
 //! What a reply or a forward begins with, from the message it is of (docs/engine.md, "Replies" and
 //! "Forwarding"). Pure, with no I/O.
 
-use posthouse_mime::{Draft, DraftFile, encoded_len, frame_draft, settled_name};
+use std::collections::HashSet;
+
+use posthouse_mime::{Draft, DraftFile, encoded_len, frame_draft, longest_frame, settled_name};
 use posthouse_protocol::{Attachment, MAX_RAW_BYTES};
 use uuid::Uuid;
 
@@ -13,14 +15,24 @@ use crate::store::{Answered, Answering, Begun, LeftOut, People, WhyLeftOut};
 const SPARE: u64 = 64 * 1024;
 /// How many of the original's files come along at most. Each is one more to download and to keep, and
 /// a stranger can put thousands in a message.
-const MOST_FILES: usize = 300;
+pub const MOST_FILES: usize = 300;
 
-/// What a picture that the quote shows holds.
+/// What a picture that the quote shows holds, or a file of the original.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Holds {
     Bytes(Vec<u8>),
     /// What one of the attachments listed does, which may have yet to be downloaded.
     Listed(Attachment),
+}
+
+impl Holds {
+    /// In bytes.
+    fn size(&self) -> u64 {
+        match self {
+            Holds::Bytes(bytes) => bytes.len() as u64,
+            Holds::Listed(attachment) => size_of(attachment),
+        }
+    }
 }
 
 /// A reply or a forward, but for what the files and pictures it needs hold.
@@ -29,7 +41,7 @@ pub(crate) struct Planned {
     /// The quote's pictures, in order.
     pub(crate) pictures: Vec<Holds>,
     /// The original's files that come along, in order.
-    pub(crate) files: Vec<(Attachment, DraftFile)>,
+    pub(crate) files: Vec<(Holds, DraftFile)>,
 }
 
 /// Lays out what answers or forwards the Message with this raw message, which needn't have what its
@@ -75,26 +87,48 @@ pub(crate) fn plan(
     });
     let (mut files, mut left_out) = (Vec::new(), Vec::new());
     if is_forward {
-        let own = listed.iter().filter(|a| !quoted.parts.contains(&a.part));
-        let own: Vec<&Attachment> = own.collect();
-        let numbers: Vec<&str> = own.iter().map(|attachment| &*attachment.part).collect();
+        let quoted_parts: HashSet<&str> = parts.iter().copied().collect();
+        let mut own: Vec<(Attachment, bool)> = listed.iter().map(|a| (a.clone(), true)).collect();
+        // What the HTML names isn't listed, though a quote may keep nothing of where it does. It
+        // comes after what is, or a letter full of pictures could leave no room for a real file.
+        let is_listed: HashSet<&str> = listed.iter().map(|a| &*a.part).collect();
+        let named = posthouse_mime::parts_named_by_html(raw).into_iter();
+        let named = named.filter(|a| !is_listed.contains(&*a.part));
+        own.extend(named.map(|attachment| (attachment, false)));
+        own.retain(|(attachment, _)| !quoted_parts.contains(&*attachment.part));
+        let numbers: Vec<&str> = own.iter().map(|(a, _)| &*a.part).collect();
         let types = posthouse_mime::full_types(raw, &numbers);
-        let own = own.into_iter().zip(types);
-        let own = own.map(|(attachment, kind)| (attachment.clone(), file_of(attachment, kind)));
+        let own = own.into_iter().zip(types).map(|(own, kind)| {
+            let file = file_of(&own.0, kind);
+            (own, file)
+        });
         let draft = Draft {
             // It can be of any length.
             subject: posthouse_mime::forward_subject(&parsed.subject),
             quote: Some(quoted.quote.clone()),
             ..Draft::default()
         };
-        let shown = pictures.iter().map(|picture| match picture {
-            Holds::Bytes(bytes) => bytes.len() as u64,
-            Holds::Listed(attachment) => size_of(attachment),
-        });
-        let taken = frame_draft(&draft, &[]).bytes.len() as u64
-            + shown.map(encoded_len).sum::<u64>()
-            + SPARE;
-        (files, left_out) = that_fit((MAX_RAW_BYTES as u64).saturating_sub(taken), own);
+        let shown = pictures.iter().map(Holds::size);
+        let taken = longest_frame(&draft) + shown.map(encoded_len).sum::<u64>() + SPARE;
+        let taken_along;
+        (taken_along, left_out) = that_fit((MAX_RAW_BYTES as u64).saturating_sub(taken), own);
+        // One that isn't listed is in `raw`.
+        let unlisted = taken_along.iter().filter(|((_, is_listed), _)| !is_listed);
+        let unlisted: Vec<&str> = unlisted.map(|((a, _), _)| &*a.part).collect();
+        let mut held = vec![Vec::new(); unlisted.len()];
+        posthouse_mime::each_part(raw, &unlisted, |at, part| held[at] = part.body);
+        let mut held = held.into_iter();
+        files = taken_along
+            .into_iter()
+            .map(|((attachment, is_listed), file)| {
+                let holds = if is_listed {
+                    Holds::Listed(attachment)
+                } else {
+                    Holds::Bytes(held.next().unwrap_or_default())
+                };
+                (holds, file)
+            })
+            .collect();
     }
     let (in_reply_to, references) = posthouse_mime::reply_references(&parsed);
     Planned {
@@ -121,10 +155,10 @@ pub(crate) fn plan(
 }
 
 /// The files that there is room for, taking each in order that fits, and those left out.
-fn that_fit(
+fn that_fit<T>(
     mut room: u64,
-    files: impl Iterator<Item = (Attachment, DraftFile)>,
-) -> (Vec<(Attachment, DraftFile)>, Vec<LeftOut>) {
+    files: impl Iterator<Item = (T, DraftFile)>,
+) -> (Vec<(T, DraftFile)>, Vec<LeftOut>) {
     // As long as those that drafts here have, which is in what parts each file from the next.
     let envelope = Draft {
         message_id: "0".repeat(32),
@@ -132,7 +166,7 @@ fn that_fit(
     };
     let round = |files: &[DraftFile]| frame_draft(&envelope, files).bytes.len() as u64;
     let (mut taken, mut left_out) = (Vec::new(), Vec::new());
-    for (attachment, file) in files {
+    for (own, file) in files {
         // What the first has round it is for them all.
         let (one, two) = (file.clone(), [file.clone(), file.clone()]);
         let needs = round(&two) - round(&[one]) + encoded_len(file.size);
@@ -142,7 +176,7 @@ fn that_fit(
             Some(_) if taken.len() == MOST_FILES => WhyLeftOut::TooMany,
             Some(left) => {
                 room = left;
-                taken.push((attachment, file));
+                taken.push((own, file));
                 continue;
             }
         };
@@ -318,11 +352,10 @@ mod tests {
         assert!(took < Duration::from_secs(most), "it took {took:?}");
 
         let begun = &planned.begun;
-        let shown = planned.pictures.iter();
-        let shown = shown.filter(|picture| matches!(picture, Holds::Listed(_)));
+        let named = posthouse_mime::parts_named_by_html(raw).len();
         assert_eq!(
-            shown.count() + planned.files.len() + begun.left_out.len(),
-            listed.len()
+            planned.pictures.len() + planned.files.len() + begun.left_out.len(),
+            listed.len() + named
         );
         let draft = Draft {
             message_id: format!("{id}@example.com"),
@@ -333,14 +366,23 @@ mod tests {
             ..Draft::default()
         };
         let own: Vec<DraftFile> = planned.files.iter().map(|(_, file)| file.clone()).collect();
-        let pictures = planned.pictures.iter().map(|picture| match picture {
-            Holds::Bytes(bytes) => bytes.len() as u64,
-            Holds::Listed(attachment) => size_of(attachment),
-        });
+        let pictures = planned.pictures.iter().map(Holds::size);
         let sizes: Vec<u64> = pictures.chain(own.iter().map(|file| file.size)).collect();
         let frame = frame_draft(&draft, &own);
-        let length = frame.bytes.len() as u64 + sizes.iter().copied().map(encoded_len).sum::<u64>();
-        assert!(length <= MAX_RAW_BYTES as u64, "{length}");
+        let held = sizes.iter().copied().map(encoded_len).sum::<u64>();
+        // Once something is typed that no text can hold as it is, too.
+        for text in ["", "\u{e9}", "\u{4e16}\u{754c}"] {
+            let typed = Draft {
+                text: text.into(),
+                ..draft.clone()
+            };
+            let length = frame_draft(&typed, &own).bytes.len() as u64 + held;
+            assert!(length <= MAX_RAW_BYTES as u64, "{length} with {text:?}");
+        }
+        let round_them =
+            (frame_draft(&draft, &own).bytes.len() - frame_draft(&draft, &[]).bytes.len()) as u64;
+        let length = longest_frame(&draft) + round_them + held;
+        assert!(length <= MAX_RAW_BYTES as u64, "{length} at most");
         // Nothing stays behind for its size that there was room for.
         let room = MAX_RAW_BYTES as u64 - length;
         for file in &begun.left_out {
@@ -364,11 +406,11 @@ mod tests {
         assert!(!planned.begun.quote.html.contains("<p"));
         assert_eq!(planned.files.len(), 2);
         // All of this fits, and hardly anything beside it.
-        let word = format!("<b style=\"color:red\">{}</b> ", "Word ".repeat(15)).repeat(133_000);
+        let word = format!("<b style=\"color:red\">{}</b> ", "Word ".repeat(15)).repeat(90_000);
         let raw = message(
             &word,
             &[],
-            &[each(1, "a", 1_500_000), each(3, "b", 200_000)].concat(),
+            &[each(1, "a", 4_000_000), each(3, "b", 200_000)].concat(),
         );
         let planned = forwarded(&raw, 120);
         assert!(!planned.begun.is_shortened && planned.begun.quote.html.contains("<b"));
@@ -387,7 +429,14 @@ mod tests {
         let planned = forwarded(&raw, 60);
         assert_eq!((planned.pictures.len(), planned.files.len()), (300, 300));
         assert!(planned.begun.is_shortened);
-        assert_eq!(planned.begun.left_out.len(), 3700);
+        // The attachments come first, and then the pictures that the quote has no place for.
+        assert!(
+            planned
+                .files
+                .iter()
+                .all(|(_, file)| file.name.starts_with('f'))
+        );
+        assert_eq!(planned.begun.left_out.len(), 3700 + 3700);
         // Those not shown are files.
         let raw = message(&shows(50), &each(80, "p", 300_000), &each(3, "f", 300_000));
         let planned = forwarded(&raw, 60);
@@ -449,5 +498,51 @@ mod tests {
         let planned = forwarded(raw.as_bytes(), 60);
         assert!(planned.files.len() > 150);
         assert!(planned.begun.quote.attribution.len() < 10_000);
+    }
+
+    /// The original's HTML can name a part where a quote keeps nothing of it, and it isn't listed as
+    /// an attachment then.
+    #[test]
+    fn what_the_quote_leaves_out_comes_as_a_file() {
+        let picture = [("p0".to_owned(), "AAAA".to_owned())];
+        for body in [
+            "<style>@media (max-width: 600px) { p { background: url(cid:p0) } }</style><p>Hi</p>",
+            "<img srcset=\"cid:p0 2x\"><p>Hi</p>",
+            "<p>Hi</p><a href=\"cid:p0\">Open</a>",
+            &format!("{}<img src=\"cid:p0\">Hi", "<div>".repeat(500_000)),
+        ] {
+            let planned = forwarded(&message(body, &picture, &each(1, "f", 10)), 60);
+            assert!(planned.begun.quote.text.contains("Hi"));
+            let names = planned.files.iter().map(|(_, file)| &*file.name);
+            assert_eq!(names.collect::<Vec<_>>(), ["f0", "Attachment"]);
+        }
+        // Something else than a picture, shown as one.
+        let raw = String::from_utf8(message("<img src=\"cid:p0\">Hi", &picture, &[])).unwrap();
+        let planned = forwarded(raw.replace("image/png", "application/pdf").as_bytes(), 60);
+        assert_eq!(planned.files.len(), 1);
+        // Shown, so it is in the quote alone.
+        let planned = forwarded(&message("<img src=\"cid:p0\">Hi", &picture, &[]), 60);
+        assert_eq!((planned.pictures.len(), planned.files.len()), (1, 0));
+        // One too large for the quote and for the message is named.
+        let large = each(1, "p", 24_000_000);
+        let planned = forwarded(&message("<img src=\"cid:p0\">Hi", &large, &[]), 60);
+        assert!(planned.begun.is_shortened);
+        assert_eq!(planned.begun.left_out.len(), 1);
+    }
+
+    /// One letter makes base64 of a text that needed no encoding.
+    #[test]
+    fn whatever_is_typed_there_is_room_for_how_the_quote_is_then_encoded() {
+        for line in [
+            "=".repeat(72),
+            "a line as long as it can be".repeat(3)[..76].into(),
+        ] {
+            let raw = message("", &[], &each(200, "f", 100_000));
+            let raw = String::from_utf8(raw).unwrap();
+            let lines = format!("{line}\r\n").repeat(75_000);
+            let raw = raw.replace("text/html\r\n\r\n", &format!("text/plain\r\n\r\n{lines}"));
+            let planned = forwarded(raw.as_bytes(), 60);
+            assert!(!planned.begun.is_shortened && planned.files.len() > 20);
+        }
     }
 }

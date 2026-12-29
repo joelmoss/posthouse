@@ -7,7 +7,7 @@ use posthouse_mime::{Skim, SpanDecoder, decode_part, encode_lines, parse};
 fn had(raw: &[u8], part: &str, pieces: usize) -> Option<Vec<u8>> {
     let mut skim = Skim::default();
     raw.chunks(pieces).for_each(|piece| skim.push(piece));
-    let span = skim.finish().spans(&[part]).remove(0)?;
+    let span = skim.finish().spans().remove(part)?;
     let mut decoder = SpanDecoder::new(span.encoding);
     let mut had = Vec::new();
     for piece in raw[span.start as usize..span.end as usize].chunks(pieces) {
@@ -111,7 +111,7 @@ fn what_is_kept_is_small_however_long_the_parts_are() {
     raw.chunks(65_536).for_each(|piece| skim.push(piece));
     let skimmed = skim.finish();
     assert!(skimmed.kept_len() < 300_000, "{}", skimmed.kept_len());
-    assert_eq!(skimmed.spans(&["4"]), [None]);
+    assert_eq!(skimmed.spans().len(), 3);
 }
 
 /// Each multipart parts its parts by another line, and some of those begin with others.
@@ -133,13 +133,47 @@ fn many_parts_take_no_time() {
     raw.chunks(65_536).for_each(|piece| skim.push(piece));
     let skimmed = skim.finish();
     // The parser stops at 10,000 parts.
-    let names: Vec<String> = (1..4990).map(|at| format!("{at}.1")).collect();
-    let names: Vec<&str> = names.iter().map(|name| &**name).collect();
-    for (at, span) in skimmed.spans(&names).into_iter().enumerate() {
-        let span = span.unwrap_or_else(|| panic!("no part {}.1", at + 1));
+    let spans = skimmed.spans();
+    for at in 0..4989 {
+        let number = format!("{}.1", at + 1);
+        let span = spans
+            .get(&number)
+            .unwrap_or_else(|| panic!("no part {number}"));
         let holds = &raw[span.start as usize..span.end as usize];
         assert_eq!(holds, at.to_string().as_bytes());
     }
     let took = began.elapsed();
     assert!(took.as_secs() < 20, "it took {took:?}");
+}
+
+/// The lines that end headers, and the longest that part two parts, as the parser reads them.
+#[test]
+fn a_part_within_is_found_whatever_ends_its_headers_and_however_long_its_line_is() {
+    let long = "z".repeat(5000);
+    for (end, boundary) in [
+        ("\r\n", "in"),
+        ("\r\r\n", "in"),
+        ("\x0c\r\n", "in"),
+        ("\n", "in"),
+        ("\r\n", &*long),
+    ] {
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n{end}\
+             --{boundary}\r\nContent-Type: text/plain\r\n\r\nThe text\r\n\
+             --{boundary}{}\r\nContent-Type: application/pdf; name=a\r\n\r\n{}\r\n\
+             --{boundary}--\r\n",
+            " ".repeat(5000),
+            "%PDF".repeat(100_000)
+        );
+        let raw = raw.as_bytes();
+        for part in ["1", "2"] {
+            let expected = decode_part(raw, part).unwrap().body;
+            for pieces in [1000, 4096, usize::MAX] {
+                assert!(
+                    had(raw, part, pieces).as_ref() == Some(&expected),
+                    "{end:?} {part}"
+                );
+            }
+        }
+    }
 }

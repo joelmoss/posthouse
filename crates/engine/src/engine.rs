@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use futures::future::{FutureExt, join_all};
-use posthouse_protocol::{Attachment, Flag, TokenPair};
+use posthouse_protocol::{Flag, TokenPair};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Notify, watch};
 use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
+pub use crate::answer::MOST_FILES;
 use crate::answer::{self, Holds, Planned};
 pub use crate::attachments::{
     ATTACHMENTS_DIR, ATTACHMENTS_KEPT, AttachmentDownload, AttachmentId, BeginningDownload,
@@ -864,8 +865,8 @@ impl Engine {
 
     /// Opens a draft of this Mailbox to go on writing it, downloading it first if this Device
     /// hasn't got it. What was last typed here is there, saved or not, and what it quotes if it
-    /// is a reply or a forward. Fails with `DraftNotPlain` if it holds any more than those and files, and with
-    /// `DraftSending` if it waits to be sent.
+    /// is a reply or a forward. Fails with `DraftNotPlain` if it holds any more than those and
+    /// files, and with `DraftSending` if it waits to be sent.
     pub async fn open_draft(
         &self,
         mailbox_id: Uuid,
@@ -944,7 +945,8 @@ impl Engine {
     ///
     /// The files are downloaded first if they aren't here. That goes on after a lost connection, and
     /// `beginnings` says how it gets on. If the message would be too large with all of them, those
-    /// that fit come along in order, and `left_out` names the rest. Fails with `DiskFull` too.
+    /// that fit come along in order, [`MOST_FILES`] at most, and `left_out` names the rest. Fails
+    /// with `DiskFull` too.
     pub async fn begin_forward(
         &self,
         mailbox_id: Uuid,
@@ -975,7 +977,7 @@ impl Engine {
         answering: Answering,
         utc_offset: i32,
     ) -> Result<OpenDraft, EngineError> {
-        let core = Arc::clone(&self.core);
+        let (core, bodies) = (Arc::clone(&self.core), Arc::clone(&self.core.bodies));
         let beginning = core.attachments.begin(id);
         let begun = self.core.on_runtime(async move {
             let of = (mailbox_id, message_id);
@@ -990,6 +992,9 @@ impl Engine {
             Ok(begun.map_err(|_| EngineError::bug("the store's write panicked"))??)
         });
         begun.await.map_err(|error| match error {
+            EngineError::Cancelled => error,
+            // Its files went as they were copied.
+            _ if bodies.halted() => EngineError::SignedOut,
             EngineError::FileRefused(FileRefusal::DiskFull) => EngineError::DiskFull,
             error => error,
         })
@@ -1442,36 +1447,38 @@ impl Core {
             files,
         } = planned.map_err(|_| EngineError::bug("quoting a message panicked"))?;
 
-        let shown = pictures.iter().filter_map(|picture| match picture {
-            Holds::Listed(attachment) => Some(attachment),
+        let all = pictures.iter().chain(files.iter().map(|(holds, _)| holds));
+        let needed = all.filter_map(|holds| match holds {
+            Holds::Listed(attachment) => Some(answer::size_of(attachment)),
             Holds::Bytes(_) => None,
         });
-        let needed = shown.chain(files.iter().map(|(attachment, _)| attachment));
-        beginning.needs(needed.map(answer::size_of).sum());
-        let get = async |attachment: &Attachment| -> Result<Staged, EngineError> {
+        beginning.needs(needed.sum());
+        let get = async |holds: Holds| -> Result<Staged, EngineError> {
             let store = store()?;
-            let file = in_store(&store, Store::new_file).await?;
+            let attachment = match holds {
+                Holds::Listed(attachment) => attachment,
+                Holds::Bytes(holds) => return in_store(&store, move |s| s.stage(&holds)).await,
+            };
+            let file = Arc::new(in_store(&store, Store::new_file).await?);
             let wanted = AttachmentId {
                 mailbox_id,
                 message_id,
                 raw: source.hash.clone(),
                 part: attachment.part.clone(),
             };
-            let (size, to) = (answer::size_of(attachment), file.path().to_owned());
-            beginning.copy(store, wanted, size, to).await?;
+            let size = answer::size_of(&attachment);
+            beginning.copy(store, wanted, size, file.clone()).await?;
+            let file = Arc::into_inner(file).ok_or_else(|| {
+                EngineError::bug("something still writes to a file that was copied")
+            })?;
             let written = tokio::task::spawn_blocking(move || file.written()).await;
             Ok(written.map_err(|_| EngineError::bug("reading a file panicked"))??)
         };
         for picture in pictures {
-            begun.pictures.push(match picture {
-                Holds::Listed(attachment) => get(&attachment).await?,
-                Holds::Bytes(holds) => {
-                    in_store(&store()?, move |s| s.stage_picture(&holds)).await?
-                }
-            });
+            begun.pictures.push(get(picture).await?);
         }
-        for (attachment, file) in files {
-            begun.files.push((file, get(&attachment).await?));
+        for (holds, file) in files {
+            begun.files.push((file, get(holds).await?));
         }
         Ok(begun)
     }
@@ -2061,7 +2068,18 @@ impl Core {
     }
 
     fn delete_data_dir(&self) -> Result<(), EngineError> {
-        match std::fs::remove_dir_all(&self.data_dir) {
+        const TRIES: usize = 10;
+        // A copy that was still being written can add a file to a folder as that goes. No more
+        // begin.
+        let full = std::io::ErrorKind::DirectoryNotEmpty;
+        let mut deleted = std::fs::remove_dir_all(&self.data_dir);
+        for _ in 1..TRIES {
+            if !matches!(&deleted, Err(error) if error.kind() == full) {
+                break;
+            }
+            deleted = std::fs::remove_dir_all(&self.data_dir);
+        }
+        match deleted {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 tracing::error!(error = ?e.kind(), "couldn't delete the data directory");
                 Err(EngineError::bug(format!(
