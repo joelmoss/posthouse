@@ -161,21 +161,10 @@ async fn last_history(cx: &Context) -> Result<Option<Uuid>, Failure> {
 ///
 /// Saves of drafts go beside this, in `uploads`. What must come after one that waits stays too.
 async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Failure> {
-    let too_old = unix_seconds((cx.clock)() - LONGEST_WAIT);
-    let oldest = read(&cx.store, move |s| s.oldest_unsent(mailbox_id)).await?;
-    if oldest.is_some_and(|queued| queued < too_old) {
-        let now = unix_seconds((cx.clock)());
-        let dropped = cx
-            .write(move |w| w.drop_old_actions(mailbox_id, too_old, now))
-            .await?;
-        if dropped {
-            tracing::warn!(%mailbox_id, "Actions waited too long; dropped");
-            cx.observer.actions_dropped();
-        }
-    }
     let mut sent = false;
     loop {
         cx.check_stop()?;
+        drop_old(cx, mailbox_id).await?;
         let waiting = cx.uploads.waiting(mailbox_id);
         let (batch, has_save) = read(&cx.store, move |s| {
             Ok((
@@ -190,9 +179,39 @@ async fn send(cx: &Context, mailbox_id: Uuid, history: Uuid) -> Result<bool, Fai
         if batch.is_empty() {
             return Ok(sent);
         }
-        act(cx, mailbox_id, history, batch).await?;
-        sent = true;
+        match act(cx, mailbox_id, history, batch).await {
+            // Given up as this goes round.
+            Err(Failure::TooOld) => {}
+            acted => {
+                acted?;
+                sent = true;
+            }
+        }
     }
+}
+
+/// What was queued before this has waited longer than the server remembers Actions. In seconds since
+/// 1970.
+fn too_old(cx: &Context) -> i64 {
+    unix_seconds((cx.clock)() - LONGEST_WAIT)
+}
+
+/// Gives up the Mailbox's Actions that have waited longer than the server remembers them, or one
+/// whose answer was lost could be applied twice. [`act`] posts none that come to be so after this.
+pub(super) async fn drop_old(cx: &Context, mailbox_id: Uuid) -> Result<(), Failure> {
+    let too_old = too_old(cx);
+    let oldest = read(&cx.store, move |s| s.oldest_unsent(mailbox_id)).await?;
+    if oldest.is_some_and(|queued| queued < too_old) {
+        let now = unix_seconds((cx.clock)());
+        let dropped = cx
+            .write(move |w| w.drop_old_actions(mailbox_id, too_old, now))
+            .await?;
+        if dropped {
+            tracing::warn!(%mailbox_id, "Actions waited too long; dropped");
+            cx.observer.actions_dropped();
+        }
+    }
+    Ok(())
 }
 
 /// The History the server is in, if the store's copy of the Mailbox is of it. Until it is, no
@@ -204,7 +223,8 @@ pub(super) async fn sendable_in(cx: &Context, mailbox_id: Uuid) -> Result<Option
 }
 
 /// Has the server apply these Actions, which it does only while it is in `history`, and keeps the
-/// results.
+/// results. Every Action is posted here. Fails with [`Failure::TooOld`], and posts none, once one
+/// of them has waited too long: [`drop_old`] is then to give that up.
 pub(super) async fn act(
     cx: &Context,
     mailbox_id: Uuid,
@@ -212,7 +232,11 @@ pub(super) async fn act(
     batch: Vec<Action>,
 ) -> Result<Vec<ActionResult>, Failure> {
     let ids: Vec<Uuid> = batch.iter().map(|action| action.id).collect();
-    let answer = cx.session.act(mailbox_id, history, batch, &cx.stop).await?;
+    let asked = ids.clone();
+    let oldest = read(&cx.store, move |s| s.oldest_queued(&asked)).await?;
+    let may_go = || oldest.is_none_or(|queued| queued >= too_old(cx));
+    let acting = cx.session.act(mailbox_id, history, batch, &cx.stop, may_go);
+    let answer = acting.await?;
     let results = answer.results;
     // There are fewer when the server failed part way. The rest are the next batch.
     let answered = results.iter().map(|result| result.id);

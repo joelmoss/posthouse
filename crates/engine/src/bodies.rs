@@ -1104,6 +1104,7 @@ impl Bodies {
                 | Failure::SignInFailed
                 | Failure::ChangesExpired
                 | Failure::DiskFull
+                | Failure::TooOld
                 | Failure::TooLarge(_)),
             ) => {
                 tracing::debug!(mailbox_id = %source.mailbox_id, ?failure, "prefetch tries a body again next pass");

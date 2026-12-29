@@ -831,7 +831,19 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     /// Runs before each draft is sent.
     public var onSend: @Sendable () async -> Void = {}
 
+    /// Whether each draft's message went already, so that sending one asks first.
+    public var wasSentAlready = false
+
     public override func sendDraft(mailboxId: Uuid, id: Uuid) async throws {
+        if wasSentAlready { throw EngineError.SendRefused(refusal: .alreadySent) }
+        try await sendNow(mailboxId: mailboxId, id: id)
+    }
+
+    public override func sendDraftAgain(mailboxId: Uuid, id: Uuid) async throws {
+        try await sendNow(mailboxId: mailboxId, id: id)
+    }
+
+    private func sendNow(mailboxId: Uuid, id: Uuid) async throws {
         await onSend()
         try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }

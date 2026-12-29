@@ -441,9 +441,16 @@ impl Engine {
     /// network. It shows as waiting to be sent until the server has taken it, and what is typed
     /// into it from now on is a new draft. Asked again for the same text, it does nothing.
     ///
-    /// Fails with `SendRefused` if it can't be sent as it is, and then nothing has changed.
+    /// Fails with `SendRefused` if it can't be sent as it is, and then nothing has changed. For
+    /// `AlreadySent`, ask the person, and call `send_draft_again` if they say yes.
     pub async fn send_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
         Ok(self.inner.send_draft(mailbox_id, id).await?)
+    }
+
+    /// `send_draft`, once the person has agreed that a message that went already goes a second
+    /// time.
+    pub async fn send_draft_again(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
+        Ok(self.inner.send_draft_again(mailbox_id, id).await?)
     }
 
     /// Why this can't be sent to those it names, if it can't, before anything is asked of the

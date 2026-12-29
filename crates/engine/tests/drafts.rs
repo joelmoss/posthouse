@@ -9,7 +9,7 @@ use std::time::Duration;
 use posthouse_engine::engine::{EngineError, SignedOutReason, SyncStatus};
 use posthouse_engine::store::{
     DraftContent, DraftPlace, DraftState, DropReason, FlagDone, GivenUp, LabelChange, LabelsDone,
-    Position, ReplyTo, Unwanted, View,
+    Position, ReplyTo, SendRefusal, Unwanted, View,
 };
 use posthouse_engine::sync::transport::{Method, Request, TransportError};
 use posthouse_mime::{Draft, build_draft, read_draft};
@@ -1955,7 +1955,10 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 let desk = &mut desks[n];
                 let too_late = saved_too_late(&server, &mailboxes, &desk.content.text);
                 let was = mac.store().draft_state(desk.mailbox, desk.id).unwrap();
-                let sent = mac.engine.send_draft(desk.mailbox, desk.id).await;
+                let mut sent = mac.engine.send_draft(desk.mailbox, desk.id).await;
+                if sent == Err(EngineError::SendRefused(SendRefusal::AlreadySent)) {
+                    sent = mac.engine.send_draft_again(desk.mailbox, desk.id).await;
+                }
                 if sent.is_err() {
                     let has_nobody = [&desk.content.to, &desk.content.cc, &desk.content.bcc]
                         .iter()

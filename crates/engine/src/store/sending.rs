@@ -37,6 +37,9 @@ pub enum SendRefusal {
     TooLarge,
     /// It is in Trash.
     InTrash,
+    /// Its message went already, perhaps from another Device, so it would go twice. It goes all the
+    /// same if the person agrees to that.
+    AlreadySent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +178,17 @@ impl Writes<'_> {
     ///
     /// A message is dated when the person sends it. So a draft last changed a while ago is saved
     /// again with that `Date`, though it says the same.
-    pub fn send_draft(&self, mailbox_id: Uuid, id: Uuid, now: i64) -> Result<bool> {
+    ///
+    /// One whose message went already fails with [`SendRefusal::AlreadySent`], unless the person has
+    /// agreed that it `may_repeat`. Nothing else asks: the draft is another by now, so the server
+    /// would send it, and whoever pressed Send may have read what was said before the answer came.
+    pub fn send_draft(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        may_repeat: bool,
+        now: i64,
+    ) -> Result<bool> {
         self.require_mailbox(mailbox_id)?;
         if Written::by_id(self.tx, mailbox_id, id)?.is_none()
             && Written::begun(self.tx, mailbox_id, id)?.is_some()
@@ -208,6 +221,14 @@ impl Writes<'_> {
             && !written.is_replaced(self.tx)?
         {
             return Err(Error::SendRefused(SendRefusal::InTrash));
+        }
+        if written.was_sent {
+            if !may_repeat {
+                return Err(Error::SendRefused(SendRefusal::AlreadySent));
+            }
+            self.tx
+                .prepare_cached("UPDATE drafts SET was_sent = 0 WHERE id = ?1")?
+                .execute([id])?;
         }
         let has_header = match &written.raw {
             Some(raw) => self.has_own_header(&written, raw)?,
@@ -519,6 +540,12 @@ impl Writes<'_> {
         let Some(written) = Written::by_id(self.tx, mailbox_id, send.draft)? else {
             return Ok(None);
         };
+        if matches!(reason, DropReason::Rejected(problem) if problem.name() == Some("already-sent"))
+        {
+            self.tx
+                .prepare_cached("UPDATE drafts SET was_sent = 1 WHERE id = ?1")?
+                .execute([written.id])?;
+        }
         // Its save was given up too, so it is to be saved as it is.
         if written.raw.as_ref() != Some(&send.raw) {
             return Ok(Some(written.id));

@@ -326,6 +326,27 @@ func theAddressAtFaultIsSelected(typed: String, person: String, at start: Int?) 
     #expect(await outbox.send())
 }
 
+/// The window can be open since before anyone could tell. Saying no keeps it open, and asks again
+/// the next time.
+@MainActor
+@Test func aMessageThatWentAlreadyIsAskedAboutBeforeItGoesTwice() async throws {
+    let outbox = try Outbox()
+    outbox.engine.wasSentAlready = true
+    for asked in 1...2 {
+        #expect(await !outbox.send())
+        #expect(outbox.asked.count == asked)
+        #expect(outbox.asked.last?.messageText == "Send this message a second time?")
+        #expect(outbox.engine.sent.isEmpty)
+        #expect(outbox.isOpen)
+        #expect(outbox.composer.isEditable)
+    }
+
+    outbox.answer = .init(rawValue: ComposerWindowController.agreed)
+    #expect(await outbox.send())
+    #expect(outbox.engine.sent.map(\.text) == ["At one?"])
+    #expect(!outbox.isOpen)
+}
+
 @MainActor
 @Test func aMessageWithNoSubjectIsAskedAboutOnce() async throws {
     let outbox = try Outbox(subject: "  ")

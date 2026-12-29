@@ -551,7 +551,13 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
             goesWithoutSubject = true
         }
         let was = keeper.status
-        switch await keeper.send() {
+        var outcome = await keeper.send()
+        if outcome == .refused(.alreadySent) {
+            // Every time, since saying no changes nothing.
+            guard await agreesToSecondCopy() else { return {} }
+            outcome = await keeper.send(again: true)
+        }
+        switch outcome {
         case .sent: return nil
         case .refused(let refusal): return { [composer] in composer.show(refusal) }
         case .failed:
@@ -574,6 +580,21 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         alert.informativeText = "A subject helps people find your message and see what it’s about."
         alert.addButton(withTitle: "Send Without Subject").tag = Self.agreed
         alert.addButton(withTitle: "Cancel")
+        alert.ignoreHeldSpace()
+        return await ask(alert, window).rawValue == Self.agreed
+    }
+
+    /// The window may have been open since before anyone could tell that it had been sent.
+    private func agreesToSecondCopy() async -> Bool {
+        guard let window, !hasClosed else { return false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Send this message a second time?"
+        alert.informativeText =
+            "It was already sent, perhaps from another device. If you send it again, the people "
+            + "it’s to may get it twice. To see what was sent, cancel, and look in Sent."
+        alert.cancelByDefault(alert.addButton(withTitle: "Cancel"))
+        alert.addButton(withTitle: "Send Again").tag = Self.agreed
         alert.ignoreHeldSpace()
         return await ask(alert, window).rawValue == Self.agreed
     }

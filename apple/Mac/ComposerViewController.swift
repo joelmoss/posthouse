@@ -335,6 +335,8 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             explain("\(whole) \(hasFiles ? "Remove a file or make it shorter." : "Make it shorter.")")
             view.window?.makeFirstResponder(hasFiles ? attachments.table : textView)
         case .inTrash: explain("This draft is in Trash. Move it out of Trash to send it.")
+        // The window asks about it instead.
+        case .alreadySent: explain("This message was already sent.")
         }
     }
 

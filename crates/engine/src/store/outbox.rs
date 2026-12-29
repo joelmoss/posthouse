@@ -1432,6 +1432,19 @@ impl Store {
         })
     }
 
+    /// When the oldest of the Actions with these IDs was queued, in seconds since 1970.
+    pub(crate) fn oldest_queued(&self, ids: &[Uuid]) -> Result<Option<i64>> {
+        self.readers.read(|conn| {
+            let mut queued = conn.prepare_cached("SELECT queued_at FROM outbox WHERE id = ?1")?;
+            let mut oldest: Option<i64> = None;
+            for id in ids {
+                let at: Option<i64> = queued.query_row([id], |row| row.get(0)).optional()?;
+                oldest = oldest.into_iter().chain(at).min();
+            }
+            Ok(oldest)
+        })
+    }
+
     /// The Mailbox and the draft of each save and each `send` that has yet to be answered.
     pub(crate) fn unsent_saves(&self) -> Result<Vec<(Uuid, Uuid)>> {
         self.readers.read(|conn| {

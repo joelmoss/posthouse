@@ -97,6 +97,8 @@ pub(crate) enum Failure {
     TooLarge(Box<Problem>),
     /// `426`.
     UpgradeRequired,
+    /// An Action came to have waited longer than the server remembers it, so it wasn't posted.
+    TooOld,
     /// `stop()` was called; not an error.
     Stopped,
     /// This Device has no room for a download.
@@ -603,17 +605,28 @@ impl Session {
     /// Sends a signed-in request, refreshing first if the access token is
     /// about to expire, and again, then retrying once, after a `401`.
     async fn send(&self, request: Request) -> Result<Response, Failure> {
-        self.send_with(request, None).await
+        self.send_with(request, None, || true).await
     }
 
     /// As [`Session::send`], for a sync run: cut off as soon as that is to stop.
     async fn send_until(&self, request: Request, stop: &Stop) -> Result<Response, Failure> {
-        self.send_with(request, Some(stop)).await
+        self.send_with(request, Some(stop), || true).await
     }
 
-    async fn send_with(&self, request: Request, stop: Option<&Stop>) -> Result<Response, Failure> {
+    /// `may_go` is asked right before each try, with nothing to wait for in between: a refresh, or a
+    /// Mac that sleeps through one, can take any time. If it says no, this fails with
+    /// [`Failure::TooOld`].
+    async fn send_with(
+        &self,
+        request: Request,
+        stop: Option<&Stop>,
+        may_go: impl Fn() -> bool,
+    ) -> Result<Response, Failure> {
         // Only the request itself: a run that stops waits for its refresh.
         let send = async |request: Request, token: &str| {
+            if !may_go() {
+                return Err(Failure::TooOld);
+            }
             let answer = self.api.send(signed(request, token));
             let Some(stop) = stop else {
                 return answer.await;
@@ -720,13 +733,14 @@ impl Session {
     }
 
     /// Sends a batch from the Mailbox's outbox. If the server isn't in
-    /// `history`, it refuses it with `ChangesExpired`.
+    /// `history`, it refuses it with `ChangesExpired`. `may_go` is as for [`Session::send_with`].
     pub(crate) async fn act(
         &self,
         mailbox_id: Uuid,
         history: Uuid,
         actions: Vec<Action>,
         stop: &Stop,
+        may_go: impl Fn() -> bool,
     ) -> Result<ActionResults, Failure> {
         let path = format!("/v1/mailboxes/{mailbox_id}/actions");
         let batch = Actions {
@@ -735,7 +749,7 @@ impl Session {
             some_results: true,
         };
         let request = self.api.post(&path, &batch)?;
-        read(&self.send_until(request, stop).await?)
+        read(&self.send_with(request, Some(stop), may_go).await?)
     }
 
     /// How much of an upload the server holds.

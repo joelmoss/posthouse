@@ -333,6 +333,12 @@ impl Uploads {
                     break;
                 }
             };
+            // A pass does this too, but one may be held up. What the upload takes too long for is
+            // given up here as this goes round.
+            if let Err(failure) = mailbox::drop_old(cx, mailbox_id).await {
+                self.hold(cx, mailbox_id, &failure);
+                break;
+            }
             let waiting = self.waiting(mailbox_id);
             let passed_over = waiting.clone();
             let next = cx.write(move |w| w.begin_save(mailbox_id, &waiting)).await;
@@ -463,6 +469,7 @@ impl Uploads {
                     .await?;
                 return Err(Failure::ChangesExpired);
             }
+            Err(Failure::TooOld) => return Ok(Outcome::NotNow),
             results => results?,
         };
         let is_missing = results.iter().any(|result| {

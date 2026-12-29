@@ -433,13 +433,14 @@ public final class DraftKeeper {
     }
 
     /// Sends it, with what is on screen now. The window is to take no more text by then, nor to
-    /// have a word that an input method is part-way through.
-    public func send() async -> Sending {
+    /// have a word that an input method is part-way through. `again` says that the person has agreed
+    /// that a message that went already goes a second time.
+    public func send(again: Bool = false) async -> Sending {
         await addAll()
         endPauses()
         isSending = true
         var outcome = Sending.failed
-        await enqueue { outcome = await $0.sendNow() }.value
+        await enqueue { outcome = await $0.sendNow(again: again) }.value
         isSending = false
         return outcome
     }
@@ -454,12 +455,16 @@ public final class DraftKeeper {
         }
     }
 
-    private func sendNow() async -> Sending {
+    private func sendNow(again: Bool) async -> Sending {
         guard !hasEnded, !isSent, !isComposing(), let engine else { return .failed }
         await keep()
         guard content().isSame(as: written) else { return .failed }
         do {
-            try await engine.sendDraft(mailboxId: mailboxID, id: id)
+            if again {
+                try await engine.sendDraftAgain(mailboxId: mailboxID, id: id)
+            } else {
+                try await engine.sendDraft(mailboxId: mailboxID, id: id)
+            }
             isSent = true
             endPauses()
             session?.reviewDroppedActions()

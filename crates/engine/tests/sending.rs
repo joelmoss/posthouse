@@ -47,6 +47,7 @@ fn letter_elsewhere(text: &str) -> Vec<u8> {
 trait Sends {
     async fn type_letter(&self, id: Uuid, text: &str);
     async fn send(&self, id: Uuid) -> Result<(), EngineError>;
+    async fn assert_asks_before_a_second_copy(&self, id: Uuid, text: &str);
     async fn write_and_send(&self, id: Uuid, text: &str);
     fn went_out(&self) -> Vec<String>;
     fn uncertain(&self) -> Vec<String>;
@@ -70,6 +71,24 @@ impl Sends for Mac {
 
     async fn send(&self, id: Uuid) -> Result<(), EngineError> {
         self.engine.send_draft(self.mailbox, id).await
+    }
+
+    /// The message went already, so Send asks first, and changes nothing. It goes once the person
+    /// says yes.
+    async fn assert_asks_before_a_second_copy(&self, id: Uuid, text: &str) {
+        let before = self.dropped();
+        let asks = Err(EngineError::SendRefused(SendRefusal::AlreadySent));
+        assert_eq!(self.send(id).await, asks);
+        self.settle().await;
+        assert_eq!(self.went_out(), [""; 0]);
+        assert_eq!(self.dropped(), before);
+        self.assert_kept_as_draft(text);
+
+        let sending = self.engine.send_draft_again(self.mailbox, id);
+        sending.await.unwrap();
+        self.settle().await;
+        assert_eq!(self.went_out(), [text]);
+        assert_eq!(self.dropped(), []);
     }
 
     async fn write_and_send(&self, id: Uuid, text: &str) {
@@ -570,8 +589,15 @@ async fn a_refused_send_leaves_the_text_a_draft() {
             mac.assert_kept_as_draft("hello");
             assert_eq!(mac.headers(), header);
         }
-        // And can be sent.
-        mac.send(open.id).await.unwrap();
+        // And can be sent, though not as one that went already without a yes to that.
+        if name == "already-sent" {
+            let asks = Err(EngineError::SendRefused(SendRefusal::AlreadySent));
+            assert_eq!(mac.send(open.id).await, asks);
+            let sending = mac.engine.send_draft_again(mac.mailbox, open.id);
+            sending.await.unwrap();
+        } else {
+            mac.send(open.id).await.unwrap();
+        }
         assert_eq!(mac.dropped(), [], "it has been seen to");
         mac.settle().await;
         assert_eq!(mac.went_out(), ["hello"], "{name}");
@@ -818,19 +844,19 @@ async fn a_send_given_up_is_no_second_message_when_it_is_sent_from_the_notice() 
         assert_eq!(dropped.len(), 1);
         let open = dropped[0].draft.clone().unwrap();
         assert_eq!(open.content, letter("hello"));
-        // The answer to its save may have said so already, if it was quick.
+        println!("too old: {is_too_old}, deleted: {is_deleted}: {dropped:?}");
+        // Only the save of one that was deleted too tells more than that the server has the text.
         let is_known = dropped[0].reason == DropReason::SentElsewhere;
-        assert!(!is_known || (is_too_old && is_deleted));
+        assert_eq!(is_known, is_too_old && is_deleted);
         if !is_known {
             mac.send(open.id).await.unwrap();
             mac.settle().await;
         }
 
-        assert_eq!(mac.went_out(), [""; 0]);
         let dropped = mac.dropped();
         assert_eq!(dropped.len(), 1);
         assert!(says_sent(&dropped[0].reason), "{dropped:?}");
-        mac.assert_kept_as_draft("hello");
+        mac.assert_asks_before_a_second_copy(open.id, "hello").await;
     }
 }
 
@@ -1037,9 +1063,8 @@ async fn a_draft_sent_elsewhere_before_its_last_save_isnt_sent_again() {
     assert_eq!(*mac.recorder.dropped.lock().unwrap(), 1);
 
     // Sent after all, it is another message than the first.
-    mac.send(draft).await.unwrap();
-    mac.settle().await;
-    assert_eq!(mac.went_out(), ["typed since"]);
+    mac.assert_asks_before_a_second_copy(draft, "typed since")
+        .await;
 }
 
 /// Whether the person hears that it was sent already.
@@ -2272,11 +2297,13 @@ async fn wait_at_random(mut random: fastrand::Rng) {
             }
         }
     }
-    // Whoever isn't told that it was sent may send it again.
+    // Whatever they were told, and whenever they read it, Send alone sends no second one.
     if is_sent_elsewhere && !is_restored {
-        let told = mac.dropped().into_iter().filter(|d| !says_sent(&d.reason));
-        for open in told.filter_map(|dropped| dropped.draft) {
-            mac.send(open.id).await.unwrap();
+        for dropped in mac.dropped() {
+            let Some(open) = dropped.draft else { continue };
+            let sent = mac.send(open.id).await;
+            let asks = Err(EngineError::SendRefused(SendRefusal::AlreadySent));
+            assert!(sent == asks || (sent.is_ok() && !says_sent(&dropped.reason)));
         }
         mac.settle().await;
         assert_eq!(mac.went_out(), [""; 0], "it was sent already");
@@ -2316,4 +2343,346 @@ async fn a_send_from_the_notice_goes_nowhere_when_the_answer_comes_after_it() {
     assert_eq!(dropped.len(), 1);
     assert!(says_sent(&dropped[0].reason), "{dropped:?}");
     mac.assert_kept_as_draft("hello");
+}
+
+/// A send given up for its age, of a draft that another Mac sent and deleted. The person reads the
+/// notice while the save that would find that out has no answer yet. Returns the draft the notice
+/// opens, and what lets the answer come.
+async fn notice_before_the_answer(
+    mac: &Mac,
+    draft: Uuid,
+) -> (Uuid, tokio::sync::oneshot::Sender<()>) {
+    let message = mac.message(draft);
+    mac.server
+        .fail_always(sends, Duration::ZERO, Some((500, None)));
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    send_elsewhere(mac, message);
+    mac.server.delete(mac.mailbox, message);
+    mac.clock.sleep_through(Duration::from_secs(91 * 86_400));
+    let (saving, go_on) = mac.server.gate(saves);
+    mac.server.recover();
+    mac.engine.sync_now();
+    saving.await.unwrap();
+    let dropped = mac.dropped();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].reason, DropReason::TooOld);
+    (dropped[0].draft.clone().unwrap().id, go_on)
+}
+
+/// The person reads that a message wasn't sent, and opens it. Only then does the answer say that
+/// another Mac had sent it, which makes the text a draft of its own. So nothing but this Mac can
+/// know that Send, in the window that is open already, would send it twice.
+#[tokio::test(start_paused = true)]
+async fn a_notice_read_before_the_answer_sends_no_second_message() {
+    for since in ["nothing", "typed", "killed", "killed first", "restored"] {
+        println!("{since}");
+        let mut mac = Mac::new().await;
+        let none = mac.backup();
+        let draft = mac.saved("hello").await;
+        let (open, go_on) = notice_before_the_answer(&mac, draft).await;
+        if since == "killed first" {
+            mac.killed().await;
+            mac.engine.start();
+        }
+        // The one killed has let go of its request.
+        let _ = go_on.send(());
+        mac.settle().await;
+        let mut text = "hello";
+        match since {
+            "typed" => {
+                text = "typed since";
+                mac.type_letter(open, text).await;
+                mac.save(open).await;
+                mac.settle().await;
+            }
+            "killed" => {
+                mac.killed().await;
+                mac.engine.start();
+                mac.settle().await;
+            }
+            "restored" => {
+                // The server forgets that it was sent, and the draft too.
+                mac.server.edit(mac.mailbox, |mailbox| {
+                    mailbox.sent.clear();
+                    mailbox.deleted.clear();
+                });
+                mac.restored_with(none).await;
+                mac.settle().await;
+            }
+            _ => {}
+        }
+        assert_eq!(mac.dropped()[0].reason, DropReason::SentElsewhere);
+        mac.assert_asks_before_a_second_copy(open, text).await;
+    }
+}
+
+/// The same for a reply and a forward, with files, which go whole once the person says yes.
+#[tokio::test(start_paused = true)]
+async fn a_reply_or_a_forward_isnt_sent_twice_from_a_notice_read_too_soon() {
+    for (kind, original) in [(ANSWER, original()), (FORWARD, original_with_file())] {
+        let mac = Mac::new().await;
+        let role = LabelRole::Inbox;
+        let original = mac.server.deliver_parsed(mac.mailbox, &original, role).id;
+        mac.settle().await;
+        let draft = Uuid::now_v7();
+        if kind == FORWARD {
+            mac.forward(draft, original).await;
+        } else {
+            mac.reply(draft, original, ReplyTo::Sender).await;
+        }
+        // One whose text goes with files.
+        let mut texts = (0..).map(|n| format!("{kind}{n}"));
+        let text = texts
+            .find(|text| !support::mac::files_for(text).is_empty())
+            .unwrap();
+        mac.type_letter(draft, &text).await;
+        mac.attach_files_for(mac.mailbox, draft, &text).await;
+        mac.save(draft).await;
+        mac.settle().await;
+        let (open, go_on) = notice_before_the_answer(&mac, draft).await;
+        go_on.send(()).unwrap();
+        mac.settle().await;
+
+        assert_eq!(mac.dropped()[0].reason, DropReason::SentElsewhere);
+        mac.assert_asks_before_a_second_copy(open, &text).await;
+        let mut raws = Vec::new();
+        mac.server
+            .edit(mac.mailbox, |mailbox| raws = mailbox.done.delivered.clone());
+        support::mac::read_with_files(&mac.server.raw(&raws[0]));
+    }
+}
+
+/// Another Mac sends a draft that is open here, and what is typed here is saved before anyone
+/// presses Send. So no send is given up, and nobody is told anything.
+#[tokio::test(start_paused = true)]
+async fn a_draft_saved_after_another_mac_sent_it_asks_before_it_is_sent() {
+    let mac = Mac::new().await;
+    let draft = mac.saved("hello").await;
+    send_elsewhere(&mac, mac.message(draft));
+    mac.type_letter(draft, "typed since").await;
+    mac.save(draft).await;
+    mac.settle().await;
+
+    assert_eq!(mac.dropped(), []);
+    mac.assert_asks_before_a_second_copy(draft, "typed since")
+        .await;
+}
+
+/// A second window that says the same goes along to the copy, and asks too.
+#[tokio::test(start_paused = true)]
+async fn a_second_window_on_a_draft_sent_elsewhere_asks_too() {
+    let mac = Mac::new().await;
+    let (first, second, copy) = mac.two_windows_on(letter("hello")).await;
+    send_elsewhere(&mac, copy);
+    mac.type_letter(first, "typed since").await;
+    mac.type_letter(second, "typed since").await;
+    mac.save(first).await;
+    mac.go_online().await;
+    mac.settle().await;
+
+    assert_eq!(mac.message(first), mac.message(second));
+    let asks = Err(EngineError::SendRefused(SendRefusal::AlreadySent));
+    assert_eq!(mac.send(first).await, asks);
+    mac.assert_asks_before_a_second_copy(second, "typed since")
+        .await;
+}
+
+/// The server refuses it since another Mac had sent it, which makes the text another draft. A
+/// second press of Send, by someone yet to be told, sends nothing.
+#[tokio::test(start_paused = true)]
+async fn a_second_press_after_already_sent_asks_first() {
+    let mac = Mac::new().await;
+    let draft = mac.saved("hello").await;
+    send_elsewhere(&mac, mac.message(draft));
+    mac.send(draft).await.unwrap();
+    mac.settle().await;
+
+    let dropped = mac.dropped();
+    assert_eq!(dropped.len(), 1);
+    assert!(matches!(dropped[0].reason, DropReason::Rejected(_)));
+    mac.assert_asks_before_a_second_copy(draft, "hello").await;
+}
+
+/// The server need not know any more after 90 days that it took a send. One that old is given up
+/// before it is tried, though the pass that does the same is held up.
+#[tokio::test(start_paused = true)]
+async fn a_send_over_90_days_old_isnt_tried_while_a_pass_is_held_up() {
+    let mac = Mac::new().await;
+    let draft = mac.saved("hello").await;
+    let message = mac.message(draft);
+    mac.server
+        .fail_always(sends, Duration::ZERO, Some((500, None)));
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    mac.clock.sleep_through(Duration::from_secs(91 * 86_400));
+    let (asking, go_on) = mac.server.gate(to("/me"));
+    mac.engine.refresh_mailboxes();
+    asking.await.unwrap();
+    mac.server.recover();
+    mac.engine.sync_now();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(mac.went_out(), [""; 0]);
+    assert_eq!(mac.message(draft), message);
+    mac.assert_told(draft, "hello", &DropReason::TooOld);
+    go_on.send(()).unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.sent_actions(), []);
+    mac.assert_kept_as_draft("hello");
+}
+
+/// An app from before this kept the notice, and not that Send is to ask.
+#[tokio::test(start_paused = true)]
+async fn a_draft_told_of_as_sent_by_an_older_app_asks_too() {
+    for has_save in [true, false] {
+        let mut mac = Mac::new().await;
+        let draft = mac.saved("hello").await;
+        send_elsewhere(&mac, mac.message(draft));
+        if has_save {
+            mac.type_letter(draft, "typed since").await;
+        }
+        mac.send(draft).await.unwrap();
+        mac.settle().await;
+        assert!(says_sent(&mac.dropped()[0].reason));
+        let path = mac.dir.path().join("engine/store.sqlite");
+        let elsewhere = tempfile::tempdir().unwrap();
+        mac.engine = support::mac::open(&mac.server, elsewhere.path(), &mac.clock).0;
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE drafts DROP COLUMN was_sent;
+             PRAGMA user_version = 18;",
+        )
+        .unwrap();
+        drop(conn);
+        mac.killed().await;
+        mac.engine.start();
+        mac.settle().await;
+
+        let text = if has_save { "typed since" } else { "hello" };
+        mac.assert_asks_before_a_second_copy(draft, text).await;
+    }
+}
+
+/// The order that failed on slow machines. The send is due again before the pass has given it up for
+/// its age, and another Mac has sent the draft and deleted it. Were it tried, the server would say
+/// `already-sent`, but only as long as it remembers. So it is given up, and its save finds out.
+#[tokio::test(start_paused = true)]
+async fn an_old_send_of_a_draft_sent_elsewhere_isnt_tried_before_a_pass_gives_it_up() {
+    let mac = Mac::new().await;
+    let draft = mac.saved("hello").await;
+    let message = mac.message(draft);
+    mac.server
+        .fail_always(sends, Duration::ZERO, Some((500, None)));
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    send_elsewhere(&mac, message);
+    mac.server.delete(mac.mailbox, message);
+    mac.clock.sleep_through(Duration::from_secs(91 * 86_400));
+    let (asking, go_on) = mac.server.gate(to("/me"));
+    mac.engine.refresh_mailboxes();
+    asking.await.unwrap();
+    mac.server.recover();
+    mac.engine.sync_now();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    go_on.send(()).unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.sent_actions(), [], "it was never tried again");
+    mac.assert_told(draft, "hello", &DropReason::SentElsewhere);
+    mac.assert_asks_before_a_second_copy(draft, "hello").await;
+}
+
+/// What holds a send up once its age has been looked at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeldUpBy {
+    /// The server says that it has the raw message already.
+    Asking,
+    Upload,
+    /// The server refuses the access token, and the send goes again with a new one.
+    Refresh,
+}
+
+/// It is under 90 days old as its turn comes, and over by the time that it could be posted. The
+/// server need not know by then that it took it before, so it isn't posted.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_comes_of_age_just_before_it_is_posted_isnt() {
+    for by in [HeldUpBy::Asking, HeldUpBy::Upload, HeldUpBy::Refresh] {
+        println!("{by:?}");
+        let mac = Mac::new().await;
+        let draft = mac.saved("hello").await;
+        mac.server
+            .fail_always(sends, Duration::ZERO, Some((500, None)));
+        mac.send(draft).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        mac.clock.sleep_through(Duration::from_secs(89 * 86_400));
+        // No pass gives it up meanwhile.
+        let (asking, let_pass) = mac.server.gate(to("/me"));
+        mac.engine.refresh_mailboxes();
+        asking.await.unwrap();
+        mac.server.recover();
+        let (held, go_on) = match by {
+            HeldUpBy::Asking => mac.server.gate_answer(|r| r.method == Method::Head),
+            HeldUpBy::Upload => {
+                mac.server
+                    .edit(mac.mailbox, |mailbox| mailbox.uploads.clear());
+                mac.server.gate_answer(|r| r.method == Method::Put)
+            }
+            HeldUpBy::Refresh => {
+                let (posting, refuse) = mac.server.gate(sends);
+                mac.engine.sync_now();
+                posting.await.unwrap();
+                mac.server.expire_access_tokens();
+                let held = mac.server.gate(to("/auth/refresh"));
+                refuse.send(()).unwrap();
+                held
+            }
+        };
+        mac.engine.sync_now();
+        held.await.unwrap();
+        mac.clock.sleep_through(Duration::from_secs(2 * 86_400));
+        go_on.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(mac.went_out(), [""; 0]);
+        mac.assert_told(draft, "hello", &DropReason::TooOld);
+        let_pass.send(()).unwrap();
+        mac.settle().await;
+
+        assert_eq!(mac.sent_actions(), []);
+        mac.assert_kept_as_draft("hello");
+        mac.send(draft).await.unwrap();
+        mac.settle().await;
+        assert_eq!(mac.went_out(), ["hello"], "it can still go");
+    }
+}
+
+/// The same for what a pass posts.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_comes_of_age_just_before_it_is_posted_isnt() {
+    let mac = Mac::new().await;
+    let message = mac.message(mac.saved("hello").await);
+    let before = mac.server.acted(mac.mailbox).len();
+    mac.go_offline().await;
+    let starring = mac
+        .engine
+        .set_flag(mac.mailbox, vec![message], Flag::Starred, true, None);
+    starring.await.unwrap();
+    mac.clock.sleep_through(Duration::from_secs(89 * 86_400));
+    let (posting, refuse) = mac.server.gate(to("/actions"));
+    mac.server.set_offline(false);
+    mac.engine.sync_now();
+    posting.await.unwrap();
+    mac.server.expire_access_tokens();
+    let (refreshing, go_on) = mac.server.gate(to("/auth/refresh"));
+    refuse.send(()).unwrap();
+    refreshing.await.unwrap();
+    mac.clock.sleep_through(Duration::from_secs(2 * 86_400));
+    go_on.send(()).unwrap();
+    mac.settle().await;
+
+    assert_eq!(mac.server.acted(mac.mailbox).len(), before);
+    let dropped = mac.dropped();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].reason, DropReason::TooOld);
+    assert_eq!(mac.unsent(), 0);
 }

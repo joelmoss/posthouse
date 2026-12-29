@@ -65,6 +65,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0016_attachments.sql"),
     include_str!("store/migrations/0017_replies.sql"),
     include_str!("store/migrations/0018_forwards.sql"),
+    include_str!("store/migrations/0019_sent_already.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -1001,6 +1002,7 @@ mod tests {
         conn.execute_batch(
             "ALTER TABLE threads DROP COLUMN has_attachments;
              ALTER TABLE bodies DROP COLUMN is_whole;
+             ALTER TABLE drafts DROP COLUMN was_sent;
              DROP TABLE reply_files;
              DROP TABLE reply_pictures;
              DROP TABLE replies;

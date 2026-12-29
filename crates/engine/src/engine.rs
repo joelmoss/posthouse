@@ -231,6 +231,7 @@ impl From<Failure> for EngineError {
             Failure::UpgradeRequired => EngineError::UpgradeRequired,
             Failure::ChangesExpired => EngineError::bug("changes expired"),
             Failure::Stopped => EngineError::bug("stopped"),
+            Failure::TooOld => EngineError::bug("an Action waited too long"),
             Failure::DiskFull => EngineError::DiskFull,
             Failure::TooLarge(_) => EngineError::DraftTooLarge,
             Failure::HashMismatch => EngineError::bug("the raw message didn't match its hash"),
@@ -818,11 +819,27 @@ impl Engine {
     ///
     /// Fails with `SendRefused` if it can be told here that the server wouldn't take it, and then
     /// nothing has changed. If the server refuses it later, `actions_dropped` says so, and the text
-    /// is a draft.
+    /// is a draft. `AlreadySent` is a question for the person, and [`Engine::send_draft_again`] is
+    /// for when they say yes.
     pub async fn send_draft(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
+        self.queue_send(mailbox_id, id, false).await
+    }
+
+    /// [`Engine::send_draft`], once the person has agreed that a message that went already goes a
+    /// second time.
+    pub async fn send_draft_again(&self, mailbox_id: Uuid, id: Uuid) -> Result<(), EngineError> {
+        self.queue_send(mailbox_id, id, true).await
+    }
+
+    async fn queue_send(
+        &self,
+        mailbox_id: Uuid,
+        id: Uuid,
+        may_repeat: bool,
+    ) -> Result<(), EngineError> {
         let queued = self
             .queue(mailbox_id, move |w, now| {
-                let is_queued = w.send_draft(mailbox_id, id, now)?;
+                let is_queued = w.send_draft(mailbox_id, id, may_repeat, now)?;
                 Ok(if is_queued { vec![id] } else { vec![] })
             })
             .await?;
@@ -2173,6 +2190,7 @@ fn rank(failure: &Failure) -> u8 {
         | Failure::ChangesExpired
         | Failure::HashMismatch
         | Failure::DiskFull
+        | Failure::TooOld
         | Failure::TooLarge(_) => 1,
     }
 }
@@ -2215,6 +2233,7 @@ fn describe(failure: &Failure) -> String {
         Failure::ChangesExpired => "changes-expired".into(),
         Failure::UpgradeRequired => "upgrade-required".into(),
         Failure::Stopped => "stopped".into(),
+        Failure::TooOld => "too-old".into(),
         Failure::HashMismatch => "hash-mismatch".into(),
         Failure::DiskFull => "disk-full".into(),
         Failure::TooLarge(_) => "too-large".into(),

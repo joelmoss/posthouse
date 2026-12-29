@@ -714,7 +714,8 @@ async fn a_reply_from_before_forwards_still_opens() {
     mac.engine = support::mac::open(&mac.server, elsewhere.path(), &mac.clock).0;
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
-        "DROP TABLE reply_files;
+        "ALTER TABLE drafts DROP COLUMN was_sent;
+         DROP TABLE reply_files;
          ALTER TABLE replies DROP COLUMN is_forward;
          ALTER TABLE replies DROP COLUMN left_out;
          PRAGMA user_version = 17;",

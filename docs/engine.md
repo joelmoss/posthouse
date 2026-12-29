@@ -707,6 +707,14 @@ message goes out once or not at all, and until the server has taken it, its text
   too large, or if it is in Trash. For a bad address it says which field and what was typed there.
   `send_refusal(content)` says so of the people alone, before anything is asked or kept. What only
   the server knows, such as whether the Workspace may send, comes as a rejection.
+- **A message that went already** isn't sent a second time without asking. The server says so of a
+  save (`sent`) or of a `send` (`already-sent`), and the text is then a draft of its own, which the
+  server would send. So `was_sent` in `drafts` notes it, in the write that keeps the answer.
+  `send_draft` fails with `AlreadySent`, whatever has been typed since, and
+  `send_draft_again(mailbox, id)` is for when the person says yes. What the app last said isn't
+  enough: the person may have read a notice, or opened the draft from it, before the answer came.
+  The note outlasts a launch and a restore of the server. It is this Mac's alone, so another Device
+  that opens the copy from Drafts doesn't ask.
 - **One write** queues the last save, if there is anything to save, and the `send` behind it. So if
   the app is killed, there is either an open draft with all its text or a `send` that waits.
 - **It is dated when the person sends it.** A draft last changed over a minute before is saved again
@@ -785,7 +793,11 @@ draft again takes it off the list.
   return, it is saved again under the ID it had, at the next launch if not before, though the server
   had it when the Mailbox went: another Device may have changed or deleted the draft since.
 - If a later save of the text is answered with `sent`, the notice says that from then on, whatever
-  it said before. The text is a draft of its own by then, and would go as a second message.
+  it said before. The text is a draft of its own by then, so sending it asks first.
+- One that has waited over 90 days is given up before anything else is sent, in the pass and in
+  `sync/uploads.rs` alike, since the server need not know by then that it took it. An upload, a
+  refresh of the tokens or a Mac that sleeps can come after that. So `act`, which posts every
+  Action, has the age asked again right before each try of the request.
 
 A draft gets another ID only once the server has said what became of the first, or when something is
 typed after it was sent from here. A new one before that could send the message twice.
@@ -1467,7 +1479,7 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
   thread_id)`, the Thread's Messages, with `unsent_actions()`, `dropped_actions()`, `draft_of()`,
   `draft_state()`, `outbox_position()` and `messages_now()`. The app reads through `Engine`, with no
   store object.
-- `send_draft()` and `send_refusal()`, to [send a draft](#sending). `is_sending` on a row and on a
+- `send_draft()`, `send_draft_again()` and `send_refusal()`, to [send a draft](#sending). `is_sending` on a row and on a
   Message says that it waits to be sent. A dropped `send` has `unsent`, with why it wasn't sent and
   the draft that has its text.
 - `begin_reply()` and `can_reply_to_everyone()`, for [replies](#replies), and `begin_forward()`,
@@ -1676,7 +1688,8 @@ reading:
 - **Sending.** `DraftKeeper.send()` keeps what was last typed, then calls `sendDraft`. The window
   closes only once that has worked, so if it fails the text is still on screen. The keeper writes
   nothing after it, or closing the window would make the message a draft again. A bad address is
-  named under its field. The Mac app asks once about an empty subject. It sends nothing while a word
+  named under its field. The Mac app asks once about an empty subject. If the engine says that the
+  message [went already](#sending), it asks each time, and calls `sendDraftAgain` after a yes. It sends nothing while a word
   is still being composed, since that word isn't in the text yet.
 - **A message that waits to be sent** says so in the list and the reader, and opens in the reader,
   not in a composer. Deleting it stops it, and if it is too late for that the app says so.

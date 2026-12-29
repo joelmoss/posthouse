@@ -1218,6 +1218,15 @@ async fn a_draft_sent_elsewhere_before_its_last_save_isnt_sent_again(db: PgPool)
     assert_eq!(dropped[0].reason, DropReason::SentElsewhere);
     let kept = dropped[0].draft.as_ref().unwrap();
     assert_eq!(kept.content, letter("hello again"));
+    // The server would take the copy, so this Device asks first.
+    let again = mac.engine.send_draft(mac.mailbox, draft).await;
+    assert!(
+        matches!(
+            again,
+            Err(EngineError::SendRefused(SendRefusal::AlreadySent))
+        ),
+        "{again:?}"
+    );
     assert_eq!(office.server.sends_heard(), 1);
     office.assert_went_once("hello").await;
 }

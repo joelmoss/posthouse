@@ -209,10 +209,12 @@ pub(super) struct Written {
     is_shortened: bool,
     /// The files of what it forwards that were left out for their size.
     left_out: Vec<LeftOut>,
+    /// Whether its message went already, so that sending this is sending it twice.
+    pub(super) was_sent: bool,
 }
 
 const WRITTEN: &str = r#"SELECT id, mailbox_id, message_id, "from", "to", cc, bcc, subject, text,
-    date, message_id_header, raw, base_raw, history, length FROM drafts"#;
+    date, message_id_header, raw, base_raw, history, length, was_sent FROM drafts"#;
 
 impl Written {
     fn read(row: &Row<'_>) -> rusqlite::Result<Written> {
@@ -239,6 +241,7 @@ impl Written {
             pictures: Vec::new(),
             is_shortened: false,
             left_out: Vec::new(),
+            was_sent: row.get(15)?,
         })
     }
 
@@ -291,6 +294,7 @@ impl Written {
             pictures,
             is_shortened,
             left_out,
+            was_sent: false,
         }))
     }
 
@@ -886,11 +890,13 @@ impl Writes<'_> {
             draft.message_id = new_header(&draft.from);
         }
         let mut begun = None;
+        let mut was_sent = false;
         if let Some(written) = Written::by_message(self.tx, mailbox_id, message_id)? {
             if written.place(self.tx)? != DraftPlace::Replaced {
                 return Ok(written.open());
             }
             begun = Reply::by_id(self.tx, mailbox_id, written.id)?;
+            was_sent = written.was_sent;
             // Another Device has saved it since, and that is what the person sees.
             self.tx
                 .prepare_cached("DELETE FROM drafts WHERE id = ?1")?
@@ -898,6 +904,9 @@ impl Writes<'_> {
         }
         let id = Uuid::now_v7();
         self.begin_draft(id, mailbox_id, message_id, &draft, Some(&opened.hash))?;
+        if was_sent {
+            self.note_sent_already(mailbox_id, message_id)?;
+        }
         self.note_length(id, opened.raw.len())?;
         self.keep_opened(mailbox_id, id, opened)?;
         if let Some(begun) = begun {
@@ -1447,6 +1456,7 @@ impl Writes<'_> {
             )?
             .execute([mailbox_id, new])?;
         if saved.saved_because == SavedBecause::Sent {
+            self.note_sent_already(mailbox_id, new)?;
             // A `send` that was given up left this to be saved, and the person was told only why
             // that was.
             let is_told_more = self
@@ -1461,6 +1471,16 @@ impl Writes<'_> {
         }
         self.touch_draft(mailbox_id, new)?;
         Ok(is_dropped)
+    }
+
+    /// Notes that the message of what is written here as this draft went already.
+    fn note_sent_already(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "UPDATE drafts SET was_sent = 1 WHERE mailbox_id = ?1 AND message_id = ?2",
+            )?
+            .execute([mailbox_id, message_id])?;
+        Ok(())
     }
 
     /// The server kept what `moved` say as another draft. A window among `others`, on the draft they

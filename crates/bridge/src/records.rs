@@ -758,6 +758,9 @@ pub enum SendRefusal {
     TooLarge,
     /// It is in Trash.
     InTrash,
+    /// Its message went already, perhaps from another Device. The person is to be asked whether it
+    /// goes a second time.
+    AlreadySent,
 }
 
 impl From<engine_store::SendRefusal> for SendRefusal {
@@ -775,6 +778,7 @@ impl From<engine_store::SendRefusal> for SendRefusal {
             }
             engine_store::SendRefusal::TooLarge => SendRefusal::TooLarge,
             engine_store::SendRefusal::InTrash => SendRefusal::InTrash,
+            engine_store::SendRefusal::AlreadySent => SendRefusal::AlreadySent,
         }
     }
 }

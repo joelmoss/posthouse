@@ -1273,7 +1273,8 @@ new raw message first, then names it:
   are sent. The exception is a `send` that waits behind the save, unless `saved_because` is
   `changed`: the Device drops it, keeps the new draft, and tells the person. After `sent`, the
   message has already gone out once. After `deleted`, nobody can tell whether whoever deleted it
-  wanted it sent, and a send can't be undone. A send goes on after `deleted` in two cases: it was
+  wanted it sent, and a send can't be undone. The new draft would go as a second message, so after
+  `sent` the Device asks the person before it sends that. A send goes on after `deleted` in two cases: it was
   first tried before a restore, so it may have gone already, or the Device knew that the draft had
   gone when the person sent it, so they meant to. What it knew no longer counts once the server has
   been restored, which may have lost that the draft was sent. The Device must still save the draft
