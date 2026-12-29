@@ -301,6 +301,10 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
         announce(files.count == 1 ? "\(files[0].name) added" : "\(files.count) files added")
     }
 
+    /// For whatever has the keyboard and takes no typing, such as the files or the quote. A field has
+    /// its own.
+    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { composer.textView.undo }
+
     /// In with what was typed, so that Undo goes back through both in turn.
     private func offerUndo(
         _ name: String, _ undoing: @escaping @MainActor (ComposerWindowController) -> Void

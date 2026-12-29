@@ -129,7 +129,9 @@ func theToolbarFitsTheSmallestWindow() async throws {
     try await pump { ContinuousClock.now > end }
     #expect(window.frame.width == window.minSize.width)
     let visible = Set((toolbar.visibleItems ?? []).map(\.itemIdentifier))
-    #expect(toolbar.items.filter { !visible.contains($0.itemIdentifier) }.isEmpty)
+    // But for a space, and the line beside the sidebar.
+    let buttons = toolbar.items.filter { $0.action != nil }.map(\.itemIdentifier)
+    #expect(buttons.contains(.forward) && buttons.filter { !visible.contains($0) } == [])
 }
 
 // MARK: - While the files download
@@ -247,6 +249,26 @@ func aForwardThatCantBeBegunSaysWhy(error: EngineError, says: String) async thro
     await controller.keeper.remove(file)?.value
     #expect(await controller.finishAndClose())
     #expect(desk.engine.draftCalls == ["remove Plans.pdf", "save"])
+}
+
+/// As the Edit menu asks it, with the keyboard still in the files, or in the quote.
+@MainActor
+@Test func aFileTakenOutIsPutBackByUndoWhereverTheKeyboardIs() async throws {
+    let desk = try ForwardDesk()
+    let controller = try await desk.begin()
+    let window = try #require(controller.window)
+    let table = controller.composer.attachments.table
+    let undo = NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    for view in [table, try #require(controller.composer.page).quote] as [NSView] {
+        window.makeFirstResponder(table)
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        table.keyDown(with: try key("\u{7F}", code: 51))
+        #expect(controller.keeper.files.map(\.name) == ["Notes.txt"])
+        window.makeFirstResponder(view)
+        #expect(window.validateMenuItem(undo))
+        #expect(window.tryToPerform(Selector(("undo:")), with: undo))
+        #expect(controller.keeper.files.map(\.name) == ["Plans.pdf", "Notes.txt"])
+    }
 }
 
 @MainActor
