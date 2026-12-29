@@ -1973,10 +1973,12 @@ async fn a_forward_with_files_reaches_another_person_in_a_thread_of_its_own(db: 
     }
 }
 
-/// One Device can't reach the server as the files come, and goes on once it can. Taking a file out
-/// is kept, wherever the draft is opened.
+/// One Device can't reach the server for the files, and leaves nothing until it can. Taking a file
+/// out is kept, wherever the draft is opened.
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_forward_waits_out_a_lost_connection_and_goes_without_a_file_taken_out(db: PgPool) {
+async fn a_forward_begins_once_the_connection_is_back_and_stays_without_a_file_taken_out(
+    db: PgPool,
+) {
     let office = Office::open(&db).await;
     let (mac, phone) = (office.device("mac").await, office.device("phone").await);
     let plans = vec![7; 1_500_000];

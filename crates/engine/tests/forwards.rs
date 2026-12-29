@@ -6,11 +6,14 @@ mod support;
 use std::time::Duration;
 
 use posthouse_engine::engine::{AttachmentId, EngineError};
-use posthouse_engine::store::{DraftContent, DraftPlace, FileSource, LeftOut, OpenDraft, ReplyTo};
-use posthouse_mime::{encode_lines, frame_draft, read_draft_and_files};
+use posthouse_engine::store::{
+    DraftContent, DraftPlace, FileSource, LeftOut, OpenDraft, ReplyTo, WhyLeftOut,
+};
+use posthouse_mime::{frame_draft, read_draft_and_files};
 use posthouse_protocol::{Change, Flag, LabelRole, MAX_RAW_BYTES, Message};
 use support::mac::{
     LOGO, Mac, assert_forwards, assert_quotes, forwarded_header, is_put, original, server,
+    with_files,
 };
 use support::to;
 use uuid::Uuid;
@@ -18,28 +21,6 @@ use uuid::Uuid;
 /// What a file of the original holds.
 fn holding(len: usize, seed: usize) -> Vec<u8> {
     (0..len).map(|n| ((n + seed) % 251) as u8).collect()
-}
-
-/// [`original`] with these files, each a type and what it holds. The first is called `0.bin`.
-fn with_files(files: &[(&str, &[u8])]) -> Vec<u8> {
-    let raw = String::from_utf8(original()).unwrap();
-    let (head, body) = raw.split_once("Content-Type: multipart/related").unwrap();
-    let mut raw = format!(
-        "{head}Content-Type: multipart/mixed; boundary=m\r\n\r\n\
-         --m\r\nContent-Type: multipart/related{body}"
-    )
-    .into_bytes();
-    for (at, (kind, holds)) in files.iter().enumerate() {
-        let head = format!(
-            "\r\n--m\r\nContent-Type: {kind}\r\n\
-             Content-Disposition: attachment; filename={at}.bin\r\n\
-             Content-Transfer-Encoding: base64\r\n\r\n"
-        );
-        raw.extend_from_slice(head.as_bytes());
-        encode_lines(holds, &mut raw);
-    }
-    raw.extend_from_slice(b"\r\n--m--\r\n");
-    raw
 }
 
 /// A Mac that has this message.
@@ -534,10 +515,14 @@ async fn files_with_no_room_stay_behind_and_are_named_wherever_it_opens_here() {
     let left_out = [LeftOut {
         name: "2.bin".into(),
         size: 9_000_000,
+        why: WhyLeftOut::TooLarge,
     }];
     assert_eq!(begun.left_out, left_out);
     // What can't come along isn't downloaded.
-    assert_eq!(mac.server.requests_to(part_path(&message, "4")).len(), 0);
+    for (part, times) in [("2", 1), ("3", 1), ("4", 0), ("5", 1)] {
+        let asked = mac.server.requests_to(part_path(&message, part));
+        assert_eq!(asked.len(), times, "part {part}");
+    }
 
     mac.put(id, to_cat(&begun)).await;
     let state = mac.state(id).unwrap();

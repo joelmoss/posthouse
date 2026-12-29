@@ -279,14 +279,20 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
 
     /// Which files of a message forwarded aren't attached, each by name, and why.
     private static func text(of leftOut: [LeftOutFile]) -> String {
-        let names = leftOut.map {
+        let names = leftOut.prefix(leftOut.count == 6 ? 6 : 5).map {
             let name = AttachmentName($0.name, contentType: "").text.shortenedInside(to: 40)
             return "“\(name)” (\(NotAttached.size($0.size)))"
         }
-        let why = "since a message can be up to 25 MB"
-        if let only = names.first, names.count == 1 { return "\(only) isn’t attached, \(why)." }
-        let list = names.formatted(.list(type: .and))
-        return "\(names.count) of the original’s files aren’t attached, \(why): \(list)."
+        let limits = [
+            leftOut.contains { $0.why == .tooLarge } ? "a message can be up to 25 MB" : nil,
+            leftOut.contains { $0.why == .tooMany } ? "300 files at most are forwarded" : nil,
+        ]
+        let why = "since " + limits.compactMap(\.self).formatted(.list(type: .and))
+        if let only = names.first, leftOut.count == 1 { return "\(only) isn’t attached, \(why)." }
+        // There can be thousands.
+        let more = leftOut.count - names.count
+        let list = (names + (more > 0 ? ["\(more) others"] : [])).formatted(.list(type: .and))
+        return "\(leftOut.count) of the original’s files aren’t attached, \(why): \(list)."
     }
 
     /// VoiceOver reads a window as it comes up, but not that.

@@ -93,9 +93,14 @@ impl Whole {
 
     /// All of it but what these attachments hold, whose headers stay.
     pub(crate) fn without(&self, attachments: &[Attachment]) -> std::io::Result<Vec<u8>> {
-        let skimmed = self.skimmed()?;
-        let spans = attachments.iter().filter_map(|a| skimmed.span(&a.part));
-        let Some(kept) = without_attachments(&spans.collect::<Vec<_>>(), self.len()) else {
+        let parts: Vec<&str> = attachments.iter().map(|a| &*a.part).collect();
+        let spans: Vec<_> = self
+            .skimmed()?
+            .spans(&parts)
+            .into_iter()
+            .flatten()
+            .collect();
+        let Some(kept) = without_attachments(&spans, self.len()) else {
             return self.all();
         };
         let mut without = Vec::new();
@@ -120,7 +125,7 @@ impl Whole {
     }
 
     fn decode_onto(&self, attachment: &Attachment, file: &mut File) -> std::io::Result<bool> {
-        if let Some(span) = self.skimmed()?.span(&attachment.part) {
+        if let [Some(span)] = &self.skimmed()?.spans(&[&attachment.part])[..] {
             let mut decoder = SpanDecoder::new(span.encoding);
             let mut written = 0;
             let mut write = |decoded: Vec<u8>| {

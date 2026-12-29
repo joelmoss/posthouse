@@ -17,8 +17,8 @@ use posthouse_protocol::{
     Action, ActionOutcome, Change, Flag, Label, LabelRole, Message, SavedBecause,
 };
 use support::mac::{
-    ANSWER, FORWARD, Mac, check_listed, elsewhere, is_put, original, read, read_with_files, server,
-    typed,
+    ANSWER, FORWARD, Mac, check_listed, elsewhere, is_put, original, original_with_file, read,
+    read_with_files, server, typed,
 };
 use support::{Backup, FakeMailbox, FakeServer, Past, problem, saves, to};
 use uuid::Uuid;
@@ -1204,6 +1204,8 @@ struct Desk {
     is_open: bool,
     /// All it has said there, if it was begun there.
     begun: Option<Vec<String>>,
+    /// The files it began with there, as a forward does.
+    first_files: Vec<Uuid>,
 }
 
 /// Each with other recipients, and some with no subject.
@@ -1216,6 +1218,9 @@ fn typed_at_random(random: &mut fastrand::Rng, text: String) -> DraftContent {
     let subject = if text.starts_with(ANSWER) && random.bool() {
         // Then it is in the Thread of what it answers.
         "Re: Lunch".into()
+    } else if text.starts_with(FORWARD) && random.bool() {
+        // Then it is still in one of its own.
+        "Fwd: Lunch".into()
     } else if random.bool() {
         format!("About {text}")
     } else {
@@ -1231,7 +1236,7 @@ fn typed_at_random(random: &mut fastrand::Rng, text: String) -> DraftContent {
 }
 
 fn content(raw: &[u8]) -> DraftContent {
-    if raw == original() {
+    if raw == original() || raw == original_with_file() {
         return DraftContent {
             text: "what the replies answer and the forwards forward".into(),
             ..DraftContent::default()
@@ -1740,7 +1745,11 @@ async fn write_at_random(mut random: fastrand::Rng) {
     let kind = ["text ", "text ", ANSWER, FORWARD][random.usize(..4)];
     let is_quoting = kind != "text ";
     let originals = mailboxes.map(|mailbox| {
-        let raw = original();
+        let raw = if kind == FORWARD {
+            original_with_file()
+        } else {
+            original()
+        };
         is_quoting.then(|| server.deliver_parsed(mailbox, &raw, LabelRole::Inbox).id)
     });
     let mut macs = Vec::new();
@@ -1819,6 +1828,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 texts += 1;
                 let id = Uuid::now_v7();
                 let at_mailbox = mailboxes.iter().position(|one| *one == mailbox).unwrap();
+                let mut first_files = Vec::new();
                 if let Some(original) = originals[at_mailbox] {
                     let to = ReplyTo::Everyone;
                     let begun = if kind == FORWARD {
@@ -1828,7 +1838,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     };
                     // Its Mailbox may have gone from this Mac, or its raw message with that.
                     match begun {
-                        Ok(_) => {}
+                        Ok(begun) => first_files.extend(begun.files.iter().map(|file| file.id)),
                         Err(EngineError::NotFound | EngineError::Offline) => continue,
                         Err(other) => panic!("{other:?}"),
                     }
@@ -1842,6 +1852,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     mailbox,
                     id,
                     begun: Some(vec![content.text.clone()]),
+                    first_files,
                     content,
                     is_open: true,
                 });
@@ -1917,6 +1928,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                             content: opened.content,
                             is_open: true,
                             begun: None,
+                            first_files: Vec::new(),
                         });
                     }
                 }
@@ -2115,6 +2127,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
                         content: opened.content.clone(),
                         is_open: true,
                         begun: None,
+                        first_files: Vec::new(),
                     });
                     desks.len() - 1
                 });
@@ -2249,6 +2262,15 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 for file in store.draft_files(desk.mailbox, desk.id).unwrap() {
                     let removing = mac.engine.remove_file(desk.mailbox, desk.id, file.id);
                     removing.await.unwrap();
+                }
+                // A forward has nothing in it only with the files that it began with.
+                for file in desk.first_files {
+                    let restoring = mac.engine.restore_file(desk.mailbox, desk.id, file);
+                    match restoring.await {
+                        // They were let go, or the draft has been sent or has gone.
+                        Ok(()) | Err(EngineError::NotFound) => {}
+                        Err(other) => panic!("{other:?}"),
+                    }
                 }
                 let emptied = mac.engine.delete_emptied_draft(desk.mailbox, desk.id);
                 emptied.await.unwrap();

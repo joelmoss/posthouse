@@ -707,7 +707,8 @@ impl Writes<'_> {
         is_removed: bool,
         now: i64,
     ) -> Result<bool> {
-        if Written::by_id(self.tx, mailbox_id, id)?.is_none()
+        if is_removed
+            && Written::by_id(self.tx, mailbox_id, id)?.is_none()
             && let Some(begun) = Written::begun(self.tx, mailbox_id, id)?
             && begun.files.iter().any(|kept| kept.id == file)
         {

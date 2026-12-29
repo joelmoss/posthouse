@@ -289,13 +289,27 @@ func aForwardThatCantBeBegunSaysWhy(error: EngineError, says: String) async thro
         return line.label.stringValue
     }
     #expect(
-        try await says([LeftOutFile(name: "Film\u{202E}vom.mov", size: 19_000_000)])
+        try await says([
+            LeftOutFile(name: "Film\u{202E}vom.mov", size: 19_000_000, why: .tooLarge)
+        ])
             == "“Filmvom.mov” (19 MB) isn’t attached, since a message can be up to 25 MB.")
     let two = [
-        LeftOutFile(name: "a.mov", size: 19_000_000), LeftOutFile(name: "b.zip", size: 9_500_000),
+        LeftOutFile(name: "a.mov", size: 19_000_000, why: .tooLarge),
+        LeftOutFile(name: "b.zip", size: 9_500_000, why: .tooLarge),
     ]
     #expect(
         try await says(two)
             == "2 of the original’s files aren’t attached, since a message can be up to 25 MB: "
             + "“a.mov” (19 MB) and “b.zip” (9.5 MB).")
+    // There can be thousands, so only some are named.
+    let many = (1...9).map { LeftOutFile(name: "\($0).txt", size: 1000, why: .tooMany) }
+    #expect(
+        try await says(many)
+            == "9 of the original’s files aren’t attached, since 300 files at most are forwarded: "
+            + "“1.txt” (1 KB), “2.txt” (1 KB), “3.txt” (1 KB), “4.txt” (1 KB), “5.txt” (1 KB), "
+            + "and 4 others.")
+    #expect(
+        try await says([two[0], many[0]])
+            == "2 of the original’s files aren’t attached, since a message can be up to 25 MB and "
+            + "300 files at most are forwarded: “a.mov” (19 MB) and “1.txt” (1 KB).")
 }

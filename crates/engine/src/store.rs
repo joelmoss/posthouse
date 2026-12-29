@@ -40,7 +40,7 @@ pub use labels::LabelRefusal;
 pub(crate) use outbox::NextSave;
 pub use outbox::{DropReason, DroppedAction, FlagDone, LabelChange, LabelsDone, Position};
 pub(crate) use replies::{Answered, Answering, Begun, People};
-pub use replies::{LeftOut, Quote, ReplyTo};
+pub use replies::{LeftOut, Quote, ReplyTo, WhyLeftOut};
 pub use sending::{RecipientField, SendRefusal, send_refusal};
 pub use writes::Writes;
 

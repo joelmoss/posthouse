@@ -1017,19 +1017,28 @@ pub struct OpenDraft {
     /// What it answers or forwards, if it does.
     #[uniffi(default = None)]
     pub quote: Option<Quote>,
-    /// The files of what it forwards that it was begun without, since the message would be too large
-    /// to send with them. The person is to be told. Only this Device knows, so there are none for a
+    /// The files of what it forwards that it was begun without, each with why. The person is to be told. Only this Device knows, so there are none for a
     /// forward that was begun on another.
     #[uniffi(default = [])]
     pub left_out: Vec<LeftOutFile>,
 }
 
-/// A file of the original that a forward has no room for.
+/// A file of the original that a forward was begun without.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LeftOutFile {
     pub name: String,
     /// In bytes.
     pub size: u64,
+    pub why: WhyLeftOut,
+}
+
+/// Why a forward was begun without a file of the original.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum WhyLeftOut {
+    /// The message would be too large to send with it.
+    TooLarge,
+    /// The 300 that a forward begins with at most came before it.
+    TooMany,
 }
 
 impl From<engine_store::LeftOut> for LeftOutFile {
@@ -1037,6 +1046,10 @@ impl From<engine_store::LeftOut> for LeftOutFile {
         LeftOutFile {
             name: file.name,
             size: file.size,
+            why: match file.why {
+                engine_store::WhyLeftOut::TooLarge => WhyLeftOut::TooLarge,
+                engine_store::WhyLeftOut::TooMany => WhyLeftOut::TooMany,
+            },
         }
     }
 }

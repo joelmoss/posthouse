@@ -7,7 +7,7 @@ use posthouse_mime::{Skim, SpanDecoder, decode_part, encode_lines, parse};
 fn had(raw: &[u8], part: &str, pieces: usize) -> Option<Vec<u8>> {
     let mut skim = Skim::default();
     raw.chunks(pieces).for_each(|piece| skim.push(piece));
-    let span = skim.finish().span(part)?;
+    let span = skim.finish().spans(&[part]).remove(0)?;
     let mut decoder = SpanDecoder::new(span.encoding);
     let mut had = Vec::new();
     for piece in raw[span.start as usize..span.end as usize].chunks(pieces) {
@@ -111,5 +111,35 @@ fn what_is_kept_is_small_however_long_the_parts_are() {
     raw.chunks(65_536).for_each(|piece| skim.push(piece));
     let skimmed = skim.finish();
     assert!(skimmed.kept_len() < 300_000, "{}", skimmed.kept_len());
-    assert!(skimmed.span("4").is_none());
+    assert_eq!(skimmed.spans(&["4"]), [None]);
+}
+
+/// Each multipart parts its parts by another line, and some of those begin with others.
+#[test]
+fn many_parts_take_no_time() {
+    let mut raw = b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n".to_vec();
+    let count = 100_000;
+    for at in 0..count {
+        let boundary = format!("{}x{at}", ["", "a", "ab"][at % 3]);
+        let part = format!(
+            "--outer\r\nContent-Type: multipart/mixed; boundary={boundary}\r\n\r\n\
+             --{boundary}\r\nContent-Type: application/pdf\r\n\r\n{at}\r\n--{boundary}--\r\n"
+        );
+        raw.extend_from_slice(part.as_bytes());
+    }
+    raw.extend_from_slice(b"--outer--\r\n");
+    let began = std::time::Instant::now();
+    let mut skim = Skim::default();
+    raw.chunks(65_536).for_each(|piece| skim.push(piece));
+    let skimmed = skim.finish();
+    // The parser stops at 10,000 parts.
+    let names: Vec<String> = (1..4990).map(|at| format!("{at}.1")).collect();
+    let names: Vec<&str> = names.iter().map(|name| &**name).collect();
+    for (at, span) in skimmed.spans(&names).into_iter().enumerate() {
+        let span = span.unwrap_or_else(|| panic!("no part {}.1", at + 1));
+        let holds = &raw[span.start as usize..span.end as usize];
+        assert_eq!(holds, at.to_string().as_bytes());
+    }
+    let took = began.elapsed();
+    assert!(took.as_secs() < 20, "it took {took:?}");
 }

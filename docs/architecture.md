@@ -770,8 +770,9 @@ supports macOS 26 and later.
   says so if the connection was lost. Closing it gives up. What came is kept, so asking again goes
   on from there. No draft opens until all of them are here.
 - **Too large.** The attachments that fit in 25 MB with the quote come along, in order. A line
-  above the list names the others, with the size of each, for as long as the draft is open on the
-  Mac that began it. On another Mac that isn't known.
+  above the list names the others, with the size of each, and says why. No more than 300 come along,
+  and it says that too. Of more than six it names five, and how many others there are. It is there
+  whenever the draft is open on the Mac that began it. On another Mac that isn't known.
 
 ### The attachments of a message
 

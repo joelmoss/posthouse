@@ -45,12 +45,22 @@ pub(crate) enum Answering {
     Forward,
 }
 
-/// A file of the original that a forward has no room for.
+/// A file of the original that a forward was begun without.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftOut {
     pub name: String,
     /// In bytes.
     pub size: u64,
+    pub why: WhyLeftOut,
+}
+
+/// Why a forward was begun without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WhyLeftOut {
+    /// The message would be too large to send with it.
+    TooLarge,
+    /// As many as a forward begins with came before it.
+    TooMany,
 }
 
 /// The original under a reply or a forward, to be shown and never changed.
@@ -90,7 +100,7 @@ pub(crate) struct People {
 }
 
 /// A Mailbox's Addresses, in lower case.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Own {
     pub(crate) primary: Option<String>,
     all: HashSet<String>,
@@ -671,7 +681,8 @@ impl Writes<'_> {
     }
 }
 
-/// Forgets what each draft was a reply to or a forward of that is no draft, for once nobody can go on with it.
+/// Forgets what each draft was a reply to or a forward of that is no draft, for once nobody can go
+/// on with it.
 pub(super) const FORGET_REPLIES: &str =
     "DELETE FROM replies WHERE id NOT IN (SELECT id FROM drafts)";
 

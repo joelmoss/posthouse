@@ -13,7 +13,9 @@ use posthouse_engine::store::{
 use posthouse_engine::sync::transport::{Method, Request};
 use posthouse_mime::{Draft, build_draft, read_draft_and_files};
 use posthouse_protocol::{Change, Flag, LabelRole, Message};
-use support::mac::{ANSWER, FORWARD, Mac, check_listed, original, read, subject_of};
+use support::mac::{
+    ANSWER, FORWARD, Mac, check_listed, original, original_with_file, read, subject_of,
+};
 use support::{problem, saves, sends, sha256, to};
 use uuid::Uuid;
 
@@ -2005,7 +2007,11 @@ async fn wait_at_random(mut random: fastrand::Rng) {
     let (first, since) = (format!("{kind}first {n}"), format!("{kind}typed since {n}"));
     let mut answered = None;
     if !kind.is_empty() {
-        let original = original();
+        let original = if kind == FORWARD {
+            original_with_file()
+        } else {
+            original()
+        };
         let role = LabelRole::Inbox;
         let original = mac.server.deliver_parsed(mac.mailbox, &original, role).id;
         mac.settle().await;

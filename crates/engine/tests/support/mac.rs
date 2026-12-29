@@ -429,6 +429,34 @@ pub fn original() -> Vec<u8> {
         .into()
 }
 
+/// [`original`] with these files, each a type and what it holds. The first is called `0.bin`.
+pub fn with_files(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let raw = String::from_utf8(original()).unwrap();
+    let (head, body) = raw.split_once("Content-Type: multipart/related").unwrap();
+    let mut raw = format!(
+        "{head}Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+         --m\r\nContent-Type: multipart/related{body}"
+    )
+    .into_bytes();
+    for (at, (kind, holds)) in files.iter().enumerate() {
+        let head = format!(
+            "\r\n--m\r\nContent-Type: {kind}\r\n\
+             Content-Disposition: attachment; filename={at}.bin\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n"
+        );
+        raw.extend_from_slice(head.as_bytes());
+        posthouse_mime::encode_lines(holds, &mut raw);
+    }
+    raw.extend_from_slice(b"\r\n--m--\r\n");
+    raw
+}
+
+/// [`original`] as the forwards of the tests that do things at random have it, with a file, which is
+/// downloaded as each begins.
+pub fn original_with_file() -> Vec<u8> {
+    with_files(&[("application/zip", &[7; 5000])])
+}
+
 /// What the picture in it holds.
 pub const LOGO: &[u8] = b"a logo";
 
@@ -484,18 +512,21 @@ pub const ANSWER: &str = "answer ";
 /// The same, for forwards.
 pub const FORWARD: &str = "forward ";
 
-/// What a letter with this text is about. Some replies keep the subject of what they answer.
+/// What a letter with this text is about. Some replies keep the subject of what they answer, and some
+/// forwards that of what they forward, which threading takes for the same.
 pub fn subject_of(text: &str) -> String {
-    let is_kept = text.starts_with(ANSWER) && text.ends_with(['0', '2', '4', '6', '8']);
-    if is_kept {
+    let is_kept = text.ends_with(['0', '2', '4', '6', '8']);
+    if is_kept && text.starts_with(ANSWER) {
         "Re: Lunch".into()
+    } else if is_kept && text.starts_with(FORWARD) {
+        "Fwd: Lunch".into()
     } else {
         format!("About {text}")
     }
 }
 
-/// Every Thread that Drafts lists has a draft to show, none shows in two of them, and none of these Messages is a draft that
-/// it doesn't list.
+/// Every Thread that Drafts lists has a draft to show, none shows in two of them, and none of these
+/// Messages is a draft that it doesn't list.
 pub fn check_listed(store: &Store, drafts: View, trash: Uuid, messages: &[Uuid]) {
     let is_draft = |m: &Message| m.labels.contains(&drafts.label_id) && !m.labels.contains(&trash);
     let wrong = || -> Option<String> {

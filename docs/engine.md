@@ -560,14 +560,16 @@ said of replies holds, but for this:
   goes on after a lost connection as [an attachment's download](#attachments-of-a-message) does.
   Once some has come, that goes for the files yet to begin too. Nothing is attached until all of it
   has come, and the forward begins only with every file it should have.
+- **No more than 300 files** come along, as with the quote's pictures, since each is one more to
+  download and to keep. The rest are in `left_out` too, as `TooMany`.
 - **Giving up** is `cancel_beginning(id)`, and `begin_forward` then fails with `Cancelled`. The
   download stops, unless the reader waits for it too. What came is kept for the next time. Both
   calls are for replies as well, which can wait for a picture.
 - **What doesn't fit.** The quote counts first, then each file in order that there is still room
   for, with 64 KiB kept for the people and the text. The others stay behind, aren't downloaded, and
-  are named in `left_out`, for the app to say before it is sent. That is kept here with the
-  forward, and nothing in the message says so. So a forward opened from its raw message, as on
-  another Device, has nothing in `left_out`.
+  are named in `left_out`, each with why, for the app to say before it is sent. That is kept here
+  with the forward, and nothing in the message says so. So a forward opened from its raw message,
+  as on another Device, has nothing in `left_out`.
 
 ### What is quoted
 

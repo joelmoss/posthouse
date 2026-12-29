@@ -487,12 +487,18 @@ fn decoded(part: &MessagePart<'_>) -> DecodedPart {
     }
 }
 
-/// The type of the part with this number, with its parameters, such as `text/csv;
-/// charset=windows-1252`. Its bare type if a draft's file can't have those ([`DraftFile`]).
-pub fn full_type(raw: &[u8], number: &str) -> Option<String> {
-    let message = MessageParser::new().parse(raw)?;
-    let part = find_part(&message.root(), number)?;
-    Some(draft::full_type(&part).unwrap_or_else(|| content_type(&part)))
+/// The type of each part with one of these numbers, with its parameters, such as `text/csv;
+/// charset=windows-1252`. Its bare type if a draft's file can't have those ([`DraftFile`]). `None`
+/// where there is no such part, or it is one of a message forwarded inside this. The message is
+/// parsed once.
+pub fn full_types(raw: &[u8], numbers: &[&str]) -> Vec<Option<String>> {
+    let Some(message) = MessageParser::new().parse(raw) else {
+        return vec![None; numbers.len()];
+    };
+    let leaves: HashMap<String, MessagePart<'_>> =
+        leaf_parts(&message.root()).into_iter().collect();
+    let full = |part| draft::full_type(part).unwrap_or_else(|| content_type(part));
+    numbers.iter().map(|n| leaves.get(*n).map(full)).collect()
 }
 
 /// Decodes an attachment from its span alone, where `encoded` is

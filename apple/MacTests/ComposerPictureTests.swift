@@ -153,7 +153,8 @@ func aForwardLooksRight(appearance: NSAppearance.Name) async throws {
     var kept: [ComposerViewController] = []
     for (x, width, points) in [(0, 380, 13), (381, 640, 17)] as [(CGFloat, CGFloat, CGFloat)] {
         let isSmall = points == 13
-        let leftOut = [LeftOutFile(name: "Film of the whole site, final cut.mov", size: 19_200_000)]
+        let film = "Film of the whole site, final cut.mov"
+        let leftOut = [LeftOutFile(name: film, size: 19_200_000, why: .tooLarge)]
         var draft = aForward(leftOut: isSmall ? leftOut : [], html: "")
         if !isSmall {
             draft.content.to = "cat@example.org"

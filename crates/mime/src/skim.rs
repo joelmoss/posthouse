@@ -4,9 +4,12 @@
 //! part. What is left has the same parts as the message, so the parser says where each lies. A
 //! [`SpanDecoder`] then decodes one a piece at a time.
 
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound;
+
 use mail_parser::{Encoding, MessageParser};
 
-use super::{AttachmentSpan, TransferEncoding, find_part, span_of};
+use super::{AttachmentSpan, TransferEncoding, leaf_parts, span_of};
 
 /// How much is kept of the start of each part, in bytes. The headers of a message inside it are
 /// there, so that is still read as one.
@@ -23,8 +26,8 @@ const DECODED: usize = 64 * 1024;
 pub struct Skim {
     kept: Vec<u8>,
     cuts: Vec<Cut>,
-    /// What each multipart says parts its parts.
-    boundaries: Vec<Vec<u8>>,
+    /// What each multipart says parts its parts, but for any that begins with another.
+    boundaries: BTreeSet<Vec<u8>>,
     /// Where in `kept` the body of the part at hand begins, or `None` within its headers.
     body: Option<usize>,
     /// Where in `kept` its headers do.
@@ -102,7 +105,15 @@ impl Skim {
     /// Whether the line is one that parts two parts, or ends the last.
     fn parts(&self, line: &[u8]) -> bool {
         let named = line.strip_prefix(b"--");
-        named.is_some_and(|named| self.boundaries.iter().any(|b| named.starts_with(b)))
+        named.is_some_and(|named| self.is_begun_by_boundary(named))
+    }
+
+    /// Whether a boundary is what this begins with. As none begins with another, only the last that
+    /// sorts before it can be. A message can have hundreds of thousands.
+    fn is_begun_by_boundary(&self, named: &[u8]) -> bool {
+        let up_to = (Bound::Unbounded, Bound::Included(named));
+        let last = self.boundaries.range::<[u8], _>(up_to).next_back();
+        last.is_some_and(|boundary| named.starts_with(boundary))
     }
 
     fn take_body(&mut self, line: &[u8]) {
@@ -144,8 +155,19 @@ impl Skim {
             let content_type = message.root().root_part().content_type()?;
             Some(content_type.attribute("boundary")?.as_bytes().to_vec())
         });
-        self.boundaries
-            .extend(boundary.filter(|boundary| !boundary.is_empty()));
+        let Some(boundary) = boundary.filter(|boundary| !boundary.is_empty()) else {
+            return;
+        };
+        if self.is_begun_by_boundary(&boundary) {
+            return;
+        }
+        let from = (Bound::Included(&*boundary), Bound::Unbounded);
+        let longer = self.boundaries.range::<[u8], _>(from);
+        let longer = longer.take_while(|other| other.starts_with(&boundary));
+        for other in longer.cloned().collect::<Vec<_>>() {
+            self.boundaries.remove(&other);
+        }
+        self.boundaries.insert(boundary);
     }
 }
 
@@ -155,16 +177,30 @@ impl Skimmed {
         self.kept.len()
     }
 
-    /// Where the part with this number lies in the message. `None` if there is no such part.
-    pub fn span(&self, part: &str) -> Option<AttachmentSpan> {
-        let message = MessageParser::new().parse(&self.kept)?;
-        let found = find_part(&message.root(), part)?;
-        let mut span = span_of(part.to_owned(), &found);
-        for end in [&mut span.start, &mut span.end] {
-            let cuts = self.cuts.iter().take_while(|cut| (cut.at as u64) < *end);
-            *end += cuts.map(|cut| cut.len).sum::<u64>();
-        }
-        Some(span)
+    /// Where each part with one of these numbers lies in the message. `None` where there is no such
+    /// part, or it is one of a message forwarded inside this. What was kept is parsed once.
+    pub fn spans(&self, parts: &[&str]) -> Vec<Option<AttachmentSpan>> {
+        let Some(message) = MessageParser::new().parse(&self.kept) else {
+            return vec![None; parts.len()];
+        };
+        let leaves: HashMap<_, _> = leaf_parts(&message.root()).into_iter().collect();
+        let mut cut = 0;
+        let cuts = self.cuts.iter().map(|one| {
+            cut += one.len;
+            (one.at as u64, cut)
+        });
+        let cuts: Vec<(u64, u64)> = cuts.collect();
+        let in_message = |at: u64| {
+            let before = cuts.partition_point(|(cut_at, _)| *cut_at < at);
+            at + before.checked_sub(1).map_or(0, |last| cuts[last].1)
+        };
+        let span = |number: &&str| {
+            let mut span = span_of((*number).to_owned(), leaves.get(*number)?);
+            span.start = in_message(span.start);
+            span.end = in_message(span.end);
+            Some(span)
+        };
+        parts.iter().map(span).collect()
     }
 }
 

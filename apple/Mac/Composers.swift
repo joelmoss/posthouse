@@ -254,7 +254,8 @@ final class Composers {
             session.makeQuoteWebView(for: draft.id, in: mailboxID).map { (quote, $0) }
         }
         let controller = ComposerWindowController(
-            keeper: keeper, content: draft.content, quote: quote, leftOut: draft.leftOut, address: address,
+            keeper: keeper, content: draft.content, quote: quote, leftOut: draft.leftOut,
+            address: address,
             refusal: { [weak session] in session?.engine?.sendRefusal(content: $0) })
         if let ask { controller.ask = ask }
         // A file dragged from a message here has as long as its download goes on.
