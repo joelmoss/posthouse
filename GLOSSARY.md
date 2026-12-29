@@ -79,9 +79,12 @@ _Avoid_: Verification, scan, poll
 Something the domain checks found about a Domain that a person should look
 at: a blocklist listing, a blocklist lookup that kept failing, or a domain
 registered recently or at a date its registry won't say. Raised at sign-up
-or by a Job, and resolved by Posthouse's staff. A listing as an abused
-legitimate domain is let through. A listing as spam, phishing, malware or
-botnet, or a lookup that kept failing, stops a Domain becoming Verified.
+or by a Job, and decided by Posthouse's staff: it is open until they clear it or
+decide against the Domain. A Domain with an open one is **in review**, and with
+one decided against it is **refused**. Neither can send. A listing as an abused
+legitimate domain doesn't stop a Domain becoming Verified. A listing as spam,
+phishing, malware or botnet, or a lookup that kept failing, does until it is
+cleared.
 _Avoid_: Flag (that is on Messages), report, alert
 
 **Address**:

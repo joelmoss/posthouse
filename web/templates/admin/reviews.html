@@ -1,0 +1,55 @@
+{% extends "admin/layout.html" %}
+{% block title %}Reviews{% endblock %}
+{% block on_reviews %} aria-current="page"{% endblock %}
+{% block content %}
+<h1>Reviews</h1>
+<p class="lede">What the checks found about a Domain that a person should look at. A Domain with an open Review can't send, and its waiting mail is held. Times are in UTC.</p>
+{% if let Some(done) = done %}<p class="notice good" role="status">{% if *done == Choice::Clear %}The Review is cleared.{% else %}The Domain was decided against. Its waiting Deliveries have failed, and their senders are being told.{% endif %}</p>{% endif %}
+{% if page == 1 || !open.is_empty() %}
+<section aria-labelledby="open-title">
+  <h2 id="open-title">Open</h2>
+  {% if open.is_empty() %}<p class="nothing">No Reviews are open.</p>{% endif %}
+  {% for review in open %}
+  <article class="item" aria-labelledby="open-{{ loop.index }}">
+    <header class="item-head">
+      <h3 id="open-{{ loop.index }}"><a href="/reviews/{{ review.id }}">{{ review.domain }}</a></h3>
+    </header>
+    <dl class="entries">
+      <div class="field-row"><dt>Found</dt><dd>{{ review.found() }}</dd></div>
+      <div class="field-row"><dt>When</dt><dd>{{ review.raised_at }}</dd></div>
+      <div class="field-row"><dt>Workspace</dt><dd>{{ review.workspace }}</dd></div>
+      <div class="field-row"><dt>Stage</dt><dd>{{ review.stage_name() }}</dd></div>
+      <div class="field-row"><dt>Waiting Deliveries</dt><dd>{{ review.waiting }}</dd></div>
+    </dl>
+  </article>
+  {% endfor %}
+</section>
+{% endif %}
+{% if page > 1 || !decided.is_empty() || !more %}
+<section class="{% if page == 1 || !open.is_empty() %}results{% endif %}" aria-labelledby="decided-title">
+  <h2 id="decided-title">Decided</h2>
+  {% if decided.is_empty() %}<p class="nothing">{% if page > 1 %}There are no more Reviews.{% else %}No Reviews have been decided yet.{% endif %}</p>{% endif %}
+  {% for review in decided %}
+  <article class="item" aria-labelledby="decided-{{ loop.index }}">
+    <header class="item-head">
+      <h3 id="decided-{{ loop.index }}"><a href="/reviews/{{ review.id }}">{{ review.domain }}</a></h3>
+      <span class="badge{% if !review.is_cleared() %} dead{% endif %}">{{ review.progress_name() }}</span>
+    </header>
+    <dl class="entries">
+      <div class="field-row"><dt>Found</dt><dd>{{ review.found() }}</dd></div>
+      {% if let Some(at) = review.decided_at %}<div class="field-row"><dt>Decided</dt><dd>{{ at }}</dd></div>{% endif %}
+      <div class="field-row"><dt>Who and why</dt><dd>{{ review.decided_by() }}</dd></div>
+      <div class="field-row"><dt>Workspace</dt><dd>{{ review.workspace }}</dd></div>
+      <div class="field-row"><dt>Stage</dt><dd>{{ review.stage_name() }}</dd></div>
+    </dl>
+  </article>
+  {% endfor %}
+</section>
+{% endif %}
+{% if page > 1 || more %}
+<nav class="paging" aria-label="More Reviews">
+  {% if page > 1 %}<a class="button secondary" href="/reviews?page={{ page - 1 }}">Back</a>{% endif %}
+  {% if more %}<a class="button secondary" href="/reviews?page={{ page + 1 }}">More</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

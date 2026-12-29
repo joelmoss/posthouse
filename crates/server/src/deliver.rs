@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::address::{self, BaseAddress};
 use crate::audit::{self, Actor};
+use crate::checks::reviews::Hold;
 use crate::daily_limit::{self, DailyLimits};
 use crate::delivery_report;
 use crate::dkim::signing::{SIGNING, Signer};
@@ -30,12 +31,14 @@ use crate::suppressed;
 /// The job that hands a Delivery to the outbound Postfix.
 pub const DELIVER_JOB: &str = "deliver";
 /// How long a held Delivery waits before the job looks again. Allowing the
-/// Workspace to send brings it forward.
+/// Workspace to send brings it forward, and so does clearing its Domain's
+/// Reviews.
 const LOOK_AGAIN: Duration = Duration::from_secs(5 * 60);
 
 /// How long a Delivery is tried for, as Postfix's own queue does. Time held
 /// because its Domain isn't Sending-ready counts, so old mail doesn't go out
-/// weeks later. Time its Workspace was paused doesn't.
+/// weeks later. Time its Workspace was paused, or its Domain in review,
+/// doesn't.
 const TRY_FOR: Duration = Duration::from_secs(5 * 24 * 60 * 60);
 /// How long it may fail to go before Joel is told.
 const LATE: Duration = Duration::from_secs(60 * 60);
@@ -86,6 +89,10 @@ pub enum Refused {
     NotSendingReady,
     /// The Workspace hasn't been allowed to send, or was paused.
     NotAllowed,
+    /// The From Address's Domain has an open Review.
+    InReview,
+    /// A person decided against the From Address's Domain.
+    DomainRefused,
     /// These of its recipients are Suppressed addresses of the Workspace.
     Suppressed(Addresses),
     /// It would take the Workspace past its limit for today.
@@ -136,6 +143,12 @@ impl fmt::Display for Refused {
             Self::NotAllowed => {
                 f.write_str("the Workspace isn't allowed to send, or its sending is paused")
             }
+            Self::InReview => f.write_str(
+                "the From Address's Domain is being looked at, and can send once that is done",
+            ),
+            Self::DomainRefused => f.write_str(
+                "it was decided that the From Address's Domain can't send mail with Posthouse",
+            ),
             Self::Suppressed(Addresses(addresses)) => write!(
                 f,
                 "earlier mail to {} of its recipients was refused since the address doesn't exist, \
@@ -239,12 +252,14 @@ pub(crate) struct SentFrom {
 }
 
 /// Checks that the message may be sent now, from this Mailbox if one is given, and says where it is
-/// sent from. Whatever makes a Delivery asks this in the transaction that makes it, so that a pause
-/// or a Domain dropping back that came first counts. One that comes later holds the Delivery.
+/// sent from. Whatever makes a Delivery asks this in the transaction that makes it, so that a pause,
+/// a Review or a Domain dropping back that came first counts. One that comes later holds the
+/// Delivery.
 ///
 /// It takes the Workspace's row for itself, even if it then refuses. Filing a report that suppresses
 /// an address does too, so one that came first counts, whichever Mailbox it is for. And the
-/// Workspace's sends take turns to be counted (`daily_limit::count`).
+/// Workspace's sends take turns to be counted (`daily_limit::count`). So does deciding a Review, so
+/// one decided against meanwhile fails this Delivery with the others.
 pub(crate) async fn may_send(
     conn: &mut PgConnection,
     envelope: &Envelope,
@@ -253,7 +268,8 @@ pub(crate) async fn may_send(
     // Several Workspaces can have one Unverified Domain, so without a Mailbox it is nobody's.
     let from = sqlx::query!(
         r#"SELECT a.workspace_id, a.mailbox_id, w.sending_allowed,
-                  d.stage IN ('sending_ready', 'receiving') AS "sending_ready!"
+                  d.stage IN ('sending_ready', 'receiving') AS "sending_ready!",
+                  held_by_review(d.id) AS hold
            FROM addresses a
            JOIN domains d ON d.id = a.domain_id
            JOIN workspaces w ON w.id = a.workspace_id
@@ -270,6 +286,11 @@ pub(crate) async fn may_send(
     .ok_or(Refused::NoSuchAddress)?;
     if !from.sending_allowed {
         return Err(Refused::NotAllowed);
+    }
+    match Hold::parse(from.hold.as_deref()) {
+        Some(Hold::Refused) => return Err(Refused::DomainRefused),
+        Some(Hold::InReview) => return Err(Refused::InReview),
+        None => {}
     }
     if !from.sending_ready {
         return Err(Refused::NotSendingReady);
@@ -659,7 +680,10 @@ async fn deliver(
                       WHERE workspace_id = d.workspace_id
                         AND name = lower(split_part(d.sender, '@', 2))
                         AND stage IN ('sending_ready', 'receiving')
-                  ) AS "sending_ready!"
+                  ) AS "sending_ready!",
+                  (SELECT held_by_review(id) FROM domains
+                   WHERE workspace_id = d.workspace_id
+                     AND name = lower(split_part(d.sender, '@', 2))) AS hold
            FROM deliveries d JOIN workspaces w ON w.id = d.workspace_id
            WHERE d.id = $1"#,
         delivery_id
@@ -681,6 +705,18 @@ async fn deliver(
     if !row.sending_on {
         // `sending::turn_on` begins its 5 days.
         tracing::debug!(%delivery_id, "a Delivery is held: sending is off");
+        jobs::queue(conn, self::job(delivery_id, LOOK_AGAIN)).await?;
+        return Ok(());
+    }
+    let hold = Hold::parse(row.hold.as_deref());
+    if hold == Some(Hold::Refused) {
+        // `reviews::decide` fails those that wait. This one came back to waiting since, as when
+        // Postfix refused it for now, or Joel resent it.
+        return refuse(db, delivery_id).await;
+    }
+    if hold == Some(Hold::InReview) {
+        // `reviews::decide` takes the time it was held off its 5 days.
+        tracing::debug!(%delivery_id, "a Delivery is held: its Domain is in review");
         jobs::queue(conn, self::job(delivery_id, LOOK_AGAIN)).await?;
         return Ok(());
     }
@@ -880,15 +916,30 @@ async fn stored(
 /// Marks a waiting Delivery as being handed over, for the `handover`th time.
 /// Nothing is marked if it isn't waiting any more, if another run has marked
 /// it since this one read it, or if its Workspace was paused, or its Domain
-/// dropped back or lost the key the message is signed with, meanwhile. Nor is
-/// anything marked unless sending is on in the history the database is in, so
-/// nothing goes from one that was restored.
+/// dropped back, came to be in review or lost the key the message is signed
+/// with, meanwhile. Nor is anything marked unless sending is on in the history
+/// the database is in, so nothing goes from one that was restored.
+///
+/// It shares the Domain's row, which opening a Review takes (`reviews::raise`),
+/// and looks for one only then. A single statement would look as it began: a
+/// Review that committed while it waited for the Delivery would go unseen.
 async fn mark(
     db: &PgPool,
     delivery_id: Uuid,
     handover: i32,
     public_key: &str,
 ) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query!(
+        "SELECT m.id FROM domains m
+         JOIN deliveries d ON d.workspace_id = m.workspace_id
+                          AND m.name = lower(split_part(d.sender, '@', 2))
+         WHERE d.id = $1
+         FOR SHARE OF m",
+        delivery_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
     let marked = sqlx::query!(
         "UPDATE deliveries d
          SET state = 'handing_over', state_changed_at = now(), handovers = $2
@@ -901,14 +952,16 @@ async fn mark(
                WHERE domains.workspace_id = d.workspace_id
                  AND name = lower(split_part(d.sender, '@', 2))
                  AND stage IN ('sending_ready', 'receiving')
+                 AND held_by_review(domains.id) IS NULL
                  AND k.selector = $3 AND k.public_key = $4)",
         delivery_id,
         handover,
         SIGNING,
         public_key
     )
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(marked.rows_affected() > 0)
 }
 
@@ -1033,6 +1086,30 @@ pub(crate) async fn doubt_all(conn: &mut PgConnection) -> sqlx::Result<u64> {
 /// Fails a Delivery that has been tried for as long as it may be, and tells
 /// Joel, and its sender.
 async fn give_up(db: &PgPool, delivery_id: Uuid) -> Result<(), jobs::Error> {
+    if fail(db, delivery_id, delivery_report::job(delivery_id)).await? {
+        tracing::error!(%delivery_id, "a Delivery failed: it couldn't go for 5 days");
+    }
+    Ok(())
+}
+
+/// Fails a Delivery whose Domain was decided against, and tells its sender. A
+/// person decided it, so it is no error.
+async fn refuse(db: &PgPool, delivery_id: Uuid) -> Result<(), jobs::Error> {
+    if fail(
+        db,
+        delivery_id,
+        delivery_report::job_for_refused(delivery_id),
+    )
+    .await?
+    {
+        tracing::info!(%delivery_id, "a Delivery failed: its Domain was decided against");
+    }
+    Ok(())
+}
+
+/// Fails a Delivery if it is waiting, and queues the job that tells its sender.
+/// Returns whether it did.
+async fn fail(db: &PgPool, delivery_id: Uuid, report: NewJob) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
     let changed = sqlx::query!(
         "UPDATE deliveries SET state = 'failed', state_changed_at = now()
@@ -1041,12 +1118,12 @@ async fn give_up(db: &PgPool, delivery_id: Uuid) -> Result<(), jobs::Error> {
     )
     .execute(&mut *tx)
     .await?;
-    if changed.rows_affected() > 0 {
-        jobs::queue(&mut tx, delivery_report::job(delivery_id)).await?;
-        tx.commit().await?;
-        tracing::error!(%delivery_id, "a Delivery failed: it couldn't go for 5 days");
+    if changed.rows_affected() == 0 {
+        return Ok(false);
     }
-    Ok(())
+    jobs::queue(&mut tx, report).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Tells Joel, once, that a Delivery still hasn't gone.

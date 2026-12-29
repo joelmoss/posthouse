@@ -1,0 +1,156 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, d.name AS domain, w.id AS workspace_id, w.name AS workspace, d.stage,\n                  r.reason, r.details, r.state,\n                  to_char(r.raised_at AT TIME ZONE 'UTC', 'FMDD Mon YYYY, HH24:MI:SS')\n                      AS \"raised_at!\",\n                  to_char(r.decided_at AT TIME ZONE 'UTC', 'FMDD Mon YYYY, HH24:MI:SS')\n                      AS decided_at,\n                  (SELECT e.actor FROM audit_entries e\n                   WHERE e.table_name = 'domain_reviews' AND e.row_id = r.id::text\n                     AND e.action = 'update' AND e.after ? 'state'\n                   ORDER BY e.at DESC LIMIT 1) AS actor,\n                  (SELECT count(*) FROM deliveries q\n                   WHERE q.workspace_id = d.workspace_id AND q.state = 'waiting'\n                     AND lower(split_part(q.sender, '@', 2)) = d.name) AS \"waiting!\",\n                  d.dbl_clean_at IS NOT NULL AS \"dbl_clean!\",\n                  (SELECT CASE WHEN bool_or(o.state = 'decided_against') THEN 'refused'\n                               WHEN bool_or(o.state = 'open') THEN 'in_review' END\n                   FROM domain_reviews o\n                   WHERE o.domain_id = r.domain_id AND o.id <> r.id) AS others\n           FROM domain_reviews r\n           JOIN domains d ON d.id = r.domain_id\n           JOIN workspaces w ON w.id = r.workspace_id\n           WHERE $1::uuid IS NULL OR r.id = $1\n           ORDER BY r.state <> 'open', CASE WHEN r.state = 'open' THEN r.raised_at END,\n                    r.decided_at DESC, r.id\n           LIMIT $2 OFFSET $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domain_reviews",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "domain",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "workspace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "workspaces",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "workspace",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workspaces",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "stage",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "stage"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domain_reviews",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "details",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "domain_reviews",
+            "name": "details"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domain_reviews",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "raised_at!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "decided_at",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "actor",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "waiting!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "dbl_clean!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "others",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d48cbd638838e573568aa3da70e8d2c4f9ffb1461c99b130f66427fee4c3d924"
+}

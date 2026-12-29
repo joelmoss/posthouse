@@ -12,7 +12,7 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::Operator;
+use super::{Operator, REASON_LENGTH, wrong_with_reason};
 use crate::jobs::{self, RunAgain};
 use crate::state::AppState;
 use crate::web::{PageError, render};
@@ -20,9 +20,6 @@ use crate::{checks, deliver, dkim, storage};
 
 /// How many jobs a page holds.
 const PAGE: usize = 50;
-
-/// The longest reason for running a job again, in characters.
-const REASON_LENGTH: usize = 200;
 
 /// The kinds of job that never read mail, so their keys, payloads and errors
 /// can't hold any. Those of any other kind aren't shown: an error can quote
@@ -295,16 +292,7 @@ pub async fn run_again(
     let Form(form) =
         form.map_err(|_| PageError::new(StatusCode::BAD_REQUEST, "We couldn't read that form."))?;
     let reason = form.reason.trim();
-    let error = if reason.is_empty() {
-        Some("Say why you're running it again.".to_owned())
-    } else if reason.chars().count() > REASON_LENGTH {
-        Some(format!("Keep the reason to {REASON_LENGTH} characters."))
-    } else if reason.chars().any(char::is_control) {
-        Some("Keep the reason to one line of plain text.".to_owned())
-    } else {
-        None
-    };
-    if let Some(error) = error {
+    if let Some(error) = wrong_with_reason(reason, "Say why you're running it again.") {
         return with_problem(&state.db, &id, StatusCode::UNPROCESSABLE_ENTITY, |page| {
             page.reason = reason.to_owned();
             page.error = Some(error);

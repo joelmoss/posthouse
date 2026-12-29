@@ -1,5 +1,5 @@
 //! The admin pages (docs/adr/0029): who is let in, the audit trail's filters,
-//! the job queue, and running a dead job again.
+//! the job queue, running a dead job again, and deciding a Review.
 
 mod common;
 
@@ -7,11 +7,13 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::reports::{Listening, NO_SUCH, report_on};
+use common::reviews;
 use common::sender::{MESSAGE, Sender};
 use common::web::{Page, load, sign_up};
 use common::{PASSWORD, app, setup};
 use posthouse_server::admin::{self, Listener, Settings};
 use posthouse_server::audit::Actor;
+use posthouse_server::checks::reviews::{Reason, raise};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, DELIVER_JOB, Settle};
 use posthouse_server::jobs::{self, Kinds, NewJob, Ran, RunAgain};
@@ -53,16 +55,21 @@ async fn open(db: &PgPool, path: &str) -> Page {
     load(&pages(db), request).await
 }
 
-async fn run_again_from(db: &PgPool, id: Uuid, reason: &str, origin: Option<&str>) -> Page {
+/// Submits a form that holds only a reason.
+async fn post_reason(db: &PgPool, path: &str, reason: &str, origin: Option<&str>) -> Page {
     let body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("reason", reason)
         .finish();
-    let mut request = from(OPERATOR, "POST", &format!("/jobs/{id}/run-again"))
+    let mut request = from(OPERATOR, "POST", path)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
     if let Some(origin) = origin {
         request = request.header(header::ORIGIN, origin);
     }
     load(&pages(db), request.body(Body::from(body)).unwrap()).await
+}
+
+async fn run_again_from(db: &PgPool, id: Uuid, reason: &str, origin: Option<&str>) -> Page {
+    post_reason(db, &format!("/jobs/{id}/run-again"), reason, origin).await
 }
 
 async fn run_again(db: &PgPool, id: Uuid, reason: &str) -> Page {
@@ -1102,6 +1109,271 @@ async fn a_job_queued_with_the_same_key_while_this_waits_leaves_one_pending(db: 
     assert_eq!(run_again_during(&db, id, other).await, RunAgain::Busy);
     assert!(is_dead(&db, id).await);
     assert!(job_entries(&db).await.is_empty());
+}
+
+// Reviews.
+
+/// Decides the Review on its page, as `clear` or `decide-against`.
+async fn decide(db: &PgPool, review: Uuid, decision: &str, reason: &str) -> Page {
+    let path = format!("/reviews/{review}/{decision}");
+    post_reason(db, &path, reason, Some(ORIGIN)).await
+}
+
+/// Opens a Review of a new Domain with this name, in a Workspace of its own, that found this.
+async fn review_of(db: &PgPool, name: &str, reason: Reason, details: Value) -> Uuid {
+    let mut conn = setup(db).await;
+    let domain: Uuid = sqlx::query_scalar(
+        "WITH w AS (INSERT INTO workspaces (name) VALUES ('Workspace of ' || $1) RETURNING id)
+         INSERT INTO domains (workspace_id, name) SELECT id, $1 FROM w RETURNING id",
+    )
+    .bind(name)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    raise(&mut conn, domain, reason, details).await.unwrap();
+    sqlx::query_scalar("SELECT id FROM domain_reviews WHERE domain_id = $1")
+        .bind(domain)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// Asserts that the page has each of these, one after another.
+#[track_caller]
+fn assert_in_order(page: &Page, wanted: &[&str]) {
+    let mut rest = page.text.as_str();
+    for wanted in wanted {
+        let Some((_, after)) = rest.split_once(wanted) else {
+            panic!("no {wanted:?} where it should be: {}", page.text);
+        };
+        rest = after;
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn reviews_are_listed_the_open_ones_first_and_say_what_was_found(db: PgPool) {
+    let empty = open(&db, "/reviews").await;
+    assert_in_order(
+        &empty,
+        &["No Reviews are open", "No Reviews have been decided"],
+    );
+
+    let found = [
+        (
+            Reason::DblListed,
+            json!({ "name": "registered.test", "listing": "phishing" }),
+            "Spamhaus&#39;s domain blocklist has registered.test for phishing.",
+        ),
+        (
+            Reason::DblAbused,
+            json!({ "name": "two.test", "listing": "abused_spam" }),
+            "has two.test as a legitimate domain that was abused to send spam.",
+        ),
+        (
+            Reason::DblUnknown,
+            json!({ "last_error": "it failed" }),
+            "look three.test up in Spamhaus&#39;s domain blocklist",
+        ),
+        (
+            Reason::NewDomain,
+            json!({ "registered_domain": "four.test", "registered_at": "2026-12-01T00:00:00Z" }),
+            "four.test was registered on 2026-12-01, less than 30 days",
+        ),
+        (
+            Reason::AgeUnknown,
+            json!({ "why": "its registry has no RDAP server" }),
+            "when five.test was registered: its registry has no RDAP server.",
+        ),
+    ];
+    let names = [
+        "one.test",
+        "two.test",
+        "three.test",
+        "four.test",
+        "five.test",
+    ];
+    let mut ids = Vec::new();
+    for (name, (reason, details, _)) in names.iter().zip(&found) {
+        ids.push(review_of(&db, name, *reason, details.clone()).await);
+    }
+    let page = open(&db, "/reviews").await;
+    for (name, (_, _, says)) in names.iter().zip(&found) {
+        let workspace = format!("Workspace of {name}");
+        assert_in_order(
+            &page,
+            &[&format!(">{name}</a>"), says, &workspace, "Unverified"],
+        );
+    }
+    let in_order: Vec<String> = names.iter().map(|name| format!(">{name}</a>")).collect();
+    let in_order: Vec<&str> = in_order.iter().map(String::as_str).collect();
+    assert_in_order(&page, &in_order);
+
+    decide(&db, ids[1], "clear", "we have talked").await;
+    decide(&db, ids[2], "decide-against", "a known spammer").await;
+    assert_in_order(
+        &open(&db, "/reviews").await,
+        &[
+            "Open",
+            ">one.test</a>",
+            ">five.test</a>",
+            "Decided",
+            ">three.test</a>",
+            "Decided against",
+            "operator@example.com: a known spammer",
+            ">two.test</a>",
+            "Cleared",
+            "operator@example.com: we have talked",
+        ],
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_review_says_how_much_mail_waits_and_nothing_about_it(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    for _ in 0..2 {
+        joel.send(MESSAGE).await.unwrap();
+    }
+    let review = reviews::open(&db, Reason::NewDomain).await;
+
+    let list = open(&db, "/reviews").await;
+    let page = open(&db, &format!("/reviews/{review}")).await;
+
+    assert_in_order(&list, &["Waiting Deliveries", "<dd>2</dd>"]);
+    assert_in_order(
+        &page,
+        &["The 2 Deliveries that wait fail, and can't be brought back"],
+    );
+    for page in [list, page] {
+        for hidden in ["ann@", "bob@", "cat@", "joel@", "Lunch", "Hello"] {
+            assert!(!page.text.contains(hidden), "{hidden}: {}", page.text);
+        }
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_review_is_decided_with_a_reason_by_the_one_who_is_signed_in(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    let review = reviews::open(&db, Reason::NewDomain).await;
+    let state = async || {
+        sqlx::query_scalar::<_, String>("SELECT state FROM domain_reviews")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+
+    for decision in ["clear", "decide-against"] {
+        for reason in ["", "  \t ", &"x".repeat(201), "one\ntwo"] {
+            let page = decide(&db, review, decision, reason).await;
+            assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY);
+            // Only the form that was sent says so.
+            assert_eq!(page.text.matches("aria-invalid").count(), 1);
+        }
+        let path = format!("/reviews/{review}/{decision}");
+        let elsewhere = post_reason(&db, &path, "x", Some("https://example.net")).await;
+        assert_eq!(elsewhere.status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(state().await, "open");
+
+    let done = decide(&db, review, "decide-against", " a known spammer ").await;
+    assert_eq!(done.location(), "/reviews?done=decide-against");
+    assert_eq!(state().await, "decided_against");
+    assert_eq!(joel.state(delivery).await, "failed");
+    let trail = open(&db, "/audit?table=domain_reviews").await;
+    for shown in [
+        "operator: operator@example.com: a known spammer",
+        "decided_against",
+        "decided_at",
+        "100.64.0.7",
+    ] {
+        assert!(trail.text.contains(shown), "{shown}: {}", trail.text);
+    }
+    assert!(!trail.text.contains("not shown"), "{}", trail.text);
+
+    // It can be cleared, but not decided against again.
+    let page = open(&db, &format!("/reviews/{review}")).await;
+    assert!(page.text.contains("/clear\""), "{}", page.text);
+    assert!(!page.text.contains("/decide-against\""), "{}", page.text);
+    let done = decide(&db, review, "clear", "they were hacked").await;
+    assert_eq!(done.location(), "/reviews?done=clear");
+    assert_eq!(state().await, "cleared");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_second_to_decide_a_review_is_told_what_the_first_did(db: PgPool) {
+    let review = review_of(&db, "one.test", Reason::NewDomain, json!({})).await;
+    decide(&db, review, "clear", "we have talked").await;
+
+    let page = decide(&db, review, "decide-against", "a known spammer").await;
+
+    assert_eq!(page.status, StatusCode::CONFLICT);
+    assert_in_order(
+        &page,
+        &[
+            "Someone else had cleared this Review already, so nothing was changed.",
+            "operator@example.com: we have talked",
+        ],
+    );
+    assert!(!page.text.contains("<form"), "{}", page.text);
+    let nobodys = decide(&db, Uuid::now_v7(), "clear", "testing").await;
+    assert_eq!(nobodys.status, StatusCode::NOT_FOUND);
+}
+
+/// It is said before it is pressed.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_review_says_when_clearing_it_lets_the_domain_become_verified(db: PgPool) {
+    const SAYS: &str = "Clearing this counts as a clean one";
+    for (name, reason, says) in [
+        ("one.test", Reason::DblListed, true),
+        ("two.test", Reason::DblUnknown, true),
+        ("three.test", Reason::DblAbused, false),
+        ("four.test", Reason::NewDomain, false),
+    ] {
+        let review = review_of(&db, name, reason, json!({})).await;
+        let path = format!("/reviews/{review}");
+        assert_eq!(open(&db, &path).await.text.contains(SAYS), says, "{name}");
+        // Nor once it has had one.
+        sqlx::query("UPDATE domains SET dbl_clean_at = now()")
+            .execute(&mut setup(&db).await)
+            .await
+            .unwrap();
+        assert!(!open(&db, &path).await.text.contains(SAYS), "{name}");
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn reviews_are_paged_without_missing_or_repeating_one(db: PgPool) {
+    sqlx::query(
+        "WITH w AS (INSERT INTO workspaces (name) VALUES ('Many') RETURNING id),
+              d AS (INSERT INTO domains (workspace_id, name)
+                    SELECT id, 'n' || n || '.test' FROM w, generate_series(1, 120) n
+                    RETURNING id, workspace_id, name)
+         INSERT INTO domain_reviews (workspace_id, domain_id, reason, state, decided_at)
+         SELECT workspace_id, id, 'new_domain',
+                CASE WHEN length(name) < 8 THEN 'open' ELSE 'cleared' END,
+                CASE WHEN length(name) < 8 THEN NULL ELSE now() END
+         FROM d",
+    )
+    .execute(&mut setup(&db).await)
+    .await
+    .unwrap();
+
+    let mut found = std::collections::BTreeSet::new();
+    for (number, expected) in [(1, 50), (2, 50), (3, 20), (4, 0)] {
+        let page = open(&db, &format!("/reviews?page={number}")).await;
+        let names: Vec<&str> = page
+            .text
+            .split("</a></h3>")
+            .filter_map(|before| before.rsplit_once('>'))
+            .map(|(_, name)| name)
+            .filter(|name| name.ends_with(".test"))
+            .collect();
+        assert_eq!(names.len(), expected, "{number}");
+        found.extend(names.into_iter().map(str::to_owned));
+        let more = page.text.contains(&format!("page={}\"", number + 1));
+        assert_eq!(more, number < 3, "{number}");
+    }
+    assert_eq!(found.len(), 120);
 }
 
 #[test]

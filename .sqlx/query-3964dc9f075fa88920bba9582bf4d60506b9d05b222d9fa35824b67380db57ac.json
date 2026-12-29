@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries d\n         SET trying_since = d.trying_since\n                            + (clock_timestamp() - greatest(d.trying_since, r.raised_at))\n         FROM domain_reviews r JOIN domains m ON m.id = r.domain_id\n         WHERE r.id = $1 AND d.workspace_id = m.workspace_id\n           AND m.name = lower(split_part(d.sender, '@', 2))\n           AND d.state IN ('waiting', 'handing_over')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3964dc9f075fa88920bba9582bf4d60506b9d05b222d9fa35824b67380db57ac"
+}

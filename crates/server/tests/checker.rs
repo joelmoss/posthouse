@@ -4,11 +4,13 @@
 mod common;
 
 use common::checks::{NAMESERVER, StandIns, verified_by_a_check};
+use common::reviews;
 use common::web::*;
 use common::*;
 use posthouse_server::checks::checker;
 use posthouse_server::checks::dns::Kind;
 use posthouse_server::checks::records::Stage;
+use posthouse_server::checks::reviews::Reason;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::jobs;
 use serde_json::Value;
@@ -17,6 +19,8 @@ use std::net::IpAddr;
 use uuid::Uuid;
 
 const DOMAIN: &str = "example.com";
+const SPAM: [u8; 4] = [127, 0, 1, 2];
+const ABUSED: [u8; 4] = [127, 0, 1, 102];
 
 async fn domain_id(db: &PgPool, name: &str) -> Uuid {
     sqlx::query_scalar("SELECT id FROM domains WHERE name = $1 ORDER BY created_at LIMIT 1")
@@ -104,6 +108,36 @@ async fn check(db: &PgPool, stand_ins: &StandIns, id: Uuid) -> Value {
         }
     }
     found(db, id).await
+}
+
+/// Runs the Domain's background Check a day after its last, when it looks the blocklist up again.
+async fn check_the_next_day(db: &PgPool, stand_ins: &StandIns, id: Uuid) {
+    set(db, id, "dbl_checked_at = dbl_checked_at - interval '1 day'").await;
+    check(db, stand_ins, id).await;
+}
+
+/// Each Review of a listing, oldest first: its reason, the name and how it is listed, and where the
+/// Review has got to.
+async fn listings(db: &PgPool) -> Vec<(String, String, String, String)> {
+    sqlx::query_as(
+        "SELECT reason, details ->> 'name', details ->> 'listing', state
+         FROM domain_reviews ORDER BY raised_at",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+/// A Review of a listing of the Domain, as [`listings`] has it.
+fn listing(reason: &str, listing: &str, state: &str) -> (String, String, String, String) {
+    (reason.into(), DOMAIN.into(), listing.into(), state.into())
+}
+
+async fn newest(db: &PgPool) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM domain_reviews ORDER BY raised_at DESC LIMIT 1")
+        .fetch_one(db)
+        .await
+        .unwrap()
 }
 
 /// The latest Check's result.
@@ -642,7 +676,7 @@ async fn background_checks_run_hourly_for_seven_days_then_daily(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn the_blocklist_is_looked_up_again_once_a_day_and_a_listing_only_logged(db: PgPool) {
+async fn the_blocklist_is_looked_up_again_once_a_day(db: PgPool) {
     let stand_ins = StandIns::default();
     let id = signed_up(&db, &stand_ins).await;
     let dbl_checked = || async {
@@ -654,8 +688,6 @@ async fn the_blocklist_is_looked_up_again_once_a_day_and_a_listing_only_logged(d
         .await
         .unwrap()
     };
-    stand_ins.list(DOMAIN, [127, 0, 1, 2]);
-
     // Sign-up's lookup counts for the day.
     set(&db, id, "dbl_checked_at = now() - interval '23 hours'").await;
     check(&db, &stand_ins, id).await;
@@ -664,13 +696,184 @@ async fn the_blocklist_is_looked_up_again_once_a_day_and_a_listing_only_logged(d
     set(&db, id, "dbl_checked_at = now() - interval '25 hours'").await;
     check(&db, &stand_ins, id).await;
     assert!(dbl_checked().await);
+}
 
-    // A listing found after sign-up's clean lookup only logs a warning.
-    let reviews: i64 = sqlx::query_scalar("SELECT count(*) FROM domain_reviews")
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_listing_found_by_a_daily_check_opens_a_review_once(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    check(&db, &stand_ins, id).await;
+
+    stand_ins.list(DOMAIN, SPAM);
+    for _ in 0..2 {
+        check_the_next_day(&db, &stand_ins, id).await;
+        assert_eq!(listings(&db).await, [listing("dbl_listed", "spam", "open")]);
+    }
+    // The Checks go on, and the Domain keeps its stage.
+    assert_eq!(stage(&db, id).await, "receiving");
+    assert_eq!(next_check_in_minutes(&db, id).await, Some(60));
+
+    // Nor is there another while it is decided against. Another listing is another matter.
+    reviews::decide_against(&db, newest(&db).await).await;
+    check_the_next_day(&db, &stand_ins, id).await;
+    assert_eq!(listings(&db).await.len(), 1);
+    stand_ins.list(DOMAIN, ABUSED);
+    check_the_next_day(&db, &stand_ins, id).await;
+    assert_eq!(
+        listings(&db).await,
+        [
+            listing("dbl_listed", "spam", "decided_against"),
+            listing("dbl_abused", "abused_spam", "open"),
+        ]
+    );
+    // One that goes away clears nothing.
+    stand_ins.clear(DOMAIN);
+    check_the_next_day(&db, &stand_ins, id).await;
+    assert_eq!(listings(&db).await[1].3, "open");
+}
+
+/// A person has looked at it, so it isn't theirs to clear each day.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_cleared_listing_opens_another_review_only_after_a_clean_lookup(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let name = "mail.example.com";
+    stand_ins.records.zone(DOMAIN);
+    let id = signed_up_at(&db, &stand_ins, name).await;
+    for answer in [SPAM, ABUSED] {
+        let before = listings(&db).await.len();
+        stand_ins.list(name, answer);
+        check_the_next_day(&db, &stand_ins, id).await;
+        reviews::clear(&db, newest(&db).await).await;
+
+        check_the_next_day(&db, &stand_ins, id).await;
+        // A lookup that fails says nothing.
+        stand_ins.fail(name);
+        check_the_next_day(&db, &stand_ins, id).await;
+        stand_ins.list(name, answer);
+        check_the_next_day(&db, &stand_ins, id).await;
+        assert_eq!(listings(&db).await.len(), before + 1);
+
+        stand_ins.clear(name);
+        check_the_next_day(&db, &stand_ins, id).await;
+        stand_ins.list(name, answer);
+        check_the_next_day(&db, &stand_ins, id).await;
+        assert_eq!(listings(&db).await.len(), before + 2);
+        reviews::clear(&db, newest(&db).await).await;
+    }
+
+    // The same listing, of its registered domain.
+    stand_ins.clear(name);
+    stand_ins.list(DOMAIN, ABUSED);
+    check_the_next_day(&db, &stand_ins, id).await;
+    let all = listings(&db).await;
+    assert_eq!(all.len(), 5);
+    assert_eq!(all[4], listing("dbl_abused", "abused_spam", "open"));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_domain_past_unverified_with_a_listing_still_shows_its_records(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.records.zone(DOMAIN);
+    let app = app_checked(db.clone(), &stand_ins);
+    let session = sign_up(&app, "joel@example.com", PASSWORD).await;
+    let id = domain_id(&db, DOMAIN).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    check(&db, &stand_ins, id).await;
+    stand_ins.list(DOMAIN, SPAM);
+    check_the_next_day(&db, &stand_ins, id).await;
+    reviews::decide_against(&db, newest(&db).await).await;
+
+    let page = get_page(&app, &format!("/domains/{id}"), Some(&session)).await;
+
+    assert!(!page.text.contains("be verified"), "{}", page.text);
+    assert!(page.text.contains("data-records"), "{}", page.text);
+}
+
+/// Clearing it stands in for the clean lookup it has never had, and starts its Checks again.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn clearing_an_unverified_domains_listing_lets_it_become_verified(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.fail(DOMAIN);
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    stand_ins.list(DOMAIN, SPAM);
+    // The Check opens the Review, and the next does nothing, and is the last.
+    check(&db, &stand_ins, id).await;
+    check(&db, &stand_ins, id).await;
+    assert_eq!(next_check_in_minutes(&db, id).await, None);
+    let review = newest(&db).await;
+    // Still not, once it is decided against.
+    reviews::decide_against(&db, review).await;
+    assert_eq!(next_check_in_minutes(&db, id).await, None);
+
+    reviews::clear(&db, review).await;
+    assert_eq!(next_check_in_minutes(&db, id).await, Some(0));
+    check(&db, &stand_ins, id).await;
+
+    assert_eq!(stage(&db, id).await, "receiving");
+    // The listing, which is still there, is the one that was cleared.
+    check_the_next_day(&db, &stand_ins, id).await;
+    assert_eq!(
+        listings(&db).await,
+        [listing("dbl_listed", "spam", "cleared")]
+    );
+}
+
+/// Such a listing stops its Checks, though an earlier lookup was clean.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn clearing_a_listing_found_later_on_an_unverified_domain_starts_its_checks(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    stand_ins.list(DOMAIN, SPAM);
+    check_the_next_day(&db, &stand_ins, id).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "unverified");
+    assert_eq!(next_check_in_minutes(&db, id).await, None);
+
+    reviews::clear(&db, newest(&db).await).await;
+    check(&db, &stand_ins, id).await;
+
+    assert_eq!(stage(&db, id).await, "receiving");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn clearing_a_lookup_that_kept_failing_lets_the_domain_become_verified(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.fail(DOMAIN);
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    sqlx::query("UPDATE jobs SET attempts = $1 - 1 WHERE kind = 'dbl-lookup'")
+        .bind(jobs::MAX_ATTEMPTS)
+        .execute(&db)
+        .await
+        .unwrap();
+    check(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "unverified");
+
+    reviews::clear(&db, newest(&db).await).await;
+    check(&db, &stand_ins, id).await;
+
+    assert_eq!(stage(&db, id).await, "receiving");
+}
+
+/// Its own next Check is still an hour off, and nothing about the blocklist changes.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn clearing_another_review_is_no_clean_lookup(db: PgPool) {
+    let stand_ins = StandIns::default();
+    stand_ins.fail(DOMAIN);
+    let id = signed_up(&db, &stand_ins).await;
+    let review = reviews::open(&db, Reason::NewDomain).await;
+
+    reviews::clear(&db, review).await;
+
+    let clean: bool = sqlx::query_scalar("SELECT dbl_clean_at IS NOT NULL FROM domains")
         .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(reviews, 0);
+    assert!(!clean);
+    assert_eq!(next_check_in_minutes(&db, id).await, Some(60));
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

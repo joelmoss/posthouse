@@ -16,7 +16,6 @@
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use futures_util::stream::FuturesUnordered;
-use serde_json::json;
 use sqlx::{Connection, PgConnection, PgPool};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -26,7 +25,7 @@ use uuid::Uuid;
 use super::dbl::{self, Dbl};
 use super::dns::{Answer, DnsFailed, Kind, Record, RecordDns};
 use super::records::{self, Findings, Stage};
-use super::reviews::{self, Reason};
+use super::reviews;
 use super::{Checks, registered_domain};
 use crate::jobs::{self, Job};
 
@@ -443,7 +442,7 @@ pub async fn apply(
     }
     let current = Stage::parse(&domain.stage)
         .ok_or_else(|| sqlx::Error::Protocol(format!("unknown Domain stage {}", domain.stage)))?;
-    let dbl_clean = record_dbl(conn, domain_id, &domain.name, domain.dbl_clean, looked).await?;
+    let dbl_clean = record_dbl(conn, domain_id, domain.dbl_clean, looked).await?;
 
     let findings = &looked.findings;
     let reached = findings.reached(current, dbl_clean);
@@ -565,13 +564,11 @@ pub async fn apply(
 }
 
 /// Records a blocklist lookup the Check made, and returns whether the
-/// Domain has had a clean one. While it hasn't, a clean answer sets
-/// `dbl_clean_at`, and a listing raises a Review. After, a listing is only
-/// logged, in M1.
+/// Domain has had a clean one. A listing raises a Review, unless a person has
+/// seen it.
 async fn record_dbl(
     conn: &mut PgConnection,
     domain_id: Uuid,
-    name: &str,
     was_clean: bool,
     looked: &Looked,
 ) -> sqlx::Result<bool> {
@@ -581,47 +578,11 @@ async fn record_dbl(
     if matches!(dbl, Dbl::Failed(_)) {
         return Ok(was_clean);
     }
-    let clean = was_clean || dbl.clean_enough();
-    sqlx::query!(
-        "UPDATE domains SET dbl_checked_at = now(),
-             dbl_clean_at = CASE WHEN $2 THEN coalesce(dbl_clean_at, now()) END
-         WHERE id = $1",
-        domain_id,
-        clean
-    )
-    .execute(&mut *conn)
-    .await?;
-    match (was_clean, dbl) {
-        (
-            true,
-            Dbl::Listed {
-                name: listed,
-                listing,
-            }
-            | Dbl::Abused {
-                name: listed,
-                listing,
-            },
-        ) => {
-            tracing::warn!(
-                %domain_id,
-                domain = name,
-                listed,
-                listing = listing.as_str(),
-                "a domain is on Spamhaus's blocklist"
-            );
-        }
-        (false, Dbl::Abused { name, listing }) => {
-            let details = json!({ "name": name, "listing": listing.as_str() });
-            reviews::raise(conn, domain_id, Reason::DblAbused, details).await?;
-        }
-        (false, Dbl::Listed { name, listing }) => {
-            let details = json!({ "name": name, "listing": listing.as_str() });
-            reviews::raise(conn, domain_id, Reason::DblListed, details).await?;
-        }
-        _ => {}
+    dbl::answered(conn, domain_id, dbl).await?;
+    if let Dbl::Abused { name, listing } | Dbl::Listed { name, listing } = dbl {
+        reviews::raise_listing(conn, domain_id, name, *listing).await?;
     }
-    Ok(clean)
+    Ok(was_clean || dbl.clean_enough())
 }
 
 /// Why a Domain isn't checked.
@@ -629,7 +590,8 @@ async fn record_dbl(
 pub enum Unchecked {
     /// Another Workspace has proved the name.
     Taken,
-    /// The blocklist lists it, so it is never Verified.
+    /// It is Unverified, and the blocklist lists it, so it isn't Verified
+    /// until a person clears the Review of that.
     Listed(String),
 }
 
@@ -653,6 +615,7 @@ pub async fn target(
                   ) AS "taken!",
                   (SELECT r.details ->> 'name' FROM domain_reviews r
                    WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'
+                     AND r.state <> 'cleared' AND d.stage = 'unverified'
                    ORDER BY r.raised_at LIMIT 1) AS listed
            FROM domains d WHERE d.id = $1"#,
         domain_id,
@@ -702,8 +665,8 @@ async fn wait(conn: &mut PgConnection, domain_id: Uuid) -> sqlx::Result<Duration
 }
 
 /// The `domain-check` job: checks the Domain, and queues its next Check,
-/// unless the Domain is gone, its name is another Workspace's, or the
-/// blocklist lists it.
+/// unless the Domain is gone, its name is another Workspace's, or it is
+/// Unverified and the blocklist lists it. Clearing that Review queues one again.
 pub async fn run(conn: &mut PgConnection, job: &Job, checks: &Checks) -> Result<(), jobs::Error> {
     let domain_id = super::domain_id(job)?;
     let Some(Ok(target)) = target(conn, domain_id).await? else {

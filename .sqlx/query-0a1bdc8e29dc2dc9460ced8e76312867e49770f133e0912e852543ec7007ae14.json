@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.workspace_id, d.raw_hash, d.sender, d.recipients, d.state, d.handovers,\n                  extract(epoch FROM now() - d.trying_since)::float8 AS \"waited!\",\n                  sending_is_on() AS \"sending_on!\", w.sending_allowed,\n                  EXISTS (\n                      SELECT 1 FROM domains\n                      WHERE workspace_id = d.workspace_id\n                        AND name = lower(split_part(d.sender, '@', 2))\n                        AND stage IN ('sending_ready', 'receiving')\n                  ) AS \"sending_ready!\"\n           FROM deliveries d JOIN workspaces w ON w.id = d.workspace_id\n           WHERE d.id = $1",
+  "query": "SELECT d.workspace_id, d.raw_hash, d.sender, d.recipients, d.state, d.handovers,\n                  extract(epoch FROM now() - d.trying_since)::float8 AS \"waited!\",\n                  sending_is_on() AS \"sending_on!\", w.sending_allowed,\n                  EXISTS (\n                      SELECT 1 FROM domains\n                      WHERE workspace_id = d.workspace_id\n                        AND name = lower(split_part(d.sender, '@', 2))\n                        AND stage IN ('sending_ready', 'receiving')\n                  ) AS \"sending_ready!\",\n                  (SELECT held_by_review(id) FROM domains\n                   WHERE workspace_id = d.workspace_id\n                     AND name = lower(split_part(d.sender, '@', 2))) AS hold\n           FROM deliveries d JOIN workspaces w ON w.id = d.workspace_id\n           WHERE d.id = $1",
   "describe": {
     "columns": [
       {
@@ -97,6 +97,12 @@
         "name": "sending_ready!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "hold",
+        "type_info": "Text",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -114,8 +120,9 @@
       null,
       null,
       false,
+      null,
       null
     ]
   },
-  "hash": "4b8c7f9d0f1145b2d3d6249513887df4ba2c4bc10423659ce99f65f6a8cd102d"
+  "hash": "0a1bdc8e29dc2dc9460ced8e76312867e49770f133e0912e852543ec7007ae14"
 }

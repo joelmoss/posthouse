@@ -94,6 +94,7 @@ const SHOWN: &[(&str, &[&str])] = &[
             "dbl_checked_at",
             "dropped_from",
             "dropped_at",
+            "dbl_unlisted_at",
         ],
     ),
     (
@@ -105,6 +106,8 @@ const SHOWN: &[(&str, &[&str])] = &[
             "reason",
             "details",
             "raised_at",
+            "state",
+            "decided_at",
         ],
     ),
     (

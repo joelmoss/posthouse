@@ -45,6 +45,12 @@ pub(crate) fn job(delivery_id: Uuid) -> NewJob {
         .key(format!("{REPORT_JOB}:{delivery_id}"))
 }
 
+/// The same job, for a Delivery that failed since its Domain was decided
+/// against (`reviews::decide`).
+pub(crate) fn job_for_refused(delivery_id: Uuid) -> NewJob {
+    job(delivery_id).payload(json!({ "delivery_id": delivery_id, "domain_refused": true }))
+}
+
 /// Runs the job: writes the report, and files it, unless that is done.
 pub(crate) async fn run(
     conn: &mut PgConnection,
@@ -76,6 +82,7 @@ pub(crate) async fn run(
         sender: &row.sender,
         recipients: &row.recipients,
         certain: row.handovers == 0,
+        domain_refused: job.payload["domain_refused"] == true,
         sent: &row.sent,
         failed: &row.failed,
         subject: row.subject.as_deref(),
@@ -97,6 +104,8 @@ struct Failure<'a> {
     recipients: &'a [String],
     /// Whether Postfix was never given the message, so nobody can have it.
     certain: bool,
+    /// Whether it failed since its Domain was decided against.
+    domain_refused: bool,
     sent: &'a str,
     failed: &'a str,
     /// Nothing if the message has been deleted.
@@ -114,17 +123,26 @@ fn written(failure: &Failure<'_>) -> String {
         .iter()
         .map(|address| format!("    {address}\r\n"))
         .collect();
-    let (said, advice) = if failure.certain {
-        (
-            "Your message wasn't sent. It didn't go to:",
-            "We won't try again. If you still want them to have it, send it again.",
-        )
+    let said = if failure.certain {
+        "Your message wasn't sent. It didn't go to:"
     } else {
-        (
-            "As far as we can tell, your message didn't reach:",
-            "We won't try again. We can't be certain that nobody has it, so you may want to \
-             ask them before you send it again.",
-        )
+        "As far as we can tell, your message didn't reach:"
+    };
+    let advice = match (failure.domain_refused, failure.certain) {
+        (true, _) => format!(
+            "We looked at {domain}, and decided that {domain} can't send mail with Posthouse. So \
+             we won't try again.\r\n\
+             \r\n\
+             If you think that is wrong, write to postmaster@posthouse.email from an address at \
+             another domain.",
+            domain = failure.sender.rsplit('@').next().unwrap_or_default(),
+        ),
+        (false, true) => {
+            "We won't try again. If you still want them to have it, send it again.".to_owned()
+        }
+        (false, false) => "We won't try again. We can't be certain that nobody has it, so you may \
+                           want to ask them before you send it again."
+            .to_owned(),
     };
     let subject = failure
         .subject

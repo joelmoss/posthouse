@@ -40,14 +40,25 @@ pub async fn turn_on(db: &PgPool, reason: &str) -> sqlx::Result<Option<usize>> {
             .fetch_all(&mut *tx)
             .await?;
     // Before the Deliveries are locked, as in `allow`.
-    for &delivery_id in &waiting {
-        jobs::queue_or_bring_forward(&mut tx, deliver::job(delivery_id, Duration::ZERO)).await?;
-    }
+    bring_forward(&mut tx, &waiting).await?;
     sqlx::query!("UPDATE deliveries SET trying_since = now() WHERE state = 'waiting'")
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
     Ok(Some(waiting.len()))
+}
+
+/// Makes these Deliveries' jobs due now. Each waits for a run of its job, which
+/// may be waiting to write to the Delivery, or to share its Domain's row. So
+/// the transaction must hold neither.
+pub(crate) async fn bring_forward(
+    conn: &mut PgConnection,
+    deliveries: &[Uuid],
+) -> sqlx::Result<()> {
+    for &delivery_id in deliveries {
+        jobs::queue_or_bring_forward(conn, deliver::job(delivery_id, Duration::ZERO)).await?;
+    }
+    Ok(())
 }
 
 /// The Workspace with this ID, or with this Domain, once its ownership is
@@ -91,9 +102,7 @@ pub async fn allow(db: &PgPool, workspace_id: Uuid, reason: &str) -> sqlx::Resul
     // This waits for a job that is running now, which may be holding its
     // Delivery, having seen the Workspace before this commits. The job locks
     // nothing this holds, so the two can't deadlock.
-    for &delivery_id in &waiting {
-        jobs::queue_or_bring_forward(&mut tx, deliver::job(delivery_id, Duration::ZERO)).await?;
-    }
+    bring_forward(&mut tx, &waiting).await?;
     // Only now, since a job that is running may be waiting to write to its
     // Delivery, which this locks. One being handed over may yet go back to
     // waiting. One made or resent during the pause was held only since then.

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE domains\n         SET dbl_checked_at = now(),\n             dbl_clean_at = CASE WHEN $2 THEN coalesce(dbl_clean_at, now()) ELSE dbl_clean_at END,\n             dbl_unlisted_at = CASE WHEN $3 THEN clock_timestamp() ELSE dbl_unlisted_at END\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "69df53d7f4d6195286eee50e78bcba1ba76e8c1ee22d9604936fd4b6c3543c34"
+}

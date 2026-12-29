@@ -187,3 +187,29 @@ async fn what_was_sent_earlier_today_counts_towards_the_daily_limit(db: PgPool) 
     .unwrap();
     assert_eq!(counted, [(workspace, 4, true)]);
 }
+
+/// The migration that let a Review be decided.
+const DECIDED_REVIEWS: i64 = 20261229162219;
+
+#[sqlx::test(migrations = false)]
+async fn a_review_from_before_they_could_be_decided_is_open(db: PgPool) {
+    migrate_to_before(&db, DECIDED_REVIEWS).await;
+    sqlx::query(
+        "WITH w AS (INSERT INTO workspaces (name) VALUES ('Moss household') RETURNING id),
+              d AS (INSERT INTO domains (workspace_id, name) SELECT id, 'example.com' FROM w
+                    RETURNING id, workspace_id)
+         INSERT INTO domain_reviews (workspace_id, domain_id, reason)
+         SELECT workspace_id, id, 'new_domain' FROM d",
+    )
+    .execute(&mut setup(&db).await)
+    .await
+    .unwrap();
+
+    db::MIGRATOR.run(&db).await.unwrap();
+
+    let held: Option<String> = sqlx::query_scalar("SELECT held_by_review(id) FROM domains")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(held.as_deref(), Some("in_review"));
+}

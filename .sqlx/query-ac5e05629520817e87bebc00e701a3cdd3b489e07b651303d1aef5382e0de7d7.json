@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.name, d.ownership_token,\n                  -- Nothing when it has no keys.\n                  (SELECT min(k.created_at) > now() - make_interval(days => $2)\n                   FROM dkim_keys k WHERE k.domain_id = d.id HAVING count(*) > 0) AS dkim_keys_new,\n                  d.dbl_clean_at IS NULL\n                      OR d.dbl_checked_at IS NULL\n                      OR d.dbl_checked_at <= now() - interval '1 day' AS \"dbl_due!\",\n                  d.stage = 'unverified' AND EXISTS (\n                      SELECT 1 FROM domains o\n                      WHERE o.name = d.name AND o.id <> d.id AND o.stage <> 'unverified'\n                  ) AS \"taken!\",\n                  (SELECT r.details ->> 'name' FROM domain_reviews r\n                   WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'\n                   ORDER BY r.raised_at LIMIT 1) AS listed\n           FROM domains d WHERE d.id = $1",
+  "query": "SELECT d.name, d.ownership_token,\n                  -- Nothing when it has no keys.\n                  (SELECT min(k.created_at) > now() - make_interval(days => $2)\n                   FROM dkim_keys k WHERE k.domain_id = d.id HAVING count(*) > 0) AS dkim_keys_new,\n                  d.dbl_clean_at IS NULL\n                      OR d.dbl_checked_at IS NULL\n                      OR d.dbl_checked_at <= now() - interval '1 day' AS \"dbl_due!\",\n                  d.stage = 'unverified' AND EXISTS (\n                      SELECT 1 FROM domains o\n                      WHERE o.name = d.name AND o.id <> d.id AND o.stage <> 'unverified'\n                  ) AS \"taken!\",\n                  (SELECT r.details ->> 'name' FROM domain_reviews r\n                   WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'\n                     AND r.state <> 'cleared' AND d.stage = 'unverified'\n                   ORDER BY r.raised_at LIMIT 1) AS listed\n           FROM domains d WHERE d.id = $1",
   "describe": {
     "columns": [
       {
@@ -65,5 +65,5 @@
       null
     ]
   },
-  "hash": "813ac1fe6a9290c22521337ea86be6bd054496692c386081f2c7857a4b0834f3"
+  "hash": "ac5e05629520817e87bebc00e701a3cdd3b489e07b651303d1aef5382e0de7d7"
 }

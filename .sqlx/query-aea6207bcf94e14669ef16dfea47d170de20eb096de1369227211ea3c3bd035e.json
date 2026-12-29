@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.id FROM domains m\n         JOIN deliveries d ON d.workspace_id = m.workspace_id\n                          AND m.name = lower(split_part(d.sender, '@', 2))\n         WHERE d.id = $1\n         FOR SHARE OF m",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "aea6207bcf94e14669ef16dfea47d170de20eb096de1369227211ea3c3bd035e"
+}

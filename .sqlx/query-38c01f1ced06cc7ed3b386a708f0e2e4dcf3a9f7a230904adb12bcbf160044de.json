@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deliveries d SET state = 'failed', state_changed_at = now()\n         FROM domains m\n         WHERE m.id = $1 AND d.workspace_id = m.workspace_id\n           AND m.name = lower(split_part(d.sender, '@', 2)) AND d.state = 'waiting'\n         RETURNING d.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "38c01f1ced06cc7ed3b386a708f0e2e4dcf3a9f7a230904adb12bcbf160044de"
+}

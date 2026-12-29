@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE domains SET dbl_clean_at = now() WHERE id = $1 AND dbl_clean_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7505b7aa8b89b4f0b6a7c48fd5c8e2c762abe30e084f2f6913e55f357d729271"
+}

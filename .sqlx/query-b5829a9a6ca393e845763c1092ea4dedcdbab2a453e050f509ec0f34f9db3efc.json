@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE domain_reviews\n         SET state = CASE WHEN $2 THEN 'cleared' ELSE 'decided_against' END, decided_at = now()\n         WHERE id = $1 AND (state = 'open' OR ($2 AND state = 'decided_against'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b5829a9a6ca393e845763c1092ea4dedcdbab2a453e050f509ec0f34f9db3efc"
+}

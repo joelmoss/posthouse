@@ -320,6 +320,11 @@ impl From<Refused> for Problem {
         let (kind, title) = match refused {
             Refused::Failed(error) => return Self::internal(error),
             Refused::NotAllowed => ("sending-not-allowed", "Sending isn't allowed"),
+            Refused::InReview => ("domain-in-review", "The domain is being looked at"),
+            Refused::DomainRefused => (
+                "domain-refused",
+                "The domain can't send mail with Posthouse",
+            ),
             Refused::From | Refused::NoSuchAddress => (
                 "from-not-allowed",
                 "This message can't be sent from its From address",

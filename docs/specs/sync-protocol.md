@@ -1329,7 +1329,8 @@ What the raw message of a draft holds, and what makes the same draft give the sa
 - **Then it checks the message,** and whether it [may be sent](../sending-mail.md#who-may-send).
   If not, the send is rejected for one of the [reasons in section
   10](#10-errors-and-busy-servers), the draft stays as it was, and the app says why. These are
-  checked in that transaction too, so a Workspace paused before then doesn't send, and nothing goes
+  checked in that transaction too, so a Workspace paused before then doesn't send, nor does a Domain
+  that came to be [in review](../domain-checks.md#reviews) before then, and nothing goes
   to an address suppressed before then. If any recipient is
   [suppressed](../sending-mail.md#suppressed-addresses), Bcc included, the message goes to nobody.
   It is refused whole too if it would take the Workspace past its
@@ -1367,10 +1368,10 @@ which an operator settles.
 
 - **It isn't rejected for what the restore may have changed,** since the person would then send the
   message again, and it could arrive twice. So never with `draft-changed`, `draft-in-trash`,
-  `sending-not-allowed`, `domain-not-ready`, `suppressed-address`, `daily-limit` or
-  `too-many-for-any-day`. If an operator has it sent, whether the Workspace and the Domain may send
-  is checked again, and who is suppressed isn't. Its recipients count towards the day the server
-  accepts it.
+  `sending-not-allowed`, `domain-in-review`, `domain-refused`, `domain-not-ready`,
+  `suppressed-address`, `daily-limit` or `too-many-for-any-day`. If an operator has it sent, whether
+  the Workspace and the Domain may send is checked again, and who is suppressed isn't. Its recipients
+  count towards the day the server accepts it.
 - **It is still rejected** with `already-sent` if there is a Delivery of the draft, or of the same
   `raw` in the Mailbox. It is too for what the message itself says, for a From that isn't an Address
   of the Mailbox, and with `raw-not-uploaded`.
@@ -1425,6 +1426,8 @@ too:
 | `draft-in-trash` | The draft is in Trash. |
 | `sending-not-allowed` | The Workspace can't send, for example during the receive-only trial, or its sending is paused. |
 | `from-not-allowed` | From isn't exactly one Address that delivers into this Mailbox: one header, with no group in it and nobody without an address. |
+| `domain-in-review` | That Address's Domain has an open [Review](../domain-checks.md#reviews), so a person is to look at it. The message can be sent once that is done. |
+| `domain-refused` | A person decided that the Domain can't send mail with Posthouse. |
 | `domain-not-ready` | That Address's Domain isn't Sending-ready or Receiving. |
 | `no-recipients` | Nobody is in To, Cc or Bcc. |
 | `bad-recipients` | Somebody there has no address, or one that mail can't be sent to. |

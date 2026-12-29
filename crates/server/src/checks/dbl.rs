@@ -202,22 +202,38 @@ impl<'a> Found<'a> {
     }
 }
 
-/// What a review of a listing says about it.
-fn listed(name: &str, listing: Listing) -> serde_json::Value {
-    json!({ "name": name, "listing": listing.as_str() })
+/// Notes on the Domain that the blocklist answered: when, whether that lets it
+/// become Verified, and whether it is on no list at all. That it once had a
+/// clean answer is kept. A failed lookup is no answer.
+pub(super) async fn answered(
+    conn: &mut PgConnection,
+    domain_id: Uuid,
+    dbl: &Dbl,
+) -> sqlx::Result<()> {
+    // By the clock, as a Review is raised, since the two are compared.
+    sqlx::query!(
+        "UPDATE domains
+         SET dbl_checked_at = now(),
+             dbl_clean_at = CASE WHEN $2 THEN coalesce(dbl_clean_at, now()) ELSE dbl_clean_at END,
+             dbl_unlisted_at = CASE WHEN $3 THEN clock_timestamp() ELSE dbl_unlisted_at END
+         WHERE id = $1",
+        domain_id,
+        dbl.clean_enough(),
+        *dbl == Dbl::Clean
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Records what a lookup found about a Domain: a review for a listing, and
-/// queues a retry for a failure. The Domain's `dbl_clean_at` is the
-/// caller's to set, when [`Dbl::clean_enough`].
+/// queues a retry for a failure. What it says of the Domain itself is the
+/// caller's to note.
 pub async fn record(conn: &mut PgConnection, domain_id: Uuid, dbl: &Dbl) -> sqlx::Result<()> {
     match dbl {
         Dbl::Clean => {}
-        Dbl::Abused { name, listing } => {
-            reviews::raise(conn, domain_id, Reason::DblAbused, listed(name, *listing)).await?;
-        }
-        Dbl::Listed { name, listing } => {
-            reviews::raise(conn, domain_id, Reason::DblListed, listed(name, *listing)).await?;
+        Dbl::Abused { name, listing } | Dbl::Listed { name, listing } => {
+            reviews::raise_listing(conn, domain_id, name, *listing).await?;
         }
         Dbl::Failed(_) => {
             jobs::queue(conn, super::job(JOB, domain_id)).await?;
@@ -228,13 +244,13 @@ pub async fn record(conn: &mut PgConnection, domain_id: Uuid, dbl: &Dbl) -> sqlx
 
 /// The `dbl-lookup` job: looks the Domain up again, and fails, to be
 /// retried, until the lookup gets an answer. A listing found now raises a
-/// `dbl_listed` review, and the Domain is never Verified.
+/// `dbl_listed` review, and the Domain isn't Verified until a person clears it.
 pub async fn retry(conn: &mut PgConnection, job: &Job, checks: &Checks) -> Result<(), jobs::Error> {
     let Some((domain_id, name)) = super::domain(conn, job).await? else {
         return Ok(());
     };
     // A Check of the Domain's records looked it up since, and had a clean
-    // answer: a listing now is only the daily lookup's to log.
+    // answer: a listing now is the daily lookup's to find.
     if clean(conn, domain_id).await? {
         return Ok(());
     }
@@ -242,20 +258,13 @@ pub async fn retry(conn: &mut PgConnection, job: &Job, checks: &Checks) -> Resul
     if let Dbl::Failed(error) = dbl {
         return Err(error.into());
     }
-    if dbl.clean_enough() {
-        sqlx::query!(
-            "UPDATE domains SET dbl_clean_at = now() WHERE id = $1",
-            domain_id
-        )
-        .execute(&mut *conn)
-        .await?;
-    }
+    answered(conn, domain_id, &dbl).await?;
     record(conn, domain_id, &dbl).await?;
     Ok(())
 }
 
 /// What a dead `dbl-lookup` job leaves: a `dbl_unknown` review, since the
-/// Domain can't become Verified until a person looks at it.
+/// Domain can't become Verified until a lookup is clean or a person clears it.
 pub async fn gave_up(conn: &mut PgConnection, job: &Job, error: &str) -> Result<(), jobs::Error> {
     let domain_id = super::domain_id(job)?;
     if clean(conn, domain_id).await? {

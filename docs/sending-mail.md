@@ -28,6 +28,7 @@ A message is sent only if:
 - that Address delivers into the Mailbox it is sent from, at a Domain that is
   Sending-ready or Receiving;
 - the Workspace is allowed to send;
+- that Domain has no [Review](domain-checks.md#reviews) that is open, or was decided against;
 - it names somebody in To, Cc or Bcc, and every address there can be put on an
   envelope. An address with a quoted local part, such as `"a b"@example.org`,
   is refused, and so is a domain with no dot;
@@ -50,9 +51,9 @@ A message is sent only if:
 
 An operator's `send-file` and a Device's `send` go by the same checks (`Envelope` and `may_send` in
 `crates/server/src/deliver.rs`). What the Address, the Domain and the Workspace allow is asked with
-the Mailbox held, in the transaction that makes the Delivery. So a pause that came first refuses it,
-and one that comes later holds the Delivery. A Suppressed address is asked about there too, but one
-that is suppressed later holds nothing.
+the Mailbox held, in the transaction that makes the Delivery. So a pause or a Review that came first
+refuses it, and one that comes later holds the Delivery. A Suppressed address is asked about there
+too, but one that is suppressed later holds nothing.
 
 ### The daily limit
 
@@ -269,9 +270,10 @@ hands it over in these steps:
 3. It **marks the Delivery** as handing over, and commits that. The mark is set
    only on a Delivery that is waiting and hasn't been marked since the job read
    it, so two runs can't both set it. Nor is it set if sending is off, or if the
-   Workspace has been paused by now, its Domain is no longer Sending-ready or Receiving, or the
-   key the message is signed with is no longer the Domain's: the Delivery is
-   held.
+   Workspace has been paused by now, its Domain is no longer Sending-ready or Receiving, has a
+   Review that isn't cleared, or no longer has the key the message is signed with: the Delivery is
+   held. It takes the Domain's row first, so that
+   [no Review is opened meanwhile](domain-checks.md#opening-one-as-mail-is-handed-over).
 4. Only then does it give Postfix the message, and record the answer.
 5. Once Postfix has it, it has Rspamd [score](#scoring) it.
 
@@ -287,12 +289,14 @@ the mark stays after a crash.
 | Postfix or object storage can't be reached, Postfix refuses for now (4xx), or the connection fails before the whole message is given | Waiting | Finishes, and queues its next run. No try is used up. |
 | Postfix refuses for good (5xx) | Waiting | Fails, which uses up a try |
 | The whole message was given, and no answer came | Uncertain | Finishes |
+| Its Domain was [decided against](domain-checks.md#deciding-one) | Failed | Finishes |
 | A run finds it already handing over | Uncertain | Finishes, and never sends |
 | The answer can't be recorded | Handing over, so the next run makes it uncertain | Fails |
 | The job dies, after 8 tries | Failed if it was waiting, uncertain if it was being handed over. Any other state stays. | Is dead |
 
 Each time a Delivery becomes uncertain or fails, an error is logged, which
-reaches Joel through Sentry. When it fails, [its sender is told](#telling-the-sender)
+reaches Joel through Sentry. One that fails since its Domain was decided against
+logs none, as a person chose that. When it fails, [its sender is told](#telling-the-sender)
 too. When it becomes uncertain, only Joel is.
 
 **A late answer.** A run whose database connection drops doesn't know it, and
@@ -387,7 +391,7 @@ as Postfix's own queue does. The waits begin at a minute, and each is as long as
 it has waited so far, up to 30 minutes. An alert tells Joel once it has been an
 hour. After 5 days it fails, with another.
 
-A Delivery is **held** in three cases. The job finishes and looks again every 5
+A Delivery is **held** in four cases. The job finishes and looks again every 5
 minutes, which uses up no tries:
 
 - **While sending is off.** That time doesn't count towards the 5 days: turning it
@@ -396,6 +400,12 @@ minutes, which uses up no tries:
   days, whether or not a worker ran meanwhile. Allowing the Workspace again
   moves `trying_since` later by as long as the pause held it, counted from
   `sending_paused_at`.
+- **While its Domain is [in review](domain-checks.md#reviews).** That time doesn't
+  count either. Clearing a Review moves `trying_since` later by as long as that
+  one was open, though another still holds the Domain, and clearing the last
+  brings the Delivery forward to now. Where two of these holds overlap, the time
+  they share may be taken off twice, so the Delivery may be tried for longer than
+  5 days in all, and never for less. It never moves `trying_since` past now.
 - **While its Domain isn't Sending-ready or later.** That time does count, so
   old mail doesn't go out weeks later, and Joel is told after an hour as above.
 
@@ -517,14 +527,19 @@ is an unread Message like any other. The code is in
   several reports. Each names only the recipients that failed.
 - **The server's.** A Delivery is [handed over](#handing-it-to-postfix) for every
   recipient or for none, so when it fails, its report names them all. The `report-failure` job writes
-  it, and is queued in the same transaction that fails the Delivery. Closing an
-  uncertain Delivery as not sent queues it too, and closing it as sent doesn't.
+  it, and is queued in the same transaction that fails the Delivery. So it is when a person
+  [decides against its Domain](domain-checks.md#deciding-one). Closing an uncertain Delivery as not
+  sent queues it too, and closing it as sent doesn't.
 
 **What the server's report claims** depends on whether Postfix was ever handed the
 message. If it wasn't, the report says "Your message wasn't sent". If it was, the
 Delivery may have been closed as not sent with no log to check, or Postfix's
 answer may have come too late. So the report says "As far as we can tell, your
 message didn't reach" them, and that we can't be certain.
+
+If its Domain was decided against, the report doesn't suggest sending the message again. It says that
+the Domain can't send mail with Posthouse, and to write to postmaster@posthouse.email from an address
+at another domain if that is wrong. The reason the person gave is never in it.
 
 ### How Postfix's reports come
 
@@ -820,7 +835,16 @@ bin/dev operator clear-suppressed smoke-sending.posthouse.test refused@example.o
 
 To see a Delivery held, send with `bin/dev serve` stopped, run
 `bin/dev operator pause-sending`, and start the server. Nothing arrives until
-you allow the Workspace to send again.
+you allow the Workspace to send again. Or open a Review of its Domain in place of the pause, and
+decide it at http://localhost:8091/reviews, which `bin/dev admin` serves:
+
+```sql
+BEGIN;
+SET LOCAL posthouse.actor = 'operator: trying it out';
+INSERT INTO domain_reviews (workspace_id, domain_id, reason)
+SELECT workspace_id, id, 'new_domain' FROM domains WHERE name = 'smoke-sending.posthouse.test';
+COMMIT;
+```
 
 `bin/dev smoke` checks the whole path with a server of its own.
 

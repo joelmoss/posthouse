@@ -109,8 +109,7 @@ input[type="datetime-local"] {
   border-block-start: 1px solid var(--line);
 }
 
-.results > h2,
-.again h2 {
+.admin-page section > h2 {
   margin: 0 0 1rem;
   font-size: 1.1rem;
   letter-spacing: -0.01em;

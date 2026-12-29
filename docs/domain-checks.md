@@ -2,13 +2,14 @@
 
 Every sign-up's Domain is checked against Spamhaus's domain blocklist, and
 the age of its registered domain is looked up (build plan, step 6). What
-they find that a person should look at becomes a Review. Until M2's review
-page arrives, Reviews are read with SQL on the server. Then the records
+they find that a person should look at becomes a Review, which holds the
+Domain's mail until [a person decides it](#reviews). Then the records
 page lists the DNS records the Domain needs, and Checks of those records
 move it through its stages ([below](#the-records-page-and-its-checks)), and
 becoming Verified gives it DKIM keys ([below](#dkim-keys)). The code is in
 `crates/server/src/checks/`, `crates/server/src/dkim/` and
-`crates/server/src/web/domains.rs`, and the tables are made in
+`crates/server/src/web/domains.rs`, the page for Reviews in
+`crates/server/src/admin/reviews.rs`, and the tables are made in
 `migrations/0006_domain_reviews.sql`, `migrations/0007_domain_records.sql`
 and `migrations/0008_dkim_keys.sql`.
 
@@ -40,11 +41,12 @@ its registered domain, since a listed domain lists every name under it.
 
 Until `dbl_clean_at` is set, the Domain can't become Verified: a check on
 `domains` refuses it. If the retry finds a spam, phishing, malware or botnet
-listing, the Domain gets a `dbl_listed` Review and is never Verified, so the
-14-day clean-up removes it. A retry that keeps failing dies after its 8
-tries, about 2 hours, and raises a `dbl_unknown` Review for a person to look
+listing, the Domain gets a `dbl_listed` Review and isn't Verified unless a
+person [clears it](#deciding-one), so the 14-day clean-up removes it. A retry
+that keeps failing dies after its 8 tries, about 2 hours, and raises a `dbl_unknown` Review for a person to look
 at. Each Check of the Domain's records looks the blocklist up again while it
-has had no clean answer, so the Domain becomes Verified only once one comes.
+has had no clean answer, so the Domain becomes Verified only once one comes,
+or a person clears the Review.
 
 Spamhaus refuses queries that come through public resolvers, so in
 production the server's resolver, from `/etc/resolv.conf`, must be one on
@@ -65,8 +67,8 @@ domain's record.
 | No RDAP server for the domain, no record of it, or no registration date | An `age_unknown` Review, straight away. So does a Domain that is itself a public suffix, from before those were refused. |
 | A timeout or a server error | The job is tried again, and raises `age_unknown` only once it is dead. |
 
-A Domain with either of these Reviews can still become Verified. From M2,
-they hold sending.
+A Domain with either of these Reviews can still become Verified, but can't
+send until they are cleared.
 
 ## Settings
 
@@ -161,8 +163,10 @@ and those of every stage before it, are right:
 
 If another Workspace proves the name first, the unique index on proven
 names decides, and the Domain's page says "This domain has been verified by
-another Workspace". It is then never checked again. Nor is a Domain with a
-`dbl_listed` Review, whose page says the blocklist lists it.
+another Workspace". It is then never checked again. Nor is an Unverified Domain
+with a `dbl_listed` Review, whose page says the blocklist lists it, unless a
+person clears that. A Domain past Unverified goes on being checked, whatever
+Reviews it has.
 
 **Dropping back.** After 3 background Checks in a row with a clear
 failure, a record a stage needs missing or wrong, or the domain gone, the
@@ -197,12 +201,13 @@ in flight.
   next one within the hour.
 
 The first Check each day also looks the domain up in the blocklist again.
-A listing then is only logged as a warning, "a domain is on Spamhaus's
-blocklist"; from M2 it holds sending.
+A listing then opens a Review, `dbl_listed` or `dbl_abused`, which holds the
+Domain's mail. [Not each day](#one-review-for-one-listing), though, while the
+same listing lasts.
 
 **What is kept.** On `domains`: the latest result as JSON (`last_check`),
 `checked_at`, `failures_in_a_row`, `unreachable_since`, `dbl_checked_at`,
-`stage_changed_at`, `dropped_from` and `dropped_at`. All are bookkeeping, so
+`dbl_unlisted_at`, `stage_changed_at`, `dropped_from` and `dropped_at`. All are bookkeeping, so
 only stage changes reach the audit trail.
 
 ### Trying the records page by hand
@@ -303,7 +308,64 @@ WHERE d.stage <> 'unverified'
   AND NOT EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id);
 ```
 
-## Reading Reviews
+## Reviews
+
+A Review is open until a person decides it, and stops its Domain sending until it is cleared:
+
+| Its Domain has | The Domain is | New sends | Waiting Deliveries |
+| --- | --- | --- | --- |
+| An open Review, and none decided against | In review | Refused, as `domain-in-review` | [Held](sending-mail.md#how-long-it-is-tried-for) |
+| Any decided against | Refused | Refused, as `domain-refused` | Fail, and [their senders are told](sending-mail.md#telling-the-sender) |
+| Only cleared ones, or none | Neither | Go | Go |
+
+Receiving mail and syncing carry on whatever Reviews there are, and so do the Checks, but for
+[an Unverified Domain that is listed](#the-records-page-and-its-checks).
+
+### Deciding one
+
+Open `https://<the server's tailnet name>:8443/reviews` from a device signed in to Tailscale as
+someone allowed in ([ADR 0029](adr/0029-admin-pages-behind-tailscale-serve.md)). With
+`bin/dev serve` running, `bin/dev admin` serves the same page at http://localhost:8091/reviews. The
+open Reviews come first, the oldest at the top, and then those decided, the latest at the top. Each
+open one says what was found, and how many of the Domain's Deliveries wait. Nothing about a message
+is shown.
+
+Either decision needs a reason, which the [audit trail](audit-trail.md) keeps with who gave it:
+
+- **Clearing it** lets the Domain send again, once no other Review holds it. Its waiting Deliveries
+  go at once, unless [something else holds them](sending-mail.md#how-long-it-is-tried-for). It can't
+  be opened again.
+- **Deciding against the Domain** fails its waiting Deliveries for good. What Postfix has already,
+  or may have, can't be called back. A person can be wrong, so the Review can still be cleared, and
+  the Domain can send again. The Deliveries that failed don't come back.
+
+If two people decide the same Review, the second changes nothing, and is told what the first did.
+
+**Clearing a `dbl_listed` or `dbl_unknown` Review can let the Domain become Verified.** If no
+blocklist lookup of the Domain has been clean yet, clearing it stands in for one, and sets
+`dbl_clean_at`. Otherwise the Domain could never be Verified, or the Review would come back at the
+next Check. The page says so before it is pressed. The Domain's next Check is then due at once.
+
+### One Review for one listing
+
+A listing often lasts for weeks, and the blocklist is looked up each day. So one that is found
+again, for the same name and the same kind of listing, opens no second Review:
+
+- while the first is open or decided against;
+- once it has been cleared, as long as no lookup has been clean since it was raised. A lookup that
+  fails isn't clean.
+
+One that is found after a clean lookup, which `dbl_unlisted_at` records, opens another. So does one
+for another name, or of another kind. A listing that goes away clears no Review: only a person does.
+
+### Opening one as mail is handed over
+
+Opening a Review takes the Domain's row (`raise` in `crates/server/src/checks/reviews.rs`), and so
+does [marking a Delivery](sending-mail.md#handing-it-to-postfix) as handing over, which looks for a
+Review only once it has it. So one of the two always comes first, and once a Review is committed,
+nothing more is handed over. The top of that file says in which order everything else is locked.
+
+### What is kept
 
 `domain_reviews` has one row per Review, and is audited:
 
@@ -313,18 +375,10 @@ WHERE d.stage <> 'unverified'
 | `reason` | `dbl_abused`, `dbl_listed`, `dbl_unknown`, `new_domain` or `age_unknown`. |
 | `details` | What the check found, such as the listing or the registration date. |
 | `raised_at` | When. |
+| `state`, `decided_at` | `open`, `cleared` or `decided_against`, and when it was last decided. |
 
-Each Review raised is also logged as a warning, "a domain needs a review".
-
-### The latest Reviews
-
-```sql
-SELECT r.raised_at, d.name, d.stage, r.reason, r.details
-FROM domain_reviews r
-JOIN domains d ON d.id = r.domain_id
-ORDER BY r.raised_at DESC
-LIMIT 50;
-```
+Each Review raised is also logged as a warning, "a domain needs a review". Those from before Reviews
+could be decided are open.
 
 ### Domains waiting for a clean blocklist lookup
 

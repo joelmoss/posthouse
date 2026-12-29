@@ -9,6 +9,7 @@ pub mod operator;
 pub mod passkey;
 pub mod postfix;
 pub mod reports;
+pub mod reviews;
 pub mod sender;
 pub mod web;
 

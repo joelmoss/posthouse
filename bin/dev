@@ -272,7 +272,8 @@ start_server() {
   env "${server_env[@]}" "$server_bin" migrate >/dev/null
   smoke_domains
   # Its log is read, so it has no colour codes, whatever the terminal shows.
-  env "${server_env[@]}" NO_COLOR=1 POSTHOUSE_LISTEN=127.0.0.1:8090 "$server_bin" serve >>"$tmp/server.log" 2>&1 &
+  env "${server_env[@]}" NO_COLOR=1 POSTHOUSE_LISTEN=127.0.0.1:8090 POSTHOUSE_ADMIN_SOCKET="$tmp/admin.sock" \
+    POSTHOUSE_ADMIN_ORIGIN=http://smoke.test POSTHOUSE_ADMIN_LOGINS="$admin_login" "$server_bin" serve >>"$tmp/server.log" 2>&1 &
   server_pid=$!
   local tries=0
   until answers "$host" "$socketmap_port" && answers "$host" "$lmtp_port" && answers "$host" "$reports_port"; do
@@ -877,6 +878,54 @@ PY
   expect_filed "$subject" "inbox later@$receiving" "It goes where its Domain's mail does by then"
 }
 
+# Clears every Review of smoke's sending Domain that isn't, by hand, as an earlier run that stopped
+# may have left one.
+clear_reviews() {
+  sql "BEGIN; SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
+       UPDATE domain_reviews r SET state = 'cleared', decided_at = now() FROM domains d
+       WHERE d.id = r.domain_id AND d.name = 'smoke-sending.posthouse.test' AND r.state <> 'cleared';
+       COMMIT" >/dev/null
+}
+
+# Holds a Delivery with a Review, and clears that on the admin page (docs/domain-checks.md). Needs
+# smoke's server and a Workspace that may send, and starts the server again.
+smoke_reviews() {
+  local domain=smoke-sending.posthouse.test from=hello@smoke-sending.posthouse.test
+  local subject said id review answer tries=0
+
+  # The Delivery is made with no server to hand it over, so that the Review comes first.
+  subject="reviewed $(uuidgen)"
+  printf '%s\n' "From: $from" "To: ann@example.org" "Subject: $subject" "" "Hello" > "$tmp/reviewed.eml"
+  stop_server
+  said=$(operator send-file "$from" "$tmp/reviewed.eml") || fail "Couldn't send a message to be held: $said"
+  id=$(delivery_id "$said")
+  sql "BEGIN; SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
+       INSERT INTO domain_reviews (workspace_id, domain_id, reason)
+       SELECT workspace_id, id, 'new_domain' FROM domains WHERE name = '$domain' AND stage <> 'unverified';
+       COMMIT" >/dev/null
+  start_server
+  until [ "$(sql "SELECT run_at > now() + interval '1 minute' FROM jobs WHERE key = 'deliver:$id'")" = t ]; do
+    [ $tries -lt 20 ] || fail "The Delivery wasn't held while its Domain is in review"
+    tries=$((tries + 1)); sleep 0.5
+  done
+  [ "$(sql "SELECT state FROM deliveries WHERE id = '$id'")" = waiting ] \
+    && pass "A Review opened on a Domain holds its Delivery" || fail "A message was sent from a Domain in review"
+  said=$(operator send-file "$from" "$tmp/reviewed.eml") && fail "A Domain in review could send"
+  case "$said" in
+    *"is being looked at"*) pass "Another message from it is refused" ;;
+    *) fail "It was refused for another reason: $said" ;;
+  esac
+
+  review=$(sql "SELECT r.id FROM domain_reviews r JOIN domains d ON d.id = r.domain_id
+                WHERE d.name = '$domain' AND r.state = 'open'")
+  answer=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --unix-socket "$tmp/admin.sock" \
+    -H "Tailscale-User-Login: $admin_login" -H "X-Forwarded-For: 127.0.0.1" -H "Origin: http://smoke.test" \
+    --data-urlencode "reason=bin/dev smoke" "http://smoke.test/reviews/$review/clear")
+  [ "$answer" = "303 http://smoke.test/reviews?done=clear" ] || fail "The admin page didn't clear the Review: $answer"
+  await_arrived "$subject" 1 && pass "Cleared on the admin page, it lets the Delivery go" \
+    || fail "The Delivery didn't go once its Domain's Review was cleared"
+}
+
 smoke() {
   tmp=$(mktemp -d)
   trap 'stop_server; rm -rf "$tmp"' EXIT
@@ -900,6 +949,7 @@ smoke() {
 
   start_server
   pass "The server started, and listens for Postfix"
+  clear_reviews
 
   local subject="smoke $(uuidgen)"
   message "$subject" "An ordinary message." > "$tmp/ok.eml"
@@ -944,6 +994,7 @@ smoke() {
   smoke_sending
   smoke_reports
   smoke_routing
+  smoke_reviews
   smoke_resuming
 
   stop_server

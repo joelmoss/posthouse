@@ -1,4 +1,4 @@
-//! The admin pages: the audit trail and the job queue, for Posthouse's staff
+//! The admin pages: the audit trail, the job queue and Reviews, for Posthouse's staff
 //! (docs/adr/0029).
 //!
 //! They are served on a Unix socket of their own, never on a port, so nothing
@@ -13,6 +13,7 @@
 
 mod audit;
 mod jobs;
+mod reviews;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -114,6 +115,23 @@ impl Operator {
     }
 }
 
+/// The longest reason for a change, in characters.
+const REASON_LENGTH: usize = 200;
+
+/// What is wrong with the reason someone gave for a change, if anything. This
+/// is what to say when there is none.
+fn wrong_with_reason(reason: &str, blank: &str) -> Option<String> {
+    if reason.is_empty() {
+        Some(blank.to_owned())
+    } else if reason.chars().count() > REASON_LENGTH {
+        Some(format!("Keep the reason to {REASON_LENGTH} characters."))
+    } else if reason.chars().any(char::is_control) {
+        Some("Keep the reason to one line of plain text.".to_owned())
+    } else {
+        None
+    }
+}
+
 const NOBODY: PageError = PageError::new(
     StatusCode::FORBIDDEN,
     "Tailscale didn't say who you are. Open this page from a device that is signed in to Tailscale as you: a tagged device belongs to nobody.",
@@ -202,6 +220,9 @@ pub fn router(state: AppState, settings: Settings) -> Router {
             .route("/jobs", get(jobs::list))
             .route("/jobs/{id}", get(jobs::page))
             .route("/jobs/{id}/run-again", post(jobs::run_again))
+            .route("/reviews", get(reviews::list))
+            .route("/reviews/{id}", get(reviews::page))
+            .route("/reviews/{id}/{decision}", post(reviews::decide))
             .route("/assets/admin.css", get(stylesheet))
             .merge(look())
             .fallback(async || {

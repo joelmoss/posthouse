@@ -42,6 +42,7 @@ struct Domain {
     dbl_clean: bool,
     dropped: Option<(Stage, String)>,
     taken: bool,
+    /// The name the blocklist lists, while that keeps the Domain Unverified.
     listed: Option<String>,
     /// Whether its DKIM keys are published.
     dkim_keys: bool,
@@ -65,6 +66,7 @@ async fn domain(state: &AppState, user_id: Uuid, id: &str) -> Result<Domain, Pag
                   ) AS "taken!",
                   (SELECT r.details ->> 'name' FROM domain_reviews r
                    WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'
+                     AND r.state <> 'cleared' AND d.stage = 'unverified'
                    ORDER BY r.raised_at LIMIT 1) AS listed,
                   EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id) AS "dkim_keys!"
            FROM domains d

@@ -2,7 +2,7 @@
 
 The audit trail records who created, changed or removed a Workspace's people
 and setup, every sign-in and sign-out (build plan, step 5), and what an operator
-did to a Delivery or a job. It is read on the admin pages. The table is made in
+did to a Review, a Delivery or a job. It is read on the admin pages. The table is made in
 `migrations/0004_audit.sql`.
 
 ## The admin page
@@ -40,6 +40,10 @@ gives the reason, and `sending_allowed`, `sending_first_allowed_at` and
 `sending_histories`: the actor gives the reason, `history_id` says for which
 History, and `turned_on_at` when. Of a Delivery, only `state` is shown, since
 the rest of its row holds who the message is from and to.
+
+Deciding a [Review](domain-checks.md#deciding-one) is a change to `domain_reviews`: the actor says who
+decided it and why, and `state` and `decided_at` say what they decided and when. The Deliveries that
+fail when a Domain is decided against have no entries of their own.
 
 A [Suppressed address](sending-mail.md#suppressed-addresses) is a row of `suppressed_addresses`. An
 entry says for which Workspace one was added or cleared, and when. The actor is `ingest` when a

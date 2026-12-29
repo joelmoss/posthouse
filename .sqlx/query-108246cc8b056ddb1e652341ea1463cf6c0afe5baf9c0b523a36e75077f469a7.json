@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id FROM deliveries d\n         JOIN domains m ON m.workspace_id = d.workspace_id\n                       AND m.name = lower(split_part(d.sender, '@', 2))\n         WHERE m.id = $1 AND d.state = 'waiting' AND held_by_review(m.id) IS NULL\n         ORDER BY d.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "108246cc8b056ddb1e652341ea1463cf6c0afe5baf9c0b523a36e75077f469a7"
+}
