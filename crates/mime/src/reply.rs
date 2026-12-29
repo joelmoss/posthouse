@@ -1,8 +1,8 @@
-//! What makes a draft a reply: its subject, the headers that thread it, and the original quoted
-//! under what is typed.
+//! What makes a draft a reply or a forward: its subject, the headers that thread a reply, and the
+//! original quoted under what is typed.
 //!
 //! The quote goes in the message twice, as text and as HTML, each laid out in one way alone. So a
-//! message is read back as a reply only if building it again gives the same text and the same HTML.
+//! message is read back as one only if building it again gives the same text and the same HTML.
 //! Nothing in it names what built it.
 
 use std::collections::HashSet;
@@ -22,6 +22,9 @@ const MOST_REFERENCES: usize = 100;
 const REFERENCES_BYTES: usize = 8 * 1024;
 /// The longest name in the line above a quote, in characters.
 const LONGEST_NAME: usize = 200;
+/// The longest line above what is forwarded, in characters but for what says that it was cut. The
+/// lines must leave room for the original's text in what is read for a snippet.
+const LONGEST_LINE: usize = 2000;
 /// The longest prefix looked for in a subject, as when threading.
 const LONGEST_PREFIX: usize = 40;
 
@@ -102,12 +105,88 @@ const REPLY_PREFIXES: &[&str] = &[
     "trả lời",
 ];
 
-/// The original, as it goes under what is typed. [`Quote::new`] makes one that comes back the same.
+/// How a subject says that it is a forward, in the languages that [`subject_key`] knows.
+const FORWARD_PREFIXES: &[&str] = &[
+    "fwd",
+    "fw",
+    "rv",
+    "reenviado",
+    "enc",
+    "encaminhado",
+    "tr",
+    "transfert",
+    "wg",
+    "weitergeleitet",
+    "doorst",
+    "doorgestuurd",
+    "vs",
+    "videresendt",
+    "vb",
+    "vidarebefordrat",
+    "vl",
+    "välitetty",
+    "ed",
+    "edastatud",
+    "fs",
+    "framsenda",
+    "i",
+    "inoltro",
+    "inoltrato",
+    "pd",
+    "podaj dalej",
+    "przekazane",
+    "prosl",
+    "proslijeđeno",
+    "πρθ",
+    "προωθ",
+    "προωθημένο",
+    "i\u{307}lt",
+    "ilt",
+    "i\u{307}let",
+    "ilet",
+    "i\u{307}letilen",
+    "iletilen",
+    "yml",
+    "ymlaen",
+    "pārs",
+    "pārs.",
+    "pārsūtīts",
+    "persiųsta",
+    "trs",
+    "terusan",
+    "teruskan",
+    "továbbítás",
+    "הועבר",
+    "העברה",
+    "إعادة توجيه",
+    "перес",
+    "переслано",
+    "пересылка",
+    "пре",
+    "препратено",
+    "转发",
+    "转寄",
+    "轉寄",
+    "転送",
+    "전달",
+    "ส่งต่อ",
+    "முன்னனுப்பு",
+    "chuyển tiếp",
+];
+
+/// The first of the lines above what is forwarded.
+const FORWARDED: &str = "---------- Forwarded message ----------";
+
+/// The original, as it goes under what is typed. [`Quote::new`] and [`Quote::forward`] make one that
+/// comes back the same.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Quote {
-    /// Who wrote it and when, on one line.
+    /// Whether it is forwarded, and not answered. Then nothing goes before each line of its text.
+    pub is_forward: bool,
+    /// Who wrote it and when, on one line. Above what is forwarded, the lines that say that, with
+    /// nothing empty among them.
     pub attribution: String,
-    /// Its text, without the `> ` that goes before each line.
+    /// Its text, without the `> ` that goes before each line of it in a reply.
     pub text: String,
     /// Its HTML, already made safe: what goes inside the `<blockquote>`.
     pub html: String,
@@ -125,14 +204,33 @@ pub struct Picture {
 }
 
 impl Quote {
+    /// That of a reply.
     pub fn new(attribution: &str, text: &str, html: &str, pictures: Vec<Picture>) -> Quote {
+        Quote {
+            attribution: one_spaced(&one_line(attribution)),
+            ..Quote::settled(text, html, pictures)
+        }
+    }
+
+    /// That of a forward, below these lines, such as [`forwarded_from`] gives.
+    pub fn forward(header: &str, text: &str, html: &str, pictures: Vec<Picture>) -> Quote {
+        let header = settled(header);
+        let lines = header.lines().map(|line| one_spaced(&one_line(line)));
+        let lines: Vec<String> = lines.filter(|line| !line.is_empty()).collect();
+        Quote {
+            is_forward: true,
+            attribution: lines.join("\n"),
+            ..Quote::settled(text, html, pictures)
+        }
+    }
+
+    fn settled(text: &str, html: &str, pictures: Vec<Picture>) -> Quote {
         let text = settled(text);
         let lines: Vec<&str> = text.trim_end().lines().map(str::trim_end).collect();
         let first = lines.iter().position(|line| !line.is_empty());
-        let attribution = one_line(attribution);
-        let words: Vec<&str> = attribution.split_whitespace().collect();
         Quote {
-            attribution: words.join(" "),
+            is_forward: false,
+            attribution: String::new(),
             text: lines[first.unwrap_or(lines.len())..].join("\n"),
             html: settled(html).trim().to_owned(),
             pictures,
@@ -140,9 +238,22 @@ impl Quote {
     }
 }
 
-/// What the text part of a reply says.
+/// The line with one space between two words.
+fn one_spaced(line: &str) -> String {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words.join(" ")
+}
+
+/// What the text part of a reply or a forward says.
 pub(crate) fn with_quote_as_text(typed: &str, quote: &Quote) -> String {
     let mut text = format!("{typed}\n\n{}", quote.attribution);
+    if quote.is_forward {
+        if !quote.text.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&quote.text);
+        }
+        return text;
+    }
     for line in quote.text.lines() {
         text.push_str(if line.is_empty() { "\n>" } else { "\n> " });
         text.push_str(line);
@@ -157,17 +268,30 @@ const HTML_ATTRIBUTION: &str = "</div>\n<br>\n<div dir=\"auto\">";
 const HTML_QUOTE: &str = "</div>\n<blockquote type=\"cite\" style=\"margin: 8px 0 0 0; \
     border-left: 2px solid #c0c0c0; padding: 0 0 0 12px; overflow-y: clip\">\n";
 const HTML_END: &str = "\n</blockquote>\n</body></html>";
+// Not as a quote, which some mail apps fold away or colour: it is what the message is for.
+const HTML_FORWARD: &str = "</div>\n<br>\n<div style=\"overflow-y: clip\">\n";
+const HTML_FORWARD_END: &str = "\n</div>\n</body></html>";
 
-/// What the HTML part of a reply says.
+/// What goes round the HTML of a quote.
+fn html_round(is_forward: bool) -> (&'static str, &'static str) {
+    if is_forward {
+        (HTML_FORWARD, HTML_FORWARD_END)
+    } else {
+        (HTML_QUOTE, HTML_END)
+    }
+}
+
+/// What the HTML part of a reply or a forward says.
 pub(crate) fn with_quote_as_html(typed: &str, quote: &Quote) -> String {
     let mut html = String::with_capacity(typed.len() + quote.html.len() + 1024);
     html.push_str(HTML_START);
     push_text_as_html(typed, &mut html);
     html.push_str(HTML_ATTRIBUTION);
     push_text_as_html(&quote.attribution, &mut html);
-    html.push_str(HTML_QUOTE);
+    let (before, after) = html_round(quote.is_forward);
+    html.push_str(before);
     html.push_str(&quote.html);
-    html.push_str(HTML_END);
+    html.push_str(after);
     html
 }
 
@@ -176,27 +300,35 @@ pub(crate) fn with_quote_as_html(typed: &str, quote: &Quote) -> String {
 pub(crate) fn read_quote(text: &str, html: &str) -> Option<(String, Quote)> {
     let rest = html.strip_prefix(HTML_START)?;
     let (typed, rest) = rest.split_once(HTML_ATTRIBUTION)?;
-    let (attribution, rest) = rest.split_once(HTML_QUOTE)?;
-    let quoted = rest.strip_suffix(HTML_END)?;
+    // No tag is in what is above the quote but a line break, so its end is the first of these.
+    let end = rest.find("</div>")?;
+    let (attribution, rest) = rest.split_at(end);
+    let is_forward = rest.starts_with(HTML_FORWARD);
+    let (before, after) = html_round(is_forward);
+    let quoted = rest.strip_prefix(before)?.strip_suffix(after)?;
     let typed = html_as_text(typed)?;
     let attribution = html_as_text(attribution)?;
-    let lines = text
+    let below = text
         .strip_prefix(&typed)?
         .strip_prefix("\n\n")?
         .strip_prefix(&attribution)?;
-    let lines = lines.lines().skip(1).map(|line| {
-        let line = line.strip_prefix('>')?;
-        Some(line.strip_prefix(' ').unwrap_or(line))
-    });
-    let quote = Quote {
-        text: lines.collect::<Option<Vec<&str>>>()?.join("\n"),
-        attribution,
-        html: quoted.to_owned(),
-        pictures: Vec::new(),
+    let quoted_text = if is_forward {
+        below.trim_start_matches('\n').to_owned()
+    } else {
+        let lines = below.lines().skip(1).map(|line| {
+            let line = line.strip_prefix('>')?;
+            Some(line.strip_prefix(' ').unwrap_or(line))
+        });
+        lines.collect::<Option<Vec<&str>>>()?.join("\n")
     };
-    let is_same = with_quote_as_text(&typed, &quote) == text
-        && with_quote_as_html(&typed, &quote) == html
-        && Quote::new(&quote.attribution, &quote.text, &quote.html, Vec::new()) == quote;
+    let again = if is_forward {
+        Quote::forward
+    } else {
+        Quote::new
+    };
+    let quote = again(&attribution, &quoted_text, quoted, Vec::new());
+    let is_same =
+        with_quote_as_text(&typed, &quote) == text && with_quote_as_html(&typed, &quote) == html;
     is_same.then_some((typed, quote))
 }
 
@@ -309,7 +441,7 @@ pub fn html_to_text(html: &str) -> String {
 pub fn reply_subject(subject: &str) -> String {
     let subject = one_line(subject);
     let subject = subject.trim();
-    if is_reply_subject(subject) {
+    if begins_with(subject, REPLY_PREFIXES) {
         return subject.to_owned();
     }
     let reply = format!("Re: {subject}");
@@ -321,9 +453,19 @@ pub fn reply_subject(subject: &str) -> String {
     }
 }
 
-/// Whether the subject begins with a prefix for a reply, which may have a counter after it, as in
+/// The subject of a forward.
+pub fn forward_subject(subject: &str) -> String {
+    let subject = one_line(subject);
+    let subject = subject.trim();
+    if begins_with(subject, FORWARD_PREFIXES) {
+        return subject.to_owned();
+    }
+    format!("Fwd: {subject}").trim_end().to_owned()
+}
+
+/// Whether the subject begins with one of these prefixes, which may have a counter after it, as in
 /// `Re[2]:`.
-fn is_reply_subject(subject: &str) -> bool {
+fn begins_with(subject: &str, prefixes: &[&str]) -> bool {
     let Some((prefix, _)) = subject.split_once(':') else {
         return false;
     };
@@ -332,10 +474,11 @@ fn is_reply_subject(subject: &str) -> bool {
         return false;
     }
     let prefix = prefix.to_lowercase();
-    let word = prefix.split(|c: char| c == '[' || c.is_whitespace()).next();
-    word.into_iter()
-        .chain([prefix.as_str()])
-        .any(|prefix| REPLY_PREFIXES.contains(&prefix))
+    let is_counter =
+        |c: char| c.is_ascii_digit() || matches!(c, '[' | ']' | '(' | ')') || c.is_whitespace();
+    [prefix.as_str(), prefix.trim_end_matches(is_counter)]
+        .iter()
+        .any(|prefix| prefixes.contains(prefix))
 }
 
 /// Whether this can go in a header as a Message-ID, without angle brackets.
@@ -389,6 +532,74 @@ pub fn reply_references(original: &ParsedMessage) -> (String, Vec<String>) {
 /// wrote:`. `date` is in RFC 3339, and the time is what a clock `utc_offset` seconds ahead of UTC
 /// said.
 pub fn attribution(date: &str, utc_offset: i32, from: Option<&Person>) -> String {
+    let who = from.map_or_else(|| "someone".into(), named);
+    format!("On {}, {who} wrote:", when(date, utc_offset))
+}
+
+/// The lines above what is forwarded: that it is, then who the original is from, when it was
+/// written, its subject and who it went to, but for what it doesn't say. Nothing says who had a
+/// blind copy. `date` and `utc_offset` are as for [`attribution`].
+pub fn forwarded_from(original: &ParsedMessage, date: &str, utc_offset: i32) -> String {
+    let mut lines = FORWARDED.to_owned();
+    for (name, says) in [
+        ("From", people_line(&original.from)),
+        ("Date", when(date, utc_offset)),
+        ("Subject", cut(&plain(&original.subject))),
+        ("To", people_line(&original.to)),
+        ("Cc", people_line(&original.cc)),
+    ] {
+        if !says.is_empty() {
+            lines.push_str(&format!("\n{name}: {says}"));
+        }
+    }
+    lines
+}
+
+/// As many of the people as a line holds, and how many more there are.
+fn people_line(people: &[Person]) -> String {
+    let mut line = String::new();
+    for (at, person) in people.iter().enumerate() {
+        let person = cut(&named(person));
+        if at > 0 && line.chars().count() + person.chars().count() > LONGEST_LINE {
+            let left = people.len() - at;
+            let others = if left == 1 { "other" } else { "others" };
+            line.push_str(&format!(" and {left} {others}"));
+            break;
+        }
+        if at > 0 {
+            line.push_str(", ");
+        }
+        line.push_str(&person);
+    }
+    line
+}
+
+/// The line, or its start if it is too long, which then says so.
+fn cut(line: &str) -> String {
+    match line.char_indices().nth(LONGEST_LINE) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line.to_owned(),
+    }
+}
+
+/// Whether what begins with these lines is a message forwarded inside another, as this and Gmail
+/// lay it out, and how many of them say what it is.
+pub(crate) fn forwarded_lines(lines: &[&str]) -> Option<usize> {
+    let [first, second, ..] = lines else {
+        return None;
+    };
+    let is_first = first.starts_with("-----")
+        && first.ends_with("-----")
+        && first.trim_matches('-').trim() == "Forwarded message";
+    if !is_first || !second.starts_with("From:") {
+        return None;
+    }
+    let end = lines.iter().position(|line| line.is_empty());
+    Some(end.unwrap_or(lines.len()))
+}
+
+/// When it was, such as `28 Dec 2026 at 10:04`.
+fn when(date: &str, utc_offset: i32) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -396,29 +607,32 @@ pub fn attribution(date: &str, utc_offset: i32, from: Option<&Person>) -> String
     let at = DateTime::parse_rfc3339(date).map_or(0, |date| date.to_timestamp());
     let at = DateTime::from_timestamp(at + i64::from(utc_offset).clamp(-DAY, DAY));
     let month = MONTHS[usize::from(at.month.clamp(1, 12)) - 1];
-    let who = match from {
-        Some(person) => {
-            let name = person.name.as_deref().map(plain_name).unwrap_or_default();
-            let address = plain_name(&person.address);
-            if name.is_empty() || name.eq_ignore_ascii_case(&address) {
-                address
-            } else {
-                format!("{name} <{address}>")
-            }
-        }
-        None => "someone".into(),
-    };
     format!(
-        "On {} {month} {} at {:02}:{:02}, {who} wrote:",
+        "{} {month} {} at {:02}:{:02}",
         at.day, at.year, at.hour, at.minute
     )
 }
 
+/// Someone by name and address, or by address alone.
+fn named(person: &Person) -> String {
+    let name = person.name.as_deref().map(plain_name).unwrap_or_default();
+    let address = plain_name(&person.address);
+    if name.is_empty() || name.eq_ignore_ascii_case(&address) {
+        address
+    } else {
+        format!("{name} <{address}>")
+    }
+}
+
 /// A name for the middle of a line, without what turns the rest of it round.
 fn plain_name(name: &str) -> String {
+    plain(name).chars().take(LONGEST_NAME).collect()
+}
+
+/// Text for one line, without what turns the rest of that round.
+fn plain(text: &str) -> String {
     let turns = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    let name = one_line(name).replace(turns, "");
-    name.trim().chars().take(LONGEST_NAME).collect()
+    one_line(text).replace(turns, "").trim().to_owned()
 }
 
 #[cfg(test)]
@@ -426,9 +640,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_reply_prefix_is_one_that_threading_knows() {
+    fn every_prefix_is_one_that_threading_knows() {
         for prefix in REPLY_PREFIXES {
             assert_eq!(subject_key(&format!("{prefix}: Lunch")), "lunch");
+        }
+        for prefix in FORWARD_PREFIXES {
+            assert_eq!(subject_key(&format!("{prefix}: Lunch")), "lunch");
+            assert!(!REPLY_PREFIXES.contains(prefix));
         }
     }
 }

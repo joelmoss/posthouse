@@ -5,6 +5,7 @@
 
 mod draft;
 mod reply;
+mod skim;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -17,10 +18,11 @@ pub use draft::{
 use mail_parser::{DateTime, Encoding, Header, MessageParser, MessagePart, MessageRef, PartKind};
 pub use posthouse_protocol::{Attachment, Person};
 pub use reply::{
-    Picture, Quote, attribution, html_to_text, quotable_text, reply_references, reply_subject,
-    text_as_html, text_as_html_within,
+    Picture, Quote, attribution, forward_subject, forwarded_from, html_to_text, quotable_text,
+    reply_references, reply_subject, text_as_html, text_as_html_within,
 };
 use serde::{Deserialize, Serialize};
+pub use skim::{Skim, Skimmed, SpanDecoder};
 
 /// The longest snippet, in characters.
 const SNIPPET_CHARS: usize = 200;
@@ -485,6 +487,14 @@ fn decoded(part: &MessagePart<'_>) -> DecodedPart {
     }
 }
 
+/// The type of the part with this number, with its parameters, such as `text/csv;
+/// charset=windows-1252`. Its bare type if a draft's file can't have those ([`DraftFile`]).
+pub fn full_type(raw: &[u8], number: &str) -> Option<String> {
+    let message = MessageParser::new().parse(raw)?;
+    let part = find_part(&message.root(), number)?;
+    Some(draft::full_type(&part).unwrap_or_else(|| content_type(&part)))
+}
+
 /// Decodes an attachment from its span alone, where `encoded` is
 /// `raw[span.start..span.end]`. It gives the same body, MIME type and
 /// `charset` as [`decode_part`] without the rest of the message, but no
@@ -679,19 +689,23 @@ fn attachments(message: &MessageRef<'_>) -> Vec<Attachment> {
 fn attachment_spans(message: &MessageRef<'_>) -> Vec<AttachmentSpan> {
     attachment_parts(message)
         .into_iter()
-        .map(|(number, part)| AttachmentSpan {
-            part: number,
-            start: part.offset_body().into(),
-            end: part.offset_end().into(),
-            encoding: match part.encoding() {
-                Encoding::Base64 => TransferEncoding::Base64,
-                Encoding::QuotedPrintable => TransferEncoding::QuotedPrintable,
-                Encoding::None => TransferEncoding::None,
-            },
-            content_type: content_type(&part),
-            charset: charset(&part),
-        })
+        .map(|(number, part)| span_of(number, &part))
         .collect()
+}
+
+fn span_of(number: String, part: &MessagePart<'_>) -> AttachmentSpan {
+    AttachmentSpan {
+        part: number,
+        start: part.offset_body().into(),
+        end: part.offset_end().into(),
+        encoding: match part.encoding() {
+            Encoding::Base64 => TransferEncoding::Base64,
+            Encoding::QuotedPrintable => TransferEncoding::QuotedPrintable,
+            Encoding::None => TransferEncoding::None,
+        },
+        content_type: content_type(part),
+        charset: charset(part),
+    }
 }
 
 /// The parts that are attachments, with their part numbers.
@@ -892,8 +906,9 @@ fn tag_end(text: &str) -> usize {
 }
 
 /// Up to about 200 characters of `text`, without quoted lines or the "On …
-/// wrote:" line before them, and with its whitespace collapsed. A longer
-/// text is cut at a word where it can be.
+/// wrote:" line before them, and with its whitespace collapsed. Of a message
+/// that forwards another, it is what stands above that, or else what the other
+/// says. A longer text is cut at a word where it can be.
 fn snippet_from_text(text: &str) -> String {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let mut kept = Vec::new();
@@ -901,6 +916,14 @@ fn snippet_from_text(text: &str) -> String {
 
     while index < lines.len() {
         let line = lines[index];
+        if let Some(length) = reply::forwarded_lines(&lines[index..]) {
+            // What is above one says why it was sent on. With nothing there, what it says does.
+            if kept.iter().any(|line: &&str| !line.is_empty()) {
+                break;
+            }
+            index += length;
+            continue;
+        }
         let quote_or_attribution =
             line.starts_with('>') || (line.starts_with("On ") && line.ends_with("wrote:"));
         if quote_or_attribution {

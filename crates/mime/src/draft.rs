@@ -29,7 +29,8 @@ const LONGEST_TYPE: usize = 127;
 /// The longest address mail can go to.
 const LONGEST_ADDRESS: usize = 254;
 
-/// A message as it is being written: plain text, with the original under it if it is a reply.
+/// A message as it is being written: plain text, with the original under it if it is a reply or a
+/// forward.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Draft {
     /// Who it is from, as `ann@example.org` or `Ann <ann@example.org>`; empty if nobody yet.
@@ -539,7 +540,7 @@ fn read_file(part: MessagePart<'_>) -> Option<FoundFile> {
 
 /// The part's type with its parameters, as [`DraftFile`] has it, or `None` if it would be another
 /// once saved. Its `name` is left out, since that is what the file is called.
-fn full_type(part: &MessagePart<'_>) -> Option<String> {
+pub(super) fn full_type(part: &MessagePart<'_>) -> Option<String> {
     let mut full = super::content_type(part);
     let parameters = part.content_type().into_iter().flat_map(|c| c.attributes());
     for (name, value) in parameters.filter(|(name, _)| *name != "name") {
