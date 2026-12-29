@@ -131,9 +131,15 @@ final class Composers {
             var failure: (any Error)?
             do {
                 let draft = try await get(engine)
+                var isOpen = false
                 if opening[wanted] === window, session.engine === engine, session.takesChanges {
                     // Before the other closes, since the last window to close quits the app.
-                    open(draft, in: mailbox.id, address: mailbox.primaryAddress, isReply: isReply)
+                    isOpen = open(
+                        draft, in: mailbox.id, address: mailbox.primaryAddress, isReply: isReply)
+                }
+                // The engine holds what a reply quotes until its window closes, and it has none.
+                if !isOpen, self.window(of: draft.id, in: mailbox.id) == nil {
+                    try? await engine.forgetRemovedFiles(id: draft.id)
                 }
             } catch EngineError.SignedOut {
                 // The app is returning to sign-in on its own.
@@ -194,13 +200,15 @@ final class Composers {
         open(found.draft, in: found.mailboxId, address: address)
     }
 
+    /// Opens a window for the draft, or brings its window forward. Returns whether it has one.
+    @discardableResult
     private func open(
         _ draft: OpenDraft, in mailboxID: Uuid, address: String?, isReply: Bool = false
-    ) {
-        guard !isStopped else { return }
+    ) -> Bool {
+        guard !isStopped else { return false }
         if let open = window(of: draft.id, in: mailboxID) {
             show(open)
-            return
+            return true
         }
         let keeper = DraftKeeper(
             session: session, mailboxID: mailboxID, id: draft.id, opened: draft.content,
@@ -231,6 +239,7 @@ final class Composers {
         }
         windows.append(controller)
         show(controller)
+        return true
     }
 
     /// Says in the window that stood in for the draft why it can't be opened.

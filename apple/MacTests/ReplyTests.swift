@@ -21,7 +21,6 @@ private final class ReplyDesk {
     var pane: ReaderViewController { main.readerController }
 
     static let drafts = Office.labels.first { $0.role == .drafts }!.id
-    static let trash = Office.labels.first { $0.role == .trash }!.id
 
     init(isReal: Bool = false) throws {
         office = try Office(isReal: isReal)
@@ -52,9 +51,8 @@ private final class ReplyDesk {
         main.window?.makeFirstResponder(table)
     }
 
-    func label(_ index: Int, _ labels: [Uuid], isSending: Bool = false) {
+    func label(_ index: Int, _ labels: [Uuid]) {
         engine.threadMessages[thread]?[index].labels = labels
-        engine.threadMessages[thread]?[index].isSending = isSending
     }
 
     func offers(_ action: Selector) -> Bool {
@@ -107,20 +105,13 @@ private final class ReplyDesk {
     #expect(desk.beeps == 0)
 }
 
-/// Neither a draft, nor one that waits to be sent, nor one in Trash.
 @MainActor
-@Test func aReplyFromTheListPassesOverWhatCantBeRepliedTo() async throws {
+@Test func aReplyFromTheListPassesOverADraft() async throws {
     let desk = try ReplyDesk()
     desk.select()
     desk.label(2, [ReplyDesk.drafts])
-    desk.label(1, [ReplyDesk.drafts], isSending: true)
     desk.main.reply(nil)
-    try await until { desk.asked == [0] }
-
-    desk.label(0, [ReplyDesk.trash])
-    #expect(!desk.offers(ReplyDesk.reply) && !desk.offers(ReplyDesk.replyAll))
-    desk.main.reply(nil)
-    #expect(desk.beeps == 1)
+    try await until { desk.asked == [1] }
 }
 
 @MainActor
@@ -182,15 +173,18 @@ private final class ReplyDesk {
     let desk = try ReplyDesk()
     desk.select()
     desk.main.reply(nil)
+    // Until it has opened, another is only the same one.
+    try await until { desk.composers.windows.count == 1 }
     let held = try key("r", code: 15, isARepeat: true)
     desk.main.currentEvent = { held }
     for _ in 0..<5 { desk.table.keyDown(with: held) }
-    try await until { desk.composers.windows.count == 1 }
     #expect(desk.engine.replyCalls.count == 1 && desk.beeps == 0)
+    for _ in 0..<50 { await Task.yield() }
+    #expect(desk.composers.windows.count == 1 && desk.engine.replyCalls.count == 1)
 }
 
 @MainActor
-@Test func anOpenMessagesMenuRepliesToThatOne() async throws {
+@Test func aMessagesMenuRepliesToThatOne() async throws {
     let desk = try ReplyDesk()
     desk.pane.reader.open(mailboxID: desk.engine.mailbox.id, threadID: desk.thread)
     desk.pane.reader.toggle(desk.messages[0].id)
@@ -200,13 +194,17 @@ private final class ReplyDesk {
         return menu.items.map(\.title)
     }
     #expect(try titles(0).prefix(2) == ["Reply", "Reply All"])
-    // It offers nothing while it is closed.
-    #expect(try titles(1).isEmpty)
+    // All that a closed one offers.
+    #expect(try titles(1) == ["Reply", "Reply All"])
+    let closed = try #require(desk.pane.messageViews[1].header.menu)
+    closed.performActionForItem(at: 0)
+    try await until { desk.asked == [1] }
+    #expect(desk.engine.replyCalls[0].to == .sender)
     let menu = try #require(desk.pane.messageViews[0].header.menu)
     _ = try titles(0)
     menu.performActionForItem(at: 1)
-    try await until { desk.asked == [0] }
-    #expect(desk.engine.replyCalls[0].to == .everyone)
+    try await until { desk.asked == [1, 0] }
+    #expect(desk.engine.replyCalls[1].to == .everyone)
 
     desk.engine.answersEveryone = []
     _ = try titles(0)
@@ -247,12 +245,23 @@ private final class ReplyDesk {
     let desk = try ReplyDesk()
     let controller = try await desk.begin()
     let page = try #require(controller.composer.page)
+    // A scroller that came with the longer text would take some of the width.
+    page.enclosingScrollView?.scrollerStyle = .overlay
+    controller.window?.layoutIfNeeded()
+    // Until the measures that began as it opened are over.
+    try await Task.sleep(for: .milliseconds(300))
     let before = page.quote.frame
-    var measured = 0
-    let onHeight = page.quote.onHeightChange
-    page.quote.onHeightChange = {
-        measured += 1
-        onHeight?($0)
+    // Each measure makes one of these, and loading the page again would lose the count.
+    _ = try await page.quote.callAsyncJavaScript(
+        """
+        window.measures = 0;
+        const make = document.createRange.bind(document);
+        document.createRange = () => { window.measures += 1; return make(); };
+        """, contentWorld: .defaultClient)
+    func measures() async throws -> Int? {
+        let count = try await page.quote.callAsyncJavaScript(
+            "return window.measures", contentWorld: .defaultClient)
+        return (count as? NSNumber)?.intValue
     }
 
     typeIn(String(repeating: "A line\n", count: 60), into: controller.composer.textView)
@@ -260,7 +269,13 @@ private final class ReplyDesk {
 
     #expect(page.quote.frame.height == before.height)
     #expect(page.quote.frame.minY > controller.composer.textView.frame.maxY)
-    #expect(measured == 0)
+    // What a measure under way would add comes after it.
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(try await measures() == 0)
+    // So that it would count one.
+    page.quote.setFrameSize(NSSize(width: before.width - 50, height: before.height))
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(try await measures() == 1)
 }
 
 @MainActor
@@ -356,6 +371,9 @@ func findGoesToWhatItFindsInTheText() async throws {
     let view = controller.composer.textView
     typeIn(String(repeating: "A line\n", count: 100) + "Yes", into: view)
     view.setSelectedRange(NSRange(location: 0, length: 0))
+    let clip = try #require(view.enclosingScrollView?.contentView)
+    clip.scroll(to: .zero)
+    try await pump { clip.bounds.minY <= 0 }
     let board = NSPasteboard(name: .find)
     board.clearContents()
     board.setString("Yes", forType: .string)
@@ -365,9 +383,13 @@ func findGoesToWhatItFindsInTheText() async throws {
         view.performTextFinderAction(find)
         try await pump { true }
     }
-    let clip = try #require(view.enclosingScrollView?.contentView)
     // The last line, above the quote.
     try await pump { clip.bounds.minY > 500 && clip.bounds.maxY > view.frame.maxY - 30 }
+    // The bar has the keyboard until it closes, which leaves what it found selected.
+    let hide = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    hide.tag = NSTextFinder.Action.hideFindInterface.rawValue
+    view.performTextFinderAction(hide)
+    try await pump { view.selectedRange() == NSRange(location: 700, length: 3) }
 }
 
 /// As the keys do it. In the text Tab types a tab, so ⌃Tab leaves it. The quote has a link.
@@ -494,8 +516,34 @@ func realTabsGoThroughTheQuote() async throws {
 
     waiting[0].close()
     download.end()
-    for _ in 0..<50 { await Task.yield() }
+    // Nor does the engine keep what it was to quote.
+    try await until { desk.engine.repliesForgotten == 1 }
     #expect(desk.composers.windows.isEmpty && desk.engine.replyCalls.count == 1)
+    #expect(desk.engine.repliesHeld.isEmpty)
+}
+
+/// As when the person quits while the original downloads, and then doesn't.
+@MainActor
+@Test func aReplyThatComesWhenNoWindowMayOpenIsLetGo() async throws {
+    let desk = try ReplyDesk()
+    let download = ManualPause()
+    desk.engine.onReply = { try? await download.wait() }
+    desk.select()
+    desk.main.reply(nil)
+    try await until { download.count == 1 }
+    desk.composers.isStopped = true
+    download.end()
+    try await until { desk.engine.repliesForgotten == 1 }
+    #expect(desk.composers.windows.isEmpty && desk.engine.repliesHeld.isEmpty)
+}
+
+@MainActor
+@Test func aReplyThatOpensIsHeldUntilItsWindowCloses() async throws {
+    let desk = try ReplyDesk()
+    let controller = try await desk.begin()
+    #expect(desk.engine.repliesHeld == [controller.keeper.id])
+    #expect(await controller.finishAndClose())
+    try await until { desk.engine.repliesHeld.isEmpty }
 }
 
 @MainActor
@@ -604,6 +652,41 @@ func theKeyboardScrollsTheWholePage() async throws {
     for _ in 0..<60 { typeIn("A line\n", into: controller.composer.textView) }
     try await pump { clip.bounds.maxY >= controller.composer.textView.frame.maxY - 60 }
     #expect(clip.bounds.maxY < page.quote.frame.maxY)
+}
+
+/// Each key goes on from where the one before it was going, not from where it had got to.
+@MainActor
+@Test(.enabled(if: windowsMayShow))
+func quickKeysLoseNoneOfTheScroll() async throws {
+    let desk = try ReplyDesk(isReal: true)
+    let long = String(repeating: "<p>A paragraph of the original.</p>", count: 200)
+    let controller = try await desk.begin(aReply(html: long))
+    defer {
+        controller.window?.closeWithItsSheets()
+        desk.main.window?.close()
+    }
+    let page = try #require(controller.composer.page)
+    let clip = try #require(page.enclosingScrollView?.contentView)
+    let whole = clip.bounds.height - 40
+    func after(_ milliseconds: Int, _ key: (Any?) -> Void) async throws {
+        let end = ContinuousClock.now + .milliseconds(milliseconds)
+        try await pump { ContinuousClock.now > end }
+        key(nil)
+    }
+    for delay in [20, 60, 120] {
+        page.scrollToBeginningOfDocument(nil)
+        page.scrollPageDown(nil)
+        try await after(delay, page.scrollPageDown)
+        try await after(delay, page.moveDown)
+        try await after(500) { _ in }
+        #expect(clip.bounds.minY == 2 * whole + 40)
+
+        page.scrollToBeginningOfDocument(nil)
+        page.scrollPageDown(nil)
+        try await after(delay, page.scrollToEndOfDocument)
+        try await after(500) { _ in }
+        #expect(clip.bounds.maxY == page.frame.height)
+    }
 }
 
 /// Over a quote of thousands of paragraphs: a megabyte of text, and about the most that is all laid

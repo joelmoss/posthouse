@@ -5,6 +5,9 @@ import AppKit
 @MainActor
 class ScrollingPage: NSView {
     private static let line: CGFloat = 40
+    /// Where an animated scroll under way will end. The next key goes on from there, or it would
+    /// lose what is left of it.
+    private var goal: CGFloat?
 
     override var isFlipped: Bool { true }
 
@@ -57,11 +60,17 @@ class ScrollingPage: NSView {
         let clip = scrollView.contentView
         let top = -clip.contentInsets.top
         let bottom = max(top, bounds.height - clip.bounds.height + clip.contentInsets.bottom)
-        let y = min(max(clip.bounds.minY + delta, top), bottom)
+        let y = min(max((goal ?? clip.bounds.minY) + delta, top), bottom)
         let origin = NSPoint(x: clip.bounds.minX, y: y)
         if animated {
-            clip.animator().setBoundsOrigin(origin)
+            goal = y
+            NSAnimationContext.runAnimationGroup { _ in
+                clip.animator().setBoundsOrigin(origin)
+            } completionHandler: { [weak self] in
+                MainActor.assumeIsolated { if self?.goal == y { self?.goal = nil } }
+            }
         } else {
+            goal = nil
             clip.setBoundsOrigin(origin)
         }
         scrollView.reflectScrolledClipView(clip)

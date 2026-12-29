@@ -499,7 +499,7 @@ final class MessageView: NSView, NSMenuDelegate {
 
     @objc private func edit() { onEdit() }
 
-    /// What can be done to the Message while it is open. Deleting it for good is offered here and
+    /// What can be done to the Message. Closed, it can only be replied to. Deleting it for good is offered here and
     /// in the menu bar, by name, and has no button: one beside the others would look like theirs,
     /// and it can't be undone.
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -507,13 +507,13 @@ final class MessageView: NSView, NSMenuDelegate {
         if !editButton.isHidden {
             menu.addItem(MenuItem("Edit Draft") { [weak self] in self?.onEdit() })
         }
-        if reader?.isOpen(messageID) == true, canReply(.sender) {
+        if canReply(.sender) {
             for who in [ReplyTo.sender, .everyone] {
                 let item = MenuItem(who.title) { [weak self] in self?.onReply(who) }
                 item.isEnabled = canReply(who)
                 menu.addItem(item)
             }
-            menu.addItem(.separator())
+            if !moveButton.isHidden { menu.addItem(.separator()) }
         }
         for button in [moveButton, junkButton] where !button.isHidden {
             guard let move = button.move else { continue }

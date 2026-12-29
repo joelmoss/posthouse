@@ -633,9 +633,22 @@ public final class FakeEngine: Engine, @unchecked Sendable {
         }
     }
 
+    /// It lets go of a reply that isn't a draft too, with what it quotes.
     public override func forgetRemovedFiles(id: Uuid) async throws {
-        lock.withLock { _removed = [:] }
+        lock.withLock {
+            _removed = [:]
+            let held = _begun.count
+            _begun = _begun.filter { $0.key[1] != id || _draftStates[$0.key] != nil }
+            if _begun.count < held { _repliesForgotten += 1 }
+        }
     }
+
+    /// How many times one of those was let go.
+    public var repliesForgotten: Int { lock.withLock { _repliesForgotten } }
+    private var _repliesForgotten = 0
+
+    /// The replies that the engine holds what they quote for, by what the app calls them.
+    public var repliesHeld: [Uuid] { lock.withLock { _begun.keys.map { $0[1] } } }
 
     /// Each is in a folder of its own, under a name that says nothing.
     public override func filePath(mailboxId: Uuid, id: Uuid, file: Uuid) throws -> String? {

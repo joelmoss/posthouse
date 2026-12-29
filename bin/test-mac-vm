@@ -133,6 +133,8 @@ run_tests() {
   shift
   [ "$access" = on ] && mode=2
   tart exec "$vm" defaults write -g AppleKeyboardUIMode -int "$mode"
+  # As with a mouse, so that they take room.
+  tart exec "$vm" defaults write -g AppleShowScrollBars -string Always
   tart exec "$vm" env TEST_RUNNER_POSTHOUSE_SNAPSHOTS="$guest_home/snapshots" \
     TEST_RUNNER_POSTHOUSE_FULL_KEYBOARD="$access" xcodebuild test-without-building \
     -xctestrun "$guest_home/products/$xctestrun" -destination 'platform=macOS' \
@@ -151,6 +153,8 @@ if [ -z "$record" ]; then
     theKeyboardComesBackToADraftAfterAQuestion
     theKeyboardComesBackAfterAQuitIsCalledOff
     signInComesUpWithoutTheKeyboardOfADraft
+    tabReachesTheQuoteBothWays
+    realTabsGoThroughTheQuote
   )
   for test in "${focus[@]}"; do only+=("-only-testing:PosthouseMacTests/$test()"); done
   say "running the keyboard's tests with full keyboard access off"

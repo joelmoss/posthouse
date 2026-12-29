@@ -723,9 +723,9 @@ supports macOS 26 and later.
 ### Replying
 
 - **Reply** (`r`, `⌘R`) and **Reply All** (`a`, `⇧⌘R`) are keys in the Thread list and the reader,
-  and are in the Message menu, the toolbar and the menu that a right-click on an open Message's
-  header shows. Reply All is off when it would reach nobody that Reply doesn't. Holding a key down
-  begins one reply.
+  and are in the Message menu, the toolbar and the menu that a right-click on a Message's header
+  shows, open or closed. Reply All is off when it would reach nobody that Reply doesn't. Holding a
+  key down begins one reply.
 - **Which Message:** in the reader, the one whose header or body has the keyboard, or else the newest
   that is open. From the list, the selected Thread's newest. Drafts, messages waiting to be sent and
   mail in Trash can't be replied to, and are passed over unless one of them has the keyboard, when
