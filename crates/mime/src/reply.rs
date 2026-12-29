@@ -200,13 +200,45 @@ pub(crate) fn read_quote(text: &str, html: &str) -> Option<(String, Quote)> {
     is_same.then_some((typed, quote))
 }
 
-/// Plain text as HTML that shows its line breaks and its spaces, also in a mail app that knows
-/// nothing of `white-space`.
+/// Plain text as HTML that shows its line breaks, its spaces and its tabs, also in a mail app that
+/// knows nothing of `white-space`.
 pub fn text_as_html(text: &str) -> String {
+    text_as_html_within(text, usize::MAX).unwrap_or_default()
+}
+
+/// [`text_as_html`], or `None` if that would be much longer than `longest`, in bytes.
+pub fn text_as_html_within(text: &str, longest: usize) -> Option<String> {
+    const STOP: usize = 8;
     let text = settled(text);
-    let mut html = String::with_capacity(text.len() * 5 / 4);
-    push_text_as_html(text.strip_suffix('\n').unwrap_or(&text), &mut html);
-    html
+    let mut html = String::with_capacity(text.len());
+    for (at, line) in text.lines().enumerate() {
+        if at > 0 {
+            html.push_str("<br>");
+        }
+        if line.contains('\t') {
+            let mut column = 0;
+            // A tab is eight spaces at most, so a long line of them is looked at in parts.
+            let mut spaced = String::new();
+            for c in line.chars() {
+                let width = if c == '\t' { STOP - column % STOP } else { 1 };
+                match c {
+                    '\t' => spaced.extend(std::iter::repeat_n('\u{20}', width)),
+                    c => spaced.push(c),
+                }
+                column += width;
+                if spaced.len() > longest {
+                    return None;
+                }
+            }
+            push_text_as_html(&spaced, &mut html);
+        } else {
+            push_text_as_html(line, &mut html);
+        }
+        if html.len() > longest {
+            return None;
+        }
+    }
+    Some(html)
 }
 
 fn push_text_as_html(text: &str, html: &mut String) {
@@ -247,16 +279,24 @@ fn html_as_text(html: &str) -> Option<String> {
     Some(text)
 }
 
-/// The text that a message shows, for a reply to quote, or `None` if it has only HTML.
+/// The text that a message shows, for a reply to quote, or `None` if it has only HTML. With an HTML
+/// part where the text would be, as before a mailing list's footer, it is the text of that too.
 pub fn quotable_text(raw: &[u8]) -> Option<String> {
     let message = mail_parser::MessageParser::new().parse(raw)?;
-    let parts = message.root().text_body();
-    let texts: Vec<String> = parts
-        .filter(|part| matches!(part.kind(), PartKind::Text))
-        .filter_map(|part| part.text().map(|text| text.into_owned()))
-        .collect();
-    let text = texts.join("\n");
-    (!text.trim().is_empty()).then_some(text)
+    let mut has_text = false;
+    let mut texts = Vec::new();
+    for part in message.root().text_body() {
+        let text = part.text().unwrap_or_default();
+        match part.kind() {
+            PartKind::Text => {
+                has_text |= !text.trim().is_empty();
+                texts.push(text.into_owned());
+            }
+            PartKind::Html => texts.push(html_to_text(&text)),
+            _ => {}
+        }
+    }
+    has_text.then(|| texts.join("\n"))
 }
 
 /// The text of an HTML body.
@@ -311,7 +351,7 @@ pub(crate) fn is_id(id: &str) -> bool {
 /// original with no Message-ID, or one that a header can't hold, gives neither.
 ///
 /// Of more `References` than are of use, the ones in the middle go: the first says where the
-/// conversation began, and the last ones are the nearest.
+/// Thread began, and the last ones are the nearest.
 pub fn reply_references(original: &ParsedMessage) -> (String, Vec<String>) {
     let bare = |id: &String| -> Option<String> {
         let id = id.strip_prefix('<')?.strip_suffix('>')?;

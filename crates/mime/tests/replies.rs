@@ -261,8 +261,13 @@ fn a_quote_keeps_its_pictures_and_they_are_no_attachments() {
         // Without what they hold it is read as the same draft.
         assert_eq!(read_draft_and_files(&frame.bytes).unwrap().0, read);
 
-        let names = parse(&raw).attachments.into_iter().map(|a| a.filename);
-        assert_eq!(names.flatten().collect::<Vec<_>>().len(), files.len());
+        let names: Vec<Option<String>> = parse(&raw)
+            .attachments
+            .into_iter()
+            .map(|attachment| attachment.filename)
+            .collect();
+        let attached: Vec<Option<String>> = files.iter().map(|f| Some(f.name.clone())).collect();
+        assert_eq!(names, attached);
         let part = &body(&raw).content_ids["7@example.com"];
         assert_eq!(decode_part(&raw, part).unwrap().body, picture);
     }
@@ -275,8 +280,8 @@ fn a_reply_that_holds_anything_else_is_not_opened() {
     let raws = [
         // The two say something else.
         raw.replacen("See you there.", "See you never.", 1),
-        raw.replace("> Lunch on Friday?", "> Lunch on Monday?")
-            .replace("\r\n> >", "\r\n>>"),
+        // No reply is laid out so.
+        raw.replace("\r\n> >", "\r\n>>"),
         raw.replace("\r\n>\r\n", "\r\nAnd one more thing\r\n"),
         raw.replace("type=3D\"cite\"", "type=3D\"site\""),
         raw.replace("</body>", "<p>More</p></body>"),
@@ -305,6 +310,19 @@ fn a_reply_that_holds_anything_else_is_not_opened() {
         assert_ne!(more, raw);
         assert_eq!(read_draft_and_files(more.as_bytes()), None, "{more}");
     }
+}
+
+/// Whoever wrote the original may have said one thing in its text and another in its HTML.
+#[test]
+fn a_reply_to_one_whose_text_isnt_its_html_opens_as_it_was() {
+    let raw = String::from_utf8(build_draft(&reply())).unwrap();
+    let other = raw.replace("> Lunch on Friday?", "> Lunch on Monday?");
+    assert_ne!(other, raw);
+    let read = read_draft(other.as_bytes()).unwrap();
+    let quote = read.quote.clone().unwrap();
+    assert_eq!(quote.text, "Lunch on Monday?\n\n> Any day will do.");
+    assert!(quote.html.contains("Lunch on Friday?"));
+    assert_eq!(build_draft(&read), other.as_bytes());
 }
 
 #[test]
@@ -461,7 +479,28 @@ fn a_text_to_quote_is_that_of_the_original_whatever_its_charset() {
         Some("café".into())
     );
     assert_eq!(original("utf-8", b"  \r\n"), None);
+    // A mailing list's footer comes after what it is the footer of.
+    let html = "--b\r\nContent-Type: text/html\r\n\r\n<p>Lunch <b>on</b> Friday?</p>\r\n";
+    let footer = "--b\r\nContent-Type: text/plain\r\n\r\nThe lunch list\r\n--b--\r\n";
+    let listed = format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n{html}{footer}");
+    let text = quotable_text(listed.as_bytes()).unwrap();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    assert_eq!(words.join(" "), "Lunch on Friday? The lunch list");
+    // Of two that say the same, it is the plain one.
+    let plain = "--c\r\nContent-Type: text/plain\r\n\r\nPlain\r\n";
+    let both = format!(
+        "Content-Type: multipart/alternative; boundary=c\r\n\r\n{plain}{}--c--\r\n",
+        html.replace("--b", "--c")
+    );
+    assert_eq!(quotable_text(both.as_bytes()).unwrap().trim(), "Plain");
     assert_eq!(quotable_text(b"Content-Type: text/html\r\n\r\n<p>a"), None);
+    // A mail app makes one space of a tab, so each goes as far as the next stop.
+    let stops = |text: &str| text_as_html(text).replace("&nbsp;", " ");
+    assert_eq!(
+        stops("a\tb\n\tc\n12345678\td"),
+        "a       b<br>        c<br>12345678        d"
+    );
+    assert!(!text_as_html("a\tb").contains("  "));
     assert_eq!(
         text_as_html(" a  <b>\r\n&"),
         "&nbsp;a &nbsp;&lt;b&gt;<br>&amp;"

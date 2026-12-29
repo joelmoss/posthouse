@@ -6,7 +6,7 @@
 mod draft;
 mod reply;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 pub use draft::{
@@ -18,7 +18,7 @@ use mail_parser::{DateTime, Encoding, Header, MessageParser, MessagePart, Messag
 pub use posthouse_protocol::{Attachment, Person};
 pub use reply::{
     Picture, Quote, attribution, html_to_text, quotable_text, reply_references, reply_subject,
-    text_as_html,
+    text_as_html, text_as_html_within,
 };
 use serde::{Deserialize, Serialize};
 
@@ -457,14 +457,32 @@ pub fn subject_key(subject: &str) -> String {
 /// `/raw/{hash}/parts/{part}`. `None` when there is no such part.
 pub fn decode_part(raw: &[u8], number: &str) -> Option<DecodedPart> {
     let message = MessageParser::new().parse(raw)?;
-    let part = find_part(&message.root(), number)?;
+    Some(decoded(&find_part(&message.root(), number)?))
+}
 
-    Some(DecodedPart {
-        content_type: content_type(&part),
-        charset: charset(&part),
-        filename: filename(&part),
+/// Decodes each part with one of these numbers, one at a time in their order, and gives it to `read`
+/// with where it is among them. As [`decode_part`] does for one, but the message is parsed once.
+/// Parts of a message forwarded inside it aren't found.
+pub fn each_part(raw: &[u8], numbers: &[&str], mut read: impl FnMut(usize, DecodedPart)) {
+    let Some(message) = MessageParser::new().parse(raw) else {
+        return;
+    };
+    let leaves: HashMap<String, MessagePart<'_>> =
+        leaf_parts(&message.root()).into_iter().collect();
+    for (at, number) in numbers.iter().enumerate() {
+        if let Some(part) = leaves.get(*number) {
+            read(at, decoded(part));
+        }
+    }
+}
+
+fn decoded(part: &MessagePart<'_>) -> DecodedPart {
+    DecodedPart {
+        content_type: content_type(part),
+        charset: charset(part),
+        filename: filename(part),
         body: part.decoded().into_owned(),
-    })
+    }
 }
 
 /// Decodes an attachment from its span alone, where `encoded` is
