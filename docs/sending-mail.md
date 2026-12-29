@@ -39,6 +39,8 @@ A message is sent only if:
   after its headers it is the start of the text. So `Dear Bob: hi` and `X-Café: x`
   are refused there, and nothing is stored. The `From ` line that a mailbox file
   puts first is never text, so it is allowed, and isn't sent;
+- nobody in To, Cc or Bcc is a [Suppressed address](#suppressed-addresses) of the Workspace. If
+  anybody is, it goes to nobody;
 - it has at most 1,000 recipients, each counted once. Postfix takes no more for
   one message (`smtpd_recipient_limit`), so more could never go;
 - from a Device, it has no `Sender` header and none that begins with `Resent-`. Mail apps can show
@@ -48,7 +50,8 @@ A message is sent only if:
 An operator's `send-file` and a Device's `send` go by the same checks (`Envelope` and `may_send` in
 `crates/server/src/deliver.rs`). What the Address, the Domain and the Workspace allow is asked with
 the Mailbox held, in the transaction that makes the Delivery. So a pause that came first refuses it,
-and one that comes later holds the Delivery.
+and one that comes later holds the Delivery. A Suppressed address is asked about there too, but one
+that is suppressed later holds nothing.
 
 ### Operator commands
 
@@ -63,6 +66,8 @@ They are run with the server's own program and its settings:
 | `posthouse-server list-uncertain` | Lists the [uncertain Deliveries](#uncertain-deliveries), with no addresses. |
 | `posthouse-server resend-delivery <Delivery>:<handover> <reason>` | Sends an uncertain one again. |
 | `posthouse-server close-delivery <Delivery>:<handover> sent\|not-sent <reason>` | Closes an uncertain one, as handed over or as failed. If as failed, [its sender is told](#telling-the-sender). |
+| `posthouse-server list-suppressed <Workspace>` | Lists the Workspace's [Suppressed addresses](#suppressed-addresses), the oldest first, with when each was suppressed. |
+| `posthouse-server clear-suppressed <Workspace> <address> <reason>` | Lets the Workspace send to that address again. The reason can't hold an address. |
 | `posthouse-server add-own-domain <Address> <Sign-in address> <reason>` | Adds `posthouse.email` in a new Workspace for a User who is here already, and prints what its DNS needs ([the steps](../infra/dns/README.md#posthouseemails-own-mail)). It is refused if the Domain is here already, or if the User has no Domain past Unverified, since anyone could have signed up with that address. |
 
 A Workspace is named by its ID, or by one of its Domains that is past
@@ -513,9 +518,84 @@ so only Postfix may reach it.
 `failed_recipients` has a row for each recipient that a report of Postfix's names.
 It has the enhanced status code, such as `5.1.1` for an address that doesn't exist,
 and the code of the other server's reply, such as `550`, if there was one.
-Suppressed addresses will be made from it. Only a report that came by the path
+Only a report that came by the path
 above writes to it. The server's own reports don't, since they say nothing about
-whether an address exists. The rows go with their Delivery.
+whether an address exists. The rows go with their Delivery. Those that say an address doesn't exist
+make it a Suppressed address too, which stays.
+
+## Suppressed addresses
+
+A Workspace can't send to an address that our own mail server has reported doesn't exist. Repeated
+mail to such addresses harms the sending IP for everyone. The code is in
+`crates/server/src/suppressed.rs`.
+
+**What suppresses an address** is a report that came by
+[Postfix's own way](#how-postfixs-reports-come), about a recipient of its Delivery, with both:
+
+- the status `5.1.1` (no such mailbox) or `5.1.10` (its domain takes no mail);
+- another server's reply that refuses it for good, 500 to 599.
+
+Nothing else does: not a full mailbox (`5.2.2`), mail refused as spam (`5.7.1`), a failure that may
+pass (`4.x.x`), a refusal with no reason (`5.0.0`), or a reason of Postfix's own, which has no reply.
+Nor does a report that comes to port 25, whatever is in it, or the server's own report. So an address
+whose server takes the mail and sends a report later isn't suppressed.
+
+**An Address that a Receiving Domain of ours doesn't have counts.** Its mail goes to
+[our own port 25](#mail-to-our-own-domains), whose `550 5.1.1` is another server's reply to the
+outbound Postfix. If someone makes that Address later, it stays suppressed for whoever wrote to it
+before, until an operator clears it.
+
+**The list** is the table `suppressed_addresses`:
+
+- **It is per Workspace,** so one customer's mistake never blocks another's mail. It holds for every
+  Mailbox of the Workspace.
+- **It outlives** the Delivery, the report and the Mailbox, and goes with the Workspace. Nothing on it
+  expires.
+- **Case is ignored,** and nothing else is: `ann+news@example.org` and `ann@example.org` are two
+  addresses.
+- **It is written in the transaction that files the report,** so once for each report. Postfix
+  bringing the same one again after an operator cleared the address doesn't suppress it again.
+- **After a restore,** what was suppressed since the backup isn't on it, and what was cleared since is
+  on it again.
+
+**A send to one is refused whole,** though only one recipient is suppressed, Bcc included. A Device
+is told which, in the problem's [`addresses`](specs/sync-protocol.md#10-errors-and-busy-servers), and
+the draft stays as it was. `send-file` names them on the operator's screen. No log says who they are.
+The answer to a Device is kept with its Action for 90 days, addresses included.
+
+**Once the report is filed, no new Delivery goes to the address,** from any Mailbox of the Workspace.
+A send shares a lock on the Workspace's row while it asks and makes the Delivery, and filing such a
+report takes that lock for itself. A Delivery made before that isn't stopped. If it is still waiting,
+it goes to all its recipients.
+
+**A send first tried before a restore isn't refused for it,** as it isn't for a pause, since the
+message may have gone and the person would send it again. It becomes an
+[uncertain Delivery](#one-a-device-tried-before-a-restore). If an operator then runs
+`resend-delivery`, its job asks again whether the Workspace may send and its Domain is ready, but
+not who is suppressed. So it goes to the Suppressed address too, as any resent Delivery does. If that
+would do harm, close it as not sent.
+
+### Clearing one
+
+Someone whose address is right after all, such as one whose mailbox was made since, writes to
+`postmaster@posthouse.email`. Then:
+
+```sh
+bin/operator list-suppressed example.com
+bin/operator clear-suppressed example.com ann@example.org "her mailbox is back"
+```
+
+The next send goes. If it comes back in the same way, the address is suppressed again. The
+[audit trail](audit-trail.md) keeps the reason, and never the address, so a reason with an `@` in it
+is refused.
+
+`bin/operator` gives the server the address on standard input, with `-` in its place, since the logs
+of `sudo` and systemd there keep the command line. Do the same if you run the command on a server by
+hand:
+
+```sh
+posthouse-server clear-suppressed example.com - "her mailbox is back" <<<ann@example.org
+```
 
 ## The outbound Postfix
 
@@ -648,7 +728,13 @@ the first `Received` the name it was greeted with and whether it used TLS.
 side.
 
 To see a report, send to `refused@example.org`, which the stand-in refuses.
-`bin/dev mail` shows the report in the sender's Inbox.
+`bin/dev mail` shows the report in the sender's Inbox. The address is then
+[suppressed](#suppressed-addresses), so to send to it again, clear it:
+
+```sh
+bin/dev operator list-suppressed smoke-sending.posthouse.test
+bin/dev operator clear-suppressed smoke-sending.posthouse.test refused@example.org "trying it out"
+```
 
 To see a Delivery held, send with `bin/dev serve` stopped, run
 `bin/dev operator pause-sending`, and start the server. Nothing arrives until

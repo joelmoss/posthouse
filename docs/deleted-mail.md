@@ -96,6 +96,8 @@ Counted from when a person deletes it, or their Workspace:
 | For a message sent from Posthouse, its Delivery: the sender, every recipient, Bcc included, and the message's hash | The live database | As long as its Mailbox exists, then in backups for up to about 32 days |
 | For each report from our own Postfix that it gave up on a message: each recipient's address, and why (`failed_recipients`) | The live database | As long as its Delivery, so as long as its Mailbox exists, then in backups for up to about 32 days |
 | For each report we put in the sender's Inbox: its hash and when it came, with no address (`delivery_reports`) | The live database | The same |
+| Each address that such a report said doesn't exist ([`suppressed_addresses`](sending-mail.md#suppressed-addresses)) | The live database | Until an operator clears it, or as long as its Workspace exists, then in backups for up to about 32 days |
+| For a send refused since it was to such an address: that address, in the answer to the Device (`action_results`) | The live database | 90 days, or as long as its Mailbox exists if that is less, then in backups for up to about 32 days |
 | The deletion marker, which holds only IDs | The database | 30 days, then in backups for up to about 32 more |
 | Part of a message whose upload was cut off | The server's disk, encrypted. Once its Workspace is deleted the server can't read it, but whoever has the disk, a backup, the backups' passphrase and the master key still could | Up to 25 hours after its last byte came. After a rollback to a build that keeps none, until a newer build runs again |
 | A Device's own copy | That Device | Until it next syncs |
@@ -114,7 +116,7 @@ policy must say so, or a clean-up must be built first
 
 **So does what a report said.** Deleting the message, or the
 [report](sending-mail.md#telling-the-sender) itself, leaves both of the rows above.
-They go only with the Delivery. A report is a Message of its own too, with the
+They go only with the Delivery. A Suppressed address stays even then. A report is a Message of its own too, with the
 recipients' addresses in it, and Postfix's holds the headers of the message it is
 about, and often its text. Deleting that message doesn't delete the report, which
 lasts until it is deleted itself.

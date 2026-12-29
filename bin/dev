@@ -338,6 +338,20 @@ delivery_id() { # what it said
   sed -n 's/^Delivery \([0-9a-f-]*\) is waiting.*/\1/p' <<<"$1"
 }
 
+# Lets smoke's sending Domain send to this address again, or do so still.
+clear_suppressed() { # address
+  local said
+  said=$(operator clear-suppressed smoke-sending.posthouse.test "$1" "bin/dev smoke") || fail "Couldn't clear a Suppressed address: $said"
+}
+
+# Check whether smoke's sending Domain can't send to this address.
+expect_suppressed() { # address, yes or no, what it shows
+  local listed found=no
+  listed=$(operator list-suppressed smoke-sending.posthouse.test) || fail "Couldn't list the Suppressed addresses"
+  ! grep -qF "$1  since " <<<"$listed" || found=yes
+  [ "$found" = "$2" ] && pass "$3" || fail "$3: suppressed is $found"
+}
+
 # The ID Postfix queued a Delivery under, from the log of smoke's own server.
 # Nothing until it is handed over. A Delivery an earlier run left waiting may
 # go too, so each is found by its own ID.
@@ -586,6 +600,8 @@ smoke_sending() {
   sed -e 's/^To: .*/To: refused-marker@example.org, marker-taken@example.org/' -e '/^Cc: /d' -e '/^Bcc: /d' -e "s/ $run/ refused $run/" \
     -e 's/<marker-id/<marker-id-refused/' "$tmp/sent.eml" > "$tmp/refused.eml"
   tries=0
+  # An earlier run may have stopped before it did.
+  clear_suppressed refused-marker@example.org
   said=$(operator send-file "$from" "$tmp/refused.eml") || fail "Couldn't send a message to be refused: $said"
   refused=$(delivery_id "$said")
   until "${compose[@]}" logs --no-log-prefix outbound > "$tmp/outbound.log" 2>&1 \
@@ -602,6 +618,10 @@ smoke_sending() {
     && pass "Postfix's log finds a Delivery by its ID" || fail "The outbound Postfix's log doesn't show the Delivery's ID"
   expect_report "$refused" "refused-marker@example.org 5.1.1 550" \
     "When another server refuses a recipient, the sender is told, in the message's Thread"
+  expect_suppressed refused-marker@example.org yes "The address that doesn't exist is suppressed"
+  said=$(operator send-file "$from" "$tmp/refused.eml") && fail "A message to a Suppressed address was sent"
+  [[ "$said" == *": refused-marker@example.org" ]] \
+    && pass "Another message to it is refused, and names it" || fail "It was refused for another reason"
   tries=0
   # Under a queue ID if it had taken the other recipient first, or NOQUEUE.
   until "${compose[@]}" logs --no-log-prefix stand-in > "$tmp/stand-in.log" 2>&1 \
@@ -655,7 +675,7 @@ reports_greeting() { # service
 # Checks the way reports come (docs/sending-mail.md), which mail from outside
 # can't take. Needs smoke's server and a Workspace that may send.
 smoke_reports() {
-  local domain=smoke-sending.posthouse.test said id subject queue_id="" tries=0
+  local domain=smoke-sending.posthouse.test said id subject queue_id="" tries=0 token copies
   # Rspamd logs who mail from outside is to, and smoke_sending looks in its log for
   # a marker, from every run.
   local from=hello@$domain
@@ -671,9 +691,30 @@ smoke_reports() {
   sql "BEGIN; SET LOCAL posthouse.actor = 'operator: bin/dev smoke';
        UPDATE domains SET stage = 'receiving' WHERE name = '$domain'; COMMIT" >/dev/null
   printf '%s\n' "From: $from" "To: refused-marker@example.org" "Subject: report $(uuidgen)" "" "Hello" > "$tmp/receiving.eml"
+  clear_suppressed refused-marker@example.org
   said=$(operator send-file "$from" "$tmp/receiving.eml") || fail "Couldn't send from a Receiving Domain: $said"
   id=$(delivery_id "$said")
   expect_report "$id" "refused-marker@example.org 5.1.1 550" "The sender is told when its Domain is Receiving too"
+  expect_suppressed refused-marker@example.org yes "Once cleared, an address is suppressed again by another report"
+
+  # That very report, byte for byte, as whoever it was sent on to could send it back.
+  token=$(api POST /auth/password -d "{\"sign_in_address\":\"app@$domain\",\"password\":\"posthouse-local-only\",
+    \"device\":{\"name\":\"bin/dev smoke\",\"platform\":\"mac\"}}" | json access_token) || fail "Couldn't sign in to read a report"
+  api GET "$(sql "SELECT '/mailboxes/' || d.mailbox_id || '/raw/' || encode(r.raw_hash, 'hex')
+                  FROM delivery_reports r JOIN deliveries d ON d.id = r.delivery_id WHERE d.id = '$id'")" \
+    -H "authorization: Bearer $token" > "$tmp/genuine-report.eml" || fail "Couldn't read a report as the app does"
+  grep -q "^Original-Envelope-Id: $id:1" "$tmp/genuine-report.eml" || fail "What was read isn't the report"
+  clear_suppressed refused-marker@example.org
+  subject="SELECT count(*) FROM messages WHERE subject = 'Undelivered Mail Returned to Sender'"
+  copies=$(sql "$subject")
+  curl -s --url smtp://127.0.0.1:2525 --mail-from "<>" --mail-rcpt "$from" --upload-file "$tmp/genuine-report.eml" \
+    >/dev/null 2>&1 || fail "Postfix refused a copy of a genuine report"
+  until [ "$(sql "$subject")" -gt "$copies" ]; do
+    [ $tries -lt 20 ] || fail "A copy of a genuine report never arrived"
+    tries=$((tries + 1)); sleep 0.5
+  done
+  tries=0
+  expect_suppressed refused-marker@example.org no "The same report sent to port 25 suppresses nothing"
 
   # As it does after 5 days of trying, which another of its services reports.
   printf '%s\n' "From: $from" "To: later-marker@example.org" "Subject: report $(uuidgen)" "" "Hello" > "$tmp/later.eml"
@@ -713,6 +754,8 @@ smoke_reports() {
             FROM deliveries d WHERE d.id = '$id'")" = t ] \
     && pass "It says nothing of the Delivery, and isn't in its message's Thread" \
     || fail "A forged report was taken for one of ours"
+  expect_suppressed refused-marker@example.org no "Nor does it suppress anything"
+  expect_suppressed later-marker@example.org no "An address that only couldn't be reached isn't suppressed"
 }
 
 # Waits for the outbound Postfix to log a line about a message, by its queue ID,
@@ -765,6 +808,13 @@ smoke_routing() {
   [ "$(sql "SELECT min(size) > $(sed $'s/$/\r/' "$tmp/parts.eml" | wc -c) FROM messages
             WHERE subject = '$subject' AND cardinality(delivered_to) > 0")" = t ] \
     && pass "Neither Postfix takes anything out of its parts" || fail "Postfix took something out of its parts"
+
+  clear_suppressed "nobody@$receiving"
+  printf '%s\n' "From: $from" "To: nobody@$receiving" "Subject: nobody $(uuidgen)" "" "Hello" > "$tmp/nobody.eml"
+  said=$(operator send-file "$from" "$tmp/nobody.eml") || fail "Couldn't send to an Address nobody has: $said"
+  expect_report "$(delivery_id "$said")" "nobody@$receiving 5.1.1 550" "Our own port 25 refuses an Address nobody has"
+  expect_suppressed "nobody@$receiving" yes "That suppresses it, as another server's word does"
+  clear_suppressed "nobody@$receiving"
 
   # In production, that mail comes from the machine the inbound Postfix is on, and
   # Postfix adds headers to its own machine's. Here the outbound one is another

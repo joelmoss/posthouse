@@ -39,6 +39,12 @@ adds a row to `sending_histories`: the actor gives the reason, `history_id` says
 for which History, and `turned_on_at` when. Of a Delivery, only `state` is
 shown, since the rest of its row holds who the message is from and to.
 
+A [Suppressed address](sending-mail.md#suppressed-addresses) is a row of `suppressed_addresses`. An
+entry says for which Workspace one was added or cleared, and when. The actor is `ingest` when a report
+added it, and gives the reason when an operator cleared it. Whose address it is shows only as
+`"[secret]"` in the trail, as a secret column does, and as "not shown" on the page, since a message
+was to them.
+
 ## What an entry holds
 
 `audit_entries` has one row per change or event:
@@ -73,7 +79,7 @@ The actor is one of:
 | `sign-up: <ip>` | Someone signing up |
 | `sign-in: <ip>` | Someone signing in who isn't known yet: every failed sign-in |
 | `job: <kind> <id>` | A background job |
-| `ingest: <queue id>` | The ingest worker, delivering the message Postfix queued under that ID; plain `ingest` when the ID couldn't be read. It writes only a Workspace's first key: mail itself isn't audited |
+| `ingest: <queue id>` | The ingest worker, delivering the message Postfix queued under that ID; plain `ingest` when the ID couldn't be read. It writes only a Workspace's first key, and an address that a report [suppresses](sending-mail.md#suppressed-addresses): mail itself isn't audited |
 | `clean-up` | The hourly clean-up |
 | `migration` | A migration that changes rows |
 | `operator: <reason>` | A fix made by hand, or an [operator command](sending-mail.md#operator-commands) |

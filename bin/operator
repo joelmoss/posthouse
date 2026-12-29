@@ -5,6 +5,8 @@
 #
 #   bin/operator list-uncertain
 #   bin/operator allow-sending example.com "why it may"
+#   bin/operator list-suppressed example.com
+#   bin/operator clear-suppressed example.com ann@example.org "why it may"
 #   bin/operator send-file hello@example.com /tmp/hello.eml
 #                          the file is one on the server, which its user
 #                          posthouse can read
@@ -15,6 +17,7 @@ set -euo pipefail
 
 usage() { sed -n '2,/^set /p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
+typed=
 case "${1:-}" in
   '' | -*) usage ;;
   serve | migrate)
@@ -24,6 +27,17 @@ case "${1:-}" in
     if [[ "${3:-}" != /* ]]; then
       echo "operator: give the file's whole path on the server, such as /tmp/hello.eml." >&2
       exit 2
+    fi ;;
+  clear-suppressed)
+    # The server's own logs keep the command line, of sudo and of systemd, and mustn't say who mail
+    # was to. So the address goes on standard input, and none goes in the reason.
+    if [ "$#" -lt 4 ] || [[ "${*:4}" == *@* ]]; then
+      echo "operator: give a Workspace, an address, and a reason with no address in it." >&2
+      exit 2
+    fi
+    if [ "$3" != - ]; then
+      typed=$3
+      set -- "$1" "$2" - "${@:4}"
     fi ;;
 esac
 
@@ -37,4 +51,7 @@ quote="'\\''"
 for argument in "$@"; do
   command+=" '${argument//\'/$quote}'"
 done
+if [ -n "$typed" ]; then
+  exec ssh posthouse "$command" <<<"$typed"
+fi
 exec ssh -n posthouse "$command"
