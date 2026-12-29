@@ -27,7 +27,9 @@
 
     - name: Make the server's login a member of posthouse_server
       community.postgresql.postgresql_membership:
-        groups: [posthouse_server]
+        memberships:
+          - groups: [posthouse_server]
+        granted_by_any: true
         target_roles: ["{{ database_server_login }}"]
 
     # CREATEROLE: migrations/0004 creates its roles if they're missing, and
@@ -41,7 +43,9 @@
     # months as that role.
     - name: Let the admin role act as posthouse_audit_prune
       community.postgresql.postgresql_membership:
-        groups: [posthouse_audit_prune]
+        memberships:
+          - groups: [posthouse_audit_prune]
+        granted_by_any: true
         target_roles: ["{{ database_admin_role }}"]
 
     - name: Create the database, owned by the admin role
