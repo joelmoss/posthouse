@@ -771,8 +771,9 @@ supports macOS 26 and later.
   on from there. No draft opens until all of them are here.
 - **Too large.** The attachments that fit in 25 MB with the quote come along, in order. A line
   above the list names the others, with the size of each, and says why. No more than 300 come along,
-  and it says that too. Of more than six it names five, and how many others there are. It is there
-  whenever the draft is open on the Mac that began it. On another Mac that isn't known.
+  and it says that too. Of more than six it names five, and how many others there are. Its tooltip
+  and VoiceOver name them all, up to 100. It is there whenever the draft is open on the Mac that
+  began it. On another Mac that isn't known.
 
 ### The attachments of a message
 

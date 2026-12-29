@@ -565,11 +565,17 @@ said of replies holds, but for this:
 - **Giving up** is `cancel_beginning(id)`, and `begin_forward` then fails with `Cancelled`. The
   download stops, unless the reader waits for it too. What came is kept for the next time. Both
   calls are for replies as well, which can wait for a picture.
+- **What the quote doesn't show.** The original's HTML can name a part by `cid:` where a quote keeps
+  nothing of it, such as in a `srcset`, or name something else than a picture. The server doesn't
+  list that as an attachment. It comes along as a file, after those that are listed, and so does a
+  picture that the quote had no room for. A forward says of each part that it has it, or that it
+  doesn't.
 - **What doesn't fit.** The quote counts first, then each file in order that there is still room
-  for, with 64 KiB kept for the people and the text. The others stay behind, aren't downloaded, and
-  are named in `left_out`, each with why, for the app to say before it is sent. That is kept here
-  with the forward, and nothing in the message says so. So a forward opened from its raw message,
-  as on another Device, has nothing in `left_out`.
+  for, with 64 KiB kept for the people and the text. The quote counts as the longest that it can be
+  encoded, since one letter typed above it can change how all of it is. The others stay behind,
+  aren't downloaded, and are named in `left_out`, each with why, for the app to say before it is
+  sent. That is kept here with the forward, and nothing in the message says so. So a forward opened
+  from its raw message, as on another Device, has nothing in `left_out`.
 
 ### What is quoted
 
@@ -1467,7 +1473,7 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
 - `begin_reply()` and `can_reply_to_everyone()`, for [replies](#replies), and `begin_forward()`,
   for [forwarding](#forwarding). An `OpenDraft` has a `quote` if it is either. `beginnings()` and
   `cancel_beginning()` are for the wait before one begins, and `left_out` names the files that a
-  forward has no room for.
+  forward was begun without, and why.
 - `copy_attachment()`, `cancel_attachment()`, `attachment_downloads()` and `attachments_here()`, for
   the [attachments of a Message](#attachments-of-a-message). `has_attachments` on a row says that
   its Thread has any.

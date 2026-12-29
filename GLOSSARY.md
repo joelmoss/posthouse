@@ -125,9 +125,14 @@ A Draft that answers a Message, or the Message it becomes once it is sent. It na
 in its headers, which puts it in the same Thread while its subject stays the same.
 _Avoid_: Response
 
+**Forward**:
+A Draft that passes a Message on, with its files, or the Message it becomes once it is sent. It
+answers nothing, so it is in a Thread of its own.
+_Avoid_: Redirect, share
+
 **Quote**:
-The original under what is typed in a Reply, below a line that says who wrote it and when. It
-can't be changed.
+The original under what is typed in a Reply or a Forward, below a line that says who wrote it and
+when. In a Forward several lines say that, and whom it went to. It can't be changed.
 _Avoid_: Quoted text, citation
 
 **Thread**:
