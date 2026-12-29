@@ -516,6 +516,32 @@ func aReplyThatCantBeBegunSaysWhy(error: EngineError, says: String) async throws
     #expect(desk.composers.windows.isEmpty)
 }
 
+/// Once this Mac is online again, the window that said why it couldn't be begun is out of date.
+@MainActor
+@Test func tryingAReplyAgainClosesTheWindowThatSaidWhyNot() async throws {
+    let desk = try ReplyDesk()
+    var waiting: [OpeningDraftWindowController] = []
+    desk.composers.showOpening = { waiting.append($0) }
+    let newest = desk.messages[2].id
+    desk.engine.replies[newest] = .failure(.Offline)
+    desk.select()
+    desk.main.reply(nil)
+    try await until { waiting.count == 1 }
+    var closed = 0
+    let onClose = waiting[0].onClose
+    waiting[0].onClose = {
+        closed += 1
+        onClose()
+    }
+
+    desk.engine.replies[newest] = .success(aReply())
+    desk.main.reply(nil)
+    try await until { desk.composers.windows.count == 1 }
+
+    #expect(closed == 1)
+    #expect(waiting.count == 1)
+}
+
 // MARK: - On the screen
 
 /// Real key presses go to the quote, which hands on those it doesn't use, and one page scrolls.

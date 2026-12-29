@@ -28,6 +28,8 @@ final class Composers {
     private let session: Session
     /// The drafts on their way to being opened.
     private var opening: [Wanted: OpeningDraftWindowController] = [:]
+    /// The windows that say why one couldn't be opened, until the person closes them or tries again.
+    private var failed: [Wanted: OpeningDraftWindowController] = [:]
 
     /// What was asked for, by Mailbox and Message.
     private enum Wanted: Hashable {
@@ -110,6 +112,7 @@ final class Composers {
             return
         }
         guard let engine = session.engine, let mailbox = mailbox(mailboxID) else { return }
+        failed[wanted]?.close()
         let isReply = if case .reply = wanted { true } else { false }
         let window = OpeningDraftWindowController(
             title: isReply ? "Reply" : "Draft",
@@ -142,7 +145,7 @@ final class Composers {
             opening[wanted] = nil
             if let failure {
                 let why = isReply ? noReply(for: failure) : explanation(of: failure)
-                say(why, in: window)
+                say(why, in: window, for: wanted)
             } else {
                 await window.window?.closeFromRunLoop()
             }
@@ -230,11 +233,13 @@ final class Composers {
         show(controller)
     }
 
-    /// Says in the window that the draft was to open in why it can't. Nothing here holds that any
-    /// more, but AppKit does for as long as it shows.
+    /// Says in the window that stood in for the draft why it can't be opened.
     private func say(
-        _ why: (failure: String, reason: String), in window: OpeningDraftWindowController
+        _ why: (failure: String, reason: String), in window: OpeningDraftWindowController,
+        for wanted: Wanted
     ) {
+        window.onClose = { [weak self] in self?.failed[wanted] = nil }
+        failed[wanted] = window
         window.show(failure: why.failure, because: why.reason)
         window.isShown = true
         showOpening(window)

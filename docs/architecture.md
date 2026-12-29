@@ -747,7 +747,8 @@ supports macOS 26 and later.
   `⌘Z` is for the text wherever the keyboard is, and so is Find, which doesn't look in the quote. A
   file dropped on the quote is attached.
 - **While the original downloads,** the same small window as for a draft says so, and closing it gives
-  up. If it can't be had, as when offline, that window says why.
+  up. If it can't be had, as when offline, that window says why, and goes once the reply is asked for
+  again.
 - **A reply that nobody touched** closes without a question and leaves nothing. Any change to it, its
   recipients alone too, is kept as for any draft, and one put back as it began goes as its window
   closes.
