@@ -11,6 +11,8 @@
       - backend_mail_key_id_secret | length > 0
       - backend_mail_key_secret_secret | length > 0
       - backend_cloudflare_zone_id | length > 0
+      - backend_initial_daily_limit | int > 0
+      - backend_daily_limit | int >= backend_initial_daily_limit | int
       - backend_admin_logins is not string
       - backend_admin_logins | length > 0
       - backend_admin_logins is all
@@ -22,8 +24,10 @@
       on a throwaway server), posthouse_mail_s3_endpoint, posthouse_mail_s3_region
       and posthouse_mail_s3_bucket (the endpoint without https://),
       posthouse_mail_key_id_secret, posthouse_mail_key_secret_secret,
-      posthouse_cloudflare_zone_id and posthouse_admin_page_logins (a list of
-      Tailscale logins) in the inventory.
+      posthouse_cloudflare_zone_id, posthouse_initial_daily_limit and
+      posthouse_daily_limit (recipients a day, the first no more than the
+      second) and posthouse_admin_page_logins (a list of Tailscale logins) in
+      the inventory.
     quiet: true
 
 # Only the real server uses the real name and can reach real mail, so a

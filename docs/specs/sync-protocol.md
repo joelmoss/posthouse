@@ -1332,6 +1332,9 @@ What the raw message of a draft holds, and what makes the same draft give the sa
   checked in that transaction too, so a Workspace paused before then doesn't send, and nothing goes
   to an address suppressed before then. If any recipient is
   [suppressed](../sending-mail.md#suppressed-addresses), Bcc included, the message goes to nobody.
+  It is refused whole too if it would take the Workspace past its
+  [daily limit](../sending-mail.md#the-daily-limit), which sends at the same moment can't pass
+  between them.
   Sending that is off for the whole server is no reason to refuse: the Delivery waits.
 - **A rejected send writes nothing** but its result, which its ID keeps. Trying again takes a new
   ID.
@@ -1364,8 +1367,9 @@ which an operator settles.
 
 - **It isn't rejected for what the restore may have changed,** since the person would then send the
   message again, and it could arrive twice. So never with `draft-changed`, `draft-in-trash`,
-  `sending-not-allowed`, `domain-not-ready` or `suppressed-address`. If an operator has it sent,
-  whether the Workspace and the Domain may send is checked again, and who is suppressed isn't.
+  `sending-not-allowed`, `domain-not-ready`, `suppressed-address` or `daily-limit`. If an operator
+  has it sent, whether the Workspace and the Domain may send is checked again, and who is suppressed
+  isn't. Its recipients count towards the day the server accepts it.
 - **It is still rejected** with `already-sent` if there is a Delivery of the draft, or of the same
   `raw` in the Mailbox. It is too for what the message itself says, for a From that isn't an Address
   of the Mailbox, and with `raw-not-uploaded`.
@@ -1425,6 +1429,7 @@ too:
 | `bad-recipients` | Somebody there has no address, or one that mail can't be sent to. |
 | `too-many-recipients` | There are over 1,000. |
 | `suppressed-address` | Our own mail server reported that some of those addresses don't exist ([Suppressed addresses](../sending-mail.md#suppressed-addresses)). `addresses` names them. |
+| `daily-limit` | With it, the Workspace would pass its [daily limit](../sending-mail.md#the-daily-limit) of recipients. `retry_at` says when it could go. |
 | `bad-message` | A line among its headers is no header, or there is a `Sender` header or one that begins with `Resent-`. The engine never builds such a message, so this is a bug. |
 
 Neither `title` nor `detail` ever holds an address, or anything a message says. `addresses` alone
@@ -1442,9 +1447,27 @@ has it, for the app to show and never to log:
 ```
 
 The server keeps it with the Action's result, for [90 days](#sending-the-outbox). An app from before
-`addresses` passes over it, and shows the `title`. A later server will
-have more reasons, so the engine takes one it doesn't know as it does the others: nothing was sent,
-and the draft stays as it was.
+`addresses` passes over it, and shows the `title`.
+
+`retry_at` comes only with `daily-limit`. It is the earliest moment the message could be sent, in
+Unix seconds, if the Workspace sends nothing else first:
+
+```json
+{
+  "type": "https://posthouse.email/problems/daily-limit",
+  "title": "The message would pass the limit on how many people can be sent mail in a day",
+  "status": 422,
+  "detail": "the message has 20 recipients, and the Workspace has 5 left of its 25 for today (UTC). The earliest it can go is 2026-12-30T00:00:00Z",
+  "retry_at": 1798588800
+}
+```
+
+It is left out if the message is to more people than the Workspace could send to in any day, so
+that waiting won't help and it needs fewer recipients. Nothing sends the message again by itself: the
+person does, as a new Action.
+
+A later server will have more reasons, so the engine takes one it doesn't know as it does the
+others: nothing was sent, and the draft stays as it was.
 
 **Backing off.** On `429` or `503` the engine waits for `Retry-After`. With no
 `Retry-After`, and after network errors and other `5xx`, it waits

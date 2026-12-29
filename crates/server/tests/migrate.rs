@@ -155,3 +155,35 @@ async fn reports_filed_before_the_list_suppress_nothing(db: PgPool) {
     let listed = suppressed::list(&db, workspace).await.unwrap();
     assert_eq!(listed.len(), 0);
 }
+
+/// The migration that began to count what is sent in a day.
+const DAILY_LIMITS: i64 = 20261229134609;
+
+#[sqlx::test(migrations = false)]
+async fn what_was_sent_earlier_today_counts_towards_the_daily_limit(db: PgPool) {
+    migrate_to_before(&db, DAILY_LIMITS).await;
+    common::stay_within_a_day(&db).await;
+    let workspace = workspace(&db, "Moss household").await;
+    mailbox(&db, workspace).await;
+    sqlx::query(
+        "INSERT INTO deliveries (workspace_id, mailbox_id, message_id, raw_hash, sender,
+                                 recipients, created_at)
+         SELECT workspace_id, id, uuidv7(), sha256('message'), 'joel@example.com',
+                ARRAY['ann@example.org', 'bob@example.org'], sent_at
+         FROM mailboxes, unnest(ARRAY[now(), now(), now() - interval '1 day']) AS sent_at",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    db::MIGRATOR.run(&db).await.unwrap();
+
+    let counted: Vec<(Uuid, i64, bool)> = sqlx::query_as(
+        "SELECT workspace_id, recipients, day = (now() AT TIME ZONE 'UTC')::date
+         FROM daily_recipients",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(counted, [(workspace, 4, true)]);
+}

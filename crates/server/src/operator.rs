@@ -3,6 +3,7 @@
 //! he typed: what goes wrong is on his screen, not in Sentry.
 
 use std::error::Error;
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 
 use sqlx::PgPool;
@@ -11,11 +12,12 @@ use uuid::Uuid;
 use crate::audit::Actor;
 use crate::deliver::{Refused, Settle};
 use crate::state::{self, Settings};
-use crate::{db, deliver, own_domain, sending, suppressed};
+use crate::{daily_limit, db, deliver, own_domain, sending, suppressed};
 
 pub const USAGE: &str = "       posthouse-server turn-sending-on <reason>
        posthouse-server allow-sending <workspace ID or Domain> <reason>
        posthouse-server pause-sending <workspace ID or Domain> <reason>
+       posthouse-server set-daily-limit <workspace ID or Domain> <recipients>|normal <reason>
        posthouse-server send-file <From Address> <message file>
        posthouse-server list-uncertain
        posthouse-server resend-delivery <Delivery ID>:<handover> <reason>
@@ -39,6 +41,9 @@ pub async fn run(args: &[String]) -> Option<ExitCode> {
         }
         ["pause-sending", workspace, ref reason @ ..] if !reason.is_empty() => {
             pause_sending(workspace, &reason.join(" ")).await
+        }
+        ["set-daily-limit", workspace, limit, ref reason @ ..] if !reason.is_empty() => {
+            set_daily_limit(workspace, limit, &reason.join(" ")).await
         }
         ["send-file", address, path] => send_file(address, path).await,
         ["list-uncertain"] => list_uncertain().await,
@@ -98,6 +103,30 @@ async fn pause_sending(workspace: &str, reason: &str) -> Result<String, Box<dyn 
         format!("Workspace {id} can't send. Its waiting Deliveries are held.")
     } else {
         format!("Workspace {id} couldn't send, so nothing changed.")
+    })
+}
+
+async fn set_daily_limit(
+    workspace: &str,
+    limit: &str,
+    reason: &str,
+) -> Result<String, Box<dyn Error>> {
+    let limit = match limit {
+        "normal" => None,
+        number => Some(number.parse::<NonZeroU32>().map_err(|_| {
+            "give the limit as a whole number of recipients a day, 1 or more, or as normal for the \
+             server's own. pause-sending stops a Workspace"
+        })?),
+    };
+    let (db, id, reason) = prepare(workspace, reason).await?;
+    let now = match limit {
+        Some(limit) => format!("Workspace {id} can send to {limit} recipients a day"),
+        None => format!("Workspace {id} has the server's own daily limits"),
+    };
+    Ok(if daily_limit::set(&db, id, limit, &reason).await? {
+        format!("{now}.")
+    } else {
+        format!("{now} already, so nothing changed.")
     })
 }
 
@@ -212,13 +241,13 @@ async fn add_own_domain(
 
 async fn send_file(address: &str, path: &str) -> Result<String, Box<dyn Error>> {
     let raw = std::fs::read(path).map_err(|error| format!("couldn't read the file: {error}"))?;
-    let storage = Settings::from_env()?
-        .storage()
-        .map_err(|error| error.to_string())?;
+    let settings = Settings::from_env()?;
+    let storage = settings.storage().map_err(|error| error.to_string())?;
+    let limits = settings.daily_limits;
     let db = db::connect().await?;
     let actor = Actor::Operator("send a message file".into());
     let raw = posthouse_mime::with_crlf(raw);
-    let sent = deliver::send(&db, &storage, &actor, address, raw).await;
+    let sent = deliver::send(&db, &storage, limits, &actor, address, raw).await;
     let delivery_id = sent.map_err(|refused| match &refused {
         // Only here, on his screen, is anybody named.
         Refused::Suppressed(who) => format!("{refused}: {}", who.0.join(", ")).into(),

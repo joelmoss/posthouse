@@ -62,6 +62,14 @@ argument_specs:
       backend_cloudflare_zone_id:
         description: The ID of Cloudflare's zone for posthousemail.net, from posthouse_cloudflare_zone_id.
         type: str
+      backend_initial_daily_limit:
+        description: >-
+          How many recipients a Workspace can send to in a day, in its first 14 days of sending,
+          from posthouse_initial_daily_limit.
+        type: int
+      backend_daily_limit:
+        description: The same after those 14 days, from posthouse_daily_limit.
+        type: int
       backend_dqs_key_secret:
         description: The Secret Manager secret holding Spamhaus's DQS key.
         type: str

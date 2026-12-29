@@ -5,6 +5,8 @@
 #
 #   bin/operator list-uncertain
 #   bin/operator allow-sending example.com "why it may"
+#   bin/operator set-daily-limit example.com 2000 "why it may"
+#                          recipients a day, or normal for the server's own
 #   bin/operator list-suppressed example.com
 #   bin/operator clear-suppressed example.com ann@example.org "why it may"
 #                          or - for the address, to give it on standard input

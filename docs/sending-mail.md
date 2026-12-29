@@ -18,7 +18,7 @@ of `workspaces` hold this:
 - `sending_allowed` says whether it may send now. It starts false.
 - `sending_paused_at` is when its current pause began, if it is paused.
 - `sending_first_allowed_at` is when it was first allowed. Pausing keeps it, and
-  so does allowing it again, since the sending limits will count from it.
+  so does allowing it again, since the [daily limit](#the-daily-limit) rises 14 days after it.
 
 A message is sent only if:
 
@@ -43,6 +43,7 @@ A message is sent only if:
   anybody is, it goes to nobody;
 - it has at most 1,000 recipients, each counted once. Postfix takes no more for
   one message (`smtpd_recipient_limit`), so more could never go;
+- it doesn't take the Workspace past its [daily limit](#the-daily-limit);
 - from a Device, it has no `Sender` header and none that begins with `Resent-`. Mail apps can show
   whoever they name, and our signature would vouch for it. No app of ours writes one. A file may
   have them, and is sent [without them](#handing-it-to-postfix).
@@ -53,6 +54,59 @@ the Mailbox held, in the transaction that makes the Delivery. So a pause that ca
 and one that comes later holds the Delivery. A Suppressed address is asked about there too, but one
 that is suppressed later holds nothing.
 
+### The daily limit
+
+Each Workspace can send to only so many recipients in a day. It limits the harm a spammer can do to
+the IP address that everyone's mail goes from.
+
+- **It counts recipients,** each address in To, Cc and Bcc once. One message to 20 people counts as
+  20.
+- **It is lower at first.** The lower limit holds for 14 days from `sending_first_allowed_at`, to the
+  second, and then the normal one does, with nobody's approval. A pause doesn't start the 14 days
+  again.
+- **A day is one of UTC's,** and nothing left over is carried to the next.
+- **A send over the limit is refused whole.** Nothing is counted, and the draft stays as it was.
+- **What counts is a message being accepted,** when its Delivery is made. So one that waits counts
+  towards the day it was accepted, not the day it goes, one that later fails isn't taken off, and
+  neither a retry nor `resend-delivery` counts again.
+
+**The app says when it can be sent,** from the problem's
+[`retry_at`](specs/sync-protocol.md#10-errors-and-busy-servers). That is the next midnight in UTC or
+the moment the limit rises, whichever is the first at which the message fits, if nothing else is
+sent before it. A message to more people than any day's limit allows has no such moment, and needs
+fewer recipients.
+
+**Sends at the same moment take turns.** Whatever makes a Delivery holds the Workspace's row, from
+before it asks how many have been sent to today until it commits its own count. So two Mailboxes
+can't both use what is left.
+
+**The numbers are settings,** `POSTHOUSE_INITIAL_DAILY_LIMIT` for the first 14 days and
+`POSTHOUSE_DAILY_LIMIT` for after them. The server won't start without both, nor with the first more
+than the second. The real ones are in `posthouse-ops`, and
+[Ansible sets them](../infra/ansible/README.md). This repository has only the local stack's, in
+`bin/dev`.
+
+**An operator can set one Workspace's,** higher or lower than the server's. It holds from the next
+send, in the first 14 days and after them, until it is set again. `normal` gives the Workspace the
+server's own again:
+
+```sh
+bin/operator set-daily-limit example.com 2000 "runs a newsletter, and we have talked"
+bin/operator set-daily-limit example.com normal "the newsletter has ended"
+```
+
+It is `daily_limit` on `workspaces`, which is empty for most. How many have been sent to today is in
+`daily_recipients`, with one row for each Workspace. It isn't read from the Deliveries, since those
+go with their Mailbox. A server that sent mail before it had this table began with what it had sent
+that day, and Workspaces allowed before then have their 14 days from when they were. The deploy that
+made the table left out what the build before it accepted in the moments before the restart.
+
+**After a restore,** what was sent since the backup isn't counted, and a limit set since is lost, so
+set it again. A send first tried before a restore
+[is never refused for the limit](#one-a-device-tried-before-a-restore), but it does count.
+
+The code is in `crates/server/src/daily_limit.rs`.
+
 ### Operator commands
 
 They are run with the server's own program and its settings:
@@ -62,6 +116,7 @@ They are run with the server's own program and its settings:
 | `posthouse-server turn-sending-on <reason>` | [Turns sending on](#turning-sending-on), and brings every waiting Delivery forward to now. |
 | `posthouse-server allow-sending <Workspace> <reason>` | Lets the Workspace send, and brings its waiting Deliveries forward to now. |
 | `posthouse-server pause-sending <Workspace> <reason>` | Refuses its new sends, and holds its waiting Deliveries until it is allowed again. |
+| `posthouse-server set-daily-limit <Workspace> <recipients>\|normal <reason>` | Sets the Workspace's own [daily limit](#the-daily-limit), or gives it the server's again. |
 | `posthouse-server send-file <From Address> <file>` | Sends a message file. Lines that end in LF alone are given CRLF first. |
 | `posthouse-server list-uncertain` | Lists the [uncertain Deliveries](#uncertain-deliveries), with no addresses. |
 | `posthouse-server resend-delivery <Delivery>:<handover> <reason>` | Sends an uncertain one again. |
@@ -588,9 +643,9 @@ and the draft stays as it was. `send-file` names them on the operator's screen. 
 are. The answer to a Device is kept with its Action for 90 days, addresses included.
 
 **Once the report is filed, no new Delivery goes to the address,** from any Mailbox of the
-Workspace. A send shares a lock on the Workspace's row while it asks and makes the Delivery, and
-filing such a report takes that lock for itself. A Delivery made before that isn't stopped. If it is
-still waiting, it goes to all its recipients.
+Workspace. A send holds the Workspace's row while it asks and makes the Delivery, and so does filing
+such a report, so they take turns. A Delivery made before that isn't stopped. If it is still
+waiting, it goes to all its recipients.
 
 **A send first tried before a restore isn't refused for it,** as it isn't for a pause, since the
 message may have gone and the person would send it again. It becomes an

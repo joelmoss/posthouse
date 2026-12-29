@@ -425,7 +425,7 @@ impl Uploads {
             // rejected the Action.
             Err(Failure::TooLarge(problem)) => {
                 let id = next.action.id;
-                let outcome = ActionOutcome::Rejected { problem };
+                let outcome = ActionOutcome::Rejected { problem: *problem };
                 let refused = [ActionResult { id, outcome }];
                 cx.write(move |w| w.record_results(mailbox_id, history, &refused))
                     .await?;

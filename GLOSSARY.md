@@ -178,6 +178,12 @@ An email address a Workspace can't send to, because our own mail server
 reported that it doesn't exist.
 _Avoid_: Blocked address, blacklist
 
+**Daily limit**:
+How many recipients a Workspace can send to in one day, in UTC. A message to 20
+people counts as 20. It is lower for the first 14 days after the Workspace is
+first allowed to send.
+_Avoid_: Quota, rate limit (that is on requests)
+
 ## Moving in
 
 **Switch-over**:

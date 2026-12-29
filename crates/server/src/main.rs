@@ -34,12 +34,13 @@
 //! `POSTHOUSE_CLOUDFLARE_ZONE_ID` to publish them, which the local stack
 //! replaces with `POSTHOUSE_DKIM_PUBLISH=log`. Stored mail needs the object
 //! storage's `POSTHOUSE_S3_*` settings, and unfinished uploads a folder,
-//! `POSTHOUSE_UPLOADS_FOLDER` (see `Settings::from_env`). The admin pages are
-//! off unless the `POSTHOUSE_ADMIN_*` settings are there (`admin`).
-//! Logs go to standard error, filtered by `RUST_LOG` (default `info`), and
-//! their warnings and errors, and any panic, to Sentry when `SENTRY_DSN` is
-//! set (`report`). The server never migrates on its own when it starts: the
-//! deploy runs `migrate` first (docs/adr/0011).
+//! `POSTHOUSE_UPLOADS_FOLDER`, and sending its daily limits,
+//! `POSTHOUSE_INITIAL_DAILY_LIMIT` and `POSTHOUSE_DAILY_LIMIT` (see
+//! `Settings::from_env`). The admin pages are off unless the
+//! `POSTHOUSE_ADMIN_*` settings are there (`admin`). Logs go to standard error, filtered by
+//! `RUST_LOG` (default `info`), and their warnings and errors, and any panic, to Sentry when
+//! `SENTRY_DSN` is set (`report`). The server never migrates on its own when it starts: the deploy
+//! runs `migrate` first (docs/adr/0011).
 
 use posthouse_server::deliver::Edge;
 use posthouse_server::delivery_report::Reports;

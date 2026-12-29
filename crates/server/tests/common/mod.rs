@@ -5,6 +5,7 @@ pub mod checks;
 pub mod device;
 pub mod live;
 pub mod mail;
+pub mod operator;
 pub mod passkey;
 pub mod postfix;
 pub mod reports;
@@ -30,6 +31,21 @@ use uuid::Uuid;
 pub const CALLER: ([u8; 4], u16) = ([203, 0, 113, 7], 50000);
 
 pub const APP_VERSION: &str = "mac 1.0.0 (1)";
+
+/// Waits for the next day to begin, by the database's clock and in UTC, if it is about to. For a
+/// test that needs everything it does to be on one day.
+pub async fn stay_within_a_day(db: &PgPool) {
+    let left: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM date_trunc('day', clock_timestamp(), 'UTC')
+                                   + interval '1 day' - clock_timestamp())::float8",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    if left < 30.0 {
+        tokio::time::sleep(std::time::Duration::from_secs_f64(left + 0.1)).await;
+    }
+}
 
 pub fn app(db: PgPool) -> Router {
     app_with(db, Settings::default(), CALLER.into())

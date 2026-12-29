@@ -140,7 +140,8 @@ Host posthouse
      only root can read, and which systemd reads before the server starts:
      the two database addresses above, Spamhaus's DQS key, the master key,
      the Cloudflare token and zone, the mail bucket's five `POSTHOUSE_S3_*`
-     settings, `POSTHOUSE_RP_ID` (the website's name) and
+     settings, the two [daily limits](../../docs/sending-mail.md#the-daily-limit),
+     `POSTHOUSE_RP_ID` (the website's name) and
      `POSTHOUSE_ORIGIN`, the admin pages' three `POSTHOUSE_ADMIN_*`
      settings, and `SENTRY_DSN` only once its secret exists. A
      change to the file restarts the server if it's running.
@@ -148,6 +149,10 @@ Host posthouse
      folder only its own user and root can reach into, so tailscaled can
      reach it and Caddy can't. The Tailscale logins allowed in are
      `posthouse_admin_page_logins`, with no default.
+   - The daily limits are `posthouse_initial_daily_limit`, for a Workspace's first
+     14 days of sending, and `posthouse_daily_limit`, for after them. Both are
+     numbers of recipients, with no default, and the real ones are only in
+     `posthouse-ops`. To change one, change it there and run `bin/provision`.
    - The website's name is `posthouse_site_name`, with no default:
      `posthouse.email` on the real server only, and a throwaway server's
      own host name, such as `t7.test.posthousemail.net`, whose A and AAAA
@@ -400,12 +405,15 @@ would have worked with. A `--rollback` by hand isn't checked.
 **A build that needs a new setting** needs `bin/provision` first. `bin/deploy` looks for the setting
 before it builds, and again before it copies anything, and stops if it is missing. The builds that
 hold unfinished uploads ([ADR 0039](../../docs/adr/0039-unfinished-uploads-on-the-servers-disk.md))
-need `POSTHOUSE_UPLOADS_FOLDER`, and the `CacheDirectory` in the service that makes the folder.
+need `POSTHOUSE_UPLOADS_FOLDER`, and the `CacheDirectory` in the service that makes the folder. The
+builds that limit what a Workspace can send in a day need `POSTHOUSE_INITIAL_DAILY_LIMIT` and
+`POSTHOUSE_DAILY_LIMIT`.
 
-An older build runs with both, and touches neither, so `--rollback` works. What the newer build held
-stays in the folder, encrypted, until a newer build runs again and clears what is a day old. An
-older build keeps no part of an upload, so until then an app that sends in parts can't send a
-message larger than one part.
+An older build runs with them all, and uses none, so `--rollback` works. One from before the daily
+limits neither limits nor counts what is sent. As for uploads, what the newer build held stays in the
+folder, encrypted, until a newer build runs again and clears what is a day old. An older build keeps
+no part of an upload, so until then an app that sends in parts can't send a message larger than one
+part.
 
 ## Checking it
 

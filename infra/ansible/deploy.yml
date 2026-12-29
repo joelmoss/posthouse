@@ -68,14 +68,16 @@
         fail_msg: The server has no posthouse-server service yet. Run bin/provision first.
         quiet: true
 
-    # The backend role sets both. The folder itself is made as the service
+    # The backend role sets them all. The folder itself is made as the service
     # starts, so it isn't there before the first build that needs it.
     - name: Look for the settings the build needs
       when: deploy_action in ['check', 'ship']
       ansible.builtin.shell: |
         set -e
-        grep -q '^POSTHOUSE_UPLOADS_FOLDER=.' {{ deploy_environment_file | quote }} ||
-          echo "POSTHOUSE_UPLOADS_FOLDER in {{ deploy_environment_file }}"
+        for setting in POSTHOUSE_UPLOADS_FOLDER POSTHOUSE_INITIAL_DAILY_LIMIT POSTHOUSE_DAILY_LIMIT; do
+          grep -q "^$setting=." {{ deploy_environment_file | quote }} ||
+            echo "$setting in {{ deploy_environment_file }}"
+        done
         [ -n "$(systemctl show --property=CacheDirectory --value posthouse-server.service)" ] ||
           echo "CacheDirectory in posthouse-server.service"
       register: deploy_missing

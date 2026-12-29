@@ -288,6 +288,8 @@
           - "\"POSTHOUSE_RP_ID='posthouse-test.localhost'\" in verify_environment_lines"
           - "\"POSTHOUSE_ORIGIN='https://posthouse-test.localhost'\" in verify_environment_lines"
           - "\"POSTHOUSE_UPLOADS_FOLDER='/var/cache/posthouse'\" in verify_environment_lines"
+          - "\"POSTHOUSE_INITIAL_DAILY_LIMIT='10'\" in verify_environment_lines"
+          - "\"POSTHOUSE_DAILY_LIMIT='100'\" in verify_environment_lines"
           - "\"POSTHOUSE_ADMIN_SOCKET='/run/posthouse/admin.sock'\" in verify_environment_lines"
           - "\"POSTHOUSE_ADMIN_ORIGIN='https://posthouse-test.example.ts.net:8443'\" in verify_environment_lines"
           - "\"POSTHOUSE_ADMIN_LOGINS='operator@example.com,second@example.com'\" in verify_environment_lines"

@@ -14,6 +14,7 @@ use common::*;
 use futures_util::future::BoxFuture;
 use posthouse_server::audit::Actor;
 use posthouse_server::cleanup;
+use posthouse_server::daily_limit::DailyLimits;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver;
 use posthouse_server::http::router;
@@ -357,7 +358,9 @@ impl Joel {
     async fn send(&self, raw: &[u8]) -> Uuid {
         let actor = Actor::Operator("test".into());
         let storage = self.storage();
-        deliver::send(&self.db, &storage, &actor, "joel@example.com", raw.into())
+        let limits = DailyLimits::LOCAL;
+        let from = "joel@example.com";
+        deliver::send(&self.db, &storage, limits, &actor, from, raw.into())
             .await
             .unwrap()
     }

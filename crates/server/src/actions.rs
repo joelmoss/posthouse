@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::audit::Actor;
 use crate::auth::guard::SignedIn;
+use crate::daily_limit::DailyLimits;
 use crate::deleting;
 use crate::deliver;
 use crate::drafts;
@@ -109,7 +110,8 @@ async fn apply(
         return Ok(duplicate);
     }
     let mut delivery = None;
-    let outcome = match change(&mut held, &action.change, upload.as_ref(), history).await? {
+    let limits = state.daily_limits;
+    let outcome = match change(&mut held, &action.change, upload.as_ref(), history, limits).await? {
         Ok(done) => {
             delivery = done.delivery;
             ActionOutcome::Applied {
@@ -177,6 +179,7 @@ async fn change(
     change: &Change,
     upload: Option<&Upload>,
     history: Uuid,
+    limits: DailyLimits,
 ) -> Result<Result<Done, Problem>, Problem> {
     if change.message_ids().len() > MAX_ACTION_MESSAGES {
         return Ok(Err(Problem::too_many_messages()));
@@ -230,7 +233,7 @@ async fn change(
                 answers: *answers,
                 lost_history: Some(*first_tried_in).filter(|tried_in| *tried_in != history),
             };
-            return match drafts::send(held, &send, upload).await {
+            return match drafts::send(held, &send, upload, limits).await {
                 Ok(sent) => Ok(Ok(Done {
                     saved: sent.sent_as,
                     delivery: Some(sent.delivery),

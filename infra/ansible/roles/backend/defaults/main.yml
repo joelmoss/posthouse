@@ -42,6 +42,12 @@ backend_mail_key_secret_secret: "{{ posthouse_mail_key_secret_secret | default('
 # Not a secret; its token is.
 backend_cloudflare_zone_id: "{{ posthouse_cloudflare_zone_id | default('') }}"
 
+# How many recipients a Workspace can send to in a day, in its first 14 days
+# of sending and after them (docs/sending-mail.md). Not secrets, but kept out
+# of this repository. No defaults: the server won't start without them.
+backend_initial_daily_limit: "{{ posthouse_initial_daily_limit | default(0) }}"
+backend_daily_limit: "{{ posthouse_daily_limit | default(0) }}"
+
 # Secrets in Secret Manager (README.md). bin/server-secrets in posthouse-ops
 # stores the first three; Sentry's DSN is optional.
 backend_dqs_key_secret: dqs-key

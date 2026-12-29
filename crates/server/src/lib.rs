@@ -10,6 +10,7 @@ pub mod audit;
 pub mod auth;
 pub mod checks;
 pub mod cleanup;
+pub mod daily_limit;
 pub mod db;
 pub mod deleting;
 pub mod deliver;

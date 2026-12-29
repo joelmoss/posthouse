@@ -6,6 +6,7 @@ mod common;
 use bytes::Bytes;
 use common::device::{Device, rejected, send_draft};
 use common::mail::{history, label, mailbox, primary_address, restore, workspace};
+use common::operator::{operator, said};
 use common::reports::{
     END_OF_DATA, Failed, Listening, NO_SUCH, RCPT, for_people, report_on, report_saying,
 };
@@ -13,13 +14,13 @@ use common::sender::{FROM, MESSAGE, Sender};
 use common::setup;
 use posthouse_protocol::Addresses;
 use posthouse_server::audit::Actor;
+use posthouse_server::daily_limit::DailyLimits;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, Refused, Settle};
 use posthouse_server::ingest::{Ingest, Outcome};
 use posthouse_server::{sending, suppressed};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::process::{Command, Output};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -38,7 +39,8 @@ fn message(from: &str, bcc: &str) -> String {
 async fn send_from(joel: &Sender, from: &str, to: &str) -> Result<Uuid, Refused> {
     let actor = Actor::Operator("send a message file".into());
     let raw = message(from, to).into_bytes();
-    deliver::send(&joel.db, &joel.stand_ins.storage(), &actor, from, raw).await
+    let storage = joel.stand_ins.storage();
+    deliver::send(&joel.db, &storage, DailyLimits::LOCAL, &actor, from, raw).await
 }
 
 /// Whom the send was refused for.
@@ -428,7 +430,7 @@ async fn blocked(db: &PgPool, parts: &[&str]) {
 
 /// What a report waits with for the Workspace's row, and a send.
 const REPORT_ASKS: &str = "FROM workspaces WHERE id = $1 FOR NO KEY UPDATE";
-const SEND_ASKS: &str = "FOR SHARE OF w";
+const SEND_ASKS: &str = "FOR NO KEY UPDATE OF w";
 /// What both write after they have the row.
 const LABELS: &str = "message_labels";
 
@@ -577,41 +579,6 @@ async fn entries(db: &PgPool) -> Vec<Value> {
     .fetch_all(db)
     .await
     .unwrap()
-}
-
-/// Runs the server's own program on this database, with this on its standard input.
-async fn operator(db: &PgPool, args: &[&str], typed: &'static str) -> Output {
-    use std::io::Write;
-    use std::process::Stdio;
-    let name: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(db)
-        .await
-        .unwrap();
-    let mut url = url::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
-    url.set_path(&name);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_posthouse-server"));
-    command
-        .args(args)
-        .env("DATABASE_URL", url.as_str())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    tokio::task::spawn_blocking(move || {
-        let mut running = command.spawn().unwrap();
-        // One that never reads it may have ended already.
-        let _ = running.stdin.take().unwrap().write_all(typed.as_bytes());
-        running.wait_with_output().unwrap()
-    })
-    .await
-    .unwrap()
-}
-
-/// What the command said, if it worked.
-async fn said(db: &PgPool, args: &[&str], typed: &'static str) -> String {
-    let ran = operator(db, args, typed).await;
-    let wrong = String::from_utf8_lossy(&ran.stderr);
-    assert!(ran.status.success(), "{args:?}: {wrong}");
-    String::from_utf8(ran.stdout).unwrap().trim_end().to_owned()
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

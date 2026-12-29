@@ -9,6 +9,7 @@
 use posthouse_protocol::{SavedAs, SavedBecause};
 use uuid::Uuid;
 
+use crate::daily_limit::{self, DailyLimits};
 use crate::deliver::{self, Envelope, Refused};
 use crate::ingest::{self, Filed, NewMessage};
 use crate::mailbox::HeldMailbox;
@@ -163,6 +164,7 @@ pub(crate) async fn send(
     held: &mut HeldMailbox,
     send: &Send<'_>,
     upload: Option<&Upload>,
+    limits: DailyLimits,
 ) -> Result<Sent, Problem> {
     let mailbox_id = held.mailbox_id();
     let &Send {
@@ -218,6 +220,8 @@ pub(crate) async fn send(
             other?;
         }
     }
+    let recipients = envelope.recipients.len();
+    daily_limit::count(held, mailbox_id, recipients, limits, may_have_gone).await?;
 
     let holder = match has_it {
         true => Some(message_id),

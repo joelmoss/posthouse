@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::address::{self, BaseAddress};
 use crate::audit::{self, Actor};
+use crate::daily_limit::{self, DailyLimits};
 use crate::delivery_report;
 use crate::dkim::signing::{SIGNING, Signer};
 use crate::history;
@@ -87,6 +88,15 @@ pub enum Refused {
     NotAllowed,
     /// These of its recipients are Suppressed addresses of the Workspace.
     Suppressed(Addresses),
+    /// It would take the Workspace past its limit for today.
+    DailyLimit {
+        recipients: i64,
+        /// How many more can be sent to today.
+        left: i64,
+        limit: i64,
+        /// The earliest it could go, in Unix seconds. Nothing if it is to more than any day allows.
+        retry_at: Option<i64>,
+    },
     /// Something broke.
     Failed(jobs::Error),
 }
@@ -132,6 +142,22 @@ impl fmt::Display for Refused {
                  so it was sent to nobody",
                 addresses.len()
             ),
+            Self::DailyLimit {
+                recipients,
+                left,
+                limit,
+                retry_at,
+            } => {
+                write!(
+                    f,
+                    "the message has {recipients} recipients, and the Workspace has {left} left of \
+                     its {limit} for today (UTC)"
+                )?;
+                match retry_at.and_then(|at| jiff::Timestamp::from_second(at).ok()) {
+                    Some(at) => write!(f, ". The earliest it can go is {at}"),
+                    None => f.write_str(". It is more than any day's limit"),
+                }
+            }
             Self::Failed(error) => write!(f, "couldn't send it: {error}"),
         }
     }
@@ -177,7 +203,7 @@ pub(crate) struct Envelope {
     sender: String,
     /// The Address whose Mailbox and Domain it is sent from.
     base: BaseAddress,
-    recipients: Vec<String>,
+    pub(crate) recipients: Vec<String>,
 }
 
 impl Envelope {
@@ -216,8 +242,9 @@ pub(crate) struct SentFrom {
 /// sent from. Whatever makes a Delivery asks this in the transaction that makes it, so that a pause
 /// or a Domain dropping back that came first counts. One that comes later holds the Delivery.
 ///
-/// It shares the Workspace's row, which filing a report that suppresses an address takes for
-/// itself. So a report that came first counts too, whichever Mailbox it is for.
+/// It takes the Workspace's row for itself, even if it then refuses. Filing a report that suppresses
+/// an address does too, so one that came first counts, whichever Mailbox it is for. And the
+/// Workspace's sends take turns to be counted (`daily_limit::count`).
 pub(crate) async fn may_send(
     conn: &mut PgConnection,
     envelope: &Envelope,
@@ -233,7 +260,7 @@ pub(crate) async fn may_send(
            WHERE d.name = $1 AND a.local_part = $2
              AND CASE WHEN $3::uuid IS NULL THEN d.stage <> 'unverified'
                       ELSE a.mailbox_id = $3 END
-           FOR SHARE OF w"#,
+           FOR NO KEY UPDATE OF w"#,
         envelope.base.domain,
         envelope.base.local_part,
         mailbox_id
@@ -381,6 +408,7 @@ pub(crate) async fn make(
 pub async fn send(
     db: &PgPool,
     storage: &Storage,
+    limits: DailyLimits,
     actor: &Actor,
     address: &str,
     raw: Vec<u8>,
@@ -408,6 +436,8 @@ pub async fn send(
         .await?
         .ok_or(Refused::NoSuchAddress)?;
     may_send(&mut write, &envelope, Some(from.mailbox_id)).await?;
+    let recipients = envelope.recipients.len();
+    daily_limit::count(&mut write, from.mailbox_id, recipients, limits, false).await?;
     // A file the Mailbox has already, sent before or received, is the same
     // Message, with another Delivery.
     let there = sqlx::query_scalar!(

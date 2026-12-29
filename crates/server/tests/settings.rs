@@ -27,8 +27,13 @@ const S3: [(&str, &str); 5] = [
     ("POSTHOUSE_S3_SECRET_KEY", "s3-secret-456"),
 ];
 
-/// The settings from these variables, and production's DKIM and object
-/// storage ones unless they name their own.
+const DAILY_LIMITS: [(&str, &str); 2] = [
+    ("POSTHOUSE_INITIAL_DAILY_LIMIT", "20"),
+    ("POSTHOUSE_DAILY_LIMIT", " 300 "),
+];
+
+/// The settings from these variables, and production's DKIM, object storage
+/// and daily limits unless they name their own.
 fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
     let dkim = [
         ("POSTHOUSE_MASTER_KEY", MASTER_KEY),
@@ -47,6 +52,9 @@ fn settings(vars: &[(&str, &str)]) -> Result<Settings, String> {
         .any(|(name, _)| name.starts_with("POSTHOUSE_S3_"))
     {
         all.extend_from_slice(&S3);
+    }
+    if !vars.iter().any(|(name, _)| name.ends_with("DAILY_LIMIT")) {
+        all.extend_from_slice(&DAILY_LIMITS);
     }
     all.extend_from_slice(vars);
     exactly(&all)
@@ -143,6 +151,37 @@ fn without_all_of_its_object_storage_settings_the_server_refuses_to_start() {
     vars.push(("POSTHOUSE_DQS_KEY", "abc123"));
     let error = settings(&vars).unwrap_err();
     assert!(error.contains("POSTHOUSE_S3_ENDPOINT"), "{error}");
+}
+
+#[test]
+fn without_both_daily_limits_the_server_refuses_to_start() {
+    let with = |limits: &[(&'static str, &'static str)]| {
+        let mut vars = vec![("POSTHOUSE_DQS_KEY", "abc123")];
+        vars.extend_from_slice(limits);
+        settings(&vars)
+    };
+    let limits = with(&DAILY_LIMITS).unwrap().daily_limits;
+    assert_eq!((limits.new.get(), limits.normal.get()), (20, 300));
+
+    let (new, normal) = ("POSTHOUSE_INITIAL_DAILY_LIMIT", "POSTHOUSE_DAILY_LIMIT");
+    for (limits, wrong) in [
+        (&[(new, "20")][..], "POSTHOUSE_DAILY_LIMIT is not set"),
+        (
+            &[(normal, "300")],
+            "POSTHOUSE_INITIAL_DAILY_LIMIT is not set",
+        ),
+        (
+            &[(new, " "), (normal, "300")],
+            "INITIAL_DAILY_LIMIT is not set",
+        ),
+        (&[(new, "20"), (normal, "0")], "1 or more"),
+        (&[(new, "-1"), (normal, "300")], "1 or more"),
+        (&[(new, "some"), (normal, "300")], "1 or more"),
+        (&[(new, "301"), (normal, "300")], "more than"),
+    ] {
+        let error = with(limits).unwrap_err();
+        assert!(error.contains(wrong), "{limits:?}: {error}");
+    }
 }
 
 /// The operator's commands read the same settings, and keep no uploads.

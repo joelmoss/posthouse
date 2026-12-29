@@ -70,6 +70,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "routine work changes it constantly; an operator's own action records itself \
          (docs/adr/0028)",
     ),
+    (
+        "daily_recipients",
+        "routine work changes it with every message sent",
+    ),
     ("delivery_reports", "mail: which reports a Delivery has had"),
     ("failed_recipients", "mail: which recipients a report names"),
     (

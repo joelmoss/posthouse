@@ -491,6 +491,10 @@ pub struct Problem {
     /// With `suppressed-address`, the recipients that are why, as the message has them.
     #[serde(default, skip_serializing_if = "Addresses::is_empty")]
     pub addresses: Addresses,
+    /// With `daily-limit`, the earliest it could be sent, in Unix seconds. Left out if it is to more
+    /// people than the Workspace can send to in any day, so waiting won't help.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
 }
 
 /// Addresses that people are to be shown. Its `Debug` says only how many, so they can't reach a log

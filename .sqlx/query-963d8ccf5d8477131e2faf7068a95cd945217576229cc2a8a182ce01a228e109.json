@@ -1,0 +1,61 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS now)\n           SELECT w.id, w.daily_limit,\n                  ceil(extract(epoch FROM w.sending_first_allowed_at))::bigint AS first_allowed_at,\n                  floor(extract(epoch FROM clock.now))::bigint AS \"now!\",\n                  coalesce((SELECT r.recipients FROM daily_recipients r\n                            WHERE r.workspace_id = w.id\n                              AND r.day = (clock.now AT TIME ZONE 'UTC')::date), 0) AS \"used!\"\n           FROM mailboxes m JOIN workspaces w ON w.id = m.workspace_id CROSS JOIN clock\n           WHERE m.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "workspaces",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "daily_limit",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "workspaces",
+            "name": "daily_limit"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "first_allowed_at",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "now!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "used!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "963d8ccf5d8477131e2faf7068a95cd945217576229cc2a8a182ce01a228e109"
+}

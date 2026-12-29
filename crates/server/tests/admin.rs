@@ -372,6 +372,10 @@ async fn an_entry_about_a_table_nobody_has_checked_shows_no_values(db: PgPool) {
 async fn who_let_a_workspace_send_or_paused_it_is_shown_with_when(db: PgPool) {
     let joel = Sender::allowed(&db).await;
     joel.pause().await;
+    let limit = std::num::NonZeroU32::new(76543);
+    posthouse_server::daily_limit::set(&db, joel.workspace, limit, "many bounces")
+        .await
+        .unwrap();
     let times: Vec<String> = sqlx::query_scalar(
         "SELECT unnest(ARRAY[to_jsonb(sending_first_allowed_at), to_jsonb(sending_paused_at)]) #>> '{}'
          FROM workspaces",
@@ -385,7 +389,7 @@ async fn who_let_a_workspace_send_or_paused_it_is_shown_with_when(db: PgPool) {
     for shown in ["operator: placement tests", "operator: looks like spam"]
         .into_iter()
         .chain(times.iter().map(String::as_str))
-        .chain(["sending_allowed"])
+        .chain(["sending_allowed", "operator: many bounces", "76543"])
     {
         assert!(page.text.contains(shown), "{shown}: {}", page.text);
     }

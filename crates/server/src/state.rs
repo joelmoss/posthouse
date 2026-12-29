@@ -3,6 +3,7 @@
 use crate::auth::limits::{Limiter, Limits};
 use crate::checks::checker::Nameservers;
 use crate::checks::{Checks, dns, rdap};
+use crate::daily_limit::DailyLimits;
 use crate::dkim::cloudflare::{self, Cloudflare};
 use crate::dkim::{Dkim, MasterKey};
 use crate::storage::Storage;
@@ -11,6 +12,7 @@ use crate::storage::partials::{Limits as PartialLimits, Partials};
 use crate::uploads::Finishing;
 use sqlx::PgPool;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -90,6 +92,8 @@ pub struct Settings {
     pub dkim: DkimPublishing,
     /// Where stored mail lives.
     pub s3: S3Settings,
+    /// How many recipients a Workspace can send to in a day.
+    pub daily_limits: DailyLimits,
     /// The folder on this machine that holds unfinished uploads (docs/adr/0039). Only `serve` needs
     /// it.
     pub uploads_folder: Option<PathBuf>,
@@ -108,6 +112,7 @@ impl Default for Settings {
             master_key: MasterKey::local(),
             dkim: DkimPublishing::Log,
             s3: S3Settings::local(),
+            daily_limits: DailyLimits::LOCAL,
             uploads_folder: Some(std::env::temp_dir().join("posthouse-uploads")),
         }
     }
@@ -134,6 +139,9 @@ impl Settings {
     /// Nor does object storage: stored mail needs `POSTHOUSE_S3_ENDPOINT`,
     /// `POSTHOUSE_S3_REGION`, `POSTHOUSE_S3_BUCKET`,
     /// `POSTHOUSE_S3_ACCESS_KEY` and `POSTHOUSE_S3_SECRET_KEY`.
+    ///
+    /// Nor do the daily limits, `POSTHOUSE_INITIAL_DAILY_LIMIT` and
+    /// `POSTHOUSE_DAILY_LIMIT`.
     ///
     /// `serve` needs `POSTHOUSE_UPLOADS_FOLDER` too, the folder for unfinished
     /// uploads ([`AppState::new`]). Other commands pass over it.
@@ -178,6 +186,7 @@ impl Settings {
         };
         let dkim = dkim_publishing(&var)?;
         let s3 = s3(&var)?;
+        let daily_limits = daily_limits(&var)?;
         let mut settings = Self {
             dbl,
             rdap,
@@ -185,6 +194,7 @@ impl Settings {
             master_key,
             dkim,
             s3,
+            daily_limits,
             uploads_folder: var("POSTHOUSE_UPLOADS_FOLDER").map(PathBuf::from),
             ..Self::default()
         };
@@ -279,6 +289,31 @@ fn s3(var: &impl Fn(&str) -> Option<String>) -> Result<S3Settings, Box<dyn std::
     })
 }
 
+/// How many recipients a Workspace can send to in a day, in its first 14 days
+/// of sending and after them. Both are needed.
+fn daily_limits(
+    var: &impl Fn(&str) -> Option<String>,
+) -> Result<DailyLimits, Box<dyn std::error::Error>> {
+    let limit = |name: &str| {
+        let value = var(name).unwrap_or_default();
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!(
+                "{name} is not set, so how much a Workspace can send isn't limited. Set it to a number of recipients a day."
+            ));
+        }
+        value.parse::<NonZeroU32>().map_err(|_| {
+            format!("{name} is {value:?}: give a whole number of recipients a day, 1 or more")
+        })
+    };
+    let new = limit("POSTHOUSE_INITIAL_DAILY_LIMIT")?;
+    let normal = limit("POSTHOUSE_DAILY_LIMIT")?;
+    if new > normal {
+        return Err(format!("POSTHOUSE_INITIAL_DAILY_LIMIT is {new}, more than POSTHOUSE_DAILY_LIMIT, {normal}. A Workspace's limit rises after its first 14 days of sending.").into());
+    }
+    Ok(DailyLimits { new, normal })
+}
+
 /// A setting's DNS server address, such as `127.0.0.1:5354`.
 fn address(variable: &str, value: &str) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     value.parse().map_err(|_| {
@@ -302,6 +337,8 @@ pub struct AppState {
     pub checks: Checks,
     /// Stored mail.
     pub storage: Storage,
+    /// How many recipients a Workspace can send to in a day.
+    pub daily_limits: DailyLimits,
     /// What there is of uploads that aren't finished.
     pub partials: Partials,
     /// How many whole messages uploads and Actions may have in memory at once.
@@ -338,6 +375,7 @@ impl AppState {
             limiter: Arc::new(Limiter::new(settings.limits)),
             website_origin: settings.origin.origin().ascii_serialization().into(),
             storage,
+            daily_limits: settings.daily_limits,
             partials,
             finishing: Finishing::default(),
             stopping: watch::channel(false).1,

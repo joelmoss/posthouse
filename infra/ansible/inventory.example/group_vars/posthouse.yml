@@ -26,6 +26,11 @@ posthouse_admin_allowlist:
 posthouse_admin_page_logins:
   - operator@example.com
 
+# How many recipients a Workspace can send to in a day: in the first 14 days
+# after it is first allowed to send, and then. These aren't the real numbers.
+posthouse_initial_daily_limit: 10
+posthouse_daily_limit: 100
+
 # The backup bucket, in Hetzner's Object Storage, in a project of its own
 # with object lock on. Its key and pgBackRest's passphrase are secrets.
 posthouse_backup_s3_endpoint: hel1.your-objectstorage.com

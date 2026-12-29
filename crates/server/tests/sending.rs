@@ -6,6 +6,7 @@ mod common;
 use common::mail::{add_label, delete_message};
 use common::sender::{MESSAGE, Sender};
 use posthouse_server::audit::Actor;
+use posthouse_server::daily_limit::DailyLimits;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, Refused};
 use posthouse_server::jobs::Ran;
@@ -237,7 +238,8 @@ async fn the_from_address_must_be_the_workspaces_own_at_a_ready_domain(db: PgPoo
 
     let (actor, storage) = (Actor::CleanUp, joel.stand_ins.storage());
     let unknown = from("From: nobody@example.com");
-    let sent = deliver::send(&db, &storage, &actor, "nobody@example.com", unknown.into()).await;
+    let (limits, nobody) = (DailyLimits::LOCAL, "nobody@example.com");
+    let sent = deliver::send(&db, &storage, limits, &actor, nobody, unknown.into()).await;
     assert!(matches!(sent, Err(Refused::NoSuchAddress)), "{sent:?}");
 
     joel.stage("verified").await;

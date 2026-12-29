@@ -26,7 +26,16 @@ pub struct Problem {
     label_id: Option<Uuid>,
     /// The recipients that are why, which nothing else here may name.
     addresses: Addresses,
-    retry_after_seconds: Option<u64>,
+    retry: Option<Retry>,
+}
+
+/// When what was refused may work.
+#[derive(Clone, Copy, Debug)]
+enum Retry {
+    /// After this many seconds, as the `Retry-After` header says.
+    After(u64),
+    /// From this moment, in Unix seconds, as the document's `retry_at` says.
+    At(i64),
 }
 
 /// Why a sign-in was refused, for the website, which says so on a page
@@ -42,8 +51,10 @@ pub enum SignInRefusal {
 impl Problem {
     /// The refusal this is, if it is one a sign-in gives.
     pub fn sign_in_refusal(&self) -> Option<SignInRefusal> {
-        match (self.kind, self.retry_after_seconds) {
-            (Some("rate-limited"), Some(seconds)) => Some(SignInRefusal::Wait(seconds)),
+        match (self.kind, self.retry) {
+            (Some("rate-limited"), Some(Retry::After(seconds))) => {
+                Some(SignInRefusal::Wait(seconds))
+            }
             // An address too long to be anyone's is just a wrong one.
             (Some("sign-in-failed" | "bad-request"), _) => Some(SignInRefusal::Wrong),
             _ => None,
@@ -58,7 +69,7 @@ impl Problem {
             detail: None,
             label_id: None,
             addresses: Addresses::NONE,
-            retry_after_seconds: None,
+            retry: None,
         }
     }
 
@@ -134,7 +145,7 @@ impl Problem {
             detail: None,
             label_id: None,
             addresses: Addresses::NONE,
-            retry_after_seconds: None,
+            retry: None,
         }
     }
 
@@ -148,7 +159,7 @@ impl Problem {
             detail: None,
             label_id: None,
             addresses: Addresses::NONE,
-            retry_after_seconds: None,
+            retry: None,
         }
     }
 
@@ -255,7 +266,7 @@ impl Problem {
 
     pub fn rate_limited(retry_after_seconds: u64) -> Self {
         Self {
-            retry_after_seconds: Some(retry_after_seconds),
+            retry: Some(Retry::After(retry_after_seconds)),
             ..Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate-limited",
@@ -288,7 +299,7 @@ impl Problem {
             detail: None,
             label_id: None,
             addresses: Addresses::NONE,
-            retry_after_seconds: None,
+            retry: None,
         }
     }
 }
@@ -305,6 +316,7 @@ impl From<Refused> for Problem {
     fn from(refused: Refused) -> Self {
         let detail = Some(refused.to_string());
         let mut addresses = Addresses::NONE;
+        let mut retry = None;
         let (kind, title) = match refused {
             Refused::Failed(error) => return Self::internal(error),
             Refused::NotAllowed => ("sending-not-allowed", "Sending isn't allowed"),
@@ -329,10 +341,18 @@ impl From<Refused> for Problem {
                     "Somebody it is to has an address that doesn't exist",
                 )
             }
+            Refused::DailyLimit { retry_at, .. } => {
+                retry = retry_at.map(Retry::At);
+                (
+                    "daily-limit",
+                    "The message would pass the limit on how many people can be sent mail in a day",
+                )
+            }
         };
         Self {
             detail,
             addresses,
+            retry,
             ..Self::new(StatusCode::UNPROCESSABLE_ENTITY, kind, title)
         }
     }
@@ -351,13 +371,17 @@ impl From<Problem> for posthouse_protocol::Problem {
             detail: problem.detail,
             label_id: problem.label_id,
             addresses: problem.addresses,
+            retry_at: match problem.retry {
+                Some(Retry::At(at)) => Some(at),
+                Some(Retry::After(_)) | None => None,
+            },
         }
     }
 }
 
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
-        let (status, retry_after_seconds) = (self.status, self.retry_after_seconds);
+        let (status, retry) = (self.status, self.retry);
         let document = posthouse_protocol::Problem::from(self);
         let mut response = (status, Json(document)).into_response();
         let headers = response.headers_mut();
@@ -365,7 +389,7 @@ impl IntoResponse for Problem {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if let Some(seconds) = retry_after_seconds {
+        if let Some(Retry::After(seconds)) = retry {
             headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         }
         response

@@ -10,6 +10,7 @@ use common::web::{get_page, sign_up, submit};
 use common::*;
 use posthouse_server::audit::Actor;
 use posthouse_server::checks::records::Stage;
+use posthouse_server::daily_limit::DailyLimits;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::own_domain::{self, Added, DnsEntry, Refused};
 use posthouse_server::{cleanup, deliver, sending};
@@ -434,6 +435,7 @@ async fn it_cant_send_until_its_own_workspace_is_allowed(db: PgPool) {
         deliver::send(
             &db,
             &stand_ins.storage(),
+            DailyLimits::LOCAL,
             &Actor::Operator("tests".into()),
             OWN_ADDRESS,
             b"From: joel@posthouse.email\r\nTo: ann@example.org\r\n\r\nHello\r\n".to_vec(),

@@ -1079,6 +1079,7 @@ pub fn problem(status: u16, name: &str, retry_after: Option<u64>) -> Response {
         detail: None,
         label_id: None,
         addresses: Addresses::NONE,
+        retry_at: None,
     };
     let mut headers = vec![(
         "content-type".to_owned(),

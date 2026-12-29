@@ -94,7 +94,7 @@ pub(crate) enum Failure {
     /// `410 changes-expired`.
     ChangesExpired,
     /// `413 too-large`: the server takes no message of this size.
-    TooLarge(Problem),
+    TooLarge(Box<Problem>),
     /// `426`.
     UpgradeRequired,
     /// `stop()` was called; not an error.
@@ -130,7 +130,7 @@ impl Failure {
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(|seconds| Duration::from_secs(seconds).min(LONGEST_RETRY));
         if let (413, Some("too-large"), Some(problem)) = (response.status, name, &problem) {
-            return Failure::TooLarge(problem.clone());
+            return Failure::TooLarge(Box::new(problem.clone()));
         }
         match (response.status, name) {
             (401, Some("device-revoked")) => Failure::Revoked,

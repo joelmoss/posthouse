@@ -45,6 +45,7 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("Sending", Is("Action")),
     ("10. Errors and busy servers", Is("Problem")),
     ("10. Errors and busy servers", Is("Problem")),
+    ("10. Errors and busy servers", Is("Problem")),
 ];
 
 type Rewrite = fn(&Value) -> Result<Value, String>;

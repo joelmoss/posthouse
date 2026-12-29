@@ -34,10 +34,12 @@ audited table or column to that list once it has been checked.
 
 Allowing or pausing a Workspace's sending is a change to `workspaces`: the actor
 gives the reason, and `sending_allowed`, `sending_first_allowed_at` and
-`sending_paused_at` say what changed and when. Turning the server's sending on
-adds a row to `sending_histories`: the actor gives the reason, `history_id` says
-for which History, and `turned_on_at` when. Of a Delivery, only `state` is
-shown, since the rest of its row holds who the message is from and to.
+`sending_paused_at` say what changed and when. Setting its
+[daily limit](sending-mail.md#the-daily-limit) is one too, and shows as
+`daily_limit`. Turning the server's sending on adds a row to
+`sending_histories`: the actor gives the reason, `history_id` says for which
+History, and `turned_on_at` when. Of a Delivery, only `state` is shown, since
+the rest of its row holds who the message is from and to.
 
 A [Suppressed address](sending-mail.md#suppressed-addresses) is a row of `suppressed_addresses`. An
 entry says for which Workspace one was added or cleared, and when. The actor is `ingest` when a

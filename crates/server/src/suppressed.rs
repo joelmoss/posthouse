@@ -50,7 +50,7 @@ pub(crate) async fn add(
 }
 
 /// Which of these the Workspace can't send to, in their order and as they are here. Whoever makes a
-/// Delivery by the answer shares the Workspace's row first, in a statement of its own, since this
+/// Delivery by the answer takes the Workspace's row first, in a statement of its own, since this
 /// sees only what had been committed as it began.
 pub(crate) async fn among(
     conn: &mut PgConnection,

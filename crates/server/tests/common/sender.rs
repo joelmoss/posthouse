@@ -5,6 +5,7 @@ use super::mail::{label, mailbox, primary_address, workspace};
 use super::postfix::Postfix;
 use super::setup;
 use posthouse_server::audit::Actor;
+use posthouse_server::daily_limit::DailyLimits;
 use posthouse_server::deliver::{self, Edge, Refused, Settle};
 use posthouse_server::dkim::{KEY_BITS, MasterKey, Sealed, signing::SIGNING};
 use posthouse_server::jobs::{self, Kinds, Ran};
@@ -113,7 +114,8 @@ impl Sender {
     pub async fn send(&self, message: &str) -> Result<Uuid, Refused> {
         let actor = Actor::Operator("send a message file".into());
         let storage = self.stand_ins.storage();
-        deliver::send(&self.db, &storage, &actor, FROM, message.into()).await
+        let limits = DailyLimits::LOCAL;
+        deliver::send(&self.db, &storage, limits, &actor, FROM, message.into()).await
     }
 
     /// Runs the next due job.

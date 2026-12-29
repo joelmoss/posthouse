@@ -276,9 +276,10 @@ deploys() {
   echo "A deploy stops before it changes anything on a server that wasn't provisioned for it:"
   local env=/etc/posthouse/server.env unit=/etc/systemd/system/posthouse-server.service lacks change builds_before
   builds_before="$(docker exec "$container" sh -c 'ls -li /usr/local/lib/posthouse')"
-  for lacks in "POSTHOUSE_UPLOADS_FOLDER in $env" "CacheDirectory in posthouse-server.service"; do
+  for lacks in "POSTHOUSE_UPLOADS_FOLDER in $env" "POSTHOUSE_INITIAL_DAILY_LIMIT in $env" \
+    "POSTHOUSE_DAILY_LIMIT in $env" "CacheDirectory in posthouse-server.service"; do
     case "$lacks" in
-      POSTHOUSE*) change="sed -i /POSTHOUSE_UPLOADS_FOLDER/d $env" ;;
+      POSTHOUSE*) change="sed -i /^${lacks%% *}=/d $env" ;;
       *) change="sed -i /^CacheDirectory/d $unit && systemctl daemon-reload" ;;
     esac
     docker exec "$container" sh -c "cp -p $env /root/env && cp -p $unit /root/unit && $change"

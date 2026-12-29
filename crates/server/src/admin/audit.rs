@@ -33,6 +33,7 @@ const SHOWN: &[(&str, &[&str])] = &[
             "sending_allowed",
             "sending_first_allowed_at",
             "sending_paused_at",
+            "daily_limit",
         ],
     ),
     (
