@@ -309,7 +309,7 @@ async fn the_server_s_role_can_only_add_and_read_entries(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn the_server_s_role_can_read_and_change_every_other_table(db: PgPool) {
+async fn the_server_s_role_can_read_and_change_every_other_table_but_one(db: PgPool) {
     let closed: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
@@ -323,7 +323,29 @@ async fn the_server_s_role_can_read_and_change_every_other_table(db: PgPool) {
     .fetch_all(&db)
     .await
     .unwrap();
-    assert!(closed.is_empty(), "the server's role can't use {closed:?}");
+    // It adds, reads and clears those, and nothing changes one.
+    assert_eq!(closed, ["suppressed_addresses"]);
+    let suppressed = "suppressed_addresses";
+    for (sql, may) in [
+        (format!("SELECT * FROM {suppressed}"), true),
+        (format!("DELETE FROM {suppressed}"), true),
+        (format!("UPDATE {suppressed} SET address = 'a'"), false),
+        (format!("TRUNCATE {suppressed}"), false),
+    ] {
+        let done = as_role(&db, "posthouse_server", &sql).await;
+        assert_eq!(done.is_ok(), may, "{sql}: {done:?}");
+    }
+    let workspace = mail::workspace(&db, "Moss household").await;
+    let mut conn = setup(&db).await;
+    sqlx::query("SET ROLE posthouse_server")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO suppressed_addresses (workspace_id, address) VALUES ($1, 'a@b.c')")
+        .bind(workspace)
+        .execute(&mut conn)
+        .await
+        .unwrap();
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

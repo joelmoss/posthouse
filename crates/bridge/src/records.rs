@@ -677,6 +677,11 @@ pub enum UnsentReason {
     /// Somebody it is to has no address, or not one that mail can be sent to.
     BadRecipients,
     TooManyRecipients,
+    /// These of its recipients, as it has them, are addresses that our own mail server reported
+    /// don't exist.
+    SuppressedAddresses {
+        addresses: Vec<String>,
+    },
     TooLarge,
     /// The User can't open its Mailbox any more.
     MailboxGone,
@@ -707,6 +712,11 @@ impl From<&engine_store::DropReason> for UnsentReason {
             Some("no-recipients") => UnsentReason::NoRecipients,
             Some("bad-recipients") => UnsentReason::BadRecipients,
             Some("too-many-recipients") => UnsentReason::TooManyRecipients,
+            Some("suppressed-address") if !problem.addresses.is_empty() => {
+                UnsentReason::SuppressedAddresses {
+                    addresses: problem.addresses.0.clone(),
+                }
+            }
             Some("too-large") => UnsentReason::TooLarge,
             // `bad-message` too, which only a bug here brings.
             _ => UnsentReason::Other {
@@ -1545,6 +1555,7 @@ mod tests {
                     status: 422,
                     detail: None,
                     label_id,
+                    addresses: protocol::Addresses::NONE,
                 }),
             })
         };
@@ -1581,7 +1592,7 @@ mod tests {
     /// Whoever sent it hears why, whichever version of the server refuses it.
     #[test]
     fn each_reason_a_message_wasnt_sent_is_told_apart() {
-        let why = |name: &str| {
+        let why_of = |name: &str, addresses: &[String]| {
             let dropped = DroppedAction::from(engine_store::DroppedAction {
                 position: 1,
                 mailbox_id: Some(Uuid::max()),
@@ -1606,6 +1617,7 @@ mod tests {
                     status: 422,
                     detail: None,
                     label_id: None,
+                    addresses: protocol::Addresses(addresses.to_vec()),
                 }),
             });
             assert_eq!(dropped.mailbox_id, Some(Uuid::max()));
@@ -1613,6 +1625,7 @@ mod tests {
             assert_eq!(unsent.draft.unwrap().mailbox_id, Uuid::max());
             unsent.why
         };
+        let why = |name: &str| why_of(name, &[]);
         let known = [
             ("already-sent", UnsentReason::AlreadySent),
             ("draft-changed", UnsentReason::DraftChanged),
@@ -1628,6 +1641,12 @@ mod tests {
         for (name, reason) in known {
             assert_eq!(why(name), reason);
         }
+        let addresses = vec!["Ann@example.org".to_owned(), "bob@example.org".to_owned()];
+        assert_eq!(
+            why_of("suppressed-address", &addresses),
+            UnsentReason::SuppressedAddresses { addresses }
+        );
+        // With nobody named, there is only the title to tell.
         for name in ["bad-message", "suppressed-address"] {
             let title = "Because".into();
             assert_eq!(why(name), UnsentReason::Other { title });

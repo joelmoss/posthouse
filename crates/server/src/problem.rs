@@ -7,7 +7,7 @@ use axum::extract::{FromRequest, FromRequestParts, Query, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use posthouse_protocol::{LabelNameRefusal, PROBLEM_PREFIX};
+use posthouse_protocol::{Addresses, LabelNameRefusal, PROBLEM_PREFIX};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
@@ -24,6 +24,8 @@ pub struct Problem {
     detail: Option<String>,
     /// The Label that has the name asked for.
     label_id: Option<Uuid>,
+    /// The recipients that are why, which nothing else here may name.
+    addresses: Addresses,
     retry_after_seconds: Option<u64>,
 }
 
@@ -55,6 +57,7 @@ impl Problem {
             title,
             detail: None,
             label_id: None,
+            addresses: Addresses::NONE,
             retry_after_seconds: None,
         }
     }
@@ -130,6 +133,7 @@ impl Problem {
             title: "Method not allowed",
             detail: None,
             label_id: None,
+            addresses: Addresses::NONE,
             retry_after_seconds: None,
         }
     }
@@ -143,6 +147,7 @@ impl Problem {
             title: "Range not satisfiable",
             detail: None,
             label_id: None,
+            addresses: Addresses::NONE,
             retry_after_seconds: None,
         }
     }
@@ -282,6 +287,7 @@ impl Problem {
             title: "Something went wrong",
             detail: None,
             label_id: None,
+            addresses: Addresses::NONE,
             retry_after_seconds: None,
         }
     }
@@ -298,6 +304,7 @@ impl From<sqlx::Error> for Problem {
 impl From<Refused> for Problem {
     fn from(refused: Refused) -> Self {
         let detail = Some(refused.to_string());
+        let mut addresses = Addresses::NONE;
         let (kind, title) = match refused {
             Refused::Failed(error) => return Self::internal(error),
             Refused::NotAllowed => ("sending-not-allowed", "Sending isn't allowed"),
@@ -314,9 +321,18 @@ impl From<Refused> for Problem {
             Refused::TooManyRecipients(_) => ("too-many-recipients", "The message is to too many"),
             Refused::NotAHeader => ("bad-message", "The message's headers can't be read"),
             Refused::AnotherSender => ("bad-message", "The message names another sender"),
+            Refused::Suppressed(who) => {
+                addresses = who;
+                // An app from before this shows only the title.
+                (
+                    "suppressed-address",
+                    "Somebody it is to has an address that doesn't exist",
+                )
+            }
         };
         Self {
             detail,
+            addresses,
             ..Self::new(StatusCode::UNPROCESSABLE_ENTITY, kind, title)
         }
     }
@@ -334,6 +350,7 @@ impl From<Problem> for posthouse_protocol::Problem {
             status: problem.status.as_u16(),
             detail: problem.detail,
             label_id: problem.label_id,
+            addresses: problem.addresses,
         }
     }
 }

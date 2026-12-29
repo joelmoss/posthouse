@@ -1329,8 +1329,10 @@ What the raw message of a draft holds, and what makes the same draft give the sa
 - **Then it checks the message,** and whether it [may be sent](../sending-mail.md#who-may-send).
   If not, the send is rejected for one of the [reasons in section
   10](#10-errors-and-busy-servers), the draft stays as it was, and the app says why. These are
-  checked in that transaction too, so a Workspace paused before then doesn't send. Sending that is
-  off for the whole server is no reason to refuse: the Delivery waits.
+  checked in that transaction too, so a Workspace paused before then doesn't send, and nothing goes
+  to an address suppressed before then. If any recipient is
+  [suppressed](../sending-mail.md#suppressed-addresses), Bcc included, the message goes to nobody.
+  Sending that is off for the whole server is no reason to refuse: the Delivery waits.
 - **A rejected send writes nothing** but its result, which its ID keeps. Trying again takes a new
   ID.
 - `answers` is the Message this one replies to, which gains Answered, or `null`. One that is gone
@@ -1362,8 +1364,8 @@ which an operator settles.
 
 - **It isn't rejected for what the restore may have changed,** since the person would then send the
   message again, and it could arrive twice. So never with `draft-changed`, `draft-in-trash`,
-  `sending-not-allowed` or `domain-not-ready`. The last two are checked again if an operator has it
-  sent.
+  `sending-not-allowed`, `domain-not-ready` or `suppressed-address`. If an operator has it sent,
+  whether the Workspace and the Domain may send is checked again, and who is suppressed isn't.
 - **It is still rejected** with `already-sent` if there is a Delivery of the draft, or of the same
   `raw` in the Mailbox. It is too for what the message itself says, for a From that isn't an Address
   of the Mailbox, and with `raw-not-uploaded`.
@@ -1422,9 +1424,25 @@ too:
 | `no-recipients` | Nobody is in To, Cc or Bcc. |
 | `bad-recipients` | Somebody there has no address, or one that mail can't be sent to. |
 | `too-many-recipients` | There are over 1,000. |
+| `suppressed-address` | Our own mail server reported that some of those addresses don't exist ([Suppressed addresses](../sending-mail.md#suppressed-addresses)). `addresses` names them. |
 | `bad-message` | A line among its headers is no header, or there is a `Sender` header or one that begins with `Resent-`. The engine never builds such a message, so this is a bug. |
 
-Neither `title` nor `detail` ever holds an address, or anything a message says. A later server will
+Neither `title` nor `detail` ever holds an address, or anything a message says. `addresses` alone
+does, and only with `suppressed-address`. It has each recipient that is why, once, as the message has
+it, for the app to show and never to log:
+
+```json
+{
+  "type": "https://posthouse.email/problems/suppressed-address",
+  "title": "Somebody it is to has an address that doesn't exist",
+  "status": 422,
+  "detail": "earlier mail to 1 of its recipients was refused since the address doesn't exist, so it was sent to nobody",
+  "addresses": ["Ann@example.org"]
+}
+```
+
+The server keeps it with the Action's result, for [90 days](#sending-the-outbox). An app from before
+`addresses` passes over it, and shows the `title`. A later server will
 have more reasons, so the engine takes one it doesn't know as it does the others: nothing was sent,
 and the draft stays as it was.
 

@@ -6,6 +6,7 @@ mod common;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use common::reports::{Listening, NO_SUCH, report_on};
 use common::sender::{MESSAGE, Sender};
 use common::web::{Page, load, sign_up};
 use common::{PASSWORD, app, setup};
@@ -14,8 +15,8 @@ use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, DELIVER_JOB, Settle};
 use posthouse_server::jobs::{self, Kinds, NewJob, Ran, RunAgain};
-use posthouse_server::sending;
 use posthouse_server::state::{AppState, Settings as ServerSettings};
+use posthouse_server::{sending, suppressed};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
@@ -412,6 +413,42 @@ async fn turning_sending_on_is_shown_with_when_and_for_which_history(db: PgPool)
         assert!(page.text.contains(shown), "{shown}: {}", page.text);
     }
     assert!(!page.text.contains("not shown"), "{}", page.text);
+}
+
+/// Both that a report suppressed an address, and that an operator cleared it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_suppressed_address_shows_when_and_why_but_not_whose(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    joel.work().await;
+    let failed = [("ann@example.org", "5.1.1", NO_SUCH)];
+    Listening::start(&joel)
+        .await
+        .bring(&report_on(delivery, &failed))
+        .await;
+    let (id, at): (Uuid, String) =
+        sqlx::query_as("SELECT id, to_jsonb(suppressed_at) #>> '{}' FROM suppressed_addresses")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let cleared = suppressed::clear(&db, joel.workspace, "ann@example.org", "she is back").await;
+    assert!(cleared.unwrap());
+
+    let page = open(&db, "/audit?table=suppressed_addresses").await;
+
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    for shown in [
+        &id.to_string(),
+        &at,
+        "Moss household",
+        "ingest",
+        "operator: she is back",
+        "Created",
+        "Deleted",
+    ] {
+        assert!(page.text.contains(shown), "{shown}: {}", page.text);
+    }
+    assert!(!page.text.contains("ann@"), "{}", page.text);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

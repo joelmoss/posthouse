@@ -156,6 +156,11 @@ const SHOWN: &[(&str, &[&str])] = &[
             "created_at",
         ],
     ),
+    // Never whose address it is: somebody a message was to.
+    (
+        "suppressed_addresses",
+        &["id", "workspace_id", "suppressed_at"],
+    ),
     // A row says that sending was turned on (`sending::turn_on`).
     ("sending_histories", &["history_id", "turned_on_at"]),
     // Written when an operator settles an uncertain one (`deliver::settle`).

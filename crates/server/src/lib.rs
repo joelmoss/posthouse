@@ -38,6 +38,7 @@ pub mod sign_up;
 pub mod socketmap;
 pub mod state;
 pub mod storage;
+pub mod suppressed;
 pub mod sync;
 pub mod uploads;
 pub mod web;

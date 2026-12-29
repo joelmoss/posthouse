@@ -12,8 +12,8 @@ use common::reports::{Listening, postfix_report, report_on};
 use common::sender::Sender;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
-use posthouse_server::deliver::Settle;
-use posthouse_server::report;
+use posthouse_server::deliver::{Refused, Settle};
+use posthouse_server::{report, suppressed};
 use sentry::test::TestTransport;
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
@@ -314,6 +314,76 @@ async fn a_devices_send_logs_its_delivery_and_nothing_of_the_message(db: PgPool)
     let text = (text + &later).to_lowercase();
     for secret in SECRETS {
         assert!(!text.contains(&secret.to_lowercase()), "{secret}: {text}");
+    }
+}
+
+/// Neither the report that suppresses an address, the sends refused for it, nor an answer that
+/// names it. With all that Sentry gets, as the server sets it up.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn neither_the_log_nor_sentry_says_who_is_suppressed(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let mac = Device::new(&joel).await;
+    let postfix = Listening::start(&joel).await;
+    let ids = [
+        mac.draft(MESSAGE.as_bytes()).await,
+        mac.draft(MESSAGE.replace("Elephant", "Elk").as_bytes())
+            .await,
+    ];
+    let before = history(&db).await;
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    joel.work().await;
+    let sentry = TestTransport::new();
+    let mut options = report::options(Some("https://public@sentry.invalid/1".parse().unwrap()));
+    options.transport = Some(Arc::new(sentry.clone()));
+    sentry::Hub::current().bind_client(Some(Arc::new(sentry::Client::from(options))));
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let filter = EnvFilter::new("info,posthouse=debug");
+    let subscriber = report::subscriber(filter, move || writer.clone());
+    let _logging = tracing::subscriber::set_default(subscriber);
+
+    let said = "smtp; 550 5.1.1 <ann@example.org>: Zebra";
+    let gone = [
+        ("ann@example.org", "5.1.1", said),
+        ("ferret@example.net", "5.1.1", said),
+    ];
+    postfix.bring(&report_on(delivery, &gone)).await;
+    let refused = joel.send(MESSAGE).await.unwrap_err();
+    assert!(matches!(refused, Refused::Suppressed(_)), "{refused:?}");
+    tracing::error!(target: "posthouse_server::deliver", %refused, ?refused, "as if somebody logged it: {refused:?}");
+    let result = mac
+        .send(ids[1], MESSAGE.replace("Elephant", "Elk").as_bytes())
+        .await;
+    assert_eq!(result["problem"]["addresses"].as_array().unwrap().len(), 2);
+    restore(&db).await;
+    history(&db).await;
+    mac.act(send_draft(
+        ids[1],
+        MESSAGE.replace("Elephant", "Elk").as_bytes(),
+        before,
+    ))
+    .await;
+    suppressed::clear(&db, joel.workspace, "ann@example.org", "back")
+        .await
+        .unwrap();
+
+    let events = serde_json::to_string(&sentry.fetch_and_clear_events()).unwrap();
+    assert!(events.contains("as if somebody logged it"), "{events}");
+    let text = logs.text();
+    assert!(text.contains("told the sender"), "{text}");
+    for (whose, text) in [("log", text), ("Sentry", events)] {
+        // The address of Sentry's own is no secret, and nor are the names of its settings.
+        let text = text.to_lowercase();
+        for secret in [
+            "ann@",
+            "example.org",
+            "ferret",
+            "example.net",
+            "zebra",
+            "camel",
+        ] {
+            assert!(!text.contains(secret), "{whose}: {secret}: {text}");
+        }
     }
 }
 

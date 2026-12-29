@@ -9,9 +9,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::audit::Actor;
-use crate::deliver::Settle;
+use crate::deliver::{Refused, Settle};
 use crate::state::{self, Settings};
-use crate::{db, deliver, own_domain, sending};
+use crate::{db, deliver, own_domain, sending, suppressed};
 
 pub const USAGE: &str = "       posthouse-server turn-sending-on <reason>
        posthouse-server allow-sending <workspace ID or Domain> <reason>
@@ -20,6 +20,9 @@ pub const USAGE: &str = "       posthouse-server turn-sending-on <reason>
        posthouse-server list-uncertain
        posthouse-server resend-delivery <Delivery ID>:<handover> <reason>
        posthouse-server close-delivery <Delivery ID>:<handover> sent|not-sent <reason>
+       posthouse-server list-suppressed <workspace ID or Domain>
+       posthouse-server clear-suppressed <workspace ID or Domain> <address> <reason>
+                        with - for the address, it is read from standard input
        posthouse-server add-own-domain <Address> <Sign-in address> <reason>";
 
 /// Runs the operator's command these arguments name. Gives nothing if they
@@ -47,6 +50,10 @@ pub async fn run(args: &[String]) -> Option<ExitCode> {
         }
         ["close-delivery", delivery, "not-sent", ref reason @ ..] if !reason.is_empty() => {
             settle(delivery, Settle::NotSent, &reason.join(" ")).await
+        }
+        ["list-suppressed", workspace] => list_suppressed(workspace).await,
+        ["clear-suppressed", workspace, address, ref reason @ ..] if !reason.is_empty() => {
+            clear_suppressed(workspace, address, &reason.join(" ")).await
         }
         ["add-own-domain", address, sign_in_address, ref reason @ ..] if !reason.is_empty() => {
             add_own_domain(address, sign_in_address, &reason.join(" ")).await
@@ -98,11 +105,17 @@ async fn pause_sending(workspace: &str, reason: &str) -> Result<String, Box<dyn 
 /// on one line.
 async fn prepare(workspace: &str, reason: &str) -> Result<(PgPool, Uuid, String), Box<dyn Error>> {
     let reason = one_line(reason)?;
+    let (db, id) = find(workspace).await?;
+    Ok((db, id, reason))
+}
+
+/// The database, and the Workspace.
+async fn find(workspace: &str) -> Result<(PgPool, Uuid), Box<dyn Error>> {
     let db = db::connect().await?;
     let id = sending::find_workspace(&mut *db.acquire().await?, workspace)
         .await?
         .ok_or("no Workspace has that ID, or has that Domain past Unverified")?;
-    Ok((db, id, reason))
+    Ok((db, id))
 }
 
 /// The reason as the audit trail keeps it.
@@ -145,6 +158,43 @@ async fn settle(named: &str, how: Settle, reason: &str) -> Result<String, Box<dy
     })
 }
 
+async fn list_suppressed(workspace: &str) -> Result<String, Box<dyn Error>> {
+    let (db, id) = find(workspace).await?;
+    let suppressed = suppressed::list(&db, id).await?;
+    if suppressed.is_empty() {
+        return Ok(format!("Workspace {id} has no Suppressed addresses."));
+    }
+    let lines: Vec<String> = suppressed.iter().map(ToString::to_string).collect();
+    Ok(lines.join("\n"))
+}
+
+async fn clear_suppressed(
+    workspace: &str,
+    address: &str,
+    reason: &str,
+) -> Result<String, Box<dyn Error>> {
+    // The audit trail keeps the reason, and must never say who a message was to.
+    if reason.contains('@') {
+        return Err("give a reason with no address in it, since the audit trail keeps it".into());
+    }
+    // As bin/operator gives it, since the server's own log keeps what is on the command line.
+    let mut typed = String::new();
+    if address == "-" {
+        std::io::stdin().read_line(&mut typed)?;
+    }
+    let address = if address == "-" {
+        typed.trim()
+    } else {
+        address
+    };
+    let (db, id, reason) = prepare(workspace, reason).await?;
+    Ok(if suppressed::clear(&db, id, address, &reason).await? {
+        format!("Workspace {id} may send to that address again.")
+    } else {
+        format!("That isn't a Suppressed address of Workspace {id}, so nothing changed.")
+    })
+}
+
 async fn add_own_domain(
     address: &str,
     sign_in_address: &str,
@@ -165,7 +215,12 @@ async fn send_file(address: &str, path: &str) -> Result<String, Box<dyn Error>> 
     let db = db::connect().await?;
     let actor = Actor::Operator("send a message file".into());
     let raw = posthouse_mime::with_crlf(raw);
-    let delivery_id = deliver::send(&db, &storage, &actor, address, raw).await?;
+    let sent = deliver::send(&db, &storage, &actor, address, raw).await;
+    let delivery_id = sent.map_err(|refused| match &refused {
+        // Only here, on his screen, is anybody named.
+        Refused::Suppressed(who) => format!("{refused}: {}", who.0.join(", ")).into(),
+        _ => Box::<dyn Error>::from(refused),
+    })?;
     Ok(format!(
         "Delivery {delivery_id} is waiting. The server hands it to the outbound Postfix."
     ))

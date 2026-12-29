@@ -488,6 +488,29 @@ pub struct Problem {
     /// With `label-name-taken`, the person's Label that has the name; left out for a System label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_id: Option<Uuid>,
+    /// With `suppressed-address`, the recipients that are why, as the message has them.
+    #[serde(default, skip_serializing_if = "Addresses::is_empty")]
+    pub addresses: Addresses,
+}
+
+/// Addresses that people are to be shown. Its `Debug` says only how many, so they can't reach a log
+/// by accident.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Addresses(pub Vec<String>);
+
+impl Addresses {
+    pub const NONE: Self = Self(Vec::new());
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Addresses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Addresses({})", self.0.len())
+    }
 }
 
 impl Problem {

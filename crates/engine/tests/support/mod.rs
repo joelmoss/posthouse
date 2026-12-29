@@ -15,11 +15,12 @@ use posthouse_engine::sync::transport::{
     TransportError,
 };
 use posthouse_protocol::{
-    Action, ActionOutcome, ActionResult, ActionResults, Actions, Change, Changes, Deleted,
-    DeletedKind, Flag, Label, LabelNameRefusal, LabelRole, Labels, MailboxRoles, MailboxSummary,
-    Me, Message, Messages, NewName, Nudge, PasskeyOptions, PasswordSignIn, Person, Problem,
-    PublicKeyOptions, Refresh, SavedAs, SavedBecause, TokenPair, UserSummary, WorkspaceSummary,
-    change_labels_of, free_label_name, is_meant_for, is_to_be_deleted, rename_labels,
+    Action, ActionOutcome, ActionResult, ActionResults, Actions, Addresses, Change, Changes,
+    Deleted, DeletedKind, Flag, Label, LabelNameRefusal, LabelRole, Labels, MailboxRoles,
+    MailboxSummary, Me, Message, Messages, NewName, Nudge, PasskeyOptions, PasswordSignIn, Person,
+    Problem, PublicKeyOptions, Refresh, SavedAs, SavedBecause, TokenPair, UserSummary,
+    WorkspaceSummary, change_labels_of, free_label_name, is_meant_for, is_to_be_deleted,
+    rename_labels,
 };
 use serde::Serialize;
 use tokio::sync::{Barrier, Notify, mpsc, oneshot};
@@ -1077,6 +1078,7 @@ pub fn problem(status: u16, name: &str, retry_after: Option<u64>) -> Response {
         status,
         detail: None,
         label_id: None,
+        addresses: Addresses::NONE,
     };
     let mut headers = vec![(
         "content-type".to_owned(),

@@ -34,11 +34,13 @@ use posthouse_protocol::{
 use posthouse_server::auth::password;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, Edge};
+use posthouse_server::delivery_report::Reports;
 use posthouse_server::dkim::{self, Dkim};
 use posthouse_server::http::router;
 use posthouse_server::ingest::{Ingest, Outcome};
 use posthouse_server::jobs::{self, Kinds, Ran};
 use posthouse_server::live::{self, Live};
+use posthouse_server::lmtp::Lmtp;
 use posthouse_server::master_key::MasterKey;
 use posthouse_server::outbound::Outbound;
 use posthouse_server::rspamd::Rspamd;
@@ -48,7 +50,7 @@ use posthouse_server::storage::Storage;
 use posthouse_server::storage::blobs::Memory;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit, watch};
 use uuid::Uuid;
@@ -1297,6 +1299,83 @@ async fn a_draft_refused_since_its_domain_isnt_ready_goes_once_it_is(db: PgPool)
     office.assert_went_once("hello").await;
 }
 
+/// The whole way: the first message goes, Postfix reports that one of its recipients doesn't exist,
+/// and a forward to them with a file is refused, kept whole, corrected and sent.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_draft_to_an_address_that_doesnt_exist_is_kept_whole_until_it_is_corrected(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let original = office.sent_plans(b"plans", &[&mac, &phone]).await;
+    let first = mac.write("hello").await;
+    mac.send(first).await;
+    mac.until_it_shows(&[], &["hello"]).await;
+    office.hand_over().await;
+    assert_eq!(office.handed().len(), 1);
+    office.report_unknown("ada@example.org").await;
+
+    let draft = Uuid::now_v7();
+    let begun = mac.forward(draft, &original).await;
+    let content = DraftContent {
+        to: "bob@example.org".into(),
+        bcc: "Ada <Ada@Example.org>".into(),
+        text: "What do you think?".into(),
+        ..begun.content
+    };
+    mac.type_content(draft, content.clone()).await;
+    let files = mac.files(draft);
+    assert_eq!(files.len(), 2);
+    mac.send(draft).await;
+
+    let is_told = || !mac.store.dropped_actions().unwrap().is_empty();
+    let telling = async {
+        while !is_told() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let told = tokio::time::timeout(PATIENCE, telling).await;
+    told.expect("nobody was told");
+    let dropped = mac.store.dropped_actions().unwrap().remove(0);
+    let DropReason::Rejected(problem) = &dropped.reason else {
+        panic!("{dropped:?}")
+    };
+    assert_eq!(problem.name(), Some("suppressed-address"));
+    assert_eq!(problem.addresses.0, ["Ada@Example.org"]);
+    let kept = dropped.draft.unwrap();
+    assert_eq!((kept.id, &kept.content), (draft, &content));
+    assert_eq!(kept.quote, begun.quote);
+    assert_eq!(mac.files(draft), files);
+    for device in [&mac, &phone] {
+        device
+            .until_it_shows(&["What do you think?"], &["hello"])
+            .await;
+    }
+    office.hand_over().await;
+    assert_eq!(office.handed().len(), 1, "Bob isn't sent it either");
+
+    let bcc = "ada@example.net".to_owned();
+    mac.type_content(draft, DraftContent { bcc, ..content })
+        .await;
+    mac.send(draft).await;
+    for device in [&mac, &phone] {
+        device
+            .until_it_shows(&[], &["What do you think?", "hello"])
+            .await;
+    }
+    assert_eq!(mac.store.dropped_actions().unwrap(), []);
+    office.hand_over().await;
+    let handed = office.handed();
+    assert_eq!(handed.len(), 2);
+    assert_eq!(handed[1].recipients, ["bob@example.org", "ada@example.net"]);
+    for said in ["plans.pdf", "notes.txt", "Forwarded message"] {
+        assert!(handed[1].message.contains(said), "{said}");
+    }
+    for device in [&mac, &phone] {
+        device.engine.stop().await;
+        let warnings = device.recorder.warnings.lock().unwrap();
+        assert!(!warnings.concat().contains("xample.org"), "{warnings:#?}");
+    }
+}
+
 /// The other Device deleted it while this one was offline, so only the server knows.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_draft_deleted_elsewhere_isnt_sent_until_it_is_out_of_trash(db: PgPool) {
@@ -2266,6 +2345,38 @@ impl Office {
     /// What Postfix was given.
     fn handed(&self) -> Vec<Handed> {
         self.handed.lock().unwrap().clone()
+    }
+
+    /// Brings the server Postfix's report that this recipient of the one Delivery doesn't exist, by
+    /// the way that only Postfix has.
+    async fn report_unknown(&self, address: &str) {
+        let delivery: Uuid = sqlx::query_scalar("SELECT id FROM deliveries")
+            .fetch_one(&self.server.db)
+            .await
+            .unwrap();
+        let report = format!(
+            "From: Mail Delivery System <MAILER-DAEMON@out.posthouse.test>\r\n\
+             Subject: Undelivered Mail Returned to Sender\r\n\
+             Content-Type: multipart/report; report-type=delivery-status; boundary=r\r\n\r\n\
+             --r\r\nContent-Type: text/plain\r\n\r\nIt failed.\r\n\
+             --r\r\nContent-Type: message/delivery-status\r\n\r\n\
+             Reporting-MTA: dns; out.posthouse.test\r\nOriginal-Envelope-Id: {delivery}:1\r\n\r\n\
+             Final-Recipient: rfc822; {address}\r\nAction: failed\r\nStatus: 5.1.1\r\n\
+             Diagnostic-Code: smtp; 550 5.1.1 No such address\r\n--r--\r\n"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (_stop, stopping) = watch::channel(false);
+        let reports = Reports::new(self.server.db.clone(), self.server.storage.clone());
+        tokio::spawn(Lmtp::for_reports(reports).serve(listener, stopping));
+        let mut stream = TcpStream::connect(at).await.unwrap();
+        let said = format!(
+            "LHLO out.test\r\nMAIL FROM:<>\r\nRCPT TO:<{ADDRESS}>\r\nDATA\r\n{report}.\r\nQUIT\r\n"
+        );
+        stream.write_all(said.as_bytes()).await.unwrap();
+        let mut replies = String::new();
+        stream.read_to_string(&mut replies).await.unwrap();
+        assert!(replies.contains("250 2.0.0 Delivered"), "{replies}");
     }
 
     /// Each Delivery's Message and state.

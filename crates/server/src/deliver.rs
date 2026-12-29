@@ -8,6 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
+use posthouse_protocol::Addresses;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -23,6 +24,7 @@ use crate::mailbox::MailboxWrite;
 use crate::outbound::{self, Outbound};
 use crate::rspamd::Rspamd;
 use crate::storage::{BlobError, Hash, Storage};
+use crate::suppressed;
 
 /// The job that hands a Delivery to the outbound Postfix.
 pub const DELIVER_JOB: &str = "deliver";
@@ -59,7 +61,7 @@ const DOUBTFUL: &str = "a Delivery is uncertain: a Device first tried it before 
 /// signed as if the Domain vouched for it.
 const OTHER_SENDERS: &[&str] = &["Sender", "Resent-*"];
 
-/// Why a message wasn't sent. None of them holds an address.
+/// Why a message wasn't sent. None of them says an address, printed either way.
 #[derive(Debug)]
 pub enum Refused {
     /// Its From header must name one Address, the one it is sent from.
@@ -83,6 +85,8 @@ pub enum Refused {
     NotSendingReady,
     /// The Workspace hasn't been allowed to send, or was paused.
     NotAllowed,
+    /// These of its recipients are Suppressed addresses of the Workspace.
+    Suppressed(Addresses),
     /// Something broke.
     Failed(jobs::Error),
 }
@@ -122,6 +126,12 @@ impl fmt::Display for Refused {
             Self::NotAllowed => {
                 f.write_str("the Workspace isn't allowed to send, or its sending is paused")
             }
+            Self::Suppressed(Addresses(addresses)) => write!(
+                f,
+                "earlier mail to {} of its recipients was refused since the address doesn't exist, \
+                 so it was sent to nobody",
+                addresses.len()
+            ),
             Self::Failed(error) => write!(f, "couldn't send it: {error}"),
         }
     }
@@ -205,6 +215,9 @@ pub(crate) struct SentFrom {
 /// Checks that the message may be sent now, from this Mailbox if one is given, and says where it is
 /// sent from. Whatever makes a Delivery asks this in the transaction that makes it, so that a pause
 /// or a Domain dropping back that came first counts. One that comes later holds the Delivery.
+///
+/// It shares the Workspace's row, which filing a report that suppresses an address takes for itself.
+/// So a report that came first counts too, whichever Mailbox it is for.
 pub(crate) async fn may_send(
     conn: &mut PgConnection,
     envelope: &Envelope,
@@ -219,12 +232,13 @@ pub(crate) async fn may_send(
            JOIN workspaces w ON w.id = a.workspace_id
            WHERE d.name = $1 AND a.local_part = $2
              AND CASE WHEN $3::uuid IS NULL THEN d.stage <> 'unverified'
-                      ELSE a.mailbox_id = $3 END"#,
+                      ELSE a.mailbox_id = $3 END
+           FOR SHARE OF w"#,
         envelope.base.domain,
         envelope.base.local_part,
         mailbox_id
     )
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or(Refused::NoSuchAddress)?;
     if !from.sending_allowed {
@@ -232,6 +246,10 @@ pub(crate) async fn may_send(
     }
     if !from.sending_ready {
         return Err(Refused::NotSendingReady);
+    }
+    let suppressed = suppressed::among(conn, from.workspace_id, &envelope.recipients).await?;
+    if !suppressed.is_empty() {
+        return Err(Refused::Suppressed(Addresses(suppressed)));
     }
     Ok(SentFrom {
         workspace_id: from.workspace_id,

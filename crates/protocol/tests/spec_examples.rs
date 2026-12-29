@@ -7,7 +7,7 @@ use std::path::Path;
 use posthouse_protocol::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// What an example is.
 enum Example {
@@ -44,6 +44,7 @@ const EXAMPLES: &[(&str, Example)] = &[
     ("Drafts", Is("ActionResult")),
     ("Sending", Is("Action")),
     ("10. Errors and busy servers", Is("Problem")),
+    ("10. Errors and busy servers", Is("Problem")),
 ];
 
 type Rewrite = fn(&Value) -> Result<Value, String>;
@@ -61,6 +62,7 @@ const TYPES: &[(&str, Rewrite)] = types![
     ActionResult,
     ActionResults,
     Actions,
+    Addresses,
     Assertion,
     Attachment,
     Change,
@@ -220,4 +222,32 @@ fn every_shared_type_is_listed() {
         declared, listed,
         "crates/protocol's types (left), TYPES (right)"
     );
+}
+
+/// An app from before a field goes on reading what a later server says, as those before `addresses`
+/// read that.
+#[test]
+fn a_problem_with_a_field_nobody_knows_yet_is_read() {
+    let known = json!({ "type": "about:blank", "title": "No", "status": 422 });
+    let mut later = known.clone();
+    later["nobody_knows"] = json!(["ann@example.org"]);
+
+    let read = |problem| serde_json::from_value::<Problem>(problem).unwrap();
+
+    assert_eq!(read(later), read(known));
+}
+
+/// So that whatever holds them can be logged.
+#[test]
+fn addresses_arent_printed() {
+    let problem: Problem = serde_json::from_value(json!({
+        "type": "about:blank", "title": "No", "status": 422,
+        "addresses": ["ann@example.org", "bob@example.org"]
+    }))
+    .unwrap();
+
+    assert_eq!(problem.addresses.0.len(), 2);
+    let printed = format!("{problem:?}");
+    assert!(printed.contains("Addresses(2)"), "{printed}");
+    assert!(!printed.contains("example"), "{printed}");
 }

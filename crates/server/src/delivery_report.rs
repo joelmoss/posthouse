@@ -30,6 +30,7 @@ use crate::ingest::{self, Filed, Outcome, TIME_LIMIT};
 use crate::jobs::{self, Job, NewJob};
 use crate::mailbox::MailboxWrite;
 use crate::storage::Storage;
+use crate::suppressed;
 
 /// The job that writes the report for a Delivery that failed before Postfix
 /// had it.
@@ -167,7 +168,8 @@ struct About {
 
 /// Files a report under Inbox, in the Thread of the message it is about, or in
 /// one of its own if that has been deleted or is in Junk. Does nothing if it is filed
-/// already. `failed` is what Postfix's own report says of each recipient.
+/// already. `failed` is what Postfix's own report says of each recipient. Those that don't exist
+/// become Suppressed addresses of the Workspace.
 async fn file(
     db: &PgPool,
     storage: &Storage,
@@ -213,6 +215,15 @@ async fn file(
         )
         .execute(&mut *write)
         .await?;
+    }
+    let gone: Vec<String> = failed
+        .into_iter()
+        .flatten()
+        .filter(|(_, why)| suppressed::doesnt_exist(&why.status, why.reply_code))
+        .map(|(recipient, _)| recipient.clone())
+        .collect();
+    if !gone.is_empty() {
+        suppressed::add(&mut write, about.workspace_id, &gone).await?;
     }
     let parsed = ingest::read(&raw);
     // Not by ingest's rules: a report's subject isn't the message's, and what

@@ -211,8 +211,9 @@ pub(crate) async fn send(
         return Err(Refused::AnotherSender.into());
     }
     match deliver::may_send(held, &envelope, Some(mailbox_id)).await {
-        // The job asks both again, should Joel have it sent.
-        Err(Refused::NotAllowed | Refused::NotSendingReady) if may_have_gone => {}
+        // The job asks the first two again, should Joel have it sent.
+        Err(Refused::NotAllowed | Refused::NotSendingReady | Refused::Suppressed(_))
+            if may_have_gone => {}
         other => {
             other?;
         }
