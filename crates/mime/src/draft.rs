@@ -88,7 +88,8 @@ impl Frame {
     }
 }
 
-/// A file, or a picture of the quote, found in a draft's raw message, and where it lies there, encoded.
+/// A file, or a picture of the quote, found in a draft's raw message, and where it lies there,
+/// encoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoundFile {
     pub file: DraftFile,
@@ -171,8 +172,8 @@ const PICTURE_HEADERS: [&str; 4] = [
     "Content-Disposition",
 ];
 
-/// Builds the raw message of a draft with no files and no pictures, with its `Bcc`, which whoever sends it takes
-/// out first.
+/// Builds the raw message of a draft with no files and no pictures, with its `Bcc`, which whoever
+/// sends it takes out first.
 pub fn build_draft(draft: &Draft) -> Vec<u8> {
     frame_draft(draft, &[]).bytes
 }

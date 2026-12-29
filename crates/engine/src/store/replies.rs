@@ -17,8 +17,9 @@ use super::files::{Kept, Staged, dir_of};
 use super::reads::{synced_history, system_label};
 use super::{Error, Result, Store, Writes};
 
-/// In SQL, the Message that the server puts the draft of the row `d` of `outbox_drafts` beside. That
-/// is the one the first save still here joins, since later ones leave a draft in the Thread it has.
+/// In SQL, the Message that the server puts the draft of the row `d` of `outbox_drafts` beside.
+/// That is the one the first save still here joins, since later ones leave a draft in the Thread it
+/// has.
 pub(super) const FIRST_JOINS: &str = "(SELECT f.joins FROM outbox_drafts f
     WHERE f.mailbox_id = d.mailbox_id AND f.message_id = d.message_id
     ORDER BY f.position LIMIT 1)";
@@ -91,8 +92,8 @@ impl Own {
         })
     }
 
-    /// Whether mail to this comes to the Mailbox. What follows a `+` before the `@` isn't looked at,
-    /// as when mail is delivered.
+    /// Whether mail to this comes to the Mailbox. What follows a `+` before the `@` isn't looked
+    /// at, as when mail is delivered.
     fn has(&self, person: &Person) -> bool {
         let address = person.address.trim().to_lowercase();
         let plain = address.split_once('@').map(|(local, domain)| {
@@ -398,8 +399,8 @@ impl Store {
 }
 
 impl Writes<'_> {
-    /// Begins a reply to the Message, which the app calls `id`. It is no draft until something in it
-    /// changes.
+    /// Begins a reply to the Message, which the app calls `id`. It is no draft until something in
+    /// it changes.
     pub(crate) fn begin_reply(
         &self,
         mailbox_id: Uuid,
@@ -482,8 +483,8 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Notes for the draft `id`, opened from its raw message, what only `begun` tells, if that is the
-    /// same reply as it was here before another Device saved it.
+    /// Notes for the draft `id`, opened from its raw message, what only `begun` tells, if that is
+    /// the same reply as it was here before another Device saved it.
     pub(super) fn keep_what_it_answers(
         &self,
         id: Uuid,
@@ -525,8 +526,8 @@ impl Writes<'_> {
     /// one opened from its raw message, the one with the Message-ID in its `In-Reply-To`.
     ///
     /// Several can have that ID, as anybody can write it in a message. Then it is the one in the
-    /// draft's own Thread, if just one is there. It is never a guess, which would mark the wrong one
-    /// as Answered. So neither is one named while a first sync has yet to bring them all.
+    /// draft's own Thread, if just one is there. It is never a guess, which would mark the wrong
+    /// one as Answered. So neither is one named while a first sync has yet to bring them all.
     pub(super) fn answered_by(&self, mailbox_id: Uuid, id: Uuid) -> Result<Option<Uuid>> {
         let reply: Option<(Option<Uuid>, String)> = self
             .tx

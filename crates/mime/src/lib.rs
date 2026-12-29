@@ -460,9 +460,9 @@ pub fn decode_part(raw: &[u8], number: &str) -> Option<DecodedPart> {
     Some(decoded(&find_part(&message.root(), number)?))
 }
 
-/// Decodes each part with one of these numbers, one at a time in their order, and gives it to `read`
-/// with where it is among them. As [`decode_part`] does for one, but the message is parsed once.
-/// Parts of a message forwarded inside it aren't found.
+/// Decodes each part with one of these numbers, one at a time in their order, and gives it to
+/// `read` with where it is among them. As [`decode_part`] does for one, but the message is parsed
+/// once. Parts of a message forwarded inside it aren't found.
 pub fn each_part(raw: &[u8], numbers: &[&str], mut read: impl FnMut(usize, DecodedPart)) {
     let Some(message) = MessageParser::new().parse(raw) else {
         return;

@@ -1781,7 +1781,11 @@ async fn write_at_random(mut random: fastrand::Rng) {
             .filter(|&n| office.desks[n].mac == at && office.desks[n].is_open)
             .collect();
         random.shuffle(&mut open);
-        let what = (random.u8(..40), open.first().copied());
+        let mut what = (random.u8(..40), open.first().copied());
+        // Most replies are written while a few of them wait, or none shows beside another.
+        if is_replying && what.0 >= 20 && random.bool() {
+            what.0 = if open.is_empty() { 0 } else { random.u8(2..14) };
+        }
         let mailbox = mailboxes[usize::from(random.u8(..3) == 0)];
         let held = office.held();
         // Shown only if the run fails.

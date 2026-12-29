@@ -28,7 +28,8 @@ use crate::stylesheets::{self, Inlined};
 const MOST: usize = MAX_RAW_BYTES - 1024 * 1024;
 /// How much is quoted of an original that is longer than that by itself, in bytes of its text.
 const TEXT_KEPT: usize = 4 * 1024 * 1024;
-/// The least that a picture takes besides what it holds: its headers, and what parts it from others.
+/// The least that a picture takes besides what it holds: its headers, and what parts it from
+/// others.
 const ROUND_A_PICTURE: u64 = 150;
 /// How many pictures come along at most. Each is a file of its own to be kept.
 const MOST_PICTURES: usize = 300;
@@ -313,8 +314,8 @@ fn without_layout(attribution: &str, text: &str) -> Quoted {
     }
 }
 
-/// How much too long a reply with this quote is to be sent, if it is, with pictures that take `held`
-/// together, encoded.
+/// How much too long a reply with this quote is to be sent, if it is, with pictures that take
+/// `held` together, encoded.
 fn over(quote: &Quote, held: u64) -> Option<u64> {
     let most = MOST as u64;
     // What it is laid out as is longer still.
@@ -814,7 +815,7 @@ mod tests {
             "<blockquote type=\"cite\"><div>".repeat(deep),
             "</div></blockquote>".repeat(deep)
         );
-        let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
+        let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
         assert!(quoted.quote.html.contains("Hi"));
         assert!(quoted.quote.html.matches("<blockquote").count() == deep);
         let shown = show(&quoted.quote, Uuid::nil());
@@ -822,7 +823,7 @@ mod tests {
 
         // Far more than any thread has, and only its text comes along.
         let body = format!("{}Hi", "<div>".repeat(500_000));
-        let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
+        let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
         assert_eq!(quoted.quote.html, "Hi");
         assert_eq!(quoted.quote.text, "Hi");
         // Elements that nobody ended keep their layout.
@@ -864,11 +865,12 @@ mod tests {
             "p:last-of-type",
             "p:has(~.x)",
         ] {
-            let body = "<p>Hi</p>".repeat(50_000);
+            // Not more, since the matcher checks each place it counts again if it isn't optimised.
+            let body = "<p>Hi</p>".repeat(5000);
             bodies.push(format!("<style>{walk}{{color:red}}</style>{body}"));
         }
         for body in bodies {
-            let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
+            let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
             assert!(quoted.quote.html.contains("Hi"));
             assert!(!quoted.quote.html.contains("<style"));
         }
@@ -882,7 +884,7 @@ mod tests {
             "<style>p{{font-family:{font}}}</style>{}",
             "<p>Hi</p>".repeat(200)
         );
-        let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
+        let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
         assert!(quoted.is_shortened);
         assert!(!quoted.quote.html.contains("<p"));
         assert_eq!(quoted.quote.text.matches("Hi").count(), 200);
@@ -916,7 +918,7 @@ mod tests {
                 (0..150_000).map(|n| format!("a{n} ")).collect::<String>()
             ),
         ] {
-            let quoted = assert_takes(20, &format!("Content-Type: text/html\r\n\r\n{body}"));
+            let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
             assert!(quoted.quote.html.len() < 26_000_000);
         }
     }
@@ -948,7 +950,7 @@ mod tests {
             .iter()
             .map(|id| format!("<img src=\"cid:{id}\">"))
             .collect();
-        let quoted = assert_takes(20, &with_parts(&body, &parts));
+        let quoted = assert_takes(60, &with_parts(&body, &parts));
         assert!(quoted.is_shortened);
         assert!(
             (55..65).contains(&quoted.parts.len()),

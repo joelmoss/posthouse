@@ -1,6 +1,7 @@
 //! A Mac with one Mailbox, whose engine syncs with the fake server, for the tests of drafts and of
 //! sending them.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -459,18 +460,22 @@ pub fn subject_of(text: &str) -> String {
     }
 }
 
-/// Every Thread that Drafts lists has a draft to show, and none of these Messages is a draft that
+/// Every Thread that Drafts lists has a draft to show, none shows in two of them, and none of these Messages is a draft that
 /// it doesn't list.
 pub fn check_listed(store: &Store, drafts: View, trash: Uuid, messages: &[Uuid]) {
     let is_draft = |m: &Message| m.labels.contains(&drafts.label_id) && !m.labels.contains(&trash);
     let wrong = || -> Option<String> {
         // Nothing is listed while its Mailbox is gone.
         let rows = store.rows(drafts, 0, 1000).ok()?;
+        let mut found = HashSet::new();
         for row in &rows {
             let shown = store.listed_message(drafts, row.thread_id).ok()?;
             let thread = store.thread(drafts.mailbox_id, row.thread_id).ok()?;
             if !thread.iter().any(|m| Some(m.id) == shown && is_draft(m)) {
                 return Some(format!("nothing to show in {}: {shown:?}", row.thread_id));
+            }
+            if let Some(twice) = thread.iter().find(|m| !found.insert(m.id)) {
+                return Some(format!("{} is in two Threads", twice.id));
             }
         }
         for message in messages {
