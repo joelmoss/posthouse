@@ -82,7 +82,8 @@ public struct DroppedActionsView: View {
     }
 
     /// One line for each, the messages that weren't sent first, and then the newest first. Past a
-    /// few, or if they are long, the last says how many more there were. `addresses` are those of the Mailboxes to name.
+    /// few, or if they are long, the last says how many more there were. `addresses` are those of the
+    /// Mailboxes to name.
     static func lines(
         for dropped: [DroppedAction], addresses: [Uuid: String] = [:]
     ) -> [Line] {
