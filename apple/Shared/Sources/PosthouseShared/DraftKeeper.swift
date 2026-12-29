@@ -130,9 +130,10 @@ public final class DraftKeeper {
     private let pauses: Pauses
     /// It was begun with this, not opened from Drafts.
     private var isNew = false
-    /// What it was begun with: nothing, or for a reply, who it is to and its subject. While that is
-    /// all it says, it isn't worth keeping.
+    /// What it was begun with: nothing, or for a reply, who it is to and its subject. A forward has a
+    /// subject, and files. While that is all it has, it isn't worth keeping.
     private let begun: DraftContent
+    private let begunFiles: [AttachedFile]
     /// What the engine has confirmed that it holds.
     private var written: DraftContent
     /// Where it said that is, unless it has been given something since and hasn't said.
@@ -184,16 +185,18 @@ public final class DraftKeeper {
         to: "", cc: "", bcc: "", subject: "", text: "")
 
     /// `opened` is what the engine has just given for it, or what a new one begins with: nothing.
-    /// `isReply` is whether that is a reply just begun, of which the engine keeps nothing yet.
+    /// `isJustBegun` is whether that is a reply or a forward that has only begun, of which the engine
+    /// keeps nothing yet.
     public init(
         session: Session, mailboxID: Uuid, id: Uuid, opened: DraftContent,
-        files: [AttachedFile] = [], isReply: Bool = false, pauses: Pauses = Pauses()
+        files: [AttachedFile] = [], isJustBegun: Bool = false, pauses: Pauses = Pauses()
     ) {
         self.session = session
         engine = session.engine
         self.mailboxID = mailboxID
         self.id = id
-        begun = isReply ? opened : Self.nothing
+        begun = isJustBegun ? opened : Self.nothing
+        begunFiles = isJustBegun ? files : []
         written = opened
         self.files = files
         content = { opened }
@@ -239,7 +242,7 @@ public final class DraftKeeper {
 
     /// Whether the person has put nothing in it.
     private func isAsBegun(_ content: DraftContent) -> Bool {
-        files.isEmpty && content.isSame(as: begun)
+        files == begunFiles && content.isSame(as: begun)
     }
 
     /// What it says and has, for whoever agrees to lose it.
@@ -600,8 +603,8 @@ public final class DraftKeeper {
             let kept = try engine.draftState(mailboxId: mailboxID, id: id)
             state = kept.map { .kept($0) } ?? .none
             // It can have been forgotten under a window opened on it again meanwhile, whose text is
-            // then nowhere else.
-            if kept == nil { (written, files) = (begun, []) }
+            // then nowhere else. Then it is what it began with, as before its first change.
+            if kept == nil { (written, files) = (begun, begunFiles) }
             upload = kept.flatMap { kept in
                 engine.uploads().first {
                     $0.mailboxId == mailboxID && $0.messageId == kept.messageId

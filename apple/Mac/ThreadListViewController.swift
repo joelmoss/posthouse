@@ -298,8 +298,8 @@ struct ScrollAnchor {
 
 /// The table, with `j` and `k` moving down and up as the arrow keys do, Return or Space opening the
 /// selected Thread, or Return a draft to be written, `e` archiving it, `#` deleting it, `!` marking
-/// its Message as Junk, `l` choosing a Label for it, `u` and `s` marking it, and `r` and `a`
-/// replying to it.
+/// its Message as Junk, `l` choosing a Label for it, `u` and `s` marking it, `r` and `a`
+/// replying to it, and `f` forwarding it.
 @MainActor
 final class ThreadTableView: NSTableView, ChangesMail {
     var onMark: (MarkedFlag) -> Void = { _ in }
@@ -307,7 +307,7 @@ final class ThreadTableView: NSTableView, ChangesMail {
     var onDelete: () -> Void = {}
     var onJunk: () -> Void = {}
     var onLabel: () -> Void = {}
-    var onReply: (ReplyTo) -> Void = { _ in }
+    var onAnswer: (Answer) -> Void = { _ in }
     var onOpen: () -> Void = {}
     var onReturn: () -> Void = {}
 

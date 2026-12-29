@@ -36,9 +36,9 @@ final class ReaderViewController: NSViewController {
     var onMove: (MailMove, Uuid) -> Void = { _, _ in }
     /// Opens a draft to be written.
     var onEditDraft: (Uuid) -> Void = { _ in }
-    /// Whether a Message can be replied to so, and begins that.
-    var canReply: (Uuid, ReplyTo) -> Bool = { _, _ in false }
-    var onReply: (Uuid, ReplyTo) -> Void = { _, _ in }
+    /// Whether a Message can be answered so, and begins that.
+    var canAnswer: (Uuid, Answer) -> Bool = { _, _ in false }
+    var onAnswer: (Uuid, Answer) -> Void = { _, _ in }
     /// Asks to delete a Message for good.
     var onDeleteForever: (Uuid) -> Void = { _ in }
     /// Called when the Thread's last Message goes while the reader has the keyboard, which it can't
@@ -211,8 +211,8 @@ final class ReaderViewController: NSViewController {
                     })
             view.onMove = { [weak self] in self?.onMove($0, message.id) }
             view.onEdit = { [weak self] in self?.onEditDraft(message.id) }
-            view.canReply = { [weak self] in self?.canReply(message.id, $0) ?? false }
-            view.onReply = { [weak self] in self?.onReply(message.id, $0) }
+            view.canAnswer = { [weak self] in self?.canAnswer(message.id, $0) ?? false }
+            view.onAnswer = { [weak self] in self?.onAnswer(message.id, $0) }
             view.onDeleteForever = { [weak self] in self?.onDeleteForever(message.id) }
             view.headerText = { [headerText, address = reader.primaryAddress] in
                 headerText($0, address)
@@ -347,7 +347,7 @@ final class ReaderViewController: NSViewController {
 /// The reader's scrolling content. It takes the keyboard once a Thread is
 /// shown, so Space, the arrows and Page Up and Down scroll it, `e` archives the
 /// Thread, `#` deletes it, `!` marks a Message as Junk, `l` chooses a Label for the Thread, `u` and
-/// `s` mark it, and `r` and `a` reply to a Message.
+/// `s` mark it, `r` and `a` reply to a Message, and `f` forwards it.
 @MainActor
 final class ReaderDocumentView: ScrollingPage, ChangesMail {
     var onMark: (MarkedFlag) -> Void = { _ in }
@@ -355,7 +355,7 @@ final class ReaderDocumentView: ScrollingPage, ChangesMail {
     var onDelete: () -> Void = {}
     var onJunk: () -> Void = {}
     var onLabel: () -> Void = {}
-    var onReply: (ReplyTo) -> Void = { _ in }
+    var onAnswer: (Answer) -> Void = { _ in }
     /// The reader whose Thread this shows, which says whether there is
     /// anything to focus.
     weak var reader: Reader?
@@ -394,8 +394,8 @@ final class MessageView: NSView, NSMenuDelegate {
     let editButton = NSButton(title: "Edit Draft", target: nil, action: nil)
     var onMove: (MailMove) -> Void = { _ in }
     var onEdit: () -> Void = {}
-    var canReply: (ReplyTo) -> Bool = { _ in false }
-    var onReply: (ReplyTo) -> Void = { _ in }
+    var canAnswer: (Answer) -> Bool = { _ in false }
+    var onAnswer: (Answer) -> Void = { _ in }
     var onDeleteForever: () -> Void = {}
 
     private var message: Message
@@ -499,18 +499,18 @@ final class MessageView: NSView, NSMenuDelegate {
 
     @objc private func edit() { onEdit() }
 
-    /// What can be done to the Message. Closed, it can only be replied to. Deleting it for good is offered here and
-    /// in the menu bar, by name, and has no button: one beside the others would look like theirs,
-    /// and it can't be undone.
+    /// What can be done to the Message. Closed, it can only be replied to and forwarded. Deleting it
+    /// for good is offered here and in the menu bar, by name, and has no button: one beside the
+    /// others would look like theirs, and it can't be undone.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         if !editButton.isHidden {
             menu.addItem(MenuItem("Edit Draft") { [weak self] in self?.onEdit() })
         }
-        if canReply(.sender) {
-            for who in [ReplyTo.sender, .everyone] {
-                let item = MenuItem(who.title) { [weak self] in self?.onReply(who) }
-                item.isEnabled = canReply(who)
+        if canAnswer(.reply) {
+            for answer in Answer.allCases {
+                let item = MenuItem(answer.title) { [weak self] in self?.onAnswer(answer) }
+                item.isEnabled = canAnswer(answer)
                 menu.addItem(item)
             }
             if !moveButton.isHidden { menu.addItem(.separator()) }

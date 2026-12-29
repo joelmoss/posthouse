@@ -34,7 +34,7 @@ final class Composers {
     /// What was asked for, by Mailbox and Message.
     private enum Wanted: Hashable {
         case draft(Uuid, Uuid)
-        case reply(ReplyTo, Uuid, Uuid)
+        case answer(Answer, Uuid, Uuid)
     }
     private var cascade = NSPoint.zero
 
@@ -88,21 +88,30 @@ final class Composers {
         return can ?? false
     }
 
-    /// Begins a reply, in a window of its own. Each asked for is another, but for one asked for
-    /// again while the message it is to downloads.
-    func reply(to who: ReplyTo, of message: Message, in mailboxID: Uuid) {
+    /// Begins a reply or a forward, in a window of its own. Each asked for is another, but for one
+    /// asked for again while the message it is of downloads.
+    func begin(_ answer: Answer, of message: Message, in mailboxID: Uuid) {
         let (id, date) = (UUID(), message.date ?? message.receivedAt)
-        open(.reply(who, mailboxID, message.id), in: mailboxID) {
-            try await $0.beginReply(
-                mailboxId: mailboxID, id: id, messageId: message.id, to: who,
-                utcOffset: Int32(TimeZone.current.secondsFromGMT(for: date)))
+        let offset = Int32(TimeZone.current.secondsFromGMT(for: date))
+        open(.answer(answer, mailboxID, message.id), as: id, in: mailboxID) { engine in
+            func reply(to who: ReplyTo) async throws -> OpenDraft {
+                try await engine.beginReply(
+                    mailboxId: mailboxID, id: id, messageId: message.id, to: who, utcOffset: offset)
+            }
+            return switch answer {
+            case .reply: try await reply(to: .sender)
+            case .replyAll: try await reply(to: .everyone)
+            case .forward:
+                try await engine.beginForward(
+                    mailboxId: mailboxID, id: id, messageId: message.id, utcOffset: offset)
+            }
         }
     }
 
     /// Opens what `get` gives, once it does. A small window says that it is on its way if that
-    /// takes a while, or why it can't be had.
+    /// takes a while, or why it can't be had. `id` is what one that has yet to begin is called.
     private func open(
-        _ wanted: Wanted, in mailboxID: Uuid,
+        _ wanted: Wanted, as id: Uuid? = nil, in mailboxID: Uuid,
         by get: @escaping @MainActor (Engine) async throws -> OpenDraft
     ) {
         if let window = opening[wanted] {
@@ -113,13 +122,17 @@ final class Composers {
         }
         guard let engine = session.engine, let mailbox = mailbox(mailboxID) else { return }
         failed[wanted]?.close()
-        let isReply = if case .reply = wanted { true } else { false }
+        let answer: Answer? = if case .answer(let answer, _, _) = wanted { answer } else { nil }
         let window = OpeningDraftWindowController(
-            title: isReply ? "Reply" : "Draft",
-            says: isReply ? "Getting the original message…" : "Opening draft…")
-        // Closing it gives up on the draft.
-        window.onClose = { [weak self] in self?.opening[wanted] = nil }
+            title: answer.map { $0 == .forward ? "Forward" : "Reply" } ?? "Draft",
+            says: answer == nil ? "Opening draft…" : "Getting the original message…", draftID: id)
+        // Closing it gives up on the draft, and on what it waits for.
+        window.onClose = { [weak self, weak engine] in
+            self?.opening[wanted] = nil
+            if let id { engine?.cancelBeginning(id: id) }
+        }
         opening[wanted] = window
+        if id != nil { watchDownloads() }
         let waiting = Task { [weak self, openingPause] in
             guard (try? await openingPause()) != nil, !Task.isCancelled, let self,
                 self.opening[wanted] === window, !window.isShown
@@ -135,7 +148,8 @@ final class Composers {
                 if opening[wanted] === window, session.engine === engine, session.takesChanges {
                     // Before the other closes, since the last window to close quits the app.
                     isOpen = open(
-                        draft, in: mailbox.id, address: mailbox.primaryAddress, isReply: isReply)
+                        draft, in: mailbox.id, address: mailbox.primaryAddress,
+                        isJustBegun: answer != nil)
                 }
                 // The engine holds what a reply quotes until its window closes, and it has none.
                 if !isOpen, self.window(of: draft.id, in: mailbox.id) == nil {
@@ -150,11 +164,34 @@ final class Composers {
             guard opening[wanted] === window else { return }
             opening[wanted] = nil
             if let failure {
-                let why = isReply ? noReply(for: failure) : explanation(of: failure)
+                let why = answer.map { no($0, for: failure) } ?? explanation(of: failure)
                 say(why, in: window, for: wanted)
             } else {
                 await window.window?.closeFromRunLoop()
             }
+        }
+    }
+
+    /// Whether the downloads that windows wait for are watched.
+    private var isWatchingDownloads = false
+
+    /// Has each window that waits for a reply or a forward say how far that has got, for as long as
+    /// there is one.
+    private func watchDownloads() {
+        guard !isWatchingDownloads else { return }
+        isWatchingDownloads = true
+        withObservationTracking {
+            _ = session.downloadsChange
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isWatchingDownloads = false
+                if !self.opening.isEmpty { self.watchDownloads() }
+            }
+        }
+        let beginnings = session.engine?.beginnings() ?? []
+        for window in opening.values {
+            window.show(beginnings.first { $0.id == window.draftID })
         }
     }
 
@@ -203,7 +240,7 @@ final class Composers {
     /// Opens a window for the draft, or brings its window forward. Returns whether it has one.
     @discardableResult
     private func open(
-        _ draft: OpenDraft, in mailboxID: Uuid, address: String?, isReply: Bool = false
+        _ draft: OpenDraft, in mailboxID: Uuid, address: String?, isJustBegun: Bool = false
     ) -> Bool {
         guard !isStopped else { return false }
         if let open = window(of: draft.id, in: mailboxID) {
@@ -212,12 +249,12 @@ final class Composers {
         }
         let keeper = DraftKeeper(
             session: session, mailboxID: mailboxID, id: draft.id, opened: draft.content,
-            files: draft.files, isReply: isReply, pauses: pauses)
+            files: draft.files, isJustBegun: isJustBegun, pauses: pauses)
         let quote = draft.quote.flatMap { quote in
             session.makeQuoteWebView(for: draft.id, in: mailboxID).map { (quote, $0) }
         }
         let controller = ComposerWindowController(
-            keeper: keeper, content: draft.content, quote: quote, address: address,
+            keeper: keeper, content: draft.content, quote: quote, leftOut: draft.leftOut, address: address,
             refusal: { [weak session] in session?.engine?.sendRefusal(content: $0) })
         if let ask { controller.ask = ask }
         // A file dragged from a message here has as long as its download goes on.
@@ -239,6 +276,7 @@ final class Composers {
         }
         windows.append(controller)
         show(controller)
+        controller.composer.announceLeftOut()
         return true
     }
 
@@ -254,9 +292,15 @@ final class Composers {
         showOpening(window)
     }
 
-    /// Why a reply can't be begun.
-    private func noReply(for error: any Error) -> (failure: String, reason: String) {
+    /// Why a reply or a forward can't be begun.
+    private func no(_ answer: Answer, for error: any Error) -> (failure: String, reason: String) {
+        let isForward = answer == .forward
         switch error {
+        case EngineError.Offline where isForward:
+            return (
+                "Not all of this message is on this Mac yet",
+                "Posthouse downloads it and its attachments to forward them. Try again once this "
+                    + "Mac is online.")
         case EngineError.Offline:
             return (
                 "This message isn’t on this Mac yet",
@@ -264,9 +308,16 @@ final class Composers {
                     + "online.")
         case EngineError.NotFound:
             return ("This message has gone", "It was deleted or moved to Trash.")
+        case EngineError.DiskFull:
+            return (
+                "There isn’t enough space on this Mac",
+                "Posthouse keeps what it \(isForward ? "forwards" : "quotes") here. Make some space "
+                    + "and try again.")
         default:
-            session.report(.error, "couldn't begin a reply: \(error)")
-            return ("Posthouse couldn’t begin your reply", "Something went wrong. Try again.")
+            session.report(.error, "couldn't begin a \(isForward ? "forward" : "reply"): \(error)")
+            return (
+                "Posthouse couldn’t \(isForward ? "forward this message" : "begin your reply")",
+                "Something went wrong. Try again.")
         }
     }
 

@@ -112,6 +112,8 @@ tests=(
   ComposerPictureTests/aDraftInTrashLooksRight
   ComposerPictureTests/aDraftWithFilesLooksRight
   ComposerPictureTests/aReplyLooksRight
+  ComposerPictureTests/aForwardLooksRight
+  ComposerPictureTests/aForwardOnItsWayLooksRight
   ComposerPictureTests/aDraftThatCantBeSentLooksRight
   ComposerPictureTests/aDraftsWindowLooksRight
   ComposerPictureTests/aMessageThatWasntSentLooksRight

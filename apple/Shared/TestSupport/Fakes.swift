@@ -640,6 +640,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             let held = _begun.count
             _begun = _begun.filter { $0.key[1] != id || _draftStates[$0.key] != nil }
             if _begun.count < held { _repliesForgotten += 1 }
+            _forgotten.append(id)
         }
     }
 
@@ -728,7 +729,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     /// The replies asked for, in order.
     public var replyCalls: [ReplyCall] { lock.withLock { _replyCalls } }
     private var _replyCalls: [ReplyCall] = []
-    /// Runs before each reply begins, as the download of the original does.
+    /// Runs before each reply or forward begins, as the download of the original does.
     public var onReply: @Sendable () async -> Void = {}
     /// The replies begun, which are no drafts until something in them changes.
     private var _begun: [[Uuid]: OpenDraft] = [:]
@@ -758,6 +759,52 @@ public final class FakeEngine: Engine, @unchecked Sendable {
             _begun[[mailboxId, id]] = begun
             return begun
         }
+    }
+
+    /// What a forward of each Message of the first Mailbox begins with, and what each of its files
+    /// holds. The ID is the app's.
+    public var forwards: [Uuid: Result<OpenDraft, EngineError>] = [:]
+    /// The Messages asked to be forwarded, in order.
+    public var forwardCalls: [Uuid] { lock.withLock { _forwardCalls } }
+    private var _forwardCalls: [Uuid] = []
+    /// The replies and forwards given up on, in order.
+    public var cancelledBeginnings: [Uuid] { lock.withLock { _cancelledBeginnings } }
+    private var _cancelledBeginnings: [Uuid] = []
+    /// Those let go of with their windows, in order.
+    public var forgotten: [Uuid] { lock.withLock { _forgotten } }
+    private var _forgotten: [Uuid] = []
+    /// How far the files of each that is about to begin have got.
+    public var beginningDownloads: @Sendable ([Uuid]) -> [BeginningDownload] = { _ in [] }
+    private var _beginning: [Uuid] = []
+
+    public override func beginForward(
+        mailboxId: Uuid, id: Uuid, messageId: Uuid, utcOffset: Int32
+    ) async throws -> OpenDraft {
+        lock.withLock {
+            _forwardCalls.append(messageId)
+            _beginning.append(id)
+        }
+        await onReply()
+        return try lock.withLock {
+            _beginning.removeAll { $0 == id }
+            if _isStoreClosed { throw EngineError.SignedOut }
+            if _cancelledBeginnings.contains(id) { throw EngineError.Cancelled }
+            guard var begun = try forwards[messageId]?.get() else { throw EngineError.NotFound }
+            begun.id = id
+            let key = [mailboxId, id]
+            _begun[key] = begun
+            _files[key] = begun.files
+            for file in begun.files { _held[file.id] = Data(file.name.utf8) }
+            return begun
+        }
+    }
+
+    public override func cancelBeginning(id: Uuid) {
+        lock.withLock { _cancelledBeginnings.append(id) }
+    }
+
+    public override func beginnings() -> [BeginningDownload] {
+        beginningDownloads(lock.withLock { _beginning })
     }
 
     public override func canReplyToEveryone(mailboxId: Uuid, messageId: Uuid) throws -> Bool {
@@ -1229,6 +1276,31 @@ public func aReply(
             attribution: "On 28 Dec 2026 at 10:04, Ada Lovelace <ada@example.org> wrote:",
             html: "<!DOCTYPE html><html><body>\(html)</body></html>",
             hasRemoteContent: hasRemoteContent, isShortened: isShortened))
+}
+
+/// What Ada wrote, forwarded with these files.
+public func aForward(
+    files: [String] = ["Plans.pdf", "Notes.txt"], leftOut: [LeftOutFile] = [],
+    html: String = "<p>Shall we say one o’clock?</p>"
+) -> OpenDraft {
+    OpenDraft(
+        id: UUID(),
+        content: DraftContent(to: "", cc: "", bcc: "", subject: "Fwd: Hello", text: ""),
+        files: files.map {
+            AttachedFile(
+                id: UUID(), name: $0, contentType: "application/octet-stream", size: 2_400_000)
+        },
+        quote: Quote(
+            attribution: """
+                ---------- Forwarded message ----------
+                From: Ada Lovelace <ada@example.org>
+                Date: 28 Dec 2026 at 10:04
+                Subject: Hello
+                To: Joel <joel@example.com>
+                """,
+            html: "<!DOCTYPE html><html><body>\(html)</body></html>", hasRemoteContent: false,
+            isShortened: false),
+        leftOut: leftOut)
 }
 
 /// A Session signed in to a `FakeEngine`, with its tokens in an in-memory

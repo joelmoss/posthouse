@@ -86,6 +86,7 @@ targets:
       - Mac/MessageAttachmentsView.swift
       - Mac/NewFiles.swift
       - Mac/ComposerFields.swift
+      - Mac/Answer.swift
       - Mac/ScrollingPage.swift
       - Mac/ComposerPage.swift
       - Mac/ComposerViewController.swift

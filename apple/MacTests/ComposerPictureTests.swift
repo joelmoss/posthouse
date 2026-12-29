@@ -134,6 +134,75 @@ func aReplyLooksRight(appearance: NSAppearance.Name) async throws {
     expectLooksRight(all, in: appearance, testName: "aReplyLooksRight")
 }
 
+/// One forwarded at the smallest, with a file that there is no room for, and one in larger text.
+@MainActor
+@Test(
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
+func aForwardLooksRight(appearance: NSAppearance.Name) async throws {
+    _ = NSApplication.shared
+    let (session, engine, _) = try aSignedInSession()
+    let all = NSView(frame: NSRect(x: 0, y: 0, width: 1021, height: 520))
+    all.appearance = NSAppearance(named: appearance)
+    all.wantsLayer = true
+    all.effectiveAppearance.performAsCurrentDrawingAppearance {
+        all.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    }
+    var kept: [ComposerViewController] = []
+    for (x, width, points) in [(0, 380, 13), (381, 640, 17)] as [(CGFloat, CGFloat, CGFloat)] {
+        let isSmall = points == 13
+        let leftOut = [LeftOutFile(name: "Film of the whole site, final cut.mov", size: 19_200_000)]
+        var draft = aForward(leftOut: isSmall ? leftOut : [], html: "")
+        if !isSmall {
+            draft.content.to = "cat@example.org"
+            draft.content.text = "What do you think?\n\nJoel"
+        }
+        let webView = try #require(session.makeQuoteWebView(for: draft.id, in: engine.mailbox.id))
+        let composer = ComposerViewController(
+            content: draft.content, quote: (try #require(draft.quote), webView),
+            leftOut: draft.leftOut, from: "joel@example.com", font: .systemFont(ofSize: points))
+        composer.announce = { _ in }
+        overlayScrollers(in: composer.view)
+        composer.view.frame = NSRect(x: x, y: 0, width: width, height: 520)
+        for view in composer.fields.map(\.textView) + [composer.textView] {
+            view.isContinuousSpellCheckingEnabled = false
+        }
+        composer.show(files: draft.files)
+        composer.show(isSmall ? .new : .saved)
+        all.addSubview(composer.view)
+        try await until { webView.contentHeight != nil }
+        for _ in 0..<3 { composer.view.layoutSubtreeIfNeeded() }
+        kept.append(composer)
+    }
+
+    expectLooksRight(all, in: appearance, testName: "aForwardLooksRight")
+}
+
+/// The small window while a forward's files come.
+@MainActor
+@Test(
+    .disabled(
+        if: ProcessInfo.processInfo.environment["CI"] == "true" && macOS != snapshotMacOS,
+        "the snapshots were recorded on macOS \(snapshotMacOS)"),
+    arguments: [NSAppearance.Name.aqua, .darkAqua])
+func aForwardOnItsWayLooksRight(appearance: NSAppearance.Name) throws {
+    _ = NSApplication.shared
+    let small = OpeningDraftWindowController(
+        title: "Forward", says: "Getting the original message…", draftID: UUID())
+    small.show(
+        BeginningDownload(id: UUID(), received: 3_100_000, total: 12_400_000, isWaiting: false))
+    let view = try #require(small.window?.contentView)
+    view.appearance = NSAppearance(named: appearance)
+    view.wantsLayer = true
+    view.effectiveAppearance.performAsCurrentDrawingAppearance {
+        view.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    }
+    view.layoutSubtreeIfNeeded()
+    expectLooksRight(view, in: appearance, testName: "aForwardOnItsWayLooksRight")
+}
+
 /// Files below the text: one and a long name at the smallest, too many to show with one selected as
 /// something is dragged in, and a large one on its way in larger text.
 @MainActor

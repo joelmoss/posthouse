@@ -202,7 +202,7 @@ enum MainMenu {
     private static let labels = LabelsMenu()
 
     /// The window says which of each pair applies to the Thread it acts on, or the Message. `e`,
-    /// `#`, `!`, `l`, `u`, `s`, `r` and `a` do the same in the Thread list and the reader.
+    /// `#`, `!`, `l`, `u`, `s`, `r`, `a` and `f` do the same in the Thread list and the reader.
     private static func messageMenu() -> NSMenu {
         let menu = NSMenu(title: "Message")
         // As in Mail, and in a draft's window alone.
@@ -213,11 +213,15 @@ enum MainMenu {
         menu.addItem(.separator())
         // As in Mail. The Message is the one with the keyboard in the reader, or the newest.
         menu.addItem(
-            withTitle: ReplyTo.sender.title, action: #selector(MainWindowController.reply(_:)),
+            withTitle: Answer.reply.title, action: #selector(MainWindowController.reply(_:)),
             keyEquivalent: "r")
         menu.addItem(
-            withTitle: ReplyTo.everyone.title,
+            withTitle: Answer.replyAll.title,
             action: #selector(MainWindowController.replyAll(_:)), keyEquivalent: "r"
+        ).keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(
+            withTitle: Answer.forward.title, action: #selector(MainWindowController.forward(_:)),
+            keyEquivalent: "f"
         ).keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(.separator())
         // As Mail's Archive, Mark as Unread and Flag.

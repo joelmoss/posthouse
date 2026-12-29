@@ -74,7 +74,7 @@ private final class ReplyDesk {
         let newest = messages[2]
         engine.replies[newest.id] = .success(draft)
         let before = composers.windows.count
-        composers.reply(to: .sender, of: newest, in: engine.mailbox.id)
+        composers.begin(.reply, of: newest, in: engine.mailbox.id)
         try await until { composers.windows.count == before + 1 }
         let controller = try #require(composers.windows.last)
         controller.window?.layoutIfNeeded()
@@ -193,9 +193,9 @@ private final class ReplyDesk {
         menu.delegate?.menuNeedsUpdate?(menu)
         return menu.items.map(\.title)
     }
-    #expect(try titles(0).prefix(2) == ["Reply", "Reply All"])
+    #expect(try titles(0).prefix(3) == ["Reply", "Reply All", "Forward"])
     // All that a closed one offers.
-    #expect(try titles(1) == ["Reply", "Reply All"])
+    #expect(try titles(1) == ["Reply", "Reply All", "Forward"])
     let closed = try #require(desk.pane.messageViews[1].header.menu)
     closed.performActionForItem(at: 0)
     try await until { desk.asked == [1] }

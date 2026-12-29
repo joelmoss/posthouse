@@ -62,15 +62,17 @@ final class ComposerWindowController: NSWindowController, NSWindowDelegate, NSMe
     private(set) var failures = 0
 
     /// `address` is the one it is from, if its Mailbox is still here. `quote` is the message it
-    /// quotes, if it does, and the view to show that in.
+    /// quotes, if it does, and the view to show that in. `leftOut` are files of a message forwarded
+    /// that there is no room for.
     init(
         keeper: DraftKeeper, content: DraftContent, quote: ComposerViewController.Quoted? = nil,
-        address: String?,
+        leftOut: [LeftOutFile] = [], address: String?,
         refusal: @escaping (DraftContent) -> SendRefusal? = { _ in nil }
     ) {
         self.keeper = keeper
         self.refusal = refusal
-        composer = ComposerViewController(content: content, quote: quote, from: address)
+        composer = ComposerViewController(
+            content: content, quote: quote, leftOut: leftOut, from: address)
         let window = MailWindow(contentViewController: composer)
         // An undo asked for meanwhile would change nothing, and be used up.
         window.takesChanges = { [composer] in composer.isEditable }

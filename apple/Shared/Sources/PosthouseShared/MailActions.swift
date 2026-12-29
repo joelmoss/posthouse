@@ -466,7 +466,8 @@ public final class MailActions {
         }
     }
 
-    /// The Message that replying to a Thread in the list is for: its newest that can be.
+    /// The Message that replying to a Thread in the list, or forwarding it, is for: its newest that
+    /// can be.
     public func newestAnswerable(ofThread threadID: Uuid, in mailboxID: Uuid) -> Message? {
         let thread = try? session?.engine?.thread(mailboxId: mailboxID, threadId: threadID)
         return answerable(thread ?? [], in: mailboxID).last

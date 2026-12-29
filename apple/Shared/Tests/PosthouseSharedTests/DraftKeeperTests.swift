@@ -643,7 +643,7 @@ private final class Replying {
         (begun, content) = (draft.content, draft.content)
         keeper = DraftKeeper(
             session: session, mailboxID: engine.mailbox.id, id: draft.id, opened: draft.content,
-            isReply: true)
+            isJustBegun: true)
         keeper.content = { [weak self] in self?.content ?? DraftKeeper.nothing }
     }
 
@@ -719,4 +719,39 @@ func anyChangeToAReplyIsKept(part: WritableKeyPath<DraftContent, String> & Senda
     let reply = try await Replying()
     #expect(await reply.keeper.send() == .sent)
     #expect(reply.engine.sent == [reply.begun])
+}
+
+// MARK: - Forwards
+
+/// The files that it began with are no change, until one goes. Put back, they are none again.
+@MainActor
+@Test func theFilesThatAForwardBeganWithAreNoChange() async throws {
+    let (session, engine, _) = try aSignedInSession()
+    let message = UUID()
+    engine.forwards[message] = .success(aForward())
+    func begin() async throws -> DraftKeeper {
+        let draft = try await engine.beginForward(
+            mailboxId: engine.mailbox.id, id: UUID(), messageId: message, utcOffset: 0)
+        return DraftKeeper(
+            session: session, mailboxID: engine.mailbox.id, id: draft.id, opened: draft.content,
+            files: draft.files, isJustBegun: true)
+    }
+    let untouched = try await begin()
+    #expect(untouched.status == .new && untouched.loss == .nothing)
+    await untouched.finishToLeave()
+    #expect(engine.draftCalls.isEmpty)
+
+    let changed = try await begin()
+    let file = changed.files[0]
+    await changed.remove(file)?.value
+    await changed.finishToLeave()
+    #expect(engine.draftCalls == ["remove Plans.pdf", "save"])
+
+    let putBack = try await begin()
+    let first = putBack.files[0]
+    await putBack.remove(first)?.value
+    await putBack.restore(first, at: 0)?.value
+    await putBack.finishToLeave()
+    #expect(engine.draftCalls.last == "delete emptied")
+    #expect(engine.draftStates[putBack.id] == nil)
 }

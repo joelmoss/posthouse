@@ -2,7 +2,7 @@ import AppKit
 import PosthouseShared
 
 /// Writes one draft: who it is to, its subject, its text and its files, with a line below that says
-/// how far it has got. A reply has the message it quotes below its text.
+/// how far it has got. A reply or a forward has the message it quotes below its text.
 ///
 /// What it says is set once, as it opens. After that only the person changes it.
 @MainActor
@@ -21,6 +21,9 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
     private var status = DraftStatus.new
     /// Above the files, if there are any.
     private let filesLine = NSBox()
+    /// Says which files of a message forwarded aren't attached, if any. It stays as long as the
+    /// window, since nothing in the draft says so.
+    let leftOut: ProblemLine?
     /// Called when the person has changed anything.
     var onChange: () -> Void = {}
     /// Says a line through VoiceOver.
@@ -43,11 +46,20 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
 
     /// `from` is nil if nobody can say, as when its Mailbox has gone.
     init(
-        content: DraftContent, quote: Quoted? = nil, from address: String? = nil,
-        font: NSFont = .preferredFont(forTextStyle: .body)
+        content: DraftContent, quote: Quoted? = nil, leftOut: [LeftOutFile] = [],
+        from address: String? = nil, font: NSFont = .preferredFont(forTextStyle: .body)
     ) {
         self.font = font
         attachments = AttachmentsList(font: font)
+        self.leftOut = leftOut.isEmpty ? nil : ProblemLine()
+        if let line = self.leftOut {
+            let text = Self.text(of: leftOut)
+            line.show(text)
+            line.label.font = font
+            line.label.toolTip = text
+            line.label.maximumNumberOfLines = 4
+            line.label.cell?.truncatesLastVisibleLine = true
+        }
         from = NSTextField(wrappingLabelWithString: address ?? "")
         from.font = font
         // An address has no spaces to break at.
@@ -167,7 +179,6 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 60),
-            attachments.topAnchor.constraint(equalTo: scrollView.bottomAnchor),
             attachments.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             attachments.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             filesLine.topAnchor.constraint(equalTo: attachments.topAnchor),
@@ -182,6 +193,25 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             footer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -7),
             footer.heightAnchor.constraint(greaterThanOrEqualToConstant: 16),
         ])
+        if let leftOut {
+            let line = NSBox()
+            line.boxType = .separator
+            for subview in [line, leftOut] as [NSView] {
+                subview.translatesAutoresizingMaskIntoConstraints = false
+                view.addSubview(subview)
+            }
+            NSLayoutConstraint.activate([
+                line.topAnchor.constraint(equalTo: scrollView.bottomAnchor),
+                line.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                line.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                leftOut.topAnchor.constraint(equalTo: line.bottomAnchor, constant: 6),
+                leftOut.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 15),
+                leftOut.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -15),
+                attachments.topAnchor.constraint(equalTo: leftOut.bottomAnchor, constant: 6),
+            ])
+        } else {
+            attachments.topAnchor.constraint(equalTo: scrollView.bottomAnchor).isActive = true
+        }
         // Between the fields, so that each can be seen while empty, and ends where it scrolls.
         for (_, field) in rows.dropLast() {
             let line = NSBox()
@@ -245,6 +275,23 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
             explanation = nil
             showLine()
         }
+    }
+
+    /// Which files of a message forwarded aren't attached, each by name, and why.
+    private static func text(of leftOut: [LeftOutFile]) -> String {
+        let names = leftOut.map {
+            let name = AttachmentName($0.name, contentType: "").text.shortenedInside(to: 40)
+            return "“\(name)” (\(NotAttached.size($0.size)))"
+        }
+        let why = "since a message can be up to 25 MB"
+        if let only = names.first, names.count == 1 { return "\(only) isn’t attached, \(why)." }
+        let list = names.formatted(.list(type: .and))
+        return "\(names.count) of the original’s files aren’t attached, \(why): \(list)."
+    }
+
+    /// VoiceOver reads a window as it comes up, but not that.
+    func announceLeftOut() {
+        if let leftOut { announce(leftOut.label.stringValue) }
     }
 
     /// Shows how far the upload of a large draft has got, or that there is none.

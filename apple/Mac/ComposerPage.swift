@@ -1,7 +1,7 @@
 import AppKit
 import PosthouseShared
 
-/// The text of a reply, and below it the message it quotes, as one page that scrolls as one.
+/// The text of a reply or a forward, and below it the message it quotes, as one page that scrolls as one.
 ///
 /// Its parts are placed by hand, each below the one before. The text says how tall it is as it is
 /// laid out, and the quote once it has loaded, so a letter typed lays out neither again.
@@ -41,8 +41,9 @@ final class ComposerPage: ScrollingPage {
             width: 0, height: Self.fewestLines * line + 2 * textView.textContainerInset.height)
 
         attribution.font = font
-        // A sender can go by any name, however long.
-        attribution.maximumNumberOfLines = 3
+        // A sender can go by any name, however long. Above what is forwarded is a line for each thing
+        // it says, and one of those can go on for as long.
+        attribution.maximumNumberOfLines = quote.attribution.contains("\n") ? 12 : 3
         attribution.cell?.truncatesLastVisibleLine = true
         attribution.toolTip = quote.attribution
         hiddenImages.isHidden = !quote.hasRemoteContent
