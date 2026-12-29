@@ -440,7 +440,10 @@ impl<'a> Writes<'a> {
                 self.touch(mailbox_id, old_thread);
                 Ok(())
             }
-            None => self.touch_if_waiting(mailbox_id, message.id),
+            None => {
+                self.touch_if_waiting(mailbox_id, message.id)?;
+                self.touch_joined_to(mailbox_id, message.id)
+            }
         }
     }
 

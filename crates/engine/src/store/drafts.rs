@@ -21,7 +21,7 @@ use super::files::{AttachedFile, Kept, Opened, Raw, files_of, raw_of, room_besid
 use super::meant::{Meant, Texts};
 use super::outbox::{DropReason, LabelsDone, Position, RESULT_HERE, Shown};
 use super::reads::{synced_history, system_label};
-use super::replies::{Quote, Reply, threads_joined};
+use super::replies::{FIRST_JOINS, Quote, Reply, threads_joined};
 use super::sending::Sending;
 use super::{Error, Result, Store, Writes, role_name};
 
@@ -131,7 +131,7 @@ fn waiting(conn: &Connection, mailbox_id: Uuid, which: &str, id: Uuid) -> Result
          FROM outbox_drafts d
          JOIN outbox o ON o.position = d.position
          LEFT JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.id = d.message_id
-         LEFT JOIN messages j ON j.mailbox_id = d.mailbox_id AND j.id = d.joins
+         LEFT JOIN messages j ON j.mailbox_id = d.mailbox_id AND j.id = {FIRST_JOINS}
          WHERE d.mailbox_id = ?1 AND {which}
          ORDER BY d.position"
     ))?;
@@ -862,10 +862,12 @@ impl Writes<'_> {
         if draft.message_id.is_empty() {
             draft.message_id = new_header(&draft.from);
         }
+        let mut begun = None;
         if let Some(written) = Written::by_message(self.tx, mailbox_id, message_id)? {
             if written.place(self.tx)? != DraftPlace::Replaced {
                 return Ok(written.open());
             }
+            begun = Reply::by_id(self.tx, mailbox_id, written.id)?;
             // Another Device has saved it since, and that is what the person sees.
             self.tx
                 .prepare_cached("DELETE FROM drafts WHERE id = ?1")?
@@ -875,6 +877,9 @@ impl Writes<'_> {
         self.begin_draft(id, mailbox_id, message_id, &draft, Some(&opened.hash))?;
         self.note_length(id, opened.raw.len())?;
         self.keep_opened(mailbox_id, id, opened)?;
+        if let Some(begun) = begun {
+            self.keep_what_it_answers(id, &begun, &draft)?;
+        }
         self.forget_raws()?;
         let written = Written::by_id(self.tx, mailbox_id, id)?;
         Ok(written.ok_or(Error::DraftGone)?.open())
@@ -984,6 +989,8 @@ impl Writes<'_> {
             .tx
             .prepare_cached("SELECT mailbox_id, raw FROM outbox_drafts WHERE position = ?1")?
             .query_row([position], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        // It may show in another Thread from here on.
+        self.touch_draft(mailbox_id, message.id)?;
         self.replace_text(
             mailbox_id,
             message.id,

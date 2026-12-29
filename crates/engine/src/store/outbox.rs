@@ -22,6 +22,7 @@ use super::files::{Raw, raw_of};
 use super::labels::{current_label, labels_before, labels_now};
 use super::meant::{Meant, Texts, meant_by, messages_meant};
 use super::reads::{LABELS_OF, labels_of, mailbox_roles, system_label};
+use super::replies::FIRST_JOINS;
 use super::sending::Sending;
 use super::{Error, Result, Store, Writes};
 
@@ -390,7 +391,7 @@ pub(super) fn waiting_on_thread(
            SELECT position FROM outbox_messages WHERE mailbox_id = ?1 AND message_id = ?2
            UNION ALL
            SELECT n.position FROM outbox_drafts d
-           JOIN messages j ON j.mailbox_id = d.mailbox_id AND j.id = d.joins
+           JOIN messages j ON j.mailbox_id = d.mailbox_id AND j.id = {FIRST_JOINS}
            JOIN outbox_messages n ON n.mailbox_id = d.mailbox_id AND n.message_id = d.message_id
            WHERE d.mailbox_id = ?1 AND j.thread_id = ?2
            UNION ALL SELECT position FROM outbox_labels WHERE mailbox_id = ?1)

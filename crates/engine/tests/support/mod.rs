@@ -1781,13 +1781,7 @@ fn save_draft(
     let old = held
         .filter(|_| saved.is_none())
         .map(|at| mailbox.messages.remove(at));
-    // A new one joins the Thread of what it answers.
-    let mut answered = mailbox.messages.iter().filter(|m| {
-        let is_named = |id| parsed.in_reply_to.contains(id);
-        m.message_id.as_ref().is_some_and(is_named)
-            && posthouse_mime::subject_key(&m.subject) == parsed.subject_key
-    });
-    let joined = answered.next().map(|m| m.thread_id);
+    let joined = joined_thread(mailbox, &parsed);
     mailbox.messages.push(Message {
         id: new_id,
         thread_id: old
@@ -1810,6 +1804,21 @@ fn save_draft(
         flags: old.map_or(vec![Flag::Read], |old| old.flags),
     });
     Ok(saved)
+}
+
+/// The Thread that a new Message joins: that of one it names, with the same subject, that isn't in
+/// Junk.
+fn joined_thread(mailbox: &FakeMailbox, parsed: &posthouse_mime::ParsedMessage) -> Option<Uuid> {
+    let mut labels = mailbox.labels.iter();
+    let junk = labels.find(|l| l.role == Some(LabelRole::Junk));
+    let mut messages = mailbox.messages.iter();
+    let answered = messages.find(|m| {
+        let is_named = |id| parsed.in_reply_to.contains(id) || parsed.references.contains(id);
+        m.message_id.as_ref().is_some_and(is_named)
+            && posthouse_mime::subject_key(&m.subject) == parsed.subject_key
+            && junk.is_none_or(|junk| !m.labels.contains(&junk.id))
+    });
+    answered.map(|m| m.thread_id)
 }
 
 /// Sends a draft by the spec's rules.
@@ -1879,9 +1888,10 @@ fn send_draft(
     let is_there = draft.is_some();
     let version = mailbox.bump();
     if !is_there {
+        let joined = joined_thread(mailbox, &parsed);
         mailbox.messages.push(Message {
             id: sent_id,
-            thread_id: sent_id,
+            thread_id: joined.unwrap_or(sent_id),
             version,
             raw: raw.clone(),
             size: raws[raw].len() as i64,

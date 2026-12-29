@@ -13,7 +13,7 @@ use posthouse_engine::store::{
 use posthouse_engine::sync::transport::{Method, Request};
 use posthouse_mime::{Draft, build_draft, read_draft_and_files};
 use posthouse_protocol::{Change, Flag, LabelRole, Message};
-use support::mac::{ANSWER, Mac, original, read};
+use support::mac::{ANSWER, Mac, check_listed, original, read, subject_of};
 use support::{problem, saves, sends, sha256, to};
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ fn letter(text: &str) -> DraftContent {
     DraftContent {
         to: "Ada <ada@example.org>".into(),
         bcc: "secret@example.org".into(),
-        subject: format!("About {text}"),
+        subject: subject_of(text),
         text: text.into(),
         ..DraftContent::default()
     }
@@ -152,7 +152,7 @@ impl Sends for Mac {
         assert_eq!(self.waits(), [] as [Uuid; 0]);
         let on_server = self.on_server();
         assert_eq!(on_server.iter().filter(|t| *t == text).count(), 1);
-        let subject = format!("About {text}");
+        let subject = subject_of(text);
         let listed = self.listed(LabelRole::Drafts);
         assert_eq!(listed.iter().filter(|s| **s == subject).count(), 1);
     }
@@ -1993,6 +1993,12 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         vec![(mac.mailbox, copy.unwrap())]
     };
     let draft = Uuid::now_v7();
+    let check_drafts = |mac: &Mac| {
+        let state = mac.store().draft_state(mac.mailbox, draft).unwrap();
+        let messages: Vec<Uuid> = state.iter().map(|state| state.message_id).collect();
+        let trash = mac.server.label(mac.mailbox, LabelRole::Trash);
+        check_listed(&mac.store(), mac.view(LabelRole::Drafts), trash, &messages);
+    };
     // Each run has files of its own.
     let n = random.u16(..);
     let is_reply = n.is_multiple_of(3);
@@ -2066,6 +2072,7 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         mac.attach_files_for(mac.mailbox, draft, text).await;
     }
     mac.send(draft).await.unwrap();
+    check_drafts(&mac);
 
     // What the others do.
     let mut is_left_alone = true;
@@ -2148,6 +2155,7 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         mac.engine.sync_now();
         let wait = [0, 3, 200, 30_000][random.usize(..4)];
         tokio::time::sleep(Duration::from_millis(wait)).await;
+        check_drafts(&mac);
     }
     mac.server.calm();
     mac.settle().await;
@@ -2162,6 +2170,7 @@ async fn wait_at_random(mut random: fastrand::Rng) {
             // The next launch saves what was given up with the Mailbox.
             continue;
         }
+        check_drafts(&mac);
         assert_eq!(mac.unsent(), 0);
         assert_eq!(mac.waits(), [] as [Uuid; 0]);
         // Each has the files of its text, and none of another's.
@@ -2201,7 +2210,7 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         if let [dropped] = told.as_slice() {
             // What a restore loses from Trash or from Sent isn't brought back.
             let may_be_gone = (is_binned || is_sent_elsewhere) && is_restored;
-            let subject = format!("About {text}");
+            let subject = subject_of(text);
             let is_sent = !went.is_empty()
                 || !uncertain.is_empty()
                 || (is_sent_elsewhere && mac.listed(LabelRole::Sent).contains(&subject));

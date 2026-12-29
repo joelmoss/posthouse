@@ -17,7 +17,7 @@ use posthouse_protocol::{
     Action, ActionOutcome, Change, Flag, Label, LabelRole, Message, SavedBecause,
 };
 use support::mac::{
-    ANSWER, Mac, elsewhere, is_put, original, read, read_with_files, server, typed,
+    ANSWER, Mac, check_listed, elsewhere, is_put, original, read, read_with_files, server, typed,
 };
 use support::{Backup, FakeMailbox, FakeServer, Past, problem, saves, to};
 use uuid::Uuid;
@@ -1212,7 +1212,10 @@ fn typed_at_random(random: &mut fastrand::Rng, text: String) -> DraftContent {
         some.collect::<Vec<_>>().join(", ")
     };
     let (to, cc, bcc) = (people(2), people(1), people(1));
-    let subject = if random.bool() {
+    let subject = if text.starts_with(ANSWER) && random.bool() {
+        // Then it is in the Thread of what it answers.
+        "Re: Lunch".into()
+    } else if random.bool() {
         format!("About {text}")
     } else {
         String::new()
@@ -1580,6 +1583,24 @@ impl Office {
         sent.map(|said| said.text).collect()
     }
 
+    /// What Drafts lists on each Mac is what is there.
+    fn check_lists(&self) {
+        for (at, mac) in self.macs.iter().enumerate() {
+            for mailbox_id in self.mailboxes {
+                let label = |role| self.server.label(mailbox_id, role);
+                let drafts = View {
+                    mailbox_id,
+                    label_id: label(LabelRole::Drafts),
+                };
+                let desks = self.desks.iter();
+                let desks = desks.filter(|desk| desk.mac == at && desk.mailbox == mailbox_id);
+                let messages = desks.filter_map(|desk| Some(self.state(desk)?.message_id));
+                let messages: Vec<Uuid> = messages.collect();
+                check_listed(&mac.store(), drafts, label(LabelRole::Trash), &messages);
+            }
+        }
+    }
+
     /// Nothing has gone out but what somebody sent, as they read it, and none of it twice, unless a
     /// restore made the server forget it and somebody at another Mac sent it too.
     fn check_sent(&self, is_restored: bool) {
@@ -1797,8 +1818,10 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     let to = ReplyTo::Everyone;
                     let begun = mac.engine.begin_reply(mailbox, id, original, to, 0).await;
                     // Its Mailbox may have gone from this Mac, or its raw message with that.
-                    if begun.is_err() {
-                        continue;
+                    match begun {
+                        Ok(_) => {}
+                        Err(EngineError::NotFound | EngineError::Offline) => continue,
+                        Err(other) => panic!("{other:?}"),
                     }
                 }
                 let content = typed_at_random(&mut random, format!("{kind}{texts}"));
@@ -2066,9 +2089,11 @@ async fn write_at_random(mut random: fastrand::Rng) {
                     label_id,
                 };
                 let rows = mac.store().rows(view, 0, 10).unwrap_or_default();
-                let Some(message) = random.choice(&rows).map(|row| row.thread_id) else {
+                let Some(thread_id) = random.choice(&rows).map(|row| row.thread_id) else {
                     continue;
                 };
+                let message = mac.store().listed_message(view, thread_id);
+                let Ok(Some(message)) = message else { continue };
                 let Ok(opened) = macs[other].engine.open_draft(mailbox, message).await else {
                     continue;
                 };
@@ -2086,7 +2111,8 @@ async fn write_at_random(mut random: fastrand::Rng) {
                 });
                 desks[n].is_open = true;
                 let shown = |mac: &Mac| {
-                    let thread = mac.store().thread(mailbox, message).unwrap();
+                    let thread_id = mac.store().thread_of(mailbox, message).unwrap()?;
+                    let thread = mac.store().thread(mailbox, thread_id).unwrap();
                     thread.into_iter().find(|shown| shown.id == message)
                 };
                 let chosen = mac.store().outbox_position().unwrap();
@@ -2225,11 +2251,13 @@ async fn write_at_random(mut random: fastrand::Rng) {
         }
         office.note_returned();
         office.check_places();
+        office.check_lists();
         // Often part-way through what that began.
         let wait = [0, 0, 3, 200, 30_000][random.usize(..5)];
         tokio::time::sleep(Duration::from_millis(wait)).await;
         office.note_returned();
         office.check_places();
+        office.check_lists();
     }
 
     for mailbox in hidden {
@@ -2255,6 +2283,7 @@ async fn write_at_random(mut random: fastrand::Rng) {
         }
         office.note_returned();
         office.check_places();
+        office.check_lists();
         office.check_texts(launches == 2);
         office.check_trash();
         office.check_sent(is_restored);

@@ -420,6 +420,157 @@ async fn another_mac_that_cant_tell_which_it_answers_names_none() {
     }
 }
 
+/// It knows still once it has opened what another Mac made of the reply.
+#[tokio::test(start_paused = true)]
+async fn the_mac_that_began_it_knows_after_another_has_changed_it() {
+    let (mac, message) = with_original().await;
+    let role = LabelRole::Archive;
+    let other = mac.server.deliver_parsed(mac.mailbox, &original(), role);
+    let thread_id = message.thread_id;
+    mac.server
+        .change(mac.mailbox, other.id, |m| m.thread_id = thread_id);
+    mac.settle().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.save(id).await;
+    mac.settle().await;
+    let draft = mac.message(id);
+    let phone = Mac::on(&mac.server, mac.mailbox).await;
+    let theirs = phone.open(draft).await;
+    phone
+        .put(theirs.id, with_text(&begun, "Yes, at noon."))
+        .await;
+    phone.save(theirs.id).await;
+    phone.settle().await;
+    mac.settle().await;
+
+    let opened = mac.open(draft).await;
+    assert_eq!(opened.content.text, "Yes, at noon.");
+    assert_ne!(opened.id, id);
+    mac.engine.send_draft(mac.mailbox, opened.id).await.unwrap();
+    mac.settle().await;
+    assert_eq!(mac.answers(), [Some(message.id)]);
+}
+
+/// Each draft under Drafts is in one Thread, where all that lists it finds it.
+fn assert_listed_once(mac: &Mac, draft: Uuid, thread: Uuid, subject: &str) {
+    let rows = mac.rows(LabelRole::Drafts);
+    let threads: Vec<Uuid> = rows.iter().map(|row| row.thread_id).collect();
+    assert_eq!(threads, [thread]);
+    let shown = mac.store().thread(mac.mailbox, thread).unwrap();
+    let shown: Vec<&str> = shown
+        .iter()
+        .filter(|m| m.id == draft)
+        .map(|m| &*m.subject)
+        .collect();
+    assert_eq!(shown, [subject]);
+    assert_eq!(mac.thread_of(draft), thread);
+    let listed = mac
+        .store()
+        .listed_message(mac.view(LabelRole::Drafts), thread);
+    assert_eq!(listed.unwrap(), Some(draft));
+}
+
+fn about(begun: &OpenDraft, subject: &str) -> DraftContent {
+    DraftContent {
+        subject: subject.into(),
+        ..with_text(begun, subject)
+    }
+}
+
+/// The first save is what the server makes the draft from. One that hasn't been tried is
+/// replaced, and one that has is what counts, whatever comes after.
+#[tokio::test(start_paused = true)]
+async fn a_reply_whose_subject_changes_shows_in_the_thread_the_server_gives_it() {
+    for is_tried in [false, true] {
+        for (first, second) in [("Re: Lunch", "Dinner"), ("Dinner", "Re: Lunch")] {
+            let (mac, message) = with_original().await;
+            let id = Uuid::now_v7();
+            let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+            if is_tried {
+                // It is on its way, and no answer comes.
+                mac.server.fail_always(support::saves, Duration::ZERO, None);
+            } else {
+                mac.engine.stop().await;
+            }
+            mac.put(id, about(&begun, first)).await;
+            mac.save(id).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let draft = mac.message(id);
+            let thread_of = |subject| match subject {
+                "Dinner" => draft,
+                _ => message.thread_id,
+            };
+            assert_listed_once(&mac, draft, thread_of(first), first);
+            mac.put(id, about(&begun, second)).await;
+            mac.save(id).await;
+            let given = thread_of(if is_tried { first } else { second });
+            assert_listed_once(&mac, draft, given, second);
+            // As it waits to be sent too.
+            mac.engine.send_draft(mac.mailbox, id).await.unwrap();
+            assert_listed_once(&mac, draft, given, second);
+            let sending = mac
+                .store()
+                .rows(mac.view(LabelRole::Drafts), 0, 10)
+                .unwrap();
+            assert!(sending[0].is_sending);
+            mac.server.recover();
+            mac.engine.start();
+            mac.engine.network_changed();
+            mac.settle().await;
+            assert_eq!(mac.thread_of(draft), given, "{is_tried} {first}");
+        }
+    }
+}
+
+/// With no `Message-ID` to name, the server can't tell that it is a reply.
+#[tokio::test(start_paused = true)]
+async fn a_reply_to_a_message_with_no_id_has_a_thread_of_its_own() {
+    let (server, mailbox) = server();
+    let raw = String::from_utf8(original()).unwrap();
+    let raw = raw.replace("Message-ID: <lunch@example.org>\r\n", "");
+    let message = server.deliver_parsed(mailbox, raw.as_bytes(), LabelRole::Inbox);
+    let mac = Mac::on(&server, mailbox).await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.go_offline().await;
+    mac.save(id).await;
+    let draft = mac.message(id);
+    assert_listed_once(&mac, draft, draft, "Re: Lunch");
+    mac.go_online().await;
+    mac.settle().await;
+    assert_listed_once(&mac, draft, draft, "Re: Lunch");
+    mac.engine.send_draft(mac.mailbox, id).await.unwrap();
+    mac.settle().await;
+    assert_eq!(mac.answers(), [Some(message.id)]);
+}
+
+/// As a restore that finds it again does.
+#[tokio::test(start_paused = true)]
+async fn it_is_in_one_thread_once_what_it_answers_has_come_back() {
+    let (mac, message) = with_original().await;
+    let id = Uuid::now_v7();
+    let begun = mac.reply(id, message.id, ReplyTo::Sender).await;
+    mac.server.fail_always(is_put, Duration::ZERO, None);
+    mac.put(id, with_text(&begun, "Yes.")).await;
+    mac.save(id).await;
+    let draft = mac.message(id);
+    let backup = mac.backup();
+    let sync = async || {
+        mac.engine.sync_now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    mac.server.delete(mac.mailbox, message.id);
+    sync().await;
+    assert_listed_once(&mac, draft, draft, "Re: Lunch");
+    mac.restore_server(backup);
+    mac.engine.refresh_mailboxes();
+    sync().await;
+    assert_listed_once(&mac, draft, message.thread_id, "Re: Lunch");
+}
+
 /// The one that began it knows, whatever else has that `Message-ID`, and names no other even if
 /// that has gone.
 #[tokio::test(start_paused = true)]
@@ -472,9 +623,15 @@ async fn a_quote_that_left_something_out_for_its_size_says_so() {
         mac.put(id, with_text(&begun, "And bring Ada.")).await;
         mac.save(id).await;
         assert_eq!(says(&mac.open(mac.message(id)).await), is_shortened);
+        mac.server.reject_next("some-later-reason");
         // Nothing in the message says so, so another Mac can't know.
         mac.go_online().await;
         mac.settle().await;
+        // The one that was being sent is refused, and is as it was.
+        let dropped = mac.store().dropped_actions().unwrap();
+        let refused = dropped.iter().find_map(|dropped| dropped.draft.as_ref());
+        assert_eq!(refused.unwrap().content.text, "Yes.");
+        assert_eq!(says(refused.unwrap()), is_shortened);
         let other = Mac::on(&server, mailbox).await;
         assert!(!says(&other.open(mac.message(id)).await));
     }

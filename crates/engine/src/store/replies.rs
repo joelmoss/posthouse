@@ -17,6 +17,12 @@ use super::files::{Kept, Staged, dir_of};
 use super::reads::{synced_history, system_label};
 use super::{Error, Result, Store, Writes};
 
+/// In SQL, the Message that the server puts the draft of the row `d` of `outbox_drafts` beside. That
+/// is the one the first save still here joins, since later ones leave a draft in the Thread it has.
+pub(super) const FIRST_JOINS: &str = "(SELECT f.joins FROM outbox_drafts f
+    WHERE f.mailbox_id = d.mailbox_id AND f.message_id = d.message_id
+    ORDER BY f.position LIMIT 1)";
+
 /// Whom a reply goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplyTo {
@@ -163,6 +169,8 @@ pub(super) struct Reply {
     pub(super) as_begun: DraftContent,
     pub(super) in_reply_to: String,
     pub(super) references: Vec<String>,
+    /// The Message it was begun from, if it was begun here.
+    answers: Option<Uuid>,
     pub(super) quote: Option<posthouse_mime::Quote>,
     pub(super) is_shortened: bool,
     /// What each of the quote's pictures holds, in order.
@@ -174,7 +182,7 @@ impl Reply {
         let found = conn
             .prepare_cached(
                 r#"SELECT "to", cc, subject, in_reply_to, "references", attribution, quoted_text,
-                     quoted_html, is_shortened
+                     quoted_html, is_shortened, answers
                    FROM replies WHERE id = ?1 AND mailbox_id = ?2"#,
             )?
             .query_row([id, mailbox_id], |row| {
@@ -200,6 +208,7 @@ impl Reply {
                     references: references.split_whitespace().map(str::to_owned).collect(),
                     quote,
                     is_shortened: row.get(8)?,
+                    answers: row.get(9)?,
                     pictures: Vec::new(),
                 })
             })
@@ -473,6 +482,25 @@ impl Writes<'_> {
         Ok(())
     }
 
+    /// Notes for the draft `id`, opened from its raw message, what only `begun` tells, if that is the
+    /// same reply as it was here before another Device saved it.
+    pub(super) fn keep_what_it_answers(
+        &self,
+        id: Uuid,
+        begun: &Reply,
+        opened: &Draft,
+    ) -> Result<()> {
+        let is_same = begun.in_reply_to == opened.in_reply_to
+            && begun.references == opened.references
+            && begun.quote == opened.quote;
+        if is_same {
+            self.tx
+                .prepare_cached("UPDATE replies SET answers = ?2, is_shortened = ?3 WHERE id = ?1")?
+                .execute(params![id, begun.answers, begun.is_shortened])?;
+        }
+        Ok(())
+    }
+
     /// Makes the draft `to` a reply to what `from` is one to.
     pub(super) fn copy_reply(&self, from: Uuid, to: Uuid) -> Result<()> {
         self.tx
@@ -542,9 +570,13 @@ impl Writes<'_> {
     }
 
     /// The Message whose Thread the server will put this draft in, as far as can be told here: what
-    /// it answers, if that isn't in Junk and the subject is still the same.
+    /// it answers, if that isn't in Junk and the subject is still the same. The server goes by the
+    /// headers, so one that names nothing in them joins nothing.
     pub(super) fn joins(&self, written: &Written, message: &Message) -> Result<Option<Uuid>> {
         let mailbox_id = written.mailbox_id;
+        if written.draft.in_reply_to.is_empty() && written.draft.references.is_empty() {
+            return Ok(None);
+        }
         let Some(answered) = self.answered_by(mailbox_id, written.id)? else {
             return Ok(None);
         };
@@ -562,7 +594,7 @@ impl Writes<'_> {
         Ok((is_same && !is_junk).then_some(answered))
     }
 
-    /// Notes the Threads of the drafts that show with this Message, as it goes.
+    /// Notes the Threads of the drafts that show with this Message, as that comes or goes.
     pub(super) fn touch_joined_to(&self, mailbox_id: Uuid, message_id: Uuid) -> Result<()> {
         let drafts = self
             .tx
@@ -603,7 +635,7 @@ mod tests {
     fn a_reply_goes_to_whom_it_should() {
         let own = Own {
             primary: Some("me@example.org".into()),
-            all: ["me@example.org", "alias@example.org"]
+            all: ["me@example.org", "other@example.org"]
                 .map(String::from)
                 .into(),
         };
@@ -613,23 +645,23 @@ mod tests {
             (["ann", "list", "me", ""], "list", ("list", "")),
             (["ann", "x y", "me bob", "cat"], "x y", ("x y bob", "cat")),
             (
-                ["ann", "", "me bob ann", "BOB cat alias me+tag"],
+                ["ann", "", "me bob ann", "BOB cat other me+tag"],
                 "ann",
                 ("ann bob", "cat"),
             ),
             // From the Mailbox itself.
             (["me", "", "ann bob", "cat"], "ann bob", ("ann bob", "cat")),
             (
-                ["ALIAS", "list", "ann me", "cat ann"],
+                ["OTHER", "list", "ann me", "cat ann"],
                 "ann",
                 ("ann", "cat"),
             ),
             // To nobody else.
             (["me", "", "me", ""], "me", ("me", "")),
-            (["me", "", "alias", ""], "alias", ("alias", "")),
+            (["me", "", "other", ""], "other", ("other", "")),
             (["me", "", "", ""], "me", ("me", "")),
             (["me", "", "me", "ann"], "me", ("", "ann")),
-            (["ann", "alias", "me", ""], "alias", ("alias", "")),
+            (["ann", "other", "me", ""], "other", ("other", "")),
             (["", "", "me", ""], "", ("me", "")),
         ] {
             let people = People {

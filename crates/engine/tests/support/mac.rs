@@ -449,6 +449,52 @@ pub fn assert_quotes(raw: &[u8]) -> Vec<FoundFile> {
 /// How the texts of replies begin, in the tests that do things at random.
 pub const ANSWER: &str = "answer ";
 
+/// What a letter with this text is about. Some replies keep the subject of what they answer.
+pub fn subject_of(text: &str) -> String {
+    let is_kept = text.starts_with(ANSWER) && text.ends_with(['0', '2', '4', '6', '8']);
+    if is_kept {
+        "Re: Lunch".into()
+    } else {
+        format!("About {text}")
+    }
+}
+
+/// Every Thread that Drafts lists has a draft to show, and none of these Messages is a draft that
+/// it doesn't list.
+pub fn check_listed(store: &Store, drafts: View, trash: Uuid, messages: &[Uuid]) {
+    let is_draft = |m: &Message| m.labels.contains(&drafts.label_id) && !m.labels.contains(&trash);
+    let wrong = || -> Option<String> {
+        // Nothing is listed while its Mailbox is gone.
+        let rows = store.rows(drafts, 0, 1000).ok()?;
+        for row in &rows {
+            let shown = store.listed_message(drafts, row.thread_id).ok()?;
+            let thread = store.thread(drafts.mailbox_id, row.thread_id).ok()?;
+            if !thread.iter().any(|m| Some(m.id) == shown && is_draft(m)) {
+                return Some(format!("nothing to show in {}: {shown:?}", row.thread_id));
+            }
+        }
+        for message in messages {
+            let Some(id) = store.thread_of(drafts.mailbox_id, *message).ok()? else {
+                continue;
+            };
+            let thread = store.thread(drafts.mailbox_id, id).ok()?;
+            let mut held = thread.iter().filter(|m| m.id == *message);
+            if held.any(is_draft) && !rows.iter().any(|row| row.thread_id == id) {
+                return Some(format!("{message} isn't listed in {id}"));
+            }
+        }
+        None
+    };
+    // A write may be under way on a thread of its own, but what it gets wrong stays so.
+    for _ in 0..50 {
+        if wrong().is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(wrong(), None);
+}
+
 /// The files that a draft with this text has in the tests that do things at random, in order: the
 /// same for the same text, so that whatever is found with the text can be told to be all of it and
 /// no other's. A few are too large for the server to take in one part.

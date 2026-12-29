@@ -15,6 +15,7 @@ use super::files::raw_of;
 use super::meant::Texts;
 use super::outbox::{DropReason, Position, SMALL};
 use super::reads::{synced_history, system_label};
+use super::replies::FIRST_JOINS;
 use super::{Error, Result, Store, Writes};
 
 /// The most people one message may be sent to, as on the server.
@@ -111,13 +112,13 @@ impl Sending {
 /// The Messages that wait to be sent, each with the Thread it shows in.
 pub(super) fn sending_in(conn: &Connection, mailbox_id: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
     Ok(conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT d.message_id, coalesce(m.thread_id, j.thread_id, d.message_id)
              FROM outbox_drafts d JOIN outbox o ON o.position = d.position
              LEFT JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.id = d.message_id
-             LEFT JOIN messages j ON j.mailbox_id = d.mailbox_id AND j.id = d.joins
-             WHERE d.mailbox_id = ?1 AND d.draft IS NOT NULL AND o.result_version IS NULL",
-        )?
+             LEFT JOIN messages j ON j.mailbox_id = d.mailbox_id AND j.id = {FIRST_JOINS}
+             WHERE d.mailbox_id = ?1 AND d.draft IS NOT NULL AND o.result_version IS NULL"
+        ))?
         .query_map([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
