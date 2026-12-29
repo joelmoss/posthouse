@@ -591,7 +591,9 @@ pub(crate) fn forwarded_lines(lines: &[&str]) -> Option<usize> {
     let is_first = first.starts_with("-----")
         && first.ends_with("-----")
         && first.trim_matches('-').trim() == "Forwarded message";
-    if !is_first || !second.starts_with("From:") {
+    // An original can say nothing of who it is from, but this always says when it was.
+    let is_second = second.starts_with("From:") || second.starts_with("Date:");
+    if !is_first || !is_second {
         return None;
     }
     let end = lines.iter().position(|line| line.is_empty());

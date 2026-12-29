@@ -12,7 +12,7 @@ use std::ops::Range;
 
 pub use draft::{
     Draft, DraftFile, FoundFile, Frame, LINE_BYTES, LINE_LEN, build_draft, encode_lines,
-    encoded_len, frame_draft, largest_file, list_people, named_in, read_draft,
+    encoded_len, frame_draft, largest_file, list_people, longest_frame, named_in, read_draft,
     read_draft_and_files, settled_name,
 };
 use mail_parser::{DateTime, Encoding, Header, MessageParser, MessagePart, MessageRef, PartKind};
@@ -680,13 +680,32 @@ fn content_ids(leaves: &[(String, MessagePart<'_>)]) -> BTreeMap<String, String>
 fn attachments(message: &MessageRef<'_>) -> Vec<Attachment> {
     attachment_parts(message)
         .into_iter()
-        .map(|(number, part)| Attachment {
-            part: number,
-            filename: filename(&part),
-            content_type: content_type(&part),
-            size: i64::try_from(part.decoded_len()).unwrap_or(i64::MAX),
-        })
+        .map(attachment)
         .collect()
+}
+
+fn attachment((number, part): (String, MessagePart<'_>)) -> Attachment {
+    Attachment {
+        part: number,
+        filename: filename(&part),
+        content_type: content_type(&part),
+        size: i64::try_from(part.decoded_len()).unwrap_or(i64::MAX),
+    }
+}
+
+/// The parts of a message that its HTML names by `cid:`, which aren't among its attachments. One
+/// that is in the body besides, as a text, isn't here.
+pub fn parts_named_by_html(raw: &[u8]) -> Vec<Attachment> {
+    let Some(message) = MessageParser::new().parse(raw) else {
+        return Vec::new();
+    };
+    let leaves = leaf_parts(&message.root());
+    let named = named_by_html(&leaves);
+    let own = leaves.into_iter().filter(|(number, part)| {
+        let is_in_body = part.is_text() && (part.in_text_body() || part.in_html_body());
+        named.contains(number) && !is_in_body
+    });
+    own.map(attachment).collect()
 }
 
 /// Where each attachment's body lies in the raw message. Attachments are
@@ -717,14 +736,7 @@ fn span_of(number: String, part: &MessagePart<'_>) -> AttachmentSpan {
 /// The parts that are attachments, with their part numbers.
 fn attachment_parts<'m>(message: &MessageRef<'m>) -> Vec<(String, MessagePart<'m>)> {
     let leaves = leaf_parts(message);
-    let used_by_html = content_ids_used_by_html(&leaves);
-    // The parts the HTML shows by `cid:`: for a Content-ID two parts share,
-    // the first, as the body maps it.
-    let shown_by_cid: HashSet<String> = content_ids(&leaves)
-        .into_iter()
-        .filter(|(id, _)| used_by_html.contains(id))
-        .map(|(_, number)| number)
-        .collect();
+    let shown_by_cid = named_by_html(&leaves);
 
     leaves
         .into_iter()
@@ -746,6 +758,17 @@ fn attachment_parts<'m>(message: &MessageRef<'m>) -> Vec<(String, MessagePart<'m
             let unshown = !part.is_text() && !part.is_message() && (in_body || media);
             (marked || named_file || part.is_message() || unshown) && !used_inline
         })
+        .collect()
+}
+
+/// The numbers of the parts that the HTML shows by `cid:`: for a Content-ID two parts share, the
+/// first, as the body maps it.
+fn named_by_html(leaves: &[(String, MessagePart<'_>)]) -> HashSet<String> {
+    let used_by_html = content_ids_used_by_html(leaves);
+    content_ids(leaves)
+        .into_iter()
+        .filter(|(id, _)| used_by_html.contains(id))
+        .map(|(_, number)| number)
         .collect()
 }
 

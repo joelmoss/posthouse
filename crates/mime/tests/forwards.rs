@@ -314,3 +314,26 @@ fn a_subject_says_fwd_once() {
     }
     assert_eq!(subject_key(&forward_subject("Lunch")), "lunch");
 }
+
+#[test]
+fn one_that_says_nobody_wrote_it_still_shows_what_it_says_in_a_list() {
+    let original = ParsedMessage {
+        subject: "Lunch".into(),
+        ..ParsedMessage::default()
+    };
+    let header = posthouse_mime::forwarded_from(&original, "2026-12-28T10:04:00Z", 0);
+    assert!(!header.contains("From:"), "{header}");
+    let draft = Draft {
+        quote: Some(Quote::forward(
+            &header,
+            "On Friday?",
+            "On Friday?",
+            Vec::new(),
+        )),
+        ..Draft::default()
+    };
+    assert_eq!(
+        posthouse_mime::parse(&build_draft(&draft)).snippet,
+        "On Friday?"
+    );
+}

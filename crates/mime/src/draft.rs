@@ -282,6 +282,35 @@ pub fn frame_draft(draft: &Draft, files: &[DraftFile]) -> Frame {
     }
 }
 
+/// The longest that the [`Frame`] of a draft with no files can be, however its text and its quote
+/// are encoded. One letter that is typed can change how all of the quote goes.
+pub fn longest_frame(draft: &Draft) -> u64 {
+    let typed = settled(&draft.text);
+    let mut bare = draft.clone();
+    bare.text.clear();
+    let bodies = match &mut bare.quote {
+        None => longest_encoded(&typed),
+        Some(quote) => {
+            let typed = typed.strip_suffix('\n').unwrap_or(&typed);
+            let text = longest_encoded(&settled(&with_quote_as_text(typed, quote)));
+            let html = longest_encoded(&settled(&with_quote_as_html(typed, quote)));
+            for said in [&mut quote.attribution, &mut quote.text, &mut quote.html] {
+                said.clear();
+            }
+            text + html
+        }
+    };
+    // What goes round them, and a little more.
+    frame_draft(&bare, &[]).bytes.len() as u64 + bodies
+}
+
+/// The longest that [`encode_text`] makes of it: base64, or it takes what is shorter.
+fn longest_encoded(text: &str) -> u64 {
+    let breaks = text.bytes().filter(|&byte| byte == b'\n').count();
+    let encoded = (text.len() + breaks).div_ceil(3) as u64 * 4;
+    encoded + encoded.div_ceil(BODY_LINE as u64) * 2
+}
+
 /// Begins a part that holds others, and the first of those.
 fn begin_parts(out: &mut String, kind: &str, boundary: &str) {
     let words = [format!("{kind};"), format!("boundary=\"{boundary}\"")];
