@@ -1682,8 +1682,11 @@ reading:
   not in a composer. Deleting it stops it, and if it is too late for that the app says so.
 - **A message that wasn't sent** comes first in `DroppedActionsView`, with why, and with a button
   that opens the draft. The Mac app also asks for attention, since its window closed long before.
-  One to [Suppressed addresses](sending-mail.md#suppressed-addresses) names the first three of them.
-  Two notices that together are too long for the smallest window become one and a count.
+  One to [Suppressed addresses](sending-mail.md#suppressed-addresses) names the first three of them,
+  or one if they are long.
+  Its tooltip, which VoiceOver reads too, has up to 50. More than two notices, or two that together
+  are too long for the smallest window, become one and a count. That says where to look for those it
+  hides, and Sent first if any may have gone. Its tooltip has what they say.
 - **Deleting for good** is `actions.deleteForever`, for Messages that `inTrash` gave as the question
   was put. `stillInTrash` says which are still so at the answer, and the engine has the last word:
   the app hears how many went, and says so if that isn't all. Each change that can be undone is a

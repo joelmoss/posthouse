@@ -401,7 +401,8 @@ func aMessageThatWasntSentLooksRight(appearance: NSAppearance.Name) async throws
 }
 
 /// The notice over messages to addresses that don't exist, at the list's smallest: to one, two of
-/// those, to many, and two to several that are very long, with long subjects.
+/// those, to many, two to several that are very long, with long subjects, and one of those over
+/// others that are each to be found somewhere else.
 @MainActor
 @Test(
     .disabled(
@@ -421,6 +422,10 @@ func aMessageToAddressesThatDontExistLooksRight(appearance: NSAppearance.Name) a
         [unsent(1, lunch, one), unsent(2, "Dinner", one)],
         [unsent(1, lunch, many)],
         [unsent(1, longSubject, long), unsent(2, longSubject, long)],
+        [
+            unsent(1, lunch, .tooOld), unsent(2, lunch, .draftInTrash), unsent(3, lunch, .tooLarge),
+            unsent(4, longSubject, long),
+        ],
     ]
     try await expectNoticesLookRight(
         lists, in: appearance, testName: "aMessageToAddressesThatDontExistLooksRight")

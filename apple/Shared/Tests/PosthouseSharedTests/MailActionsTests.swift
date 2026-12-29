@@ -1146,7 +1146,8 @@ private func unsent(
     let long = String(repeating: "a", count: 300) + "@example.org"
     #expect(said(long).contains("aaa…"))
     #expect(said(long).contains("@example.org doesn’t exist"))
-    #expect(said(long, long, long, long).count < 380)
+    // One of those is enough, since the tooltip has them all.
+    #expect(said(long, long, long, long).contains("@example.org and 3 others don’t exist"))
 }
 
 /// Two long ones would leave no room for the list in the smallest window.
@@ -1160,6 +1161,13 @@ private func unsent(
     let lines = DroppedActionsView.lines(for: [long, long])
     #expect(lines.map(\.draft) == [2, nil])
     #expect(lines[1].text == "1 other message wasn’t sent either. Look in Drafts.")
+    let inTrash = unsent(.draftInTrash, at: 1, subject: aLongSubject)
+    let wide = (1...4).map { String(repeating: "a", count: 20) + "\($0)@example.org" }
+    let longest = unsent(
+        .suppressedAddresses(addresses: wide), at: 2, subject: aLongSubject)
+    #expect(
+        DroppedActionsView.lines(for: [inTrash, longest]).last?.text
+            == "1 other message wasn’t sent either. Look in Trash.")
     // Nothing is counted when there is only one, however long.
     #expect(DroppedActionsView.lines(for: [long]).count == 1)
 }
@@ -1187,13 +1195,90 @@ private func unsent(
     let lines = DroppedActionsView.lines(for: messages + (4...8).map { dropped($0) })
     #expect(
         lines.last?.text
-            == "2 other messages weren’t sent either. Look in Drafts. 5 other changes couldn’t be "
-            + "made.")
+            == "2 other messages weren’t sent either. Look in Sent first, in case any went, then in "
+            + "Drafts. 5 other changes couldn’t be made.")
     let one = DroppedActionsView.lines(for: messages.suffix(2) + [dropped(4)])
     #expect(
         one.last?.text
-            == "1 other message wasn’t sent either. Look in Drafts. 1 other change couldn’t be "
-            + "made.")
+            == "1 other message wasn’t sent either. Look in Sent first, in case it went, then in "
+            + "Drafts. 1 other change couldn’t be made.")
+}
+
+/// What the last line says of those it hides must be so of each. If one may have gone, or went from
+/// another device, whoever sent it again from Drafts would send it twice.
+@MainActor
+@Test func theLastLineSaysOnlyWhatIsSoOfWhatItHides() {
+    let either = "1 other message wasn’t sent either."
+    let both = "2 other messages weren’t sent either."
+    let here = "What you wrote is still on this Mac."
+    let cases: [([UnsentReason], String)] = [
+        ([.draftInTrash], "\(either) Look in Trash."),
+        ([.tooOld], "\(either) Look in Sent first, in case it went, then in Drafts."),
+        ([.alreadySent], "\(either) Look in Sent first, in case it went, then in Drafts."),
+        ([.tooLarge], "\(either) \(here)"),
+        ([.mailboxGone], "\(either) \(here)"),
+        ([.draftChanged, .other(title: "No")], "\(both) Look in Drafts."),
+        ([.draftInTrash, .noRecipients], "\(both) Look in Drafts and Trash."),
+        (
+            [.tooOld, .draftInTrash],
+            "\(both) Look in Sent first, in case any went, then in Drafts and Trash."
+        ),
+        (
+            [.tooLarge, .noRecipients],
+            "\(both) Look in Drafts. What you wrote in one of them is still on this Mac."
+        ),
+    ]
+    for (hidden, said) in cases {
+        let hidden = hidden.enumerated().map { unsent($1, at: Int64($0) + 1) }
+        #expect(DroppedActionsView.summary(of: hidden) == said)
+        let shown = unsent(.suppressedAddresses(addresses: manyAddresses), at: 9)
+        let lines = DroppedActionsView.lines(for: [hidden[0]] + hidden + [shown])
+        #expect(lines.map(\.draft) == [9, nil])
+    }
+    // Its draft has gone since, so there is nowhere to look for that.
+    let gone = unsent(.noRecipients, hasDraft: false)
+    #expect(DroppedActionsView.summary(of: [gone]) == either)
+    let old = unsent(.tooOld, hasDraft: false)
+    #expect(DroppedActionsView.summary(of: [old]) == "\(either) Look in Sent, in case it went.")
+}
+
+private let aLongSubject = String(repeating: "A subject that goes on ", count: 9)
+private let manyAddresses = (1...80).map { "person\($0)@example.org" }
+
+/// What there is no room for is in the tooltip, which VoiceOver reads too.
+@MainActor
+@Test func whatALineLeavesOutIsInItsDetails() throws {
+    func lines(_ dropped: DroppedAction...) -> [DroppedActionsView.Line] {
+        DroppedActionsView.lines(for: dropped)
+    }
+    #expect(lines(unsent(.noRecipients), dropped(2)).allSatisfy { $0.details == nil })
+    let three = Array(manyAddresses.prefix(3))
+    #expect(lines(unsent(.suppressedAddresses(addresses: three)))[0].details == nil)
+
+    let twenty = Array(manyAddresses.prefix(20))
+    let details = try #require(lines(unsent(.suppressedAddresses(addresses: twenty)))[0].details)
+    #expect(details == twenty.joined(separator: "\n"))
+    let long = String(repeating: "a", count: 240) + "@example.org"
+    #expect(lines(unsent(.suppressedAddresses(addresses: [long])))[0].details == long)
+
+    // Up to a bound, each and all.
+    let most = lines(unsent(.suppressedAddresses(addresses: manyAddresses)))[0].details
+    #expect(most?.split(separator: "\n").count == 51)
+    #expect(most?.hasSuffix("person50@example.org\nand 30 others") == true)
+    let endless = String(repeating: "a", count: 9000)
+    let bounded = lines(unsent(.suppressedAddresses(addresses: [endless])))[0].details
+    #expect(try #require(bounded).count <= 320)
+
+    // The last line's says all of what it hides.
+    let hidden = [
+        unsent(.suppressedAddresses(addresses: twenty), at: 1), unsent(.draftInTrash, at: 2),
+        unsent(.tooOld, at: 3),
+    ]
+    let last = try #require(
+        DroppedActionsView.lines(for: hidden + [unsent(.noRecipients, at: 4)]).last?.details)
+    #expect(last.contains(hidden[1].explanation()))
+    #expect(last.contains(hidden[2].explanation()))
+    #expect(last.contains("person20@example.org"))
 }
 
 /// VoiceOver has read the others already. One read again as another goes would sound like news of

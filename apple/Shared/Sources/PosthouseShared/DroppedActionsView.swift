@@ -28,6 +28,8 @@ public struct DroppedActionsView: View {
                         ForEach(lines) { line in
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(line.text).fixedSize(horizontal: false, vertical: true)
+                                    .help(line.details ?? "")
+                                    .accessibilityLabel(line.spoken)
                                 if let draft = line.draft {
                                     Button("Open Draft") { openDraft(draft) }
                                         .controlSize(.small)
@@ -61,9 +63,12 @@ public struct DroppedActionsView: View {
 
     struct Line: Equatable, Identifiable {
         var text: String
+        /// What it leaves out, for a tooltip and VoiceOver.
+        var details: String?
         /// Which change it is, if that is a message whose draft can be opened.
         var draft: Int64?
         var id: String { "\(draft ?? 0) \(text)" }
+        var spoken: String { [text, details].compactMap(\.self).joined(separator: "\n") }
     }
 
     private var lines: [Line] {
@@ -82,8 +87,8 @@ public struct DroppedActionsView: View {
     }
 
     /// One line for each, the messages that weren't sent first, and then the newest first. Past a
-    /// few, or if they are long, the last says how many more there were. `addresses` are those of the
-    /// Mailboxes to name.
+    /// few, or if they are long, the last says how many more there were. `addresses` are those of
+    /// the Mailboxes to name.
     static func lines(
         for dropped: [DroppedAction], addresses: [Uuid: String] = [:]
     ) -> [Line] {
@@ -96,6 +101,7 @@ public struct DroppedActionsView: View {
             let hasDraft = action.unsent?.draft != nil
             return Line(
                 text: action.explanation(in: address(of: action)),
+                details: action.unsent?.why.details,
                 draft: hasDraft ? action.position : nil)
         }
         let isTooMuch = lines.reduce(0) { $0 + $1.text.count } > mostText
@@ -103,21 +109,64 @@ public struct DroppedActionsView: View {
         lines = Array(lines.prefix(shown))
         let rest = inOrder.dropFirst(shown)
         guard !rest.isEmpty else { return lines }
-        let unsent = rest.count { $0.unsent != nil }
-        let changes = rest.count - unsent
-        var more: [String] = []
-        if unsent > 0 {
-            let others = unsent == 1 ? "1 other message wasn’t" : "\(unsent) other messages weren’t"
-            let places = Set(rest.filter { $0.unsent != nil }.compactMap(address)).sorted()
-            let whose = places.isEmpty ? "" : " of \(places.formatted(.list(type: .and)))"
-            more.append("\(others) sent either. Look in Drafts\(whose).")
+        let hidden = rest.prefix(10).map { action in
+            let all = [action.explanation(in: address(of: action)), action.unsent?.why.details]
+            return all.compactMap(\.self).joined(separator: "\n")
+        }
+        let more = rest.count - hidden.count
+        let details = hidden + (more > 0 ? ["and \(more) more"] : [])
+        lines.append(
+            Line(
+                text: summary(of: rest, addresses: addresses),
+                details: details.joined(separator: "\n\n").shortened(to: 4000)))
+        return lines
+    }
+
+    /// How many there are, and where to look for the messages among them. If one may have gone, that
+    /// is Sent before anywhere else, so that nobody sends it twice.
+    static func summary(
+        of hidden: some Collection<DroppedAction>, addresses: [Uuid: String] = [:]
+    ) -> String {
+        let unsent = hidden.filter { $0.unsent != nil }
+        let changes = hidden.count - unsent.count
+        var said: [String] = []
+        if !unsent.isEmpty {
+            let one = unsent.count == 1
+            said.append(
+                "\(one ? "1 other message wasn’t" : "\(unsent.count) other messages weren’t") "
+                    + "sent either.")
+            let kept = unsent.map { ($0, $0.unsent?.keptIn) }
+            let mayHaveGone = unsent.contains { $0.unsent?.why.mayHaveGone == true }
+            let places = [
+                kept.contains { $0.1 == .drafts } ? "Drafts" : nil,
+                kept.contains { $0.1 == .trash } ? "Trash" : nil,
+            ].compactMap(\.self).formatted(.list(type: .and))
+            let toFind = unsent.filter {
+                $0.unsent?.why.mayHaveGone == true || [.drafts, .trash].contains($0.unsent?.keptIn)
+            }
+            let theirs = Set(toFind.compactMap { $0.mailboxId.flatMap { addresses[$0] } }).sorted()
+            let whose = theirs.isEmpty ? "" : " of \(theirs.formatted(.list(type: .and)))"
+            let went = "in case \(one ? "it" : "any") went"
+            switch (mayHaveGone, places.isEmpty) {
+            case (true, true): said.append("Look in Sent\(whose), \(went).")
+            case (true, false):
+                said.append("Look in Sent first, \(went), then in \(places)\(whose).")
+            case (false, false): said.append("Look in \(places)\(whose).")
+            case (false, true): break
+            }
+            let here = kept.count { $0.1 == .thisMac }
+            if here == unsent.count {
+                said.append("What you wrote is still on this Mac.")
+            } else if here > 0 {
+                let which = here == 1 ? "one" : "\(here)"
+                said.append("What you wrote in \(which) of them is still on this Mac.")
+            }
         }
         if changes > 0 {
             let others = changes == 1 ? "1 other change" : "\(changes) other changes"
-            more.append("\(others) couldn’t be made\(unsent > 0 ? "" : " either").")
+            said.append("\(others) couldn’t be made\(unsent.isEmpty ? " either" : "").")
         }
-        lines.append(Line(text: more.joined(separator: " ")))
-        return lines
+        return said.joined(separator: " ")
     }
 }
 
@@ -185,7 +234,44 @@ extension DroppedAction {
     }
 }
 
+extension Unsent {
+    enum Place { case drafts, trash, thisMac }
+
+    /// Where its text is to be found, or `nil` if that has gone since.
+    var keptIn: Place? {
+        guard draft != nil else { return nil }
+        switch why {
+        case .draftInTrash: return .trash
+        case .tooLarge, .mailboxGone: return .thisMac
+        case .alreadySent, .draftChanged, .sendingNotAllowed, .fromNotAllowed, .domainNotReady,
+            .noRecipients, .badRecipients, .tooManyRecipients, .suppressedAddresses, .tooOld,
+            .other:
+            return .drafts
+        }
+    }
+}
+
 extension UnsentReason {
+    /// Whether it may be in Sent, from here or from another device.
+    var mayHaveGone: Bool { self == .tooOld || self == .alreadySent }
+
+    /// What `explanation` has no room for: each address in full, one to a line, up to a bound.
+    var details: String? {
+        guard case .suppressedAddresses(let addresses) = self else { return nil }
+        if Self.named(of: addresses) == addresses { return nil }
+        let names = addresses.prefix(50).map { $0.shortenedInside(to: 320) }
+        let more = addresses.count - names.count
+        let last = more > 0 ? [more == 1 ? "and 1 other" : "and \(more) others"] : []
+        return (names + last).joined(separator: "\n")
+    }
+
+    /// Those of them that `explanation` names, and how: three, or one if they are long.
+    private static func named(of addresses: [String]) -> [String] {
+        let names = addresses.prefix(3).map { $0.shortenedInside(to: 40) }
+        let length = names.reduce(0) { $0 + $1.count }
+        return length > 100 ? Array(names.prefix(1)) : names
+    }
+
     /// Why it wasn't sent, and what to do about that.
     var explanation: String {
         switch self {
@@ -232,20 +318,19 @@ extension UnsentReason {
         }
     }
 
-    /// There can be a thousand, each as long as whoever wrote it liked. Once those named are put
-    /// right, sending it again names the next.
+    /// There can be a thousand, each as long as whoever wrote it liked. `details` has the rest.
     private static func explanation(ofSuppressed addresses: [String]) -> String {
-        let one = addresses.count == 1
-        let names = addresses.prefix(3).map { $0.shortenedInside(to: 40) }
+        let names = named(of: addresses)
         let more = addresses.count - names.count
         let list = names + (more > 0 ? [more == 1 ? "1 other" : "\(more) others"] : [])
         let who = list.formatted(.list(type: .and))
-        let gone = one ? "doesn’t exist" : "don’t exist"
-        let what =
-            one
-            ? "Correct the address or take it out, then send it again. If it does exist,"
-            : "Correct those addresses or take them out, then send it again. If they do exist,"
-        return "\(who) \(gone), so the message wasn’t sent to anybody. It’s in Drafts. \(what) "
-            + "write to postmaster@posthouse.email."
+        if addresses.count == 1 {
+            return "\(who) doesn’t exist, so the message wasn’t sent to anybody. It’s in Drafts. "
+                + "Correct the address or take it out, then send it again. If it does exist, write "
+                + "to postmaster@posthouse.email."
+        }
+        return "\(who) don’t exist, so the message wasn’t sent to anybody. It’s in Drafts. Correct "
+            + "those addresses or take them out, then send it again. If they do exist, write to "
+            + "postmaster@posthouse.email."
     }
 }
