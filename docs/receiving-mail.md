@@ -243,8 +243,11 @@ message list:
    starts with `On ` and ends with `wrote:`. Gmail wraps a long one into two
    lines, and those two are dropped only when a quote or nothing comes after
    them. So a [reply written here](engine.md#replies) shows only what was typed.
-3. Whitespace, line breaks included, is collapsed to single spaces.
-4. A text longer than 200 characters is cut at the last space within the
+3. A line such as `---------- Forwarded message ----------` with a `From:` line below it begins a
+   message forwarded, as here and in Gmail. What stands above it is all that shows. If nothing
+   does, the lines that say who sent it are dropped, and what the message says shows.
+4. Whitespace, line breaks included, is collapsed to single spaces.
+5. A text longer than 200 characters is cut at the last space within the
    final 20, or at 200 characters if there is none.
 
 ### Attachments

@@ -70,8 +70,9 @@ store.write(move |w| {
 | `drafts_forgotten` | The last position in the outbox that a row since dropped from `drafts_meant` or `drafts_saved_as` was for |
 | `draft_raws` | The raw messages of the drafts written or opened here, while a draft or a save names them, without what their [files](#files) hold |
 | `draft_raw_files` | Which files go in each of those, and where |
-| `replies` | What makes a draft a [reply](#replies): whom and what it answers, and what it quotes, from when the reply is begun |
+| `replies` | What makes a draft a [reply](#replies) or a [forward](#forwarding): whom and what it answers, what it quotes, and what was left out for its size, from when it is begun |
 | `reply_pictures` | The pictures each quote shows, in order |
+| `reply_files` | The files each forward begins with, in order |
 | `draft_files` | The files attached to each draft here, in order, with those taken out that can still be put back |
 | `outbox_labels` | The Actions in the outbox that make, rename or delete a Label, and which |
 | `replaced_labels` | The IDs that Labels were known by here before the server's took their place |
@@ -408,7 +409,7 @@ it back.
   here is what opens, if it isn't saved yet or the server's copy is still that. Otherwise its raw
   message is read, downloaded first if need be, with its Bcc and its [files](#files). `draft_of`
   says which draft a Message is, so that the app can bring its window forward. A draft that holds
-  more than plain text, files and [what it answers](#replies), such as other HTML, fails with
+  more than plain text, files and [what it quotes](#what-is-quoted), such as other HTML, fails with
   `DraftNotPlain`, since a save would lose that. A file's type keeps its parameters, such as a
   charset. A draft with a type that couldn't be written back as it was fails too. One that is in
   Trash, or was deleted while it downloaded, fails with `NotFound`, and one that changed is read
@@ -457,14 +458,14 @@ it back.
   - The drafts of a Mailbox that never returns stay in the store. After a later restore they count
     as here alone, so the app opens their windows. Nothing takes a User's access to a Mailbox away
     yet. What does will have to say when these go.
-- **Its raw message** is plain text in UTF-8, with HTML beside it only in a
-  [reply](#replies), in ASCII lines that end in CRLF. They are at most 78
-  characters, but for an address or a quoted name that is longer. So no mail server on the way has a
-  reason to change it, which would break its signature. A name or a subject that isn't plain is in
-  encoded words, and a control character or a line break in one is a space, so nothing pasted can
-  begin a header. Someone who isn't an address yet, such as `ann`, is kept in the header as a name
-  with no address, and comes back as typed. So is an address with letters outside ASCII, which mail
-  can't yet be sent to from here.
+- **Its raw message** is plain text in UTF-8, with HTML beside it only in a [reply](#replies) or a
+  [forward](#forwarding), in ASCII lines that end in CRLF. They are at most 78 characters, but for
+  an address or a quoted name that is longer. So no mail server on the way has a reason to change
+  it, which would break its signature. A name or a subject that isn't plain is in encoded words,
+  and a control character or a line break in one is a space, so nothing pasted can begin a header.
+  Someone who isn't an address yet, such as `ann`, is kept in the header as a name with no address,
+  and comes back as typed. So is an address with letters outside ASCII, which mail can't yet be
+  sent to from here.
 - **The same draft gives the same bytes.** Its `Date` is when it was last changed. Its `Message-ID`
   is made once, and again only when a save becomes another draft. Both are kept with it.
 - **Recipients** are parted by commas, semicolons and line breaks. Only a quoted part holds any of
@@ -535,6 +536,39 @@ holds for it.
 - **Here again, after another Device saved it,** the Device that began it still knows the very
   Message it answers, if what it names and quotes is the same.
 
+### Forwarding
+
+`begin_forward(mailbox, id, message, utc_offset)` begins to forward a Message, with the original
+quoted and its files attached. It is in the same code as a reply, and is a row of `replies` too,
+with `is_forward` set. `crates/engine/src/answer.rs` works out what either begins with. All that is
+said of replies holds, but for this:
+
+- **It is to nobody** yet. Its subject is the original's after `Fwd: `, unless it begins with a
+  prefix for a forward in any of the languages that [threading](receiving-mail.md#threading-keys)
+  knows.
+- **It answers nothing.** It has no `In-Reply-To` and no `References`, and `answers` is `null`. So
+  it starts a Thread of its own, wherever it is opened or copied, and the original isn't marked as
+  Answered.
+- **Its files** are the original's attachments, in order, but for pictures that its text shows,
+  which belong to the quote. Until the first change they are in `reply_files`. That change, which
+  taking one out is too, puts them in `draft_files` under the same IDs, and from then on they are
+  [files](#files) like any. As the window closes, `reply_files` lets go of them.
+- **Their names and types** are as they were, a charset included. A message attached to the
+  original goes as plain bytes, as any [file](#files) does, so its name is given the ending `.eml`.
+- **Those that aren't here** are downloaded, one after another, each by itself and never the whole
+  message. `beginnings()` says how far that has got, and the observer hears `downloads_changed`. It
+  goes on after a lost connection as [an attachment's download](#attachments-of-a-message) does.
+  Once some has come, that goes for the files yet to begin too. Nothing is attached until all of it
+  has come, and the forward begins only with every file it should have.
+- **Giving up** is `cancel_beginning(id)`, and `begin_forward` then fails with `Cancelled`. The
+  download stops, unless the reader waits for it too. What came is kept for the next time. Both
+  calls are for replies as well, which can wait for a picture.
+- **What doesn't fit.** The quote counts first, then each file in order that there is still room
+  for, with 64 KiB kept for the people and the text. The others stay behind, aren't downloaded, and
+  are named in `left_out`, for the app to say before it is sent. That is kept here with the
+  forward, and nothing in the message says so. So a forward opened from its raw message, as on
+  another Device, has nothing in `left_out`.
+
 ### What is quoted
 
 - **The message** has what is typed, then a line such as "On 28 Dec 2026 at 10:04, Grace Hopper
@@ -542,6 +576,11 @@ holds for it.
   of the original, and as HTML, with the original in a `<blockquote type="cite">`. The two are a
   `multipart/alternative`. That is in a `multipart/related` if the original shows pictures of its
   own, and in a `multipart/mixed` if files are attached. Nothing in it says what built it.
+- **Of a forward** the line above the original is several: `---------- Forwarded message
+  ----------`, then `From`, `Date`, `Subject`, `To` and `Cc`, but for what the original doesn't
+  say. `Bcc` is never there, even of a message sent from here. A line of over 2,000 characters says
+  how many more people there are, or ends in `…`. The original's text has nothing before its lines,
+  and its HTML is in a plain `<div>`, since some mail apps fold a quote away.
 - **Its HTML** is [sanitised](#the-sanitiser). Then `css-inline` puts what its stylesheets say on
   its elements, and the stylesheets, classes and IDs go. So none of its CSS is for anything that
   the person typed. The crate is built with neither of its features that load a stylesheet.
@@ -580,9 +619,10 @@ holds for it.
   only as far as a message has room.
 
 `crates/mime/tests/replies.rs` tests the message, `crates/engine/src/quote.rs` hostile originals,
-and `crates/engine/tests/replies.rs` the rest against `FakeServer`. In a third of the runs of the
-random tests of [drafts](#drafts) and [sending](#sending) every draft is a reply, and wherever its
-text is found its quote and picture must be too.
+and `crates/engine/tests/replies.rs` the rest against `FakeServer`. For forwards those are
+`crates/mime/tests/forwards.rs` and `crates/engine/tests/forwards.rs`. In a quarter of the runs of
+the random tests of [drafts](#drafts) and [sending](#sending) every draft is a reply, and in a
+quarter a forward. Wherever its text is found its quote and picture must be too.
 
 ## Files
 
@@ -1205,6 +1245,10 @@ itself. The code is `crates/engine/src/attachments.rs`, and `downloads.rs` for e
 - **Where it comes from.** The raw message, if the whole of it is here, as that of a draft written
   here is, with its own files. Otherwise the part is downloaded from `raw/{hash}/parts/{part}`, and
   only then. Opening a Message never asks for one.
+- **From a raw message** it is read a piece at a time (`crates/engine/src/whole.rs`), so what an
+  attachment holds is never all in memory. `mime`'s `Skim` finds the part, keeping only the ends of
+  each, and `SpanDecoder` decodes it. If what comes isn't as large as the server said, the part is
+  laid out oddly, and only then is the whole message read at once.
 - **What is kept** is in `downloads/`, in a file named by the raw message's hash and the part. Up to
   500 MB is kept. When there is more, what was used longest ago goes, partial files with the rest,
   and never one in use or on its way. A file's modification time says when it was used.
@@ -1418,8 +1462,10 @@ plain Rust. The bridge uses UniFFI's proc-macros, at a pinned version.
 - `send_draft()` and `send_refusal()`, to [send a draft](#sending). `is_sending` on a row and on a
   Message says that it waits to be sent. A dropped `send` has `unsent`, with why it wasn't sent and
   the draft that has its text.
-- `begin_reply()` and `can_reply_to_everyone()`, for [replies](#replies). An `OpenDraft` has a
-  `quote` if it is one.
+- `begin_reply()` and `can_reply_to_everyone()`, for [replies](#replies), and `begin_forward()`,
+  for [forwarding](#forwarding). An `OpenDraft` has a `quote` if it is either. `beginnings()` and
+  `cancel_beginning()` are for the wait before one begins, and `left_out` names the files that a
+  forward has no room for.
 - `copy_attachment()`, `cancel_attachment()`, `attachment_downloads()` and `attachments_here()`, for
   the [attachments of a Message](#attachments-of-a-message). `has_attachments` on a row says that
   its Thread has any.
@@ -1486,12 +1532,12 @@ Device ID, never a token.
 5. **Read.** Call `rowCount` and `rows` for the visible part of a View,
    `thread` for a Thread's Messages, and `body` and `part` for the reader.
    `copyAttachment` gives the app a file of its own for one attachment.
-6. **Write.** Pick a new ID for a new draft, and for a reply call `beginReply` with it, or call
-   `openDraft` for one in Drafts. Call
-   `writeDraft` as the person types, `attachFile` for each file, and `saveDraft` once they pause.
-   `draftState` says how far it has got. `sendDraft` sends it, online or offline. Before quitting,
-   call `finishSaves()`, then `stop()`. Every call that opens a Message or a draft names its Mailbox
-   too, because two Mailboxes can hold the same ID.
+6. **Write.** Pick a new ID for a new draft, and for a reply or a forward call `beginReply` or
+   `beginForward` with it, or call `openDraft` for one in Drafts. Call `writeDraft` as the person
+   types, `attachFile` for each file, and `saveDraft` once they pause. `draftState` says how far it
+   has got. `sendDraft` sends it, online or offline. Before quitting, call `finishSaves()`, then
+   `stop()`. Every call that opens a Message or a draft names its Mailbox too, because two
+   Mailboxes can hold the same ID.
 7. **Sign out.** Call `signOut()`. The engine deletes its data and the
    stream hears `signedOut`. After `signedOut(.signInAgain)` the data is still
    there, so don't delete it.

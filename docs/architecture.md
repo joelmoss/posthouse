@@ -636,7 +636,7 @@ supports macOS 26 and later.
 
 - **Keyboard first.**
   - `j`/`k` move, `e` archives, `#` deletes, `!` marks as Junk, `l` chooses a Label, `r`
-    replies, `a` replies to everyone, `/` searches, `⌘K` opens a command palette.
+    replies, `a` replies to everyone, `f` forwards, `/` searches, `⌘K` opens a command palette.
   - Keys travel the normal responder chain. Keys the email view doesn't use
     reach the list (shown in the spike).
 - **Windows.** One main window; drafts open in their own window or tab.
@@ -755,6 +755,23 @@ supports macOS 26 and later.
 - **Too large.** The quote counts towards the 25 MB, and it can't be taken out. An original too large
   to send back is quoted in part, and a line above it says so. If the reply is still too large, the
   line at the foot says that the quote counts.
+
+### Forwarding
+
+- **Forward** (`f`, `⇧⌘F`) is wherever Reply is, and for the same Message. The window, the quote
+  and its keys are a [reply's](#replying), and so is what happens to one that nobody touched.
+  Recipients alone, or a file taken out, count as a change.
+- **The window** opens with the caret in To, which is empty. The subject says `Fwd:`. Above the
+  original are lines that say who sent it, when, its subject and to whom, and its attachments are
+  the draft's, to be opened, taken out and put back as any.
+- **It starts a conversation of its own.** The original's Thread stays as it was, and isn't marked
+  as Answered.
+- **While its attachments download,** the small window shows how much has come, with a bar, and
+  says so if the connection was lost. Closing it gives up. What came is kept, so asking again goes
+  on from there. No draft opens until all of them are here.
+- **Too large.** The attachments that fit in 25 MB with the quote come along, in order. A line
+  above the list names the others, with the size of each, for as long as the draft is open on the
+  Mac that began it. On another Mac that isn't known.
 
 ### The attachments of a message
 
