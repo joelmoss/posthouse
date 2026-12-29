@@ -1104,6 +1104,8 @@ private func unsent(
         .domainNotReady, .noRecipients, .badRecipients, .tooManyRecipients, .tooLarge, .mailboxGone,
         .tooOld, .other(title: "That address is blocked"),
         .suppressedAddresses(addresses: ["ann@example.org"]),
+        .dailyLimit(retryAt: nil), .dailyLimit(retryAt: .distantPast),
+        .dailyLimit(retryAt: .distantFuture),
     ]
     let said = reasons.map { unsent($0).explanation() }
     #expect(Set(said).count == reasons.count)
@@ -1116,6 +1118,67 @@ private func unsent(
     #expect(said[12].contains("The server refused it: That address is blocked."))
     #expect(unsent(.tooOld, subject: "").explanation().hasPrefix("“No Subject” wasn’t sent. "))
     #expect(unsent(.tooOld, subject: nil).explanation().hasPrefix("A message wasn’t sent. "))
+}
+
+/// The server's day is UTC's, and whoever reads this goes by their own clock. Once the time has
+/// come, it isn't named as if it were still ahead.
+@MainActor
+@Test func aMessageOverTheDailyLimitSaysWhenItCanGo() throws {
+    // Midnight UTC, as 30 December 2026 becomes the 31st.
+    let midnight = Date(timeIntervalSince1970: 1_798_675_200)
+    let reason = UnsentReason.dailyLimit(retryAt: midnight)
+    func said(_ zone: String, now: Date) throws -> String {
+        reason.explanation(
+            now: now, timeZone: try #require(TimeZone(identifier: zone)),
+            locale: Locale(identifier: "en_GB"))
+    }
+    let before = midnight - 1
+    #expect(
+        try said("Europe/London", now: before)
+            == "It would have taken your workspace over the number of people it can send to in a "
+            + "day. The message is in Drafts. You can send it again from 31 Dec 2026 at 0:00.")
+    #expect(try said("America/New_York", now: before).hasSuffix("from 30 Dec 2026 at 19:00."))
+    #expect(try said("Asia/Tokyo", now: before).hasSuffix("from 31 Dec 2026 at 9:00."))
+    #expect(try said("Asia/Tokyo", now: midnight).hasSuffix("You can send it again now."))
+
+    // The limit can rise at any second. The minute that begins before it would be too early.
+    let rises = UnsentReason.dailyLimit(retryAt: midnight + 1)
+    let london = try #require(TimeZone(identifier: "Europe/London"))
+    let action = unsent(.dailyLimit(retryAt: midnight + 1))
+    #expect(
+        rises.explanation(now: midnight, timeZone: london, locale: Locale(identifier: "en_GB"))
+            .hasSuffix("from 31 Dec 2026 at 0:01."))
+    #expect(rises.explanation(now: midnight + 1).hasSuffix("You can send it again now."))
+
+    // The notice's lines go by the time zone they are given.
+    let tokyo = try #require(TimeZone(identifier: "Asia/Tokyo"))
+    #expect(
+        DroppedActionsView.lines(for: [action], now: before, timeZone: london)
+            != DroppedActionsView.lines(for: [action], now: before, timeZone: tokyo))
+
+    // No day has room for this one, so it names none.
+    let never = UnsentReason.dailyLimit(retryAt: nil).explanation()
+    #expect(never.hasSuffix("Take some of them out, then send it again."))
+}
+
+/// A time that passes changes what a notice says, and isn't news for VoiceOver by itself.
+@MainActor
+@Test func aNoticeOfTheDailyLimitGoesByTheClock() {
+    let retryAt = Date(timeIntervalSince1970: 1_798_675_200)
+    let (first, second) = (
+        unsent(.dailyLimit(retryAt: retryAt), at: 1), unsent(.noRecipients, at: 2)
+    )
+    let hidden = [first, unsent(.draftInTrash, at: 3), unsent(.badRecipients, at: 4)]
+    func isReady(at time: Date) -> [Bool?] {
+        [
+            DroppedActionsView.lines(for: [first], now: time)[0].text,
+            DroppedActionsView.lines(for: hidden, now: time)[1].details,
+        ].map { $0?.contains("You can send it again now.") }
+    }
+    #expect(isReady(at: retryAt - 1) == [false, false])
+    #expect(isReady(at: retryAt) == [true, true])
+    let news = DroppedActionsView.news(in: [first, second], after: [first], at: retryAt)
+    #expect(news.map(\.text) == [second.explanation()])
 }
 
 /// It names them, as far as there is room, and says what to do about them.
@@ -1218,6 +1281,8 @@ private func unsent(
         ([.tooLarge], "\(either) \(here)"),
         ([.mailboxGone], "\(either) \(here)"),
         ([.draftChanged, .other(title: "No")], "\(both) Look in Drafts."),
+        ([.dailyLimit(retryAt: .distantFuture)], "\(either) Look in Drafts."),
+        ([.dailyLimit(retryAt: nil), .draftInTrash], "\(both) Look in Drafts and Trash."),
         ([.draftInTrash, .noRecipients], "\(both) Look in Drafts and Trash."),
         (
             [.tooOld, .draftInTrash],

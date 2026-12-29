@@ -6,6 +6,11 @@ public struct DroppedActionsView: View {
     private let session: Session
     /// Opens the draft that has the text of a message that wasn't sent, given which change it was.
     private let openDraft: (Int64) -> Void
+    /// The last time that came at which a message can be sent again. It redraws the lines, one of
+    /// which then says so. A `TimelineView` would draw them off the main thread, which traps.
+    @State private var lastRetryTime = Date.distantPast
+    /// Kept here so that the lines are drawn again when the Mac's changes, since they name times.
+    @State private var timeZone = TimeZone.current
     /// No more lines than this. Each can be long, and more would leave no room for the list in the
     /// smallest window.
     private static let mostLines = 2
@@ -25,7 +30,7 @@ public struct DroppedActionsView: View {
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(lines) { line in
+                        ForEach(lines(now: max(lastRetryTime, .now))) { line in
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(line.text).fixedSize(horizontal: false, vertical: true)
                                     .help(line.details ?? "")
@@ -49,6 +54,11 @@ public struct DroppedActionsView: View {
             .padding(.vertical, 10)
             .background(.quaternary, in: .rect(cornerRadius: 8))
             .padding(10)
+            .task(id: retryTimes) { await noteRetryTimes() }
+            .onReceive(
+                NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)
+                    .receive(on: DispatchQueue.main)
+            ) { _ in timeZone = .current }
             .onChange(of: session.droppedActions, initial: true) { before, now in
                 // As it comes up, the two are the same.
                 let news = Self.news(
@@ -71,26 +81,46 @@ public struct DroppedActionsView: View {
         var spoken: String { [text, details].compactMap(\.self).joined(separator: "\n") }
     }
 
-    private var lines: [Line] {
-        Self.lines(for: session.droppedActions, addresses: session.addressesToTellApart)
+    private func lines(now: Date) -> [Line] {
+        Self.lines(
+            for: session.droppedActions, addresses: session.addressesToTellApart, now: now,
+            timeZone: timeZone)
+    }
+
+    private func noteRetryTimes() async {
+        for time in retryTimes where time > .now {
+            // An hour at most at once, in case the Mac's clock is set meanwhile.
+            while time > .now {
+                let wait = min(time.timeIntervalSinceNow, 3600)
+                do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            }
+            lastRetryTime = time
+        }
+    }
+
+    /// When a line would read differently with nothing new given up.
+    private var retryTimes: [Date] {
+        Set(session.droppedActions.compactMap { $0.unsent?.why.retryAt }).sorted()
     }
 
     /// The lines that say something new, for VoiceOver. None does if changes have only gone, as
     /// when a message is sent again.
     static func news(
-        in now: [DroppedAction], after before: [DroppedAction], addresses: [Uuid: String] = [:]
+        in now: [DroppedAction], after before: [DroppedAction], addresses: [Uuid: String] = [:],
+        at time: Date = .now
     ) -> [Line] {
         let known = Set(before.map(\.position))
         guard now.contains(where: { !known.contains($0.position) }) else { return [] }
-        let read = lines(for: before, addresses: addresses)
-        return lines(for: now, addresses: addresses).filter { !read.contains($0) }
+        let read = lines(for: before, addresses: addresses, now: time)
+        return lines(for: now, addresses: addresses, now: time).filter { !read.contains($0) }
     }
 
     /// One line for each, the messages that weren't sent first, and then the newest first. Past a
     /// few, or if they are long, the last says how many more there were. `addresses` are those of
     /// the Mailboxes to name.
     static func lines(
-        for dropped: [DroppedAction], addresses: [Uuid: String] = [:]
+        for dropped: [DroppedAction], addresses: [Uuid: String] = [:], now: Date = .now,
+        timeZone: TimeZone = .current
     ) -> [Line] {
         func address(of action: DroppedAction) -> String? {
             action.mailboxId.flatMap { addresses[$0] }
@@ -100,7 +130,7 @@ public struct DroppedActionsView: View {
         var lines = inOrder.prefix(mostLines).map { action in
             let hasDraft = action.unsent?.draft != nil
             return Line(
-                text: action.explanation(in: address(of: action)),
+                text: action.explanation(in: address(of: action), now: now, timeZone: timeZone),
                 details: action.unsent?.why.details,
                 draft: hasDraft ? action.position : nil)
         }
@@ -110,7 +140,8 @@ public struct DroppedActionsView: View {
         let rest = inOrder.dropFirst(shown)
         guard !rest.isEmpty else { return lines }
         let hidden = rest.prefix(10).map { action in
-            let all = [action.explanation(in: address(of: action)), action.unsent?.why.details]
+            let said = action.explanation(in: address(of: action), now: now, timeZone: timeZone)
+            let all = [said, action.unsent?.why.details]
             return all.compactMap(\.self).joined(separator: "\n")
         }
         let more = rest.count - hidden.count
@@ -173,10 +204,13 @@ public struct DroppedActionsView: View {
 extension DroppedAction {
     /// What couldn't be done, and why, such as "Posthouse couldn’t star “Lunch”. Too many messages
     /// to change at once." `address` is its Mailbox's, if that is to be named.
-    func explanation(in address: String? = nil) -> String {
+    func explanation(
+        in address: String? = nil, now: Date = .now, timeZone: TimeZone = .current
+    ) -> String {
         if let unsent {
             let from = address.map { " from \($0)" } ?? ""
-            return "\(quoted ?? "A message") wasn’t sent\(from). \(unsent.why.explanation)"
+            let why = unsent.why.explanation(now: now, timeZone: timeZone)
+            return "\(quoted ?? "A message") wasn’t sent\(from). \(why)"
         }
         let why =
             switch reason {
@@ -244,8 +278,8 @@ extension Unsent {
         case .draftInTrash: return .trash
         case .tooLarge, .mailboxGone: return .thisMac
         case .alreadySent, .draftChanged, .sendingNotAllowed, .fromNotAllowed, .domainNotReady,
-            .noRecipients, .badRecipients, .tooManyRecipients, .suppressedAddresses, .tooOld,
-            .other:
+            .noRecipients, .badRecipients, .tooManyRecipients, .suppressedAddresses, .dailyLimit,
+            .tooOld, .other:
             return .drafts
         }
     }
@@ -254,6 +288,12 @@ extension Unsent {
 extension UnsentReason {
     /// Whether it may be in Sent, from here or from another device.
     var mayHaveGone: Bool { self == .tooOld || self == .alreadySent }
+
+    /// The soonest that it can be sent, if it has to wait for that.
+    var retryAt: Date? {
+        guard case .dailyLimit(let retryAt) = self else { return nil }
+        return retryAt
+    }
 
     /// What `explanation` has no room for: each address in full, one to a line, up to a bound.
     var details: String? {
@@ -273,7 +313,9 @@ extension UnsentReason {
     }
 
     /// Why it wasn't sent, and what to do about that.
-    var explanation: String {
+    func explanation(
+        now: Date = .now, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String {
         switch self {
         case .alreadySent:
             "The draft had been sent from another device. What you wrote here is still in Drafts, "
@@ -303,6 +345,13 @@ extension UnsentReason {
                 + "send it again."
         case .suppressedAddresses(let addresses):
             Self.explanation(ofSuppressed: addresses)
+        case .dailyLimit(nil):
+            "It’s to more people than your workspace can send to in a day. The message is in "
+                + "Drafts. Take some of them out, then send it again."
+        case .dailyLimit(let retryAt?):
+            "It would have taken your workspace over the number of people it can send to in a day. "
+                + "The message is in Drafts. "
+                + Self.whenToRetry(retryAt, now: now, timeZone: timeZone, locale: locale)
         case .tooLarge:
             "It’s too large. What you wrote is still on this Mac. Make it shorter, then send it "
                 + "again."
@@ -316,6 +365,20 @@ extension UnsentReason {
             "The server refused it: \(title). The message is still a draft, so you can change it "
                 + "and send it again."
         }
+    }
+
+    /// It always names the day, since the notice can stay up past midnight. A time within a minute
+    /// is given as the next one, since the server still refuses the message as that minute begins.
+    private static func whenToRetry(
+        _ retryAt: Date, now: Date, timeZone: TimeZone, locale: Locale
+    ) -> String {
+        if retryAt <= now { return "You can send it again now." }
+        var style = Date.FormatStyle(date: .abbreviated, time: .shortened)
+        style.timeZone = timeZone
+        style.locale = locale
+        let minutes = (retryAt.timeIntervalSince1970 / 60).rounded(.up)
+        let minute = Date(timeIntervalSince1970: minutes * 60)
+        return "You can send it again from \(minute.formatted(style))."
     }
 
     /// There can be a thousand, each as long as whoever wrote it liked. `details` has the rest.

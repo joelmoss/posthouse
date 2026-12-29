@@ -375,7 +375,9 @@ func aDraftsWindowLooksRight(appearance: NSAppearance.Name) throws {
 }
 
 /// The notice over messages that weren't sent, at the list's smallest: one with another change, the
-/// two that say most, with long subjects, and more than there are lines for.
+/// two that say most, with long subjects, and more than there are lines for. Then those past the
+/// daily limit: one that can go later with a long subject and one that can go by now, one that never
+/// can, and the first two again in a wide list.
 @MainActor
 @Test(
     .disabled(
@@ -391,13 +393,20 @@ func aMessageThatWasntSentLooksRight(appearance: NSAppearance.Name) async throws
     }
     let long = String(repeating: "A subject that goes on ", count: 9)
     let lunch = "Lunch on Thursday?"
+    let ready = UnsentReason.dailyLimit(retryAt: Date(timeIntervalSince1970: 0))
+    // Midnight UTC on 30 December 2099, so that it is always still to come.
+    let later = UnsentReason.dailyLimit(retryAt: Date(timeIntervalSince1970: 4_102_272_000))
     let lists = [
         [star(1), unsent(2, lunch, .domainNotReady)],
         [unsent(1, long, .sendingNotAllowed), unsent(2, long, .alreadySent)],
         [star(1), star(2)] + (3...5).map { unsent($0, lunch, .draftInTrash) },
+        [unsent(1, lunch, ready), unsent(2, long, later)],
+        [unsent(1, lunch, .dailyLimit(retryAt: nil))],
+        [unsent(1, lunch, ready), unsent(2, long, later)],
     ]
     try await expectNoticesLookRight(
-        lists, in: appearance, testName: "aMessageThatWasntSentLooksRight")
+        lists, widths: [280, 280, 280, 280, 280, 600], in: appearance,
+        testName: "aMessageThatWasntSentLooksRight")
 }
 
 /// The notice over messages to addresses that don't exist, at the list's smallest: to one, two of
@@ -440,29 +449,33 @@ private func unsent(_ position: Int64, _ subject: String, _ why: UnsentReason) -
         reason: .tooOld, unsent: Unsent(why: why, draft: draft))
 }
 
-/// Checks the picture of a list with each of these over it, side by side.
+/// Checks the picture of a list with each of these over it, side by side, each at the list's
+/// smallest unless `widths` says how wide.
 @MainActor
 private func expectNoticesLookRight(
-    _ lists: [[DroppedAction]], in appearance: NSAppearance.Name, testName: String
+    _ lists: [[DroppedAction]], widths: [CGFloat]? = nil, in appearance: NSAppearance.Name,
+    testName: String
 ) async throws {
-    // What the toolbar leaves of the smallest window.
     _ = NSApplication.shared
-    let size = NSSize(width: 280, height: 428)
-    let width = CGFloat(lists.count) * (size.width + 10) - 10
-    let all = NSView(frame: NSRect(x: 0, y: 0, width: width, height: size.height))
+    // What the toolbar leaves of the smallest window.
+    let height: CGFloat = 428
+    let widths = widths ?? lists.map { _ in 280 }
+    let width = widths.reduce(0) { $0 + $1 + 10 } - 10
+    let all = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
     all.appearance = NSAppearance(named: appearance)
     all.wantsLayer = true
     all.effectiveAppearance.performAsCurrentDrawingAppearance {
         all.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
     }
     var controllers: [ThreadListViewController] = []
-    for (index, dropped) in lists.enumerated() {
+    var x: CGFloat = 0
+    for (dropped, width) in zip(lists, widths) {
         let (session, engine, events) = try aSignedInSession()
         engine.dropped = dropped
         let controller = ThreadListViewController(session: session)
         controllers.append(controller)
-        controller.view.frame = NSRect(
-            origin: NSPoint(x: CGFloat(index) * (size.width + 10), y: 0), size: size)
+        controller.view.frame = NSRect(x: x, y: 0, width: width, height: height)
+        x += width + 10
         all.addSubview(controller.view)
         events.yield(.actionsDropped)
         try await until {

@@ -682,6 +682,11 @@ pub enum UnsentReason {
     SuppressedAddresses {
         addresses: Vec<String>,
     },
+    /// It would take the Workspace past the recipients that it may send to in a day. It may go from
+    /// `retry_at` at the soonest, or never if that is `None`, since it is to too many by itself.
+    DailyLimit {
+        retry_at: Option<SystemTime>,
+    },
     TooLarge,
     /// The User can't open its Mailbox any more.
     MailboxGone,
@@ -717,6 +722,12 @@ impl From<&engine_store::DropReason> for UnsentReason {
                     addresses: problem.addresses.0.clone(),
                 }
             }
+            Some("daily-limit") => UnsentReason::DailyLimit {
+                // One before 1970 has passed, which is all that matters of it.
+                retry_at: problem.retry_at.map(|seconds| {
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.max(0).unsigned_abs())
+                }),
+            },
             Some("too-large") => UnsentReason::TooLarge,
             // `bad-message` too, which only a bug here brings.
             _ => UnsentReason::Other {
@@ -1556,6 +1567,7 @@ mod tests {
                     detail: None,
                     label_id,
                     addresses: protocol::Addresses::NONE,
+                    retry_at: None,
                 }),
             })
         };
@@ -1592,7 +1604,7 @@ mod tests {
     /// Whoever sent it hears why, whichever version of the server refuses it.
     #[test]
     fn each_reason_a_message_wasnt_sent_is_told_apart() {
-        let why_of = |name: &str, addresses: &[String]| {
+        let why_of = |name: &str, addresses: &[String], retry_at| {
             let dropped = DroppedAction::from(engine_store::DroppedAction {
                 position: 1,
                 mailbox_id: Some(Uuid::max()),
@@ -1618,6 +1630,7 @@ mod tests {
                     detail: None,
                     label_id: None,
                     addresses: protocol::Addresses(addresses.to_vec()),
+                    retry_at,
                 }),
             });
             assert_eq!(dropped.mailbox_id, Some(Uuid::max()));
@@ -1625,7 +1638,7 @@ mod tests {
             assert_eq!(unsent.draft.unwrap().mailbox_id, Uuid::max());
             unsent.why
         };
-        let why = |name: &str| why_of(name, &[]);
+        let why = |name: &str| why_of(name, &[], None);
         let known = [
             ("already-sent", UnsentReason::AlreadySent),
             ("draft-changed", UnsentReason::DraftChanged),
@@ -1636,6 +1649,7 @@ mod tests {
             ("no-recipients", UnsentReason::NoRecipients),
             ("bad-recipients", UnsentReason::BadRecipients),
             ("too-many-recipients", UnsentReason::TooManyRecipients),
+            ("daily-limit", UnsentReason::DailyLimit { retry_at: None }),
             ("too-large", UnsentReason::TooLarge),
         ];
         for (name, reason) in known {
@@ -1643,9 +1657,14 @@ mod tests {
         }
         let addresses = vec!["Ann@example.org".to_owned(), "bob@example.org".to_owned()];
         assert_eq!(
-            why_of("suppressed-address", &addresses),
+            why_of("suppressed-address", &addresses, None),
             UnsentReason::SuppressedAddresses { addresses }
         );
+        let UnsentReason::DailyLimit { retry_at } = why_of("daily-limit", &[], Some(1_798_675_200))
+        else {
+            panic!("not the daily limit");
+        };
+        assert_eq!(retry_at.map(unix), Some(1_798_675_200));
         // With nobody named, there is only the title to tell.
         for name in ["bad-message", "suppressed-address"] {
             let title = "Because".into();
