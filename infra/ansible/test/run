@@ -36,12 +36,7 @@ with_ansible() {
   uv run --quiet --no-project --python 3.13 --with-requirements requirements.txt -- "$@"
 }
 
-collections() {
-  with_ansible ansible-galaxy collection install --upgrade -r requirements.yml -p collections >/dev/null
-}
-
 lint() {
-  collections
   with_ansible ansible-lint
 }
 
@@ -50,7 +45,6 @@ unit() {
 }
 
 container() {
-  collections
   docker build --quiet --tag "$image" test/container >/dev/null
   docker rm --force "$container" >/dev/null 2>&1 || true
   # A stand-in for gcloud, so the lookup has something to read. The server's

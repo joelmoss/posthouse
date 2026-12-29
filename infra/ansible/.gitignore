@@ -1,4 +1,2 @@
-# Installed from requirements.yml
-/collections/
 __pycache__/
 .pytest_cache/

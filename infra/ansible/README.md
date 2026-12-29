@@ -331,9 +331,10 @@ preview a run that adds a role the server doesn't have yet, such as the
 edge role on a server built before it: it stops at the first service whose
 package it only pretended to install.
 
-`bin/provision` installs the pinned Ansible (`requirements.txt`) and its
-collections (`requirements.yml`), then runs `site.yml`. Any
-`ansible-playbook` options are passed through.
+`bin/provision` installs the pinned Ansible (`requirements.txt`), then runs
+`site.yml`. Any `ansible-playbook` options are passed through. The collections
+the roles use come in the `ansible` package from PyPI, never from Ansible
+Galaxy, so they are the versions that package was released with.
 
 These secrets must be in Secret Manager. posthouse-ops' wizards store
 them: `bin/setup`, `bin/backup-bucket` and `bin/server-secrets`.

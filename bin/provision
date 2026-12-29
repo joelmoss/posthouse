@@ -32,7 +32,6 @@ cd "$root/infra/ansible"
 with_ansible() {
   uv run --quiet --no-project --python 3.13 --with-requirements requirements.txt -- "$@"
 }
-with_ansible ansible-galaxy collection install -r requirements.yml -p collections >/dev/null
 # Rspamd's private overlay is passed as the inventory is. The edge role
 # refuses to run without it. Built on a line of its own, so a failure stops
 # the script here.

@@ -1,6 +1,9 @@
 # Python packages for running and checking the playbook. bin/provision and
 # test/run install them with uv, so nothing is installed system-wide.
 ansible-core==2.22.1
+# The collections the roles use, all in one package, so nothing is needed from
+# Ansible Galaxy, which has been down for days.
+ansible==15.1.0
 ansible-lint==26.11.1
 pytest==9.2.0
 # hetzner.hcloud's modules need these on the Mac running the playbook.
