@@ -53,10 +53,10 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         attachments = AttachmentsList(font: font)
         self.leftOut = leftOut.isEmpty ? nil : ProblemLine()
         if let line = self.leftOut {
-            let text = Self.text(of: leftOut)
-            line.show(text)
+            // There can be thousands.
+            line.show(
+                Self.text(of: leftOut, naming: 5), for: Self.text(of: leftOut, naming: 100))
             line.label.font = font
-            line.label.toolTip = text
             line.label.maximumNumberOfLines = 4
             line.label.cell?.truncatesLastVisibleLine = true
         }
@@ -277,19 +277,22 @@ final class ComposerViewController: NSViewController, NSTextViewDelegate {
         }
     }
 
-    /// Which files of a message forwarded aren't attached, each by name, and why.
-    private static func text(of leftOut: [LeftOutFile]) -> String {
-        let names = leftOut.prefix(leftOut.count == 6 ? 6 : 5).map {
+    /// Which files of a message forwarded aren't attached, and why. It names so many of them, or one
+    /// more rather than say that there is one other.
+    private static func text(of leftOut: [LeftOutFile], naming most: Int) -> String {
+        let names = leftOut.prefix(leftOut.count == most + 1 ? most + 1 : most).map {
             let name = AttachmentName($0.name, contentType: "").text.shortenedInside(to: 40)
             return "“\(name)” (\(NotAttached.size($0.size)))"
         }
+        let mostFiles = leftOut.lazy.compactMap { file -> UInt32? in
+            if case .tooMany(let most) = file.why { most } else { nil }
+        }.first
         let limits = [
             leftOut.contains { $0.why == .tooLarge } ? "a message can be up to 25 MB" : nil,
-            leftOut.contains { $0.why == .tooMany } ? "300 files at most are forwarded" : nil,
+            mostFiles.map { "\($0) files at most are forwarded" },
         ]
         let why = "since " + limits.compactMap(\.self).formatted(.list(type: .and))
         if let only = names.first, leftOut.count == 1 { return "\(only) isn’t attached, \(why)." }
-        // There can be thousands.
         let more = leftOut.count - names.count
         let list = (names + (more > 0 ? ["\(more) others"] : [])).formatted(.list(type: .and))
         return "\(leftOut.count) of the original’s files aren’t attached, \(why): \(list)."

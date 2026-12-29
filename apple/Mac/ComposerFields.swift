@@ -236,6 +236,17 @@ final class ProblemLine: NSStackView {
         isHidden = text == nil
         onToggle()
     }
+
+    /// Shows a text that is short for another, which the tooltip and VoiceOver give. A label only
+    /// ever has VoiceOver read what it shows, so the line is read in its place.
+    func show(_ text: String, for whole: String) {
+        show(text)
+        label.toolTip = whole
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityValue(whole)
+        setAccessibilityChildren([])
+    }
 }
 
 /// Makes each line as tall as the next, whatever script it is in. A paragraph style can say so, but

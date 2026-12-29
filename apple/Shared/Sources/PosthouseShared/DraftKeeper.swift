@@ -120,6 +120,8 @@ public final class DraftKeeper {
         didSet { if upload != oldValue { onUpload() } }
     }
     public var onUpload: () -> Void = {}
+    /// How many changes to `files` show already, and have yet to be made or to fail.
+    private var changing = 0
     /// The files being copied in. It isn't sent, nor its window closed, until they are there.
     private var adding: [Task<Void, Never>] = []
 
@@ -321,10 +323,11 @@ public final class DraftKeeper {
         guard !hasEnded, !isSent, let engine, let at = files.firstIndex(of: file) else {
             return nil
         }
-        let before = files
         files.remove(at: at)
-        return change(from: before) {
+        return change {
             try await engine.removeFile(mailboxId: $0.mailboxID, id: $0.id, file: file.id)
+        } undo: {
+            if !$0.files.contains(file) { $0.files.insert(file, at: min(at, $0.files.count)) }
         }
     }
 
@@ -332,10 +335,11 @@ public final class DraftKeeper {
     @discardableResult
     public func restore(_ file: AttachedFile, at index: Int) -> Task<Void, Never>? {
         guard !hasEnded, !isSent, let engine, !files.contains(file) else { return nil }
-        let before = files
         files.insert(file, at: min(index, files.count))
-        return change(from: before) {
+        return change {
             try await engine.restoreFile(mailboxId: $0.mailboxID, id: $0.id, file: file.id)
+        } undo: {
+            $0.files.removeAll { $0 == file }
         }
     }
 
@@ -345,10 +349,13 @@ public final class DraftKeeper {
         return try? engine.filePath(mailboxId: mailboxID, id: id, file: file.id)
     }
 
-    /// Makes a change to the files that shows already. If it can't be made, they are as they were.
+    /// Makes a change to the files that shows already. If it can't be made, `undo` takes it back,
+    /// and nothing that has been done to them since.
     private func change(
-        from before: [AttachedFile], _ work: @escaping @MainActor (DraftKeeper) async throws -> Void
+        _ work: @escaping @MainActor (DraftKeeper) async throws -> Void,
+        undo: @escaping @MainActor (DraftKeeper) -> Void
     ) -> Task<Void, Never> {
+        changing += 1
         // It says "Edited" from now on.
         saveLater()
         showStatus()
@@ -356,9 +363,10 @@ public final class DraftKeeper {
             do {
                 try await work(keeper)
             } catch {
-                keeper.files = before
+                undo(keeper)
                 keeper.fail(error)
             }
+            keeper.changing -= 1
             keeper.hasNewFiles()
         }
     }
@@ -604,7 +612,11 @@ public final class DraftKeeper {
             state = kept.map { .kept($0) } ?? .none
             // It can have been forgotten under a window opened on it again meanwhile, whose text is
             // then nowhere else. Then it is what it began with, as before its first change.
-            if kept == nil { (written, files) = (begun, begunFiles) }
+            if kept == nil {
+                written = begun
+                // Unless the first change to them is still on its way there.
+                if changing == 0 { files = begunFiles }
+            }
             upload = kept.flatMap { kept in
                 engine.uploads().first {
                     $0.mailboxId == mailboxID && $0.messageId == kept.messageId

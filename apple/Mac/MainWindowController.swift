@@ -240,9 +240,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSMenuI
             || composers.canReplyToEveryone(of: target.message.id, in: target.mailbox)
     }
 
-    /// The Message that a reply is to, or that is forwarded. In the reader it is the one with the keyboard, or else the
-    /// newest that is open. From the list it is the selected Thread's newest. No draft and nothing
-    /// in Trash can be.
+    /// The Message that a reply is to, or that is forwarded. In the reader it is the one with the
+    /// keyboard, or else the newest that is open. From the list it is the selected Thread's newest.
+    /// No draft and nothing in Trash can be.
     private var answerTarget: AnswerTarget? {
         let list = listController.list
         if !readerHasKeyboard, list.selectedThreadID != nil {

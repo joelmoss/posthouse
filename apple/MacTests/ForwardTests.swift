@@ -168,6 +168,16 @@ func theToolbarFitsTheSmallestWindow() async throws {
     try await until { small.label.stringValue == "The connection was lost. Trying again…" }
     has(6_000_000)
     try await until { small.label.stringValue == "Downloading attachments… 6 MB of 12 MB" }
+    // Never more than there is.
+    for (received, total, says) in [
+        (0, 500, "500 bytes of 500 bytes"), (0, 5000, "1 KB of 5 KB"), (2999, 3000, "2 KB of 3 KB"),
+    ] as [(UInt64, UInt64, String)] {
+        small.show(
+            BeginningDownload(
+                id: try #require(small.draftID), received: received, total: total,
+                isWaiting: false))
+        #expect(small.label.stringValue == "Downloading attachments… \(says)")
+    }
 
     small.close()
     let id = try #require(small.draftID)
@@ -274,6 +284,7 @@ func aForwardThatCantBeBegunSaysWhy(error: EngineError, says: String) async thro
 @MainActor
 @Test func theFilesLeftOutAreNamedForAsLongAsTheWindowIsOpen() async throws {
     let desk = try ForwardDesk()
+    var tip: String?
     func says(_ leftOut: [LeftOutFile]) async throws -> String? {
         let controller = try await desk.begin(aForward(leftOut: leftOut))
         let composer = controller.composer
@@ -285,7 +296,10 @@ func aForwardThatCantBeBegunSaysWhy(error: EngineError, says: String) async thro
         // Between the text and the files, where it always shows.
         let scroll = try #require(composer.textView.enclosingScrollView)
         #expect(line.frame.maxY <= scroll.frame.minY && line.frame.minY >= composer.attachments.frame.maxY)
-        #expect(line.label.toolTip == line.label.stringValue)
+        #expect(line.isAccessibilityElement() && line.accessibilityRole() == .staticText)
+        #expect(line.accessibilityChildren()?.isEmpty == true)
+        #expect(line.accessibilityValue() as? String == line.label.toolTip)
+        tip = line.label.toolTip
         return line.label.stringValue
     }
     #expect(
@@ -302,12 +316,19 @@ func aForwardThatCantBeBegunSaysWhy(error: EngineError, says: String) async thro
             == "2 of the original’s files aren’t attached, since a message can be up to 25 MB: "
             + "“a.mov” (19 MB) and “b.zip” (9.5 MB).")
     // There can be thousands, so only some are named.
-    let many = (1...9).map { LeftOutFile(name: "\($0).txt", size: 1000, why: .tooMany) }
+    let many = (1...9).map { LeftOutFile(name: "\($0).txt", size: 1000, why: .tooMany(most: 300)) }
     #expect(
         try await says(many)
             == "9 of the original’s files aren’t attached, since 300 files at most are forwarded: "
             + "“1.txt” (1 KB), “2.txt” (1 KB), “3.txt” (1 KB), “4.txt” (1 KB), “5.txt” (1 KB), "
             + "and 4 others.")
+    // The tooltip and VoiceOver name them all.
+    #expect(tip?.hasSuffix("“8.txt” (1 KB), and “9.txt” (1 KB).") == true)
+    let most = (1...5000).map {
+        LeftOutFile(name: "\($0).txt", size: 1000, why: .tooMany(most: 300))
+    }
+    _ = try await says(most)
+    #expect(tip?.hasSuffix("“100.txt” (1 KB), and 4900 others.") == true)
     #expect(
         try await says([two[0], many[0]])
             == "2 of the original’s files aren’t attached, since a message can be up to 25 MB and "

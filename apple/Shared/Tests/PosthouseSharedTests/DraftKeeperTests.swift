@@ -755,3 +755,88 @@ func anyChangeToAReplyIsKept(part: WritableKeyPath<DraftContent, String> & Senda
     #expect(engine.draftCalls.last == "delete emptied")
     #expect(engine.draftStates[putBack.id] == nil)
 }
+
+/// A forward that has only begun, whose changes to its files wait to be made.
+@MainActor
+private final class Forwarding {
+    let engine: FakeEngine
+    let events: AsyncStream<EngineEvent>.Continuation
+    let session: Session
+    let changing = ManualPause()
+    let keeper: DraftKeeper
+
+    init() async throws {
+        (session, engine, events) = try aSignedInSession()
+        let message = UUID()
+        engine.forwards[message] = .success(aForward())
+        let draft = try await engine.beginForward(
+            mailboxId: engine.mailbox.id, id: UUID(), messageId: message, utcOffset: 0)
+        keeper = DraftKeeper(
+            session: session, mailboxID: engine.mailbox.id, id: draft.id, opened: draft.content,
+            files: draft.files, isJustBegun: true)
+        engine.onFileChange = { [changing] in try? await changing.wait() }
+    }
+
+    var names: [String] { keeper.files.map(\.name) }
+
+    /// Asks the engine afresh where the draft is, as each sync does.
+    func refresh() { _ = keeper.canGoToTrash }
+}
+
+@MainActor
+@Test func aRefreshBringsBackNoFileOnItsWayOut() async throws {
+    let forward = try await Forwarding()
+    let removing = forward.keeper.remove(forward.keeper.files[0])
+    await waitUntil { forward.changing.count == 1 }
+    forward.refresh()
+    #expect(forward.names == ["Notes.txt"])
+    forward.changing.end()
+    await removing?.value
+    #expect(forward.names == ["Notes.txt"])
+    #expect(forward.engine.files[forward.keeper.id]?.map(\.name) == ["Notes.txt"])
+}
+
+@MainActor
+@Test func aRefreshBringsBackNoFileThatUndoIsToPutBackOrTakeOutAgain() async throws {
+    let forward = try await Forwarding()
+    let first = forward.keeper.files[0]
+    let removing = forward.keeper.remove(first)
+    await waitUntil { forward.changing.count == 1 }
+    // Undone before it is made, and then done again.
+    let restoring = forward.keeper.restore(first, at: 0)
+    forward.refresh()
+    #expect(forward.names == ["Plans.pdf", "Notes.txt"])
+    let again = forward.keeper.remove(first)
+    forward.refresh()
+    #expect(forward.names == ["Notes.txt"])
+    forward.changing.end()
+    await removing?.value
+    await waitUntil { forward.changing.count == 1 }
+    forward.refresh()
+    #expect(forward.names == ["Notes.txt"])
+    forward.changing.end()
+    await restoring?.value
+    await waitUntil { forward.changing.count == 1 }
+    forward.changing.end()
+    await again?.value
+    #expect(forward.names == ["Notes.txt"])
+    #expect(forward.engine.files[forward.keeper.id]?.map(\.name) == ["Notes.txt"])
+}
+
+/// A change that fails undoes itself alone.
+@MainActor
+@Test func aFileAddedAsAnotherCantBeTakenOutStays() async throws {
+    let forward = try await Forwarding()
+    forward.engine.changeErrors["Plans.pdf"] = .Bug(reason: "busy")
+    let removing = forward.keeper.remove(forward.keeper.files[0])
+    await waitUntil { forward.changing.count == 1 }
+    try await forward.keeper.attach(
+        .bytes(bytes: Data("more".utf8)), name: "more.txt", contentType: "text/plain")
+    forward.refresh()
+    #expect(forward.names == ["Notes.txt", "more.txt"])
+    forward.changing.end()
+    await removing?.value
+    #expect(forward.names == ["Plans.pdf", "Notes.txt", "more.txt"])
+    let held = forward.engine.files[forward.keeper.id]?.map(\.name)
+    #expect(held == forward.names)
+}

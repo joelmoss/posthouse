@@ -72,11 +72,10 @@ final class OpeningDraftWindowController: NSWindowController, NSWindowDelegate {
         spinner.isHidden = true
         progress.maxValue = Double(total)
         progress.doubleValue = Double(received)
-        let come = NotAttached.size(max(received, 1000), down: true)
-        let says =
-            download.isWaiting
-            ? "The connection was lost. Trying again…"
-            : "Downloading attachments… \(come) of \(NotAttached.size(total))"
+        // Never more than there is, nor less than it can say.
+        let come = NotAttached.size(min(max(received, 1000), total), down: total > 1000)
+        var says = "Downloading attachments… \(come) of \(NotAttached.size(total))"
+        if download.isWaiting { says = "The connection was lost. Trying again…" }
         if label.stringValue != says { label.stringValue = says }
     }
 

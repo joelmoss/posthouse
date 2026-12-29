@@ -564,6 +564,9 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     private var _held: [Uuid: Data] = [:]
     /// What attaching a file fails with, by its name.
     public var attachErrors: [String: EngineError] = [:]
+    /// Runs before each file is taken out or put back, and what that then fails with, by its name.
+    public var onFileChange: @Sendable () async -> Void = {}
+    public var changeErrors: [String: EngineError] = [:]
     /// Runs before each file is attached, as it is copied.
     public var onAttach: @Sendable () async -> Void = {}
     /// The size of the largest file any draft has room for, and whether each is too large as it is.
@@ -609,9 +612,12 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func removeFile(mailboxId: Uuid, id: Uuid, file: Uuid) async throws {
+        await onFileChange()
         try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }
             let key = [mailboxId, id]
+            let name = _files[key]?.first { $0.id == file }?.name
+            if let error = name.flatMap({ changeErrors[$0] }) { throw error }
             guard let at = _files[key]?.firstIndex(where: { $0.id == file }),
                 let removed = _files[key]?.remove(at: at)
             else { return }
@@ -622,6 +628,7 @@ public final class FakeEngine: Engine, @unchecked Sendable {
     }
 
     public override func restoreFile(mailboxId: Uuid, id: Uuid, file: Uuid) async throws {
+        await onFileChange()
         try lock.withLock {
             if _isStoreClosed { throw EngineError.SignedOut }
             guard let (removed, at) = _removed.removeValue(forKey: file) else {

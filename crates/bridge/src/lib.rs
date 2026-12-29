@@ -5,9 +5,9 @@
 //! runtime. Every async call here goes straight to an engine call that
 //! already runs where tokio is: `body`, `part`, `set_flag`, `change_labels`,
 //! `create_label`, `rename_label`, `delete_label`, `write_draft`, `save_draft`,
-//! `open_draft`, `begin_reply`, `begin_forward`, `trash_draft`, `discard_draft`, `finish_saves`, `attach_file`, `remove_file`,
-//! `restore_file`, `forget_removed_files`,
-//! `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
+//! `open_draft`, `begin_reply`, `begin_forward`, `trash_draft`, `discard_draft`,
+//! `finish_saves`, `attach_file`, `remove_file`, `restore_file`,
+//! `forget_removed_files`, `forget_dropped_actions`, `sign_out` and `Auth`'s calls spawn their work
 //! onto the engine's own runtime and await its `JoinHandle`, which any executor
 //! can poll, and `stop` only sets a flag and awaits a channel. So the bridge needs neither UniFFI's
 //! tokio feature nor a runtime of its own, and it must never call tokio itself.
@@ -490,8 +490,8 @@ impl Engine {
     ///
     /// Files that aren't here are downloaded first. That goes on after a lost connection, and
     /// `beginnings` says how it gets on. If the message would be too large to send with all of them,
-    /// `left_out` in the draft names those that didn't come along, for the person to be told. Fails
-    /// with `DiskFull` too.
+    /// or they are very many, `left_out` in the draft names those that didn't come along, for the
+    /// person to be told. Fails with `DiskFull` too.
     pub async fn begin_forward(
         &self,
         mailbox_id: Uuid,

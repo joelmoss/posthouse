@@ -1,7 +1,8 @@
 import AppKit
 import PosthouseShared
 
-/// The text of a reply or a forward, and below it the message it quotes, as one page that scrolls as one.
+/// The text of a reply or a forward, and below it the message it quotes, as one page that scrolls as
+/// one.
 ///
 /// Its parts are placed by hand, each below the one before. The text says how tall it is as it is
 /// laid out, and the quote once it has loaded, so a letter typed lays out neither again.
