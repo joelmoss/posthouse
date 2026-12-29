@@ -12,7 +12,7 @@ use common::sender::{MESSAGE, Sender};
 use common::web::{Page, load, sign_up};
 use common::{PASSWORD, app, setup};
 use posthouse_server::admin::{self, Listener, Settings};
-use posthouse_server::audit::Actor;
+use posthouse_server::audit::{self, Actor};
 use posthouse_server::checks::reviews::{Reason, raise};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, DELIVER_JOB, Settle};
@@ -55,10 +55,17 @@ async fn open(db: &PgPool, path: &str) -> Page {
     load(&pages(db), request).await
 }
 
-/// Submits a form that holds only a reason.
-async fn post_reason(db: &PgPool, path: &str, reason: &str, origin: Option<&str>) -> Page {
+/// Submits a form that holds a reason, and the state its page showed if it names one.
+async fn post_reason(
+    db: &PgPool,
+    path: &str,
+    reason: &str,
+    seen: Option<&str>,
+    origin: Option<&str>,
+) -> Page {
+    let fields = [Some(("reason", reason)), seen.map(|seen| ("seen", seen))];
     let body = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("reason", reason)
+        .extend_pairs(fields.into_iter().flatten())
         .finish();
     let mut request = from(OPERATOR, "POST", path)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
@@ -69,7 +76,7 @@ async fn post_reason(db: &PgPool, path: &str, reason: &str, origin: Option<&str>
 }
 
 async fn run_again_from(db: &PgPool, id: Uuid, reason: &str, origin: Option<&str>) -> Page {
-    post_reason(db, &format!("/jobs/{id}/run-again"), reason, origin).await
+    post_reason(db, &format!("/jobs/{id}/run-again"), reason, None, origin).await
 }
 
 async fn run_again(db: &PgPool, id: Uuid, reason: &str) -> Page {
@@ -1113,10 +1120,33 @@ async fn a_job_queued_with_the_same_key_while_this_waits_leaves_one_pending(db: 
 
 // Reviews.
 
-/// Decides the Review on its page, as `clear` or `decide-against`.
-async fn decide(db: &PgPool, review: Uuid, decision: &str, reason: &str) -> Page {
+/// What a Review's page that is open in a browser has: the state in its forms.
+async fn seen_on_page(db: &PgPool, review: Uuid) -> String {
+    let page = open(db, &format!("/reviews/{review}")).await;
+    match page.text.split_once("name=\"seen\" value=\"") {
+        Some((_, rest)) => rest.split('"').next().unwrap().to_owned(),
+        None => "open".to_owned(),
+    }
+}
+
+/// Decides the Review from a page that showed this state, as `clear` or `decide-against`.
+async fn decide_seen(db: &PgPool, review: Uuid, seen: &str, decision: &str, reason: &str) -> Page {
     let path = format!("/reviews/{review}/{decision}");
-    post_reason(db, &path, reason, Some(ORIGIN)).await
+    post_reason(db, &path, reason, Some(seen), Some(ORIGIN)).await
+}
+
+/// Decides the Review on its page, opened just before.
+async fn decide(db: &PgPool, review: Uuid, decision: &str, reason: &str) -> Page {
+    let seen = seen_on_page(db, review).await;
+    decide_seen(db, review, &seen, decision, reason).await
+}
+
+async fn state_of(db: &PgPool, review: Uuid) -> String {
+    sqlx::query_scalar("SELECT state FROM domain_reviews WHERE id = $1")
+        .bind(review)
+        .fetch_one(db)
+        .await
+        .unwrap()
 }
 
 /// Opens a Review of a new Domain with this name, in a Workspace of its own, that found this.
@@ -1230,9 +1260,23 @@ async fn reviews_are_listed_the_open_ones_first_and_say_what_was_found(db: PgPoo
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_review_says_how_much_mail_waits_and_nothing_about_it(db: PgPool) {
     let joel = Sender::allowed(&db).await;
+    // One that has gone, two that wait, and one that waits at another Domain of the Workspace.
+    joel.send(MESSAGE).await.unwrap();
+    joel.work().await;
+    let elsewhere = joel.send(MESSAGE).await.unwrap();
     for _ in 0..2 {
         joel.send(MESSAGE).await.unwrap();
     }
+    sqlx::query("INSERT INTO domains (workspace_id, name) VALUES ($1, 'example.net')")
+        .bind(joel.workspace)
+        .execute(&mut setup(&db).await)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE deliveries SET sender = 'joel@example.net' WHERE id = $1")
+        .bind(elsewhere)
+        .execute(&db)
+        .await
+        .unwrap();
     let review = reviews::open(&db, Reason::NewDomain).await;
 
     let list = open(&db, "/reviews").await;
@@ -1267,10 +1311,16 @@ async fn a_review_is_decided_with_a_reason_by_the_one_who_is_signed_in(db: PgPoo
             let page = decide(&db, review, decision, reason).await;
             assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY);
             // Only the form that was sent says so.
-            assert_eq!(page.text.matches("aria-invalid").count(), 1);
+            for form in page.text.split("<form ").skip(1) {
+                let sent = form.contains(&format!("/{decision}\""));
+                for says in ["aria-invalid", "class=\"error\"", "autofocus"] {
+                    assert_eq!(form.contains(says), sent, "{decision}: {form}");
+                }
+            }
         }
         let path = format!("/reviews/{review}/{decision}");
-        let elsewhere = post_reason(&db, &path, "x", Some("https://example.net")).await;
+        let elsewhere =
+            post_reason(&db, &path, "x", Some("open"), Some("https://example.net")).await;
         assert_eq!(elsewhere.status, StatusCode::FORBIDDEN);
     }
     assert_eq!(state().await, "open");
@@ -1310,13 +1360,139 @@ async fn the_second_to_decide_a_review_is_told_what_the_first_did(db: PgPool) {
     assert_in_order(
         &page,
         &[
-            "Someone else had cleared this Review already, so nothing was changed.",
+            "This Review had been cleared already, so nothing was changed.",
             "operator@example.com: we have talked",
         ],
     );
     assert!(!page.text.contains("<form"), "{}", page.text);
     let nobodys = decide(&db, Uuid::now_v7(), "clear", "testing").await;
     assert_eq!(nobodys.status, StatusCode::NOT_FOUND);
+}
+
+/// The page was opened before somebody decided against the Domain.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_page_opened_before_a_decision_cant_undo_it(db: PgPool) {
+    let review = review_of(&db, "one.test", Reason::NewDomain, json!({})).await;
+    let seen = seen_on_page(&db, review).await;
+    decide(&db, review, "decide-against", "a known spammer").await;
+
+    let page = decide_seen(&db, review, &seen, "clear", "looks fine").await;
+
+    assert_eq!(page.status, StatusCode::CONFLICT);
+    assert_in_order(
+        &page,
+        &[
+            "The Domain had been decided against already, so nothing was changed.",
+            "operator@example.com: a known spammer",
+        ],
+    );
+    assert_eq!(state_of(&db, review).await, "decided_against");
+    // That page shows it, so it can be cleared from there.
+    let (_, form) = page.text.split_once("/clear\"").unwrap();
+    assert!(
+        form.contains("name=\"seen\" value=\"decided_against\""),
+        "{form}"
+    );
+    let done = decide_seen(&db, review, "decided_against", "clear", "looks fine").await;
+    assert_eq!(done.location(), "/reviews?done=clear");
+    assert_eq!(state_of(&db, review).await, "cleared");
+    // A form that doesn't say what its page showed is none of ours.
+    let path = format!("/reviews/{review}/clear");
+    let odd = post_reason(&db, &path, "x", None, Some(ORIGIN)).await;
+    assert_eq!(odd.status, StatusCode::BAD_REQUEST);
+}
+
+/// What happened comes before what is wrong with the reason, which no longer matters.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_blank_reason_for_a_review_decided_meanwhile_says_what_happened(db: PgPool) {
+    for (first, says) in [
+        ("clear", "This Review had been cleared already"),
+        (
+            "decide-against",
+            "The Domain had been decided against already",
+        ),
+    ] {
+        let review = review_of(&db, &format!("{first}.test"), Reason::NewDomain, json!({})).await;
+        decide(&db, review, first, "the first reason").await;
+
+        for decision in ["clear", "decide-against"] {
+            let page = decide_seen(&db, review, "open", decision, " ").await;
+            assert_eq!(page.status, StatusCode::CONFLICT, "{first} {decision}");
+            assert_in_order(&page, &[says, "the first reason"]);
+            assert!(!page.text.contains("aria-invalid"), "{}", page.text);
+        }
+    }
+}
+
+/// The one who presses twice is told the same, whoever was first.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_button_pressed_twice_blames_nobody_else(db: PgPool) {
+    let review = review_of(&db, "one.test", Reason::NewDomain, json!({})).await;
+    decide_seen(&db, review, "open", "decide-against", "a known spammer").await;
+
+    let page = decide_seen(&db, review, "open", "decide-against", "a known spammer").await;
+
+    assert_eq!(page.status, StatusCode::CONFLICT);
+    assert!(!page.text.contains("Someone else"), "{}", page.text);
+}
+
+/// A decision's entry has the time its transaction began, which may be before another's that was
+/// made first.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn who_decided_last_is_the_last_to_have_done_it(db: PgPool) {
+    let review = review_of(&db, "one.test", Reason::NewDomain, json!({})).await;
+    let acting = Actor::Operator("bob@example.net: they were hacked".into()).into();
+    let mut slow = audit::begin(&db, &acting).await.unwrap();
+    decide(&db, review, "decide-against", "a known spammer").await;
+    sqlx::query("UPDATE domain_reviews SET state = 'cleared', decided_at = now()")
+        .execute(&mut *slow)
+        .await
+        .unwrap();
+    slow.commit().await.unwrap();
+
+    let page = open(&db, &format!("/reviews/{review}")).await;
+
+    assert!(
+        page.text.contains("bob@example.net: they were hacked"),
+        "{}",
+        page.text
+    );
+}
+
+/// Each of two Reviews of a listing stops an Unverified Domain, so clearing one isn't enough.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_review_says_when_another_still_stops_the_domain_becoming_verified(db: PgPool) {
+    const PROMISE: &str = "can become Verified, even while it is listed";
+    const STOPPED: &str = "still can't become Verified";
+    let one = review_of(&db, "one.test", Reason::DblListed, json!({})).await;
+    let domain = reviews::domain(&db).await;
+    let mut conn = setup(&db).await;
+    for reason in [Reason::DblUnknown, Reason::DblListed] {
+        raise(&mut conn, domain, reason, json!({})).await.unwrap();
+    }
+    let all: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM domain_reviews ORDER BY raised_at")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    let (unknown, other) = (all[1], all[2]);
+    let says = async |review: Uuid| {
+        let page = open(&db, &format!("/reviews/{review}")).await;
+        (page.text.contains(PROMISE), page.text.contains(STOPPED))
+    };
+
+    for review in all {
+        assert_eq!(says(review).await, (false, true));
+    }
+    decide(&db, one, "clear", "we have talked").await;
+    // The Domain now counts as clean, and the other listing alone stops it.
+    assert_eq!(says(other).await, (true, false));
+    assert_eq!(says(unknown).await, (false, false));
+    // Past Unverified, there is nothing to say.
+    sqlx::query("UPDATE domains SET stage = 'verified'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(says(other).await, (false, false));
 }
 
 /// It is said before it is pressed.
@@ -1350,9 +1526,9 @@ async fn reviews_are_paged_without_missing_or_repeating_one(db: PgPool) {
                     RETURNING id, workspace_id, name)
          INSERT INTO domain_reviews (workspace_id, domain_id, reason, state, decided_at)
          SELECT workspace_id, id, 'new_domain',
-                CASE WHEN length(name) < 8 THEN 'open' ELSE 'cleared' END,
-                CASE WHEN length(name) < 8 THEN NULL ELSE now() END
-         FROM d",
+                CASE WHEN n <= 110 THEN 'open' ELSE 'cleared' END,
+                CASE WHEN n <= 110 THEN NULL ELSE now() END
+         FROM d, substring(name FROM '[0-9]+') AS digits, CAST(digits AS int) AS n",
     )
     .execute(&mut setup(&db).await)
     .await
@@ -1372,6 +1548,9 @@ async fn reviews_are_paged_without_missing_or_repeating_one(db: PgPool) {
         found.extend(names.into_iter().map(str::to_owned));
         let more = page.text.contains(&format!("page={}\"", number + 1));
         assert_eq!(more, number < 3, "{number}");
+        // Said only where there are none, and nothing is said to follow.
+        let no_more = page.text.contains("There are no more Reviews");
+        assert_eq!(no_more, number == 4, "{number}");
     }
     assert_eq!(found.len(), 120);
 }

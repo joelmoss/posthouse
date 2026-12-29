@@ -25,10 +25,11 @@
   {% endfor %}
 </section>
 {% endif %}
-{% if page > 1 || !decided.is_empty() || !more %}
+{# A page of only open ones that more follow has none decided to speak of. #}
+{% if !decided.is_empty() || !more %}
 <section class="{% if page == 1 || !open.is_empty() %}results{% endif %}" aria-labelledby="decided-title">
   <h2 id="decided-title">Decided</h2>
-  {% if decided.is_empty() %}<p class="nothing">{% if page > 1 %}There are no more Reviews.{% else %}No Reviews have been decided yet.{% endif %}</p>{% endif %}
+  {% if decided.is_empty() %}<p class="nothing">{% if page > 1 && open.is_empty() %}There are no more Reviews.{% else %}No Reviews have been decided yet.{% endif %}</p>{% endif %}
   {% for review in decided %}
   <article class="item" aria-labelledby="decided-{{ loop.index }}">
     <header class="item-head">

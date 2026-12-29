@@ -168,6 +168,12 @@ pub fn scrub(mut event: Event<'static>) -> Event<'static> {
             ]
             .into();
         }
+        // So is each Review he is told of. Nobody is emailed about a warning.
+        if let Some(Value::String(review_id)) = fields.get("review_id")
+            && event.level == sentry::Level::Error
+        {
+            event.fingerprint = vec!["a review".into(), redact(review_id).into()].into();
+        }
         for value in fields.values_mut() {
             if let Value::String(text) = value {
                 *text = redact(text);

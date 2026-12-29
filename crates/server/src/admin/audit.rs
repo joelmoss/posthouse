@@ -108,6 +108,7 @@ const SHOWN: &[(&str, &[&str])] = &[
             "raised_at",
             "state",
             "decided_at",
+            "alerted_at",
         ],
     ),
     (

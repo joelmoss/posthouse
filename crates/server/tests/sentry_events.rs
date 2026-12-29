@@ -92,6 +92,34 @@ fn each_delivery_first_tried_before_a_restore_is_an_issue_of_its_own() {
     assert!(other.is_null(), "grouped by where it was logged: {other}");
 }
 
+/// So is each Review that stops a Domain's mail, or Joel would hear only of the first.
+#[test]
+fn each_review_joel_is_told_of_is_an_issue_of_its_own() {
+    let reviews = [Uuid::now_v7(), Uuid::now_v7()];
+    let events = reported(|| {
+        for review_id in reviews {
+            tracing::error!(target: "posthouse_server::checks", %review_id, "a domain needs a review");
+        }
+        let review_id = reviews[0];
+        tracing::warn!(target: "posthouse_server::checks", %review_id, "a domain needs a review");
+    });
+
+    let fingerprints: Vec<serde_json::Value> = events
+        .iter()
+        .map(|event| {
+            let event: serde_json::Value = serde_json::from_str(event).unwrap();
+            event["fingerprint"].clone()
+        })
+        .collect();
+    let [first, second, warning] = fingerprints.as_slice() else {
+        panic!("expected three events, got {events:?}");
+    };
+    assert_eq!(first[1], reviews[0].to_string());
+    assert_eq!(second[1], reviews[1].to_string());
+    // Nobody is emailed about a warning, so they stay together.
+    assert!(warning.is_null(), "{warning}");
+}
+
 #[test]
 fn warnings_are_reported_but_not_info() {
     let events = reported(|| {

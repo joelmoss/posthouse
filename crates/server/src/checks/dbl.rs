@@ -7,6 +7,7 @@
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgConnection;
 use std::net::Ipv4Addr;
@@ -25,7 +26,8 @@ pub const JOB: &str = "dbl-lookup";
 pub const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Why a name is listed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Listing {
     Spam,
     Phishing,
@@ -72,20 +74,89 @@ impl Listing {
                 | Self::AbusedBotnet
         )
     }
+}
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Spam => "spam",
-            Self::Phishing => "phishing",
-            Self::Malware => "malware",
-            Self::Botnet => "botnet",
-            Self::AbusedSpam => "abused_spam",
-            Self::AbusedRedirector => "abused_redirector",
-            Self::AbusedPhishing => "abused_phishing",
-            Self::AbusedMalware => "abused_malware",
-            Self::AbusedBotnet => "abused_botnet",
-        }
+/// One name that is listed, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listed {
+    pub name: String,
+    pub listing: Listing,
+}
+
+/// What is listed of a Domain's name and its registered domain, in one order
+/// whichever answered first. A Review keeps it as its details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listings {
+    #[serde(flatten)]
+    pub first: Listed,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Listed>,
+    /// The other name, if its lookup failed, so nobody knows if it is listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<String>,
+}
+
+impl Listings {
+    /// Nothing if there are none. The registered domain's come first, and one
+    /// of the Domain's own name goes when that is listed for the same reason: a
+    /// listed domain lists every name under it.
+    pub fn of(mut found: Vec<Listed>, unanswered: Option<String>) -> Option<Self> {
+        found.sort_by_key(|one| (one.name.len(), one.listing));
+        found.dedup();
+        let all = found.clone();
+        found.retain(|one| !all.iter().any(|other| other != one && covers(other, one)));
+        let mut found = found.into_iter();
+        Some(Self {
+            first: found.next()?,
+            also: found.collect(),
+            unanswered,
+        })
     }
+
+    pub fn all(&self) -> impl Iterator<Item = &Listed> {
+        std::iter::once(&self.first).chain(&self.also)
+    }
+
+    /// Whether this is the same listing as one of these: of the same name, of
+    /// the registered domain above it, or of the name whose lookup failed as
+    /// these were found.
+    fn has(&self, one: &Listed) -> bool {
+        self.all().any(|known| {
+            covers(known, one)
+                || known.listing == one.listing && self.unanswered.as_ref() == Some(&one.name)
+        })
+    }
+
+    /// Those that none of these has.
+    pub fn but_for(&self, known: &[&Self]) -> Option<Self> {
+        let news = self
+            .all()
+            .filter(|one| !known.iter().any(|known| known.has(one)))
+            .cloned()
+            .collect();
+        Self::of(news, self.unanswered.clone())
+    }
+
+    /// These, once a later lookup has had an answer for the name that had none:
+    /// what it is listed for is added, if that is the same as these. Nothing if
+    /// there is nothing to change.
+    pub fn answered_by(&self, later: &Self) -> Option<Self> {
+        let name = self.unanswered.as_ref()?;
+        if later.unanswered.as_ref() == Some(name) {
+            return None;
+        }
+        let same = later
+            .all()
+            .filter(|one| one.name == *name && self.has(one))
+            .cloned();
+        Self::of(self.all().cloned().chain(same).collect(), None)
+    }
+}
+
+/// Whether one listing is another, or takes it in.
+fn covers(one: &Listed, other: &Listed) -> bool {
+    one.listing == other.listing
+        && (one.name == other.name || registered_domain(&other.name) == Some(&one.name))
 }
 
 /// What the blocklist says about a Domain's name and its registered domain.
@@ -94,26 +165,27 @@ pub enum Dbl {
     /// Neither is listed.
     Clean,
     /// One is listed as an abused legitimate domain, and neither as worse.
-    Abused { name: String, listing: Listing },
-    /// One is listed as spam, phishing, malware or botnet.
-    Listed { name: String, listing: Listing },
-    /// The lookup failed, and nothing listed was found.
+    Abused(Listings),
+    /// One is listed as spam, phishing, malware or botnet. Only such listings
+    /// are here.
+    Listed(Listings),
+    /// The lookup failed, and nothing listed was found that would refuse it.
     Failed(String),
 }
 
 impl Dbl {
     /// Whether the Domain may become Verified on this answer.
     pub fn clean_enough(&self) -> bool {
-        matches!(self, Self::Clean | Self::Abused { .. })
+        matches!(self, Self::Clean | Self::Abused(_))
     }
 }
 
 /// The longest name DNS can look up, in characters.
 const LONGEST_NAME: usize = 253;
 
-/// Looks up the name and its registered domain, within [`TIMEOUT`]. A
-/// listing is acted on as soon as it is found, even if the other lookup
-/// never answers.
+/// Looks up the name and its registered domain, within [`TIMEOUT`]. It waits
+/// for both, so that what it finds is the same whichever is first. A listing
+/// counts even if the other lookup fails, or never answers.
 pub async fn look_up(checks: &Checks, name: &str) -> Dbl {
     let mut names = vec![name];
     if let Some(registered) = registered_domain(name).filter(|registered| *registered != name) {
@@ -133,70 +205,81 @@ pub async fn look_up(checks: &Checks, name: &str) -> Dbl {
         .iter()
         .map(|(name, query)| async move { (*name, checks.dns.a(query).await) })
         .collect();
-    let mut found = Found::default();
-    let listed = tokio::time::timeout(TIMEOUT, async {
+    let mut found = Found {
+        listed: Vec::new(),
+        unanswered: queries.iter().map(|(name, _)| *name).collect(),
+        failed: None,
+    };
+    let in_time = tokio::time::timeout(TIMEOUT, async {
         while let Some((name, answer)) = answers.next().await {
-            if let Some(listed) = found.add(name, answer) {
-                return Some(listed);
-            }
+            found.add(name, answer);
         }
-        None
     })
     .await;
-    match listed {
-        Ok(Some(listed)) => listed,
-        Ok(None) => found.outcome(),
-        Err(_) => Dbl::Failed(format!(
+    if in_time.is_err() {
+        found.failed = Some(format!(
             "the lookup took longer than {} seconds",
             TIMEOUT.as_secs()
-        )),
+        ));
     }
+    found.outcome()
 }
 
-/// What the lookups have found so far, short of a listing that refuses.
-#[derive(Default)]
+/// What the lookups have found so far.
 struct Found<'a> {
-    abused: Option<(&'a str, Listing)>,
+    listed: Vec<Listed>,
+    /// The names with no answer yet, or none that can be read whole.
+    unanswered: Vec<&'a str>,
+    /// Why, if a lookup failed.
     failed: Option<String>,
 }
 
-impl<'a> Found<'a> {
-    /// Adds one name's answer. Returns the outcome when it is a listing
-    /// that refuses, which no other answer can change.
-    fn add(&mut self, name: &'a str, answer: Result<Vec<Ipv4Addr>, DnsFailed>) -> Option<Dbl> {
+impl Found<'_> {
+    /// Adds one name's answer.
+    fn add(&mut self, name: &str, answer: Result<Vec<Ipv4Addr>, DnsFailed>) {
         let addresses = match answer {
             Ok(addresses) => addresses,
             Err(error) => {
                 self.failed = Some(error.to_string());
-                return None;
+                return;
             }
         };
+        let mut whole = true;
         for address in addresses {
             match Listing::from_answer(address) {
-                Some(listing) if !listing.abused() => {
-                    return Some(Dbl::Listed {
-                        name: name.to_owned(),
-                        listing,
-                    });
-                }
-                Some(listing) => {
-                    self.abused.get_or_insert((name, listing));
-                }
+                Some(listing) => self.listed.push(Listed {
+                    name: name.to_owned(),
+                    listing,
+                }),
                 // Its own words, never the name: that holds the key.
-                None => self.failed = Some(format!("the blocklist answered {address}")),
+                None => {
+                    self.failed = Some(format!("the blocklist answered {address}"));
+                    whole = false;
+                }
             }
         }
-        None
+        if whole {
+            self.unanswered.retain(|unanswered| *unanswered != name);
+        }
     }
 
-    /// The outcome once every answer is in.
+    /// The outcome once every answer is in, or the time is up.
     fn outcome(self) -> Dbl {
-        match (self.failed, self.abused) {
+        let unanswered = self
+            .unanswered
+            .into_iter()
+            .find(|name| self.listed.iter().all(|one| one.name != *name))
+            .map(str::to_owned);
+        let (abused, refused) = self
+            .listed
+            .into_iter()
+            .partition(|one| one.listing.abused());
+        if let Some(refused) = Listings::of(refused, unanswered) {
+            return Dbl::Listed(refused);
+        }
+        match (self.failed, Listings::of(abused, None)) {
             (Some(error), _) => Dbl::Failed(error),
-            (None, Some((name, listing))) => Dbl::Abused {
-                name: name.to_owned(),
-                listing,
-            },
+            (None, Some(abused)) => Dbl::Abused(abused),
             (None, None) => Dbl::Clean,
         }
     }
@@ -221,8 +304,11 @@ pub(super) async fn answered(
         dbl.clean_enough(),
         *dbl == Dbl::Clean
     )
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    if *dbl == Dbl::Clean {
+        reviews::every_name_answered(conn, domain_id).await?;
+    }
     Ok(())
 }
 
@@ -232,8 +318,8 @@ pub(super) async fn answered(
 pub async fn record(conn: &mut PgConnection, domain_id: Uuid, dbl: &Dbl) -> sqlx::Result<()> {
     match dbl {
         Dbl::Clean => {}
-        Dbl::Abused { name, listing } | Dbl::Listed { name, listing } => {
-            reviews::raise_listing(conn, domain_id, name, *listing).await?;
+        Dbl::Abused(listings) | Dbl::Listed(listings) => {
+            reviews::raise_listing(conn, domain_id, listings).await?;
         }
         Dbl::Failed(_) => {
             jobs::queue(conn, super::job(JOB, domain_id)).await?;

@@ -6,14 +6,15 @@ mod common;
 use axum::http::StatusCode;
 use common::device::{Device, hash, rejected, send_draft};
 use common::mail::*;
+use common::reviews;
 use common::sender::Sender;
 use common::{get_signed_in, setup};
 use posthouse_mime::{Draft, build_draft};
+use posthouse_server::checks::reviews::Reason;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, Refused, Settle};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::time::Duration;
 use uuid::Uuid;
 
 /// What the engine builds for this text.
@@ -110,11 +111,6 @@ async fn hold(db: &PgPool, mailbox: Uuid) -> sqlx::Transaction<'static, sqlx::Po
     tx
 }
 
-async fn blocked(db: &PgPool, count: i64) {
-    let blocked = tokio::time::timeout(Duration::from_secs(20), until_blocked(db, count));
-    blocked.await.expect("nothing waited for the Mailbox");
-}
-
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_draft_that_is_sent_becomes_the_sent_message_and_goes_to_everyone(db: PgPool) {
     let joel = Sender::allowed(&db).await;
@@ -206,7 +202,7 @@ async fn two_devices_that_send_one_draft_at_once_send_it_once(db: PgPool) {
         let (mac, raw) = (mac.clone(), raw.clone());
         tokio::spawn(async move { mac.send(id, &raw).await })
     });
-    blocked(&db, 2).await;
+    until_blocked(&db, 2).await;
     held.rollback().await.unwrap();
 
     let mut statuses = Vec::new();
@@ -386,7 +382,7 @@ async fn a_pause_that_comes_first_refuses_a_send_on_its_way(db: PgPool) {
         assert!(matches!(refused, Err(Refused::NotAllowed)), "{refused:?}");
     };
     let pausing = async {
-        blocked(&db, 2).await;
+        until_blocked(&db, 2).await;
         joel.pause().await;
         held.rollback().await.unwrap();
     };
@@ -394,6 +390,47 @@ async fn a_pause_that_comes_first_refuses_a_send_on_its_way(db: PgPool) {
 
     assert_eq!(rejected(&sending.await.unwrap()), "sending-not-allowed");
     assert_eq!(mac.everything().await, before);
+}
+
+/// A Review holds nothing that the send waits for, so it can come while that waits.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_review_that_comes_while_a_send_waits_refuses_it(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let mac = Device::new(&joel).await;
+    let raw = raw("1");
+    let id = mac.draft(&raw).await;
+    let before = mac.everything().await;
+    let hold_the_workspace = async || {
+        let mut held = db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM workspaces FOR NO KEY UPDATE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        held
+    };
+    let send = || {
+        let (mac, raw) = (mac.clone(), raw.clone());
+        tokio::spawn(async move { mac.send(id, &raw).await })
+    };
+
+    let held = hold_the_workspace().await;
+    let sending = send();
+    until_blocked(&db, 1).await;
+    reviews::open(&db, Reason::NewDomain).await;
+    held.rollback().await.unwrap();
+    assert_eq!(rejected(&sending.await.unwrap()), "domain-in-review");
+    assert_eq!(mac.everything().await, before);
+
+    // Nor is it refused for one that was cleared as it waited.
+    let held = hold_the_workspace().await;
+    let sending = send();
+    until_blocked(&db, 1).await;
+    sqlx::query("UPDATE domain_reviews SET state = 'cleared', decided_at = now()")
+        .execute(&mut setup(&db).await)
+        .await
+        .unwrap();
+    held.rollback().await.unwrap();
+    applied(&sending.await.unwrap());
 }
 
 /// The Action is applied whole or not at all, so the Device sends it again as it was.

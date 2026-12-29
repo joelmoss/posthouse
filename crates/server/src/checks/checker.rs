@@ -442,7 +442,12 @@ pub async fn apply(
     }
     let current = Stage::parse(&domain.stage)
         .ok_or_else(|| sqlx::Error::Protocol(format!("unknown Domain stage {}", domain.stage)))?;
-    let dbl_clean = record_dbl(conn, domain_id, domain.dbl_clean, looked).await?;
+    let mut dbl_clean = record_dbl(conn, domain_id, domain.dbl_clean, looked).await?;
+    if dbl_clean && current == Stage::Unverified {
+        // An earlier lookup was clean, but a listing was found since, perhaps
+        // just now, and no person has cleared it.
+        dbl_clean = !reviews::listed(conn, domain_id).await?;
+    }
 
     let findings = &looked.findings;
     let reached = findings.reached(current, dbl_clean);
@@ -540,6 +545,9 @@ pub async fn apply(
             .execute(&mut *conn)
             .await?;
     }
+    if stage >= Stage::SendingReady {
+        reviews::tell_of_held(conn, domain_id, &domain.name).await?;
+    }
     let last_check =
         serde_json::to_value(findings).map_err(|error| sqlx::Error::Encode(error.into()))?;
     sqlx::query!(
@@ -579,8 +587,8 @@ async fn record_dbl(
         return Ok(was_clean);
     }
     dbl::answered(conn, domain_id, dbl).await?;
-    if let Dbl::Abused { name, listing } | Dbl::Listed { name, listing } = dbl {
-        reviews::raise_listing(conn, domain_id, name, *listing).await?;
+    if let Dbl::Abused(listings) | Dbl::Listed(listings) = dbl {
+        reviews::raise_listing(conn, domain_id, listings).await?;
     }
     Ok(was_clean || dbl.clean_enough())
 }

@@ -1,7 +1,6 @@
-//! What a Review does to its Domain's sending (docs/domain-checks.md): it
-//! refuses new sends and holds waiting Deliveries, until a person clears it or
-//! decides against the Domain. What opens one is in `domain_checks.rs` and
-//! `checker.rs`, and the page where it is decided in `admin.rs`.
+//! What a Review does to its Domain's sending (docs/domain-checks.md): it refuses new sends and
+//! holds waiting Deliveries, until a person clears it or decides against the Domain. What opens one
+//! is in `domain_checks.rs` and `checker.rs`, and the page where it is decided in `admin.rs`.
 
 mod common;
 
@@ -11,12 +10,13 @@ use common::postfix::OnData;
 use common::reviews::{clear, decide, decide_against, domain, open, open_on};
 use common::sender::{MESSAGE, Sender};
 use posthouse_server::audit::{self, Actor};
-use posthouse_server::checks::dbl::Listing;
+use posthouse_server::checks::dbl::{Listed, Listing, Listings};
 use posthouse_server::checks::reviews::{Decided, Decision, Reason, State, raise_listing};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{Refused, Settle};
 use posthouse_server::jobs::Ran;
-use sqlx::PgPool;
+use posthouse_server::sign_up;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 const DRAFT: &[u8] = b"From: Joel <joel@example.com>\r\nTo: ann@example.org\r\n\
@@ -65,6 +65,27 @@ async fn reports(joel: &Sender) -> Vec<String> {
 
 fn finished(ran: &Ran) -> bool {
     matches!(ran, Ran::Finished(_))
+}
+
+/// Holds what this query locks until the transaction ends.
+async fn hold(db: &PgPool, query: &'static str) -> Transaction<'static, Postgres> {
+    let mut held = db.begin().await.unwrap();
+    sqlx::query(query).execute(&mut *held).await.unwrap();
+    held
+}
+
+/// Runs both at once: neither can finish until both have come to wait for a lock.
+async fn overlapping<A, B>(
+    db: &PgPool,
+    held: Transaction<'static, Postgres>,
+    one: impl Future<Output = A>,
+    other: impl Future<Output = B>,
+) -> (A, B) {
+    let (one, other, ()) = tokio::join!(one, other, async {
+        until_blocked(db, 2).await;
+        held.rollback().await.unwrap();
+    });
+    (one, other)
 }
 
 /// Every due job is run, and each finishes.
@@ -193,7 +214,8 @@ async fn two_reviews_cleared_at_once_let_a_delivery_go(db: PgPool) {
     let other = open(&db, Reason::DblAbused).await;
     joel.work().await;
 
-    tokio::join!(clear(&db, one), clear(&db, other));
+    let held = hold(&db, "SELECT 1 FROM domain_reviews FOR UPDATE").await;
+    overlapping(&db, held, clear(&db, one), clear(&db, other)).await;
 
     work_on(&joel).await;
     assert_eq!(joel.state(delivery).await, "handed_over");
@@ -342,7 +364,9 @@ async fn held(db: &PgPool, holds: &[(Hold, &str)]) -> f64 {
                 ending.push(None);
             }
             Hold::Review => {
-                let review = open(db, Reason::NewDomain).await;
+                // The same finding opens no second.
+                let reason = [Reason::NewDomain, Reason::AgeUnknown][ending.len()];
+                let review = open(db, reason).await;
                 opened_ago(db, review, how_long).await;
                 ending.push(Some(review));
             }
@@ -409,6 +433,165 @@ async fn time_in_review_after_a_pause_it_began_in_doesnt_count(db: PgPool) {
 
     let days = days_tried(&db).await;
     assert!((0.0..2.01).contains(&days), "{days}");
+}
+
+/// It gives back its own time, whether or not the Workspace may send yet.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_review_cleared_during_a_pause_gives_back_its_time(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let delivery = joel.send(MESSAGE).await.unwrap();
+    joel.waited(delivery, "32 days").await;
+    let review = open(&db, Reason::NewDomain).await;
+    opened_ago(&db, review, "30 days").await;
+    joel.pause().await;
+
+    clear(&db, review).await;
+
+    let days = days_tried(&db).await;
+    assert!((1.99..2.01).contains(&days), "{days}");
+    work_on(&joel).await;
+    assert_eq!(joel.state(delivery).await, "waiting");
+}
+
+// Two Domains.
+
+/// What is decided about one Domain changes nothing of another's in the same Workspace.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deciding_about_a_domain_leaves_another_of_its_workspace_alone(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let ours = joel.send(MESSAGE).await.unwrap();
+    let theirs = joel.send(MESSAGE).await.unwrap();
+    joel.waited(ours, "3 days").await;
+    joel.waited(theirs, "3 days").await;
+    let mut conn = common::setup(&db).await;
+    sqlx::query("INSERT INTO domains (workspace_id, name) VALUES ($1, 'example.net')")
+        .bind(joel.workspace)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE deliveries SET sender = 'joel@example.net' WHERE id = $1")
+        .bind(theirs)
+        .execute(&db)
+        .await
+        .unwrap();
+    // As a job that has looked leaves it.
+    sqlx::query("UPDATE jobs SET run_at = now() + interval '5 minutes'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let theirs_now = async || {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT jsonb_build_array(d.state, d.trying_since, j.run_at)
+             FROM deliveries d JOIN jobs j ON j.key = 'deliver:' || d.id WHERE d.id = $1",
+        )
+        .bind(theirs)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let before = theirs_now().await;
+
+    let review = open(&db, Reason::NewDomain).await;
+    opened_ago(&db, review, "2 days").await;
+    clear(&db, review).await;
+    assert_eq!(theirs_now().await, before);
+    let review = open(&db, Reason::AgeUnknown).await;
+    decide_against(&db, review).await;
+
+    assert_eq!(joel.state(ours).await, "failed");
+    assert_eq!(theirs_now().await, before);
+}
+
+/// The clean-up may be deleting the Workspace at that moment.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_review_of_an_unverified_domain_is_decided_as_its_workspace_is_deleted(db: PgPool) {
+    for (decision, reason) in [
+        (Decision::Clear, Reason::DblListed),
+        (Decision::Clear, Reason::DblUnknown),
+        (Decision::Clear, Reason::NewDomain),
+        (Decision::Against, Reason::DblListed),
+    ] {
+        let mut conn = common::setup(&db).await;
+        let domain: Uuid = sqlx::query_scalar(
+            "WITH w AS (INSERT INTO workspaces (name, created_at)
+                        VALUES ('Old', now() - interval '15 days') RETURNING id),
+                  m AS (INSERT INTO mailboxes (workspace_id) SELECT id FROM w)
+             INSERT INTO domains (workspace_id, name) SELECT id, 'example.com' FROM w RETURNING id",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        open_on(&mut conn, domain, reason).await;
+        let review: Uuid = sqlx::query_scalar("SELECT id FROM domain_reviews")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        // Which stops the clean-up part-way, once it holds the Domain.
+        let held = hold(&db, "SELECT 1 FROM mailboxes FOR UPDATE").await;
+
+        let (deleted, decided, ()) = tokio::join!(
+            sign_up::delete_unverified(&db),
+            async {
+                until_blocked(&db, 1).await;
+                decide(&db, review, decision).await
+            },
+            async {
+                until_blocked(&db, 2).await;
+                held.rollback().await.unwrap();
+            }
+        );
+
+        deleted.unwrap();
+        assert_eq!(decided, Decided::Gone, "{reason:?}");
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM workspaces")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "{reason:?}");
+        sqlx::query("DELETE FROM jobs").execute(&db).await.unwrap();
+    }
+}
+
+/// A Check verifies the Domain as its Review is decided. The Domain's row is then let go, since a
+/// `deliver` job may come to need it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_review_is_decided_as_its_domain_becomes_verified(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    joel.stage("unverified").await;
+    let review = open(&db, Reason::DblListed).await;
+    let mut checking = audit::begin(&db, &Actor::Operator("tests".into()).into())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE domains SET stage = 'verified'")
+        .execute(&mut *checking)
+        .await
+        .unwrap();
+    let workspace = hold(&db, "SELECT 1 FROM workspaces FOR NO KEY UPDATE").await;
+    let clearing = tokio::spawn({
+        let db = db.clone();
+        async move { clear(&db, review).await }
+    });
+    until_blocked(&db, 1).await;
+    checking.commit().await.unwrap();
+
+    // It waits for the Workspace now, and holds nothing of the Domain.
+    let free = async || {
+        sqlx::query_scalar::<_, i32>("SELECT 1 FROM domains FOR UPDATE NOWAIT")
+            .fetch_one(&db)
+            .await
+            .is_ok()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !free().await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the Domain is still held");
+    until_blocked(&db, 1).await;
+    assert!(free().await);
+    workspace.rollback().await.unwrap();
+    clearing.await.unwrap();
 }
 
 // Deciding against.
@@ -522,10 +705,14 @@ async fn of_two_people_deciding_at_once_the_second_is_told_what_the_first_did(db
     let delivery = joel.send(MESSAGE).await.unwrap();
     let review = open(&db, Reason::NewDomain).await;
 
-    let (one, other) = tokio::join!(
+    let held = hold(&db, "SELECT 1 FROM domain_reviews FOR UPDATE").await;
+    let (one, other) = overlapping(
+        &db,
+        held,
         decide(&db, review, Decision::Clear),
-        decide(&db, review, Decision::Clear)
-    );
+        decide(&db, review, Decision::Clear),
+    )
+    .await;
 
     let mut both = [one, other];
     both.sort_by_key(|decided| *decided != Decided::Done);
@@ -580,13 +767,17 @@ async fn a_listing_is_raised_once_by_two_that_find_it_at_once(db: PgPool) {
         let mut tx = audit::begin(&db, &Actor::Operator("tests".into()).into())
             .await
             .unwrap();
-        raise_listing(&mut tx, domain, "example.com", Listing::Spam)
-            .await
-            .unwrap();
+        let listed = Listed {
+            name: "example.com".into(),
+            listing: Listing::Spam,
+        };
+        let listings = Listings::of(vec![listed], None).unwrap();
+        raise_listing(&mut tx, domain, &listings).await.unwrap();
         tx.commit().await.unwrap();
     };
 
-    tokio::join!(find(), find());
+    let held = hold(&db, "SELECT 1 FROM domains FOR UPDATE").await;
+    overlapping(&db, held, find(), find()).await;
 
     let raised: i64 = sqlx::query_scalar("SELECT count(*) FROM domain_reviews")
         .fetch_one(&db)

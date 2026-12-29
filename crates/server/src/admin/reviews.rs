@@ -1,5 +1,5 @@
-//! Reviews: what the domain checks found that a person should look at, and
-//! deciding each (docs/domain-checks.md).
+//! Reviews: what the domain checks found that a person should look at, and deciding each
+//! (docs/domain-checks.md).
 
 use askama::Template;
 use axum::extract::rejection::{FormRejection, QueryRejection};
@@ -21,8 +21,8 @@ use crate::web::{PageError, render};
 /// How many Reviews a page holds.
 const PAGE: i64 = 50;
 
-/// A Review, and its Domain as it is now. It holds nothing from mail: only how
-/// many of the Domain's Deliveries wait.
+/// A Review, and its Domain as it is now. It holds nothing from mail: only how many of the Domain's
+/// Deliveries wait.
 struct Review {
     id: Uuid,
     domain: String,
@@ -41,6 +41,8 @@ struct Review {
     dbl_clean: bool,
     /// How the Domain's other Reviews stop it sending.
     others: Option<String>,
+    /// Whether another is of a listing that stops the Domain becoming Verified.
+    other_listed: bool,
 }
 
 impl Review {
@@ -80,18 +82,26 @@ impl Review {
         }
     }
 
-    /// The name the blocklist lists, for a Review of a listing.
-    fn listed(&self) -> Option<&str> {
-        matches!(
-            Reason::parse(&self.reason),
-            Some(Reason::DblAbused | Reason::DblListed)
-        )
-        .then(|| self.details["name"].as_str().unwrap_or(&self.domain))
+    fn reason(&self) -> Option<Reason> {
+        Reason::parse(&self.reason)
     }
 
-    /// Whether clearing it lets a Domain become Verified that couldn't.
+    /// The name the blocklist lists, for a Review of a listing.
+    fn listed(&self) -> Option<&str> {
+        self.reason()
+            .is_some_and(Reason::is_listing)
+            .then(|| self.details["name"].as_str().unwrap_or(&self.domain))
+    }
+
+    /// Whether clearing it stands in for a clean blocklist lookup.
     fn stands_in(&self) -> bool {
-        !self.dbl_clean && Reason::parse(&self.reason).is_some_and(Reason::stands_in_for_clean)
+        !self.dbl_clean && self.reason().is_some_and(Reason::stands_in_for_clean)
+    }
+
+    /// Whether it is one of what stops its Domain becoming Verified.
+    fn stops_verifying(&self) -> bool {
+        self.stage == Stage::Unverified.as_str()
+            && (self.stands_in() || self.reason() == Some(Reason::DblListed))
     }
 
     fn others(&self) -> Option<Hold> {
@@ -102,24 +112,17 @@ impl Review {
     fn found(&self) -> String {
         let detail = |key: &str| self.details[key].as_str();
         let registered = detail("registered_domain").unwrap_or(&self.domain);
-        match Reason::parse(&self.reason) {
+        match self.reason() {
             Some(Reason::DblAbused | Reason::DblListed) => {
-                let name = self.listed().unwrap_or(&self.domain);
-                let listing = match detail("listing").unwrap_or_default() {
-                    "spam" => "for spam",
-                    "phishing" => "for phishing",
-                    "malware" => "for malware",
-                    "botnet" => "for controlling a botnet",
-                    "abused_spam" => "as a legitimate domain that was abused to send spam",
-                    "abused_redirector" => {
-                        "as a legitimate domain whose redirects were abused in spam"
-                    }
-                    "abused_phishing" => "as a legitimate domain that was abused for phishing",
-                    "abused_malware" => "as a legitimate domain that was abused for malware",
-                    "abused_botnet" => "as a legitimate domain that was abused to control a botnet",
-                    _ => "for a reason we don't know",
-                };
-                format!("Spamhaus's domain blocklist has {name} {listing}.")
+                let also = self.details["also"].as_array();
+                let all: Vec<String> = std::iter::once(&self.details)
+                    .chain(also.into_iter().flatten())
+                    .map(|one| {
+                        let name = one["name"].as_str().unwrap_or(&self.domain);
+                        format!("{name} {}", listed_for(one["listing"].as_str()))
+                    })
+                    .collect();
+                format!("Spamhaus's domain blocklist has {}.", all.join(", and "))
             }
             Some(Reason::DblUnknown) => format!(
                 "We couldn't look {} up in Spamhaus's domain blocklist: every try failed.",
@@ -147,8 +150,24 @@ impl Review {
     }
 }
 
-/// The Reviews on a page, the open ones first and oldest first, and then those
-/// decided, the latest first. Or the one with this ID.
+/// Why the blocklist lists a name, in plain words.
+fn listed_for(listing: Option<&str>) -> &'static str {
+    match listing.unwrap_or_default() {
+        "spam" => "for spam",
+        "phishing" => "for phishing",
+        "malware" => "for malware",
+        "botnet" => "for controlling a botnet",
+        "abused_spam" => "as a legitimate domain that was abused to send spam",
+        "abused_redirector" => "as a legitimate domain whose redirects were abused in spam",
+        "abused_phishing" => "as a legitimate domain that was abused for phishing",
+        "abused_malware" => "as a legitimate domain that was abused for malware",
+        "abused_botnet" => "as a legitimate domain that was abused to control a botnet",
+        _ => "for a reason we don't know",
+    }
+}
+
+/// The Reviews on a page, the open ones first and oldest first, and then those decided, the latest
+/// first. Or the one with this ID.
 async fn find(
     conn: &mut PgConnection,
     id: Option<Uuid>,
@@ -166,15 +185,17 @@ async fn find(
                   (SELECT e.actor FROM audit_entries e
                    WHERE e.table_name = 'domain_reviews' AND e.row_id = r.id::text
                      AND e.action = 'update' AND e.after ? 'state'
-                   ORDER BY e.at DESC LIMIT 1) AS actor,
+                   -- Not by `at`, when its transaction began: another may have been made since.
+                   ORDER BY e.id DESC LIMIT 1) AS actor,
                   (SELECT count(*) FROM deliveries q
                    WHERE q.workspace_id = d.workspace_id AND q.state = 'waiting'
                      AND lower(split_part(q.sender, '@', 2)) = d.name) AS "waiting!",
                   d.dbl_clean_at IS NOT NULL AS "dbl_clean!",
-                  (SELECT CASE WHEN bool_or(o.state = 'decided_against') THEN 'refused'
-                               WHEN bool_or(o.state = 'open') THEN 'in_review' END
-                   FROM domain_reviews o
-                   WHERE o.domain_id = r.domain_id AND o.id <> r.id) AS others
+                  held_by_review(d.id, r.id) AS others,
+                  EXISTS (SELECT 1 FROM domain_reviews o
+                          WHERE o.domain_id = r.domain_id AND o.id <> r.id
+                            AND o.reason = 'dbl_listed' AND o.state <> 'cleared')
+                      AS "other_listed!"
            FROM domain_reviews r
            JOIN domains d ON d.id = r.domain_id
            JOIN workspaces w ON w.id = r.workspace_id
@@ -246,7 +267,7 @@ struct ReviewPage {
     choice: Option<Choice>,
     /// What is wrong with the reason.
     error: Option<String>,
-    /// Whether someone else had decided it first.
+    /// Whether it had been decided since its page was opened, so nothing was changed.
     already: bool,
     reason_length: usize,
 }
@@ -301,6 +322,8 @@ pub async fn page(
 pub struct DecideForm {
     #[serde(default)]
     reason: String,
+    /// The state that the page showed.
+    seen: String,
 }
 
 /// Decides a Review, for the reason given.
@@ -310,8 +333,9 @@ pub async fn decide(
     Path((id, choice)): Path<(String, Choice)>,
     form: Result<Form<DecideForm>, FormRejection>,
 ) -> Result<Response, PageError> {
-    let Form(form) =
-        form.map_err(|_| PageError::new(StatusCode::BAD_REQUEST, "We couldn't read that form."))?;
+    let unread = || PageError::new(StatusCode::BAD_REQUEST, "We couldn't read that form.");
+    let Form(form) = form.map_err(|_| unread())?;
+    let seen = Progress::parse(&form.seen).ok_or_else(unread)?;
     let reason = form.reason.trim();
     let (decision, blank, done) = match choice {
         Choice::Clear => (
@@ -326,21 +350,26 @@ pub async fn decide(
         ),
     };
     let error = wrong_with_reason(reason, blank);
-    let status = if error.is_some() {
-        StatusCode::UNPROCESSABLE_ENTITY
-    } else {
+    let mut already = false;
+    if error.is_none() {
         let review_id: Uuid = id.parse().map_err(|_| gone())?;
-        match reviews::decide(&state.db, review_id, decision, &operator.acting(reason)).await? {
+        let acting = operator.acting(reason);
+        match reviews::decide(&state.db, review_id, seen, decision, &acting).await? {
             Decided::Done => return Ok(Redirect::to(done).into_response()),
-            Decided::Already(_) => StatusCode::CONFLICT,
+            Decided::Already(_) => already = true,
             Decided::Gone => return Err(gone()),
         }
-    };
+    }
     let mut conn = state.db.acquire().await?;
     let mut page = load(&mut conn, &id).await?;
-    page.already = error.is_none();
+    page.already = already || page.review.progress() != seen;
     page.reason = reason.to_owned();
     page.choice = Some(choice);
-    page.error = error;
+    // What happened matters more than what is wrong with the reason.
+    page.error = error.filter(|_| !page.already);
+    let status = match page.already {
+        true => StatusCode::CONFLICT,
+        false => StatusCode::UNPROCESSABLE_ENTITY,
+    };
     Ok((status, render(&page)).into_response())
 }

@@ -920,7 +920,7 @@ smoke_reviews() {
                 WHERE d.name = '$domain' AND r.state = 'open'")
   answer=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --unix-socket "$tmp/admin.sock" \
     -H "Tailscale-User-Login: $admin_login" -H "X-Forwarded-For: 127.0.0.1" -H "Origin: http://smoke.test" \
-    --data-urlencode "reason=bin/dev smoke" "http://smoke.test/reviews/$review/clear")
+    -d seen=open --data-urlencode "reason=bin/dev smoke" "http://smoke.test/reviews/$review/clear")
   [ "$answer" = "303 http://smoke.test/reviews?done=clear" ] || fail "The admin page didn't clear the Review: $answer"
   await_arrived "$subject" 1 && pass "Cleared on the admin page, it lets the Delivery go" \
     || fail "The Delivery didn't go once its Domain's Review was cleared"

@@ -322,6 +322,61 @@ async fn a_registry_that_keeps_failing_flags_the_age_once_the_job_is_dead(db: Pg
     );
 }
 
+/// As a person does with a dead one on the admin pages. What has been looked at isn't raised again.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn looking_the_age_up_again_raises_only_what_is_new(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let app = app_checked(db.clone(), &stand_ins);
+    sign_up(&app, "joel@example.com", PASSWORD).await;
+    let young = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(5 * 24);
+    let look_again = async |attempts: i32| {
+        sqlx::query("DELETE FROM jobs WHERE kind = 'rdap-age'")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO jobs (kind, payload, attempts)
+             SELECT 'rdap-age', jsonb_build_object('domain_id', id), $1 FROM domains",
+        )
+        .bind(attempts)
+        .execute(&db)
+        .await
+        .unwrap();
+        run_jobs(&db, &stand_ins).await;
+        reviews(&db)
+            .await
+            .into_iter()
+            .map(|(reason, _)| reason)
+            .collect::<Vec<_>>()
+    };
+
+    // Found by a job that dies, and by one that finishes.
+    stand_ins.registry("example.com", Err(RdapFailed("it timed out".into())));
+    assert_eq!(look_again(jobs::MAX_ATTEMPTS - 1).await, ["age_unknown"]);
+    for state in ["open", "decided_against", "cleared"] {
+        sqlx::query(
+            "UPDATE domain_reviews SET state = $1,
+                 decided_at = CASE WHEN $1 = 'open' THEN NULL ELSE now() END",
+        )
+        .bind(state)
+        .execute(&mut setup(&db).await)
+        .await
+        .unwrap();
+        stand_ins.registry("example.com", Err(RdapFailed("it timed out".into())));
+        assert_eq!(
+            look_again(jobs::MAX_ATTEMPTS - 1).await,
+            ["age_unknown"],
+            "{state}"
+        );
+        stand_ins.registry("example.com", Ok(Registration::NoDate));
+        assert_eq!(look_again(0).await, ["age_unknown"], "{state}");
+    }
+
+    stand_ins.registry("example.com", Ok(Registration::On(young)));
+    assert_eq!(look_again(0).await, ["age_unknown", "new_domain"]);
+    assert_eq!(look_again(0).await, ["age_unknown", "new_domain"]);
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn checks_for_a_domain_deleted_since_finish_quietly(db: PgPool) {
     let stand_ins = StandIns::default();

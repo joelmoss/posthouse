@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE domain_reviews SET details = details - 'unanswered'\n         WHERE domain_id = $1 AND details ? 'unanswered'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "443e085bbe12b4c7a16fdf9d97cc9430e410a27e244d1ef410c7a95f3512f60d"
+}

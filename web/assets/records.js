@@ -5,8 +5,8 @@
 // (Invoker Commands), with a click listener where the browser has none.
 // The records section carries data-check, the address that checks the
 // Domain and answers with the section alone, data-recheck while anything
-// is still to find, and data-stage. A new stage reloads the page. Without
-// this script, the page still works: "Check now" is a plain form.
+// is still to find, data-stage and data-hold. A change of either reloads the
+// page. Without this script, the page still works: "Check now" is a plain form.
 
 const RECHECK_EVERY = 15_000;
 const timers = new WeakMap();
@@ -72,8 +72,10 @@ if ("CommandEvent" in window) {
 // Re-checking.
 
 const status = document.querySelector("[data-records-status]");
-// The stage the page was drawn at: its heading and notices depend on it.
+// The stage the page was drawn at, and whether a person was looking at the
+// Domain: its heading and notices depend on them.
 const stage = section()?.dataset.stage;
+const hold = section()?.dataset.hold;
 let timer = null;
 let checking = false;
 let lastHtml = null;
@@ -115,9 +117,10 @@ async function recheck() {
     // it, alone.
     if (html === lastHtml) return;
     lastHtml = html;
-    // A new stage, or a Domain now taken or listed, changes the rest of the
-    // page too.
-    if (fresh.hasAttribute("data-reload") || fresh.dataset.stage !== stage) {
+    // A new stage, or a Domain now taken, listed or held, changes the rest of
+    // the page too.
+    const changed = fresh.dataset.stage !== stage || fresh.dataset.hold !== hold;
+    if (fresh.hasAttribute("data-reload") || changed) {
       window.location.reload();
       return;
     }

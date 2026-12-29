@@ -797,6 +797,11 @@ async fn clearing_an_unverified_domains_listing_lets_it_become_verified(db: PgPo
     stand_ins.fail(DOMAIN);
     let id = signed_up(&db, &stand_ins).await;
     add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    // Not the retry of sign-up's own lookup, which would find it first.
+    sqlx::query("DELETE FROM jobs WHERE kind = 'dbl-lookup'")
+        .execute(&db)
+        .await
+        .unwrap();
     stand_ins.list(DOMAIN, SPAM);
     // The Check opens the Review, and the next does nothing, and is the last.
     check(&db, &stand_ins, id).await;
@@ -818,6 +823,125 @@ async fn clearing_an_unverified_domains_listing_lets_it_become_verified(db: PgPo
         listings(&db).await,
         [listing("dbl_listed", "spam", "cleared")]
     );
+}
+
+/// Sign-up's lookup was clean, and the Check that finds everything right finds the listing too.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_domain_isnt_verified_by_the_check_that_finds_it_listed(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    add_every_record(&db, &stand_ins, DOMAIN, id).await;
+    stand_ins.list(DOMAIN, SPAM);
+
+    check_the_next_day(&db, &stand_ins, id).await;
+
+    assert_eq!(stage(&db, id).await, "unverified");
+    assert_eq!(listings(&db).await, [listing("dbl_listed", "spam", "open")]);
+    // Nor is one that is abused, though legitimate, kept from it.
+    reviews::clear(&db, newest(&db).await).await;
+    stand_ins.list(DOMAIN, ABUSED);
+    check_the_next_day(&db, &stand_ins, id).await;
+    assert_eq!(stage(&db, id).await, "receiving");
+}
+
+// One listing, however its two lookups answer.
+
+const PHISHING: [u8; 4] = [127, 0, 1, 4];
+const NAME: &str = "mail.example.com";
+
+/// A Domain at a name under its registered domain, so two names are looked up.
+async fn signed_up_under(db: &PgPool, stand_ins: &StandIns) -> Uuid {
+    stand_ins.records.zone(DOMAIN);
+    signed_up_at(db, stand_ins, NAME).await
+}
+
+/// Checks the Domain the next day, and says how many Reviews there have been. Each that is open is
+/// then cleared, since a second is what a person would be asked to clear again.
+async fn reviews_after_a_day(db: &PgPool, stand_ins: &StandIns, id: Uuid) -> usize {
+    check_the_next_day(db, stand_ins, id).await;
+    let all = listings(db).await;
+    if all.iter().any(|review| review.3 == "open") {
+        reviews::clear(db, newest(db).await).await;
+    }
+    all.len()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_listing_is_the_same_whichever_name_answers_first(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up_under(&db, &stand_ins).await;
+    stand_ins.list(DOMAIN, SPAM);
+    stand_ins.list_late(NAME, SPAM);
+    assert_eq!(reviews_after_a_day(&db, &stand_ins, id).await, 1);
+
+    stand_ins.list_late(DOMAIN, SPAM);
+    stand_ins.list(NAME, SPAM);
+    assert_eq!(reviews_after_a_day(&db, &stand_ins, id).await, 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_listing_is_the_same_whichever_code_comes_first(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up(&db, &stand_ins).await;
+    stand_ins.list_all(DOMAIN, &[PHISHING, SPAM]);
+    assert_eq!(reviews_after_a_day(&db, &stand_ins, id).await, 1);
+
+    stand_ins.list_all(DOMAIN, &[SPAM, PHISHING]);
+    assert_eq!(reviews_after_a_day(&db, &stand_ins, id).await, 1);
+    // Nor when one of the two goes.
+    stand_ins.list(DOMAIN, SPAM);
+    assert_eq!(reviews_after_a_day(&db, &stand_ins, id).await, 1);
+}
+
+/// Each name is listed, for the same thing or another, and on some days one lookup fails.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_listing_is_the_same_when_one_lookup_fails_that_day(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up_under(&db, &stand_ins).await;
+    let mut before = 0;
+    for registered in [SPAM, PHISHING] {
+        for fails_first in [None, Some(NAME), Some(DOMAIN)] {
+            // Another listing than the last, after a clean lookup.
+            stand_ins.clear(NAME);
+            stand_ins.clear(DOMAIN);
+            check_the_next_day(&db, &stand_ins, id).await;
+            let days = [fails_first, None, Some(NAME), None, Some(DOMAIN), None];
+            let mut opened = Vec::new();
+            for fails in days {
+                stand_ins.list(NAME, SPAM);
+                stand_ins.list(DOMAIN, registered);
+                if let Some(name) = fails {
+                    stand_ins.fail(name);
+                }
+                let now = reviews_after_a_day(&db, &stand_ins, id).await;
+                opened.push(now - before);
+                before = now;
+            }
+            // Where the two differ and one is found a day late, that one is news.
+            let late = usize::from(registered == PHISHING && fails_first.is_some());
+            assert_eq!(
+                opened,
+                [1, late, 0, 0, 0, 0],
+                "{registered:?} {fails_first:?}"
+            );
+        }
+    }
+}
+
+/// Its lookup failed when the other's listing was found, and was clean later.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_name_listed_once_it_was_clean_is_another_listing(db: PgPool) {
+    let stand_ins = StandIns::default();
+    let id = signed_up_under(&db, &stand_ins).await;
+    stand_ins.list(NAME, SPAM);
+    stand_ins.fail(DOMAIN);
+    assert_eq!(reviews_after_a_day(&db, &stand_ins, id).await, 1);
+    stand_ins.clear(DOMAIN);
+    assert_eq!(reviews_after_a_day(&db, &stand_ins, id).await, 1);
+
+    stand_ins.list(DOMAIN, SPAM);
+    assert_eq!(reviews_after_a_day(&db, &stand_ins, id).await, 2);
+    assert_eq!(listings(&db).await[1].1, DOMAIN);
 }
 
 /// Such a listing stops its Checks, though an earlier lookup was clean.

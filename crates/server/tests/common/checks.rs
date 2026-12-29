@@ -23,6 +23,8 @@ pub const ZONE: &str = "dbl.test";
 #[derive(Clone)]
 enum Answer {
     A(Vec<Ipv4Addr>),
+    /// The same, after those that answer at once.
+    Late(Vec<Ipv4Addr>),
     Fails,
     Hangs,
 }
@@ -37,6 +39,10 @@ impl Dns for MemoryDns {
             match answer {
                 None => Ok(Vec::new()),
                 Some(Answer::A(addresses)) => Ok(addresses),
+                Some(Answer::Late(addresses)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    Ok(addresses)
+                }
                 Some(Answer::Fails) => Err(DnsFailed("the stand-in fails for it")),
                 Some(Answer::Hangs) => std::future::pending().await,
             }
@@ -334,6 +340,17 @@ impl StandIns {
     /// Puts the name on the blocklist, answering with this address.
     pub fn list(&self, name: &str, answer: [u8; 4]) {
         self.answer(name, Answer::A(vec![answer.into()]));
+    }
+
+    /// Puts the name on the blocklist, answering with all of these, in this order.
+    pub fn list_all(&self, name: &str, answers: &[[u8; 4]]) {
+        let answers = answers.iter().map(|answer| (*answer).into()).collect();
+        self.answer(name, Answer::A(answers));
+    }
+
+    /// Puts the name on the blocklist, answering after the other lookup has.
+    pub fn list_late(&self, name: &str, answer: [u8; 4]) {
+        self.answer(name, Answer::Late(vec![answer.into()]));
     }
 
     /// Makes the name's lookup fail.

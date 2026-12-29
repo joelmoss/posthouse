@@ -27,9 +27,10 @@ crate. A name that is itself a public suffix, such as `co.uk` or
 **The blocklist.** Both the name entered and its registered domain are
 looked up in Spamhaus's domain blocklist (DBL), through its Data Query
 Service, as `<name>.<key>.dbl.dq.spamhaus.net`. The lookup runs during the
-sign-up request, before its transaction, with a 2-second limit. A listing
-that refuses the sign-up counts as soon as it arrives, even if the other
-lookup never answers. A name too long to look up under the zone is left to
+sign-up request, before its transaction, with a 2-second limit. It waits
+for both answers, so what it finds doesn't depend on which is first. A
+listing that refuses the sign-up counts even if the other lookup fails, or
+has no answer in time. A name too long to look up under the zone is left to
 its registered domain, since a listed domain lists every name under it.
 
 | What the lookup finds | What happens |
@@ -39,14 +40,13 @@ its registered domain, since a listed domain lists every name under it.
 | Listed as an abused legitimate domain (`127.0.1.102` to `.106`) | The sign-up goes ahead, `dbl_clean_at` is set, and a `dbl_abused` Review is raised. |
 | No answer in time, a DNS failure, or any other answer, such as Spamhaus's `127.255.255.x` errors | The sign-up goes ahead, and a `dbl-lookup` job retries the lookup. |
 
-Until `dbl_clean_at` is set, the Domain can't become Verified: a check on
-`domains` refuses it. If the retry finds a spam, phishing, malware or botnet
-listing, the Domain gets a `dbl_listed` Review and isn't Verified unless a
-person [clears it](#deciding-one), so the 14-day clean-up removes it. A retry
-that keeps failing dies after its 8 tries, about 2 hours, and raises a `dbl_unknown` Review for a person to look
-at. Each Check of the Domain's records looks the blocklist up again while it
-has had no clean answer, so the Domain becomes Verified only once one comes,
-or a person clears the Review.
+Until `dbl_clean_at` is set, the Domain can't become Verified: a check on `domains` refuses it. If
+the retry finds a spam, phishing, malware or botnet listing, the Domain gets a `dbl_listed` Review
+and isn't Verified unless a person [clears it](#deciding-one), so the 14-day clean-up removes it. A
+retry that keeps failing dies after its 8 tries, about 2 hours, and raises a `dbl_unknown` Review
+for a person to look at. Each Check of the Domain's records looks the blocklist up again while it
+has had no clean answer, so the Domain becomes Verified only once one comes, or a person clears the
+Review.
 
 Spamhaus refuses queries that come through public resolvers, so in
 production the server's resolver, from `/etc/resolv.conf`, must be one on
@@ -157,7 +157,7 @@ and those of every stage before it, are right:
 
 | Stage | Needs |
 | --- | --- |
-| Verified | The Ownership record, and a clean blocklist lookup (`dbl_clean_at`). |
+| Verified | The Ownership record, a clean blocklist lookup (`dbl_clean_at`), and no `dbl_listed` Review that isn't [cleared](#deciding-one), not even one this Check opens. |
 | Sending-ready | SPF, both DKIM CNAMEs, and DMARC. So a Domain is never Sending-ready before its keys are published. |
 | Receiving | MX. |
 
@@ -321,6 +321,19 @@ A Review is open until a person decides it, and stops its Domain sending until i
 Receiving mail and syncing carry on whatever Reviews there are, and so do the Checks, but for
 [an Unverified Domain that is listed](#the-records-page-and-its-checks).
 
+**The Domain's page on the website says so.** While it is in review, the page says that we are
+looking at it, that its mail is held until that is done, and to write to postmaster@posthouse.email
+if it takes long. Once it is refused, the page says that it can't send mail with Posthouse, and to
+write there if that is wrong. Neither says what was found.
+
+**Joel is emailed when a Review stops mail.** Each Review that opens is logged as "a domain needs a
+review". On a Domain that is Sending-ready or later, that is an error, which Sentry emails him
+about. On any other, which can't send yet, it is a warning, which it doesn't. If such a Domain
+becomes Sending-ready with a Review still open, an error then says "a domain that is ready to send
+is in review, so its mail is held". He is told once of each Review, which `alerted_at` records, and
+each is [an issue of its own](../crates/server/src/report.rs) in Sentry. He is told of one that was
+open before this was deployed at its Domain's next Check.
+
 ### Deciding one
 
 Open `https://<the server's tailnet name>:8443/reviews` from a device signed in to Tailscale as
@@ -339,17 +352,22 @@ Either decision needs a reason, which the [audit trail](audit-trail.md) keeps wi
   or may have, can't be called back. A person can be wrong, so the Review can still be cleared, and
   the Domain can send again. The Deliveries that failed don't come back.
 
-If two people decide the same Review, the second changes nothing, and is told what the first did.
+**A decision is about what the page showed.** If the Review has been decided since the page was
+opened, nothing is changed, and the page says what was done, by whom and why. So a page left open
+can't undo what somebody else decided. Clearing one that was decided against takes a page that shows
+that it was.
 
 **Clearing a `dbl_listed` or `dbl_unknown` Review can let the Domain become Verified.** If no
 blocklist lookup of the Domain has been clean yet, clearing it stands in for one, and sets
 `dbl_clean_at`. Otherwise the Domain could never be Verified, or the Review would come back at the
-next Check. The page says so before it is pressed. The Domain's next Check is then due at once.
+next Check. The Domain's next Check is then due at once. If it has another `dbl_listed` Review that
+isn't cleared, that one still stops it. The page says which before it is pressed.
 
 ### One Review for one listing
 
 A listing often lasts for weeks, and the blocklist is looked up each day. So one that is found
-again, for the same name and the same kind of listing, opens no second Review:
+again, for the same name and the same kind of listing (`Listings` in
+`crates/server/src/checks/dbl.rs`), opens no second Review:
 
 - while the first is open or decided against;
 - once it has been cleared, as long as no lookup has been clean since it was raised. A lookup that
@@ -357,6 +375,16 @@ again, for the same name and the same kind of listing, opens no second Review:
 
 One that is found after a clean lookup, which `dbl_unlisted_at` records, opens another. So does one
 for another name, or of another kind. A listing that goes away clears no Review: only a person does.
+
+**What the blocklist lists stays the same however it answers.** A Review keeps every listing found
+of the Domain's name and its registered domain, in one order. A listing of the registered domain
+takes in the same kind of one of the name under it. If the other name's lookup failed that day,
+`details` says so in `unanswered`. The same kind of listing found for that name later is then part
+of the first, unless a lookup has been clean for it since.
+
+**The other findings are raised once.** A Domain has one `dbl_unknown`, one `new_domain` and one
+`age_unknown` Review at most, whatever became of it, though its job is run again. A different
+finding still opens one.
 
 ### Opening one as mail is handed over
 
@@ -373,12 +401,12 @@ nothing more is handed over. The top of that file says in which order everything
 | --- | --- |
 | `domain_id`, `workspace_id` | The Domain, and the Workspace it belongs to. |
 | `reason` | `dbl_abused`, `dbl_listed`, `dbl_unknown`, `new_domain` or `age_unknown`. |
-| `details` | What the check found, such as the listing or the registration date. |
+| `details` | What the check found, such as the listings or the registration date. |
 | `raised_at` | When. |
 | `state`, `decided_at` | `open`, `cleared` or `decided_against`, and when it was last decided. |
+| `alerted_at` | When Joel was told that it holds mail. It is bookkeeping, so setting it isn't audited. |
 
-Each Review raised is also logged as a warning, "a domain needs a review". Those from before Reviews
-could be decided are open.
+Those from before Reviews could be decided are open.
 
 ### Domains waiting for a clean blocklist lookup
 

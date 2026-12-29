@@ -1,16 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT name FROM domains WHERE id = $1 FOR NO KEY UPDATE",
+  "query": "SELECT id FROM domains WHERE id = $1 FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "name",
-        "type_info": "Text",
+        "name": "id",
+        "type_info": "Uuid",
         "origin": {
           "Table": {
             "table": "domains",
-            "name": "name"
+            "name": "id"
           }
         }
       }
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "39ea506eba96004f380add548f612670a5fc6bbb6bc2050223f186aa07c34e58"
+  "hash": "160b755044c6b1120c9f0d027aa515ceea6e9e82b8be2453159aeb95bd38b88b"
 }

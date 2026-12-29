@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO domain_reviews (workspace_id, domain_id, reason, details, raised_at)\n         SELECT workspace_id, id, $2, $3, clock_timestamp() FROM domains WHERE id = $1\n         RETURNING id",
+  "query": "UPDATE domain_reviews SET alerted_at = now()\n         WHERE domain_id = $1 AND state = 'open' AND alerted_at IS NULL\n         RETURNING id",
   "describe": {
     "columns": [
       {
@@ -17,14 +17,12 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Text",
-        "Jsonb"
+        "Uuid"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "6ab3296fbd437fffc48fbdcf7ab71429f57d268e8178571b31240fe6009557ac"
+  "hash": "69eb84acf7ce84895f48a5de6662eba1f9fa103c36a96e00a9dad739a43b87a8"
 }

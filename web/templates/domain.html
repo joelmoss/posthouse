@@ -5,6 +5,11 @@
 {% block content %}
 <p class="crumb"><a href="/">Home</a></p>
 <h1 class="domain-name">{{ domain.name }} <span class="badge stage-{{ domain.stage.as_str() }}">{{ domain.stage_name() }}</span></h1>
+{% if !domain.taken %}{% match domain.hold %}{% when Some(Hold::InReview) %}
+<p class="notice warning" role="alert">We're looking at {{ domain.name }}. It can't send mail until that's done, and mail that's waiting to go is held until then. If it takes long, write to <a href="mailto:postmaster@posthouse.email">postmaster@posthouse.email</a>.</p>
+{% when Some(Hold::Refused) %}
+<p class="notice" role="alert">{{ domain.name }} can't send mail with Posthouse. If you think that's wrong, write to <a href="mailto:postmaster@posthouse.email">postmaster@posthouse.email</a> from another address.</p>
+{% when None %}{% endmatch %}{% endif %}
 {% if domain.taken %}
 <p class="notice" role="alert">This domain has been verified by another Workspace.</p>
 <p class="lede">Only one Workspace can hold a domain, and the first to prove it's theirs keeps it, so we've stopped checking {{ domain.name }} for you.</p>

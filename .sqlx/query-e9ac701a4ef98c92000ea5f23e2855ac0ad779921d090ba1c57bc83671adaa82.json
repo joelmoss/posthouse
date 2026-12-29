@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT r.workspace_id, r.domain_id, r.reason, d.stage = 'unverified' AS \"unverified!\"\n           FROM domain_reviews r JOIN domains d ON d.id = r.domain_id\n           WHERE r.id = $1",
+  "query": "SELECT workspace_id, domain_id, reason FROM domain_reviews WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -35,12 +35,6 @@
             "name": "reason"
           }
         }
-      },
-      {
-        "ordinal": 3,
-        "name": "unverified!",
-        "type_info": "Bool",
-        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -51,9 +45,8 @@
     "nullable": [
       false,
       false,
-      false,
-      null
+      false
     ]
   },
-  "hash": "0342f3559185e72278be167ef978fe76f4a3746d111d0737ebe539372f204710"
+  "hash": "e9ac701a4ef98c92000ea5f23e2855ac0ad779921d090ba1c57bc83671adaa82"
 }

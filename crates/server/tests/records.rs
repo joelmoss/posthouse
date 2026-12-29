@@ -7,9 +7,11 @@ mod common;
 use axum::Router;
 use axum::http::StatusCode;
 use common::checks::StandIns;
+use common::reviews;
 use common::web::*;
 use common::*;
 use posthouse_server::checks::dns::Kind;
+use posthouse_server::checks::reviews::Reason;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::jobs;
 use serde_json::Value;
@@ -274,6 +276,56 @@ async fn the_ownership_card_waits_for_the_blocklist_then_says_proven(db: PgPool)
     let page = records_page(&app, id, &session).await;
     assert!(shown(&page).contains("Proven."));
     assert!(!shown(&page).contains("Add this first"));
+}
+
+/// It says how its mail stands, at any stage, and not what was found.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_review_shows_on_the_records_page_without_what_was_found(db: PgPool) {
+    const IN_REVIEW: &str = "We're looking at example.com. It can't send mail until that's done, \
+                             and mail that's waiting to go is held until then.";
+    const REFUSED: &str = "example.com can't send mail with Posthouse.";
+    let stand_ins = StandIns::default();
+    let (app, session, id) = signed_up(&db, &stand_ins).await;
+    let page = records_page(&app, id, &session).await;
+    assert!(!shown(&page).contains("postmaster@"), "{}", page.text);
+    let review = reviews::open(&db, Reason::NewDomain).await;
+
+    // An open Review, one decided against, and a cleared one.
+    for (state, says) in [
+        ("open", Some(IN_REVIEW)),
+        ("against", Some(REFUSED)),
+        ("cleared", None),
+    ] {
+        match state {
+            "against" => reviews::decide_against(&db, review).await,
+            "cleared" => reviews::clear(&db, review).await,
+            _ => {}
+        }
+        for stage in ["unverified", "verified", "sending_ready", "receiving"] {
+            set(&db, id, &format!("stage = '{stage}'")).await;
+            let page = records_page(&app, id, &session).await;
+            let text = shown(&page);
+            for words in [IN_REVIEW, REFUSED] {
+                assert_eq!(
+                    text.contains(words),
+                    says == Some(words),
+                    "{state} {stage}: {text}"
+                );
+            }
+            assert_eq!(
+                text.contains("mailto:postmaster@posthouse.email"),
+                says.is_some()
+            );
+            assert!(!text.contains("registered"), "{text}");
+            if says.is_some() {
+                assert!(
+                    !text.contains("Posthouse can send mail as"),
+                    "{stage}: {text}"
+                );
+                assert!(!text.contains("Everything is in place"), "{stage}: {text}");
+            }
+        }
+    }
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

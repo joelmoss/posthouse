@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, r.details FROM domain_reviews r JOIN domains d ON d.id = r.domain_id\n         WHERE d.id = $1 AND r.reason IN ('dbl_abused', 'dbl_listed')\n           AND (r.state <> 'cleared'\n                OR d.dbl_unlisted_at IS NULL OR d.dbl_unlisted_at < r.raised_at)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domain_reviews",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "details",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "domain_reviews",
+            "name": "details"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "34b13c1c8e3427c53bfb0a295c196f67fd00b1a022d85ddcaea5e554b0470b8b"
+}

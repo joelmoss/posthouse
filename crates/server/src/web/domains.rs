@@ -22,6 +22,7 @@ use crate::checks::checker::{self, Applied, By};
 use crate::checks::records::{
     self, DMARC_RECORD, Finding, Findings, MX_HOSTS, SPF_RECORD, Stage, Status,
 };
+use crate::checks::reviews::Hold;
 use crate::dkim;
 use crate::state::AppState;
 
@@ -46,6 +47,8 @@ struct Domain {
     listed: Option<String>,
     /// Whether its DKIM keys are published.
     dkim_keys: bool,
+    /// How its Reviews stop it sending.
+    hold: Option<Hold>,
 }
 
 fn not_found() -> PageError {
@@ -68,7 +71,8 @@ async fn domain(state: &AppState, user_id: Uuid, id: &str) -> Result<Domain, Pag
                    WHERE r.domain_id = d.id AND r.reason = 'dbl_listed'
                      AND r.state <> 'cleared' AND d.stage = 'unverified'
                    ORDER BY r.raised_at LIMIT 1) AS listed,
-                  EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id) AS "dkim_keys!"
+                  EXISTS (SELECT 1 FROM dkim_keys k WHERE k.domain_id = d.id) AS "dkim_keys!",
+                  held_by_review(d.id) AS hold
            FROM domains d
            JOIN workspace_members m ON m.workspace_id = d.workspace_id
            WHERE d.id = $1 AND m.user_id = $2"#,
@@ -102,6 +106,7 @@ async fn domain(state: &AppState, user_id: Uuid, id: &str) -> Result<Domain, Pag
         taken: row.taken,
         listed: row.listed,
         dkim_keys: row.dkim_keys,
+        hold: Hold::parse(row.hold.as_deref()),
     })
 }
 
@@ -631,6 +636,15 @@ impl Domain {
         self.stage.name()
     }
 
+    /// How its Reviews stop it sending, for the page's script, which reloads when that changes.
+    fn hold_name(&self) -> &'static str {
+        match self.hold {
+            Some(Hold::InReview) => "in-review",
+            Some(Hold::Refused) => "refused",
+            None => "",
+        }
+    }
+
     /// What to do next, at this stage.
     fn next_step(&self) -> String {
         let name = &self.name;
@@ -640,6 +654,13 @@ impl Domain {
             ),
             Stage::Verified => {
                 format!("{name} is yours. Next, the records that let Posthouse send mail as it.")
+            }
+            // Its Reviews stop it sending, which the page says itself.
+            Stage::SendingReady if self.hold.is_some() => format!(
+                "The records for sending mail as {name} are in place. Move its MX records when you're ready for mail to arrive here."
+            ),
+            Stage::Receiving if self.hold.is_some() => {
+                format!("Every record is in place: mail for {name} arrives at Posthouse.")
             }
             Stage::SendingReady => format!(
                 "Posthouse can send mail as {name}. Move its MX records when you're ready for mail to arrive here."

@@ -146,8 +146,8 @@ pub async fn add(
         };
         return Err(Refused::AlreadyHere { stage, dns });
     }
-    if let Dbl::Listed { name, .. } = dbl {
-        return Err(Refused::Blocklisted(name));
+    if let Dbl::Listed(listings) = dbl {
+        return Err(Refused::Blocklisted(listings.first.name));
     }
     let user = sign_up::find_user(&mut tx, &sign_in_address)
         .await?

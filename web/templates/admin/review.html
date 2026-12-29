@@ -4,7 +4,7 @@
 {% block content %}
 <p class="crumb"><a href="/reviews">Reviews</a></p>
 <h1 class="domain-name">{{ review.domain }} <span class="badge{% if review.is_open() %} late{% else if !review.is_cleared() %} dead{% endif %}">{{ review.progress_name() }}</span></h1>
-{% if already %}<p class="notice" role="alert">Someone else had {% if review.is_cleared() %}cleared this Review{% else %}decided against this Domain{% endif %} already, so nothing was changed. What they did is below.</p>{% endif %}
+{% if already %}<p class="notice" role="alert">{% if review.is_cleared() %}This Review had been cleared{% else %}The Domain had been decided against{% endif %} already, so nothing was changed. Who did it and why is below.</p>{% endif %}
 <dl class="entries">
   <div class="field-row"><dt>Found</dt><dd>{{ review.found() }}{% if let Some(listed) = review.listed() %} <a href="https://check.spamhaus.org/query/domain/{{ listed|urlencode }}" target="_blank" rel="noopener noreferrer">See why on Spamhaus's site</a>.{% endif %}</dd></div>
   <div class="field-row"><dt>When</dt><dd>{{ review.raised_at }}</dd></div>
@@ -23,8 +23,9 @@
 <section class="again" aria-labelledby="clear-title">
   <h2 id="clear-title">Clear it</h2>
   <p>{% if review.others().is_some() %}The Domain still can't send, because of its other Review.{% else %}Reviews no longer stop the Domain sending, and its waiting Deliveries go, unless something else holds them.{% endif %}{% if !review.is_open() %} Those that failed when it was decided against don't come back.{% endif %} A cleared Review can't be opened again.</p>
-  {% if review.stands_in() %}<p>No blocklist lookup of this Domain has been clean yet, so it can't become Verified. <strong>Clearing this counts as a clean one,</strong> so the Domain can become Verified, even while it is listed.</p>{% endif %}
+  {% if review.stops_verifying() %}<p>{% if review.stands_in() %}No blocklist lookup of this Domain has been clean yet, so it can't become Verified. <strong>Clearing this counts as a clean one.</strong>{% else %}This listing stops the Domain becoming Verified.{% endif %} {% if review.other_listed %}The Domain still can't become Verified until its other Review of a listing is cleared too.{% else %}Once this is cleared, the Domain can become Verified, even while it is listed.{% endif %}</p>{% endif %}
   <form method="post" action="/reviews/{{ review.id }}/clear">
+    <input type="hidden" name="seen" value="{{ review.state }}">
     {% let error = error_for(Choice::Clear) %}
     <div class="field{% if error.is_some() %} invalid{% endif %}">
       <label for="clear-reason">Reason for clearing it</label>
@@ -42,6 +43,7 @@
   <h2 id="against-title">Decide against the Domain</h2>
   <p>The Domain can't send. <strong>{% if review.waiting == 1 %}The Delivery that waits fails, and can't be brought back{% else if review.waiting > 1 %}The {{ review.waiting }} Deliveries that wait fail, and can't be brought back{% else %}Any Delivery that waits by then fails, and can't be brought back{% endif %},</strong> even if you clear this later. Each sender is told that the Domain can't send mail with Posthouse.</p>
   <form method="post" action="/reviews/{{ review.id }}/decide-against">
+    <input type="hidden" name="seen" value="{{ review.state }}">
     {% let error = error_for(Choice::DecideAgainst) %}
     <div class="field{% if error.is_some() %} invalid{% endif %}">
       <label for="against-reason">Reason for deciding against it</label>

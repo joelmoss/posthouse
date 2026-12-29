@@ -180,8 +180,8 @@ pub async fn sign_up(
     password_hash: &str,
     dbl: &Dbl,
 ) -> sqlx::Result<Result<Uuid, Refused>> {
-    if let Dbl::Listed { name, .. } = dbl {
-        return Ok(Err(Refused::Blocklisted(name.clone())));
+    if let Dbl::Listed(listings) = dbl {
+        return Ok(Err(Refused::Blocklisted(listings.first.name.clone())));
     }
     let wanted = address.address();
     // Sign-ups for one address take turns, so two can't both replace the

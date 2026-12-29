@@ -265,6 +265,21 @@ pub(crate) async fn may_send(
     envelope: &Envelope,
     mailbox_id: Option<Uuid>,
 ) -> Result<SentFrom, Refused> {
+    // Asked again once the row is held: what is so may have changed while this waited for it.
+    sqlx::query!(
+        "SELECT w.id FROM addresses a
+         JOIN domains d ON d.id = a.domain_id
+         JOIN workspaces w ON w.id = a.workspace_id
+         WHERE d.name = $1 AND a.local_part = $2
+           AND CASE WHEN $3::uuid IS NULL THEN d.stage <> 'unverified'
+                    ELSE a.mailbox_id = $3 END
+         FOR NO KEY UPDATE OF w",
+        envelope.base.domain,
+        envelope.base.local_part,
+        mailbox_id
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
     // Several Workspaces can have one Unverified Domain, so without a Mailbox it is nobody's.
     let from = sqlx::query!(
         r#"SELECT a.workspace_id, a.mailbox_id, w.sending_allowed,
@@ -275,8 +290,7 @@ pub(crate) async fn may_send(
            JOIN workspaces w ON w.id = a.workspace_id
            WHERE d.name = $1 AND a.local_part = $2
              AND CASE WHEN $3::uuid IS NULL THEN d.stage <> 'unverified'
-                      ELSE a.mailbox_id = $3 END
-           FOR NO KEY UPDATE OF w"#,
+                      ELSE a.mailbox_id = $3 END"#,
         envelope.base.domain,
         envelope.base.local_part,
         mailbox_id

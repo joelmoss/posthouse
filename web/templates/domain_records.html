@@ -1,6 +1,6 @@
 <section class="records" id="records" data-records
          data-check="/domains/{{ domain.id }}/check?section=records"
-         data-stage="{{ domain.stage.as_str() }}" data-summary="{{ summary }}"{% if !all_right %} data-recheck{% endif %}>
+         data-stage="{{ domain.stage.as_str() }}" data-hold="{{ domain.hold_name() }}" data-summary="{{ summary }}"{% if !all_right %} data-recheck{% endif %}>
   {% if let Some(why) = unreachable %}<p class="notice warning">{{ why }}</p>{% endif %}
   {% for group in groups %}
   <section class="record-group" aria-labelledby="group-{{ loop.index }}">

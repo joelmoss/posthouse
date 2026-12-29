@@ -278,16 +278,20 @@ pub async fn many_labels(db: &PgPool, mailbox: Uuid, count: i32) -> Vec<Uuid> {
     ids
 }
 
-/// Waits until this many requests are waiting for a lock.
+/// Waits until this many requests are waiting for a lock, and gives up after 20 seconds.
 pub async fn until_blocked(db: &PgPool, requests: i64) {
+    let began = std::time::Instant::now();
     let waiting = "SELECT count(*) FROM pg_stat_activity
                    WHERE datname = current_database() AND wait_event_type = 'Lock'";
-    while sqlx::query_scalar::<_, i64>(waiting)
-        .fetch_one(db)
-        .await
-        .unwrap()
-        < requests
-    {
+    loop {
+        let blocked: i64 = sqlx::query_scalar(waiting).fetch_one(db).await.unwrap();
+        if blocked >= requests {
+            return;
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(20),
+            "only {blocked} of {requests} requests came to wait for a lock"
+        );
         tokio::task::yield_now().await;
     }
 }

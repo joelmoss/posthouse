@@ -5,11 +5,14 @@
 
 mod common;
 
+use common::checks::{StandIns, run_check, verified_by_a_check};
 use common::device::{Device, send_draft};
 use common::mail::{history, restore};
 use common::postfix::{OnData, TAKEN};
 use common::reports::{Listening, postfix_report, report_on};
+use common::reviews;
 use common::sender::Sender;
+use posthouse_server::checks::reviews::Reason;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{Refused, Settle};
@@ -69,7 +72,7 @@ impl Logs {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 
-    /// The errors about Deliveries since the last call. Sentry emails Joel
+    /// The errors about Deliveries and Reviews since the last call. Sentry emails Joel
     /// about these, and not about warnings.
     fn alerts(&self) -> Vec<String> {
         let text = self.text();
@@ -78,6 +81,7 @@ impl Logs {
             .filter(|line| line.contains(" ERROR "))
             .filter(|line| {
                 line.contains("posthouse_server::deliver")
+                    || line.contains("posthouse_server::checks")
                     || line.contains("posthouse_server::history")
             })
             .map(str::to_owned)
@@ -634,4 +638,50 @@ async fn joel_is_told_once_that_postfix_had_one_he_closed_as_not_sent(db: PgPool
         assert_eq!(logs.alerts(), Vec::<String>::new());
     }
     assert_eq!(joel.state(delivery).await, "failed");
+}
+
+/// A Review stops mail only where there can be some, so only that is worth an email.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn joel_is_told_once_of_a_review_that_stops_a_domains_mail(db: PgPool) {
+    let logs = Logs::default();
+    let _logging = logs.catch();
+    let stand_ins = StandIns::default();
+    let id = verified_by_a_check(&db, &stand_ins, "example.com").await;
+    reviews::open(&db, Reason::NewDomain).await;
+    reviews::open(&db, Reason::AgeUnknown).await;
+    let text = logs.text();
+    assert_eq!(text.matches("a domain needs a review").count(), 2, "{text}");
+    assert_eq!(logs.alerts(), Vec::<String>::new());
+
+    // Its Domain becomes Sending-ready, drops back, and does again.
+    stand_ins
+        .records
+        .txt("example.com", "v=spf1 include:_spf.posthousemail.net ~all");
+    stand_ins
+        .records
+        .txt("_dmarc.example.com", "v=DMARC1; p=none");
+    stand_ins.records.dkim_cnames("example.com", id);
+    run_check(&db, &stand_ins, id).await;
+    let alerts = logs.alerts();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0].contains("example.com"), "{alerts:?}");
+    sqlx::query("UPDATE domains SET stage = 'verified'")
+        .execute(&mut common::setup(&db).await)
+        .await
+        .unwrap();
+    run_check(&db, &stand_ins, id).await;
+    let stage: String = sqlx::query_scalar("SELECT stage FROM domains")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(stage, "sending_ready");
+    assert_eq!(logs.alerts(), Vec::<String>::new());
+
+    // One that opens now is told of at once, and only then.
+    reviews::open(&db, Reason::DblUnknown).await;
+    let alerts = logs.alerts();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0].contains("a domain needs a review"), "{alerts:?}");
+    run_check(&db, &stand_ins, id).await;
+    assert_eq!(logs.alerts(), Vec::<String>::new());
 }
