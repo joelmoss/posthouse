@@ -596,7 +596,7 @@ async fn a_delivery_never_fails_without_its_report_to_come(db: PgPool) {
     .await;
 
     let acting = Actor::Operator("x".into()).into();
-    let settled = deliver::settle(&db, delivery, 1, Settle::NotSent, &acting).await;
+    let settled = deliver::settle(&db, delivery, 1, Settle::NotSent, None, &acting).await;
 
     assert!(settled.is_err());
     assert_eq!(joel.state(delivery).await, "uncertain");

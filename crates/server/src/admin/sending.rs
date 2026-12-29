@@ -11,8 +11,8 @@ use serde::Deserialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Operator, REASON_LENGTH, TIMES, who_and_why, wrong_with_reason};
-use crate::deliver::{self, Settle, Uncertain};
+use super::{Operator, REASON_LENGTH, Server, TIMES, who_and_why, wrong_with_reason_about_mail};
+use crate::deliver::{self, Settle, Settling, Uncertain};
 use crate::history;
 use crate::state::AppState;
 use crate::web::{PageError, render};
@@ -112,6 +112,7 @@ struct SendingPage {
     more: bool,
     /// How one was just settled.
     done: Option<Choice>,
+    server: Server,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +123,7 @@ pub struct ListQuery {
 
 pub async fn list(
     State(state): State<AppState>,
+    Extension(server): Extension<Server>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Response, PageError> {
     let Query(query) = query
@@ -141,6 +143,7 @@ pub async fn list(
         page,
         more,
         done: query.done,
+        server,
     }))
 }
 
@@ -158,8 +161,12 @@ struct Settled {
     since: String,
     /// Its latest handover by now.
     handovers: i32,
-    /// Whether Postfix is known to have taken it.
-    taken: bool,
+    /// Whether this handover is known to have settled it, with nobody's help: Postfix is known to
+    /// have taken it, and the audit trail would still have what a person did.
+    by_postfix: bool,
+    /// Whether the audit trail has that someone settled the Delivery, and not at which handover, as
+    /// an older build recorded it.
+    unnumbered: bool,
     /// The state a person put it in at this handover, when, and who and why, while the audit trail
     /// has it.
     settled_as: Option<String>,
@@ -190,10 +197,15 @@ impl Settled {
     }
 
     fn by(&self) -> &str {
-        if self.actor.is_none() && self.taken && self.state == "handed_over" {
-            return "Nobody. Postfix said that it has the message, in its answer or in a report.";
+        match &self.actor {
+            None if self.unnumbered => {
+                "The audit trail has a settlement of this Delivery, but doesn't say of which handover."
+            }
+            None if self.by_postfix => {
+                "Nobody. Postfix said that it has the message, in its answer or in a report."
+            }
+            actor => who_and_why(actor.as_deref()),
         }
-        who_and_why(self.actor.as_deref())
     }
 }
 
@@ -208,7 +220,13 @@ async fn find_settled(
                   cardinality(d.recipients) AS "recipients!",
                   to_char(d.created_at AT TIME ZONE 'UTC', $3) AS "made_at!",
                   d.state, to_char(d.state_changed_at AT TIME ZONE 'UTC', $3) AS "since!",
-                  d.handovers, cardinality(d.taken_handovers) > 0 AS "taken!",
+                  d.handovers,
+                  -- Entries are kept for 12 months at least (docs/adr/0016).
+                  d.state = 'handed_over' AND $2 = ANY(d.taken_handovers)
+                      AND d.created_at > now() - interval '12 months' AS "by_postfix!",
+                  EXISTS (SELECT 1 FROM audit_entries o
+                          WHERE o.table_name = 'deliveries' AND o.row_id = d.id::text
+                            AND NOT o.after ? 'handovers') AS "unnumbered!",
                   e.after ->> 'state' AS settled_as,
                   to_char(e.at AT TIME ZONE 'UTC', $3) AS settled_at,
                   e.actor AS "actor?"
@@ -237,6 +255,11 @@ enum Delivery {
 #[template(path = "admin/uncertain.html")]
 struct UncertainPage {
     delivery: Uncertain,
+    /// The history the database is in, which its forms name (`deliver::settle`).
+    history: Uuid,
+    server: Server,
+    /// Whether the database was restored since the page that was sent, so nothing was changed.
+    restored: bool,
     /// The reason given for a choice that wasn't made, and which that was.
     reason: String,
     choice: Option<Choice>,
@@ -269,6 +292,8 @@ struct SettledPage {
     delivery: Settled,
     /// Whether someone just tried to settle it, so nothing was changed.
     already: bool,
+    /// Whether the database was restored since the page they did it from.
+    restored: bool,
 }
 
 fn gone() -> PageError {
@@ -285,29 +310,38 @@ fn parse(name: &str) -> Result<(Uuid, i32), PageError> {
         .ok_or_else(gone)
 }
 
-async fn load(conn: &mut PgConnection, id: Uuid, handover: i32) -> Result<Delivery, PageError> {
+/// The Delivery as of this handover, or nothing if there is no such one.
+async fn load(conn: &mut PgConnection, id: Uuid, handover: i32) -> sqlx::Result<Option<Delivery>> {
     loop {
         let found = deliver::find_uncertain(conn, Some(id), None, 0, TIMES).await?;
         if let Some(uncertain) = found.into_iter().find(|d| d.handover == handover) {
-            return Ok(Delivery::Uncertain(uncertain));
+            return Ok(Some(Delivery::Uncertain(uncertain)));
         }
-        let settled = find_settled(conn, id, handover).await?.ok_or_else(gone)?;
+        let Some(settled) = find_settled(conn, id, handover).await? else {
+            return Ok(None);
+        };
         // Unless it came to be uncertain between the two.
         if settled.state != "uncertain" || settled.handovers != handover {
-            return Ok(Delivery::Settled(settled));
+            return Ok(Some(Delivery::Settled(settled)));
         }
     }
 }
 
 pub async fn page(
     State(state): State<AppState>,
+    Extension(server): Extension<Server>,
     Path(name): Path<String>,
 ) -> Result<Response, PageError> {
     let (id, handover) = parse(&name)?;
     let mut conn = state.db.acquire().await?;
-    Ok(match load(&mut conn, id, handover).await? {
+    let history = history::current(&mut conn).await?;
+    let delivery = load(&mut conn, id, handover).await?.ok_or_else(gone)?;
+    Ok(match delivery {
         Delivery::Uncertain(delivery) => render(&UncertainPage {
             delivery,
+            history,
+            server,
+            restored: false,
             reason: String::new(),
             choice: None,
             error: None,
@@ -316,12 +350,15 @@ pub async fn page(
         Delivery::Settled(delivery) => render(&SettledPage {
             delivery,
             already: false,
+            restored: false,
         }),
     })
 }
 
 #[derive(Deserialize)]
 pub struct SettleForm {
+    /// The history the database was in as the page was made.
+    history: Uuid,
     #[serde(default)]
     reason: String,
 }
@@ -330,6 +367,7 @@ pub struct SettleForm {
 pub async fn settle(
     State(state): State<AppState>,
     Extension(operator): Extension<Operator>,
+    Extension(server): Extension<Server>,
     Path((name, choice)): Path<(String, Choice)>,
     form: Result<Form<SettleForm>, FormRejection>,
 ) -> Result<Response, PageError> {
@@ -337,31 +375,51 @@ pub async fn settle(
         form.map_err(|_| PageError::new(StatusCode::BAD_REQUEST, "We couldn't read that form."))?;
     let (id, handover) = parse(&name)?;
     let reason = form.reason.trim();
-    let error = wrong_with_reason(reason, choice.blank());
+    let error = wrong_with_reason_about_mail(reason, choice.blank());
     if error.is_none() {
         let acting = operator.acting(reason);
-        if deliver::settle(&state.db, id, handover, choice.how(), &acting).await? {
+        let seen_in = Some(form.history);
+        let settled =
+            deliver::settle(&state.db, id, handover, choice.how(), seen_in, &acting).await?;
+        if settled == Settling::Done {
             let done = format!("/sending?done={}", choice.as_str());
             return Ok(Redirect::to(&done).into_response());
         }
     }
     let mut conn = state.db.acquire().await?;
+    let history = history::current(&mut conn).await?;
+    let restored = history != form.history;
+    // What happened matters more than what is wrong with the reason, and after a restore the reason
+    // is for what they found before it.
     Ok(match load(&mut conn, id, handover).await? {
-        Delivery::Uncertain(delivery) => {
+        None if restored => PageError::new(
+            StatusCode::CONFLICT,
+            "The database was restored since that page was opened, and has no such handover any more, so nothing was changed.",
+        )
+        .into_response(),
+        None => gone().into_response(),
+        Some(Delivery::Uncertain(delivery)) => {
             let page = UncertainPage {
                 delivery,
-                reason: reason.to_owned(),
+                history,
+                server,
+                restored,
+                reason: if restored { "" } else { reason }.to_owned(),
                 choice: Some(choice),
-                error,
+                error: error.filter(|_| !restored),
                 reason_length: REASON_LENGTH,
             };
-            (StatusCode::UNPROCESSABLE_ENTITY, render(&page)).into_response()
+            let status = match restored {
+                true => StatusCode::CONFLICT,
+                false => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            (status, render(&page)).into_response()
         }
-        // What happened matters more than what is wrong with the reason.
-        Delivery::Settled(delivery) => {
+        Some(Delivery::Settled(delivery)) => {
             let page = SettledPage {
                 delivery,
                 already: true,
+                restored,
             };
             (StatusCode::CONFLICT, render(&page)).into_response()
         }

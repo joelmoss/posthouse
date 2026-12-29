@@ -21,9 +21,14 @@
   </dl>
   {% if sending.turned_on_at.is_none() %}
   <div class="steps">
-    <p>Messages are still accepted, and wait until sending is on. {% if sending.uncertain == 1 %}<strong>Settle the uncertain Delivery below first.</strong> Then{% else if sending.uncertain > 1 %}<strong>Settle the {{ sending.uncertain }} uncertain Deliveries below first.</strong> Then{% else %}None is uncertain, so there is nothing to settle first. To{% endif %} turn it on{% if sending.uncertain == 0 %}, run this{% else %} with this command{% endif %} on your Mac, with a reason of your own:</p>
-    <p class="copyable"><code>bin/operator turn-sending-on "{% if sending.restored %}restored on {{ sending.began_on }}{% else %}the server is ready{% endif %}"</code></p>
-    {% if sending.restored %}<p>On a restore drill's server, leave it off.</p>{% endif %}
+    <p>Messages are still accepted, and wait until sending is on. {% if sending.uncertain == 1 %}<strong>Settle the uncertain Delivery below first.</strong>{% else if sending.uncertain > 1 %}<strong>Settle the {{ sending.uncertain }} uncertain Deliveries below first.</strong>{% else %}None is uncertain, so there is nothing to settle first.{% endif %}</p>
+    {% if server.local %}
+    <p>Then this turns it on, on the local stack, with a reason of your own:</p>
+    {% else %}
+    <p class="notice warning"><strong><code>bin/operator</code> acts on the production server,</strong> whichever server this page is about. Run it only if this page is production's. If it is another's, such as a restore drill's, leave sending off.</p>
+    <p>If it is production's, this then turns it on, from your Mac, with a reason of your own:</p>
+    {% endif %}
+    <p class="copyable"><code>{{ server.operator() }} turn-sending-on "{% if sending.restored %}restored on {{ sending.began_on }}{% else %}the server is ready{% endif %}"</code></p>
   </div>
   {% endif %}
 </section>

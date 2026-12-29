@@ -4,14 +4,15 @@
 
 mod common;
 
+use axum::body::Body;
 use axum::http::StatusCode;
-use common::admin::{COLLEAGUE, OPERATOR, ORIGIN, assert_in_order, open, submit};
+use common::admin::{COLLEAGUE, OPERATOR, ORIGIN, assert_in_order, from, open, pages_at, submit};
 use common::mail::{history, restore, until_blocked, workspace};
 use common::postfix::OnData;
 use common::reports::{Listening, NO_SUCH, report_on};
 use common::sender::{MESSAGE, Sender};
 use common::setup;
-use common::web::Page;
+use common::web::{Page, load};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::Settle;
 use posthouse_server::sending;
@@ -21,7 +22,7 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// Words only the ordinary steps have, and words only those for one first tried before a restore do.
-const ORDINARY: &str = "its first line is from before";
+const ORDINARY: &str = "from before the Delivery was made";
 const DOUBTFUL: &str = "Not finding this one in the log proves nothing";
 
 const CHOICES: [(&str, &str); 3] = [
@@ -30,36 +31,40 @@ const CHOICES: [(&str, &str); 3] = [
     ("close-as-not-sent", "failed"),
 ];
 
-/// A Delivery of Joel's that is uncertain as of its first handover.
-async fn uncertain(joel: &Sender) -> Uuid {
-    let delivery = joel.send(MESSAGE).await.unwrap();
-    joel.postfix.on_data(OnData::CloseAfter);
-    while joel.state(delivery).await == "waiting" {
-        joel.work_again().await;
-    }
-    assert_eq!(joel.state(delivery).await, "uncertain");
-    joel.postfix.on_data(OnData::Take);
-    delivery
-}
-
-async fn choose(db: &PgPool, login: &str, name: &str, choice: &str, reason: &str) -> Page {
+/// Settles it from a page made in this History.
+async fn choose_in(
+    db: &PgPool,
+    login: &str,
+    made_in: Uuid,
+    name: &str,
+    choice: &str,
+    reason: &str,
+) -> Page {
+    let made_in = made_in.to_string();
+    let fields = [("history", &*made_in), ("reason", reason)];
     let path = format!("/sending/{name}/{choice}");
-    submit(db, login, &path, &[("reason", reason)], Some(ORIGIN)).await
+    submit(db, login, &path, &fields, Some(ORIGIN)).await
 }
 
-/// This many uncertain Deliveries, a minute apart, the first the oldest and to one recipient.
-async fn many_uncertain(joel: &Sender, count: i32) {
+/// Settles it from a page made just before.
+async fn choose(db: &PgPool, login: &str, name: &str, choice: &str, reason: &str) -> Page {
+    choose_in(db, login, history(db).await, name, choice, reason).await
+}
+
+/// This many uncertain Deliveries, `apart` from each other, the first the oldest.
+async fn many_uncertain(joel: &Sender, count: i32, apart: &str) {
     sqlx::query(
         "INSERT INTO deliveries (workspace_id, mailbox_id, message_id, raw_hash, sender, recipients,
                                  state, handovers, state_changed_at)
          SELECT $1, $2, gen_random_uuid(), sha256('x'), 'joel@example.com',
                 array_fill('ann@example.org'::text, ARRAY[n]), 'uncertain', 1,
-                now() - interval '1 day' + n * interval '1 minute'
+                now() - interval '1 day' + n * $4::text::interval
          FROM generate_series(1, $3) n",
     )
     .bind(joel.workspace)
     .bind(joel.mailbox)
     .bind(count)
+    .bind(apart)
     .execute(&joel.db)
     .await
     .unwrap();
@@ -123,6 +128,76 @@ async fn it_says_since_when_sending_is_on_and_who_turned_it_on_and_why(db: PgPoo
     );
 }
 
+/// `bin/operator` acts on production, whichever server's page names it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_command_is_for_the_server_the_page_is_about(db: PgPool) {
+    const WARNING: &str = "<code>bin/operator</code> acts on the production server";
+    let joel = Sender::on_a_new_server(&db).await;
+    many_uncertain(&joel, 1, "0").await;
+    let id: Uuid = sqlx::query_scalar("UPDATE deliveries SET first_tried_in = NULL RETURNING id")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let read = async |origin: &str, path: &str| {
+        let request = from(OPERATOR, "GET", path).body(Body::empty()).unwrap();
+        load(&pages_at(&db, origin), request).await
+    };
+    let delivery = format!("/sending/{id}:1");
+    for origin in [
+        "http://localhost:8091",
+        "http://127.0.0.1:8091",
+        "http://[::1]:8091",
+        "http://admin.localhost",
+    ] {
+        let page = read(origin, "/sending").await;
+        assert_in_order(&page, &["<code>bin/dev operator turn-sending-on "]);
+        assert!(!page.text.contains("bin/operator"), "{}", page.text);
+        for doubtful in ["NULL", "gen_random_uuid()"] {
+            let sql = format!("UPDATE deliveries SET first_tried_in = {doubtful}");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&db)
+                .await
+                .unwrap();
+            let page = read(origin, &delivery).await;
+            assert_in_order(&page, &["<code>bin/dev logs "]);
+            for production in ["journalctl", "systemctl", "sudo", "postfix-outbound"] {
+                assert!(
+                    !page.text.contains(production),
+                    "{production}: {}",
+                    page.text
+                );
+            }
+        }
+    }
+    for origin in [ORIGIN, "https://localhost.example.net"] {
+        let page = read(origin, "/sending").await;
+        assert_in_order(
+            &page,
+            &[
+                WARNING,
+                "Run it only if this page is production's",
+                "leave sending off",
+                "<code>bin/operator turn-sending-on ",
+            ],
+        );
+        for doubtful in ["NULL", "gen_random_uuid()"] {
+            let sql = format!("UPDATE deliveries SET first_tried_in = {doubtful}");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&db)
+                .await
+                .unwrap();
+            let page = read(origin, &delivery).await;
+            assert_in_order(
+                &page,
+                &["the server this page is about", "sudo journalctl "],
+            );
+            for local in ["bin/dev", "docker"] {
+                assert!(!page.text.contains(local), "{local}: {}", page.text);
+            }
+        }
+    }
+}
+
 /// The page finds out about the restore by itself, if nothing has yet.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn after_a_restore_it_says_to_settle_the_uncertain_ones_first(db: PgPool) {
@@ -131,26 +206,29 @@ async fn after_a_restore_it_says_to_settle_the_uncertain_ones_first(db: PgPool) 
     joel.send(MESSAGE).await.unwrap();
     restore(&db).await;
 
-    let page = open(&db, "/sending").await;
-    let began: String = sqlx::query_scalar(
-        "SELECT to_char(max(began_at) AT TIME ZONE 'UTC', 'FMDD Mon YYYY, HH24:MI:SS')
-         FROM histories",
+    open(&db, "/sending").await;
+    sqlx::query(
+        "UPDATE histories SET began_at = CASE WHEN timeline = (SELECT max(timeline) FROM histories)
+                                              THEN timestamptz '2026-12-24 23:03:55Z'
+                                              ELSE timestamptz '2026-12-01 08:00:00Z' END",
     )
-    .fetch_one(&db)
+    .execute(&db)
     .await
     .unwrap();
+    let page = open(&db, "/sending").await;
     assert_in_order(
         &page,
         &[
             "Sending is off",
             "The database was restored",
-            &began,
+            "24 Dec 2026, 23:03:55",
             "<dt>Uncertain Deliveries</dt><dd>2</dd>",
             "<dt>Waiting Deliveries</dt><dd>0</dd>",
             "Settle the 2 uncertain Deliveries below first",
-            "bin/operator turn-sending-on",
+            "bin/operator turn-sending-on \"restored on 2026-12-24\"",
         ],
     );
+    assert!(!page.text.contains("1 Dec 2026"), "{}", page.text);
 
     // One made since waits, and with none uncertain there is nothing to do first.
     joel.send(MESSAGE).await.unwrap();
@@ -169,8 +247,8 @@ async fn after_a_restore_it_says_to_settle_the_uncertain_ones_first(db: PgPool) 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn uncertain_deliveries_are_listed_the_oldest_first_and_say_nothing_of_the_mail(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    let newer = uncertain(&joel).await;
-    let older = uncertain(&joel).await;
+    let newer = joel.uncertain().await;
+    let older = joel.uncertain().await;
     sqlx::query("UPDATE deliveries SET state_changed_at = '2026-12-24 17:03:55Z' WHERE id = $1")
         .bind(older)
         .execute(&db)
@@ -203,11 +281,18 @@ async fn uncertain_deliveries_are_listed_the_oldest_first_and_say_nothing_of_the
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn uncertain_deliveries_are_paged_without_missing_or_repeating_one(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    many_uncertain(&joel, 120).await;
+    // A restore makes them all uncertain at one moment.
+    for apart in ["1 minute", "0"] {
+        joel.sql("DELETE FROM deliveries").await;
+        many_uncertain(&joel, 120, apart).await;
+        assert_paged(&db).await;
+    }
+}
 
+async fn assert_paged(db: &PgPool) {
     let mut found = BTreeSet::new();
     for (number, expected) in [(1, 50), (2, 50), (3, 20), (4, 0)] {
-        let page = open(&db, &format!("/sending?page={number}")).await;
+        let page = open(db, &format!("/sending?page={number}")).await;
         let names: Vec<&str> = page
             .text
             .split("href=\"/sending/")
@@ -232,7 +317,7 @@ async fn uncertain_deliveries_are_paged_without_missing_or_repeating_one(db: PgP
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_uncertain_delivery_says_how_to_find_out_and_offers_three_choices(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    let delivery = uncertain(&joel).await;
+    let delivery = joel.uncertain().await;
 
     let page = open(&db, &format!("/sending/{delivery}:1")).await;
 
@@ -243,29 +328,95 @@ async fn an_uncertain_delivery_says_how_to_find_out_and_offers_three_choices(db:
             &format!("<code>{delivery}:1</code>"),
             "Moss household",
             "<dd>3</dd>",
-            &format!("journalctl -u posthouse-postfix-outbound | grep {delivery}"),
-            "(queue active)",
+            // What to find, and what it means.
+            &format!("sudo journalctl -u posthouse-postfix-outbound | grep {delivery}"),
+            "sudo journalctl -u posthouse-postfix-outbound | grep QUEUE_ID",
+            "<code>(queue active)</code>, for any of them:",
+            "Postfix took the message. Close it as sent.",
+            // Before anybody concludes that it didn't, from what the log hasn't got.
+            "Otherwise, check all of these",
+            "systemctl is-active posthouse-postfix-outbound",
+            &format!(
+                "sudo grep -rlF {delivery} \
+                 /var/spool/postfix-outbound/{{incoming,active,deferred,hold}}"
+            ),
+            "don't settle it yet",
+            "the server that handed it over",
             ORDINARY,
-            &format!("action=\"/sending/{delivery}:1/resend\""),
-            &format!("action=\"/sending/{delivery}:1/close-as-sent\""),
-            &format!("action=\"/sending/{delivery}:1/close-as-not-sent\""),
+            "-o short-iso | head -n 2",
+            "Postfix didn't stop, crash or start",
+            "daemon started",
+            "<strong>If every one is so:</strong>",
+            "Postfix didn't take it. Send it again, or close it as not sent.",
+            "<strong>If any isn't, or you can't tell:</strong>",
+            "nobody can know. Close it as not sent, unless a second copy does less harm than none.",
         ],
     );
+    assert_offers_each_choice(&page, &format!("{delivery}:1"));
     assert!(!page.text.contains(DOUBTFUL), "{}", page.text);
     assert_says_nothing_of_the_mail(&page);
+}
+
+/// Each choice with its own heading, what it does, its form and its button.
+fn assert_offers_each_choice(page: &Page, name: &str) {
+    let sections: Vec<&str> = page.text.split("<section ").skip(2).collect();
+    let choices = [
+        [
+            ">Send it again</h2>",
+            "<strong>If it did go the first time, they all get a second copy.</strong>",
+            "/resend\"",
+            "Reason for sending it again</label>",
+            ">Send it again</button>",
+        ],
+        [
+            ">Close it as sent</h2>",
+            "<strong>If it didn't go, they won't find out from us.</strong>",
+            "/close-as-sent\"",
+            "Reason for closing it as sent</label>",
+            ">Close it as sent</button>",
+        ],
+        [
+            ">Close it as not sent</h2>",
+            "<strong>Its sender is told</strong>",
+            "/close-as-not-sent\"",
+            "Reason for closing it as not sent</label>",
+            ">Close it as not sent</button>",
+        ],
+    ];
+    assert_eq!(sections.len(), choices.len(), "{}", page.text);
+    for (section, [heading, does, action, label, button]) in sections.into_iter().zip(choices) {
+        let action = format!("action=\"/sending/{name}{action}");
+        let mut rest = section;
+        for wanted in [heading, does, "can't be undone", &action, label, button] {
+            let found = rest.split_once(wanted);
+            rest = found
+                .unwrap_or_else(|| panic!("no {wanted:?}: {section}"))
+                .1;
+        }
+    }
 }
 
 /// The ordinary steps would have it sent a second time.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn one_first_tried_before_a_restore_has_steps_of_its_own(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    let delivery = uncertain(&joel).await;
+    let delivery = joel.uncertain().await;
     let before = history(&db).await;
     let path = format!("/sending/{delivery}:1");
     joel.sql("UPDATE deliveries SET first_tried_in = (SELECT id FROM histories)")
         .await;
     let none = open(&db, &path).await;
-    assert_in_order(&none, &[DOUBTFUL, "No restore is on record"]);
+    assert_in_order(
+        &none,
+        &[
+            DOUBTFUL,
+            "No restore is on record",
+            "Unless step 1 shows that it went, close it as not sent",
+            &format!("sudo journalctl -u posthouse-postfix-outbound | grep {delivery}"),
+            "<code>(queue active)</code>, close this as sent",
+        ],
+    );
+    assert!(!none.text.contains("Send it again if"), "{}", none.text);
 
     for at in ["2126-12-24 17:03:55Z", "2126-12-25 08:00:01Z"] {
         restore(&db).await;
@@ -288,9 +439,24 @@ async fn one_first_tried_before_a_restore_has_steps_of_its_own(db: PgPool) {
             DOUBTFUL,
             "24 Dec 2126, 17:03:55",
             "25 Dec 2126, 08:00:01",
-            "/resend\"",
+            &format!("sudo journalctl -u posthouse-postfix-outbound | grep {delivery}"),
+            "<code>(queue active)</code>, close this as sent",
+            "has the whole of each time that a restore lost",
+            "-o short-iso | head -n 2",
+            "didn't stop, crash or start",
+            "daemon started",
+            "systemctl is-active posthouse-postfix-outbound",
+            "<strong>If any of this isn't so, or you can't tell, stop here and close this as \
+             not sent.</strong>",
+            "For each of those times, list the IDs",
+            "| grep X-Posthouse-Delivery",
+            "sudo grep -rhao",
+            "Look each up in the database's table <code>deliveries</code>",
+            "If every one is there, or there were none, this message never went: send it again.",
+            "If any isn't, close this as not sent, unless",
         ],
     );
+    assert_offers_each_choice(&page, &format!("{delivery}:1"));
     for not_so in [ORDINARY, "No restore is on record"] {
         assert!(!page.text.contains(not_so), "{not_so}: {}", page.text);
     }
@@ -306,10 +472,16 @@ async fn one_first_tried_before_a_restore_has_steps_of_its_own(db: PgPool) {
 async fn each_choice_settles_it_with_a_reason_by_the_one_who_is_signed_in(db: PgPool) {
     let joel = Sender::allowed(&db).await;
     for (choice, state) in CHOICES {
-        let delivery = uncertain(&joel).await;
+        let delivery = joel.uncertain().await;
         let name = format!("{delivery}:1");
 
-        for reason in ["", "  \t ", &"x".repeat(201), "one\ntwo"] {
+        for reason in [
+            "",
+            "  \t ",
+            &"x".repeat(201),
+            "one\ntwo",
+            "ann@example.org has it",
+        ] {
             let page = choose(&db, OPERATOR, &name, choice, reason).await;
             assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY);
             // Only the form that was sent says so.
@@ -321,7 +493,15 @@ async fn each_choice_settles_it_with_a_reason_by_the_one_who_is_signed_in(db: Pg
                 }
             }
         }
+        let page = choose(&db, OPERATOR, &name, choice, "ann@example.org has it").await;
+        assert_in_order(
+            &page,
+            &["no address in it", "since the audit trail keeps it"],
+        );
         let path = format!("/sending/{name}/{choice}");
+        // A form that doesn't say when its page was made is none of ours.
+        let odd = submit(&db, OPERATOR, &path, &[("reason", "x")], Some(ORIGIN)).await;
+        assert_eq!(odd.status, StatusCode::BAD_REQUEST);
         let elsewhere = Some("https://example.net");
         let refused = submit(&db, OPERATOR, &path, &[("reason", "x")], elsewhere).await;
         assert_eq!(refused.status, StatusCode::FORBIDDEN);
@@ -362,7 +542,7 @@ async fn the_second_to_settle_one_is_told_what_the_first_did(db: PgPool) {
         ("close-as-sent", "Closed as sent", "Handed over"),
         ("close-as-not-sent", "Closed as not sent", "Failed"),
     ] {
-        let name = format!("{}:1", uncertain(&joel).await);
+        let name = format!("{}:1", joel.uncertain().await);
         choose(&db, COLLEAGUE, &name, choice, "the log says").await;
 
         // What happened matters more than a reason that is missing.
@@ -388,6 +568,7 @@ async fn the_second_to_settle_one_is_told_what_the_first_did(db: PgPool) {
         let page = open(&db, &format!("/sending/{name}")).await;
         assert_eq!(page.status, StatusCode::OK);
         assert_in_order(&page, &[did, "colleague@example.com: the log says"]);
+        assert_says_nothing_of_the_mail(&page);
         assert!(!page.text.contains("nothing was changed"), "{}", page.text);
     }
 }
@@ -396,7 +577,7 @@ async fn the_second_to_settle_one_is_told_what_the_first_did(db: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn of_two_who_settle_one_at_once_the_second_changes_nothing(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    let delivery = uncertain(&joel).await;
+    let delivery = joel.uncertain().await;
     let name = format!("{delivery}:1");
     let mut held = db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM deliveries WHERE id = $1 FOR UPDATE")
@@ -433,7 +614,7 @@ async fn of_two_who_settle_one_at_once_the_second_changes_nothing(db: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn one_that_postfixs_report_settled_says_that_nobody_did(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    let delivery = uncertain(&joel).await;
+    let delivery = joel.uncertain().await;
     let failed = [("ann@example.org", "5.1.1", NO_SUCH)];
     let answer = Listening::start(&joel)
         .await
@@ -455,7 +636,7 @@ async fn one_that_postfixs_report_settled_says_that_nobody_did(db: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_old_page_never_settles_a_later_handover(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    let delivery = uncertain(&joel).await;
+    let delivery = joel.uncertain().await;
     let first = format!("{delivery}:1");
     choose(&db, COLLEAGUE, &first, "resend", "no line in the log").await;
     joel.postfix.on_data(OnData::CloseAfter);
@@ -493,7 +674,7 @@ async fn an_old_page_never_settles_a_later_handover(db: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn one_the_audit_trail_no_longer_has_says_so(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    let delivery = uncertain(&joel).await;
+    let delivery = joel.uncertain().await;
     assert!(joel.settle(delivery, 1, Settle::Sent).await);
     joel.sql("TRUNCATE audit_entries").await;
 
@@ -502,10 +683,96 @@ async fn one_the_audit_trail_no_longer_has_says_so(db: PgPool) {
     assert_in_order(&page, &["The audit trail doesn&#39;t say.", "Handed over"]);
 }
 
+/// Someone settled it, though Postfix is known to have taken it, or another handover.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn nobody_is_said_to_have_settled_one_only_if_nobody_can_have(db: PgPool) {
+    const NOBODY: &str = "Nobody. Postfix said";
+    const UNKNOWN: &str = "The audit trail doesn&#39;t say.";
+    const UNNUMBERED: &str =
+        "has a settlement of this Delivery, but doesn&#39;t say of which handover";
+    let joel = Sender::allowed(&db).await;
+    let delivery = joel.uncertain().await;
+    let says = async |handover: i32, wanted: &str| {
+        let page = open(&db, &format!("/sending/{delivery}:{handover}")).await;
+        for one in [NOBODY, UNKNOWN, UNNUMBERED] {
+            let shown = page.text.contains(one);
+            assert_eq!(shown, one == wanted, "{one}: {}", page.text);
+        }
+    };
+    joel.sql("UPDATE deliveries SET state = 'handed_over', handovers = 3, taken_handovers = '{2}'")
+        .await;
+    says(2, NOBODY).await;
+    // Only another was taken.
+    says(1, UNKNOWN).await;
+    says(3, UNKNOWN).await;
+
+    // As an older build recorded it.
+    sqlx::query(
+        "INSERT INTO audit_entries (actor, table_name, row_id, action, before, after)
+         VALUES ('operator: looked', 'deliveries', $1, 'update',
+                 '{\"state\": \"uncertain\"}', '{\"state\": \"handed_over\"}')",
+    )
+    .bind(delivery.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    for handover in 1..=3 {
+        says(handover, UNNUMBERED).await;
+    }
+
+    // Its entry may have expired, since entries are kept for 12 months.
+    joel.sql("TRUNCATE audit_entries").await;
+    joel.sql("UPDATE deliveries SET created_at = now() - interval '13 months'")
+        .await;
+    says(2, UNKNOWN).await;
+}
+
+/// A backup can have as uncertain a Delivery that was looked up, and sent again, after it was made.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_page_from_before_a_restore_settles_nothing(db: PgPool) {
+    const RESTORED: &str = "The database was restored since this page was opened";
+    let joel = Sender::allowed(&db).await;
+    let delivery = joel.uncertain().await;
+    let name = format!("{delivery}:1");
+    let page = open(&db, &format!("/sending/{name}")).await;
+    let made_in = history(&db).await;
+    let field = format!("name=\"history\" value=\"{made_in}\"");
+    assert_eq!(page.text.matches(&field).count(), 3, "{}", page.text);
+    restore(&db).await;
+
+    for (choice, _) in CHOICES {
+        for reason in ["the log says", " "] {
+            let page = choose_in(&db, OPERATOR, made_in, &name, choice, reason).await;
+            assert_eq!(page.status, StatusCode::CONFLICT, "{}", page.text);
+            assert_in_order(
+                &page,
+                &[RESTORED, "nothing was changed", "Look at the log again"],
+            );
+            // It can be settled from here, once they have looked, with nothing filled in.
+            let now = format!("name=\"history\" value=\"{}\"", history(&db).await);
+            assert_eq!(page.text.matches(&now).count(), 3, "{}", page.text);
+            for not_so in ["the log says", "aria-invalid", &field] {
+                assert!(!page.text.contains(not_so), "{not_so}: {}", page.text);
+            }
+        }
+    }
+    assert_eq!(joel.state(delivery).await, "uncertain");
+
+    // The backup may have it as settled, or not at all.
+    joel.sql("UPDATE deliveries SET state = 'failed'").await;
+    let settled = choose_in(&db, OPERATOR, made_in, &name, "resend", "x").await;
+    assert_eq!(settled.status, StatusCode::CONFLICT);
+    assert_in_order(&settled, &[RESTORED, "Failed"]);
+    joel.sql("DELETE FROM deliveries").await;
+    let gone = choose_in(&db, OPERATOR, made_in, &name, "resend", "x").await;
+    assert_eq!(gone.status, StatusCode::CONFLICT);
+    assert_in_order(&gone, &["The database was restored", "nothing was changed"]);
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_name_that_names_no_handover_is_no_page(db: PgPool) {
     let joel = Sender::allowed(&db).await;
-    let delivery = uncertain(&joel).await;
+    let delivery = joel.uncertain().await;
     for name in [
         format!("{delivery}"),
         format!("{delivery}:0"),

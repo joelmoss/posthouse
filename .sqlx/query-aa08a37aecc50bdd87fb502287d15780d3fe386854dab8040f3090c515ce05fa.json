@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, $2::int AS \"handover!\", d.workspace_id, w.name AS workspace,\n                  cardinality(d.recipients) AS \"recipients!\",\n                  to_char(d.created_at AT TIME ZONE 'UTC', $3) AS \"made_at!\",\n                  d.state, to_char(d.state_changed_at AT TIME ZONE 'UTC', $3) AS \"since!\",\n                  d.handovers, cardinality(d.taken_handovers) > 0 AS \"taken!\",\n                  e.after ->> 'state' AS settled_as,\n                  to_char(e.at AT TIME ZONE 'UTC', $3) AS settled_at,\n                  e.actor AS \"actor?\"\n           FROM deliveries d\n           JOIN workspaces w ON w.id = d.workspace_id\n           LEFT JOIN audit_entries e\n                  ON e.table_name = 'deliveries' AND e.row_id = d.id::text\n                 -- One handover is uncertain once at most, so it has one entry at most.\n                 AND e.after @> jsonb_build_object('handovers', $2::int)\n           WHERE d.id = $1 AND $2 BETWEEN 1 AND d.handovers",
+  "query": "SELECT d.id, $2::int AS \"handover!\", d.workspace_id, w.name AS workspace,\n                  cardinality(d.recipients) AS \"recipients!\",\n                  to_char(d.created_at AT TIME ZONE 'UTC', $3) AS \"made_at!\",\n                  d.state, to_char(d.state_changed_at AT TIME ZONE 'UTC', $3) AS \"since!\",\n                  d.handovers,\n                  -- Entries are kept for 12 months at least (docs/adr/0016).\n                  d.state = 'handed_over' AND $2 = ANY(d.taken_handovers)\n                      AND d.created_at > now() - interval '12 months' AS \"by_postfix!\",\n                  EXISTS (SELECT 1 FROM audit_entries o\n                          WHERE o.table_name = 'deliveries' AND o.row_id = d.id::text\n                            AND NOT o.after ? 'handovers') AS \"unnumbered!\",\n                  e.after ->> 'state' AS settled_as,\n                  to_char(e.at AT TIME ZONE 'UTC', $3) AS settled_at,\n                  e.actor AS \"actor?\"\n           FROM deliveries d\n           JOIN workspaces w ON w.id = d.workspace_id\n           LEFT JOIN audit_entries e\n                  ON e.table_name = 'deliveries' AND e.row_id = d.id::text\n                 -- One handover is uncertain once at most, so it has one entry at most.\n                 AND e.after @> jsonb_build_object('handovers', $2::int)\n           WHERE d.id = $1 AND $2 BETWEEN 1 AND d.handovers",
   "describe": {
     "columns": [
       {
@@ -84,24 +84,30 @@
       },
       {
         "ordinal": 9,
-        "name": "taken!",
+        "name": "by_postfix!",
         "type_info": "Bool",
         "origin": "Expression"
       },
       {
         "ordinal": 10,
+        "name": "unnumbered!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
         "name": "settled_as",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "settled_at",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "actor?",
         "type_info": "Text",
         "origin": {
@@ -132,8 +138,9 @@
       null,
       null,
       null,
+      null,
       false
     ]
   },
-  "hash": "1e3e8d16569adc4e5a3d4237546accdce9043f2726e846e648c574d9c084b013"
+  "hash": "aa08a37aecc50bdd87fb502287d15780d3fe386854dab8040f3090c515ce05fa"
 }

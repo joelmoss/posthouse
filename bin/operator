@@ -36,6 +36,12 @@ case "${1:-}" in
       echo "operator: name the Workspace by its ID or its Domain, with no address." >&2
       exit 2
     fi ;;
+  resend-delivery | close-delivery)
+    # Those logs, and the audit trail, keep the reason.
+    if [[ "$*" == *@* ]]; then
+      echo "operator: give a reason with no address in it, since the server's logs keep it." >&2
+      exit 2
+    fi ;;
   clear-suppressed)
     # The server's own logs keep the command line, of sudo and of systemd, and mustn't say who mail
     # was to. So the address goes on standard input, and none goes in the Workspace or the reason.

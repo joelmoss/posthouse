@@ -413,17 +413,23 @@ async fn the_page_of_suppressed_addresses_logs_none(db: PgPool) {
     let logs = Logs::default();
     let _logging = logs.catch();
 
-    for asked in ["example.com", "ann@example.org"] {
-        open(&db, &format!("/suppressed?workspace={asked}")).await;
+    for (asked, status) in [("example.com", 200), ("ann@example.org", 422)] {
+        let page = open(&db, &format!("/suppressed?workspace={asked}")).await;
+        assert_eq!(page.status, status, "{asked}: {}", page.text);
     }
-    for reason in ["ann@example.org wrote", "she is back", "she is back"] {
+    for (reason, status) in [
+        ("ann@example.org wrote", 422),
+        ("she is back", 303),
+        ("she is back", 409),
+    ] {
         let fields = [
             ("workspace", &*workspace),
             ("page", "1"),
             ("reason", reason),
         ];
         let path = format!("/suppressed/{ann}/clear");
-        submit(&db, OPERATOR, &path, &fields, Some(ORIGIN)).await;
+        let page = submit(&db, OPERATOR, &path, &fields, Some(ORIGIN)).await;
+        assert_eq!(page.status, status, "{reason}: {}", page.text);
     }
 
     let text = logs.text();

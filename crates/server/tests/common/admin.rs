@@ -22,8 +22,20 @@ pub fn settings() -> Settings {
 }
 
 pub fn pages(db: &PgPool) -> Router {
+    pages_at(db, ORIGIN)
+}
+
+/// The pages, served at this address.
+pub fn pages_at(db: &PgPool, origin: &str) -> Router {
     let state = AppState::new(db.clone(), ServerSettings::default()).expect("valid settings");
-    admin::router(state, settings())
+    let origin = origin.into();
+    admin::router(
+        state,
+        Settings {
+            origin,
+            ..settings()
+        },
+    )
 }
 
 /// A request as `tailscale serve` passes it on from this person.

@@ -4,6 +4,7 @@
 
 mod common;
 
+use common::operator::{operator, said};
 use common::postfix::{OnData, TAKEN};
 use common::sender::{MESSAGE, Sender};
 use posthouse_server::cleanup;
@@ -555,11 +556,7 @@ async fn a_domain_that_drops_just_before_the_mark_holds_it(db: PgPool) {
 /// A Delivery that is uncertain, and its sender.
 async fn uncertain(db: &PgPool) -> (Sender, Uuid) {
     let joel = Sender::allowed(db).await;
-    let delivery = joel.send(MESSAGE).await.unwrap();
-    joel.postfix.on_data(OnData::CloseAfter);
-    joel.work().await;
-    assert_eq!(joel.state(delivery).await, "uncertain");
-    joel.postfix.on_data(OnData::Take);
+    let delivery = joel.uncertain().await;
     (joel, delivery)
 }
 
@@ -585,11 +582,7 @@ async fn settling_records_the_reason_and_no_address(db: PgPool) {
         (Settle::NotSent, "failed"),
         (Settle::Resend, "waiting"),
     ] {
-        let delivery = joel.send(MESSAGE).await.unwrap();
-        joel.postfix.on_data(OnData::CloseAfter);
-        while joel.state(delivery).await == "waiting" {
-            joel.work().await;
-        }
+        let delivery = joel.uncertain().await;
 
         assert!(joel.settle(delivery, 1, how).await);
 
@@ -612,6 +605,26 @@ async fn settling_records_the_reason_and_no_address(db: PgPool) {
             )]
         );
     }
+}
+
+/// The audit trail keeps the reason, and must never say who a message was to.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_command_takes_no_reason_with_an_address(db: PgPool) {
+    let (joel, delivery) = uncertain(&db).await;
+    let name = format!("{delivery}:1");
+    for command in [
+        &["resend-delivery", &name][..],
+        &["close-delivery", &name, "sent"],
+        &["close-delivery", &name, "not-sent"],
+    ] {
+        let ran = operator(&db, &[command, &["for", "ann@example.org"]].concat(), "").await;
+        let error = String::from_utf8(ran.stderr).unwrap();
+        assert!(!ran.status.success(), "{command:?}");
+        assert!(error.contains("no address in it"), "{error}");
+        assert_eq!(joel.state(delivery).await, "uncertain", "{command:?}");
+    }
+    said(&db, &["close-delivery", &name, "sent", "looked"], "").await;
+    assert_eq!(joel.state(delivery).await, "handed_over");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

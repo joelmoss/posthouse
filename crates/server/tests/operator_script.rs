@@ -70,6 +70,8 @@ fn an_address_out_of_its_place_never_reaches_the_server() {
         &["clear-suppressed", "example.com", "ann@example.org"],
         &["list-suppressed", "ann@example.org"],
         &["list-suppressed", "example.com", "ann@example.org"],
+        &["resend-delivery", "x:1", "for", "ann@example.org"],
+        &["close-delivery", "x:1", "sent", "ann@example.org has it"],
     ] {
         let ran = operator(args, "");
         assert_eq!(ran.status.code(), Some(2), "{args:?}");

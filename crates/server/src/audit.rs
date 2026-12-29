@@ -155,6 +155,12 @@ impl fmt::Display for Actor {
     }
 }
 
+/// Whether an operator's reason names somebody by address, so it can't be kept: a reason about mail
+/// must never say who a message was from or to (docs/adr/0028).
+pub fn names_an_address(reason: &str) -> bool {
+    reason.contains('@')
+}
+
 /// The longest user agent kept, in characters.
 const USER_AGENT_LENGTH: usize = 512;
 

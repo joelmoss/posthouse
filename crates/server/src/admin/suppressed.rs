@@ -14,7 +14,7 @@ use serde::Deserialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Operator, REASON_LENGTH, TIMES, wrong_with_reason};
+use super::{Operator, REASON_LENGTH, TIMES, wrong_with_reason_about_mail};
 use crate::sending;
 use crate::state::AppState;
 use crate::suppressed::{self, Suppressed, Which};
@@ -166,12 +166,7 @@ pub async fn clear(
     let workspace_id = form.workspace;
     let mut page = form.page.max(1);
     let reason = form.reason.trim();
-    let error = wrong_with_reason(reason, "Say why you're clearing it.").or_else(|| {
-        // The audit trail keeps the reason, and must never say who a message was to.
-        reason.contains('@').then(|| {
-            "Give a reason with no address in it, since the audit trail keeps it.".to_owned()
-        })
-    });
+    let error = wrong_with_reason_about_mail(reason, "Say why you're clearing it.");
     if error.is_none() {
         let acting = operator.acting(reason);
         if suppressed::clear(&state.db, workspace_id, Which::Id(id), &acting).await? {

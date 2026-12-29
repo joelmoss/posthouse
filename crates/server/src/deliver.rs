@@ -1314,18 +1314,37 @@ pub enum Settle {
     NotSent,
 }
 
+/// What [`settle`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settling {
+    Done,
+    /// It isn't uncertain as of that handover, or isn't any more, and nothing was changed.
+    NotUncertain,
+    /// The database was restored since it was looked at, and nothing was changed.
+    Restored,
+}
+
 /// Settles an uncertain Delivery, as `acting` says, which gives the reason, and
 /// which the audit trail keeps. Returns whether it did: nothing changes if the
 /// Delivery isn't uncertain, or is uncertain about a later handover than this
 /// one, so two people who settle one can't send it twice.
+///
+/// `seen_in` is the history the database was in when `acting` looked at it, if
+/// that is known. In any other, nothing changes. What they found out may no
+/// longer be so: a restore can bring back as uncertain a Delivery that has been
+/// looked up and sent again since the backup.
 pub async fn settle(
     db: &PgPool,
     delivery_id: Uuid,
     handover: i32,
     how: Settle,
+    seen_in: Option<Uuid>,
     acting: &Acting<'_>,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<Settling> {
     let mut tx = audit::begin(db, acting).await?;
+    if seen_in.is_some() && history::find(&mut tx).await? != seen_in {
+        return Ok(Settling::Restored);
+    }
     let state = match how {
         Settle::Resend => {
             // Before the Delivery is locked: this waits for a run of its job,
@@ -1348,7 +1367,7 @@ pub async fn settle(
     .fetch_optional(&mut *tx)
     .await?;
     let Some(workspace_id) = settled else {
-        return Ok(false);
+        return Ok(Settling::NotUncertain);
     };
     if how == Settle::NotSent {
         jobs::queue(&mut tx, delivery_report::job(delivery_id)).await?;
@@ -1367,5 +1386,5 @@ pub async fn settle(
     )
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Settling::Done)
 }

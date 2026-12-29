@@ -33,9 +33,9 @@ use tokio::net::unix::SocketAddr;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use url::Url;
+use url::{Host, Url};
 
-use crate::audit::{Acting, Actor, Caller};
+use crate::audit::{Acting, Actor, Caller, names_an_address};
 use crate::http::logged;
 use crate::state::AppState;
 use crate::web::{BODY_LIMIT, PageError, from_own_page, look};
@@ -145,6 +145,87 @@ fn who_and_why(actor: Option<&str>) -> &str {
     }
 }
 
+/// The same, for a reason to do with somebody's mail, which can't name them.
+fn wrong_with_reason_about_mail(reason: &str, blank: &str) -> Option<String> {
+    wrong_with_reason(reason, blank).or_else(|| {
+        names_an_address(reason).then(|| {
+            "Give a reason with no address in it, since the audit trail keeps it.".to_owned()
+        })
+    })
+}
+
+/// The server the pages are about, as far as the commands on them go: each must be for it, and for
+/// no other.
+#[derive(Clone, Copy, Debug)]
+struct Server {
+    /// Whether it is the local stack's, and so not production's or a restore drill's.
+    local: bool,
+}
+
+impl Server {
+    /// The one whose pages are at this address.
+    fn at(origin: &str) -> Self {
+        let local = Url::parse(origin).is_ok_and(|url| match url.host() {
+            Some(Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        });
+        Self { local }
+    }
+
+    /// What runs an operator command.
+    fn operator(self) -> &'static str {
+        match self.local {
+            true => "bin/dev operator",
+            false => "bin/operator",
+        }
+    }
+
+    /// What prints the outbound Postfix's log.
+    fn log(self) -> &'static str {
+        match self.local {
+            true => "bin/dev logs --follow=false outbound",
+            false => "sudo journalctl -u posthouse-postfix-outbound",
+        }
+    }
+
+    /// The same, with the time in UTC on every line.
+    fn timed_log(self) -> &'static str {
+        match self.local {
+            true => "bin/dev logs --follow=false --timestamps outbound",
+            false => "sudo journalctl -u posthouse-postfix-outbound --utc -o short-iso",
+        }
+    }
+
+    /// What says whether the outbound Postfix is running, and what it says if so.
+    fn running(self) -> (&'static str, &'static str) {
+        match self.local {
+            true => (
+                "docker compose -f infra/local/compose.yml exec outbound postfix status",
+                "is running",
+            ),
+            false => ("systemctl is-active posthouse-postfix-outbound", "active"),
+        }
+    }
+
+    /// What runs `grep` on the server.
+    fn grep(self) -> &'static str {
+        match self.local {
+            true => "docker compose -f infra/local/compose.yml exec outbound grep",
+            false => "sudo grep",
+        }
+    }
+
+    /// Every folder where the outbound Postfix keeps a message it has yet to deliver.
+    fn queue(self) -> &'static str {
+        match self.local {
+            true => "/var/spool/postfix/{incoming,active,deferred,hold}",
+            false => "/var/spool/postfix-outbound/{incoming,active,deferred,hold}",
+        }
+    }
+}
+
 const NOBODY: PageError = PageError::new(
     StatusCode::FORBIDDEN,
     "Tailscale didn't say who you are. Open this page from a device that is signed in to Tailscale as you: a tagged device belongs to nobody.",
@@ -200,7 +281,9 @@ async fn guard(
 ) -> Response {
     let mut response = match admit(&request, &settings) {
         Ok(operator) => {
-            request.extensions_mut().insert(operator);
+            let extensions = request.extensions_mut();
+            extensions.insert(operator);
+            extensions.insert(Server::at(&settings.origin));
             next.run(request).await
         }
         Err(refusal) => refusal.into_response(),

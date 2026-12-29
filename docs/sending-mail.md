@@ -121,8 +121,8 @@ They are run with the server's own program and its settings:
 | `posthouse-server set-daily-limit <Workspace> <recipients>\|normal <reason>` | Sets the Workspace's own [daily limit](#the-daily-limit), or gives it the server's again. |
 | `posthouse-server send-file <From Address> <file>` | Sends a message file. Lines that end in LF alone are given CRLF first. |
 | `posthouse-server list-uncertain` | Lists the [uncertain Deliveries](#uncertain-deliveries), with no addresses. |
-| `posthouse-server resend-delivery <Delivery>:<handover> <reason>` | Sends an uncertain one again. |
-| `posthouse-server close-delivery <Delivery>:<handover> sent\|not-sent <reason>` | Closes an uncertain one, as handed over or as failed. If as failed, [its sender is told](#telling-the-sender). |
+| `posthouse-server resend-delivery <Delivery>:<handover> <reason>` | Sends an uncertain one again. The reason can't hold an address. |
+| `posthouse-server close-delivery <Delivery>:<handover> sent\|not-sent <reason>` | Closes an uncertain one, as handed over or as failed. If as failed, [its sender is told](#telling-the-sender). The reason can't hold an address. |
 | `posthouse-server list-suppressed <Workspace>` | Lists the Workspace's [Suppressed addresses](#suppressed-addresses), the oldest first, with when each was suppressed. |
 | `posthouse-server clear-suppressed <Workspace> <address> <reason>` | Lets the Workspace send to that address again. The reason can't hold an address. |
 | `posthouse-server add-own-domain <Address> <Sign-in address> <reason>` | Adds `posthouse.email` in a new Workspace for a User who is here already, and prints what its DNS needs ([the steps](../infra/dns/README.md#posthouseemails-own-mail)). It is refused if the Domain is here already, or if the User has no Domain past Unverified, since anyone could have signed up with that address. |
@@ -148,8 +148,10 @@ With `bin/dev serve` running, `bin/dev admin` serves the same pages at
 http://localhost:8091/sending.
 
 **Sending** says whether sending is on, since when, and who turned it on and why. If it is off, it
-says why, and what to do before it is turned on. Then come how many Deliveries are uncertain and
-how many wait, and the uncertain ones.
+says why, and what to do before it is turned on. The command it gives for that is `bin/dev operator`
+on the local stack's page. On any other it is `bin/operator`, which always acts on production, and
+the page says to run it only if the page is production's. Then come how many Deliveries are uncertain
+and how many wait, and the uncertain ones.
 
 The code is in `crates/server/src/admin/sending.rs` and `crates/server/src/admin/suppressed.rs`.
 
@@ -193,11 +195,12 @@ sending is off then as well.
    listed, since it may have been tried several times after the backup. A resend
    uses those numbers again, so later the log can have two messages with one name:
    if either was taken, it has gone. If the log was lost with the server, nobody
-   can know: close it as not sent, unless a second copy does less harm than none.
+   can know: close it as not sent, unless a second copy does less harm than none. Whatever you
+   looked up before the restore, look up again.
    The sender is then told that, as far as we can tell, it didn't arrive. More may
    come as Devices sync, [each with an alert](#one-a-device-tried-before-a-restore).
-4. Run `turn-sending-on "restored on <date>"`. It says how many Deliveries were
-   waiting: those made since the restore, and any sent again in step 3.
+4. If this is production's server, run `bin/operator turn-sending-on "restored on <date>"`. It says
+   how many Deliveries were waiting: those made since the restore, and any sent again in step 3.
 
 On a restore drill's server, stop after step 2.
 
@@ -434,7 +437,7 @@ Postfix may or may not have the message, so only Joel can say what to do.
 own, with the steps below that are for it, and a button for each choice: send it again, close it as
 sent, or close it as not sent. Each needs a reason, which the [audit trail](audit-trail.md) keeps
 with who gave it, and none can be undone. The page of one that is settled already says how, when, and
-who did it and why, or that Postfix's word settled it and nobody did.
+who did it and why, if the audit trail has it, or that Postfix's word settled it and nobody did.
 
 The page and Postfix's log name each one by the Delivery's ID and which handover is in doubt. So does
 `list-uncertain`, for settling them with `resend-delivery` and `close-delivery`:
@@ -447,25 +450,72 @@ The page and Postfix's log name each one by the Delivery's ID and which handover
 [steps of its own](#one-a-device-tried-before-a-restore).** Don't settle it by these. It may have
 gone under another ID, so finding no line with its name proves nothing.
 
-1. Look for that name in the outbound Postfix's log (locally,
-   `bin/dev logs outbound`; in production,
-   `sudo journalctl -u posthouse-postfix-outbound`). Postfix logs it with its own queue ID as it reads
-   the message:
+The page gives each command below as it is for the server it is about. These are production's. On
+the local stack, Postfix's log is `bin/dev logs outbound`.
+
+1. Look for the Delivery's ID in the outbound Postfix's log, with any handover number:
+
+   ```sh
+   sudo journalctl -u posthouse-postfix-outbound | grep <Delivery ID>
+   ```
+
+   Postfix logs it with its own queue ID as it reads the message. So this line alone proves nothing,
+   since Postfix doesn't have the whole message yet:
 
    ```
    postfix/cleanup[323]: 4jtsmw4D7PzBYjv: info: header X-Posthouse-Delivery: 5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:1
    ```
-2. Look for the lines with that queue ID. **`(queue active)` means Postfix took
-   it:** close it as sent. `removed (canceled)`, or neither, or no line with the
-   name at all, means it didn't: resend it, or close it as not sent, which
-   [tells its sender](#telling-the-sender). The header line alone proves nothing,
-   since Postfix logs it before it has the whole message. Nor does finding no line,
-   unless the log goes back to before the Delivery was made: it
-   [keeps 30 days at most](#its-log).
+2. Look for the lines with each queue ID. **`(queue active)` for any of them means Postfix took
+   it:** close it as sent.
+3. **Otherwise, check all of these before you conclude that it didn't.** `removed (canceled)`, neither
+   of the two, or no line with the ID is no proof by itself. Postfix says that it has a message before
+   it logs `(queue active)`. If it stops between the two, the message waits in its queue, and goes
+   once it starts again. A crash can also lose the last lines of the log.
+   - **Postfix is running now.** This must say `active`. If it doesn't, start it, and begin again:
+
+     ```sh
+     systemctl is-active posthouse-postfix-outbound
+     ```
+   - **Its queue doesn't hold the message.** This must print nothing. If it prints a file, don't
+     settle the Delivery yet, and begin again in a few minutes:
+
+     ```sh
+     sudo grep -rlF <Delivery ID> /var/spool/postfix-outbound/{incoming,active,deferred,hold}
+     ```
+
+     It looks in the files since `postqueue -c /etc/postfix-outbound -p`, which lists the queue,
+     doesn't show the Delivery's ID.
+   - **The log is the one of the server that handed it over, and goes back to before the Delivery was
+     made.** It [keeps 30 days at most](#its-log), and a new server begins an empty one. Even if it
+     has a line, it can lack an earlier handover's. This shows when it begins:
+
+     ```sh
+     sudo journalctl -u posthouse-postfix-outbound --utc -o short-iso | head -n 2
+     ```
+   - **Postfix didn't stop, crash or start about when the message was handed over, and the log has no
+     gap then.** That was just before the Delivery came to be uncertain, unless a restore made it so.
+     Then it can be any time since it was made:
+
+     ```sh
+     sudo journalctl -u posthouse-postfix-outbound --utc -o short-iso \
+       | grep -E 'Boot|daemon started|terminating|exited|fatal|panic'
+     ```
+4. **If every one is so, Postfix didn't take it:** resend it, or close it as not sent, which
+   [tells its sender](#telling-the-sender). **If any isn't, or you can't tell, nobody can know:**
+   close it as not sent, unless a second copy does less harm than none.
 
 The page and the commands settle only the handover they name, and only while that one is
 uncertain. So two people who settle the same one can't send it twice, even if it
 has been resent and is uncertain again. Resending starts its 5 days again.
+
+**What was looked up before a restore says nothing after it.** The backup can have as uncertain a
+Delivery that has been sent again since. So a page names the [History](../GLOSSARY.md#sync) it was
+made in, and settles nothing in another: it says that the database was restored, and to look at the
+log again. The commands can't tell, since `list-uncertain` gives no History. If the database has been
+restored since you ran it, run it again, and look each one up again, before you settle any.
+
+**A reason can't have an `@` in it,** on the page or in a command, since the audit trail keeps it and
+must never say who a message was to ([ADR 0028](adr/0028-operators-actions-audited-by-code.md)).
 
 The ID is in the message each recipient gets, and in a bounce, which gives the
 message's headers back.
@@ -503,15 +553,24 @@ before it could.
 To settle one, look for a handover that the database knows nothing of:
 
 1. Look for this Delivery's own ID in Postfix's log, with any handover number. If there is one with
-   `(queue active)`, close it as sent: it was resent, and a later restore lost that.
+   `(queue active)`, close it as sent: it was resent, and a later restore lost that. **If no restore
+   is on record, stop here, and unless it went, close it as not sent.**
 2. **Make sure the log is all there.** Every restore that the page names lost some time:
-   from the moment its backup went back to, until the restore. The log must have the whole of each.
-   See when it begins, with
-   `sudo journalctl -u posthouse-postfix-outbound -o short-iso | head -n 2`. It keeps 30 days and
+   from the moment its backup went back to, until the restore. The log must have the whole of each,
+   and be the one of the server that was sending then.
+   See when it begins, as [above](#uncertain-deliveries). It keeps 30 days and
    1 GB at most, a new server begins an empty one, and a Mac can send what has waited for 90 days.
-   **If any of it is missing, or no restore is on record, stop here and close it as not sent.** A
+   Nor may Postfix have stopped, crashed or started in any of those times, or the log have a gap in
+   them, and it must be running now, all as above.
+   **If any of this isn't so, or you can't tell, stop here and close it as not sent.** A
    log that shows nothing because it is gone looks the same as one where nothing went.
-3. For each of those times, list the IDs in the `X-Posthouse-Delivery` lines. There may be none.
+3. For each of those times, list the IDs in the `X-Posthouse-Delivery` lines. There may be none. Add
+   any that Postfix's queue still holds:
+
+   ```sh
+   sudo grep -rhao 'X-Posthouse-Delivery: [0-9a-f:-]*' \
+     /var/spool/postfix-outbound/{incoming,active,deferred,hold}
+   ```
 4. Look each up in `deliveries`. One that isn't there was made after the backup, and may be this
    message under its first ID.
 5. If every one is there, or there were none, this message never went: resend it. If any isn't, the

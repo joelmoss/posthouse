@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::audit::Actor;
-use crate::deliver::{Refused, Settle};
+use crate::audit::{self, Actor};
+use crate::deliver::{Refused, Settle, Settling};
 use crate::state::{self, Settings};
 use crate::suppressed::{self, Which};
 use crate::{daily_limit, db, deliver, own_domain, sending};
@@ -148,6 +148,14 @@ async fn find(workspace: &str) -> Result<(PgPool, Uuid), Box<dyn Error>> {
     Ok((db, id))
 }
 
+/// The reason for a change to do with somebody's mail, as the audit trail keeps it.
+fn about_mail(reason: &str) -> Result<String, Box<dyn Error>> {
+    if audit::names_an_address(reason) {
+        return Err("give a reason with no address in it, since the audit trail keeps it".into());
+    }
+    one_line(reason)
+}
+
 /// The reason as the audit trail keeps it.
 fn one_line(reason: &str) -> Result<String, Box<dyn Error>> {
     let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -169,13 +177,14 @@ async fn list_uncertain() -> Result<String, Box<dyn Error>> {
 /// Settles the Delivery `named`, as `list-uncertain` and Postfix's log name
 /// it.
 async fn settle(named: &str, how: Settle, reason: &str) -> Result<String, Box<dyn Error>> {
-    let reason = one_line(reason)?;
+    let reason = about_mail(reason)?;
     let (id, handover) = named
         .split_once(':')
         .and_then(|(id, handover)| Some((id.parse::<Uuid>().ok()?, handover.parse().ok()?)))
         .ok_or("name the Delivery as list-uncertain does, <Delivery ID>:<handover>")?;
     let acting = Actor::Operator(reason).into();
-    if !deliver::settle(&db::connect().await?, id, handover, how, &acting).await? {
+    let settled = deliver::settle(&db::connect().await?, id, handover, how, None, &acting).await?;
+    if settled != Settling::Done {
         return Err(
             "nothing changed: that handover isn't uncertain, or isn't any more. \
              See list-uncertain."
@@ -204,10 +213,7 @@ async fn clear_suppressed(
     address: &str,
     reason: &str,
 ) -> Result<String, Box<dyn Error>> {
-    // The audit trail keeps the reason, and must never say who a message was to.
-    if reason.contains('@') {
-        return Err("give a reason with no address in it, since the audit trail keeps it".into());
-    }
+    let reason = about_mail(reason)?;
     // As bin/operator gives it, since the server's own log keeps what is on the command line.
     let mut typed = String::new();
     if address == "-" {
@@ -221,7 +227,7 @@ async fn clear_suppressed(
     if address.is_empty() {
         return Err("give an address to clear".into());
     }
-    let (db, id, reason) = prepare(workspace, reason).await?;
+    let (db, id) = find(workspace).await?;
     let acting = Actor::Operator(reason).into();
     Ok(
         if suppressed::clear(&db, id, Which::Address(address), &acting).await? {

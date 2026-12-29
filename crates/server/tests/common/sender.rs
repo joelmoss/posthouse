@@ -2,11 +2,11 @@
 
 use super::checks::StandIns;
 use super::mail::{label, mailbox, primary_address, workspace};
-use super::postfix::Postfix;
+use super::postfix::{OnData, Postfix};
 use super::setup;
 use posthouse_server::audit::Actor;
 use posthouse_server::daily_limit::DailyLimits;
-use posthouse_server::deliver::{self, Edge, Refused, Settle};
+use posthouse_server::deliver::{self, Edge, Refused, Settle, Settling};
 use posthouse_server::dkim::{KEY_BITS, MasterKey, Sealed, signing::SIGNING};
 use posthouse_server::jobs::{self, Kinds, Ran};
 use posthouse_server::rspamd::Rspamd;
@@ -242,12 +242,27 @@ impl Sender {
         .unwrap();
     }
 
+    /// A Delivery that is uncertain as of its first handover.
+    pub async fn uncertain(&self) -> Uuid {
+        let delivery = self.send(MESSAGE).await.unwrap();
+        self.postfix.on_data(OnData::CloseAfter);
+        // Other jobs may be due before it.
+        for _ in 0..5 {
+            self.work_again().await;
+            if self.state(delivery).await != "waiting" {
+                break;
+            }
+        }
+        assert_eq!(self.state(delivery).await, "uncertain", "after 5 runs");
+        self.postfix.on_data(OnData::Take);
+        delivery
+    }
+
     /// Settles the Delivery as Joel would, and says whether it did.
     pub async fn settle(&self, delivery: Uuid, handover: i32, how: Settle) -> bool {
         let acting = Actor::Operator("looked in the log".into()).into();
-        deliver::settle(&self.db, delivery, handover, how, &acting)
-            .await
-            .unwrap()
+        let settled = deliver::settle(&self.db, delivery, handover, how, None, &acting).await;
+        settled.unwrap() == Settling::Done
     }
 
     /// Runs SQL that sets up a fault, or takes one away.
