@@ -818,10 +818,9 @@ async fn a_send_given_up_is_no_second_message_when_it_is_sent_from_the_notice() 
         assert_eq!(dropped.len(), 1);
         let open = dropped[0].draft.clone().unwrap();
         assert_eq!(open.content, letter("hello"));
-        // The answer to its save may have said so already.
+        // The answer to its save may have said so already, if it was quick.
         let is_known = dropped[0].reason == DropReason::SentElsewhere;
-        println!("too old: {is_too_old}, deleted: {is_deleted}, known: {is_known}");
-        assert_eq!(is_known, is_too_old && is_deleted);
+        assert!(!is_known || (is_too_old && is_deleted));
         if !is_known {
             mac.send(open.id).await.unwrap();
             mac.settle().await;
@@ -2282,4 +2281,39 @@ async fn wait_at_random(mut random: fastrand::Rng) {
         mac.settle().await;
         assert_eq!(mac.went_out(), [""; 0], "it was sent already");
     }
+}
+
+/// As `a_send_given_up_is_no_second_message_when_it_is_sent_from_the_notice`, but the answer that
+/// says another Mac had sent it comes only once it has been sent again from the notice.
+#[tokio::test(start_paused = true)]
+async fn a_send_from_the_notice_goes_nowhere_when_the_answer_comes_after_it() {
+    let mac = Mac::new().await;
+    let draft = mac.saved("hello").await;
+    let message = mac.message(draft);
+    mac.server
+        .fail_always(sends, Duration::ZERO, Some((500, None)));
+    mac.send(draft).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    send_elsewhere(&mac, message);
+    mac.server.delete(mac.mailbox, message);
+    mac.engine.sync_now();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(mac.waits(), [message]);
+    mac.clock.sleep_through(Duration::from_secs(91 * 86_400));
+    let (saving, go_on) = mac.server.gate(saves);
+    mac.server.recover();
+    mac.engine.sync_now();
+    saving.await.unwrap();
+    let dropped = mac.dropped();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].reason, DropReason::TooOld);
+    let open = dropped[0].draft.clone().unwrap();
+    mac.send(open.id).await.unwrap();
+    go_on.send(()).unwrap();
+    mac.settle().await;
+    let dropped = mac.dropped();
+    assert_eq!(mac.went_out(), [""; 0]);
+    assert_eq!(dropped.len(), 1);
+    assert!(says_sent(&dropped[0].reason), "{dropped:?}");
+    mac.assert_kept_as_draft("hello");
 }
