@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::audit::Actor;
 use crate::deliver::{Refused, Settle};
 use crate::state::{self, Settings};
-use crate::{daily_limit, db, deliver, own_domain, sending, suppressed};
+use crate::suppressed::{self, Which};
+use crate::{daily_limit, db, deliver, own_domain, sending};
 
 pub const USAGE: &str = "       posthouse-server turn-sending-on <reason>
        posthouse-server allow-sending <workspace ID or Domain> <reason>
@@ -173,7 +174,8 @@ async fn settle(named: &str, how: Settle, reason: &str) -> Result<String, Box<dy
         .split_once(':')
         .and_then(|(id, handover)| Some((id.parse::<Uuid>().ok()?, handover.parse().ok()?)))
         .ok_or("name the Delivery as list-uncertain does, <Delivery ID>:<handover>")?;
-    if !deliver::settle(&db::connect().await?, id, handover, how, &reason).await? {
+    let acting = Actor::Operator(reason).into();
+    if !deliver::settle(&db::connect().await?, id, handover, how, &acting).await? {
         return Err(
             "nothing changed: that handover isn't uncertain, or isn't any more. \
              See list-uncertain."
@@ -220,11 +222,14 @@ async fn clear_suppressed(
         return Err("give an address to clear".into());
     }
     let (db, id, reason) = prepare(workspace, reason).await?;
-    Ok(if suppressed::clear(&db, id, address, &reason).await? {
-        format!("Workspace {id} may send to that address again.")
-    } else {
-        format!("That isn't a Suppressed address of Workspace {id}, so nothing changed.")
-    })
+    let acting = Actor::Operator(reason).into();
+    Ok(
+        if suppressed::clear(&db, id, Which::Address(address), &acting).await? {
+            format!("Workspace {id} may send to that address again.")
+        } else {
+            format!("That isn't a Suppressed address of Workspace {id}, so nothing changed.")
+        },
+    )
 }
 
 async fn add_own_domain(

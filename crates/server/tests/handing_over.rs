@@ -607,8 +607,8 @@ async fn settling_records_the_reason_and_no_address(db: PgPool) {
             entries,
             [(
                 "operator: looked in the log".to_owned(),
-                json!({ "state": "uncertain" }),
-                json!({ "state": state })
+                json!({ "state": "uncertain", "handovers": 1 }),
+                json!({ "state": state, "handovers": 1 })
             )]
         );
     }

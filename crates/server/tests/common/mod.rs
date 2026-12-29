@@ -1,6 +1,7 @@
 //! What the API tests share: the app as a client sees it, and Users to sign in.
 #![allow(dead_code)]
 
+pub mod admin;
 pub mod checks;
 pub mod device;
 pub mod live;

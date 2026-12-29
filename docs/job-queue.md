@@ -62,13 +62,13 @@ server refuses the request, changes nothing and writes no audit entry. As the
 job died, its Delivery was settled as failed or uncertain, and the job does
 nothing for one in either state.
 
-The page names the Delivery by its ID and handover, as `list-uncertain` and
-Postfix's log do. One that was never handed over has only its ID. The page says
+The page names the Delivery by its ID and handover, as Postfix's log and
+`list-uncertain` do. One that was never handed over has only its ID. The page says
 what state the Delivery is in now, and what to do:
 
 | The Delivery is | What to do |
 | --- | --- |
-| Uncertain | Postfix may or may not have the message. Check Postfix's log before you resend it, or the message could be sent twice. The steps are in [sending mail](sending-mail.md#uncertain-deliveries). |
+| Uncertain | Postfix may or may not have the message. The page links to [the Delivery's own](sending-mail.md#uncertain-deliveries), which says how to find out, and settles it. |
 | Failed, and never handed over | It was not sent, and won't be tried again. The message has to be sent afresh. |
 | Failed, after a handover | It won't be tried again, but Postfix may have the message: it may have been closed as not sent with no log to check, or its answer came too late. Look for the Delivery's ID, with any handover number, in Postfix's log and the server's errors before you send the message afresh, or it could be sent twice. |
 | Handed over | Nothing. Postfix has the message. |

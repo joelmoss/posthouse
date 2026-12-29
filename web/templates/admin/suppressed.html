@@ -1,0 +1,63 @@
+{% extends "admin/layout.html" %}
+{# An address is only ever a heading here: never in a link, a form or the title. #}
+{% block title %}Suppressed addresses{% endblock %}
+{% block on_suppressed %} aria-current="page"{% endblock %}
+{% block content %}
+<h1>Suppressed addresses</h1>
+<p class="lede">Addresses a Workspace can't send to, since our mail server reported that they don't exist. Times are in UTC.</p>
+{% if done %}<p class="notice good" role="status">The Workspace can send to that address again.</p>{% endif %}
+{% if already %}<p class="notice" role="alert">That one had been cleared already, so nothing was changed.{% if let Some(listed) = listed %} The <a href="/audit?workspace={{ listed.workspace_id }}&amp;table=suppressed_addresses">audit trail</a> says who cleared it and why.{% endif %} If its address is still listed, it has been suppressed again since.</p>{% endif %}
+<form method="get" action="/suppressed">
+  <div class="field{% if error.is_some() %} invalid{% endif %}">
+    <label for="workspace">Workspace</label>
+    {# The pattern keeps an address out of the page's own address. #}
+    <input id="workspace" name="workspace" value="{{ asked }}" autocomplete="off" autocapitalize="none" spellcheck="false" required
+           pattern="[^@]*" title="A Workspace's ID or Domain, with no address"
+           aria-describedby="workspace-hint{% if error.is_some() %} workspace-error{% endif %}"{% if error.is_some() %} aria-invalid="true" autofocus{% endif %}>
+    <p class="hint" id="workspace-hint">Its ID, or one of its Domains that is past Unverified, such as example.com.</p>
+    {% if let Some(error) = error %}<p class="error" id="workspace-error" role="alert">{{ error }}</p>{% endif %}
+  </div>
+  <button type="submit">Show its addresses</button>
+</form>
+{% if let Some(listed) = listed %}
+<section class="results" aria-labelledby="listed-title">
+  <h2 id="listed-title" class="named">{{ listed.workspace }}</h2>
+  {% if listed.addresses.is_empty() %}<p class="nothing">{% if listed.page > 1 %}There are no more Suppressed addresses.{% else %}This Workspace has no Suppressed addresses.{% endif %}</p>{% endif %}
+  {% for one in listed.addresses %}
+  {% let refused = refused_for(one.id) %}
+  <article class="item" aria-labelledby="address-{{ one.id }}">
+    <header class="item-head">
+      <h3 id="address-{{ one.id }}">{{ one.address }}</h3>
+    </header>
+    <dl class="entries">
+      <div class="field-row"><dt>Suppressed since</dt><dd>{{ one.since }}</dd></div>
+    </dl>
+    <details class="changes"{% if refused.is_some() %} open{% endif %}>
+      <summary aria-describedby="address-{{ one.id }}">Clear it</summary>
+      <form method="post" action="/suppressed/{{ one.id }}/clear">
+        <p>The Workspace can send to it again. If our mail server reports again that it doesn't exist, it is suppressed again.</p>
+        <input type="hidden" name="workspace" value="{{ listed.workspace_id }}">
+        <input type="hidden" name="page" value="{{ listed.page }}">
+        <div class="field{% if refused.is_some() %} invalid{% endif %}">
+          <label for="reason-{{ one.id }}">Reason for clearing it</label>
+          <input id="reason-{{ one.id }}" name="reason" value="{% if let Some(refused) = refused %}{{ refused.reason }}{% endif %}" maxlength="{{ reason_length() }}" autocomplete="off" required
+                 aria-describedby="hint-{{ one.id }}{% if refused.is_some() %} error-{{ one.id }}{% endif %}"{% if refused.is_some() %} aria-invalid="true" autofocus{% endif %}>
+          <p class="hint" id="hint-{{ one.id }}">Kept in the audit trail with your name, so it can't have an address in it.</p>
+          {% if let Some(refused) = refused %}<p class="error" id="error-{{ one.id }}" role="alert">{{ refused.error }}</p>{% endif %}
+        </div>
+        <button type="submit">Clear this address</button>
+      </form>
+    </details>
+  </article>
+  {% endfor %}
+  {% if listed.page > 1 || listed.more %}
+  <nav class="paging" aria-label="More Suppressed addresses">
+    {% if listed.page > 1 %}<a class="button secondary" href="/suppressed?workspace={{ listed.workspace_id }}&amp;page={{ listed.page - 1 }}">Back</a>{% endif %}
+    {% if listed.more %}<a class="button secondary" href="/suppressed?workspace={{ listed.workspace_id }}&amp;page={{ listed.page + 1 }}">More</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% else if error.is_none() %}
+<p class="nothing asked">Give a Workspace to see its Suppressed addresses.</p>
+{% endif %}
+{% endblock %}

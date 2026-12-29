@@ -1,79 +1,30 @@
 //! The admin pages (docs/adr/0029): who is let in, the audit trail's filters,
-//! the job queue, running a dead job again, and deciding a Review.
+//! the job queue, running a dead job again, and deciding a Review. What settles Deliveries and
+//! clears Suppressed addresses is in `admin_sending.rs`.
 
 mod common;
 
-use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use common::admin::{OPERATOR, ORIGIN, assert_in_order, from, open, pages, post_reason};
 use common::reports::{Listening, NO_SUCH, report_on};
 use common::reviews;
 use common::sender::{MESSAGE, Sender};
 use common::web::{Page, load, sign_up};
 use common::{PASSWORD, app, setup};
-use posthouse_server::admin::{self, Listener, Settings};
+use posthouse_server::admin::{Listener, Settings};
 use posthouse_server::audit::{self, Actor};
 use posthouse_server::checks::reviews::{Reason, raise};
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, DELIVER_JOB, Settle};
 use posthouse_server::jobs::{self, Kinds, NewJob, Ran, RunAgain};
-use posthouse_server::state::{AppState, Settings as ServerSettings};
-use posthouse_server::{sending, suppressed};
+use posthouse_server::sending;
+use posthouse_server::suppressed::{self, Which};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
-
-const ORIGIN: &str = "https://mx1.example.ts.net:8443";
-const OPERATOR: &str = "operator@example.com";
-
-fn settings() -> Settings {
-    Settings {
-        socket: "/nowhere".into(),
-        origin: ORIGIN.into(),
-        logins: vec![OPERATOR.into()],
-    }
-}
-
-fn pages(db: &PgPool) -> Router {
-    let state = AppState::new(db.clone(), ServerSettings::default()).expect("valid settings");
-    admin::router(state, settings())
-}
-
-/// A request as `tailscale serve` passes it on from this person.
-fn from(login: &str, method: &str, path: &str) -> axum::http::request::Builder {
-    Request::builder()
-        .method(method)
-        .uri(path)
-        .header("tailscale-user-login", login)
-        .header("x-forwarded-for", "100.64.0.7")
-}
-
-async fn open(db: &PgPool, path: &str) -> Page {
-    let request = from(OPERATOR, "GET", path).body(Body::empty()).unwrap();
-    load(&pages(db), request).await
-}
-
-/// Submits a form that holds a reason, and the state its page showed if it names one.
-async fn post_reason(
-    db: &PgPool,
-    path: &str,
-    reason: &str,
-    seen: Option<&str>,
-    origin: Option<&str>,
-) -> Page {
-    let fields = [Some(("reason", reason)), seen.map(|seen| ("seen", seen))];
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(fields.into_iter().flatten())
-        .finish();
-    let mut request = from(OPERATOR, "POST", path)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-    if let Some(origin) = origin {
-        request = request.header(header::ORIGIN, origin);
-    }
-    load(&pages(db), request.body(Body::from(body)).unwrap()).await
-}
 
 async fn run_again_from(db: &PgPool, id: Uuid, reason: &str, origin: Option<&str>) -> Page {
     post_reason(db, &format!("/jobs/{id}/run-again"), reason, None, origin).await
@@ -449,7 +400,13 @@ async fn a_suppressed_address_shows_when_and_why_but_not_whose(db: PgPool) {
             .fetch_one(&db)
             .await
             .unwrap();
-    let cleared = suppressed::clear(&db, joel.workspace, "ann@example.org", "she is back").await;
+    let cleared = suppressed::clear(
+        &db,
+        joel.workspace,
+        Which::Address("ann@example.org"),
+        &Actor::Operator("she is back".into()).into(),
+    )
+    .await;
     assert!(cleared.unwrap());
 
     let page = open(&db, "/audit?table=suppressed_addresses").await;
@@ -647,11 +604,7 @@ async fn dead_deliver_page(db: &PgPool, id: Uuid, state: &str) -> String {
             page.text
         );
     }
-    for only_uncertain in [
-        "posthouse-server list-uncertain",
-        "Check Postfix's log before you resend it",
-        "docs/sending-mail.md",
-    ] {
+    for only_uncertain in ["href=\"/sending/", "Settle it on its own page"] {
         assert_eq!(
             page.text.contains(only_uncertain),
             state == "uncertain",
@@ -708,8 +661,11 @@ async fn a_dead_deliver_job_cannot_be_run_again(db: PgPool) {
         assert!(!page.contains("clean-up"), "{page}");
         assert!(page.contains(&delivery.to_string()), "{page}");
         for uncertain in deliver::list_uncertain(&db).await.unwrap() {
-            let name = format!("<code>{}:{}</code>", uncertain.id, uncertain.handover);
-            assert!(page.contains(&name), "{name}: {page}");
+            let name = format!("{}:{}", uncertain.id, uncertain.handover);
+            let settled_at = format!("href=\"/sending/{name}\"");
+            for shown in [format!("<code>{name}</code>"), settled_at] {
+                assert!(page.contains(&shown), "{shown}: {page}");
+            }
         }
         assert_refused(&joel, id).await;
     }
@@ -1166,18 +1122,6 @@ async fn review_of(db: &PgPool, name: &str, reason: Reason, details: Value) -> U
         .fetch_one(db)
         .await
         .unwrap()
-}
-
-/// Asserts that the page has each of these, one after another.
-#[track_caller]
-fn assert_in_order(page: &Page, wanted: &[&str]) {
-    let mut rest = page.text.as_str();
-    for wanted in wanted {
-        let Some((_, after)) = rest.split_once(wanted) else {
-            panic!("no {wanted:?} where it should be: {}", page.text);
-        };
-        rest = after;
-    }
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

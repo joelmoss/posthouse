@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_char(s.turned_on_at AT TIME ZONE 'UTC', $2) AS turned_on_at,\n                  (SELECT e.actor FROM audit_entries e\n                   WHERE e.table_name = 'sending_histories' AND e.row_id = h.id::text\n                     AND e.action = 'create'\n                   ORDER BY e.id DESC LIMIT 1) AS turned_on_by,\n                  EXISTS (SELECT 1 FROM histories o WHERE o.id <> h.id) AS \"restored!\",\n                  to_char(h.began_at AT TIME ZONE 'UTC', $2) AS \"began_at!\",\n                  to_char(h.began_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS \"began_on!\",\n                  (SELECT count(*) FROM deliveries WHERE state = 'uncertain') AS \"uncertain!\",\n                  (SELECT count(*) FROM deliveries WHERE state = 'waiting') AS \"waiting!\"\n           FROM histories h LEFT JOIN sending_histories s ON s.history_id = h.id\n           WHERE h.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "turned_on_at",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "turned_on_by",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "restored!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "began_at!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "began_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "uncertain!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "waiting!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "a89fc431f86304574ab8cd7008b3140a0666ef323442da2ebc43ed19035c91f1"
+}

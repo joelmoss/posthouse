@@ -12,7 +12,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Operator, REASON_LENGTH, wrong_with_reason};
+use super::{Operator, REASON_LENGTH, who_and_why, wrong_with_reason};
 use crate::checks::records::Stage;
 use crate::checks::reviews::{self, Decided, Decision, Hold, Reason, State as Progress};
 use crate::state::AppState;
@@ -76,10 +76,7 @@ impl Review {
 
     /// Who decided it, and why, as the admin pages record it.
     fn decided_by(&self) -> &str {
-        match &self.actor {
-            Some(actor) => actor.strip_prefix("operator: ").unwrap_or(actor),
-            None => "The audit trail no longer says.",
-        }
+        who_and_why(self.actor.as_deref())
     }
 
     fn reason(&self) -> Option<Reason> {

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM suppressed_addresses WHERE workspace_id = $1 AND (address = $2 OR id = $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "60ceb14fbdc7e9c78fa7bbb23a14968e41631f213a47e657b59d3ffb7b1d9b21"
+}

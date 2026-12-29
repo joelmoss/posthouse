@@ -10,8 +10,9 @@ use common::postfix::OnData;
 use common::reports::{Failed, Listening, NO_SUCH, postfix_report, report_on};
 use common::sender::{FROM, MESSAGE, Sender};
 use common::{mail, request, send, signed_in_user};
+use posthouse_server::audit::Actor;
 use posthouse_server::db::MIGRATOR;
-use posthouse_server::deliver::Settle;
+use posthouse_server::deliver::{self, Settle};
 use posthouse_server::ingest::{Ingest, Outcome};
 use posthouse_server::jobs::Ran;
 use posthouse_server::{history, sending};
@@ -594,7 +595,8 @@ async fn a_delivery_never_fails_without_its_report_to_come(db: PgPool) {
     )
     .await;
 
-    let settled = posthouse_server::deliver::settle(&db, delivery, 1, Settle::NotSent, "x").await;
+    let acting = Actor::Operator("x".into()).into();
+    let settled = deliver::settle(&db, delivery, 1, Settle::NotSent, &acting).await;
 
     assert!(settled.is_err());
     assert_eq!(joel.state(delivery).await, "uncertain");

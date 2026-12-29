@@ -33,8 +33,7 @@
   <p>{% if delivery.state.as_deref() == Some("waiting") %}Its Delivery is still waiting.{% else %}Its Delivery is marked as being handed over, but nobody has recorded how that went.{% endif %}
   {% if let Some(twin) = twin %}<a href="/jobs/{{ twin.id }}">Another job for it</a> is {% if twin.due %}due already{% else %}waiting, due {{ twin.run_at }}{% endif %}, and will deal with it.{% else %}The hourly clean-up will queue a new job for it.{% endif %} {% if delivery.state.as_deref() == Some("waiting") %}There is nothing to do here.{% else %}That job sends nothing: it makes the Delivery uncertain, unless Postfix's answer comes first. Look here again after it has run.{% endif %}</p>
   {% when Some("uncertain") %}
-  <p>Running it again would send nothing. Its Delivery is uncertain: Postfix may or may not have the message. <code>posthouse-server list-uncertain</code>, run on the server, lists it by the name above.</p>
-  <p>Check Postfix's log before you resend it, or the message could be sent twice. The steps are in <code>docs/sending-mail.md</code>, under “Uncertain Deliveries”.</p>
+  <p>Running it again would send nothing. Its Delivery is uncertain: Postfix may or may not have the message. <a href="/sending/{{ delivery.name() }}">Settle it on its own page</a>, which says how to find out what happened.</p>
   {% when Some("failed") %}
   {% if delivery.never_handed_over() %}
   <p>Running it again would send nothing. Its Delivery failed, and was not sent. It won't be tried again, so the message has to be sent afresh.</p>

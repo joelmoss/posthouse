@@ -135,6 +135,24 @@ writes no entry.
 The code is in `crates/server/src/operator.rs`,
 `crates/server/src/sending.rs` and `crates/server/src/own_domain.rs`.
 
+### The admin pages
+
+[Uncertain Deliveries](#uncertain-deliveries) are settled, and
+[Suppressed addresses](#suppressed-addresses) cleared, on the admin pages. The commands do the same,
+by the same code, and are the other way when the pages can't be reached. Everything else is a
+command only, turning sending on included.
+
+Open `https://<the server's tailnet name>:8443/sending`, or `/suppressed`, from a device signed in
+to Tailscale as someone allowed in ([ADR 0029](adr/0029-admin-pages-behind-tailscale-serve.md)).
+With `bin/dev serve` running, `bin/dev admin` serves the same pages at
+http://localhost:8091/sending.
+
+**Sending** says whether sending is on, since when, and who turned it on and why. If it is off, it
+says why, and what to do before it is turned on. Then come how many Deliveries are uncertain and
+how many wait, and the uncertain ones.
+
+The code is in `crates/server/src/admin/sending.rs` and `crates/server/src/admin/suppressed.rs`.
+
 ### Turning sending on
 
 **Sending is off on a new server, and after every restore.** A backup can list as
@@ -169,7 +187,7 @@ sending is off then as well.
    Don't turn sending on yet.
 2. Read the alert, "the database was restored". Its `uncertain` is how many
    Deliveries to settle.
-3. Run `list-uncertain`, and settle each one, as
+3. Open [Sending](#the-admin-pages) on the admin pages, and settle each Delivery listed there, as
    [Uncertain Deliveries](#uncertain-deliveries) says. After a restore, look in
    Postfix's log for the Delivery's ID with any handover number, not only the one
    listed, since it may have been tried several times after the backup. A resend
@@ -412,8 +430,14 @@ minutes, which uses up no tries:
 ### Uncertain Deliveries
 
 Postfix may or may not have the message, so only Joel can say what to do.
-`list-uncertain` names each one as its log does, by the Delivery's ID and which
-handover is in doubt:
+[Sending](#the-admin-pages), on the admin pages, lists them, the oldest first. Each has a page of its
+own, with the steps below that are for it, and a button for each choice: send it again, close it as
+sent, or close it as not sent. Each needs a reason, which the [audit trail](audit-trail.md) keeps
+with who gave it, and none can be undone. The page of one that is settled already says how, when, and
+who did it and why, or that Postfix's word settled it and nobody did.
+
+The page and Postfix's log name each one by the Delivery's ID and which handover is in doubt. So does
+`list-uncertain`, for settling them with `resend-delivery` and `close-delivery`:
 
 ```
 5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:1  since 2026-12-22 11:08:16 UTC, Workspace …, recipients: 3
@@ -439,7 +463,7 @@ gone under another ID, so finding no line with its name proves nothing.
    unless the log goes back to before the Delivery was made: it
    [keeps 30 days at most](#its-log).
 
-A command settles only the handover it names, and only while that one is
+The page and the commands settle only the handover they name, and only while that one is
 uncertain. So two people who settle the same one can't send it twice, even if it
 has been resent and is uncertain again. Resending starts its 5 days again.
 
@@ -459,8 +483,9 @@ Delivery it makes now is uncertain from the start, as if at its first handover, 
 anything until Joel settles it.
 
 **It is marked wherever Joel looks,** since the ordinary steps would have him send a second copy.
-`first_tried_in` keeps the mark. The alert says that a Device first tried it before a restore, and
-so does `list-uncertain`, with when each restore since then was:
+`first_tried_in` keeps the mark. The alert says that a Device first tried it before a restore. So does
+[Sending](#the-admin-pages), and the Delivery's own page has the steps below in place of the ordinary
+ones, with when each restore since then was. `list-uncertain` says so too:
 
 ```
 5b0c7f0e-3b7a-4c52-9e64-d1a2b3c4d5e6:1  since 2026-12-22 11:08:16 UTC, Workspace …, recipients: 3
@@ -479,7 +504,7 @@ To settle one, look for a handover that the database knows nothing of:
 
 1. Look for this Delivery's own ID in Postfix's log, with any handover number. If there is one with
    `(queue active)`, close it as sent: it was resent, and a later restore lost that.
-2. **Make sure the log is all there.** Every restore that `list-uncertain` names lost some time:
+2. **Make sure the log is all there.** Every restore that the page names lost some time:
    from the moment its backup went back to, until the restore. The log must have the whole of each.
    See when it begins, with
    `sudo journalctl -u posthouse-postfix-outbound -o short-iso | head -n 2`. It keeps 30 days and
@@ -673,7 +698,13 @@ that would do harm, close it as not sent.
 ### Clearing one
 
 Someone whose address is right after all, such as one whose mailbox was made since, writes to
-`postmaster@posthouse.email`. Then:
+`postmaster@posthouse.email`. Then open [Suppressed addresses](#the-admin-pages) on the admin pages,
+give the Workspace, by its ID or a Domain past Unverified, and clear the address, with a reason. The
+address shows in that list and nowhere else: the page's own address and the form have only the ID of
+its row. An address suppressed again after it was cleared has a row of its own, so an old page never
+clears it.
+
+Or use the commands:
 
 ```sh
 bin/operator list-suppressed example.com
@@ -832,6 +863,8 @@ To see a report, send to `refused@example.org`, which the stand-in refuses.
 bin/dev operator list-suppressed smoke-sending.posthouse.test
 bin/dev operator clear-suppressed smoke-sending.posthouse.test refused@example.org "trying it out"
 ```
+
+Both can be done at http://localhost:8091/suppressed too, which `bin/dev admin` serves.
 
 To see a Delivery held, send with `bin/dev serve` stopped, run
 `bin/dev operator pause-sending`, and start the server. Nothing arrives until

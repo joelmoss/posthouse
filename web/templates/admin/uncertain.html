@@ -1,0 +1,99 @@
+{% extends "admin/layout.html" %}
+{% block title %}Uncertain Delivery{% endblock %}
+{% block on_sending %} aria-current="true"{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/sending">Sending</a></p>
+<h1 class="domain-name">Uncertain Delivery{% if delivery.first_tried_in.is_some() %} <span class="badge late">First tried before a restore</span>{% endif %}</h1>
+<p class="lede">Postfix may or may not have this message. Find out from its log, and then settle it. Times are in UTC.</p>
+<dl class="entries">
+  <div class="field-row"><dt>Name in the log</dt><dd class="copyable"><code>{{ delivery.id }}:{{ delivery.handover }}</code></dd></div>
+  <div class="field-row"><dt>Workspace</dt><dd><a href="/audit?workspace={{ delivery.workspace_id }}">{{ delivery.workspace }}</a></dd></div>
+  <div class="field-row"><dt>Recipients</dt><dd>{{ delivery.recipients }}</dd></div>
+  <div class="field-row"><dt>Made</dt><dd>{{ delivery.made_at }}</dd></div>
+  <div class="field-row"><dt>Uncertain since</dt><dd>{{ delivery.since }}</dd></div>
+</dl>
+{# Never both: the ordinary steps would have one first tried before a restore sent twice. #}
+<section class="again steps" aria-labelledby="find-out-title">
+  <h2 id="find-out-title">Find out what happened</h2>
+  {% if delivery.first_tried_in.is_some() %}
+  <p class="notice warning">A Device first tried to send this before the database was restored, so it may have gone under another ID. <strong>Not finding this one in the log proves nothing.</strong></p>
+  {% if delivery.restored_at.is_empty() %}
+  <p><strong>No restore is on record,</strong> so nobody can tell what to look for. After step 1, close it as not sent.</p>
+  {% else %}
+  <p>Each restore lost some time: from the moment its backup went back to, until the restore. These are the restores since it was first tried:</p>
+  <ul>
+    {% for at in delivery.restored_at %}<li>{{ at }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <ol>
+    <li>
+      <p>On the server, look for this Delivery's own ID in Postfix's log, with any number after it:</p>
+      <p class="copyable"><code>sudo journalctl -u posthouse-postfix-outbound | grep {{ delivery.id }}</code></p>
+      <p>Each line it finds has Postfix's queue ID, just before <code>: info:</code>. Look for that too. If a line with the queue ID says <code>(queue active)</code>, close this as sent.</p>
+    </li>
+    {% if !delivery.restored_at.is_empty() %}
+    <li>
+      <p>Make sure that the log has the whole of each time that a restore lost. This shows when it begins:</p>
+      <p class="copyable"><code>sudo journalctl -u posthouse-postfix-outbound -o short-iso | head -n 2</code></p>
+      <p><strong>If any of it is missing, stop here and close this as not sent.</strong> A log that shows nothing because it is gone looks the same as one where nothing went.</p>
+    </li>
+    <li><p>For each of those times, list the IDs in the lines with <code>X-Posthouse-Delivery</code>. There may be none.</p></li>
+    <li><p>Look each up in the database's table <code>deliveries</code>. One that isn't there was made after the backup, and may be this message under its first ID.</p></li>
+    <li><p>If every one is there, or there were none, this message never went: send it again. If any isn't, close this as not sent, unless that one's time or number of recipients rules it out.</p></li>
+    {% endif %}
+  </ol>
+  {% else %}
+  <ol>
+    <li>
+      <p>On the server, look for the Delivery's ID in Postfix's log:</p>
+      <p class="copyable"><code>sudo journalctl -u posthouse-postfix-outbound | grep {{ delivery.id }}</code></p>
+      <p>It finds a line for each time the message was handed over, with a number after the ID. Look at every one, whatever its number. Such a line alone proves nothing, since Postfix writes it before it has the whole message.</p>
+    </li>
+    <li>
+      <p>Each of those lines has Postfix's queue ID, just before <code>: info:</code>. Look for the other lines with it, putting it in place of <code>QUEUE_ID</code>:</p>
+      <p class="copyable"><code>sudo journalctl -u posthouse-postfix-outbound | grep QUEUE_ID</code></p>
+    </li>
+    <li>
+      <p>What they say decides it:</p>
+      <ul>
+        <li><strong><code>(queue active)</code>, for any of them:</strong> Postfix took the message. Close it as sent.</li>
+        <li><strong><code>removed (canceled)</code>, or neither, for every one:</strong> Postfix didn't take it. Send it again, or close it as not sent.</li>
+        <li><strong>No line with the Delivery's ID:</strong> Postfix didn't take it either, but only if the log goes back far enough, as below.</li>
+      </ul>
+    </li>
+    <li>
+      <p>If you found no line, see when the log begins:</p>
+      <p class="copyable"><code>sudo journalctl -u posthouse-postfix-outbound -o short-iso | head -n 2</code></p>
+      <p>It is enough if its first line is from before the Delivery was made, on {{ delivery.made_at }}. The log keeps 30 days at most, and a new server begins an empty one. If it doesn't go back that far, nobody can know: close it as not sent, unless a second copy does less harm than none.</p>
+    </li>
+  </ol>
+  {% endif %}
+</section>
+{% for choice in Choice::ALL %}
+<section class="again" aria-labelledby="{{ choice.as_str() }}-title">
+  {% match choice %}
+  {% when Choice::Resend %}
+  <h2 id="resend-title">Send it again</h2>
+  <p>The message goes to everyone it is to, once nothing holds it, such as sending being off. <strong>If it did go the first time, they all get a second copy.</strong> This can't be undone.</p>
+  {% when Choice::CloseAsSent %}
+  <h2 id="close-as-sent-title">Close it as sent</h2>
+  <p>Nothing more is sent, and its sender isn't told. <strong>If it didn't go, they won't find out from us.</strong> This can't be undone.</p>
+  {% when Choice::CloseAsNotSent %}
+  <h2 id="close-as-not-sent-title">Close it as not sent</h2>
+  <p>Nothing more is sent. <strong>Its sender is told</strong> that, as far as we can tell, it didn't reach anyone. This can't be undone.</p>
+  {% endmatch %}
+  <form method="post" action="/sending/{{ delivery.id }}:{{ delivery.handover }}/{{ choice.as_str() }}">
+    {% let error = error_for(choice) %}
+    <div class="field{% if error.is_some() %} invalid{% endif %}">
+      <label for="{{ choice.as_str() }}-reason">Reason for {% match choice %}{% when Choice::Resend %}sending it again{% when Choice::CloseAsSent %}closing it as sent{% when Choice::CloseAsNotSent %}closing it as not sent{% endmatch %}</label>
+      <input id="{{ choice.as_str() }}-reason" name="reason" value="{{ reason_for(choice) }}" maxlength="{{ reason_length }}" autocomplete="off" required
+             aria-describedby="{{ choice.as_str() }}-hint{% if error.is_some() %} {{ choice.as_str() }}-error{% endif %}"{% if error.is_some() %} aria-invalid="true" autofocus{% endif %}>
+      <p class="hint" id="{{ choice.as_str() }}-hint">Kept in the audit trail with your name.{% if choice == Choice::CloseAsNotSent %} The sender isn't told it.{% endif %} Leave out anything from a message, and every address.</p>
+      {% if let Some(error) = error %}<p class="error" id="{{ choice.as_str() }}-error" role="alert">{{ error }}</p>{% endif %}
+    </div>
+    <button type="submit" class="secondary">{% match choice %}{% when Choice::Resend %}Send it again{% when Choice::CloseAsSent %}Close it as sent{% when Choice::CloseAsNotSent %}Close it as not sent{% endmatch %}</button>
+  </form>
+</section>
+{% endfor %}
+{% endblock %}

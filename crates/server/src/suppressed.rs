@@ -12,7 +12,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::address::ignoring_case;
-use crate::audit::{self, Actor};
+use crate::audit::{self, Acting};
 
 /// Whether another server's refusal of a recipient by name says that the address doesn't exist. Our
 /// own port 25 is another server to Postfix. A reason of Postfix's own, with no reply to go by,
@@ -76,6 +76,7 @@ pub(crate) async fn among(
 
 /// One of a Workspace's, for the operator's screen and nowhere else.
 pub struct Suppressed {
+    pub id: Uuid,
     pub address: String,
     /// In UTC.
     pub since: String,
@@ -90,30 +91,77 @@ impl fmt::Display for Suppressed {
 
 /// The Workspace's, the oldest first.
 pub async fn list(db: &PgPool, workspace_id: Uuid) -> sqlx::Result<Vec<Suppressed>> {
+    let mut conn = db.acquire().await?;
+    page(&mut conn, workspace_id, None, 0, "YYYY-MM-DD HH24:MI:SS").await
+}
+
+/// Up to `limit` of the Workspace's, the oldest first. `times` is how to write a time, as
+/// Postgres's `to_char` takes it.
+pub(crate) async fn page(
+    conn: &mut PgConnection,
+    workspace_id: Uuid,
+    limit: Option<i64>,
+    offset: i64,
+    times: &str,
+) -> sqlx::Result<Vec<Suppressed>> {
     sqlx::query_as!(
         Suppressed,
-        r#"SELECT address,
-                  to_char(suppressed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "since!"
-           FROM suppressed_addresses WHERE workspace_id = $1 ORDER BY suppressed_at, address"#,
-        workspace_id
+        r#"SELECT id, address, to_char(suppressed_at AT TIME ZONE 'UTC', $4) AS "since!"
+           FROM suppressed_addresses WHERE workspace_id = $1 ORDER BY suppressed_at, address
+           LIMIT $2 OFFSET $3"#,
+        workspace_id,
+        limit,
+        offset,
+        times
     )
-    .fetch_all(db)
+    .fetch_all(conn)
     .await
 }
 
-/// Lets the Workspace send to this address again, for this reason, which the audit trail keeps
-/// without the address. Returns whether it was one of the Workspace's.
+/// How many of the Workspace's come before this one in [`page`], or nothing if it isn't there.
+pub(crate) async fn position(
+    conn: &mut PgConnection,
+    workspace_id: Uuid,
+    id: Uuid,
+) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar!(
+        r#"SELECT (SELECT count(*) FROM suppressed_addresses b
+                   WHERE b.workspace_id = a.workspace_id
+                     AND (b.suppressed_at, b.address) < (a.suppressed_at, a.address)) AS "before!"
+           FROM suppressed_addresses a WHERE a.workspace_id = $1 AND a.id = $2"#,
+        workspace_id,
+        id
+    )
+    .fetch_optional(conn)
+    .await
+}
+
+/// Which of a Workspace's to clear.
+#[derive(Clone, Copy)]
+pub enum Which<'a> {
+    Address(&'a str),
+    /// The one with this ID. An address that is suppressed again once it was cleared has another.
+    Id(Uuid),
+}
+
+/// Lets the Workspace send to this address again, as `acting` says, which gives the reason. The
+/// audit trail keeps that without the address. Returns whether it was one of the Workspace's.
 pub async fn clear(
     db: &PgPool,
     workspace_id: Uuid,
-    address: &str,
-    reason: &str,
+    which: Which<'_>,
+    acting: &Acting<'_>,
 ) -> sqlx::Result<bool> {
-    let mut tx = audit::begin(db, &Actor::Operator(reason.to_owned()).into()).await?;
+    let (address, id) = match which {
+        Which::Address(address) => (Some(ignoring_case(address)), None),
+        Which::Id(id) => (None, Some(id)),
+    };
+    let mut tx = audit::begin(db, acting).await?;
     let cleared = sqlx::query!(
-        "DELETE FROM suppressed_addresses WHERE workspace_id = $1 AND address = $2",
+        "DELETE FROM suppressed_addresses WHERE workspace_id = $1 AND (address = $2 OR id = $3)",
         workspace_id,
-        ignoring_case(address)
+        address,
+        id
     )
     .execute(&mut *tx)
     .await?;

@@ -18,7 +18,8 @@ use posthouse_server::daily_limit::DailyLimits;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{self, Refused, Settle};
 use posthouse_server::ingest::{Ingest, Outcome};
-use posthouse_server::{sending, suppressed};
+use posthouse_server::sending;
+use posthouse_server::suppressed::{self, Which};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;
@@ -547,7 +548,8 @@ async fn clearing_one_leaves_another_workspaces(db: PgPool) {
 }
 
 async fn clear(joel: &Sender, address: &str) -> bool {
-    suppressed::clear(&joel.db, joel.workspace, address, "he is back")
+    let acting = Actor::Operator("he is back".into()).into();
+    suppressed::clear(&joel.db, joel.workspace, Which::Address(address), &acting)
         .await
         .unwrap()
 }

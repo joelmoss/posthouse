@@ -170,7 +170,7 @@ const SHOWN: &[(&str, &[&str])] = &[
     ("sending_histories", &["history_id", "turned_on_at"]),
     // Written when an operator settles an uncertain one (`deliver::settle`).
     // The rest of a Delivery's row holds its envelope, or is of no use here.
-    ("deliveries", &["state"]),
+    ("deliveries", &["state", "handovers"]),
     // Written when a dead job is run again (`jobs::run_again`).
     ("jobs", &["kind", "attempts", "dead_at", "run_at"]),
 ];

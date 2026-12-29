@@ -244,7 +244,8 @@ impl Sender {
 
     /// Settles the Delivery as Joel would, and says whether it did.
     pub async fn settle(&self, delivery: Uuid, handover: i32, how: Settle) -> bool {
-        deliver::settle(&self.db, delivery, handover, how, "looked in the log")
+        let acting = Actor::Operator("looked in the log".into()).into();
+        deliver::settle(&self.db, delivery, handover, how, &acting)
             .await
             .unwrap()
     }

@@ -1,5 +1,5 @@
-//! The admin pages: the audit trail, the job queue and Reviews, for Posthouse's staff
-//! (docs/adr/0029).
+//! The admin pages: the audit trail, the job queue, Reviews, sending and Suppressed addresses, for
+//! Posthouse's staff (docs/adr/0029).
 //!
 //! They are served on a Unix socket of their own, never on a port, so nothing
 //! outside this machine can reach them, and neither can the public website.
@@ -14,6 +14,8 @@
 mod audit;
 mod jobs;
 mod reviews;
+mod sending;
+mod suppressed;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -132,6 +134,17 @@ fn wrong_with_reason(reason: &str, blank: &str) -> Option<String> {
     }
 }
 
+/// How the pages write a time, as Postgres's `to_char` takes it. Each is in UTC.
+const TIMES: &str = "FMDD Mon YYYY, HH24:MI:SS";
+
+/// Who made a change and why, from its entry in the audit trail.
+fn who_and_why(actor: Option<&str>) -> &str {
+    match actor {
+        Some(actor) => actor.strip_prefix("operator: ").unwrap_or(actor),
+        None => "The audit trail doesn't say.",
+    }
+}
+
 const NOBODY: PageError = PageError::new(
     StatusCode::FORBIDDEN,
     "Tailscale didn't say who you are. Open this page from a device that is signed in to Tailscale as you: a tagged device belongs to nobody.",
@@ -223,6 +236,11 @@ pub fn router(state: AppState, settings: Settings) -> Router {
             .route("/reviews", get(reviews::list))
             .route("/reviews/{id}", get(reviews::page))
             .route("/reviews/{id}/{decision}", post(reviews::decide))
+            .route("/sending", get(sending::list))
+            .route("/sending/{name}", get(sending::page))
+            .route("/sending/{name}/{choice}", post(sending::settle))
+            .route("/suppressed", get(suppressed::list))
+            .route("/suppressed/{id}/clear", post(suppressed::clear))
             .route("/assets/admin.css", get(stylesheet))
             .merge(look())
             .fallback(async || {

@@ -1,0 +1,53 @@
+{% extends "admin/layout.html" %}
+{% block title %}Sending{% endblock %}
+{% block on_sending %} aria-current="page"{% endblock %}
+{% block content %}
+<h1>Sending</h1>
+<p class="lede">Whether the server sends mail, and the Deliveries that Postfix may or may not have taken, which only a person can settle. Times are in UTC.</p>
+{% if let Some(done) = done %}<p class="notice good" role="status">{% match done %}{% when Choice::Resend %}The Delivery is waiting, and will be handed over again{% if sending.turned_on_at.is_none() %} once sending is on{% endif %}.{% when Choice::CloseAsSent %}The Delivery is closed as sent.{% when Choice::CloseAsNotSent %}The Delivery is closed as not sent, and its sender is being told.{% endmatch %}</p>{% endif %}
+<section aria-labelledby="on-title">
+  <h2 id="on-title">{% if sending.turned_on_at.is_some() %}Sending is on{% else %}Sending is off{% endif %}</h2>
+  <dl class="entries">
+    {% if let Some(at) = sending.turned_on_at %}
+    <div class="field-row"><dt>Turned on</dt><dd>{{ at }}</dd></div>
+    <div class="field-row"><dt>Who and why</dt><dd>{{ sending.by() }}</dd></div>
+    {% else if sending.restored %}
+    <div class="field-row"><dt>Why</dt><dd>The database was restored, on {{ sending.began_at }}. What had yet to go when its backup was made may have gone since.</dd></div>
+    {% else %}
+    <div class="field-row"><dt>Why</dt><dd>This server is new, and nobody has turned sending on yet.</dd></div>
+    {% endif %}
+    <div class="field-row"><dt>Uncertain Deliveries</dt><dd>{{ sending.uncertain }}</dd></div>
+    <div class="field-row"><dt>Waiting Deliveries</dt><dd>{{ sending.waiting }}</dd></div>
+  </dl>
+  {% if sending.turned_on_at.is_none() %}
+  <div class="steps">
+    <p>Messages are still accepted, and wait until sending is on. {% if sending.uncertain == 1 %}<strong>Settle the uncertain Delivery below first.</strong> Then{% else if sending.uncertain > 1 %}<strong>Settle the {{ sending.uncertain }} uncertain Deliveries below first.</strong> Then{% else %}None is uncertain, so there is nothing to settle first. To{% endif %} turn it on{% if sending.uncertain == 0 %}, run this{% else %} with this command{% endif %} on your Mac, with a reason of your own:</p>
+    <p class="copyable"><code>bin/operator turn-sending-on "{% if sending.restored %}restored on {{ sending.began_on }}{% else %}the server is ready{% endif %}"</code></p>
+    {% if sending.restored %}<p>On a restore drill's server, leave it off.</p>{% endif %}
+  </div>
+  {% endif %}
+</section>
+<section class="results" aria-labelledby="uncertain-title">
+  <h2 id="uncertain-title">Uncertain Deliveries</h2>
+  {% if deliveries.is_empty() %}<p class="nothing">{% if page > 1 %}There are no more uncertain Deliveries.{% else %}No Delivery is uncertain.{% endif %}</p>{% endif %}
+  {% for delivery in deliveries %}
+  <article class="item" aria-labelledby="delivery-{{ loop.index }}">
+    <header class="item-head">
+      <h3 id="delivery-{{ loop.index }}"><a href="/sending/{{ delivery.id }}:{{ delivery.handover }}">{{ delivery.id }}:{{ delivery.handover }}</a></h3>
+      {% if delivery.first_tried_in.is_some() %}<span class="badge late">First tried before a restore</span>{% endif %}
+    </header>
+    <dl class="entries">
+      <div class="field-row"><dt>Uncertain since</dt><dd>{{ delivery.since }}</dd></div>
+      <div class="field-row"><dt>Workspace</dt><dd>{{ delivery.workspace }}</dd></div>
+      <div class="field-row"><dt>Recipients</dt><dd>{{ delivery.recipients }}</dd></div>
+    </dl>
+  </article>
+  {% endfor %}
+  {% if page > 1 || more %}
+  <nav class="paging" aria-label="More uncertain Deliveries">
+    {% if page > 1 %}<a class="button secondary" href="/sending?page={{ page - 1 }}">Back</a>{% endif %}
+    {% if more %}<a class="button secondary" href="/sending?page={{ page + 1 }}">More</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endblock %}

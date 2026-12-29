@@ -38,8 +38,8 @@ gives the reason, and `sending_allowed`, `sending_first_allowed_at` and
 [daily limit](sending-mail.md#the-daily-limit) is one too, and shows as
 `daily_limit`. Turning the server's sending on adds a row to
 `sending_histories`: the actor gives the reason, `history_id` says for which
-History, and `turned_on_at` when. Of a Delivery, only `state` is shown, since
-the rest of its row holds who the message is from and to.
+History, and `turned_on_at` when. Of a Delivery, only `state` and
+`handovers` are shown, since the rest of its row holds who the message is from and to.
 
 Deciding a [Review](domain-checks.md#deciding-one) is a change to `domain_reviews`: the actor says who
 decided it and why, and `state` and `decided_at` say what they decided and when. The Deliveries that
@@ -72,9 +72,11 @@ them with a comma, in the key's order: `workspace_members` as
 Routine work changes `deliveries` and `jobs` constantly, so neither has a
 trigger. The code records an operator's own action on one instead, in the same
 transaction ([ADR 0028](adr/0028-operators-actions-audited-by-code.md)). When
-Joel settles an uncertain Delivery, `table_name` is `deliveries`, `row_id` the
-Delivery's ID, and `before` and `after` hold only its state. No other change to
-a Delivery is recorded.
+[an uncertain Delivery is settled](sending-mail.md#uncertain-deliveries), on the admin pages or by a
+command, `table_name` is `deliveries`, `row_id` the Delivery's ID, and `before` and `after` hold only
+its state and, as `handovers`, which handover was in doubt. That number doesn't change, but a
+Delivery can be settled at several. Entries from before the admin pages did this have only the state.
+No other change to a Delivery is recorded.
 
 The actor is one of:
 

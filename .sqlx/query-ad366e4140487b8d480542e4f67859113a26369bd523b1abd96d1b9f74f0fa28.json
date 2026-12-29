@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM suppressed_addresses b\n                   WHERE b.workspace_id = a.workspace_id\n                     AND (b.suppressed_at, b.address) < (a.suppressed_at, a.address)) AS \"before!\"\n           FROM suppressed_addresses a WHERE a.workspace_id = $1 AND a.id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "before!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ad366e4140487b8d480542e4f67859113a26369bd523b1abd96d1b9f74f0fa28"
+}

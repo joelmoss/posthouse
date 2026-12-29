@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::admin::{OPERATOR, ORIGIN, open, submit};
 use common::checks::{StandIns, run_check, verified_by_a_check};
 use common::device::{Device, send_draft};
 use common::mail::{history, restore};
@@ -12,11 +13,14 @@ use common::postfix::{OnData, TAKEN};
 use common::reports::{Listening, postfix_report, report_on};
 use common::reviews;
 use common::sender::Sender;
+use common::setup;
+use posthouse_server::audit::Actor;
 use posthouse_server::checks::reviews::Reason;
 use posthouse_server::cleanup;
 use posthouse_server::db::MIGRATOR;
 use posthouse_server::deliver::{Refused, Settle};
-use posthouse_server::{report, suppressed};
+use posthouse_server::report;
+use posthouse_server::suppressed::{self, Which};
 use sentry::test::TestTransport;
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
@@ -367,7 +371,9 @@ async fn neither_the_log_nor_sentry_says_who_is_suppressed(db: PgPool) {
         before,
     ))
     .await;
-    suppressed::clear(&db, joel.workspace, "ann@example.org", "back")
+    let ann = Which::Address("ann@example.org");
+    let acting = Actor::Operator("back".into()).into();
+    suppressed::clear(&db, joel.workspace, ann, &acting)
         .await
         .unwrap();
 
@@ -388,6 +394,42 @@ async fn neither_the_log_nor_sentry_says_who_is_suppressed(db: PgPool) {
         ] {
             assert!(!text.contains(secret), "{whose}: {secret}: {text}");
         }
+    }
+}
+
+/// Nor does what the admin page about them is asked: whoever looks can type an address anywhere.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_page_of_suppressed_addresses_logs_none(db: PgPool) {
+    let joel = Sender::allowed(&db).await;
+    let ann: Uuid = sqlx::query_scalar(
+        "INSERT INTO suppressed_addresses (workspace_id, address) VALUES ($1, 'ann@example.org')
+         RETURNING id",
+    )
+    .bind(joel.workspace)
+    .fetch_one(&mut setup(&db).await)
+    .await
+    .unwrap();
+    let workspace = joel.workspace.to_string();
+    let logs = Logs::default();
+    let _logging = logs.catch();
+
+    for asked in ["example.com", "ann@example.org"] {
+        open(&db, &format!("/suppressed?workspace={asked}")).await;
+    }
+    for reason in ["ann@example.org wrote", "she is back", "she is back"] {
+        let fields = [
+            ("workspace", &*workspace),
+            ("page", "1"),
+            ("reason", reason),
+        ];
+        let path = format!("/suppressed/{ann}/clear");
+        submit(&db, OPERATOR, &path, &fields, Some(ORIGIN)).await;
+    }
+
+    let text = logs.text();
+    assert!(text.contains("path=\"/suppressed/{id}/clear\""), "{text}");
+    for secret in ["@", "example", "she is back", &ann.to_string()] {
+        assert!(!text.contains(secret), "{secret}: {text}");
     }
 }
 

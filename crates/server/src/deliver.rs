@@ -14,7 +14,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::address::{self, BaseAddress};
-use crate::audit::{self, Actor};
+use crate::audit::{self, Acting, Actor};
 use crate::checks::reviews::Hold;
 use crate::daily_limit::{self, DailyLimits};
 use crate::delivery_report;
@@ -1217,7 +1217,11 @@ pub struct Uncertain {
     /// Which handover is uncertain, counted from 1.
     pub handover: i32,
     pub workspace_id: Uuid,
+    /// The Workspace's name.
+    pub workspace: String,
     pub recipients: i32,
+    /// When it was made, in UTC.
+    pub made_at: String,
     /// When it was made uncertain, in UTC.
     pub since: String,
     /// The history a Device first tried it in, if a restore came after that and nobody has settled
@@ -1253,29 +1257,49 @@ impl fmt::Display for Uncertain {
 
 /// Every uncertain Delivery, oldest first.
 pub async fn list_uncertain(db: &PgPool) -> sqlx::Result<Vec<Uncertain>> {
+    let mut conn = db.acquire().await?;
+    find_uncertain(&mut conn, None, None, 0, "YYYY-MM-DD HH24:MI:SS").await
+}
+
+/// The uncertain Deliveries, oldest first, up to `limit` of them, or the one with this ID if it is
+/// uncertain. `times` is how to write a time, as Postgres's `to_char` takes it.
+pub(crate) async fn find_uncertain(
+    conn: &mut PgConnection,
+    id: Option<Uuid>,
+    limit: Option<i64>,
+    offset: i64,
+    times: &str,
+) -> sqlx::Result<Vec<Uncertain>> {
     sqlx::query_as!(
         Uncertain,
-        r#"SELECT d.id, d.handovers AS handover, d.workspace_id,
+        r#"SELECT d.id, d.handovers AS handover, d.workspace_id, w.name AS workspace,
                   cardinality(d.recipients) AS "recipients!",
-                  to_char(d.state_changed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
-                      AS "since!",
+                  to_char(d.created_at AT TIME ZONE 'UTC', $5) AS "made_at!",
+                  to_char(d.state_changed_at AT TIME ZONE 'UTC', $5) AS "since!",
                   tried.first_tried_in AS "first_tried_in?",
                   -- A restore can lose the row of the history it was tried in. Then every restore
                   -- on record may matter. The oldest history began with the server.
-                  ARRAY(SELECT to_char(h.began_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+                  ARRAY(SELECT to_char(h.began_at AT TIME ZONE 'UTC', $5)
                         FROM histories h
                         WHERE tried.first_tried_in IS NOT NULL
                           AND h.began_at > coalesce(
                               (SELECT began_at FROM histories WHERE id = tried.first_tried_in),
                               (SELECT min(began_at) FROM histories))
                         ORDER BY h.began_at) AS "restored_at!"
-           FROM deliveries d,
+           FROM deliveries d
+                JOIN workspaces w ON w.id = d.workspace_id,
                 LATERAL (SELECT CASE WHEN d.handovers = $1 THEN d.first_tried_in END
                              AS first_tried_in) tried
-           WHERE d.state = 'uncertain' ORDER BY d.state_changed_at, d.id"#,
-        FIRST_HANDOVER
+           WHERE d.state = 'uncertain' AND ($2::uuid IS NULL OR d.id = $2)
+           ORDER BY d.state_changed_at, d.id
+           LIMIT $3 OFFSET $4"#,
+        FIRST_HANDOVER,
+        id,
+        limit,
+        offset,
+        times
     )
-    .fetch_all(db)
+    .fetch_all(conn)
     .await
 }
 
@@ -1290,19 +1314,18 @@ pub enum Settle {
     NotSent,
 }
 
-/// Settles an uncertain Delivery, for this reason, which the audit trail
-/// keeps. Returns whether it did: nothing changes if the Delivery isn't
-/// uncertain, or is uncertain about a later handover than this one, so two
-/// people who settle one can't send it twice.
+/// Settles an uncertain Delivery, as `acting` says, which gives the reason, and
+/// which the audit trail keeps. Returns whether it did: nothing changes if the
+/// Delivery isn't uncertain, or is uncertain about a later handover than this
+/// one, so two people who settle one can't send it twice.
 pub async fn settle(
     db: &PgPool,
     delivery_id: Uuid,
     handover: i32,
     how: Settle,
-    reason: &str,
+    acting: &Acting<'_>,
 ) -> sqlx::Result<bool> {
-    let acting = Actor::Operator(reason.to_owned()).into();
-    let mut tx = audit::begin(db, &acting).await?;
+    let mut tx = audit::begin(db, acting).await?;
     let state = match how {
         Settle::Resend => {
             // Before the Delivery is locked: this waits for a run of its job,
@@ -1331,15 +1354,16 @@ pub async fn settle(
         jobs::queue(&mut tx, delivery_report::job(delivery_id)).await?;
     }
     // Deliveries have no audit trigger, since routine work changes them
-    // constantly (docs/adr/0028). This names only the states.
+    // constantly (docs/adr/0028). This names only the states, and the handover
+    // that was in doubt, since a Delivery can be settled at several.
     audit::record_change(
         &mut tx,
-        &acting,
+        acting,
         Some(workspace_id),
         "deliveries",
         &delivery_id.to_string(),
-        json!({ "state": "uncertain" }),
-        json!({ "state": state }),
+        json!({ "state": "uncertain", "handovers": handover }),
+        json!({ "state": state, "handovers": handover }),
     )
     .await?;
     tx.commit().await?;

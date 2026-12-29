@@ -1,0 +1,103 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id, d.handovers AS handover, d.workspace_id, w.name AS workspace,\n                  cardinality(d.recipients) AS \"recipients!\",\n                  to_char(d.created_at AT TIME ZONE 'UTC', $5) AS \"made_at!\",\n                  to_char(d.state_changed_at AT TIME ZONE 'UTC', $5) AS \"since!\",\n                  tried.first_tried_in AS \"first_tried_in?\",\n                  -- A restore can lose the row of the history it was tried in. Then every restore\n                  -- on record may matter. The oldest history began with the server.\n                  ARRAY(SELECT to_char(h.began_at AT TIME ZONE 'UTC', $5)\n                        FROM histories h\n                        WHERE tried.first_tried_in IS NOT NULL\n                          AND h.began_at > coalesce(\n                              (SELECT began_at FROM histories WHERE id = tried.first_tried_in),\n                              (SELECT min(began_at) FROM histories))\n                        ORDER BY h.began_at) AS \"restored_at!\"\n           FROM deliveries d\n                JOIN workspaces w ON w.id = d.workspace_id,\n                LATERAL (SELECT CASE WHEN d.handovers = $1 THEN d.first_tried_in END\n                             AS first_tried_in) tried\n           WHERE d.state = 'uncertain' AND ($2::uuid IS NULL OR d.id = $2)\n           ORDER BY d.state_changed_at, d.id\n           LIMIT $3 OFFSET $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "handover",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "handovers"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "workspace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deliveries",
+            "name": "workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "workspace",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workspaces",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "recipients!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "made_at!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "since!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "first_tried_in?",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "restored_at!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b1c667fcf26b85c3cfcdd9c133d3a22dc8f4a082ada5c8024ef179924e29c5ae"
+}

@@ -1,0 +1,21 @@
+{% extends "admin/layout.html" %}
+{% block title %}Settled Delivery{% endblock %}
+{% block on_sending %} aria-current="true"{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/sending">Sending</a></p>
+<h1 class="domain-name">Settled Delivery</h1>
+{% if already %}<p class="notice" role="alert">This was settled already, so nothing was changed. How it was settled is below.</p>{% else %}<p class="lede">This handover isn't uncertain, so there is nothing to settle. Times are in UTC.</p>{% endif %}
+<dl class="entries">
+  <div class="field-row"><dt>Name in the log</dt><dd class="copyable"><code>{{ delivery.id }}:{{ delivery.handover }}</code></dd></div>
+  {% if let Some(what) = delivery.what() %}<div class="field-row"><dt>What was done</dt><dd>{{ what }}</dd></div>{% endif %}
+  {% if let Some(at) = delivery.settled_at %}<div class="field-row"><dt>When</dt><dd>{{ at }}</dd></div>{% endif %}
+  <div class="field-row"><dt>Who and why</dt><dd>{{ delivery.by() }}</dd></div>
+  <div class="field-row"><dt>State now</dt><dd>{{ delivery.state_name() }}, since {{ delivery.since }}</dd></div>
+  <div class="field-row"><dt>Workspace</dt><dd><a href="/audit?workspace={{ delivery.workspace_id }}">{{ delivery.workspace }}</a></dd></div>
+  <div class="field-row"><dt>Recipients</dt><dd>{{ delivery.recipients }}</dd></div>
+  <div class="field-row"><dt>Made</dt><dd>{{ delivery.made_at }}</dd></div>
+</dl>
+{% if delivery.state == "uncertain" %}
+<p class="notice warning after">It was handed over again since, and that is uncertain too. <a href="/sending/{{ delivery.id }}:{{ delivery.handovers }}">Settle the later handover</a>.</p>
+{% endif %}
+{% endblock %}
