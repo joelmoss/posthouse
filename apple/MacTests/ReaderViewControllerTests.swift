@@ -146,6 +146,42 @@ func until(
     #expect(reader.reader.isOpen(older.id))
 }
 
+/// Its scroller takes room below it, and nobody could scroll down to what that covered.
+@MainActor
+@Test(.enabled(if: windowsMayShow))
+func theLastLineOfAWideMessageIsAboveItsScroller() async throws {
+    try #require(NSScroller.preferredScrollerStyle == .legacy, "bin/test-mac-vm sees to it")
+    let body = """
+        <!DOCTYPE html><html><body style="margin: 0"><div style="width: 1500px; height: 200px">\
+        </div></body></html>
+        """
+    let (session, engine, _) = try aSignedInSession()
+    let message = aMessage()
+    engine.threadMessages[message.threadId] = [message]
+    engine.bodies[message.id] = Body(html: body, hasRemoteContent: false)
+    let controller = MainWindowController(session: session)
+    defer { controller.close() }
+    // On show first, so that the body has its width, and no height, as it is measured.
+    controller.window?.orderFront(nil)
+    controller.window?.layoutIfNeeded()
+    controller.readerController.reader.open(
+        mailboxID: engine.mailbox.id, threadID: message.threadId)
+    try await until { controller.readerController.messageViews.first?.webView != nil }
+    let view = try #require(controller.readerController.messageViews.first?.webView)
+    controller.window?.layoutIfNeeded()
+    try await until { view.contentHeight != nil }
+    controller.window?.layoutIfNeeded()
+    // Until the page has heard how tall the view is now.
+    var seen: CGFloat = 0
+    for _ in 0..<100 where seen < 200 {
+        try await Task.sleep(for: .milliseconds(20))
+        let height = try await view.callAsyncJavaScript(
+            "return window.visualViewport.height", contentWorld: .defaultClient)
+        seen = (height as? NSNumber).map { CGFloat($0.doubleValue) } ?? 0
+    }
+    #expect(seen == 200)
+}
+
 // MARK: - Which bodies are on screen
 
 @MainActor

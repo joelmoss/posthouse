@@ -83,6 +83,10 @@ public final class MessageWebView: WKWebView {
         #if os(macOS)
             appearance = NSAppearance(named: .aqua)
             underPageBackgroundColor = .white
+            // As when a mouse is plugged in.
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(scrollersChanged(_:)),
+                name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
         #else
             overrideUserInterfaceStyle = .light
             scrollView.isScrollEnabled = false
@@ -115,6 +119,10 @@ public final class MessageWebView: WKWebView {
             let widthChanged = newSize.width != frame.width
             super.setFrameSize(newSize)
             if widthChanged && hasLoaded { measure() }
+        }
+
+        @objc private func scrollersChanged(_ notification: Notification) {
+            if hasLoaded { measure() }
         }
 
         /// Scrolling up and down moves the reader, which holds every
@@ -183,7 +191,8 @@ public final class MessageWebView: WKWebView {
         measuredWidth = bounds.width
         Task {
             let result = try? await callAsyncJavaScript(
-                Self.measureScript, contentWorld: .defaultClient)
+                Self.measureScript, arguments: ["scroller": Self.scrollerHeight],
+                contentWorld: .defaultClient)
             measuring = false
             if let result = result as? [NSNumber], result.count == 2 {
                 let height = CGFloat(result[0].doubleValue)
@@ -200,6 +209,17 @@ public final class MessageWebView: WKWebView {
         }
     }
 
+    /// The room that the scroller of a page wider than the view takes at its foot: none if it lies
+    /// over the page. The page can't say while the view has no height, as before it is measured.
+    private static var scrollerHeight: CGFloat {
+        #if os(macOS)
+            guard NSScroller.preferredScrollerStyle == .legacy else { return 0 }
+            return NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+        #else
+            return 0
+        #endif
+    }
+
     // MARK: - Setup
 
     private static let dataStore = WKWebsiteDataStore.nonPersistent()
@@ -214,9 +234,10 @@ public final class MessageWebView: WKWebView {
         const style = getComputedStyle(body);
         const rect = range.getBoundingClientRect();
         const below = parseFloat(style.marginBottom) + parseFloat(style.paddingBottom);
-        // The scroller of a page wider than the view, if it takes room.
-        const scroller = window.innerHeight - window.visualViewport.height;
-        return [Math.ceil(rect.bottom + window.scrollY + below) + scroller, rect.height];
+        const page = document.scrollingElement || document.documentElement;
+        const isWide = page.scrollWidth > page.clientWidth;
+        const bottom = Math.ceil(rect.bottom + window.scrollY + below);
+        return [bottom + (isWide ? scroller : 0), rect.height];
         """
 
     /// Defaults for mail that sets no style of its own, at no specificity,
