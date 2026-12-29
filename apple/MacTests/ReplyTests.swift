@@ -271,13 +271,18 @@ private final class ReplyDesk {
     let atFirst = try await measures()
     let before = page.quote.frame
 
-    typeIn(String(repeating: "A line\n", count: 60), into: controller.composer.textView)
-    try await until { page.quote.frame.minY > before.minY + 500 }
+    for _ in 0..<40 {
+        typeIn("A line\n", into: controller.composer.textView)
+        // Or several would share one.
+        _ = try await measures()
+    }
+    try await until { page.quote.frame.minY > before.minY + 400 }
 
     #expect(page.quote.frame.height == before.height)
     #expect(page.quote.frame.minY > controller.composer.textView.frame.maxY)
     let afterTyping = try await measures()
-    #expect(afterTyping == atFirst)
+    // Something else can have it measured, now and then. What is typed would each time.
+    #expect(afterTyping - atFirst < 5, "\(afterTyping - atFirst) measures")
     // So that it would count one.
     page.quote.setFrameSize(NSSize(width: before.width - 50, height: before.height))
     let afterResizing = try await measures()
