@@ -1,5 +1,5 @@
-//! `bin/operator`, which gives the production server a command over SSH. Whom mail was to must go on
-//! standard input, since the server's own logs keep the command line.
+//! `bin/operator`, which gives the production server a command over SSH. Whom mail was to must go
+//! on standard input, since the server's own logs keep the command line.
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;

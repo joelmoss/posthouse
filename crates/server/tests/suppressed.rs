@@ -327,8 +327,8 @@ async fn an_address_is_the_same_in_any_case_and_with_a_tag_is_another(db: PgPool
     }
 }
 
-/// The rule by which a message has each recipient once, and a report's are found in its Delivery. For
-/// a sigma at the end of a word, Postgres has another.
+/// The rule by which a message has each recipient once, and a report's are found in its Delivery.
+/// For a sigma at the end of a word, Postgres has another.
 async fn case_is_ignored(db: PgPool, first: &str, then: &str) {
     let joel = Sender::allowed(&db).await;
     let delivery = send_from(&joel, FROM, first).await.unwrap();

@@ -461,9 +461,9 @@ fn groups(text: &str) -> Vec<BTreeMap<String, String>> {
     groups
 }
 
-/// What another server replied to each recipient's own `RCPT TO`, as Postfix tells people of it, and
-/// `None` for any it says something else of. An address is as Postfix has it, and a reply has one
-/// space for each run of them.
+/// What another server replied to each recipient's own `RCPT TO`, as Postfix tells people of it,
+/// and `None` for any it says something else of. An address is as Postfix has it, and a reply has
+/// one space for each run of them.
 ///
 /// Postfix writes a paragraph for each recipient (`bounce_recipient_log` in its source), between
 /// empty lines:

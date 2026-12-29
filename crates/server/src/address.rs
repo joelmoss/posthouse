@@ -2,9 +2,9 @@
 //! recipient check and the ingest worker both use it, so the two never
 //! disagree.
 
-/// How an address is compared with another, since case is ignored. Everything that compares whom mail
-/// is to goes by this: Postgres's `lower` differs for a few letters, such as a sigma that ends a
-/// word.
+/// How an address is compared with another, since case is ignored. Everything that compares whom
+/// mail is to goes by this: Postgres's `lower` differs for a few letters, such as a sigma that ends
+/// a word.
 pub(crate) fn ignoring_case(address: &str) -> String {
     address.to_lowercase()
 }

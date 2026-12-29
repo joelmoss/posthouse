@@ -15,8 +15,8 @@ use crate::address::ignoring_case;
 use crate::audit::{self, Actor};
 
 /// Whether another server's refusal of a recipient by name says that the address doesn't exist. Our
-/// own port 25 is another server to Postfix. A reason of Postfix's own, with no reply to go by, says
-/// nothing of the address, and nor does a 5.0.0 or a full mailbox.
+/// own port 25 is another server to Postfix. A reason of Postfix's own, with no reply to go by,
+/// says nothing of the address, and nor does a 5.0.0 or a full mailbox.
 pub(crate) fn doesnt_exist(status: &str, reply_code: Option<i16>) -> bool {
     matches!(status, "5.1.1" | "5.1.10")
         && reply_code.is_some_and(|code| (500..600).contains(&code))

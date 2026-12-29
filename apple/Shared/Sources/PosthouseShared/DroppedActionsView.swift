@@ -122,8 +122,8 @@ public struct DroppedActionsView: View {
         return lines
     }
 
-    /// How many there are, and where to look for the messages among them. If one may have gone, that
-    /// is Sent before anywhere else, so that nobody sends it twice.
+    /// How many there are, and where to look for the messages among them. If one may have gone,
+    /// that is Sent before anywhere else, so that nobody sends it twice.
     static func summary(
         of hidden: some Collection<DroppedAction>, addresses: [Uuid: String] = [:]
     ) -> String {
