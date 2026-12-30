@@ -389,7 +389,7 @@ The service is called **Posthouse**. It uses two domains, each with one job:
 | Domain | Job |
 | --- | --- |
 | `posthouse.email` | The brand, the website and our system mail (receipts, password resets). System mail goes out from posthouse.email itself; no subdomain. |
-| `posthousemail.net` | Infrastructure only: the MX hosts (`mx1`, `mx2`), the SPF include (`_spf.posthousemail.net`), DKIM CNAME targets, MTA-STS, and reverse DNS for every sending IP. |
+| `posthousemail.net` | Infrastructure only: the MX hosts (`mx1`, `mx2`), the SPF include (`_spf.posthousemail.net`), DKIM CNAME targets, MTA-STS, and reverse DNS for every sending IP. Only `postmaster@` and `abuse@` get mail there, [forwarded by Cloudflare](../infra/dns/README.md). |
 
 The infrastructure domain is kept apart from the brand for three reasons.
 Customers' DNS records point at it forever, so a rebrand or a website move

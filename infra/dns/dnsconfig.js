@@ -87,8 +87,12 @@ D("posthousemail.net", REG_NONE, DnsProvider(DSP_CLOUDFLARE),
   // Customers' SPF includes this.
   TXT("_spf", "v=spf1 ip4:" + server.ipv4 + " ip6:" + server.ipv6 + " -all"),
   LETS_ENCRYPT_ONLY,
-  // The zone sends no mail of its own.
-  TXT("@", "v=spf1 -all"),
+  // Cloudflare's Email Routing forwards postmaster@ and abuse@ (README.md). It made its MX and DKIM
+  // records and locks them, which hides them from DNSControl. If they are ever unlocked, they stay.
+  IGNORE("@", "MX"),
+  IGNORE("cf2024-1._domainkey", "TXT"),
+  // The zone sends no mail of its own, but for what is forwarded.
+  TXT("@", "v=spf1 include:_spf.mx.cloudflare.net ~all", TTL(1)),
   TXT("_dmarc", "v=DMARC1; p=reject"),
   // The server's DKIM keys for customers: SELECTOR.DOMAIN-ID.dkim.
   IGNORE("**.dkim"),

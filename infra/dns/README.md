@@ -28,6 +28,12 @@ Every DNS record for `posthouse.email` and `posthousemail.net` is in
 - **That file also turns on `posthouse.email`'s mail records,** once it has the entry that
   [adding the Domain](#posthouseemails-own-mail) prints. Without the entry the zone has none, so
   taking it out again would delete them all.
+- **`postmaster@` and `abuse@posthousemail.net` are forwarded by Cloudflare's Email Routing** to an
+  address of Joel's at another provider, so what other mail providers tell us about our sending
+  server comes even when that server is down. The two rules and where they forward to are only in
+  Cloudflare, under Compute, Email Service, Email Routing. Its catch-all rule stays off.
+  Cloudflare made its MX and DKIM records and locks them. DNSControl can't see a locked record, so
+  they aren't in `dnsconfig.js`, and an apply leaves them. The SPF record is in it.
 
 ## Running it
 
