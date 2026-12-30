@@ -930,7 +930,24 @@ async fn time_asleep_counts_towards_a_long_outage() {
     let woke = Instant::now();
     tokio::time::sleep(Duration::from_secs(90)).await;
 
-    assert_eq!(h.tries_since(woke), [0, 60].map(Duration::from_secs));
+    // Longer than the 10 seconds of a short outage, and doubling towards a minute.
+    assert_eq!(h.tries_since(woke), [0, 16, 48].map(Duration::from_secs));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_lost_at_once_after_an_outage_is_soon_tried_again() {
+    let h = started(FakeServer::new()).await;
+    h.server.set_offline(true);
+    h.server.lose_live();
+    tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+    h.server.set_offline(false);
+    h.server.live_opens(2).await;
+
+    // As a server does to the sockets opened before it hears Nudges again.
+    h.server.close_live(1012);
+    h.server.live_opens(3).await;
+
+    assert_eq!(gaps(&h.server)[1], Duration::from_secs(16));
 }
 
 /// The short waits are for a server that can't be reached, not for one that asks for less, or
@@ -1033,21 +1050,19 @@ async fn while_only_the_live_connection_fails_a_sync_that_works_leaves_it_connec
         h.server
             .fail_next(to("/v1/live"), Err(TransportError("blocked".into())));
     }
+    h.statuses();
+    let lost = Instant::now();
     h.server.lose_live();
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let heard = h.statuses();
-    assert!(
-        matches!(heard.last(), Some(SyncStatus::Offline { .. })),
-        "{heard:?}"
-    );
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    // The engine asks once whether requests work, though nothing else makes one.
+    assert_eq!(h.statuses(), [SyncStatus::Connecting]);
+    let asked = h.requests_since(lost);
+    assert_eq!(asked.iter().filter(|r| r.path == "/v1/me").count(), 1);
 
     h.engine.sync_now();
     tokio::time::sleep(Duration::from_secs(30)).await;
 
-    let heard = h.statuses();
-    let end = [SyncStatus::Syncing, SyncStatus::Connecting];
-    assert!(heard.ends_with(&end), "{heard:?}");
-    assert!(!heard.contains(&SyncStatus::Idle), "{heard:?}");
+    assert_eq!(h.statuses(), [SyncStatus::Syncing, SyncStatus::Connecting]);
 
     // Then requests fail too.
     h.server.set_offline(true);
@@ -1058,6 +1073,34 @@ async fn while_only_the_live_connection_fails_a_sync_that_works_leaves_it_connec
         matches!(heard.last(), Some(SyncStatus::Offline { .. })),
         "{heard:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_works_ends_offline_without_waiting_for_the_next_try() {
+    let server = FakeServer::new();
+    let mailbox = server.add_mailbox();
+    let inbox = server.label(mailbox, LabelRole::Inbox);
+    let raw = b"From: ada@example.org\r\nSubject: Lunch\r\n\r\nFriday?\r\n";
+    // Too old to be prefetched, so that opening it asks the server.
+    let old = std::time::SystemTime::now() - Duration::from_secs(90 * 24 * 60 * 60);
+    let message = server.deliver_raw(mailbox, raw, old, &[inbox]);
+    let h = started(server).await;
+    h.server
+        .fail_next(to("/v1/live"), Ok(problem(503, "unavailable", Some(600))));
+    h.server
+        .fail_next(to("/v1/me"), Err(TransportError("no route".into())));
+    h.server.lose_live();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let heard = h.statuses();
+    assert!(
+        matches!(heard.last(), Some(SyncStatus::Offline { .. })),
+        "{heard:?}"
+    );
+
+    h.engine.body(mailbox, message.id, false).await.unwrap();
+    settle().await;
+
+    assert_eq!(h.statuses(), [SyncStatus::Connecting]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1090,6 +1133,32 @@ async fn without_a_live_connection_to_open_all_synced_is_idle() {
     tokio::time::sleep(Duration::from_secs(30)).await;
 
     assert_eq!(h.statuses(), [SyncStatus::Syncing, SyncStatus::Idle]);
+
+    // So it is after a later sync, by when a connection that was down would be said to be.
+    h.engine.sync_now();
+    settle().await;
+    assert_eq!(h.statuses(), [SyncStatus::Syncing, SyncStatus::Idle]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_during_an_outage_is_never_up_to_date() {
+    let server = FakeServer::new();
+    server.add_mailbox();
+    let h = started(server).await;
+    h.server.set_offline(true);
+    h.server.lose_live();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    h.engine.stop().await;
+    h.statuses();
+
+    h.engine.start();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let heard = h.statuses();
+    assert!(
+        matches!(heard[..], [SyncStatus::Syncing, SyncStatus::Offline { .. }]),
+        "{heard:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

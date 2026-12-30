@@ -27,6 +27,9 @@ use crate::engine::{Ending, LONGEST_RETRY, Stop, TokenStore};
 /// How long before its access token expires a pair is refreshed.
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 
+/// How long the server has to answer `check_server`: the person waits to hear that they're offline.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long the server's access tokens last (sync spec, section 2).
 const ACCESS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
@@ -158,8 +161,10 @@ impl Failure {
 pub(crate) struct Api {
     transport: Arc<dyn Transport>,
     app: String,
-    /// When the server last answered a request, unless one since got no answer, or a `5xx`.
-    answered: Mutex<Option<Instant>>,
+    /// When the last request ended, and whether the server answered it with anything but a `5xx`.
+    last: Mutex<Option<(Instant, bool)>>,
+    /// A request ended.
+    ended: Notify,
 }
 
 impl Api {
@@ -167,16 +172,16 @@ impl Api {
         Api {
             transport,
             app: app.header(),
-            answered: Mutex::new(None),
+            last: Mutex::new(None),
+            ended: Notify::new(),
         }
     }
 
     /// Notes whether a request got an answer of this status, or none.
     fn note(&self, status: Option<u16>) {
-        let answered = status
-            .filter(|status| *status < 500)
-            .map(|_| Instant::now());
-        *self.answered.lock().unwrap_or_else(|e| e.into_inner()) = answered;
+        let is_answered = status.is_some_and(|status| status < 500);
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), is_answered));
+        self.ended.notify_one();
     }
 
     fn request(&self, method: Method, path: String) -> Request {
@@ -677,11 +682,25 @@ impl Session {
         self.refresh(stale).await
     }
 
-    /// Whether the server has answered a request since then, and none after that failed. The live
-    /// connection isn't a request.
-    pub(crate) fn answered_since(&self, since: Instant) -> bool {
-        let answered = *self.api.answered.lock().unwrap_or_else(|e| e.into_inner());
-        answered.is_some_and(|at| at >= since)
+    /// Whether the server answered the last request to end since then, or `None` if none has. The
+    /// live connection isn't a request.
+    pub(crate) fn answered_since(&self, since: Instant) -> Option<bool> {
+        let last = *self.api.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.filter(|(at, _)| *at >= since)
+            .map(|(_, is_answered)| is_answered)
+    }
+
+    /// Returns once a request has ended, or at once if one has since the last call.
+    pub(crate) async fn request_ended(&self) {
+        self.api.ended.notified().await;
+    }
+
+    /// Makes a request only to learn whether the server answers, for `answered_since`. A token that
+    /// has expired will do, so it refreshes none.
+    pub(crate) async fn check_server(&self) {
+        let mut request = self.api.request(Method::Get, "/v1/me".into());
+        request.timeout = Some(CHECK_TIMEOUT);
+        let _ = self.api.send(signed(request, &self.current().0)).await;
     }
 
     /// Opens the live connection with this access token, or nothing if the

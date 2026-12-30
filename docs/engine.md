@@ -1078,8 +1078,10 @@ The `Observer` hears:
   other change still sync, so it isn't `Offline`. The same status isn't told twice in a row.
 - **`Idle` means that new mail would be heard of.** When all is synced but the
   [live connection](#live) has been down for 2 seconds, the status is `Connecting`, or `Offline` with
-  the time of the next try once a try hasn't reached the server. If the last request since the
-  connection went down was answered, it stays `Connecting`: some networks block only WebSockets.
+  the time of the next try once neither a try nor the last request has reached the server. Some
+  networks block only WebSockets, so if no request has ended since the connection went down, the
+  engine makes one, a `GET /v1/me` that it gives 5 seconds. While requests are answered, it stays
+  `Connecting`.
   `Idle` comes back once the connection is open and the sync that follows has worked. Every other
   status is shown whatever the live connection does. A `Transport` with no live connection has
   `Idle` as soon as all is synced. The code is in `crates/engine/src/status.rs`.
@@ -1362,7 +1364,7 @@ Nudges wake the loop. The code is in `crates/engine/src/sync/live.rs`.
   the server is back, so this is how soon mail comes after an outage. The 10 minutes are by the wall
   clock, from when the connection was lost, or first couldn't open, until a socket proves itself
   (below). After any other failure, or a socket that didn't prove itself, the waits double up to 5
-  minutes.
+  minutes. Tries that are already 10 seconds or a minute apart don't count towards that doubling.
 - **A socket proves itself** when it hears a ping or a Nudge, or stays open
   for 30 seconds. Only that resets the backoff. A socket that opens and
   closes at once counts as a failed try, so it can't reconnect, and fetch

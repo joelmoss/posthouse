@@ -259,6 +259,7 @@ impl Live<'_> {
             // The loop signs out, without needing another request to work.
             self.sync.wake(Wake::SignedOut(reason));
         }
+        let mut is_growing = true;
         let wait = match failure {
             Failure::Busy {
                 retry_after: Some(wait),
@@ -274,11 +275,17 @@ impl Live<'_> {
                 } else {
                     LONGEST_WAIT
                 };
-                backoff_up_to(longest, tries.attempt, (self.jitter)())
+                let wait = backoff_up_to(longest, tries.attempt, (self.jitter)());
+                // Tries as far apart as these get don't count, or the many of an outage would have
+                // a socket that then opens and closes at once wait minutes.
+                is_growing = backoff_up_to(longest, tries.attempt, 0.0) < longest;
+                wait
             }
             _ => backoff(tries.attempt, (self.jitter)()),
         };
-        tries.attempt = tries.attempt.saturating_add(1);
+        if is_growing {
+            tries.attempt = tries.attempt.saturating_add(1);
+        }
         let is_unreached = matches!(failure, Failure::Offline(_) | Failure::Busy { .. });
         self.status
             .live_failed(is_unreached.then(|| time_after(now, wait)));

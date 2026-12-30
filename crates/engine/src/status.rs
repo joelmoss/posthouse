@@ -23,6 +23,8 @@ pub(crate) struct Status {
     now: Mutex<Now>,
     /// The live connection went down.
     down: Notify,
+    /// A try to open it didn't reach the server.
+    failed: Notify,
 }
 
 struct Now {
@@ -64,6 +66,7 @@ impl Status {
                 told: None,
             }),
             down: Notify::new(),
+            failed: Notify::new(),
         }
     }
 
@@ -73,14 +76,19 @@ impl Status {
         self.tell();
     }
 
-    /// A run begins, whose live connection hasn't opened yet.
+    /// A run begins, whose live connection hasn't opened yet. What the last run's loop said no
+    /// longer holds, so nothing is told until this one's has.
     pub(crate) fn live_begins(&self) {
         let since = Instant::now();
-        self.now().live = Connection::Down {
-            since,
-            lost: since,
-            retry_at: None,
-        };
+        {
+            let mut now = self.now();
+            now.sync = None;
+            now.live = Connection::Down {
+                since,
+                lost: since,
+                retry_at: None,
+            };
+        }
         self.down.notify_one();
     }
 
@@ -112,6 +120,7 @@ impl Status {
         if let Connection::Down { retry_at: held, .. } = &mut self.now().live {
             *held = retry_at;
         }
+        self.failed.notify_one();
         self.tell();
     }
 
@@ -137,14 +146,59 @@ impl Status {
         self.tell();
     }
 
-    /// Tells the app of a live connection that stays down for [`UNSAID`]. It never returns.
+    /// Tells the app of a live connection that stays down for [`UNSAID`], and of what requests then
+    /// show of the server. It never returns.
     pub(crate) async fn watch(&self) -> Infallible {
+        tokio::select! {
+            never = self.tell_in_time() => never,
+            never = self.tell_of_requests() => never,
+            never = self.check_server() => never,
+        }
+    }
+
+    async fn tell_in_time(&self) -> Infallible {
         loop {
             self.down.notified().await;
             let live = self.now().live;
             if let Connection::Down { since, .. } = live {
                 tokio::time::sleep_until(since + UNSAID).await;
                 self.tell();
+            }
+        }
+    }
+
+    /// One that ends while the live connection is down may say whether the server can be reached.
+    async fn tell_of_requests(&self) -> Infallible {
+        loop {
+            self.session.request_ended().await;
+            // Once it is open, the loop says how things are when it has caught up.
+            if matches!(self.now().live, Connection::Down { .. }) {
+                self.tell();
+            }
+        }
+    }
+
+    /// When the live connection can't open and no request has ended since it was lost, makes one:
+    /// only that tells a server that can't be reached from a network that blocks WebSockets.
+    async fn check_server(&self) -> Infallible {
+        loop {
+            self.failed.notified().await;
+            let is_unknown = {
+                let now = self.now();
+                match now.live {
+                    // While the loop syncs, or waits to, its own requests say.
+                    Connection::Down {
+                        lost,
+                        retry_at: Some(_),
+                        ..
+                    } if now.sync == Some(SyncStatus::Idle) => {
+                        self.session.answered_since(lost).is_none()
+                    }
+                    _ => false,
+                }
+            };
+            if is_unknown {
+                self.session.check_server().await;
             }
         }
     }
@@ -175,8 +229,7 @@ impl Status {
                 lost,
                 retry_at,
             } if since.elapsed() >= UNSAID => match retry_at {
-                // On a network that blocks only WebSockets, requests work.
-                Some(retry_at) if !self.session.answered_since(lost) => {
+                Some(retry_at) if self.session.answered_since(lost) == Some(false) => {
                     SyncStatus::Offline { retry_at }
                 }
                 _ => SyncStatus::Connecting,
