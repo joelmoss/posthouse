@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO mailboxes (workspace_id, version) VALUES ($1, 1) RETURNING id",
+  "query": "INSERT INTO mailboxes (workspace_id, name, version) VALUES ($1, $2, 1) RETURNING id",
   "describe": {
     "columns": [
       {
@@ -17,12 +17,13 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Uuid",
+        "Text"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "5d7140b77824d2bba54046f697d12f4c7aded68e28767e777e0f01a44d5ee3bc"
+  "hash": "edccd1a33be93667417fe002e5f00c696b1d35930009357ca2996dd587ccef7f"
 }

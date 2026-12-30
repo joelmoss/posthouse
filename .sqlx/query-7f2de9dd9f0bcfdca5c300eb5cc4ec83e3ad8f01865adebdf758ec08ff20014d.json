@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT m.id, m.workspace_id, m.version,\n                  (SELECT a.local_part || '@' || d.name\n                   FROM addresses a JOIN domains d ON d.id = a.domain_id\n                   WHERE a.mailbox_id = m.id AND a.is_primary) AS primary_address,\n                  ARRAY(SELECT a.local_part || '@' || d.name\n                        FROM addresses a JOIN domains d ON d.id = a.domain_id\n                        WHERE a.mailbox_id = m.id\n                        ORDER BY a.is_primary DESC, 1) AS \"addresses!\"\n           FROM mailboxes m JOIN mailbox_access x ON x.mailbox_id = m.id\n           WHERE x.user_id = $1 ORDER BY m.id",
+  "query": "SELECT m.id, m.workspace_id, m.name, m.version,\n                  (SELECT a.local_part || '@' || d.name\n                   FROM addresses a JOIN domains d ON d.id = a.domain_id\n                   WHERE a.mailbox_id = m.id AND a.is_primary) AS primary_address,\n                  ARRAY(SELECT a.local_part || '@' || d.name\n                        FROM addresses a JOIN domains d ON d.id = a.domain_id\n                        WHERE a.mailbox_id = m.id\n                        ORDER BY a.is_primary DESC, 1) AS \"addresses!\"\n           FROM mailboxes m JOIN mailbox_access x ON x.mailbox_id = m.id\n           WHERE x.user_id = $1 ORDER BY m.id",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "version",
         "type_info": "Int8",
         "origin": {
@@ -37,13 +48,13 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "primary_address",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "addresses!",
         "type_info": "TextArray",
         "origin": "Expression"
@@ -57,10 +68,11 @@
     "nullable": [
       false,
       false,
+      true,
       false,
       null,
       null
     ]
   },
-  "hash": "f417d650aabd2dd741b8e317159dfc5a16bd99d781cf95ddccc17b30cc8ad4ef"
+  "hash": "7f2de9dd9f0bcfdca5c300eb5cc4ec83e3ad8f01865adebdf758ec08ff20014d"
 }

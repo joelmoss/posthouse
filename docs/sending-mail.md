@@ -55,6 +55,24 @@ the Mailbox held, in the transaction that makes the Delivery. So a pause or a Re
 refuses it, and one that comes later holds the Delivery. A Suppressed address is asked about there
 too, but one that is suppressed later holds nothing.
 
+### The name in From
+
+People see the name of the Mailbox beside the address on its mail. It is `name` on `mailboxes`.
+
+- **Every new Mailbox has one.** Sign-up asks for it, and so does `add-own-domain`. One from before
+  names has none until somebody with access gives it one, and the website's home page asks for that.
+  Until then its mail goes with the address alone.
+- **It is changed on the website,** on the Mailbox's page, linked from the home page, by anyone with
+  access to the Mailbox. It can't be emptied. Each change is in the [audit trail](audit-trail.md),
+  and nudges every app that has the Mailbox.
+- **What it can be** is decided in `crates/server/src/mailbox_name.rs`: at most 64 characters on one
+  line, with no control characters, none that change the direction of text, and no `@` or the wide
+  or small character that looks like one, since a name that looks like an address is what phishing
+  has. Spaces around it go, and a run of them becomes one.
+- **The app writes it.** The [engine](engine.md#drafts) puts it in what is written from then on. The
+  server doesn't check the name in a message it sends, so a draft from before a change still goes.
+  An operator's `send-file` goes with the `From` that the file has.
+
 ### The daily limit
 
 Each Workspace can send to only so many recipients in a day. It limits the harm a spammer can do to
@@ -125,7 +143,7 @@ They are run with the server's own program and its settings:
 | `posthouse-server close-delivery <Delivery>:<handover> sent\|not-sent <reason>` | Closes an uncertain one, as handed over or as failed. If as failed, [its sender is told](#telling-the-sender). The reason can't hold an address. |
 | `posthouse-server list-suppressed <Workspace>` | Lists the Workspace's [Suppressed addresses](#suppressed-addresses), the oldest first, with when each was suppressed. |
 | `posthouse-server clear-suppressed <Workspace> <address> <reason>` | Lets the Workspace send to that address again. The reason can't hold an address. |
-| `posthouse-server add-own-domain <Address> <Sign-in address> <reason>` | Adds `posthouse.email` in a new Workspace for a User who is here already, and prints what its DNS needs ([the steps](../infra/dns/README.md#posthouseemails-own-mail)). It is refused if the Domain is here already, or if the User has no Domain past Unverified, since anyone could have signed up with that address. |
+| `posthouse-server add-own-domain <Address> <Sign-in address> <name> <reason>` | Adds `posthouse.email` in a new Workspace for a User who is here already, with a Mailbox of [this name](#the-name-in-from), and prints what its DNS needs ([the steps](../infra/dns/README.md#posthouseemails-own-mail)). It is refused if the Domain is here already, or if the User has no Domain past Unverified, since anyone could have signed up with that address. |
 
 A Workspace is named by its ID, or by one of its Domains that is past
 Unverified. The reason is kept in the [audit trail](audit-trail.md), as the

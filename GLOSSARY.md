@@ -99,6 +99,12 @@ Where mail is kept: its messages, threads and labels. It belongs to a
 Workspace, and one or more Users have access to it.
 _Avoid_: Inbox, account, folder
 
+**Mailbox name**:
+What people see beside the Address on mail sent from a Mailbox, such as `Joel Moss`. It belongs to
+the Mailbox, not to a User, so everyone who sends from it sends with the same one. Only a Mailbox
+from before there were names can have none.
+_Avoid_: Display name, sender name, full name
+
 **Primary address**:
 The one Address a Mailbox sends from by default.
 

@@ -239,6 +239,28 @@ fn a_problem_with_a_field_nobody_knows_yet_is_read() {
     assert_eq!(read(later), read(known));
 }
 
+/// A server from before names leaves it out, and one that has none for the Mailbox says `null`.
+#[test]
+fn a_mailbox_is_read_with_a_name_and_without_one() {
+    let id = "0193a4f2-7c1e-7b3a-9d2e-5f6a7b8c9d05";
+    let before = json!({
+        "id": id, "workspace_id": id, "primary_address": "joel@example.com", "version": 1
+    });
+    let name_in = |name: Option<Value>| {
+        let mut mailbox = before.clone();
+        if let Some(name) = name {
+            mailbox["name"] = name;
+        }
+        serde_json::from_value::<MailboxSummary>(mailbox)
+            .unwrap()
+            .name
+    };
+
+    assert_eq!(name_in(None), None);
+    assert_eq!(name_in(Some(Value::Null)), None);
+    assert_eq!(name_in(Some(json!("Zoë"))).as_deref(), Some("Zoë"));
+}
+
 /// So that whatever holds them can be logged.
 #[test]
 fn addresses_arent_printed() {

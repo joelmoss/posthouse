@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use posthouse_mime::{
-    Draft, DraftFile, Picture, forward_subject, list_people, reply_subject, subject_key,
+    Draft, DraftFile, Picture, forward_subject, list_people, named_in, reply_subject, subject_key,
 };
 use posthouse_protocol::{LabelRole, Message, Person};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -99,20 +99,23 @@ pub(crate) struct People {
     pub(crate) cc: Vec<Person>,
 }
 
-/// A Mailbox's Addresses, in lower case.
+/// A Mailbox's Addresses, in lower case, and its name.
 #[derive(Default)]
 pub(crate) struct Own {
     pub(crate) primary: Option<String>,
     all: HashSet<String>,
+    name: Option<String>,
 }
 
 impl Own {
-    fn of(conn: &Connection, mailbox_id: Uuid) -> Result<Own> {
-        let found: Option<(Option<String>, String)> = conn
-            .prepare_cached("SELECT primary_address, addresses FROM mailboxes WHERE id = ?1")?
-            .query_row([mailbox_id], |row| Ok((row.get(0)?, row.get(1)?)))
+    pub(super) fn of(conn: &Connection, mailbox_id: Uuid) -> Result<Own> {
+        let found: Option<(Option<String>, String, Option<String>)> = conn
+            .prepare_cached("SELECT primary_address, addresses, name FROM mailboxes WHERE id = ?1")?
+            .query_row([mailbox_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()?;
-        let Some((primary, addresses)) = found else {
+        let Some((primary, addresses, name)) = found else {
             return Ok(Own::default());
         };
         let addresses: Vec<String> = serde_json::from_str(&addresses)?;
@@ -120,7 +123,29 @@ impl Own {
         Ok(Own {
             all: all.collect(),
             primary,
+            name,
         })
+    }
+
+    /// Who a new draft is from, as [`Draft::from`] has it: the primary Address, with the Mailbox's
+    /// name if it has one. `""` if it has no Address, or has gone.
+    pub(super) fn sender(&self) -> String {
+        let address = self.primary.clone().unwrap_or_default();
+        self.named(&address).unwrap_or(address)
+    }
+
+    /// `from` with the name that the Mailbox has now, if it is one of its own Addresses. `None` if
+    /// it isn't, or the Mailbox has no name: then a draft's `From` stays as it is.
+    pub(super) fn named(&self, from: &str) -> Option<String> {
+        let name = self.name.as_ref()?;
+        let [Ok(address)] = &named_in(from)[..] else {
+            return None;
+        };
+        let person = Person {
+            name: Some(name.clone()),
+            address: address.clone(),
+        };
+        self.has(&person).then(|| list_people(&[person]))
     }
 
     /// Whether mail to this comes to the Mailbox. What follows a `+` before the `@` isn't looked
@@ -706,6 +731,7 @@ mod tests {
     #[test]
     fn a_reply_goes_to_whom_it_should() {
         let own = Own {
+            name: None,
             primary: Some("me@example.org".into()),
             all: ["me@example.org", "other@example.org"]
                 .map(String::from)

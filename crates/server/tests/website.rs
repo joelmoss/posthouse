@@ -104,7 +104,11 @@ async fn the_session_cookie_is_only_for_this_site_over_https(db: PgPool) {
     let page = submit(
         &app,
         "/sign-up",
-        &[("address", NEW_ADDRESS), ("password", PASSWORD)],
+        &[
+            ("name", NAME),
+            ("address", NEW_ADDRESS),
+            ("password", PASSWORD),
+        ],
         None,
     )
     .await;
@@ -159,7 +163,11 @@ async fn a_post_from_another_site_is_refused(db: PgPool) {
     let sign_up = submit_from(
         &app,
         "/sign-up",
-        &[("address", "someone@example.org"), ("password", PASSWORD)],
+        &[
+            ("name", NAME),
+            ("address", "someone@example.org"),
+            ("password", PASSWORD),
+        ],
         None,
         "https://elsewhere.example",
     )

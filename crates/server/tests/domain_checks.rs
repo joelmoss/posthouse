@@ -23,7 +23,7 @@ async fn try_sign_up(app: &Router, address: &str) -> Page {
     submit(
         app,
         "/sign-up",
-        &[("address", address), ("password", PASSWORD)],
+        &[("name", NAME), ("address", address), ("password", PASSWORD)],
         None,
     )
     .await

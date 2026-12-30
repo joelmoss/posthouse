@@ -162,20 +162,22 @@ impl<'a> Writes<'a> {
     pub fn put_mailbox(&self, mailbox: &MailboxSummary) -> Result<()> {
         self.tx
             .prepare_cached(
-                "INSERT INTO mailboxes (id, workspace_id, primary_address, version, addresses)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO mailboxes (id, workspace_id, primary_address, version, addresses, name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (id) DO UPDATE SET
                    workspace_id = excluded.workspace_id,
                    primary_address = excluded.primary_address,
                    version = excluded.version,
-                   addresses = excluded.addresses",
+                   addresses = excluded.addresses,
+                   name = excluded.name",
             )?
             .execute(params![
                 mailbox.id,
                 mailbox.workspace_id,
                 mailbox.primary_address,
                 mailbox.version,
-                serde_json::to_string(&mailbox.addresses)?
+                serde_json::to_string(&mailbox.addresses)?,
+                mailbox.name
             ])?;
         Ok(())
     }

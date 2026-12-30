@@ -29,7 +29,11 @@ async fn someone_who_signs_up_can_open_their_new_mailbox_from_the_app(db: PgPool
     let page = submit(
         &app,
         "/sign-up",
-        &[("address", "Joel@Example.com"), ("password", PASSWORD)],
+        &[
+            ("name", "  Zoë   O'Neil "),
+            ("address", "Joel@Example.com"),
+            ("password", PASSWORD),
+        ],
         None,
     )
     .await;
@@ -43,6 +47,7 @@ async fn someone_who_signs_up_can_open_their_new_mailbox_from_the_app(db: PgPool
     assert_eq!(me["workspaces"][0]["name"], "example.com");
     let mailbox = &me["mailboxes"][0];
     assert_eq!(mailbox["primary_address"], NEW_ADDRESS);
+    assert_eq!(mailbox["name"], "Zoë O'Neil");
     assert_eq!(mailbox["workspace_id"], me["workspaces"][0]["id"]);
 
     let path = format!("/v1/mailboxes/{}/labels", mailbox["id"].as_str().unwrap());
@@ -100,7 +105,7 @@ async fn a_bad_address_or_short_password_shows_the_form_again_and_makes_nothing(
         let page = submit(
             &app,
             "/sign-up",
-            &[("address", address), ("password", password)],
+            &[("name", NAME), ("address", address), ("password", password)],
             None,
         )
         .await;
@@ -120,6 +125,7 @@ async fn the_form_keeps_the_address_but_never_the_password(db: PgPool) {
         &app,
         "/sign-up",
         &[
+            ("name", NAME),
             ("address", "<b>joel</b>@example.com"),
             ("password", "short secret"),
         ],
@@ -173,6 +179,7 @@ async fn no_one_can_sign_up_at_a_domain_once_it_is_verified(db: PgPool) {
             &app,
             "/sign-up",
             &[
+                ("name", NAME),
                 ("address", address),
                 ("password", "another long passphrase"),
             ],
@@ -222,7 +229,7 @@ async fn too_many_sign_ups_from_one_caller_make_it_wait(db: PgPool) {
     let refused = submit(
         &app,
         "/sign-up",
-        &[("address", "two"), ("password", PASSWORD)],
+        &[("name", NAME), ("address", "two"), ("password", PASSWORD)],
         None,
     )
     .await;
@@ -231,7 +238,11 @@ async fn too_many_sign_ups_from_one_caller_make_it_wait(db: PgPool) {
     let page = submit(
         &app,
         "/sign-up",
-        &[("address", "three@example.com"), ("password", PASSWORD)],
+        &[
+            ("name", NAME),
+            ("address", "three@example.com"),
+            ("password", PASSWORD),
+        ],
         None,
     )
     .await;
@@ -290,6 +301,7 @@ async fn a_sign_up_never_replaces_a_workspace_whose_domain_was_verified_while_it
             &app,
             "/sign-up",
             &[
+                ("name", NAME),
                 ("address", NEW_ADDRESS),
                 ("password", "another long passphrase"),
             ],

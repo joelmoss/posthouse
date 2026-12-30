@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 const OWN: &str = "posthouse.email";
 const OWN_ADDRESS: &str = "joel@posthouse.email";
+const OWN_NAME: &str = "Joel at Posthouse";
 /// Where Joel signed up, as any customer does.
 const SIGN_IN: &str = "joel@example.com";
 
@@ -52,6 +53,7 @@ async fn add(db: &PgPool, stand_ins: &StandIns) -> Result<Added, Refused> {
         &stand_ins.checks(),
         OWN_ADDRESS,
         SIGN_IN,
+        OWN_NAME,
         "our own mail",
     )
     .await
@@ -108,6 +110,7 @@ async fn a_user_opens_our_own_mailbox_and_their_first_with_one_sign_in(db: PgPoo
         &stand_ins.checks(),
         "Joel@Posthouse.Email",
         " Joel@Example.com",
+        " Joel  at Posthouse",
         "our own mail",
     )
     .await
@@ -115,6 +118,8 @@ async fn a_user_opens_our_own_mailbox_and_their_first_with_one_sign_in(db: PgPoo
 
     let me = me(&app).await;
     assert_eq!(addresses(&me), [SIGN_IN, OWN_ADDRESS]);
+    assert_eq!(me["mailboxes"][0]["name"], web::NAME);
+    assert_eq!(me["mailboxes"][1]["name"], OWN_NAME);
     assert_eq!(me["workspaces"][0]["name"], "example.com");
     assert_eq!(me["workspaces"][1]["name"], OWN);
     assert_eq!(
@@ -179,6 +184,8 @@ async fn what_it_says_has_the_dns_entry_and_the_14_day_limit(db: PgPool) {
     let said = added.to_string();
     assert!(said.contains(&added.dns.to_string()), "{said}");
     assert!(said.contains("within 14 days"), "{said}");
+    // So that a name with a space, and no quotes round it, is noticed.
+    assert!(said.contains("\"Joel at Posthouse\""), "{said}");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -229,6 +236,16 @@ async fn a_bad_address_or_user_is_refused_and_changes_nothing(db: PgPool) {
     sign_up(&app, "stranger@example.org", PASSWORD).await;
     let before = rows(&db).await;
 
+    for (name, message) in [
+        ("", "Enter a name"),
+        ("joel@posthouse.email", "Leave the @"),
+    ] {
+        let checks = stand_ins.checks();
+        let refused = own_domain::add(&db, &checks, OWN_ADDRESS, SIGN_IN, name, "why").await;
+        let said = refused.unwrap_err().to_string();
+        assert!(said.contains(message), "{name}: {said}");
+        assert_eq!(rows(&db).await, before, "{name}");
+    }
     for (address, sign_in_address, message) in [
         ("joel", SIGN_IN, "Enter the whole address"),
         ("joel+news@posthouse.email", SIGN_IN, "without the +"),
@@ -240,11 +257,11 @@ async fn a_bad_address_or_user_is_refused_and_changes_nothing(db: PgPool) {
         (OWN_ADDRESS, "nobody@example.com", "no User has that"),
         (OWN_ADDRESS, "stranger@example.org", "past Unverified"),
     ] {
-        let refused = own_domain::add(&db, &stand_ins.checks(), address, sign_in_address, "why")
-            .await
-            .unwrap_err();
+        let checks = stand_ins.checks();
+        let refused =
+            own_domain::add(&db, &checks, address, sign_in_address, OWN_NAME, "why").await;
 
-        let said = refused.to_string();
+        let said = refused.unwrap_err().to_string();
         assert!(
             said.contains(message),
             "{address} {sign_in_address}: {said}"
@@ -306,6 +323,7 @@ async fn a_sign_up_with_the_users_address_doesnt_replace_them(db: PgPool) {
         &app,
         "/sign-up",
         &[
+            ("name", web::NAME),
             ("address", SIGN_IN),
             ("password", "another long passphrase"),
         ],

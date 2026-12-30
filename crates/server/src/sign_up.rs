@@ -1,5 +1,5 @@
-//! Signing up: the Address someone wants and a password make their User,
-//! Workspace, Domain, Mailbox and Address in one go (docs/build-plan.md,
+//! Signing up: someone's name, the Address they want and a password make their
+//! User, Workspace, Domain, Mailbox and Address in one go (docs/build-plan.md,
 //! step 4).
 //!
 //! Nothing is sent: the new Address can't receive mail until its MX record
@@ -18,6 +18,7 @@ use crate::audit::{self, Actor};
 use crate::checks::dbl::{self, Dbl};
 use crate::checks::{checker, rdap, registered_domain};
 use crate::jobs;
+use crate::mailbox_name::MailboxName;
 
 /// The shortest and longest passwords allowed, in characters.
 pub const PASSWORD_LENGTHS: std::ops::RangeInclusive<usize> = 12..=256;
@@ -167,8 +168,8 @@ pub enum Refused {
 /// Signs someone up, on the connection's transaction, which acts as their
 /// sign-up: the User and everything their sign-up makes. Returns the User.
 ///
-/// `dbl` is what the blocklist said about the domain, looked up before the
-/// transaction began.
+/// The name is their Mailbox's. `dbl` is what the blocklist said about the
+/// domain, looked up before the transaction began.
 ///
 /// An Unverified Domain claims nothing, so a sign-up for an address someone
 /// else already signed up with replaces their User, and the Workspaces they
@@ -176,6 +177,7 @@ pub enum Refused {
 /// who signs up with another person's address can't keep its real owner out.
 pub async fn sign_up(
     conn: &mut PgConnection,
+    name: &MailboxName,
     address: &WantedAddress,
     password_hash: &str,
     dbl: &Dbl,
@@ -211,7 +213,7 @@ pub async fn sign_up(
     )
     .fetch_one(&mut *conn)
     .await?;
-    create_workspace(conn, address, user_id, dbl).await?;
+    create_workspace(conn, name, address, user_id, dbl).await?;
     Ok(Ok(user_id))
 }
 
@@ -431,9 +433,11 @@ pub(crate) struct NewDomain {
 }
 
 /// Creates a Workspace for the User, with the Address, its Domain and its
-/// Mailbox, which they can open, and queues the Domain's checks.
+/// Mailbox, of this name, which they can open, and queues the Domain's
+/// checks.
 pub(crate) async fn create_workspace(
     conn: &mut PgConnection,
+    name: &MailboxName,
     address: &WantedAddress,
     user_id: Uuid,
     dbl: &Dbl,
@@ -460,8 +464,9 @@ pub(crate) async fn create_workspace(
     jobs::queue(&mut *conn, checker::first(domain.id)).await?;
     // Its system labels are its first change, at version 1.
     let mailbox_id = sqlx::query_scalar!(
-        "INSERT INTO mailboxes (workspace_id, version) VALUES ($1, 1) RETURNING id",
-        workspace_id
+        "INSERT INTO mailboxes (workspace_id, name, version) VALUES ($1, $2, 1) RETURNING id",
+        workspace_id,
+        name.as_str()
     )
     .fetch_one(&mut *conn)
     .await?;

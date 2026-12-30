@@ -13,6 +13,9 @@
 #   bin/operator send-file hello@example.com /tmp/hello.eml
 #                          the file is one on the server, which its user
 #                          posthouse can read
+#   bin/operator add-own-domain joel@posthouse.email joel@example.com "Joel Moss" "our own mail"
+#                          the Address, the Sign-in address, the name that its
+#                          mail has, and why
 #
 # It reaches the server with `ssh posthouse`, so ~/.ssh/config needs that
 # name (infra/ansible/README.md, "How SSH reaches the server").
@@ -29,6 +32,12 @@ case "${1:-}" in
   send-file)
     if [[ "${3:-}" != /* ]]; then
       echo "operator: give the file's whole path on the server, such as /tmp/hello.eml." >&2
+      exit 2
+    fi ;;
+  add-own-domain)
+    # Without the name, the reason would be taken for it, or the command for a wrong one.
+    if [ "$#" -lt 5 ]; then
+      echo "operator: give the Address, the Sign-in address, a name for its mail, and a reason." >&2
       exit 2
     fi ;;
   list-suppressed)

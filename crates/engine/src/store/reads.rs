@@ -85,7 +85,7 @@ fn last_me(conn: &Connection) -> Result<Option<LastMe>> {
 fn mailboxes(conn: &Connection) -> Result<Vec<MailboxSummary>> {
     let mailboxes = conn
         .prepare_cached(
-            "SELECT id, workspace_id, primary_address, version, addresses
+            "SELECT id, workspace_id, primary_address, version, name, addresses
              FROM mailboxes ORDER BY id",
         )?
         .query_map([], |row| {
@@ -93,10 +93,11 @@ fn mailboxes(conn: &Connection) -> Result<Vec<MailboxSummary>> {
                 id: row.get(0)?,
                 workspace_id: row.get(1)?,
                 primary_address: row.get(2)?,
+                name: row.get(4)?,
                 addresses: Vec::new(),
                 version: row.get(3)?,
             };
-            Ok((summary, row.get(4)?))
+            Ok((summary, row.get(5)?))
         })?
         .collect::<rusqlite::Result<Vec<(MailboxSummary, String)>>>()?;
     let mailboxes = mailboxes.into_iter().map(|(summary, addresses)| {

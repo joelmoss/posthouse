@@ -23,7 +23,7 @@ use super::files::{
 use super::meant::{Meant, Texts};
 use super::outbox::{DropReason, LabelsDone, Position, RESULT_HERE, Shown};
 use super::reads::{synced_history, system_label};
-use super::replies::{FIRST_JOINS, LeftOut, Quote, Reply, threads_joined};
+use super::replies::{FIRST_JOINS, LeftOut, Own, Quote, Reply, threads_joined};
 use super::sending::Sending;
 use super::{Error, Result, Store, Writes, role_name};
 
@@ -256,6 +256,11 @@ impl Written {
             .collect::<rusqlite::Result<Vec<Written>>>()?;
         for written in &mut found {
             written.files = files_of(conn, written.id)?;
+            // Whatever it was called when it was last built, it is built with the name of now.
+            let own = Own::of(conn, written.mailbox_id)?;
+            if let Some(from) = own.named(&written.draft.from) {
+                written.draft.from = from;
+            }
             if let Some(reply) = Reply::by_id(conn, written.mailbox_id, written.id)? {
                 written.draft.in_reply_to = reply.in_reply_to;
                 written.draft.references = reply.references;
@@ -283,7 +288,7 @@ impl Written {
         };
         let is_shortened = reply.is_shortened;
         let left_out = reply.left_out.clone();
-        let (draft, pictures) = reply.draft(primary_address(conn, mailbox_id)?);
+        let (draft, pictures) = reply.draft(Own::of(conn, mailbox_id)?.sender());
         Ok(Some(Written {
             id,
             mailbox_id,
@@ -541,16 +546,6 @@ fn is_open_draft(conn: &Connection, mailbox_id: Uuid, message_id: Uuid) -> Resul
     Ok(has(LabelRole::Drafts)? && !has(LabelRole::Trash)?)
 }
 
-/// Who a draft from the Mailbox is from, or `""` if it has no Address, or has gone.
-pub(super) fn primary_address(conn: &Connection, mailbox_id: Uuid) -> Result<String> {
-    let from: Option<String> = conn
-        .prepare_cached("SELECT primary_address FROM mailboxes WHERE id = ?1")?
-        .query_row([mailbox_id], |row| row.get(0))
-        .optional()?
-        .flatten();
-    Ok(from.unwrap_or_default())
-}
-
 fn content(draft: &Draft) -> DraftContent {
     DraftContent {
         to: draft.to.clone(),
@@ -751,7 +746,7 @@ impl Writes<'_> {
                 let draft = match Written::begun(self.tx, mailbox_id, id)? {
                     Some(reply) => reply.draft,
                     None => {
-                        let from = primary_address(self.tx, mailbox_id)?;
+                        let from = Own::of(self.tx, mailbox_id)?.sender();
                         Draft {
                             message_id: new_header(&from),
                             from,
@@ -954,9 +949,11 @@ impl Writes<'_> {
         self.queue_save(&written, &raw, &hash, now)?;
         self.tx
             .prepare_cached(
-                "UPDATE drafts SET raw = ?2, base_raw = ?2, history = NULL WHERE id = ?1",
+                r#"UPDATE drafts SET raw = ?2, base_raw = ?2, history = NULL, "from" = ?3,
+                     length = ?4
+                   WHERE id = ?1"#,
             )?
-            .execute(params![id, hash])?;
+            .execute(params![id, hash, written.draft.from, raw.len()])?;
         self.forget_raws()?;
         Ok(true)
     }
@@ -1674,13 +1671,14 @@ impl Writes<'_> {
         Ok(())
     }
 
-    /// Gives a save built before its draft became another the draft's `Message-ID` too.
+    /// Gives a save built before its draft became another the draft's `Message-ID` too, and the
+    /// name that the Mailbox has by now.
     fn rebuild_untried_save(&self, written: &Written) -> Result<()> {
         let Some((position, before)) = self.untried_save(written)? else {
             return Ok(());
         };
         let raw = raw_of(self.tx, &before.raw)?;
-        let Some(raw) = raw.and_then(|raw| raw.with_header(&written.draft.message_id)) else {
+        let Some(raw) = raw.and_then(|raw| raw.with_headers_of(&written.draft)) else {
             return Ok(());
         };
         let hash = match raw.hash().map_err(Error::from) {

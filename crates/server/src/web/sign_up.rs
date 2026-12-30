@@ -15,12 +15,15 @@ use crate::audit::{self, Actor, Caller};
 use crate::auth::limits::Key;
 use crate::auth::password::hash_password;
 use crate::checks::dbl;
+use crate::mailbox_name::MailboxName;
 use crate::sign_up::{self, Refused, WantedAddress};
 use crate::state::AppState;
 
 #[derive(Template, Default)]
 #[template(path = "sign_up.html")]
 struct SignUpPage {
+    name: String,
+    name_error: Option<&'static str>,
     address: String,
     address_error: Option<&'static str>,
     /// The name on Spamhaus's blocklist, when that refused the sign-up.
@@ -40,6 +43,9 @@ pub async fn form() -> Response {
 
 #[derive(Deserialize)]
 pub struct SignUp {
+    /// None from a form that was open since before it asked for one.
+    #[serde(default)]
+    name: String,
     address: String,
     password: String,
 }
@@ -60,12 +66,15 @@ pub async fn submit(
             ));
         }
     }
+    let name = MailboxName::parse(&form.name);
     let address = WantedAddress::parse(&form.address);
     let password = sign_up::check_password(&form.password);
-    let address = match (address, password) {
-        (Ok(address), Ok(())) => address,
-        (address, password) => {
+    let (name, address) = match (name, address, password) {
+        (Ok(name), Ok(address), Ok(())) => (name, address),
+        (name, address, password) => {
             let page = SignUpPage {
+                name: form.name.trim().to_owned(),
+                name_error: name.err(),
                 address: form.address.trim().to_owned(),
                 address_error: address.err(),
                 blocklisted: None,
@@ -83,7 +92,7 @@ pub async fn submit(
     );
     let acting = Actor::SignUp(caller.ip).by(&caller);
     let mut tx = audit::begin(&state.db, &acting).await?;
-    let user_id = match sign_up::sign_up(&mut tx, &address, &password_hash, &dbl).await? {
+    let user_id = match sign_up::sign_up(&mut tx, &name, &address, &password_hash, &dbl).await? {
         Ok(user_id) => user_id,
         Err(refused) => {
             let (status, address_error, blocklisted) = match refused {
@@ -97,6 +106,8 @@ pub async fn submit(
                 Refused::Blocklisted(name) => (StatusCode::UNPROCESSABLE_ENTITY, None, Some(name)),
             };
             let page = SignUpPage {
+                name: name.as_str().to_owned(),
+                name_error: None,
                 address: address.address(),
                 address_error,
                 blocklisted,

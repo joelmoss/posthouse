@@ -439,6 +439,15 @@ impl FakeServer {
         self.state().history
     }
 
+    /// Names the Mailbox, as the website does: everybody who can open it is nudged `me`, and its
+    /// version stays. With none, the server is one from before Mailboxes had names.
+    pub fn name_mailbox(&self, mailbox: Uuid, name: Option<&str>) {
+        self.edit(mailbox, |held| held.summary.name = name.map(str::to_owned));
+        if self.live_is_open() {
+            self.nudge(&Nudge::Me);
+        }
+    }
+
     /// A new Mailbox with every System label but Drafts.
     pub fn add_mailbox(&self) -> Uuid {
         let id = Uuid::now_v7();
@@ -447,6 +456,7 @@ impl FakeServer {
                 id,
                 workspace_id: WORKSPACE,
                 primary_address: Some(format!("box-{}@example.com", &id.to_string()[..8])),
+                name: None,
                 addresses: Vec::new(),
                 version: 1,
             },
@@ -1955,7 +1965,8 @@ fn send_draft(
     let own = mailbox.summary.primary_address.as_deref();
     let is_own =
         |from: &Person| Some(from.address.as_str()) == own || from.address == "joel@example.com";
-    if !matches!(parsed.from.as_slice(), [from] if is_own(from)) {
+    let is_from_us = matches!(parsed.from.as_slice(), [from] if is_own(from));
+    if !is_from_us || !posthouse_mime::is_from_one_person(&raws[raw]) {
         return refused("from-not-allowed");
     } else if !parsed.without_address.is_empty() || people().any(|p| !p.address.contains('.')) {
         return refused("bad-recipients");

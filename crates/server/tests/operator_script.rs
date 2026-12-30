@@ -62,6 +62,29 @@ fn an_address_to_clear_goes_on_standard_input() {
 }
 
 #[test]
+fn our_own_domain_needs_a_name_as_well_as_a_reason() {
+    let command = ["add-own-domain", "joel@posthouse.email", "joel@example.com"];
+
+    let without = operator(&[&command[..], &["our own mail"]].concat(), "");
+    let with = operator(
+        &[&command[..], &["Zoë O'Neil", "our own mail"]].concat(),
+        "",
+    );
+
+    assert_eq!(without.status.code(), Some(2));
+    let said = String::from_utf8(without.stderr).unwrap();
+    assert!(said.contains("a name for its mail"), "{said}");
+    assert!(with.status.success());
+    let asked = String::from_utf8(with.stdout).unwrap();
+    assert!(
+        asked
+            .trim_end()
+            .ends_with("'Zoë O'\\''Neil' 'our own mail'"),
+        "{asked}"
+    );
+}
+
+#[test]
 fn an_address_out_of_its_place_never_reaches_the_server() {
     for args in [
         &["clear-suppressed", "ann@example.org", "example.com", "back"][..],

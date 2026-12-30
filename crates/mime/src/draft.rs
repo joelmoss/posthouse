@@ -28,6 +28,9 @@ const LONGEST_WORD: usize = 60;
 const LONGEST_TYPE: usize = 127;
 /// The longest address mail can go to.
 const LONGEST_ADDRESS: usize = 254;
+/// What people read as the `@` of an address: that, and the wide and the small one that some
+/// keyboards give.
+pub const AT_SIGNS: [char; 3] = ['@', '\u{ff20}', '\u{fe6b}'];
 
 /// A message as it is being written: plain text, with the original under it if it is a reply or a
 /// forward.
@@ -814,9 +817,9 @@ fn recipient(text: &str) -> Option<Recipient> {
 /// Whether what stands before an address holds another, as when the comma after someone is
 /// forgotten. Unquoted, that isn't a name, or whoever it is would be dropped. Any word with an `@`
 /// inside it counts, since someone may be meant by an address that a header can't hold as it is. So
-/// do the wide and the small `@` that some keyboards give.
+/// do its look-alikes, [`AT_SIGNS`].
 fn holds_another(name: &str, address: &str) -> bool {
-    let name = name.replace(['\u{ff20}', '\u{fe6b}'], "@");
+    let name = name.replace(AT_SIGNS, "@");
     name.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
         .filter(|word| word.trim_matches('@').contains('@'))
         .any(|word| {

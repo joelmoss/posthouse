@@ -2554,6 +2554,7 @@ async fn a_draft_told_of_as_sent_by_an_older_app_asks_too() {
             "ALTER TABLE drafts DROP COLUMN was_sent;
              ALTER TABLE drafts DROP COLUMN may_repeat;
              ALTER TABLE messages DROP COLUMN was_sent;
+             ALTER TABLE mailboxes DROP COLUMN name;
              PRAGMA user_version = 18;",
         )
         .unwrap();
@@ -3259,6 +3260,7 @@ async fn a_send_that_an_older_app_queued_is_refused_too() {
         "UPDATE outbox SET action = json_remove(action, '$.may_repeat');
          ALTER TABLE drafts DROP COLUMN may_repeat;
          ALTER TABLE messages DROP COLUMN was_sent;
+         ALTER TABLE mailboxes DROP COLUMN name;
          PRAGMA user_version = 19;",
     )
     .unwrap();

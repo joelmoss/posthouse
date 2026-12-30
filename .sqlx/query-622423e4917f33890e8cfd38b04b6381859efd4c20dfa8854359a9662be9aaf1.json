@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.name,\n                  (SELECT a.local_part || '@' || d.name\n                   FROM addresses a JOIN domains d ON d.id = a.domain_id\n                   WHERE a.mailbox_id = m.id AND a.is_primary) AS address\n           FROM mailboxes m JOIN mailbox_access x ON x.mailbox_id = m.id\n           WHERE m.id = $1 AND x.user_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "address",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "622423e4917f33890e8cfd38b04b6381859efd4c20dfa8854359a9662be9aaf1"
+}

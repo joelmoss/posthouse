@@ -142,6 +142,7 @@ const SHOWN: &[(&str, &[&str])] = &[
         &[
             "id",
             "workspace_id",
+            "name",
             "version",
             "pruned_through",
             "created_at",

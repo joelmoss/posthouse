@@ -25,7 +25,7 @@ pub async fn me(State(state): State<AppState>, signed_in: SignedIn) -> Result<Js
     .await?;
     let mailboxes = sqlx::query_as!(
         MailboxSummary,
-        r#"SELECT m.id, m.workspace_id, m.version,
+        r#"SELECT m.id, m.workspace_id, m.name, m.version,
                   (SELECT a.local_part || '@' || d.name
                    FROM addresses a JOIN domains d ON d.id = a.domain_id
                    WHERE a.mailbox_id = m.id AND a.is_primary) AS primary_address,

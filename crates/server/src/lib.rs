@@ -25,6 +25,7 @@ pub mod jobs;
 pub mod live;
 pub mod lmtp;
 pub mod mailbox;
+pub mod mailbox_name;
 pub mod master_key;
 pub mod me;
 pub mod operator;

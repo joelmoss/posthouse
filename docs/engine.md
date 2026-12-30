@@ -55,7 +55,7 @@ store.write(move |w| {
 | Table | What |
 | --- | --- |
 | `last_me` | What the last `/v1/me` said: the User the store belongs to, and the server's History. A sign-in records it before the first sync. It is empty in an older store until its next `/v1/me` |
-| `mailboxes` | Each Mailbox from `/v1/me`, all its Addresses, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
+| `mailboxes` | Each Mailbox from `/v1/me`, its name, all its Addresses, the version the store has synced it to, and the History that version belongs to (both `NULL` until its first sync ends) |
 | `labels` | Each Label, as the protocol sends it, and after which Action it came |
 | `messages` | Each Message as the server last described it, with every field in section 6 of the sync spec, the History that says so, and where the outbox stood when another Device's text came into a draft. `was_sent` is `NULL` if the server hasn't said |
 | `message_labels` | The Labels each Message carries |
@@ -343,6 +343,12 @@ it back.
   killed. It chooses `id` for a new draft, and calls it that from then on. That isn't the Message's
   ID, which [can change](specs/sync-protocol.md#drafts). A new draft with nothing in it isn't begun.
   It works even if the Mailbox has gone meanwhile.
+- **Who it is from** is the Mailbox's primary Address, with the [name](sending-mail.md#the-name-in-from)
+  the Mailbox has. Whenever the raw message is built, it has the name of then, if the draft is from
+  one of the Mailbox's own Addresses (`Own::named`). A new name builds nothing by itself: a draft
+  that is saved stays as it is, and is sent so, until something in it changes. So a name never makes
+  a conflict, nor a draft that another Device saved look changed. With no name, `From` stays as the
+  draft has it, which is the address alone for a new one.
 - **Saving.** `save_draft(mailbox, id)` builds the raw message and queues a `save_draft`, if
   anything has changed since the last one. The app calls it after a pause and as the window closes.
   Until the save is tried, the next one takes its place in the outbox, with the same ID and
@@ -417,7 +423,7 @@ it back.
 - **Nothing is written over.** The engine never changes the text of an open draft. If another Device
   has saved it, the next save here comes back with `saved_as`, and `draft_saved_as` points the draft
   and whatever waits for it at the copy. A save already waiting is built again, with the copy's own
-  `Message-ID`.
+  `Message-ID` and the Mailbox's name of then.
 - **What was done to a draft** follows the text it was for. A change of Labels that waits is for the
   raw message it names: it goes with the save of that, or of one written from it, to the copy. An
   undo or a redo of one is for the text that `drafts_meant` has, which follows each save made here.

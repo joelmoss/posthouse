@@ -43,6 +43,10 @@ pub struct MailboxSummary {
     pub workspace_id: Uuid,
     /// `None` while the Mailbox has no primary address.
     pub primary_address: Option<String>,
+    /// What people see beside the Address on mail from it. `None` until somebody gives it one, and
+    /// from a server from before it was sent.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Every Address whose mail comes to it, the primary one first. Empty from a server from before
     /// it was sent.
     #[serde(default)]

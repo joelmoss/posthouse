@@ -1,0 +1,18 @@
+{% extends "signed_in.html" %}
+{% block title %}Mailbox name{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/">Home</a></p>
+<h1>Mailbox name</h1>
+<p class="lede">People see this name on the mail they get from {% if let Some(address) = address %}{{ address }}{% else %}this mailbox{% endif %}.</p>
+<form method="post" action="/mailboxes/{{ id }}" novalidate>
+  <div class="field{% if error.is_some() %} invalid{% endif %}">
+    <label for="name">Name</label>
+    <input id="name" name="name" value="{{ name }}" autocomplete="name" dir="auto" required autofocus
+           aria-describedby="name-hint{% if error.is_some() %} name-error{% endif %}"
+           {% if error.is_some() %}aria-invalid="true"{% endif %}>
+    <p class="hint" id="name-hint">Your own name, or that of your business. A draft you've already saved gets the new name the next time you change it.</p>
+    {% if let Some(error) = error %}<p class="error" id="name-error">{{ error }}</p>{% endif %}
+  </div>
+  <button type="submit">Save name</button>
+</form>
+{% endblock %}

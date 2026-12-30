@@ -11,6 +11,9 @@ use tower::ServiceExt;
 /// The cookie that names a Website session.
 pub const SESSION_COOKIE: &str = "__Host-session";
 
+/// What those who sign up in tests call themselves.
+pub const NAME: &str = "Joel Moss";
+
 pub struct Page {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -128,7 +131,7 @@ pub async fn sign_up(app: &Router, address: &str, password: &str) -> String {
     let page = submit(
         app,
         "/sign-up",
-        &[("address", address), ("password", password)],
+        &[("name", NAME), ("address", address), ("password", password)],
         None,
     )
     .await;

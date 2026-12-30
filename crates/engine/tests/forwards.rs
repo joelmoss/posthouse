@@ -720,6 +720,7 @@ async fn a_reply_from_before_forwards_still_opens() {
          DROP TABLE reply_files;
          ALTER TABLE replies DROP COLUMN is_forward;
          ALTER TABLE replies DROP COLUMN left_out;
+         ALTER TABLE mailboxes DROP COLUMN name;
          PRAGMA user_version = 17;",
     )
     .unwrap();

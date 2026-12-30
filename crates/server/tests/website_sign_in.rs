@@ -127,7 +127,11 @@ async fn signing_up_ends_the_browser_s_earlier_session(db: PgPool) {
     let page = submit(
         &app,
         "/sign-up",
-        &[("address", "someone@example.org"), ("password", PASSWORD)],
+        &[
+            ("name", NAME),
+            ("address", "someone@example.org"),
+            ("password", PASSWORD),
+        ],
         Some(&earlier),
     )
     .await;

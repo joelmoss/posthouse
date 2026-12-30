@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.name FROM mailboxes m JOIN mailbox_access x ON x.mailbox_id = m.id\n         WHERE m.id = $1 AND x.user_id = $2 FOR UPDATE OF m FOR SHARE OF x",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "9c7f09a266d4c3f7fcc63932d2cb4dd6a6bcc6186ae72b566b3334af5e928bb1"
+}

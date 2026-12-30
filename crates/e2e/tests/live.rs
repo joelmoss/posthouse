@@ -1514,6 +1514,139 @@ async fn an_older_app_and_an_older_server_go_on_as_they_did(db: PgPool) {
     assert_eq!(office.deliveries().await.len(), 2);
 }
 
+/// The name of [`Office::name`] in the tests: one that needs quotes, escapes and encoding.
+const ZOE: &str = "Zoë \"Zed\" O'Neil, Ltd";
+
+/// Only a Nudge can tell the Macs of it, as nothing asks them to sync. A new message, a reply and a
+/// forward each have it as whoever gets them reads it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_name_set_on_the_website_reaches_every_mac_and_all_it_sends(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let original = office.asked_to_lunch(&[&mac, &phone]).await;
+    let session = office.website_session().await;
+
+    for (round, name) in [ZOE, "山田 太郎"].into_iter().enumerate() {
+        office.name(&session, name).await;
+        for device in [&mac, &phone] {
+            device.until_named(name).await;
+        }
+
+        let [draft, reply, forward] = [(); 3].map(|()| Uuid::now_v7());
+        mac.type_in(draft, "hello").await;
+        mac.send(draft).await;
+        let content = mac.reply(reply, &original).await;
+        mac.type_content(reply, content).await;
+        mac.send(reply).await;
+        let begun = mac.forward(forward, &original).await;
+        let content = DraftContent {
+            to: EVE.into(),
+            ..begun.content
+        };
+        mac.type_content(forward, content).await;
+        mac.send(forward).await;
+
+        office.until_deliveries(3 * (round + 1)).await;
+        office.hand_over().await;
+        let handed = office.handed();
+        assert_eq!(handed.len(), 3 * (round + 1));
+        for handed in &handed[3 * round..] {
+            assert_eq!(
+                sender_of(&handed.message),
+                (Some(name.into()), ADDRESS.into())
+            );
+        }
+    }
+    // A reply to everyone still leaves the Mailbox's own Addresses out.
+    let content = phone.reply(Uuid::now_v7(), &original).await;
+    assert_eq!(
+        content.to,
+        "Ada Lovelace <ada@example.org>, bob@example.org"
+    );
+}
+
+/// The name changes neither of the drafts by itself. One goes as it was, and the other gets the
+/// name on the Device that types in it, which the one that began it takes for no conflict.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn drafts_from_before_a_name_are_sent_as_they_are_or_named_once_typed_in(db: PgPool) {
+    let office = Office::open(&db).await;
+    let (mac, phone) = (office.device("mac").await, office.device("phone").await);
+    let (sent, typed_in) = (Uuid::now_v7(), Uuid::now_v7());
+    mac.type_and_save(sent, "as it was").await;
+    mac.type_and_save(typed_in, "one").await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["as it was", "one"], &[]).await;
+    }
+    let raws = || {
+        let drafts = mac.messages(LabelRole::Drafts).into_iter();
+        drafts.map(|draft| draft.raw).collect::<BTreeSet<String>>()
+    };
+    let before = raws();
+    let session = office.website_session().await;
+
+    office.name(&session, ZOE).await;
+    for device in [&mac, &phone] {
+        device.until_named(ZOE).await;
+    }
+    let there = phone.open(mac.message_of(typed_in)).await;
+    for (device, draft) in [(&mac, sent), (&mac, typed_in), (&phone, there)] {
+        // Nothing was typed, so there is nothing to save.
+        device
+            .engine
+            .save_draft(device.mailbox, draft)
+            .await
+            .unwrap();
+        let state = device.store.draft_state(device.mailbox, draft).unwrap();
+        assert_eq!(state.unwrap().place, DraftPlace::Server);
+    }
+    assert_eq!(raws(), before);
+
+    mac.send(sent).await;
+    office.until_deliveries(1).await;
+    office.hand_over().await;
+    assert_eq!(
+        sender_of(&office.handed()[0].message),
+        (None, ADDRESS.into())
+    );
+
+    phone.type_and_save(there, "two").await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["two"], &["as it was"]).await;
+    }
+    let there = mac.open(mac.messages(LabelRole::Drafts)[0].id).await;
+    mac.type_and_save(there, "three").await;
+    for device in [&mac, &phone] {
+        device.until_it_shows(&["three"], &["as it was"]).await;
+    }
+    mac.send(there).await;
+    office.until_deliveries(2).await;
+    office.hand_over().await;
+    assert_eq!(
+        sender_of(&office.handed()[1].message),
+        (Some(ZOE.into()), ADDRESS.into())
+    );
+}
+
+/// A server from before names says nothing of one, and what this app sends through it is from the
+/// address alone.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn with_a_server_from_before_names_mail_goes_with_the_address_alone(db: PgPool) {
+    let office = Office::open(&db).await;
+    let session = office.website_session().await;
+    office.name(&session, ZOE).await;
+    let mac = office.older_device("mac").await;
+    assert_eq!(mac.store.mailboxes().unwrap()[0].name, None);
+
+    let draft = mac.write("hello").await;
+    mac.send(draft).await;
+
+    office.until_deliveries(1).await;
+    office.hand_over().await;
+    let line = format!("\r\nFrom: {ADDRESS}\r\n");
+    let handed = office.handed();
+    assert!(handed[0].message.contains(&line), "{}", handed[0].message);
+}
+
 /// The other Device sent it and then deleted the sent Message for good. This one hears only that it
 /// has gone, and its window is still open on it.
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -2393,7 +2526,46 @@ struct Office {
     dir: tempfile::TempDir,
 }
 
+/// The name and the address in the message's From, as a mail app reads them.
+fn sender_of(message: &str) -> (Option<String>, String) {
+    assert!(
+        posthouse_mime::is_from_one_person(message.as_bytes()),
+        "{message}"
+    );
+    let from = posthouse_mime::parse(message.as_bytes()).from.remove(0);
+    (from.name, from.address)
+}
+
 impl Office {
+    /// Signs Joel in on the website, and returns the cookie that says so.
+    async fn website_session(&self) -> String {
+        let form = [("address", SIGN_IN_ADDRESS), ("password", PASSWORD)];
+        let answer = self.server.submit("/sign-in", &form, "").await;
+        let cookie = answer.lines().find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            let is_cookie = name.eq_ignore_ascii_case("set-cookie");
+            is_cookie.then(|| value.split(';').next().unwrap().to_owned())
+        });
+        cookie.unwrap_or_else(|| panic!("no session: {answer}"))
+    }
+
+    /// Names the Mailbox on the website, as Joel.
+    async fn name(&self, session: &str, name: &str) {
+        let path = format!("/mailboxes/{}", self.mailbox);
+        let answer = self.server.submit(&path, &[("name", name)], session).await;
+        assert!(answer.starts_with("HTTP/1.1 303 "), "{answer}");
+    }
+
+    async fn until_deliveries(&self, count: usize) {
+        let waiting = async {
+            while self.deliveries().await.len() < count {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let made = tokio::time::timeout(PATIENCE, waiting).await;
+        made.expect("not all were sent");
+    }
+
     async fn open(db: &PgPool) -> Office {
         let mailbox = mailbox_at(db, ADDRESS).await;
         let server = serve(db).await;
@@ -2809,6 +2981,11 @@ impl OnLine {
         written.await.unwrap();
     }
 
+    async fn until_named(&self, name: &str) {
+        let is_named = || self.store.mailboxes().unwrap()[0].name.as_deref() == Some(name);
+        self.recorder.wait_for(is_named).await;
+    }
+
     async fn until_answered(&self, original: &Message) {
         let is_answered = || {
             let thread = self.store.thread(self.mailbox, original.thread_id).unwrap();
@@ -3085,7 +3262,7 @@ struct Sends {
 }
 
 /// Takes out what a save and a Message say of whether a draft's message went already, on the way
-/// there and back.
+/// there and back, and the name of each Mailbox.
 async fn without_marks(mut request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
     // Or the answer comes compressed.
@@ -3099,15 +3276,18 @@ async fn without_marks(mut request: Request, next: Next) -> Response {
         false => request,
     };
     let answer = next.run(request).await;
-    if !path.ends_with("/messages") && !path.ends_with("/changes") {
-        return answer;
-    }
+    let list = match path.rsplit('/').next() {
+        Some("messages" | "changes") => "/messages",
+        Some("me") => "/mailboxes",
+        _ => return answer,
+    };
     let (mut parts, body) = answer.into_parts();
     parts.headers.remove("content-length");
-    Response::from_parts(parts, unmarked(body, "/messages").await)
+    Response::from_parts(parts, unmarked(body, list).await)
 }
 
-/// The JSON without the marks of the objects in the list at this pointer.
+/// The JSON without the marks of the objects in the list at this pointer, or their names if they
+/// are Mailboxes.
 async fn unmarked(body: axum::body::Body, list: &str) -> axum::body::Body {
     let body = to_bytes(body, usize::MAX).await.unwrap();
     let mut json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -3117,6 +3297,9 @@ async fn unmarked(body: axum::body::Body, list: &str) -> axum::body::Body {
         let object = object.as_object_mut().unwrap();
         object.remove("was_sent");
         object.remove("may_repeat");
+        if list == "/mailboxes" {
+            object.remove("name");
+        }
     }
     json.to_string().into()
 }
@@ -3363,7 +3546,7 @@ impl Logger for Recorder {
 struct Server {
     url: String,
     address: SocketAddr,
-    /// Where nothing is said of whether a draft's message went already.
+    /// Where nothing is said of whether a draft's message went already, nor of a Mailbox's name.
     unmarked: SocketAddr,
     db: PgPool,
     storage: Storage,
@@ -3378,6 +3561,29 @@ impl Server {
     /// Has the next `send` lose this, whoever it is from, as this line is cut.
     fn lose_next_send(&self, lost: Lost, line: &Line) {
         *self.sends.losing.lock().unwrap() = Some((lost, line.is_up.clone()));
+    }
+
+    /// Submits a form on the website, as a browser does from a page of its own. Returns the answer
+    /// as it came.
+    async fn submit(&self, path: &str, fields: &[(&str, &str)], session: &str) -> String {
+        let encoded =
+            |text: &str| -> String { text.bytes().map(|byte| format!("%{byte:02X}")).collect() };
+        let fields = fields.iter();
+        let fields = fields.map(|(name, value)| format!("{name}={}", encoded(value)));
+        let body = fields.collect::<Vec<_>>().join("&");
+        let origin = Settings::default().origin.origin().ascii_serialization();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nCookie: {session}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            self.address,
+            body.len()
+        );
+        let mut stream = TcpStream::connect(self.address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
     }
 
     /// How many times a `send` was asked for, retries included.

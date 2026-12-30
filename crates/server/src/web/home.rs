@@ -29,11 +29,26 @@ impl DomainRow {
     }
 }
 
+/// A Mailbox that the User has access to.
+struct MailboxRow {
+    id: Uuid,
+    /// Its primary Address, if it has one.
+    address: Option<String>,
+    name: Option<String>,
+}
+
+impl MailboxRow {
+    fn address(&self) -> &str {
+        self.address.as_deref().unwrap_or("A mailbox of yours")
+    }
+}
+
 #[derive(Template)]
 #[template(path = "home.html")]
 struct HomePage {
     sign_in_address: String,
     domains: Vec<DomainRow>,
+    mailboxes: Vec<MailboxRow>,
     any_unverified: bool,
     passkeys: i64,
     workspaces: i64,
@@ -81,8 +96,21 @@ pub async fn home(
         })
     })
     .collect::<Result<Vec<_>, PageError>>()?;
+    let mailboxes = sqlx::query_as!(
+        MailboxRow,
+        r#"SELECT m.id, m.name,
+                  (SELECT a.local_part || '@' || d.name
+                   FROM addresses a JOIN domains d ON d.id = a.domain_id
+                   WHERE a.mailbox_id = m.id AND a.is_primary) AS address
+           FROM mailboxes m JOIN mailbox_access x ON x.mailbox_id = m.id
+           WHERE x.user_id = $1 ORDER BY 3, m.id"#,
+        session.user_id
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     Ok(render(&HomePage {
         sign_in_address: user.sign_in_address,
+        mailboxes,
         passkeys: user.passkeys,
         workspaces: user.workspaces,
         any_unverified: domains

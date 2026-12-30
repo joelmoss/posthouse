@@ -41,6 +41,10 @@ gives the reason, and `sending_allowed`, `sending_first_allowed_at` and
 History, and `turned_on_at` when. Of a Delivery, only `state` and
 `handovers` are shown, since the rest of its row holds who the message is from and to.
 
+Changing [the name of a Mailbox](sending-mail.md#the-name-in-from) is a change to `mailboxes`: the
+actor is the User who did it, on the website, and `name` is what it was and is. It is the sender's
+own name, so it is shown. Saving the same name again has no entry.
+
 Deciding a [Review](domain-checks.md#deciding-one) is a change to `domain_reviews`: the actor says who
 decided it and why, and `state` and `decided_at` say what they decided and when. The Deliveries that
 fail when a Domain is decided against have no entries of their own.

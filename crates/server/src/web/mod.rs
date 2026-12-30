@@ -8,6 +8,7 @@
 
 mod domains;
 mod home;
+mod mailboxes;
 mod passkeys;
 pub mod session;
 mod sign_in;
@@ -37,6 +38,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/sign-up/passkey", get(sign_up::passkey))
         .route("/domains/{id}", get(domains::page))
         .route("/domains/{id}/check", post(domains::check_now))
+        .route(
+            "/mailboxes/{id}",
+            get(mailboxes::page).post(mailboxes::rename),
+        )
         .route("/passkeys/add", get(passkeys::add_page))
         .route("/passkeys/begin", post(passkeys::begin))
         .route("/passkeys/finish", post(passkeys::finish))

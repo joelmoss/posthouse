@@ -26,7 +26,8 @@ pub const USAGE: &str = "       posthouse-server turn-sending-on <reason>
        posthouse-server list-suppressed <workspace ID or Domain>
        posthouse-server clear-suppressed <workspace ID or Domain> <address> <reason>
                         with - for the address, it is read from standard input
-       posthouse-server add-own-domain <Address> <Sign-in address> <reason>";
+       posthouse-server add-own-domain <Address> <Sign-in address> <name> <reason>
+                        the name goes on its mail, in quotes if it has a space";
 
 /// Runs the operator's command these arguments name. Gives nothing if they
 /// name none, or one of them wrongly.
@@ -61,8 +62,14 @@ pub async fn run(args: &[String]) -> Option<ExitCode> {
         ["clear-suppressed", workspace, address, ref reason @ ..] if !reason.is_empty() => {
             clear_suppressed(workspace, address, &reason.join(" ")).await
         }
-        ["add-own-domain", address, sign_in_address, ref reason @ ..] if !reason.is_empty() => {
-            add_own_domain(address, sign_in_address, &reason.join(" ")).await
+        [
+            "add-own-domain",
+            address,
+            sign_in_address,
+            name,
+            ref reason @ ..,
+        ] if !reason.is_empty() => {
+            add_own_domain(address, sign_in_address, name, &reason.join(" ")).await
         }
         _ => return None,
     };
@@ -241,12 +248,13 @@ async fn clear_suppressed(
 async fn add_own_domain(
     address: &str,
     sign_in_address: &str,
+    name: &str,
     reason: &str,
 ) -> Result<String, Box<dyn Error>> {
     let reason = one_line(reason)?;
     let checks = state::checks(&Settings::from_env()?).map_err(|error| error.to_string())?;
     let db = db::connect().await?;
-    let added = own_domain::add(&db, &checks, address, sign_in_address, &reason).await?;
+    let added = own_domain::add(&db, &checks, address, sign_in_address, name, &reason).await?;
     Ok(added.to_string())
 }
 

@@ -67,6 +67,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/migrations/0018_forwards.sql"),
     include_str!("store/migrations/0019_sent_already.sql"),
     include_str!("store/migrations/0020_every_mac_asks.sql"),
+    include_str!("store/migrations/0021_mailbox_names.sql"),
 ];
 
 /// The version at which a Thread's row stopped describing its Messages in Trash. SQL can't work out
@@ -635,6 +636,7 @@ mod tests {
                     id: MAILBOX,
                     workspace_id: Uuid::from_u128(0xa4),
                     primary_address: None,
+                    name: None,
                     addresses: Vec::new(),
                     version: 1,
                 })?;
@@ -775,6 +777,7 @@ mod tests {
             assert_eq!(store.synced_version(MAILBOX).unwrap(), Some(7));
             assert_eq!(store.synced_history(MAILBOX).unwrap(), None);
             assert_eq!(store.last_me().unwrap(), None);
+            assert_eq!(store.mailboxes().unwrap()[0].name, None);
         }
     }
 
@@ -957,6 +960,7 @@ mod tests {
                     id: MAILBOX,
                     workspace_id: MAILBOX,
                     primary_address: None,
+                    name: None,
                     addresses: Vec::new(),
                     version: 1,
                 })?;
@@ -1013,6 +1017,7 @@ mod tests {
              DROP INDEX messages_by_message_id;
              ALTER TABLE outbox_drafts DROP COLUMN joins;
              ALTER TABLE mailboxes DROP COLUMN addresses;
+             ALTER TABLE mailboxes DROP COLUMN name;
              PRAGMA user_version = 15;",
         )
         .unwrap();
@@ -1068,6 +1073,7 @@ mod tests {
                         id: MAILBOX,
                         workspace_id: Uuid::from_u128(0xa4),
                         primary_address: None,
+                        name: None,
                         addresses: Vec::new(),
                         version: 1,
                     })?;
@@ -1128,6 +1134,7 @@ mod tests {
                     id: MAILBOX,
                     workspace_id: Uuid::from_u128(0xa4),
                     primary_address: None,
+                    name: None,
                     addresses: Vec::new(),
                     version: 1,
                 })
@@ -1298,6 +1305,7 @@ mod tests {
                     id: MAILBOX,
                     workspace_id: Uuid::from_u128(0xa4),
                     primary_address: None,
+                    name: None,
                     addresses: Vec::new(),
                     version: 1,
                 })?;

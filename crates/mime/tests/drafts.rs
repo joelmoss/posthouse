@@ -1,9 +1,9 @@
 //! Building a draft's raw message and reading it back (docs/engine.md, "Drafts").
 
 use posthouse_mime::{
-    BodyText, Draft, DraftFile, LINE_BYTES, LINE_LEN, body, build_draft, decode_part, encode_lines,
-    encoded_len, frame_draft, largest_file, lay_out, parse, read_draft, read_draft_and_files,
-    strip_headers, with_crlf,
+    BodyText, Draft, DraftFile, LINE_BYTES, LINE_LEN, Person, body, build_draft, decode_part,
+    encode_lines, encoded_len, frame_draft, is_from_one_person, largest_file, lay_out, list_people,
+    parse, read_draft, read_draft_and_files, strip_headers, with_crlf,
 };
 
 fn draft() -> Draft {
@@ -67,6 +67,43 @@ fn a_plain_message_is_readable_as_it_is() {
         Are we still on?\r\n";
     assert_eq!(text(&build_draft(&draft())), expected);
     assert_comes_back(&draft());
+}
+
+/// Whatever the name, it is one person's, at the address it was given with.
+#[test]
+fn a_sender_with_any_name_is_one_person_who_comes_back_the_same() {
+    let long = "長".repeat(64);
+    let faces = "👩‍🚀".repeat(21);
+    for name in [
+        "Zoë \"Zed\" O'Neil, Ltd",
+        "山田 太郎",
+        "زوي",
+        "Joel Moss",
+        "Smith, John",
+        "Dr. A (B) [C]; D: E",
+        "a\\b\"c",
+        "\"Zed\"",
+        "'Zed'",
+        "<Zed>",
+        "=?utf-8?B?eA==?=",
+        "undisclosed: ;",
+        "🦊",
+        &"\"".repeat(30),
+        &"x".repeat(64),
+        &long,
+        &faces,
+    ] {
+        let person = Person {
+            name: Some(name.to_owned()),
+            address: "joel@example.com".into(),
+        };
+        let from = list_people(std::slice::from_ref(&person));
+        let draft = Draft { from, ..draft() };
+        assert_comes_back(&draft);
+        let raw = build_draft(&draft);
+        assert!(is_from_one_person(&raw), "{}", text(&raw));
+        assert_eq!(parse(&raw).from, [person], "{}", text(&raw));
+    }
 }
 
 #[test]

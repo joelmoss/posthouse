@@ -13,6 +13,7 @@ use crate::audit::{self, Actor};
 use crate::checks::Checks;
 use crate::checks::dbl::{self, Dbl};
 use crate::checks::records::Stage;
+use crate::mailbox_name::MailboxName;
 use crate::sign_up::{self, MAIL_DOMAIN, UNVERIFIED_DAYS, WantedAddress};
 
 /// What `infra/dns/dnsconfig.js` needs to publish the Domain's records. It
@@ -41,6 +42,7 @@ impl fmt::Display for DnsEntry {
 #[derive(Debug)]
 pub struct Added {
     pub address: String,
+    pub name: MailboxName,
     pub sign_in_address: String,
     pub dns: DnsEntry,
 }
@@ -49,13 +51,17 @@ impl fmt::Display for Added {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} is added, in a new Workspace for the User who signs in as {}.\n\n\
+            "{} is added with the name \"{}\", in a new Workspace for the User who signs in as \
+             {}.\n\n\
              Put this in posthouse-ops' dns/addresses.json, inside its braces, with a comma \
              between it and what is there:\n\n{}\n\n\
              Then run bin/dns --apply. If the Domain isn't Verified within {UNVERIFIED_DAYS} days, \
              the clean-up deletes this Workspace, but not the User or their other Workspaces. \
              It can't send until allow-sending says so.",
-            self.address, self.sign_in_address, self.dns
+            self.address,
+            self.name.as_str(),
+            self.sign_in_address,
+            self.dns
         )
     }
 }
@@ -63,8 +69,8 @@ impl fmt::Display for Added {
 /// Why the Domain wasn't added. Nothing changed.
 #[derive(Debug)]
 pub enum Refused {
-    /// What is wrong with the address.
-    Address(&'static str),
+    /// What is wrong with the address, or the name.
+    Typed(&'static str),
     /// The Domain is here, at this stage.
     AlreadyHere {
         stage: Stage,
@@ -83,7 +89,7 @@ pub enum Refused {
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Address(problem) => f.write_str(problem),
+            Self::Typed(problem) => f.write_str(problem),
             Self::AlreadyHere { stage, dns } => write!(
                 f,
                 "{MAIL_DOMAIN} is here already, and is {}, so nothing changed. \
@@ -113,16 +119,19 @@ impl From<sqlx::Error> for Refused {
     }
 }
 
-/// Adds our own Domain, with this Address, in a new Workspace for the User
-/// with this Sign-in address, for this reason. The User doesn't change.
+/// Adds our own Domain, with this Address and a Mailbox of this name, in a new
+/// Workspace for the User with this Sign-in address, for this reason. The User
+/// doesn't change.
 pub async fn add(
     db: &PgPool,
     checks: &Checks,
     address: &str,
     sign_in_address: &str,
+    name: &str,
     reason: &str,
 ) -> Result<Added, Refused> {
-    let address = WantedAddress::parse_own(address).map_err(Refused::Address)?;
+    let address = WantedAddress::parse_own(address).map_err(Refused::Typed)?;
+    let name = MailboxName::parse(name).map_err(Refused::Typed)?;
     let sign_in_address = sign_in_address.trim().to_ascii_lowercase();
     // Before the transaction, as in a sign-up, so a slow lookup holds no lock.
     let dbl = dbl::look_up(checks, &address.domain).await;
@@ -155,10 +164,11 @@ pub async fn add(
     if !user.proven {
         return Err(Refused::UnprovenUser);
     }
-    let made = sign_up::create_workspace(&mut tx, &address, user.id, &dbl).await?;
+    let made = sign_up::create_workspace(&mut tx, &name, &address, user.id, &dbl).await?;
     tx.commit().await?;
     Ok(Added {
         address: address.address(),
+        name,
         sign_in_address,
         dns: DnsEntry {
             domain_id: made.id,

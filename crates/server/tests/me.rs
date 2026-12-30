@@ -54,6 +54,7 @@ async fn me_lists_workspaces_by_membership_and_mailboxes_by_access(db: PgPool) {
                 "id": joels,
                 "workspace_id": household,
                 "primary_address": "joel@example.com",
+                "name": null,
                 "addresses": ["joel@example.com", "abuse@example.com", "shop@example.com"],
                 "version": 1,
             }],

@@ -401,10 +401,11 @@ impl Raw {
         Some((draft, files.collect()))
     }
 
-    /// The same with another `Message-ID`, or `None` if it isn't a draft.
-    pub(super) fn with_header(&self, message_id: &str) -> Option<Raw> {
+    /// The same with the `Message-ID` and the `From` of `other`, or `None` if it isn't a draft.
+    pub(super) fn with_headers_of(&self, other: &Draft) -> Option<Raw> {
         let (mut draft, files) = self.draft()?;
-        message_id.clone_into(&mut draft.message_id);
+        other.message_id.clone_into(&mut draft.message_id);
+        other.from.clone_into(&mut draft.from);
         Some(Raw {
             frame: frame_draft(&draft, &files),
             files: self.files.clone(),

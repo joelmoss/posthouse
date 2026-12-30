@@ -82,6 +82,7 @@ async fn main() {
         id: mailbox,
         workspace_id: mailbox,
         primary_address: Some("ann@example.org".into()),
+        name: None,
         addresses: Vec::new(),
         version: 1,
     };

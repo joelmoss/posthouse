@@ -73,13 +73,16 @@ are what bring it back. Each uses an address at another provider.
 Do these in order. The server must already run a version that has `add-own-domain`, and the Mac app
 must be one that shows two Mailboxes.
 
-1. **Add the Domain,** from the Mac. The second address is the one Joel signs in with now:
+1. **Add the Domain,** from the Mac. The second address is the one Joel signs in with now, and what
+   follows it is [the name that people see](../../docs/sending-mail.md#the-name-in-from) on mail from
+   the new Mailbox, in quotes if it has a space:
 
    ```sh
-   bin/operator add-own-domain joel@posthouse.email <Sign-in address> "our own mail"
+   bin/operator add-own-domain joel@posthouse.email <Sign-in address> "Joel Moss" "our own mail"
    ```
 
-   It says the Address is added, and prints an entry that starts `"posthouse.email": {`. The Mac app
+   It says the Address is added, and with which name, and prints an entry that starts
+   `"posthouse.email": {`. If the name is wrong, change it on the website's home page. The Mac app
    shows the new, empty Mailbox by itself, and the website's home page lists `posthouse.email` as
    Unverified. **There are now 14 days to get it Verified.** After that the clean-up deletes this
    Workspace, but not the User or their other Workspaces. If that happens, start again from here:

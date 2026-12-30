@@ -131,6 +131,7 @@ fn main() {
                 id: mailbox_id,
                 workspace_id: Uuid::nil(),
                 primary_address: None,
+                name: None,
                 addresses: Vec::new(),
                 version: 1,
             })?;

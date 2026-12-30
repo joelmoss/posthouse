@@ -3,6 +3,9 @@
 {% block content %}
 <h1>Your Workspace{% if workspaces > 1 %}s{% endif %}</h1>
 <p class="lede">You're signed in as {{ sign_in_address }}.</p>
+{% for mailbox in mailboxes %}{% if mailbox.name.is_none() %}
+<p class="notice warning">{{ mailbox.address() }} has no name, so people see only an address on the mail they get from it. <a href="/mailboxes/{{ mailbox.id }}">Add a name</a></p>
+{% endif %}{% endfor %}
 <dl class="facts">
   {% for domain in domains %}
   <dt>Domain</dt>
@@ -10,6 +13,13 @@
     <a class="domain-link" href="/domains/{{ domain.id }}">{{ domain.name }}</a> <span class="badge">{{ domain.stage_name() }}</span>
     {% if domain.taken %}<span class="home-note">This domain has been verified by another Workspace.</span>
     {% else if let Some(from) = domain.dropped_from %}<span class="home-note">Dropped back from {{ from.name() }}: some of its records need a fix.</span>{% endif %}
+  </dd>
+  {% endfor %}
+  {% for mailbox in mailboxes %}
+  <dt>Mailbox</dt>
+  <dd>
+    {{ mailbox.address() }}
+    {% if let Some(name) = mailbox.name %}<span class="home-note"><bdi>{{ name }}</bdi> · <a href="/mailboxes/{{ mailbox.id }}">Change name<span class="visually-hidden"> of {{ mailbox.address() }}</span></a></span>{% endif %}
   </dd>
   {% endfor %}
   <dt>Passkeys</dt>
