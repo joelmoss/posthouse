@@ -837,7 +837,8 @@ mod tests {
         assert!((1..=TEXT_KEPT).contains(&text.quote.text.len()));
     }
 
-    /// Unoptimised, so these are far from what the app takes.
+    /// Unoptimised, and beside the other tests, so these are far from what the app takes. They have
+    /// room for the slowest of GitHub's machines, which has taken twice as long as the others.
     fn assert_takes(most: u64, raw: &str) -> Quoted {
         let began = Instant::now();
         let quoted = quoted(raw);
@@ -854,7 +855,7 @@ mod tests {
             "<blockquote type=\"cite\"><div>".repeat(deep),
             "</div></blockquote>".repeat(deep)
         );
-        let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
+        let quoted = assert_takes(180, &format!("Content-Type: text/html\r\n\r\n{body}"));
         assert!(quoted.quote.html.contains("Hi"));
         assert!(quoted.quote.html.matches("<blockquote").count() == deep);
         let shown = show(&quoted.quote, Uuid::nil());
@@ -862,7 +863,7 @@ mod tests {
 
         // Far more than any thread has, and only its text comes along.
         let body = format!("{}Hi", "<div>".repeat(500_000));
-        let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
+        let quoted = assert_takes(180, &format!("Content-Type: text/html\r\n\r\n{body}"));
         assert_eq!(quoted.quote.html, "Hi");
         assert_eq!(quoted.quote.text, "Hi");
         // Elements that nobody ended keep their layout.
@@ -909,7 +910,7 @@ mod tests {
             bodies.push(format!("<style>{walk}{{color:red}}</style>{body}"));
         }
         for body in bodies {
-            let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
+            let quoted = assert_takes(180, &format!("Content-Type: text/html\r\n\r\n{body}"));
             assert!(quoted.quote.html.contains("Hi"));
             assert!(!quoted.quote.html.contains("<style"));
         }
@@ -923,7 +924,7 @@ mod tests {
             "<style>p{{font-family:{font}}}</style>{}",
             "<p>Hi</p>".repeat(200)
         );
-        let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
+        let quoted = assert_takes(180, &format!("Content-Type: text/html\r\n\r\n{body}"));
         assert!(quoted.is_shortened);
         assert!(!quoted.quote.html.contains("<p"));
         assert_eq!(quoted.quote.text.matches("Hi").count(), 200);
@@ -957,7 +958,7 @@ mod tests {
                 (0..150_000).map(|n| format!("a{n} ")).collect::<String>()
             ),
         ] {
-            let quoted = assert_takes(60, &format!("Content-Type: text/html\r\n\r\n{body}"));
+            let quoted = assert_takes(180, &format!("Content-Type: text/html\r\n\r\n{body}"));
             assert!(quoted.quote.html.len() < 26_000_000);
         }
     }
@@ -972,7 +973,7 @@ mod tests {
             .iter()
             .map(|id| format!("<img src=\"cid:{id}\">"))
             .collect();
-        let quoted = assert_takes(10, &with_parts(&(body + "Hi"), &parts));
+        let quoted = assert_takes(30, &with_parts(&(body + "Hi"), &parts));
         assert!(quoted.quote.html.ends_with("Hi"));
         // Each is a file of its own to be kept, so not all of so many come along.
         assert_eq!(quoted.parts.len(), MOST_PICTURES);
@@ -989,7 +990,7 @@ mod tests {
             .iter()
             .map(|id| format!("<img src=\"cid:{id}\">"))
             .collect();
-        let quoted = assert_takes(60, &with_parts(&body, &parts));
+        let quoted = assert_takes(180, &with_parts(&body, &parts));
         assert!(quoted.is_shortened);
         assert!(
             (55..65).contains(&quoted.parts.len()),

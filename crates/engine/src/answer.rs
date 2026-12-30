@@ -348,7 +348,8 @@ mod tests {
         let planned = plan(id, &without, listed, &answered, Answering::Forward, 0);
         let took = began.elapsed();
         println!("{} bytes took {took:?}", raw.len());
-        // Unoptimised, so these are far from what the app takes.
+        // Unoptimised, and beside the other tests, so these are far from what the app takes. They
+        // have room for the slowest of GitHub's machines.
         assert!(took < Duration::from_secs(most), "it took {took:?}");
 
         let begun = &planned.begun;
@@ -401,7 +402,7 @@ mod tests {
     fn a_huge_original_leaves_what_room_it_has_to_its_files() {
         // Its layout doesn't fit, and then not all of its text does.
         let body = "<p>Hello there</p>\r\n".repeat(1_700_000);
-        let planned = forwarded(&message(&body, &[], &each(5, "f", 4_500_000)), 120);
+        let planned = forwarded(&message(&body, &[], &each(5, "f", 4_500_000)), 360);
         assert!(planned.begun.is_shortened);
         assert!(!planned.begun.quote.html.contains("<p"));
         assert_eq!(planned.files.len(), 2);
@@ -412,7 +413,7 @@ mod tests {
             &[],
             &[each(1, "a", 4_000_000), each(3, "b", 200_000)].concat(),
         );
-        let planned = forwarded(&raw, 120);
+        let planned = forwarded(&raw, 360);
         assert!(!planned.begun.is_shortened && planned.begun.quote.html.contains("<b"));
         let names = planned.files.iter().map(|(_, file)| &*file.name);
         assert_eq!(names.collect::<Vec<_>>(), ["b0", "b1", "b2"]);
@@ -426,7 +427,7 @@ mod tests {
                 .collect()
         };
         let raw = message(&shows(4000), &each(4000, "p", 300), &each(4000, "f", 300));
-        let planned = forwarded(&raw, 60);
+        let planned = forwarded(&raw, 180);
         assert_eq!((planned.pictures.len(), planned.files.len()), (300, 300));
         assert!(planned.begun.is_shortened);
         // The attachments come first, and then the pictures that the quote has no place for.
@@ -439,7 +440,7 @@ mod tests {
         assert_eq!(planned.begun.left_out.len(), 3700 + 3700);
         // Those not shown are files.
         let raw = message(&shows(50), &each(80, "p", 300_000), &each(3, "f", 300_000));
-        let planned = forwarded(&raw, 60);
+        let planned = forwarded(&raw, 180);
         assert!(!planned.begun.is_shortened);
         assert_eq!(planned.pictures.len(), 50);
         assert_eq!(
@@ -463,7 +464,7 @@ mod tests {
         );
         let deep = format!("{}Hi", "<div>".repeat(500_000));
         for body in [slow, long, deep] {
-            let planned = forwarded(&message(&body, &[], &each(4, "f", 5_000_000)), 60);
+            let planned = forwarded(&message(&body, &[], &each(4, "f", 5_000_000)), 180);
             assert!(planned.begun.quote.text.contains("Hi"));
             assert_eq!(planned.files.len(), 3);
         }
@@ -474,7 +475,7 @@ mod tests {
         let raw = message("<p>Lunch?</p>", &[], &each(2, "f", 10));
         let raw = String::from_utf8(raw).unwrap();
         let footer = "--m\r\nContent-Type: text/plain\r\n\r\nThe lunch list\r\n--m--\r\n";
-        let planned = forwarded(raw.replace("--m--\r\n", footer).as_bytes(), 60);
+        let planned = forwarded(raw.replace("--m--\r\n", footer).as_bytes(), 180);
         let quote = &planned.begun.quote;
         assert!(quote.text.contains("Lunch?") && quote.text.contains("The lunch list"));
         assert!(quote.html.contains("<p>Lunch?</p>") && quote.html.contains("The lunch list"));
@@ -495,7 +496,7 @@ mod tests {
                 "\u{e9} and so on ".repeat(60_000)
             ),
         );
-        let planned = forwarded(raw.as_bytes(), 60);
+        let planned = forwarded(raw.as_bytes(), 180);
         assert!(planned.files.len() > 150);
         assert!(planned.begun.quote.attribution.len() < 10_000);
     }
@@ -511,21 +512,21 @@ mod tests {
             "<p>Hi</p><a href=\"cid:p0\">Open</a>",
             &format!("{}<img src=\"cid:p0\">Hi", "<div>".repeat(500_000)),
         ] {
-            let planned = forwarded(&message(body, &picture, &each(1, "f", 10)), 60);
+            let planned = forwarded(&message(body, &picture, &each(1, "f", 10)), 180);
             assert!(planned.begun.quote.text.contains("Hi"));
             let names = planned.files.iter().map(|(_, file)| &*file.name);
             assert_eq!(names.collect::<Vec<_>>(), ["f0", "Attachment"]);
         }
         // Something else than a picture, shown as one.
         let raw = String::from_utf8(message("<img src=\"cid:p0\">Hi", &picture, &[])).unwrap();
-        let planned = forwarded(raw.replace("image/png", "application/pdf").as_bytes(), 60);
+        let planned = forwarded(raw.replace("image/png", "application/pdf").as_bytes(), 180);
         assert_eq!(planned.files.len(), 1);
         // Shown, so it is in the quote alone.
-        let planned = forwarded(&message("<img src=\"cid:p0\">Hi", &picture, &[]), 60);
+        let planned = forwarded(&message("<img src=\"cid:p0\">Hi", &picture, &[]), 180);
         assert_eq!((planned.pictures.len(), planned.files.len()), (1, 0));
         // One too large for the quote and for the message is named.
         let large = each(1, "p", 24_000_000);
-        let planned = forwarded(&message("<img src=\"cid:p0\">Hi", &large, &[]), 60);
+        let planned = forwarded(&message("<img src=\"cid:p0\">Hi", &large, &[]), 180);
         assert!(planned.begun.is_shortened);
         assert_eq!(planned.begun.left_out.len(), 1);
     }
@@ -541,7 +542,7 @@ mod tests {
             let raw = String::from_utf8(raw).unwrap();
             let lines = format!("{line}\r\n").repeat(75_000);
             let raw = raw.replace("text/html\r\n\r\n", &format!("text/plain\r\n\r\n{lines}"));
-            let planned = forwarded(raw.as_bytes(), 60);
+            let planned = forwarded(raw.as_bytes(), 180);
             assert!(!planned.begun.is_shortened && planned.files.len() > 20);
         }
     }
