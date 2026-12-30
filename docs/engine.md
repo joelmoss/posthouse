@@ -346,9 +346,9 @@ it back.
 - **Who it is from** is the Mailbox's primary Address, with the [name](sending-mail.md#the-name-in-from)
   the Mailbox has. Whenever the raw message is built, it has the name of then, if the draft is from
   one of the Mailbox's own Addresses (`Own::named`). A new name builds nothing by itself: a draft
-  that is saved stays as it is, and is sent so, until something in it changes. So a name never makes
-  a conflict, nor a draft that another Device saved look changed. With no name, `From` stays as the
-  draft has it, which is the address alone for a new one.
+  that is saved stays as it is until something in it changes or the person sends it. So a name never
+  makes a conflict, nor a draft that another Device saved look changed. With no name, `From` stays as
+  the draft has it, which is the address alone for a new one.
 - **Saving.** `save_draft(mailbox, id)` builds the raw message and queues a `save_draft`, if
   anything has changed since the last one. The app calls it after a pause and as the window closes.
   Until the save is tried, the next one takes its place in the outbox, with the same ID and
@@ -741,6 +741,8 @@ message goes out once or not at all, and until the server has taken it, its text
 - **It is dated when the person sends it.** A draft last changed over a minute before is saved again
   with that `Date`, though it says the same, or one from last week would arrive as last week's. It
   keeps its `Message-ID`.
+- **It has the name that the Mailbox has when the person sends it.** One saved with another name, or
+  with none, is saved again too, however new it is. A `send` that waits keeps the name it has.
 - **It goes by itself,** as a save does and in the same turns (`sync/uploads.rs`), once whatever was
   done to the draft before it has been answered. Its raw message is offered again first, since a
   restore may have lost the upload.

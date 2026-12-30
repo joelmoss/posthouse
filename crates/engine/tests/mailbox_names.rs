@@ -105,33 +105,70 @@ async fn a_new_name_changes_no_saved_draft_until_that_is_typed_in() {
     }
 }
 
+/// Nothing was typed in it since the Mailbox got this name, and it goes with it all the same: a moment
+/// after it was saved, or a week, from the Mac that wrote it or from another. One that has the name
+/// already isn't saved again.
 #[tokio::test(start_paused = true)]
-async fn a_draft_from_before_the_name_is_sent_as_it_is() {
-    let mac = Mac::new().await;
-    let draft = Uuid::now_v7();
-    let content = posthouse_engine::store::DraftContent {
-        to: "ada@example.org".into(),
-        ..typed("hello")
-    };
-    let writing = mac.engine.write_draft(mac.mailbox, draft, content);
-    writing.await.unwrap();
-    let recorder = &mac.recorder;
-    let idles = recorder.count(true);
-    mac.save(draft).await;
-    recorder.until(|| recorder.count(true) > idles).await;
-    hears_of(&mac, Some("Zoë")).await;
+async fn a_saved_draft_is_sent_with_the_name_of_then() {
+    for (before, now) in [(None, ZOE), (Some(ZOE), TARO), (Some(ZOE), ZOE)] {
+        for is_old in [false, true] {
+            for is_ours in [true, false] {
+                let case = format!("{before:?} {now} old: {is_old}, ours: {is_ours}");
+                let (server, mailbox) = server();
+                server.name_mailbox(mailbox, before);
+                let writer = Mac::on(&server, mailbox).await;
+                let draft = Uuid::now_v7();
+                let content = posthouse_engine::store::DraftContent {
+                    to: "ada@example.org".into(),
+                    ..typed("hello")
+                };
+                let writing = writer.engine.write_draft(mailbox, draft, content);
+                writing.await.unwrap();
+                let idles = writer.recorder.count(true);
+                writer.save(draft).await;
+                writer
+                    .recorder
+                    .until(|| writer.recorder.count(true) > idles)
+                    .await;
+                let message = writer.message(draft);
 
-    let idles = recorder.count(true);
-    mac.engine.send_draft(mac.mailbox, draft).await.unwrap();
-    recorder.until(|| recorder.count(true) > idles).await;
+                let other = Mac::on(&server, mailbox).await;
+                let (mac, draft) = match is_ours {
+                    true => (&writer, draft),
+                    false => (&other, other.open(message).await.id),
+                };
+                hears_of(mac, Some(now)).await;
+                if is_old {
+                    mac.clock.sleep_through(Duration::from_secs(7 * 86_400));
+                }
+                let idles = mac.recorder.count(true);
+                mac.engine.send_draft(mailbox, draft).await.unwrap();
+                mac.recorder
+                    .until(|| mac.recorder.count(true) > idles)
+                    .await;
 
-    let saves = mac.saves();
-    assert_eq!(saves.len(), 1);
-    let sent = mac.server.acted(mac.mailbox).pop().unwrap().change;
-    assert!(matches!(sent, Change::Send { raw, .. } if raw == saves[0].2));
-    assert_eq!(mac.unsent(), 0);
-    let sent = &mac.rows(LabelRole::Sent)[0];
-    assert_eq!(sent.message_count, 1);
+                let sent = server.acted(mailbox).pop().unwrap().change;
+                let Change::Send {
+                    message_id, raw, ..
+                } = sent
+                else {
+                    panic!("{case}: {sent:?}");
+                };
+                assert_eq!(message_id, message, "{case}");
+                let raw = server.raw(&raw);
+                assert!(posthouse_mime::is_from_one_person(&raw), "{case}");
+                let us = Person {
+                    name: Some(now.into()),
+                    address: address(&server, mailbox),
+                };
+                assert_eq!(posthouse_mime::parse(&raw).from, [us], "{case}");
+                let again = is_old || before != Some(now);
+                assert_eq!(mac.saves().len(), 1 + usize::from(again), "{case}");
+                assert_eq!(mac.unsent(), 0, "{case}");
+                assert_eq!(server.drafts(mailbox).len(), 0, "{case}");
+            }
+        }
+    }
 }
 
 /// Another Mac saved it with no name. It opens as saved, and only what is typed changes it.

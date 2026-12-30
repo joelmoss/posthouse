@@ -10,7 +10,7 @@
     <input id="name" name="name" value="{{ name }}" autocomplete="name" dir="auto" required autofocus
            aria-describedby="name-hint{% if error.is_some() %} name-error{% endif %}"
            {% if error.is_some() %}aria-invalid="true"{% endif %}>
-    <p class="hint" id="name-hint">Your own name, or that of your business. A draft you've already saved gets the new name the next time you change it.</p>
+    <p class="hint" id="name-hint">Your own name, or that of your business. Drafts you've already saved get the new name when you change or send them.</p>
     {% if let Some(error) = error %}<p class="error" id="name-error">{{ error }}</p>{% endif %}
   </div>
   <button type="submit">Save name</button>

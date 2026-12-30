@@ -232,8 +232,13 @@ impl Writes<'_> {
         if has_agreed {
             self.set_marks(id, written.was_sent, true)?;
         }
-        let has_header = match &written.raw {
-            Some(raw) => self.has_own_header(&written, raw)?,
+        // The Mailbox may have been named since it was saved.
+        let is_as_built_now = match &written.raw {
+            Some(raw) => raw_of(self.tx, raw)?
+                .and_then(|raw| raw.as_draft())
+                .is_some_and(|saved| {
+                    saved.message_id == written.draft.message_id && saved.from == written.draft.from
+                }),
             None => true,
         };
         let is_dated = (0..=JUST_NOW).contains(&(now - written.draft.date));
@@ -244,7 +249,7 @@ impl Writes<'_> {
         }
         // One that has gone is saved first, for the server to say if it was sent.
         let is_gone = self.is_gone(&written)?;
-        if !is_dated || !has_header || is_gone || has_agreed {
+        if !is_dated || !is_as_built_now || is_gone || has_agreed {
             self.unsave(id)?;
         }
         self.take_back_upload(&written)?;
@@ -304,8 +309,8 @@ impl Writes<'_> {
     /// server kept as another draft has that of the first until it is saved again, and two messages
     /// with one `Message-ID` can be taken for one by whoever gets both.
     fn has_own_header(&self, written: &Written, raw: &str) -> Result<bool> {
-        let header = raw_of(self.tx, raw)?.and_then(|raw| raw.header());
-        Ok(header.is_some_and(|header| header == written.draft.message_id))
+        let saved = raw_of(self.tx, raw)?.and_then(|raw| raw.as_draft());
+        Ok(saved.is_some_and(|saved| saved.message_id == written.draft.message_id))
     }
 
     /// The draft is to be saved again, from what it was saved as last.

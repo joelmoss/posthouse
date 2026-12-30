@@ -282,7 +282,7 @@ GET /v1/me
 - `name` is what people see beside the address on mail from the Mailbox: the app puts it in the
   `From` of what is written there. It is `null` for a Mailbox that nobody has named, and a server
   from before it leaves it out. Both mean that `From` is the address alone. The server takes a draft
-  with any name in `From`, or none, so one from before a change is still sent. A change nudges `me`,
+  with any name in `From`, or none, so one built before a change is still sent. A change nudges `me`,
   and leaves the Mailbox's version as it was.
 - The app fetches `/v1/me` after signing in, whenever it gets a
   [`me` nudge](#8-nudges), and each time it connects to `/v1/live`.

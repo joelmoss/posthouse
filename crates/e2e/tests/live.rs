@@ -1565,10 +1565,10 @@ async fn a_name_set_on_the_website_reaches_every_mac_and_all_it_sends(db: PgPool
     );
 }
 
-/// The name changes neither of the drafts by itself. One goes as it was, and the other gets the
-/// name on the Device that types in it, which the one that began it takes for no conflict.
+/// The name changes neither of the drafts by itself. One gets it as it is sent, and the other on the
+/// Device that types in it, which the one that began it takes for no conflict.
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn drafts_from_before_a_name_are_sent_as_they_are_or_named_once_typed_in(db: PgPool) {
+async fn drafts_from_before_a_name_get_it_once_sent_or_typed_in(db: PgPool) {
     let office = Office::open(&db).await;
     let (mac, phone) = (office.device("mac").await, office.device("phone").await);
     let (sent, typed_in) = (Uuid::now_v7(), Uuid::now_v7());
@@ -1606,7 +1606,7 @@ async fn drafts_from_before_a_name_are_sent_as_they_are_or_named_once_typed_in(d
     office.hand_over().await;
     assert_eq!(
         sender_of(&office.handed()[0].message),
-        (None, ADDRESS.into())
+        (Some(ZOE.into()), ADDRESS.into())
     );
 
     phone.type_and_save(there, "two").await;

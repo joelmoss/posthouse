@@ -412,9 +412,9 @@ impl Raw {
         })
     }
 
-    /// Its `Message-ID`, if it is a draft.
-    pub(super) fn header(&self) -> Option<String> {
-        read_draft_and_files(self.frame()).map(|(draft, _)| draft.message_id)
+    /// What it says as a draft, or `None` if it isn't one.
+    pub(super) fn as_draft(&self) -> Option<Draft> {
+        read_draft_and_files(self.frame()).map(|(draft, _)| draft)
     }
 }
 

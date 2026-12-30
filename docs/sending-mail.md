@@ -69,8 +69,9 @@ People see the name of the Mailbox beside the address on its mail. It is `name` 
   line, with no control characters, none that change the direction of text, and no `@` or the wide
   or small character that looks like one, since a name that looks like an address is what phishing
   has. Spaces around it go, and a run of them becomes one.
-- **The app writes it.** The [engine](engine.md#drafts) puts it in what is written from then on. The
-  server doesn't check the name in a message it sends, so a draft from before a change still goes.
+- **The app writes it.** The [engine](engine.md#drafts) puts it in what is written or sent from
+  then on, a draft saved before the change too. The server doesn't check the name in a message it
+  sends, so one that was waiting to be sent, or is from an older app, still goes.
   An operator's `send-file` goes with the `From` that the file has.
 
 ### The daily limit
