@@ -513,12 +513,10 @@ anywhere, because it has no public mail IPs.
   `posthouse.email` and `mx1.posthousemail.net`, and Postfix reloads when
   `mx1`'s is renewed. Cloudflare is the registrar of both domains and
   serves their DNS, unproxied, with DNSSEC on (turned on by hand, once).
-  - **DNS as code.** DNSControl keeps every record for `posthouse.email`
-    and `posthousemail.net` in `infra/dns/dnsconfig.js`, and owns both
-    zones: an apply removes any record that isn't in the file, except under
-    `*.dkim.posthousemail.net`, where the server publishes customers' DKIM
-    keys, and throwaway servers' names, `*.test.posthousemail.net`, added
-    by hand for a run. Any other record added by hand shows up in the preview.
+  - **DNS as code.** DNSControl keeps the records for `posthouse.email` and `posthousemail.net` in
+    `infra/dns/dnsconfig.js`, and owns both zones: an apply removes any record that isn't in the
+    file, except those that [its README](../infra/dns/README.md) lists. Any other record added by
+    hand shows up in the preview.
   - **What's in it for M1.** `posthouse.email`'s A and AAAA, for the
     website; `mx1` and `mx2` (the same server, until a second MX host)
     and `_spf.posthousemail.net`, which customers' SPF includes; CAA on
@@ -527,6 +525,8 @@ anywhere, because it has no public mail IPs.
     Cloudflare's own authorities to that zone's answer; it's off for
     `posthousemail.net`); and, since `posthousemail.net`
     sends no mail of its own, SPF `-all` and DMARC `p=reject` at its apex.
+    That SPF record has since given way to Cloudflare's, which forwards
+    `postmaster@` and `abuse@` there.
     Addresses live for 5 minutes, so a move to a new server is quick, and
     the rest for an hour. No `www` yet. `posthouse.email`'s own mail
     records, MTA-STS and TLS-RPT come with the sending track. The M1 test

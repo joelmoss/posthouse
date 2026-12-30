@@ -1,16 +1,17 @@
 # DNS
 
-Every DNS record for `posthouse.email` and `posthousemail.net` is in
-`dnsconfig.js`, applied to Cloudflare with
-[DNSControl](https://docs.dnscontrol.org/). The decisions are in
+The DNS records for `posthouse.email` and `posthousemail.net` are in `dnsconfig.js`, applied to
+Cloudflare with [DNSControl](https://docs.dnscontrol.org/). The decisions are in
 `docs/build-plan.md`, under "HTTPS and DNS".
 
-- **The file owns both zones.** An apply removes any record that isn't in
-  it, except under `*.dkim.posthousemail.net`, where the server publishes
-  customers' DKIM keys, and throwaway servers' names,
-  `*.test.posthousemail.net`, which are added by hand for a run and
-  removed after it. A preview still lists those it keeps, so one left
-  behind is seen. Any other
+- **The file owns both zones.** An apply removes any record that isn't in it, except:
+  - under `*.dkim.posthousemail.net`, where the server publishes customers' DKIM keys;
+  - throwaway servers' names, `*.test.posthousemail.net`, which are added by hand for a run and
+    removed after it;
+  - the MX records of `posthousemail.net` itself and `cf2024-1._domainkey` there, which are
+    Cloudflare's own (below).
+
+  A preview still lists those of the first two that it keeps, so one left behind is seen. Any other
   record added by hand in Cloudflare shows up in the preview, to be deleted.
 - **Every record is unproxied**: Cloudflare serves it as it is, not through
   its proxy, which is its default.
@@ -32,6 +33,7 @@ Every DNS record for `posthouse.email` and `posthousemail.net` is in
   address of Joel's at another provider, so what other mail providers tell us about our sending
   server comes even when that server is down. The two rules and where they forward to are only in
   Cloudflare, under Compute, Email Service, Email Routing. Its catch-all rule stays off.
+  Joel signs in to that Cloudflare account, the one that serves both zones.
   Cloudflare made its MX and DKIM records and locks them. DNSControl can't see a locked record, so
   they aren't in `dnsconfig.js`, and an apply leaves them. The SPF record is in it.
 
